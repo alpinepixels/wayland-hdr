@@ -9,6 +9,8 @@
 #include "ApplicationVolumeHandling.h"
 
 #include "ServiceBroker.h"
+#include "AppInboundProtocol.h"
+#include "application/ApplicationWakeSignal.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
@@ -64,6 +66,24 @@ void CApplicationVolumeHandling::VolumeChanged()
     appPlayer->SetVolume(m_volumeLevel);
     appPlayer->SetMute(m_muted);
   }
+  NotifyGuiStateIfChanged();
+}
+
+void CApplicationVolumeHandling::NotifyGuiStateIfChanged()
+{
+  const float volume = GetVolumePercent();
+  const bool muted = IsMuted() || GetVolumeRatio() <= VOLUME_MINIMUM;
+  {
+    std::scoped_lock lock(m_guiStateMutex);
+    if (m_lastGuiVolume && m_lastGuiMuted && *m_lastGuiVolume == volume &&
+        *m_lastGuiMuted == muted)
+      return;
+
+    m_lastGuiVolume = volume;
+    m_lastGuiMuted = muted;
+  }
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CApplicationVolumeHandling::ShowVolumeBar(const CAction* action)

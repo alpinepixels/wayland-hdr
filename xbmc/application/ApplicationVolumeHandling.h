@@ -11,6 +11,9 @@
 #include "application/IApplicationComponent.h"
 #include "music/tags/ReplayGain.h"
 
+#include <optional>
+#include <mutex>
+
 class CAction;
 class CApplication;
 class CSetting;
@@ -55,6 +58,7 @@ public:
   bool OnSettingChanged(const CSetting& setting);
 
 protected:
+  void NotifyGuiStateIfChanged();
   bool IsMutedInternal() const { return m_muted; }
   void ShowVolumeBar(const CAction* action = nullptr);
 
@@ -70,4 +74,7 @@ protected:
   bool m_muted = false;
   float m_volumeLevel = VOLUME_MAXIMUM;
   ReplayGainSettings m_replayGainSettings;
+  std::mutex m_guiStateMutex;
+  std::optional<float> m_lastGuiVolume;
+  std::optional<bool> m_lastGuiMuted;
 };

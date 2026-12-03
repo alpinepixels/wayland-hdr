@@ -91,6 +91,9 @@ public:
   // must not acknowledge a newer publication.
   [[nodiscard]] bool ObserveGuiSnapshot(
       const std::shared_ptr<const ResourceTelemetrySnapshot>& snapshot) const;
+  // Acquire the snapshot and establish its observation under one lock. A
+  // publication after this acquisition owns the existing GUI work wake.
+  [[nodiscard]] std::shared_ptr<const ResourceTelemetrySnapshot> AcquireGuiSnapshot() const;
   [[nodiscard]] std::shared_ptr<const ResourceTelemetrySnapshot> GetSnapshot() const;
 
 private:

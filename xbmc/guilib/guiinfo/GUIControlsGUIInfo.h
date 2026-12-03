@@ -50,6 +50,10 @@ public:
   void SetContainerMoving(int id, bool next, bool scrolling);
   void ResetContainerMovingCache();
 
+  // In the absence of a content source, window membership/activation owns
+  // changes to the negative answer. Real content producers are not qualified.
+  bool CanObserveAbsentContainerContent(int contextWindow) const;
+
 private:
   int m_nextWindowID = WINDOW_INVALID;
   int m_prevWindowID = WINDOW_INVALID;

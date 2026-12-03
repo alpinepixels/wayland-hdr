@@ -140,15 +140,24 @@ bool CSkinSettingString::SerializeSetting(TiXmlElement* element) const
 
 bool CSkinSettingBool::Deserialize(const TiXmlElement* element)
 {
-  value = false;
-
   if (!CSkinSetting::Deserialize(element))
+  {
+    SetValue(false);
     return false;
+  }
 
-  if (element->FirstChild() != nullptr)
-    value = StringUtils::EqualsNoCase(element->FirstChild()->ValueStr(), "true");
-
+  SetValue(element->FirstChild() != nullptr &&
+           StringUtils::EqualsNoCase(element->FirstChild()->ValueStr(), "true"));
   return true;
+}
+
+void CSkinSettingBool::SetValue(bool value)
+{
+  if (m_value.exchange(value) != value)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 bool CSkinSettingBool::SerializeSetting(TiXmlElement* element) const
@@ -156,7 +165,7 @@ bool CSkinSettingBool::SerializeSetting(TiXmlElement* element) const
   if (element == nullptr)
     return false;
 
-  TiXmlText xmlValue(value ? "true" : "false");
+  TiXmlText xmlValue(GetValue() ? "true" : "false");
   element->InsertEndChild(xmlValue);
 
   return true;
@@ -743,7 +752,7 @@ bool CSkinInfo::GetBool(int setting) const
 {
   const auto& it = m_bools.find(setting);
   if (it != m_bools.end())
-    return it->second->value;
+    return it->second->GetValue();
 
   // default is to return false
   return false;
@@ -754,7 +763,7 @@ void CSkinInfo::SetBool(int setting, bool set)
   auto&& it = m_bools.find(setting);
   if (it != m_bools.end())
   {
-    it->second->value = set;
+    it->second->SetValue(set);
     m_settingsUpdateHandler->TriggerSave();
     return;
   }
@@ -809,7 +818,7 @@ void CSkinInfo::Reset(const std::string &setting)
   {
     if (StringUtils::EqualsNoCase(setting, settingbool->name))
     {
-      settingbool->value = false;
+      settingbool->SetValue(false);
       m_settingsUpdateHandler->TriggerSave();
       return;
     }
@@ -820,7 +829,7 @@ void CSkinInfo::Reset()
 {
   // clear all the settings and strings from this skin.
   for (const auto& [_, settingbool] : m_bools)
-    settingbool->value = false;
+    settingbool->SetValue(false);
 
   for (const auto& [_, settingstring] : m_strings)
     settingstring->value.clear();
@@ -909,6 +918,8 @@ bool CSkinInfo::SettingsFromXML(const CXBMCTinyXML& doc,
                 setting->GetType());
   }
 
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   return true;
 }
 

@@ -6035,14 +6035,14 @@ const CFileItem& CApplication::CurrentUnstackedItem()
 // portions of a second are possible - but not necessarily supported by the
 // player class.  This returns a double to be consistent with GetTime() and
 // SeekTime().
-double CApplication::GetTotalTime() const
+double CApplication::GetTotalTime(bool* notificationQualified) const
 {
   double rc = 0.0;
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto stackHelper = GetComponent<CApplicationStackHelper>();
 
-  if (appPlayer->IsPlaying())
+  if (appPlayer->IsPlaying(notificationQualified))
   {
     if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
       rc = static_cast<double>(stackHelper->GetStackTotalTime().count()) / 1000.0;
@@ -6056,23 +6056,25 @@ double CApplication::GetTotalTime() const
 // Returns the current time in seconds of the currently playing media.
 // Fractional portions of a second are possible.  This returns a double to
 // be consistent with GetTotalTime() and SeekTime().
-double CApplication::GetTime() const
+double CApplication::GetTime(bool* notificationQualified) const
 {
   double rc = 0.0;
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto stackHelper = GetComponent<CApplicationStackHelper>();
 
-  if (appPlayer->IsPlaying())
+  if (appPlayer->IsPlaying(notificationQualified))
   {
     if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
     {
       uint64_t startOfCurrentFile =
           static_cast<uint64_t>(stackHelper->GetCurrentStackPartStartTime().count());
-      rc = (startOfCurrentFile + appPlayer->GetTime()) * 0.001;
+      rc = (startOfCurrentFile +
+            appPlayer->GetTime(notificationQualified && *notificationQualified)) *
+           0.001;
     }
     else
-      rc = appPlayer->GetTime() * 0.001;
+      rc = appPlayer->GetTime(notificationQualified && *notificationQualified) * 0.001;
   }
 
   return rc;
@@ -6124,40 +6126,82 @@ void CApplication::SeekTime(double dTime)
   }
 }
 
-float CApplication::GetPercentage() const
+float CApplication::GetPercentage(bool* notificationQualified) const
 {
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto stackHelper = GetComponent<CApplicationStackHelper>();
 
-  if (appPlayer->IsPlaying())
+  if (appPlayer->IsPlaying(notificationQualified))
   {
     if (appPlayer->GetTotalTime() == 0 && appPlayer->IsPlayingAudio() &&
         m_itemCurrentFile->HasMusicInfoTag())
     {
       const CMusicInfoTag& tag = *m_itemCurrentFile->GetMusicInfoTag();
       if (tag.GetDuration() > 0)
-        return (float)(GetTime() / tag.GetDuration() * 100);
+      {
+        bool timeQualified = false;
+        const double time = GetTime(notificationQualified ? &timeQualified : nullptr);
+        if (notificationQualified && !timeQualified)
+          *notificationQualified = false;
+        return static_cast<float>(time / tag.GetDuration() * 100);
+      }
     }
 
     if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
     {
-      double totalTime = GetTotalTime();
+      bool durationQualified = false;
+      double totalTime = GetTotalTime(notificationQualified ? &durationQualified : nullptr);
+      if (notificationQualified && !durationQualified)
+        *notificationQualified = false;
       if (totalTime > 0.0)
-        return (float)(GetTime() / totalTime * 100);
+      {
+        bool timeQualified = false;
+        const double time = GetTime(notificationQualified ? &timeQualified : nullptr);
+        if (notificationQualified && !timeQualified)
+          *notificationQualified = false;
+        return static_cast<float>(time / totalTime * 100);
+      }
     }
     else
-      return appPlayer->GetPercentage();
+      return appPlayer->GetPercentage(notificationQualified && *notificationQualified);
   }
   return 0.0f;
 }
 
-float CApplication::GetCachePercentage() const
+float CApplication::GetCachePercentage(bool* notificationQualified) const
 {
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto stackHelper = GetComponent<CApplicationStackHelper>();
 
-  if (appPlayer->IsPlaying())
+  if (appPlayer->IsPlaying(notificationQualified))
   {
+    if (notificationQualified && *notificationQualified)
+    {
+      const auto progress = CServiceBroker::GetDataCacheCore().AcquireGuiCacheProgressSnapshot();
+      const float localProgress = progress.cacheProgress.value_or(progress.playbackPercentage);
+      if (stackHelper->IsPlayingRegularStack() || stackHelper->IsPlayingResolvedDiscStack())
+      {
+        const double stackTotalSeconds = GetTotalTime(notificationQualified);
+        if (stackTotalSeconds > 0.0)
+        {
+          const double currentFileDurationSeconds =
+              static_cast<double>(progress.playbackDuration.count()) / 1000.0;
+          const double currentPartStartSeconds =
+              static_cast<double>(stackHelper->GetCurrentStackPartStartTime().count()) / 1000.0;
+          return static_cast<float>(std::clamp(
+              (currentPartStartSeconds + currentFileDurationSeconds *
+                                              static_cast<double>(localProgress) * 0.01) /
+                  stackTotalSeconds * 100.0,
+              0.0, 100.0));
+        }
+        return GetPercentage(notificationQualified);
+      }
+      // A missing cache offset is a qualified no-cache result. The coherent
+      // snapshot observed both the visible percentage and absent cache state.
+      return localProgress;
+    }
+    if (notificationQualified)
+      *notificationQualified = false;
     // Note that the player returns a relative cache percentage and we want an absolute percentage
     if (stackHelper->IsPlayingRegularStack())
     {

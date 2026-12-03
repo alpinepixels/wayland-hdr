@@ -11,7 +11,14 @@
 #include "utils/Stopwatch.h"
 
 #include <chrono>
+#include <ctime>
+#include <memory>
 #include <optional>
+
+namespace KODI::UTILS
+{
+struct ResourceTelemetrySnapshot;
+}
 
 namespace KODI::GUILIB
 {
@@ -118,6 +125,44 @@ public:
     }
   }
 
+  static void ObserveNextWallClockSecond()
+  {
+    const auto steady = GUIProcessingObservation::Clock::now();
+    const auto wall = std::chrono::system_clock::now();
+    const auto next = std::chrono::floor<std::chrono::seconds>(wall) + std::chrono::seconds(1);
+    ObserveDeadline(steady + std::chrono::duration_cast<GUIProcessingObservation::Clock::duration>(
+                                 next - wall));
+  }
+
+  static void ObserveNextWallClockMinute()
+  {
+    const auto steady = GUIProcessingObservation::Clock::now();
+    const auto wall = std::chrono::system_clock::now();
+    const auto next = std::chrono::floor<std::chrono::minutes>(wall) + std::chrono::minutes(1);
+    ObserveDeadline(steady + std::chrono::duration_cast<GUIProcessingObservation::Clock::duration>(
+                                 next - wall));
+  }
+
+  static void ObserveNextLocalMidnight()
+  {
+    const auto steady = GUIProcessingObservation::Clock::now();
+    const auto wall = std::chrono::system_clock::now();
+    const std::time_t wallTime = std::chrono::system_clock::to_time_t(wall);
+    std::tm local{};
+#if defined(TARGET_WINDOWS)
+    localtime_s(&local, &wallTime);
+#else
+    localtime_r(&wallTime, &local);
+#endif
+    local.tm_mday += 1;
+    local.tm_hour = 0;
+    local.tm_min = 0;
+    local.tm_sec = 0;
+    const auto next = std::chrono::system_clock::from_time_t(std::mktime(&local));
+    ObserveDeadline(steady + std::chrono::duration_cast<GUIProcessingObservation::Clock::duration>(
+                                 next - wall));
+  }
+
   static void ObserveTimer(const CStopWatch& timer, std::chrono::milliseconds delay)
   {
     if (m_current)
@@ -148,6 +193,26 @@ public:
   static bool IsInformationCandidate() noexcept
   {
     return m_current && m_current->m_informationCandidate;
+  }
+
+  // Resource rows consume one immutable, atomically observed publication per
+  // traversal, including an absent snapshot. A nested or later traversal takes
+  // its own observation, even if the application frame time has not advanced.
+  template<typename Acquire>
+  static std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot>
+  ResourceSnapshotForTraversal(Acquire acquire)
+  {
+    if (!IsInformationCandidate())
+      return {};
+    auto& snapshot = m_current->m_resourceSnapshot;
+    if (!snapshot.has_value())
+      snapshot = acquire();
+    return *snapshot;
+  }
+
+  static bool HasResourceSnapshotObservation() noexcept
+  {
+    return IsInformationCandidate() && m_current->m_resourceSnapshot.has_value();
   }
 
   static void ObserveCadence()
@@ -188,5 +253,6 @@ private:
   const std::optional<GUIProcessingObservation::Clock::time_point> m_nextAnimationDeadline;
   const bool m_informationCandidate;
   GUIProcessingObservation m_observation;
+  std::optional<std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot>> m_resourceSnapshot;
 };
 } // namespace KODI::GUILIB

@@ -187,7 +187,12 @@ void CPVRGUIInfo::Process()
       [this](const PVRPreviewAndPlayerShowInfoChangedEvent& event)
       {
         std::unique_lock lock(m_critSection);
+        if (m_previewAndPlayerShowInfo == event.m_previewAndPlayerShowInfo)
+          return;
         m_previewAndPlayerShowInfo = event.m_previewAndPlayerShowInfo;
+        lock.unlock();
+        if (auto port = CServiceBroker::GetAppPort())
+          port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
       });
 
   /* updated on request */
@@ -327,6 +332,14 @@ void CPVRGUIInfo::UpdateMisc()
       (bStarted && bIsPlayingRadio) ? state->GetActiveChannelGroup(true)->GroupName() : "";
 
   std::unique_lock lock(m_critSection);
+  const bool playbackConditionsChanged = m_bIsPlayingRecording != bIsPlayingRecording ||
+      m_bIsPlayingTV != bIsPlayingTV || m_bIsPlayingRadio != bIsPlayingRadio ||
+      m_bIsPlayingEpgTag != bIsPlayingEpgTag ||
+      m_bIsPlayingEncryptedStream != bIsPlayingEncryptedStream ||
+      m_bHasTVChannels != bHasTVChannels || m_bHasRadioChannels != bHasRadioChannels ||
+      m_bCanRecordPlayingChannel != bCanRecordPlayingChannel ||
+      m_bIsRecordingPlayingChannel != bIsRecordingPlayingChannel ||
+      m_bIsPlayingActiveRecording != bIsPlayingActiveRecording;
   m_strPlayingClientName = strPlayingClientName;
   m_bHasTVRecordings = bHasTVRecordings;
   m_bHasRadioRecordings = bHasRadioRecordings;
@@ -342,11 +355,41 @@ void CPVRGUIInfo::UpdateMisc()
   m_bCanRecordPlayingChannel = bCanRecordPlayingChannel;
   m_bIsRecordingPlayingChannel = bIsRecordingPlayingChannel;
   m_bIsPlayingActiveRecording = bIsPlayingActiveRecording;
+  lock.unlock();
+  // Publish the values returned by GetPVRBool, not every backend sample.
+  if (playbackConditionsChanged)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void CPVRGUIInfo::UpdateTimeshiftData()
 {
-  m_timesInfo.Update();
+  if (m_timesInfo.Update())
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+
+void CPVRGUIInfo::UpdateAVInfo(const AudioStreamInfo& audioInfo,
+                               const VideoStreamInfo& videoInfo,
+                               const SubtitleStreamInfo& subtitleInfo)
+{
+  bool changed = false;
+  {
+    std::unique_lock lock(m_critSection);
+    const bool oldAudioValid = m_audioInfo.valid;
+    const bool oldVideoValid = m_videoInfo.valid;
+    CGUIInfoProvider::UpdateAVInfo(audioInfo, videoInfo, subtitleInfo);
+    changed = oldAudioValid != m_audioInfo.valid || oldVideoValid != m_videoInfo.valid;
+  }
+  if (changed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 bool CPVRGUIInfo::IsPlayable(const std::shared_ptr<const CPVREpgInfoTag>& tag) const
@@ -1912,6 +1955,7 @@ bool CPVRGUIInfo::GetListItemAndPlayerBool(const CFileItem* item,
     case PLAYER_IS_CHANNEL_PREVIEW_ACTIVE:
       if (item->IsPVRChannel())
       {
+        std::unique_lock lock(m_critSection);
         if (m_previewAndPlayerShowInfo)
         {
           bValue = true;

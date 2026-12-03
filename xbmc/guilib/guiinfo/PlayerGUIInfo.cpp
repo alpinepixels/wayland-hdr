@@ -243,13 +243,20 @@ int CPlayerGUIInfo::GetPlayTimeRemaining() const
   return iReverse > 0 ? iReverse : 0;
 }
 
-float CPlayerGUIInfo::GetSeekPercent() const
+float CPlayerGUIInfo::GetSeekPercent(bool* notificationQualified) const
 {
-  int iTotal = GetTotalPlayTime();
+  bool durationQualified = false;
+  bool timeQualified = false;
+  const double total = g_application.GetTotalTime(notificationQualified ? &durationQualified : nullptr);
+  const double current = g_application.GetTime(notificationQualified ? &timeQualified : nullptr);
+  if (notificationQualified)
+    *notificationQualified = durationQualified && timeQualified;
+
+  const int iTotal = std::lrint(total);
   if (iTotal == 0)
     return 0.0f;
 
-  float fPercentPlayTime = static_cast<float>(GetPlayTime() * 1000) / iTotal * 0.1f;
+  float fPercentPlayTime = static_cast<float>(current * 1000) / iTotal * 0.1f;
   float fPercentPerSecond = 100.0f / static_cast<float>(iTotal);
   float fPercent =
       fPercentPlayTime + fPercentPerSecond * m_appPlayer->GetSeekHandler().GetSeekSize();
@@ -257,20 +264,35 @@ float CPlayerGUIInfo::GetSeekPercent() const
   return fPercent;
 }
 
-std::string CPlayerGUIInfo::GetCurrentPlayTime(TIME_FORMAT format) const
+std::string CPlayerGUIInfo::GetCurrentPlayTime(TIME_FORMAT format, bool* notificationQualified) const
 {
-  if (format == TIME_FORMAT_GUESS && GetTotalPlayTime() >= 3600)
+  bool durationQualified = false;
+  bool timeQualified = false;
+  const double total = g_application.GetTotalTime(notificationQualified ? &durationQualified : nullptr);
+  const double current = g_application.GetTime(notificationQualified ? &timeQualified : nullptr);
+  if (notificationQualified)
+    *notificationQualified = durationQualified && timeQualified;
+
+  if (format == TIME_FORMAT_GUESS && std::lrint(total) >= 3600)
     format = TIME_FORMAT_HH_MM_SS;
 
-  return StringUtils::SecondsToTimeString(std::lrint(GetPlayTime()), format);
+  return StringUtils::SecondsToTimeString(std::lrint(current), format);
 }
 
-std::string CPlayerGUIInfo::GetCurrentPlayTimeRemaining(TIME_FORMAT format) const
+std::string CPlayerGUIInfo::GetCurrentPlayTimeRemaining(TIME_FORMAT format,
+                                                       bool* notificationQualified) const
 {
-  if (format == TIME_FORMAT_GUESS && GetTotalPlayTime() >= 3600)
+  bool durationQualified = false;
+  bool timeQualified = false;
+  const double total = g_application.GetTotalTime(notificationQualified ? &durationQualified : nullptr);
+  const double current = g_application.GetTime(notificationQualified ? &timeQualified : nullptr);
+  if (notificationQualified)
+    *notificationQualified = durationQualified && timeQualified;
+
+  if (format == TIME_FORMAT_GUESS && std::lrint(total) >= 3600)
     format = TIME_FORMAT_HH_MM_SS;
 
-  int iTimeRemaining = GetPlayTimeRemaining();
+  int iTimeRemaining = std::lrint(total - current);
   if (iTimeRemaining)
     return StringUtils::SecondsToTimeString(iTimeRemaining, format);
 
@@ -279,7 +301,10 @@ std::string CPlayerGUIInfo::GetCurrentPlayTimeRemaining(TIME_FORMAT format) cons
 
 std::string CPlayerGUIInfo::GetDuration(TIME_FORMAT format) const
 {
-  int iTotal = GetTotalPlayTime();
+  bool qualified = false;
+  const int iTotal = std::lrint(g_application.GetTotalTime(&qualified));
+  if (!qualified)
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
   if (iTotal > 0)
   {
     if (format == TIME_FORMAT_GUESS && iTotal >= 3600)
@@ -377,11 +402,23 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
       return true;
     }
     case PLAYER_PROGRESS:
-      value = std::to_string(std::lrintf(g_application.GetPercentage()));
+    {
+      bool qualified = false;
+      value = std::to_string(std::lrintf(g_application.GetPercentage(
+          GUIProcessingObservationScope::IsInformationCandidate() ? &qualified : nullptr)));
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_PROGRESS_CACHE:
-      value = std::to_string(std::lrintf(g_application.GetCachePercentage()));
+    {
+      bool qualified = false;
+      value = std::to_string(std::lrintf(g_application.GetCachePercentage(
+          GUIProcessingObservationScope::IsInformationCandidate() ? &qualified : nullptr)));
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_VOLUME:
       value =
           StringUtils::Format("{:2.1f} dB", CAEUtil::PercentToGain(m_appVolume->GetVolumeRatio()));
@@ -393,14 +430,29 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
       value = StringUtils::Format("{:2.3f} s", m_appPlayer->GetVideoSettings().m_AudioDelay);
       return true;
     case PLAYER_CHAPTER:
-      value = StringUtils::Format("{:02}", m_appPlayer->GetChapter());
+    {
+      bool qualified = false;
+      value = StringUtils::Format("{:02}", m_appPlayer->GetChapter(&qualified));
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_CHAPTERCOUNT:
-      value = StringUtils::Format("{:02}", m_appPlayer->GetChapterCount());
+    {
+      bool qualified = false;
+      value = StringUtils::Format("{:02}", m_appPlayer->GetChapterCount(&qualified));
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_CHAPTERNAME:
-      m_appPlayer->GetChapterName(value);
+    {
+      bool qualified = false;
+      m_appPlayer->GetChapterName(value, -1, &qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_PATH:
     case PLAYER_FILENAME:
     case PLAYER_FILEPATH:
@@ -421,8 +473,20 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
       return true;
     }
     case PLAYER_TIME:
-      value = GetCurrentPlayTime(static_cast<TIME_FORMAT>(info.GetData1()));
+    {
+      bool timeQualified = false;
+      bool durationQualified = true;
+      const bool observe = GUIProcessingObservationScope::IsInformationCandidate();
+      auto format = static_cast<TIME_FORMAT>(info.GetData1());
+      if (format == TIME_FORMAT_GUESS &&
+          std::lrint(g_application.GetTotalTime(observe ? &durationQualified : nullptr)) >= 3600)
+        format = TIME_FORMAT_HH_MM_SS;
+      value = StringUtils::SecondsToTimeString(
+          std::lrint(g_application.GetTime(observe ? &timeQualified : nullptr)), format);
+      if (!timeQualified || !durationQualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_START_TIME:
     {
       const CDateTime time(m_appPlayer->GetStartTime());
@@ -433,12 +497,28 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
       value = GetDuration(static_cast<TIME_FORMAT>(info.GetData1()));
       return true;
     case PLAYER_TIME_REMAINING:
-      value = GetCurrentPlayTimeRemaining(static_cast<TIME_FORMAT>(info.GetData1()));
+    {
+      bool qualified = false;
+      value = GetCurrentPlayTimeRemaining(static_cast<TIME_FORMAT>(info.GetData1()),
+                                          GUIProcessingObservationScope::IsInformationCandidate()
+                                              ? &qualified
+                                              : nullptr);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_FINISH_TIME:
     {
+      const bool observe = GUIProcessingObservationScope::IsInformationCandidate();
+      bool timeQualified = false;
+      bool durationQualified = false;
+      GUIProcessingObservationScope::ObserveNextWallClockSecond();
       CDateTime time(CDateTime::GetCurrentDateTime());
-      int playTimeRemaining = GetPlayTimeRemaining();
+      const int duration = std::lrint(g_application.GetTotalTime(observe ? &durationQualified : nullptr));
+      const int position = std::lrint(g_application.GetTime(observe ? &timeQualified : nullptr));
+      int playTimeRemaining = std::max(0, duration - position);
+      if (!timeQualified || !durationQualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       float speed = m_appPlayer->GetPlaySpeed();
       float tempo = m_appPlayer->GetPlayTempo();
       if (speed == 1.0f)
@@ -450,12 +530,21 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
     case PLAYER_TIME_SPEED:
     {
       float speed = m_appPlayer->GetPlaySpeed();
+      bool qualified = false;
       if (speed != 1.0f)
         value = StringUtils::Format("{} ({}x)",
-                                    GetCurrentPlayTime(static_cast<TIME_FORMAT>(info.GetData1())),
+                                    GetCurrentPlayTime(static_cast<TIME_FORMAT>(info.GetData1()),
+                                                       GUIProcessingObservationScope::IsInformationCandidate()
+                                                           ? &qualified
+                                                           : nullptr),
                                     static_cast<int>(speed));
       else
-        value = GetCurrentPlayTime(TIME_FORMAT_GUESS);
+        value = GetCurrentPlayTime(TIME_FORMAT_GUESS,
+                                   GUIProcessingObservationScope::IsInformationCandidate()
+                                       ? &qualified
+                                       : nullptr);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
     }
     case PLAYER_SEEKTIME:
@@ -763,14 +852,32 @@ bool CPlayerGUIInfo::GetInt(int& value,
       value = static_cast<int>(m_appVolume->GetVolumePercent());
       return true;
     case PLAYER_PROGRESS:
-      value = std::lrintf(g_application.GetPercentage());
+    {
+      bool qualified = false;
+      value = std::lrintf(g_application.GetPercentage(
+          GUIProcessingObservationScope::IsInformationCandidate() ? &qualified : nullptr));
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_PROGRESS_CACHE:
-      value = std::lrintf(g_application.GetCachePercentage());
+    {
+      bool qualified = false;
+      value = std::lrintf(g_application.GetCachePercentage(
+          GUIProcessingObservationScope::IsInformationCandidate() ? &qualified : nullptr));
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_SEEKBAR:
-      value = std::lrintf(GetSeekPercent());
+    {
+      bool qualified = false;
+      value = std::lrintf(GetSeekPercent(
+          GUIProcessingObservationScope::IsInformationCandidate() ? &qualified : nullptr));
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_CACHELEVEL:
     {
       bool qualified = false;
@@ -780,11 +887,21 @@ bool CPlayerGUIInfo::GetInt(int& value,
       return true;
     }
     case PLAYER_CHAPTER:
-      value = m_appPlayer->GetChapter();
+    {
+      bool qualified = false;
+      value = m_appPlayer->GetChapter(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_CHAPTERCOUNT:
-      value = m_appPlayer->GetChapterCount();
+    {
+      bool qualified = false;
+      value = m_appPlayer->GetChapterCount(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_SUBTITLE_DELAY:
       value = m_appPlayer->GetSubtitleDelay();
       return true;
@@ -838,14 +955,23 @@ bool CPlayerGUIInfo::GetBool(bool& value,
       value = m_appPlayer->IsPlaying();
       return true;
     case PLAYER_HAS_AUDIO:
-      value = m_appPlayer->IsPlayingAudio();
-      return true;
     case PLAYER_HAS_VIDEO:
-      value = m_appPlayer->IsPlayingVideo();
+    {
+      bool qualified = false;
+      value = info.GetInfo() == PLAYER_HAS_AUDIO ? m_appPlayer->IsPlayingAudio(&qualified)
+                                                : m_appPlayer->IsPlayingVideo(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_HAS_GAME:
-      value = m_appPlayer->IsPlayingGame();
+    {
+      bool qualified = false;
+      value = m_appPlayer->IsPlayingGame(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_IS_REMOTE:
       value = m_appPlayer->IsRemotePlaying();
       return true;
@@ -853,8 +979,13 @@ bool CPlayerGUIInfo::GetBool(bool& value,
       value = m_appPlayer->IsExternalPlaying();
       return true;
     case PLAYER_IS_LIVE:
-      value = m_appPlayer->IsLiveStream();
+    {
+      bool qualified = false;
+      value = m_appPlayer->IsLiveStream(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_PLAYING:
       value = m_appPlayer->GetPlaySpeed() == 1.0f;
       return true;
@@ -903,14 +1034,29 @@ bool CPlayerGUIInfo::GetBool(bool& value,
       value = m_appPlayer->GetPlaySpeed() == 32;
       return true;
     case PLAYER_CAN_PAUSE:
-      value = m_appPlayer->CanPause();
+    {
+      bool qualified = false;
+      value = m_appPlayer->CanPause(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_CAN_SEEK:
-      value = m_appPlayer->CanSeek();
+    {
+      bool qualified = false;
+      value = m_appPlayer->CanSeek(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_SUPPORTS_TEMPO:
-      value = m_appPlayer->SupportsTempo();
+    {
+      bool qualified = false;
+      value = m_appPlayer->SupportsTempo(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_IS_TEMPO:
       value = (m_appPlayer->GetPlayTempo() != 1.0f && m_appPlayer->GetPlaySpeed() == 1.0f);
       return true;
@@ -978,8 +1124,13 @@ bool CPlayerGUIInfo::GetBool(bool& value,
               CResolutionUtils::HasWhitelist();
       return true;
     case PLAYER_HASDURATION:
-      value = g_application.GetTotalTime() > 0;
+    {
+      bool qualified = false;
+      value = g_application.GetTotalTime(&qualified) > 0;
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_FRAMEADVANCE:
       value = CServiceBroker::GetDataCacheCore().IsFrameAdvance();
       return true;

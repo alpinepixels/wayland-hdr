@@ -8,6 +8,8 @@
 
 #include "ApplicationStackHelper.h"
 
+#include "ApplicationWakeSignal.h"
+#include "AppInboundProtocol.h"
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "ServiceBroker.h"
@@ -38,6 +40,11 @@ using namespace std::chrono_literals;
 
 void CApplicationStackHelper::Clear()
 {
+  const bool changed = !m_stackMap.empty() || !m_stackPaths.empty() ||
+                       !m_originalStackItems.IsEmpty() || !m_oldStackPath.empty() ||
+                       m_stackTotalTime != 0ms || m_currentStackPosition != 0 ||
+                       m_knownStackParts != 0 || m_wasDiscStack || m_partFinished ||
+                       m_seekingParts;
   m_currentStackPosition = 0;
   m_stackTotalTime = 0ms;
   m_knownStackParts = 0;
@@ -48,6 +55,14 @@ void CApplicationStackHelper::Clear()
   m_wasDiscStack = false;
   m_partFinished = false;
   m_seekingParts = false;
+  if (changed)
+    NotifyGuiStateChanged();
+}
+
+void CApplicationStackHelper::NotifyGuiStateChanged() const
+{
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CApplicationStackHelper::OnPlayBackStarted()
@@ -154,6 +169,8 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
   // Remember if this was a disc stack
   m_wasDiscStack = HasDiscParts();
 
+  stackLock.unlock();
+  NotifyGuiStateChanged();
   return true;
 }
 
@@ -180,6 +197,7 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
                                                      bool restart)
 {
   std::unique_lock stackLock(m_critSection);
+  const int previousPosition = m_currentStackPosition;
 
   std::chrono::milliseconds start{0ms};
   bool updated{false};
@@ -234,6 +252,10 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
   options.fullscreen =
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_fullScreenOnMovieStart &&
       !CMediaSettings::GetInstance().DoesMediaStartWindowed();
+  const bool changed = previousPosition != m_currentStackPosition;
+  stackLock.unlock();
+  if (changed)
+    NotifyGuiStateChanged();
 }
 
 bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFile)
@@ -359,6 +381,8 @@ CFileItem& CApplicationStackHelper::SetNextStackPartAsCurrent()
   std::unique_lock stackLock(m_critSection);
 
   ++m_currentStackPosition;
+  stackLock.unlock();
+  NotifyGuiStateChanged();
   return GetCurrentStackPart();
 }
 
@@ -366,7 +390,11 @@ CFileItem& CApplicationStackHelper::SetStackPartAsCurrent(int partNumber)
 {
   std::unique_lock stackLock(m_critSection);
 
+  const bool changed = m_currentStackPosition != partNumber;
   m_currentStackPosition = partNumber;
+  stackLock.unlock();
+  if (changed)
+    NotifyGuiStateChanged();
   return GetCurrentStackPart();
 }
 
@@ -475,7 +503,13 @@ void CApplicationStackHelper::SetStackPartStartTime(const CFileItem& item,
   std::unique_lock stackLock(m_critSection);
 
   if (const auto part{GetStackPartInformation(item)}; part)
+  {
+    const bool changed = part->startTime != startTime;
     part->startTime = startTime;
+    stackLock.unlock();
+    if (changed)
+      NotifyGuiStateChanged();
+  }
 }
 
 void CApplicationStackHelper::SetStackDynPaths(const std::string& newPath) const
@@ -525,6 +559,8 @@ void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
   paths[partNumber] = newPath;
   CStackDirectory::ConstructStackPath(paths, stackedPath);
   SetStackDynPaths(stackedPath);
+  stackLock.unlock();
+  NotifyGuiStateChanged();
 }
 
 std::string CApplicationStackHelper::GetStackDynPath() const
@@ -541,7 +577,11 @@ void CApplicationStackHelper::SetStackTotalTime(const std::chrono::milliseconds 
 {
   std::unique_lock stackLock(m_critSection);
 
+  const bool changed = m_stackTotalTime != totalTime;
   m_stackTotalTime = totalTime;
+  stackLock.unlock();
+  if (changed)
+    NotifyGuiStateChanged();
 }
 
 void CApplicationStackHelper::SetStackPartOffsets(const CFileItem& item,
@@ -553,8 +593,13 @@ void CApplicationStackHelper::SetStackPartOffsets(const CFileItem& item,
   if (const auto it{m_stackMap.find(item.GetPath())}; it != m_stackMap.end())
   {
     auto stackItem{it->second->stackItem};
+    const bool changed = stackItem->GetStartOffset() != startOffset.count() ||
+                         stackItem->GetEndOffset() != endOffset.count();
     stackItem->SetStartOffset(startOffset.count());
     stackItem->SetEndOffset(endOffset.count());
+    stackLock.unlock();
+    if (changed)
+      NotifyGuiStateChanged();
   }
 }
 
@@ -564,6 +609,8 @@ void CApplicationStackHelper::IncreaseKnownStackParts()
 
   m_knownStackParts += 1;
   m_oldStackPath.clear();
+  stackLock.unlock();
+  NotifyGuiStateChanged();
 }
 
 std::shared_ptr<CApplicationStackHelper::StackPartInformation> CApplicationStackHelper::

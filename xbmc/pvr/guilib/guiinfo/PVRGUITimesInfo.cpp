@@ -26,6 +26,7 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <tuple>
 
 using namespace PVR;
 
@@ -242,10 +243,20 @@ void CPVRGUITimesInfo::UpdateTimeshiftProgressData()
   m_iTimeshiftProgressDuration = duration.count();
 }
 
-void CPVRGUITimesInfo::Update()
+bool CPVRGUITimesInfo::Update()
 {
+  const auto snapshot = [this]
+  {
+    std::unique_lock lock(m_critSection);
+    return std::make_tuple(m_playingEpgTag, m_playingChannel, m_iStartTime, m_iDuration,
+                           m_iTimeshiftStartTime, m_iTimeshiftEndTime, m_iTimeshiftPlayTime,
+                           m_iTimeshiftOffset, m_iTimeshiftProgressStartTime,
+                           m_iTimeshiftProgressEndTime, m_iTimeshiftProgressDuration);
+  };
+  const auto before = snapshot();
   UpdatePlayingTag();
   UpdateTimeshiftData();
+  return before != snapshot();
 }
 
 std::string CPVRGUITimesInfo::TimeToTimeString(time_t datetime,

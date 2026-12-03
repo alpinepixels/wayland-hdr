@@ -947,8 +947,6 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_playSpeed = DVD_PLAYSPEED_NORMAL;
   m_streamPlayerSpeed = DVD_PLAYSPEED_NORMAL;
   m_caching = CACHESTATE_DONE;
-  m_HasVideo = false;
-  m_HasAudio = false;
 
   const int tenthsSeconds = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
       CSettings::SETTING_VIDEOPLAYER_QUEUETIMESIZE);
@@ -1289,6 +1287,9 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options
 
   CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=BEGIN", attempt);
   Create();
+  // Thread creation clears the stop flag before the producer can open streams.
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   const bool threadRunningAfterCreate = IsRunning();
   CLog::Log(LOGINFO,
             "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=RETURNED "
@@ -1396,8 +1397,8 @@ bool CVideoPlayer::CloseFile(bool reopen)
     CServiceBroker::GetDataCacheCore().Reset();
     m_processInfo->SetDataCache(&CServiceBroker::GetDataCacheCore());
 
-    m_HasVideo = false;
-    m_HasAudio = false;
+    PublishStreamPresence(m_HasVideo, false);
+    PublishStreamPresence(m_HasAudio, false);
 
     CLog::Log(LOGINFO, "VideoPlayer: finished waiting");
   }
@@ -1407,6 +1408,30 @@ bool CVideoPlayer::CloseFile(bool reopen)
 bool CVideoPlayer::IsPlaying() const
 {
   return !m_bStop;
+}
+
+void CVideoPlayer::StopThread(bool bWait)
+{
+  const bool wasPlaying = IsPlaying();
+  // Publish the stop request before waiting for thread retirement. The base
+  // implementation sets the stop flag even when the caller does not join.
+  CThread::StopThread(false);
+  if (wasPlaying)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+  if (bWait && !IsCurrentThread())
+    Join();
+}
+
+void CVideoPlayer::PublishStreamPresence(std::atomic_bool& presence, bool present)
+{
+  if (presence.exchange(present) != present)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void CVideoPlayer::OnStartup()
@@ -1567,9 +1592,9 @@ void CVideoPlayer::UpdateHasVideoAudio()
   // running player instance without a CloseFile(), so a stale true from the previous
   // item must be cleared here if no stream was opened for the current item
   if (m_CurrentVideo.id < 0)
-    m_HasVideo = false;
+    PublishStreamPresence(m_HasVideo, false);
   if (m_CurrentAudio.id < 0)
-    m_HasAudio = false;
+    PublishStreamPresence(m_HasAudio, false);
 }
 
 void CVideoPlayer::OpenDefaultStreams(bool reset)
@@ -3680,7 +3705,11 @@ void CVideoPlayer::OnExit()
   m_messenger.End();
 
   CFFmpegLog::ClearLogLevel();
-  m_bStop = true;
+  if (!m_bStop.exchange(true))
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 
   bool error = m_error;
   bool close = m_bCloseRequest;
@@ -5220,7 +5249,7 @@ bool CVideoPlayer::OpenAudioStream(CDVDStreamInfo& hint, bool reset)
   else if (reset)
     player->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_RESET), 0);
 
-  m_HasAudio = true;
+  PublishStreamPresence(m_HasAudio, true);
 
   static_cast<IDVDStreamPlayerAudio*>(player)->SendMessage(
       std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_REQUEST_STATE), 1);
@@ -5358,7 +5387,7 @@ bool CVideoPlayer::OpenVideoStream(CDVDStreamInfo& hint, bool reset)
             CDVDMsg::VIDEO_DISPLAY_ADAPTATION_CONTEXT, hint.displayAdaptationContent), 0);
   }
 
-  m_HasVideo = true;
+  PublishStreamPresence(m_HasVideo, true);
 
   static_cast<IDVDStreamPlayerVideo*>(player)->SendMessage(
       std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_REQUEST_STATE), 1);
@@ -6825,8 +6854,6 @@ void CVideoPlayer::UpdatePlayState(double timeout)
                           std::chrono::round<std::chrono::seconds>(chapter.second).count());
   }
 
-  CServiceBroker::GetDataCacheCore().SetChapters(chapters);
-
   if (m_caching > CACHESTATE_DONE && m_caching < CACHESTATE_PLAY)
     state.caching = true;
   else
@@ -6883,11 +6910,13 @@ void CVideoPlayer::UpdatePlayState(double timeout)
       static_cast<int64_t>(state.timeMax),
       playbackTiming.timelineGeneration,
       playbackTiming.playbackStateGeneration,
+      static_cast<float>(state.cache_offset * 100),
   };
 
   if (!m_processInfo->SetPlayTimes(publication))
     return;
 
+  CServiceBroker::GetDataCacheCore().SetChapters(chapters);
   PublishGuiPlayerState(std::move(state));
 }
 

@@ -176,3 +176,32 @@ TEST(TestPlaybackTimePublication, ResetClearsQualifiedGenerationWatermark)
   EXPECT_EQ(stored.timelineGeneration, newSession.timelineGeneration);
   EXPECT_EQ(stored.playbackStateGeneration, newSession.playbackStateGeneration);
 }
+
+TEST(TestPlaybackTimePublication, GuiCacheSnapshotKeepsProgressDurationAndAbsenceCoherent)
+{
+  CDataCacheCore cache;
+  PlaybackTimeSnapshot first;
+  first.current = 10000;
+  first.min = 0;
+  first.max = 20000;
+  first.timelineGeneration = 31;
+  first.playbackStateGeneration = 4;
+  ASSERT_TRUE(cache.SetPlayTimes(first));
+
+  const auto noCache = cache.AcquireGuiCacheProgressSnapshot();
+  EXPECT_FLOAT_EQ(noCache.playbackPercentage, 50.0f);
+  EXPECT_EQ(noCache.playbackDuration, std::chrono::seconds(20));
+  EXPECT_FALSE(noCache.cacheProgress);
+
+  PlaybackTimeSnapshot next = first;
+  next.current = 12000;
+  next.playbackStateGeneration = 5;
+  next.cacheOffsetPercentage = 10.0f;
+  ASSERT_TRUE(cache.SetPlayTimes(next));
+
+  const auto cached = cache.AcquireGuiCacheProgressSnapshot();
+  EXPECT_FLOAT_EQ(cached.playbackPercentage, 60.0f);
+  EXPECT_EQ(cached.playbackDuration, std::chrono::seconds(20));
+  ASSERT_TRUE(cached.cacheProgress);
+  EXPECT_FLOAT_EQ(*cached.cacheProgress, 70.0f);
+}

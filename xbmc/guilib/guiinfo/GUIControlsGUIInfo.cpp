@@ -52,6 +52,18 @@ void CGUIControlsGUIInfo::ResetContainerMovingCache()
   m_containerMoves.clear();
 }
 
+bool CGUIControlsGUIInfo::CanObserveAbsentContainerContent(int contextWindow) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate())
+    return false;
+  const CGUIWindow* window = GUIINFO::GetWindow(contextWindow);
+  if (window && (window->GetID() == WINDOW_DIALOG_MUSIC_INFO ||
+                 window->GetID() == WINDOW_DIALOG_SONG_INFO ||
+                 window->GetID() == WINDOW_DIALOG_VIDEO_INFO))
+    return false;
+  return GUIINFO::GetMediaWindow(contextWindow) == nullptr;
+}
+
 bool CGUIControlsGUIInfo::InitCurrentItem(CFileItem* item)
 {
   return false;

@@ -78,6 +78,9 @@ public:
                const CGUIListItem* item,
                int contextWindow,
                const KODI::GUILIB::GUIINFO::CGUIInfo& info) const override;
+  void UpdateAVInfo(const AudioStreamInfo& audioInfo,
+                    const VideoStreamInfo& videoInfo,
+                    const SubtitleStreamInfo& subtitleInfo) override;
 
 private:
   void ResetProperties();

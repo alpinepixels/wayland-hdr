@@ -25,7 +25,7 @@ public:
   virtual ~CPVRGUITimesInfo() = default;
 
   void Reset();
-  void Update();
+  bool Update();
 
   // GUI info labels
   std::string GetTimeshiftStartTime(TIME_FORMAT format) const;

@@ -40,6 +40,13 @@ bool ResourceTelemetryStore::ObserveGuiSnapshot(
   return true;
 }
 
+std::shared_ptr<const ResourceTelemetrySnapshot> ResourceTelemetryStore::AcquireGuiSnapshot() const
+{
+  std::lock_guard lock{m_mutex};
+  m_guiSnapshotObserved = true;
+  return m_snapshot;
+}
+
 std::shared_ptr<const ResourceTelemetrySnapshot> ResourceTelemetryStore::GetSnapshot() const
 {
   std::lock_guard lock{m_mutex};

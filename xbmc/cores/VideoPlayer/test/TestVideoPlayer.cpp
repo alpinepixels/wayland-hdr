@@ -8,6 +8,8 @@
 
 #include "FileItem.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
+#include "application/Application.h"
 #include "application/ApplicationSettingsHandling.h"
 #include "cores/IPlayerCallback.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
@@ -111,8 +113,8 @@ public:
 
   void SetCurrentVideoId(int id) { m_CurrentVideo.id = id; }
   void SetCurrentAudioId(int id) { m_CurrentAudio.id = id; }
-  void SetHasVideo(bool hasVideo) { m_HasVideo = hasVideo; }
-  void SetHasAudio(bool hasAudio) { m_HasAudio = hasAudio; }
+  void SetHasVideo(bool hasVideo) { PublishStreamPresence(m_HasVideo, hasVideo); }
+  void SetHasAudio(bool hasAudio) { PublishStreamPresence(m_HasAudio, hasAudio); }
   bool GetHasVideo() const { return m_HasVideo; }
   bool GetHasAudio() const { return m_HasAudio; }
   void InvokeUpdateHasVideoAudio() { UpdateHasVideoAudio(); }
@@ -777,4 +779,44 @@ TEST_F(TestVideoPlayer, IsStreamingDemuxerReturnsTrue)
 
   player.SetDemuxer(std::make_unique<CTestDemux>(true));
   EXPECT_TRUE(player.InvokeEvaluateIsStreaming());
+}
+
+TEST_F(TestVideoPlayer, StreamPresencePublishesEffectiveChanges)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  struct ScopedPort
+  {
+    std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+    std::shared_ptr<CAppInboundProtocol> current{std::make_shared<CAppInboundProtocol>(g_application)};
+    ScopedPort() { CServiceBroker::RegisterAppPort(current); }
+    ~ScopedPort()
+    {
+      CServiceBroker::RegisterAppPort(std::move(previous));
+      current->Close();
+    }
+  } port;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  player.SetHasVideo(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  player.SetHasVideo(true);
+  EXPECT_TRUE(player.HasVideo());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  player.SetHasVideo(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  player.SetHasAudio(true);
+  EXPECT_TRUE(player.HasAudio());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  player.SetCurrentVideoId(-1);
+  player.SetCurrentAudioId(0);
+  player.InvokeUpdateHasVideoAudio();
+  EXPECT_FALSE(player.HasVideo());
+  EXPECT_TRUE(player.HasAudio());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  player.InvokeUpdateHasVideoAudio();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
 }

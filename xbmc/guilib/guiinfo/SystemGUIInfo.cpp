@@ -120,7 +120,8 @@ std::optional<long double> ResourceStatValue(const KODI::UTILS::ResourceTelemetr
        StringUtils::EqualsNoCase(metric, "gputemperature") ||
        StringUtils::EqualsNoCase(metric, "gpupower")))
   {
-    const auto currentAuthority = GpuTelemetryStore::GetInstance().GetDeviceAuthority();
+    const auto currentAuthority = GpuTelemetryStore::GetInstance().GetDeviceAuthority(
+        GUIProcessingObservationScope::IsInformationCandidate());
     if (!snapshot.gpuAuthority || !currentAuthority || *snapshot.gpuAuthority != *currentAuthority)
       return std::nullopt;
   }
@@ -218,12 +219,19 @@ std::shared_ptr<const KODI::UTILS::ResourceTelemetrySnapshot>
 CSystemGUIInfo::GetResourceTelemetrySnapshot() const
 {
   using namespace KODI::UTILS;
+  if (GUIProcessingObservationScope::IsInformationCandidate())
+  {
+    return GUIProcessingObservationScope::ResourceSnapshotForTraversal([]
+    {
+      GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::SYSTEM);
+      return ResourceTelemetryStore::GetInstance().AcquireGuiSnapshot();
+    });
+  }
+
   const auto frame = CTimeUtils::GetFrameTime();
   const bool newFrame = !m_resourceSnapshotFrame || *m_resourceSnapshotFrame != frame;
-  // All rows in one observed traversal share the same immutable snapshot and
-  // demand renewal. Unobserved readers retain the original demand behaviour.
-  if (newFrame || !m_resourceSnapshot || !GUIProcessingObservationScope::IsInformationCandidate())
-    GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::SYSTEM);
+  // Unobserved readers retain the existing frame cache and demand behaviour.
+  GpuTelemetrySamplingService::GetInstance().TouchDemand(GpuTelemetryDemandSource::SYSTEM);
   if (newFrame || !m_resourceSnapshot)
   {
     m_resourceSnapshot = ResourceTelemetryStore::GetInstance().GetSnapshot();
@@ -258,13 +266,19 @@ bool CSystemGUIInfo::ObserveResourceInformation(const CGUIInfo& info) const
       StringUtils::EqualsNoCase(metric, "gpumemory") ||
       StringUtils::EqualsNoCase(metric, "gputemperature") ||
       StringUtils::EqualsNoCase(metric, "gpupower");
-  // Current GPU values also depend on the independently changing GPU device
-  // authority (and possibly a legacy temperature command). Do not certify those
-  // until their producer contract is qualified too.
-  const bool snapshotOnly =
-      (resourceStatistic && (ordinaryMetric || (gpuMetric && !IsResourceCurrentLabel(id)))) ||
+  // All current GPU resource reads observe device authority atomically with
+  // the lookup above. Native temperature uses the same publication and age
+  // contract. The legacy command still requires independent GUI servicing.
+  const bool legacyTemperature =
+      IsResourceCurrentLabel(id) && StringUtils::EqualsNoCase(metric, "gputemperature") &&
+      m_gpuInfo && m_gpuInfo->HasCustomTemperatureCommandConfigured();
+  const bool qualified =
+      (resourceStatistic && (ordinaryMetric || (gpuMetric && !legacyTemperature))) ||
       snapshotLabel;
-  if (!snapshotOnly || !ResourceTelemetryStore::GetInstance().ObserveGuiSnapshot(m_resourceSnapshot))
+  // The acquisition already established publication authority. Rechecking the
+  // store here would reject a valid read when a newer publication races this
+  // traversal, even though that publication already owes a GUI wake.
+  if (!qualified || !GUIProcessingObservationScope::HasResourceSnapshotObservation())
     return false;
 
   // The publication wake handles actual changes immediately. Bound availability
@@ -273,6 +287,40 @@ bool CSystemGUIInfo::ObserveResourceInformation(const CGUIInfo& info) const
   GUIProcessingObservationScope::ObserveDeadline(
       std::chrono::steady_clock::now() + GpuTelemetrySamplingService::SAMPLE_INTERVAL);
   return true;
+}
+
+bool CSystemGUIInfo::ObserveDisplayInformation(const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() ||
+      info.GetInfo() != SYSTEM_SCREEN_RESOLUTION)
+    return false;
+
+  // SYSTEM_SCREEN_RESOLUTION reads the active graphics context directly. The
+  // central resolution owner publishes effective changes through GUI_STATE.
+  return CServiceBroker::GetWinSystem() != nullptr;
+}
+
+bool CSystemGUIInfo::ObserveClockInformation(const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate())
+    return false;
+
+  switch (info.GetInfo())
+  {
+    case SYSTEM_TIME:
+      GUIProcessingObservationScope::ObserveNextWallClockSecond();
+      return true;
+    case SYSTEM_DATE:
+      GUIProcessingObservationScope::ObserveNextLocalMidnight();
+      return true;
+    case SYSTEM_UPTIME:
+    case SYSTEM_TOTALUPTIME:
+    case SYSTEM_IDLE_TIME:
+      GUIProcessingObservationScope::ObserveNextWallClockSecond();
+      return true;
+    default:
+      return false;
+  }
 }
 
 std::string CSystemGUIInfo::GetSystemHeatInfo(int info) const
@@ -369,9 +417,12 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
     // SYSTEM_*
     ///////////////////////////////////////////////////////////////////////////////////////////////
     case SYSTEM_TIME:
+    {
+      GUIProcessingObservationScope::ObserveNextWallClockSecond();
       value = CDateTime::GetCurrentDateTime().GetAsLocalizedTime(
           static_cast<TIME_FORMAT>(info.GetData1()));
       return true;
+    }
     case SYSTEM_RESOURCE_CURRENT:
     case SYSTEM_RESOURCE_MINIMUM:
     case SYSTEM_RESOURCE_AVERAGE:
@@ -438,6 +489,7 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
       return true;
     }
     case SYSTEM_DATE:
+      GUIProcessingObservationScope::ObserveNextLocalMidnight();
       if (info.GetData3().empty())
         value = CDateTime::GetCurrentDateTime().GetAsLocalizedDate(true);
       else
@@ -538,9 +590,12 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
     case SYSTEM_OS_VERSION_INFO:
     case SYSTEM_CPUFREQUENCY:
     case SYSTEM_INTERNET_STATE:
+    case SYSTEM_BATTERY_LEVEL:
+      value = g_sysinfo.GetInfo(info.GetInfo());
+      return true;
     case SYSTEM_UPTIME:
     case SYSTEM_TOTALUPTIME:
-    case SYSTEM_BATTERY_LEVEL:
+      GUIProcessingObservationScope::ObserveNextWallClockSecond();
       value = g_sysinfo.GetInfo(info.GetInfo());
       return true;
     case SYSTEM_PRIVACY_POLICY:
@@ -1107,6 +1162,7 @@ bool CSystemGUIInfo::GetBool(bool& value,
           value = appPower->IsIdleShutdownInhibited();
           return true;
         case SYSTEM_IDLE_TIME:
+          GUIProcessingObservationScope::ObserveNextWallClockSecond();
           value = appPower->GlobalIdleTime() >= static_cast<int>(info.GetData1());
           return true;
         default:
@@ -1191,6 +1247,7 @@ bool CSystemGUIInfo::GetBool(bool& value,
     }
     case SYSTEM_TIME:
     {
+      GUIProcessingObservationScope::ObserveNextWallClockMinute();
       int currentTime = CDateTime::GetCurrentDateTime().GetMinuteOfDay();
       int startTime = info.GetData1();
       int stopTime = info.GetData2();

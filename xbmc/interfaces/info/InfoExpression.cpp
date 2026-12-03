@@ -25,7 +25,8 @@ void InfoSingle::Initialize(CGUIInfoManager* infoMgr)
 
 bool InfoSingle::CanObserveInformationDependencies() const
 {
-  return m_infoMgr && m_infoMgr->CanObserveBooleanInformationDependency(m_condition);
+  return !m_listItemDependent && m_infoMgr &&
+         m_infoMgr->CanObserveBooleanInformationDependency(m_condition);
 }
 
 void InfoSingle::Update(int contextWindow, const CGUIListItem* item)

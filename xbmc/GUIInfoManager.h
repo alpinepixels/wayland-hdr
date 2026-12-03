@@ -249,6 +249,7 @@ private:
   int ResolveMultiInfo(int info) const;
   bool IsListItemInfo(int info) const;
 
+  void PublishCurrentItemInformation();
   void SetCurrentSongTag(const MUSIC_INFO::CMusicInfoTag& tag);
   void SetCurrentVideoTag(const CVideoInfoTag& tag);
 

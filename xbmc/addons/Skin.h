@@ -13,6 +13,7 @@
 #include "guilib/GUIIncludes.h" // needed for the GUIInclude member
 #include "windowing/GraphicContext.h" // needed for the RESOLUTION members
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
@@ -84,10 +85,14 @@ public:
 
   bool Deserialize(const TiXmlElement* element) override;
 
-  bool value = false;
+  bool GetValue() const { return m_value.load(); }
+  void SetValue(bool value);
 
 protected:
   bool SerializeSetting(TiXmlElement* element) const override;
+
+private:
+  std::atomic_bool m_value{false};
 };
 
 using CSkinSettingBoolPtr = std::shared_ptr<CSkinSettingBool>;

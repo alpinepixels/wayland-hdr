@@ -26,11 +26,18 @@ struct PlaybackTimeSnapshot
   int64_t max{0};
   uint64_t timelineGeneration{0};
   uint64_t playbackStateGeneration{0};
+  std::optional<float> cacheOffsetPercentage{};
 };
 
 class CDataCacheCore
 {
 public:
+  struct GuiCacheProgressSnapshot
+  {
+    float playbackPercentage{};
+    std::chrono::milliseconds playbackDuration{};
+    std::optional<float> cacheProgress;
+  };
   CDataCacheCore();
   virtual ~CDataCacheCore();
   static CDataCacheCore& GetInstance();
@@ -114,7 +121,7 @@ public:
    * @brief Get the EDL edit list in cache.
    * @return The EDL edits or an empty vector if no edits exist.
    */
-  const std::vector<EDL::Edit>& GetEditList() const;
+  std::vector<EDL::Edit> GetEditList() const;
 
   /*!
    * @brief Set the list of cut markers in cache.
@@ -126,7 +133,7 @@ public:
    * @brief Get the list of cut markers from cache.
    * @return The list of cut markers or an empty vector if no cuts exist.
    */
-  const std::vector<std::chrono::milliseconds>& GetCuts() const;
+  std::vector<std::chrono::milliseconds> GetCuts() const;
 
   /*!
    * @brief Set the list of scene markers in cache.
@@ -138,7 +145,7 @@ public:
    * @brief Get the list of scene markers markers from cache.
    * @return The list of scene markers or an empty vector if no scene exist.
    */
-  const std::vector<std::chrono::milliseconds>& GetSceneMarkers() const;
+  std::vector<std::chrono::milliseconds> GetSceneMarkers() const;
 
   void SetChapters(const std::vector<std::pair<std::string, int64_t>>& chapters);
 
@@ -146,7 +153,7 @@ public:
    * @brief Get the chapter list in cache.
    * @return The list of chapters or an empty vector if no chapters exist.
    */
-  const std::vector<std::pair<std::string, int64_t>>& GetChapters() const;
+  std::vector<std::pair<std::string, int64_t>> GetChapters() const;
 
   /*!
    * \brief Set the list of bookmarks in cache.
@@ -158,7 +165,7 @@ public:
    * \brief Get the list of bookmarks from cache.
    * \return The list of bookmarks or an empty vector if no scene exist.
    */
-  const std::vector<std::chrono::milliseconds>& GetBookmarks() const;
+  std::vector<std::chrono::milliseconds> GetBookmarks() const;
 
   // render info
   void SetRenderClockSync(bool enabled);
@@ -219,14 +226,16 @@ public:
    *
    * This is the time elapsed, in ms, since the start time.
    */
-  int64_t GetPlayTime();
+  int64_t GetPlayTime(bool observeGuiSeconds = false);
 
   /*!
    * \brief Get the current percentage of playback if a playback buffer is available.
    *
    *  If there is no playback buffer, percentage will be 0.
    */
-  float GetPlayPercentage();
+  float GetPlayPercentage(bool observeGuiPercentage = false);
+  std::optional<float> AcquireGuiCacheProgress();
+  GuiCacheProgressSnapshot AcquireGuiCacheProgressSnapshot();
 
   /*!
    * \brief Get the minimum time
@@ -358,6 +367,12 @@ protected:
       */
     const std::vector<std::chrono::milliseconds>& GetBookmarks() const { return m_bookmarks; }
 
+    bool Empty() const
+    {
+      return m_editList.empty() && m_chapters.empty() && m_cuts.empty() &&
+             m_sceneMarkers.empty() && m_bookmarks.empty();
+    }
+
     /*!
       * @brief Reset the content cache to the original values (all empty)
       */
@@ -382,6 +397,8 @@ protected:
     /*!< position for bookmarks */
     std::vector<std::chrono::milliseconds> m_bookmarks;
   } m_contentInfo;
+
+  void NotifyTimelineBoundsChange();
 
   CCriticalSection m_renderSection;
   struct SRenderInfo
@@ -413,5 +430,14 @@ protected:
     int64_t m_timeMin;
     uint64_t m_timelineGeneration{0};
     uint64_t m_playbackStateGeneration{0};
+    std::optional<float> m_cacheOffsetPercentage;
   } m_timeInfo = {};
+
+  // Protected by m_stateSection; consumed only by an effective change of the
+  // observed representation. Ordinary unobserved playback owes no GUI wake.
+  bool m_guiSecondsObserved{false};
+  bool m_guiPercentageObserved{false};
+  bool m_guiCacheProgressObserved{false};
+  bool ConsumeGuiTimingChange(int64_t current, int64_t min, int64_t max,
+                              std::optional<float> cacheOffsetPercentage);
 };

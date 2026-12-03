@@ -8,6 +8,7 @@
 
 #include "guilib/guiinfo/GUIInfoProviders.h"
 
+#include "FileItem.h"
 #include "guilib/GUIProcessingObservation.h"
 #include "guilib/WindowIDs.h"
 
@@ -87,11 +88,39 @@ bool CGUIInfoProviders::InitCurrentItem(CFileItem* item) const
   return bReturn;
 }
 
+bool CGUIInfoProviders::HasOnlyKnownProviders() const
+{
+  return std::ranges::all_of(m_providers, [&](const auto* p)
+  {
+    return p == &m_guiControlsGUIInfo || p == &m_videoGUIInfo || p == &m_musicGUIInfo ||
+           p == &m_picturesGUIInfo || p == &m_playerGUIInfo || p == &m_libraryGUIInfo ||
+           p == &m_addonsGUIInfo || p == &m_weatherGUIInfo || p == &m_gamesGUIInfo ||
+           p == &m_systemGUIInfo || p == &m_visualisationGUIInfo || p == &m_skinGUIInfo ||
+           typeid(*p) == typeid(PVR::CPVRGUIInfo);
+  });
+}
+
+bool CGUIInfoProviders::HasPvrProvider() const
+{
+  return std::ranges::any_of(m_providers, [](const auto* provider)
+  { return typeid(*provider) == typeid(PVR::CPVRGUIInfo); });
+}
+
+bool CGUIInfoProviders::IsObservableCurrentItem(const CFileItem* item) const
+{
+  // The ordinary current item is published by CGUIInfoManager. Shared PVR tags and
+  // external providers may change independently of those publication boundaries.
+  return item && !item->HasPVRChannelGroupMemberInfoTag() && !item->IsPVRChannel() &&
+         !item->IsPVRRecording() && !item->IsEPG() && !item->IsPVRTimer() &&
+         HasOnlyKnownProviders();
+}
+
 bool CGUIInfoProviders::GetLabel(std::string& value,
                                  const CFileItem* item,
                                  int contextWindow,
                                  const CGUIInfo& info,
-                                 std::string* fallback) const
+                                 std::string* fallback,
+                                 bool currentItemQuery) const
 {
   const auto unknown = [&]()
   {
@@ -102,18 +131,43 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
           {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
            static_cast<uint64_t>(info.GetInfo())});
   };
+  const bool currentVideoMetadata =
+      (info.GetInfo() == VIDEOPLAYER_TITLE || info.GetInfo() == VIDEOPLAYER_YEAR) &&
+      currentItemQuery && !info.GetData1() && IsObservableCurrentItem(item);
   for (const auto& provider : m_providers)
   {
     if (provider->GetLabel(value, item, contextWindow, info, fallback))
     {
       const auto id = info.GetInfo();
+      const bool pvrClockLabel = typeid(*provider) == typeid(PVR::CPVRGUIInfo) &&
+          HasOnlyKnownProviders() &&
+          (id == PVR_EPG_EVENT_ELAPSED_TIME || id == PVR_EPG_EVENT_REMAINING_TIME ||
+           id == PVR_EPG_EVENT_FINISH_TIME);
+      if (pvrClockLabel)
+        GUIProcessingObservationScope::ObserveNextWallClockSecond();
       const bool qualified =
           (provider == &m_guiControlsGUIInfo && id == WINDOW_PROPERTY &&
            ((info.GetData1() && info.GetData1() != WINDOW_INVALID) ||
             (!info.GetData1() && contextWindow != 0 && contextWindow != WINDOW_INVALID))) ||
-          (provider == &m_playerGUIInfo && (id == PLAYER_SEEKNUMERIC || id == PLAYER_CACHELEVEL)) ||
+          (provider == &m_playerGUIInfo &&
+           (id == PLAYER_SEEKNUMERIC || id == PLAYER_CACHELEVEL || id == PLAYER_SEEKOFFSET ||
+            id == PLAYER_SEEKSTEPSIZE || id == PLAYER_SEEKSTEPVALUE || id == PLAYER_PLAYSPEED ||
+            id == PLAYER_CHAPTERCOUNT || id == PLAYER_CHAPTER || id == PLAYER_CHAPTERNAME ||
+            ((id == PLAYER_TIME || id == PLAYER_PROGRESS || id == PLAYER_PROGRESS_CACHE ||
+              id == PLAYER_FINISH_TIME) && HasOnlyKnownProviders()) ||
+            ((id == PLAYER_TIME_REMAINING || id == PLAYER_TIME_SPEED) &&
+             HasOnlyKnownProviders()) ||
+            (id == PLAYER_DURATION && HasOnlyKnownProviders()) ||
+            id == PLAYER_EDITLIST || id == PLAYER_CUTS || id == PLAYER_SCENE_MARKERS ||
+            id == PLAYER_CHAPTERS || id == PLAYER_BOOKMARKS ||
+            (id == PLAYER_ITEM_ART && currentItemQuery && IsObservableCurrentItem(item)))) ||
+          (provider == &m_videoGUIInfo && currentVideoMetadata) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
-          (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo));
+          (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo)) ||
+          (pvrClockLabel) ||
+          (provider == &m_systemGUIInfo &&
+           (m_systemGUIInfo.ObserveClockInformation(info) ||
+            m_systemGUIInfo.ObserveDisplayInformation(info)));
       if (!qualified)
         unknown();
       return true;
@@ -123,7 +177,11 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
   {
     if (provider->GetFallbackLabel(value, item, contextWindow, info, fallback))
     {
-      unknown();
+      // A nonempty item label is published metadata. Deriving a title from
+      // a path can consult network directories, settings and localization.
+      if (!(provider == &m_videoGUIInfo && currentVideoMetadata &&
+            info.GetInfo() == VIDEOPLAYER_TITLE && !item->GetLabel().empty()))
+        unknown();
       return true;
     }
   }
@@ -133,15 +191,10 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
   const bool knownEmptyInput =
       (info.GetInfo() == PVR_CHANNEL_NUMBER_INPUT || info.GetInfo() == PLAYER_SEEKNUMERIC) &&
       value.empty() &&
-      std::ranges::all_of(m_providers, [&](const auto* p)
-      {
-        return p == &m_guiControlsGUIInfo || p == &m_videoGUIInfo || p == &m_musicGUIInfo ||
-               p == &m_picturesGUIInfo || p == &m_playerGUIInfo || p == &m_libraryGUIInfo ||
-               p == &m_addonsGUIInfo || p == &m_weatherGUIInfo || p == &m_gamesGUIInfo ||
-               p == &m_systemGUIInfo || p == &m_visualisationGUIInfo || p == &m_skinGUIInfo ||
-               typeid(*p) == typeid(PVR::CPVRGUIInfo);
-      });
-  if (!knownEmptyInput)
+      HasOnlyKnownProviders();
+  const bool absentPvrFinishTime = info.GetInfo() == PVR_EPG_EVENT_FINISH_TIME &&
+                                   value.empty() && HasOnlyKnownProviders() && !HasPvrProvider();
+  if (!knownEmptyInput && !absentPvrFinishTime && !(currentVideoMetadata && value.empty()))
     unknown();
   return false;
 }
@@ -164,13 +217,35 @@ bool CGUIInfoProviders::GetInt(int& value,
   {
     if (provider->GetInt(value, item, contextWindow, info))
     {
-      if (!(provider == &m_playerGUIInfo && info.GetInfo() == PLAYER_CACHELEVEL) &&
-          !(provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)))
+      const bool pvrProgressLabel = typeid(*provider) == typeid(PVR::CPVRGUIInfo) &&
+          info.GetInfo() == PVR_EPG_EVENT_PROGRESS && HasOnlyKnownProviders();
+      if (pvrProgressLabel)
+        GUIProcessingObservationScope::ObserveNextWallClockSecond();
+      if (!(provider == &m_playerGUIInfo &&
+            (info.GetInfo() == PLAYER_CACHELEVEL || info.GetInfo() == PLAYER_CHAPTERCOUNT ||
+             info.GetInfo() == PLAYER_CHAPTER ||
+             (info.GetInfo() == PLAYER_VOLUME && HasOnlyKnownProviders()) ||
+             (info.GetInfo() == PLAYER_SEEKBAR && HasOnlyKnownProviders()) ||
+             ((info.GetInfo() == PLAYER_PROGRESS || info.GetInfo() == PLAYER_PROGRESS_CACHE) &&
+              HasOnlyKnownProviders()))) &&
+          !pvrProgressLabel &&
+          !(provider == &m_systemGUIInfo &&
+            (m_systemGUIInfo.ObserveResourceInformation(info) ||
+             m_systemGUIInfo.ObserveClockInformation(info))))
         unknown();
       return true;
     }
   }
-  unknown();
+  // Ordinary playback has no PVR producer for these PVR-only integers. Keep
+  // their existing zero/unanswered result authoritative only when every
+  // registered provider is known and no PVR provider is installed.
+  const auto id = info.GetInfo();
+  const bool absentPvrInteger = !HasPvrProvider() &&
+      (id == PVR_EPG_EVENT_PROGRESS || id == PVR_TIMESHIFT_SEEKBAR);
+  if (!HasOnlyKnownProviders() ||
+      !(IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
+        info.GetInfo() == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE || absentPvrInteger))
+    unknown();
   return false;
 }
 
@@ -178,7 +253,8 @@ bool CGUIInfoProviders::GetBool(bool& value,
                                 const CGUIListItem* item,
                                 int contextWindow,
                                 const CGUIInfo& info,
-                                bool managerOwnsUnansweredQuery) const
+                                bool managerOwnsUnansweredQuery,
+                                bool currentItemQuery) const
 {
   const auto unknown = [&]()
   {
@@ -189,6 +265,11 @@ bool CGUIInfoProviders::GetBool(bool& value,
           {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(contextWindow),
            static_cast<uint64_t>(info.GetInfo())});
   };
+  const bool currentItemMetadata =
+      currentItemQuery &&
+      (info.GetInfo() == VIDEOPLAYER_CONTENT || info.GetInfo() == VIDEOPLAYER_HAS_EPG ||
+       info.GetInfo() == MUSICPLAYER_CONTENT) &&
+      item && item->IsFileItem() && IsObservableCurrentItem(static_cast<const CFileItem*>(item));
   for (const auto& provider : m_providers)
   {
     if (provider->GetBool(value, item, contextWindow, info))
@@ -198,17 +279,55 @@ bool CGUIInfoProviders::GetBool(bool& value,
           (provider == &m_playerGUIInfo &&
            (id == PLAYER_SHOWINFO || id == PLAYER_SHOWTIME || id == PLAYER_HASPERFORMEDSEEK ||
             id == PLAYER_SEEKING || id == PLAYER_PAUSED || id == PLAYER_CACHING ||
-            id == PLAYER_FORWARDING || id == PLAYER_REWINDING)) ||
+            id == PLAYER_FORWARDING || id == PLAYER_REWINDING || id == PLAYER_PLAYING ||
+            id == PLAYER_IS_TEMPO || id == PLAYER_CAN_SEEK || id == PLAYER_CAN_PAUSE ||
+            id == PLAYER_SUPPORTS_TEMPO || id == PLAYER_HAS_GAME || id == PLAYER_IS_LIVE ||
+            (id == PLAYER_MUTED && HasOnlyKnownProviders()) ||
+            ((id == PLAYER_HAS_AUDIO || id == PLAYER_HAS_VIDEO || id == PLAYER_HASDURATION) &&
+             HasOnlyKnownProviders()) ||
+            id == PLAYER_HAS_SCENE_MARKERS || id == PLAYER_HAS_BOOKMARKS ||
+            (id >= static_cast<int>(PLAYER_REWINDING_2x) &&
+             id <= static_cast<int>(PLAYER_REWINDING_32x)) ||
+            (id >= static_cast<int>(PLAYER_FORWARDING_2x) &&
+             id <= static_cast<int>(PLAYER_FORWARDING_32x)))) ||
           (provider == &m_systemGUIInfo &&
            (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE ||
-            m_systemGUIInfo.ObserveResourceInformation(info))) ||
+            m_systemGUIInfo.ObserveResourceInformation(info) ||
+            m_systemGUIInfo.ObserveDisplayInformation(info) ||
+            m_systemGUIInfo.ObserveClockInformation(info))) ||
+          (currentItemMetadata && provider == &m_videoGUIInfo && id == VIDEOPLAYER_CONTENT) ||
+          (currentItemMetadata && provider == &m_musicGUIInfo && id == MUSICPLAYER_CONTENT) ||
           (provider == &m_guiControlsGUIInfo &&
-           (id == WINDOW_IS_ACTIVE || id == WINDOW_IS_VISIBLE) && info.GetData1() &&
-           info.GetData1() != WINDOW_INVALID);
+           (((id == WINDOW_IS_ACTIVE || id == WINDOW_IS_VISIBLE) && info.GetData1() &&
+             info.GetData1() != WINDOW_INVALID) ||
+            (id == WINDOW_IS_VISIBLE && !info.GetData1() && !info.GetData3().empty() &&
+             HasOnlyKnownProviders()))) ||
+          (provider == &m_guiControlsGUIInfo && id == CONTAINER_CONTENT &&
+           HasOnlyKnownProviders() && m_guiControlsGUIInfo.CanObserveAbsentContainerContent(contextWindow)) ||
+          (provider == &m_skinGUIInfo && id == SKIN_BOOL && HasOnlyKnownProviders()) ||
+          (typeid(*provider) == typeid(PVR::CPVRGUIInfo) &&
+           (IsPublishedPvrPlaybackCondition(id) || id == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE) &&
+           HasOnlyKnownProviders());
       if (!qualified)
         unknown();
       return true;
     }
+  }
+  // Content providers intentionally decline nonmatching queries. Once all known providers
+  // have declined an ordinary current-item content/EPG query, false is authoritative.
+  // Do not turn an external or live PVR provider's unanswered query into a qualified negative.
+  const auto id = info.GetInfo();
+  const bool absentPvrCondition = HasOnlyKnownProviders() && !HasPvrProvider() &&
+      (IsPublishedPvrPlaybackCondition(id) || id == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE);
+  // A non-PVR current item cannot have channel preview state. Actual PVR
+  // channel preview still depends on AV validity and navigator publication.
+  const bool absentChannelPreview = id == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE &&
+      currentItemQuery && item && item->IsFileItem() &&
+      IsObservableCurrentItem(static_cast<const CFileItem*>(item));
+  if (currentItemMetadata || absentPvrCondition || absentChannelPreview)
+  {
+    value = false;
+    return true;
   }
   if (!managerOwnsUnansweredQuery)
     unknown();

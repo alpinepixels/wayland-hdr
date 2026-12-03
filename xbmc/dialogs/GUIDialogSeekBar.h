@@ -17,7 +17,11 @@ public:
   ~CGUIDialogSeekBar(void) override;
   bool OnMessage(CGUIMessage& message) override;
   void FrameMove() override;
+  void DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions) override;
+  bool NeedsFrameMoveDuringDeferredProcessing() const override;
+  bool HasCompleteDeferredProcessingObservation() const override;
 private:
+  void UpdateProgressControls();
   int GetProgress() const;
   int GetEpgEventProgress() const;
   int GetTimeshiftProgress() const;

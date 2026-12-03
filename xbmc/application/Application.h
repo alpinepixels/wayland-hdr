@@ -228,17 +228,17 @@ public:
 
    Beware that this method returns fractional seconds whereas IPlayer::GetTotalTime() returns milliseconds.
    */
-  double GetTotalTime() const;
+  double GetTotalTime(bool* notificationQualified = nullptr) const;
   /*!
    \brief Returns the current time in fractional seconds of the currently playing media
 
    Beware that this method returns fractional seconds whereas IPlayer::GetTime() returns milliseconds.
    */
-  double GetTime() const;
-  float GetPercentage() const;
+  double GetTime(bool* notificationQualified = nullptr) const;
+  float GetPercentage(bool* notificationQualified = nullptr) const;
 
   // Get the percentage of data currently cached/buffered (aq/vq + FileCache) from the input stream if applicable.
-  float GetCachePercentage() const;
+  float GetCachePercentage(bool* notificationQualified = nullptr) const;
 
   void SeekPercentage(float percent);
   void SeekTime(double dTime = 0.0);

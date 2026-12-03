@@ -8,12 +8,26 @@
 
 #include "GpuTelemetryStore.h"
 
+#include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "utils/log.h"
 
 #include <limits>
+#include <utility>
 
 namespace KODI::UTILS
 {
+namespace
+{
+void NotifyObservedAuthority(bool observed)
+{
+  if (observed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+} // namespace
 
 GpuTelemetryStore& GpuTelemetryStore::GetInstance()
 {
@@ -26,7 +40,7 @@ std::optional<GpuTelemetryDeviceAuthority> GpuTelemetryStore::PublishDeviceAutho
     uint64_t ownerIdentity,
     uint64_t executionGeneration)
 {
-  std::lock_guard lock{m_mutex};
+  std::unique_lock lock{m_mutex};
   if (!context.IsValid() || ownerIdentity == 0 || executionGeneration == 0)
     return std::nullopt;
 
@@ -40,7 +54,11 @@ std::optional<GpuTelemetryDeviceAuthority> GpuTelemetryStore::PublishDeviceAutho
   if (m_nextPublicationGeneration == std::numeric_limits<uint64_t>::max())
   {
     m_snapshot.reset();
+    const bool changed = m_authority.has_value();
     m_authority.reset();
+    const bool observed = changed && std::exchange(m_guiAuthorityObserved, false);
+    lock.unlock();
+    NotifyObservedAuthority(observed);
     return std::nullopt;
   }
 
@@ -53,7 +71,11 @@ std::optional<GpuTelemetryDeviceAuthority> GpuTelemetryStore::PublishDeviceAutho
             "authorityGeneration={}",
             context.physicalDevice.value, ownerIdentity, executionGeneration,
             m_nextPublicationGeneration);
-  return m_authority;
+  const auto authority = m_authority;
+  const bool observed = std::exchange(m_guiAuthorityObserved, false);
+  lock.unlock();
+  NotifyObservedAuthority(observed);
+  return authority;
 }
 
 bool GpuTelemetryStore::WithdrawDeviceAuthority(
@@ -61,7 +83,7 @@ bool GpuTelemetryStore::WithdrawDeviceAuthority(
     uint64_t ownerIdentity,
     uint64_t executionGeneration)
 {
-  std::lock_guard lock{m_mutex};
+  std::unique_lock lock{m_mutex};
   if (!m_authority || m_authority->executionContext != context ||
       m_authority->ownerIdentity != ownerIdentity ||
       m_authority->executionGeneration != executionGeneration)
@@ -74,12 +96,17 @@ bool GpuTelemetryStore::WithdrawDeviceAuthority(
   CLog::Log(LOGDEBUG,
             "GPU telemetry authority withdrawn physicalIdentity={} owner={} executionGeneration={}",
             context.physicalDevice.value, ownerIdentity, executionGeneration);
+  const bool observed = std::exchange(m_guiAuthorityObserved, false);
+  lock.unlock();
+  NotifyObservedAuthority(observed);
   return true;
 }
 
-std::optional<GpuTelemetryDeviceAuthority> GpuTelemetryStore::GetDeviceAuthority() const
+std::optional<GpuTelemetryDeviceAuthority> GpuTelemetryStore::GetDeviceAuthority(bool observeGui) const
 {
   std::lock_guard lock{m_mutex};
+  if (observeGui)
+    m_guiAuthorityObserved = true;
   return m_authority;
 }
 

@@ -71,6 +71,8 @@ private:
   static const int analogSeekDelay = 500;
 
   void SetSeekSize(double seekSize);
+  void PublishSeekSize(double seekSize);
+  void SetSeekStepValue(int value);
   void SetRequireSeek(bool required);
   void SetPausedForwardScrubActive(bool active);
   void ClearTimeCode();

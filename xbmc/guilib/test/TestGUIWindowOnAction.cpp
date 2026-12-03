@@ -7,15 +7,20 @@
  */
 
 #include "ServiceBroker.h"
+#include "addons/Skin.h"
 #include "GUILargeTextureManager.h"
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
+#include "application/ApplicationStackHelper.h"
+#include "ServiceManager.h"
+#include "addons/AddonManager.h"
 #include "commons/ilog.h"
 #include "dialogs/GUIDialogPlayerProcessInfo.h"
 #include "dialogs/GUIDialogBusyNoCancel.h"
+#include "dialogs/GUIDialogSeekBar.h"
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "guilib/GUIComponent.h"
@@ -29,6 +34,9 @@
 #include "guilib/guiinfo/GUIInfoProvider.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "pvr/guilib/guiinfo/PVRGUIInfo.h"
+#include "pvr/addons/PVRClient.h"
+#include "peripherals/Peripherals.h"
 #include "guilib/GUITexture.h"
 #include "guilib/Texture.h"
 #include "guilib/IDirtyRegionSolver.h"
@@ -36,8 +44,11 @@
 #include "GUIInfoManager.h"
 #include "guilib/GUIWindow.h"
 #include "guilib/WindowIDs.h"
+#include "games/controllers/ControllerManager.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
+#include "input/InputManager.h"
+#include "interfaces/AnnouncementManager.h"
 #include "jobs/JobManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
@@ -45,14 +56,22 @@
 #include "settings/dialogs/GUIDialogSettingsBase.h"
 #include "cores/DataCacheCore.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
+#include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "input/mouse/MouseStat.h"
 #include "settings/SettingsComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "resources/ResourcesComponent.h"
 #include "threads/Thread.h"
+#include "video/windows/GUIWindowFullScreen.h"
 #include "windowing/WinSystem.h"
 #include "utils/Variant.h"
+#include "utils/TimeFormat.h"
+#include "utils/GpuTelemetryStore.h"
+#include "utils/ResourceTelemetry.h"
+#include "video/VideoInfoTag.h"
 #include "windows/GUIMediaWindow.h"
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -3083,12 +3102,20 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
       }
     }
   } cleanup{manager};
-  auto* dialog = new CGUIDialog(WINDOW_DIALOG_SEEK_BAR, "", DialogModalityType::MODELESS);
+  class COpaqueDialog : public CGUIDialog
+  {
+  public:
+    COpaqueDialog() : CGUIDialog(WINDOW_DIALOG_SEEK_BAR, "", DialogModalityType::MODELESS) {}
+  };
+  auto* dialog = new COpaqueDialog;
   ASSERT_TRUE(manager.Add(dialog));
   auto expression = info.Register("Window.IsActive(SeekBar)", WINDOW_ID);
   ASSERT_TRUE(expression);
   auto visibility = info.Register("Window.IsVisible(SeekBar)", WINDOW_ID);
   ASSERT_TRUE(visibility);
+  auto namedVisibility = info.Register("Window.IsVisible(test-visibility.xml)", WINDOW_ID);
+  ASSERT_TRUE(namedVisibility);
+  dialog->SetProperty("xmlfile", "test-visibility.xml");
   const auto checkVisibility = [&](bool expected)
   {
     info.ResetCache();
@@ -3115,11 +3142,38 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   EXPECT_GT(work.SnapshotGuiWork(), beforeRegister);
   check(true, false);
   checkVisibility(true);
+  const auto checkNamed = [&](bool expected)
+  {
+    info.ResetCache();
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_EQ(namedVisibility->Get(WINDOW_ID), expected);
+      EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+    }
+  };
+  checkNamed(true);
+  const auto beforeRename = work.SnapshotGuiWork();
+  dialog->SetProperty("xmlfile", "test-other.xml");
+  EXPECT_GT(work.SnapshotGuiWork(), beforeRename);
+  checkNamed(false);
+  dialog->SetProperty("xmlfile", "test-visibility.xml");
+  checkNamed(true);
   const auto afterRegister = work.SnapshotGuiWork();
   manager.RegisterDialog(dialog);
   EXPECT_EQ(work.SnapshotGuiWork(), afterRegister);
   manager.RemoveDialog(WINDOW_DIALOG_SEEK_BAR);
   EXPECT_GT(work.SnapshotGuiWork(), afterRegister);
+  check(false, true);
+  checkVisibility(false);
+  checkNamed(false);
+  manager.Remove(WINDOW_DIALOG_SEEK_BAR);
+  auto* ordinary = new CGUIDialog(WINDOW_DIALOG_SEEK_BAR, "", DialogModalityType::MODELESS);
+  ASSERT_TRUE(manager.Add(ordinary));
+  manager.RegisterDialog(ordinary);
+  check(true, true);
+  checkVisibility(true);
+  manager.RemoveDialog(WINDOW_DIALOG_SEEK_BAR);
   check(false, true);
   checkVisibility(false);
   // Exercise the real history producer through ordinary window navigation,
@@ -3145,6 +3199,48 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
   EXPECT_GT(work.SnapshotGuiWork(), afterHistory);
   check(false, true);
+}
+
+TEST(TestGUIProcessingObservation, DialogCloseActivityPublishesEffectiveTransitions)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  class CActivityDialog : public CGUIDialog
+  {
+  public:
+    CActivityDialog() : CGUIDialog(5495, "") { m_active = true; }
+    bool HasAnimation(ANIMATION_TYPE type) override { return type == ANIM_TYPE_WINDOW_CLOSE; }
+    void QueueAnimation(ANIMATION_TYPE) override {}
+    using CGUIWindow::SetWindowClosing;
+    using CGUIWindow::SetWindowAnimationsEnabled;
+  } dialog;
+  auto& work = port.current->WorkAvailable();
+  const auto initial = work.SnapshotGuiWork();
+  dialog.Close(false, 0, false);
+  EXPECT_TRUE(dialog.IsAnimating(ANIM_TYPE_WINDOW_CLOSE));
+  const auto closing = work.SnapshotGuiWork();
+  EXPECT_GT(closing, initial);
+  dialog.Close(false, 0, false);
+  EXPECT_EQ(work.SnapshotGuiWork(), closing);
+  dialog.DisableAnimations();
+  EXPECT_FALSE(dialog.IsAnimating(ANIM_TYPE_WINDOW_CLOSE));
+  const auto disabled = work.SnapshotGuiWork();
+  EXPECT_GT(disabled, closing);
+  dialog.DisableAnimations();
+  EXPECT_EQ(work.SnapshotGuiWork(), disabled);
+  dialog.SetWindowAnimationsEnabled(true);
+  EXPECT_TRUE(dialog.IsAnimating(ANIM_TYPE_WINDOW_CLOSE));
+  const auto enabled = work.SnapshotGuiWork();
+  EXPECT_GT(enabled, disabled);
+  dialog.SetWindowClosing(false);
+  EXPECT_FALSE(dialog.IsAnimating(ANIM_TYPE_WINDOW_CLOSE));
+  const auto reopened = work.SnapshotGuiWork();
+  EXPECT_GT(reopened, enabled);
+  dialog.SetWindowClosing(false);
+  dialog.DisableAnimations();
+  EXPECT_EQ(work.SnapshotGuiWork(), reopened);
 }
 
 TEST(TestGUIProcessingObservation, ExplicitWindowPropertyComparisonTracksProducerChanges)
@@ -3260,6 +3356,437 @@ TEST(TestGUIProcessingObservation, PlayerStateNotificationsTrackActualTransition
   EXPECT_TRUE(qualified);
 }
 
+TEST(TestGUIProcessingObservation, PlaybackRateAndSeekLabelsPublishEffectiveChanges)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CScopedImageWakePort port;
+  CDataCacheCore cache;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  cache.SetSpeed(1.1f, 1.0f);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetSpeed(1.1f, 1.0f);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.Reset();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  CSeekHandler seek;
+  seek.ClearSeekStepValue();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  seek.SeekSeconds(1, 10);
+  EXPECT_EQ(seek.GetSeekStepValue(), 10);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  seek.ClearSeekStepValue();
+  EXPECT_EQ(seek.GetSeekStepValue(), 0);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  seek.ClearSeekStepValue();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  CGUIInfoManager info;
+  auto expression = info.Register("!Player.Playing+!Player.IsTempo+!Player.Forwarding2x+"
+                                  "!Player.Rewinding2x", WINDOW_ID);
+  ASSERT_TRUE(expression);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(expression->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  for (int id : {PLAYER_SEEKOFFSET, PLAYER_SEEKSTEPSIZE, PLAYER_SEEKSTEPVALUE, PLAYER_PLAYSPEED})
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    (void)info.GetLabel(id, WINDOW_ID);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete) << id;
+  }
+}
+
+TEST(TestGUIProcessingObservation, SeekLabelExpressionsRetainProviderAndDeadlineAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CGUIInfoManager info;
+  for (const auto* label : {"Player.SeekOffset", "Player.SeekOffset(hh:mm:ss)",
+                           "Player.SeekStepSize", "Player.SeekStepValue"})
+  {
+    const std::string text = std::string{"String.IsEmpty("} + label + ")";
+    auto empty = info.Register(text, WINDOW_ID);
+    auto notEmpty = info.Register("!" + text, WINDOW_ID);
+    ASSERT_TRUE(empty);
+    ASSERT_TRUE(notEmpty);
+    const bool expected = info.GetImage(info.TranslateString(label), WINDOW_ID).empty();
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_EQ(empty->Get(WINDOW_ID), expected) << label;
+      EXPECT_EQ(notEmpty->Get(WINDOW_ID), !expected) << label;
+      EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete) << label;
+    }
+  }
+
+  // An independently timed operand must still contribute its deadline when needed.
+  auto& cache = CServiceBroker::GetDataCacheCore();
+  struct ResetCacheOnExit
+  {
+    CDataCacheCore& cache;
+    ~ResetCacheOnExit() { cache.Reset(); }
+  } cleanup{cache};
+  cache.SeekFinished(1000);
+  info.ResetCache();
+  auto recent = info.Register("!String.IsEmpty(Player.SeekOffset)+Player.HasPerformedSeek(3)",
+                              WINDOW_ID);
+  ASSERT_TRUE(recent);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(recent->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+    EXPECT_EQ(scope.GetObservation().earliestDeadline, cache.RecentSeekDeadline(3));
+    EXPECT_TRUE(scope.GetObservation().earliestDeadline);
+  }
+  cache.Reset();
+  info.ResetCache();
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(recent->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+    EXPECT_FALSE(scope.GetObservation().earliestDeadline);
+  }
+}
+
+TEST(TestGUIProcessingObservation, CurrentItemMetadataPublishesPositiveAndNegativeAnswers)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CScopedImageWakePort port;
+  CGUIInfoManager info;
+  auto episode = info.Register("VideoPlayer.Content(episodes)", WINDOW_ID);
+  auto live = info.Register("VideoPlayer.Content(livetv)", WINDOW_ID);
+  auto epg = info.Register("VideoPlayer.HasEPG", WINDOW_ID);
+  auto art = info.Register("String.IsEmpty(Player.Art(clearlogo))", WINDOW_ID);
+  auto artNegated = info.Register("!String.IsEmpty(Player.Art(clearlogo))", WINDOW_ID);
+  ASSERT_TRUE(episode && live && epg && art && artNegated);
+  const auto check = [&](bool hasEpisode, bool hasArt)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(episode->Get(WINDOW_ID), hasEpisode);
+    EXPECT_FALSE(live->Get(WINDOW_ID));
+    EXPECT_FALSE(epg->Get(WINDOW_ID));
+    EXPECT_EQ(art->Get(WINDOW_ID), !hasArt);
+    EXPECT_EQ(artNegated->Get(WINDOW_ID), hasArt);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  };
+  check(false, false);
+  check(false, false);
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  CFileItem item;
+  item.SetMimeType("video/x-matroska");
+  item.GetVideoInfoTag()->m_type = MediaTypeEpisode;
+  item.SetArt("clearlogo", "episode-logo.png");
+  info.UpdateCurrentItem(item);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  check(true, true); // Publication invalidates the previously cached negative answers.
+  check(true, true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation); // Reads do not manufacture producer work.
+  item.GetVideoInfoTag()->m_type = MediaTypeMovie;
+  item.SetArt("clearlogo", "");
+  info.UpdateCurrentItem(item);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false, false);
+  generation = work.SnapshotGuiWork();
+  info.ResetCurrentItem();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false, false);
+
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int, const CGUIInfo&,
+                  std::string*) const override { return false; }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  info.ResetCache();
+  for (const auto& expression : {episode, live, epg, art})
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    (void)expression->Get(WINDOW_ID);
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+  providers.UnregisterProvider(&foreign);
+  info.ResetCache();
+  check(false, false);
+}
+
+TEST(TestGUIProcessingObservation, CapabilityAndChapterCountUseImmediateStatePublication)
+{
+  using Change = SPlayerState::GuiCacheChange;
+  const SPlayerState initial;
+  auto state = initial;
+  state.canseek = true;
+  EXPECT_EQ(initial.ClassifyGuiCacheChange(state), Change::IMMEDIATE);
+  EXPECT_EQ(state.ClassifyGuiCacheChange(initial), Change::IMMEDIATE);
+  state = initial;
+  state.canpause = true;
+  EXPECT_EQ(initial.ClassifyGuiCacheChange(state), Change::IMMEDIATE);
+  state = initial;
+  state.cantempo = true;
+  EXPECT_EQ(initial.ClassifyGuiCacheChange(state), Change::IMMEDIATE);
+  state = initial;
+  state.cache_level = 0.5;
+  state.chapters.emplace_back("Chapter", std::chrono::milliseconds{0});
+  EXPECT_EQ(initial.ClassifyGuiCacheChange(state), Change::IMMEDIATE);
+  EXPECT_EQ(state.ClassifyGuiCacheChange(initial), Change::IMMEDIATE);
+  auto sameCount = state;
+  sameCount.chapters.front().first = "New name";
+  EXPECT_EQ(state.ClassifyGuiCacheChange(sameCount), Change::IMMEDIATE);
+  sameCount = state;
+  sameCount.chapter = 1;
+  EXPECT_EQ(state.ClassifyGuiCacheChange(sameCount), Change::IMMEDIATE);
+  sameCount = state;
+  sameCount.chapters.front().second = std::chrono::milliseconds{1000};
+  EXPECT_EQ(state.ClassifyGuiCacheChange(sameCount), Change::IMMEDIATE);
+  EXPECT_EQ(state.ClassifyGuiCacheChange(state), Change::NONE);
+
+  CApplicationPlayer emptyPlayer;
+  bool qualified = false;
+  EXPECT_FALSE(emptyPlayer.CanSeek(&qualified));
+  EXPECT_TRUE(qualified);
+  qualified = false;
+  EXPECT_FALSE(emptyPlayer.CanPause(&qualified));
+  EXPECT_TRUE(qualified);
+  qualified = false;
+  EXPECT_FALSE(emptyPlayer.SupportsTempo(&qualified));
+  EXPECT_TRUE(qualified);
+  qualified = false;
+  EXPECT_EQ(emptyPlayer.GetChapterCount(&qualified), 0);
+  EXPECT_TRUE(qualified);
+  qualified = false;
+  EXPECT_FALSE(emptyPlayer.IsPlayingGame(&qualified));
+  EXPECT_TRUE(qualified);
+  qualified = false;
+  EXPECT_FALSE(emptyPlayer.IsLiveStream(&qualified));
+  EXPECT_TRUE(qualified);
+}
+
+TEST(TestGUIProcessingObservation, RealtimeStatePublishesOnlyEffectiveChanges)
+{
+  CScopedImageWakePort port;
+  class TestProcessInfo : public CProcessInfo
+  {
+  public:
+    TestProcessInfo() = default;
+  };
+  TestProcessInfo process;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  EXPECT_FALSE(process.IsRealtimeStream());
+  process.SetStateRealtime(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  process.SetStateRealtime(true);
+  EXPECT_TRUE(process.IsRealtimeStream());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  process.SetStateRealtime(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  process.SetStateRealtime(false);
+  EXPECT_FALSE(process.IsRealtimeStream());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, CapabilityExpressionsRetainProducerAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CGUIInfoManager info;
+  for (const auto* text : {"Player.SeekEnabled", "!Player.PauseEnabled", "Player.TempoEnabled",
+                           "Player.HasGame", "Player.IsLive", "Player.HasVideo", "Player.HasAudio",
+                           "MusicPlayer.Content(livetv)",
+                           "Integer.IsGreater(Player.ChapterCount,0)",
+                           "String.IsEmpty(Player.ChapterCount)", "Player.ChapterCount",
+                           "Player.Chapter", "String.IsEmpty(Player.ChapterName)",
+                           "Player.HasSceneMarkers", "Player.HasBookmarks"})
+  {
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression) << text;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      (void)expression->Get(WINDOW_ID);
+      EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete) << text;
+    }
+  }
+  for (int id : {PLAYER_CHAPTERCOUNT, PLAYER_CHAPTER})
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    int value = -1;
+    EXPECT_TRUE(info.GetInt(value, id, WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  for (int id : {PLAYER_CHAPTER, PLAYER_CHAPTERNAME, PLAYER_EDITLIST, PLAYER_CUTS,
+                 PLAYER_SCENE_MARKERS, PLAYER_CHAPTERS, PLAYER_BOOKMARKS})
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    (void)info.GetLabel(id, WINDOW_ID);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete) << id;
+  }
+}
+
+TEST(TestGUIProcessingObservation, TimelineContentPublishesChangesAndBounds)
+{
+  CScopedImageWakePort port;
+  CDataCacheCore cache;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  using namespace std::chrono_literals;
+  cache.SetPlayTimes(0, 0, 0, 10000);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetBookmarks({1000ms});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  const auto snapshot = cache.GetBookmarks();
+  cache.SetBookmarks({1000ms});
+  cache.SetPlayTimes(0, 1000, 0, 10000);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetPlayTimes(0, 1000, 0, 20000);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetBookmarks({2000ms});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_EQ(snapshot, (std::vector<std::chrono::milliseconds>{1000ms}));
+  generation = work.SnapshotGuiWork();
+  PlaybackTimeSnapshot current{0, 1000, 0, 25000, 2, 1};
+  ASSERT_TRUE(cache.SetPlayTimes(current));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  auto stale = current;
+  stale.timelineGeneration = 1;
+  stale.max = 30000;
+  EXPECT_FALSE(cache.SetPlayTimes(stale));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  current.current = 2000;
+  ASSERT_TRUE(cache.SetPlayTimes(current));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetCuts({1000ms});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetCuts({1000ms});
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetSceneMarkers({2000ms});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetSceneMarkers({2000ms});
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetChapters({{"Chapter", 2}});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetChapters({{"Chapter", 2}});
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetEditList({{1000ms, 2000ms, EDL::Action::CUT}});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.SetEditList({{1000ms, 2000ms, EDL::Action::CUT}});
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.SetEditList({{1000ms, 2000ms, EDL::Action::MUTE}});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(cache.GetBookmarks().empty());
+  EXPECT_TRUE(cache.GetEditList().empty());
+  generation = work.SnapshotGuiWork();
+  cache.Reset();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, DurationPublishesVisibleTransitionsAndRejectsStaleBounds)
+{
+  CScopedImageWakePort port;
+  CDataCacheCore cache;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  cache.SetPlayTimes(0, 0, 0, 1);
+  EXPECT_GT(work.SnapshotGuiWork(), generation); // HasDuration becomes true
+  generation = work.SnapshotGuiWork();
+  cache.SetPlayTimes(0, 0, 0, 100);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation); // same displayed seconds
+  cache.SetPlayTimes(0, 0, 0, 10000);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  PlaybackTimeSnapshot timing{0, 1000, 0, 10100, 2, 1};
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  timing.min = 2000;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  auto stale = timing;
+  stale.timelineGeneration = 1;
+  stale.max = 40000;
+  EXPECT_FALSE(cache.SetPlayTimes(stale));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  cache.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  cache.Reset();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, GpuAuthorityObservationWakesOnceOnEffectiveChange)
+{
+  using namespace KODI::UTILS;
+  using namespace KODI::RENDERING;
+  CScopedImageWakePort port;
+  GpuTelemetryStore store;
+  const GraphicsExecutionContextIdentity context{GraphicsBackendType::VULKAN,
+                                                  GraphicsPhysicalDeviceIdentity{7}, 11};
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  EXPECT_FALSE(store.GetDeviceAuthority(true));
+  const auto first = store.PublishDeviceAuthority(context, 101, 4);
+  ASSERT_TRUE(first);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  const auto second = store.PublishDeviceAuthority(context, 101, 5);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation); // observation consumed
+  EXPECT_EQ(store.GetDeviceAuthority(true), second);
+  EXPECT_EQ(store.PublishDeviceAuthority(context, 101, 5), second);
+  EXPECT_FALSE(store.WithdrawDeviceAuthority(context, 101, 4));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(store.WithdrawDeviceAuthority(context, 101, 5));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  EXPECT_FALSE(store.WithdrawDeviceAuthority(context, 101, 5));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, DurationExpressionsRetainProducerAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CGUIInfoManager info;
+  for (const auto* text : {"Player.HasDuration", "String.IsEmpty(Player.Duration)",
+                           "!String.IsEmpty(Player.Duration)"})
+  {
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression) << text;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      (void)expression->Get(WINDOW_ID);
+      EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete) << text;
+    }
+  }
+}
+
 TEST(TestGUIProcessingObservation, CachePublicationUsesVisibleIntegerAndBufferingState)
 {
   SPlayerState oldState;
@@ -3368,6 +3895,233 @@ TEST(TestGUIProcessingObservation, AbsentPvrInputAndEmptyPlayerExpressionsAreQua
     }
   }
   providers.UnregisterProvider(&foreign);
+}
+
+TEST(TestGUIProcessingObservation, RecordedBlockersQualifyInNativeFullscreenTraversal)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  class CNativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+    const std::string GetName() override { return "wayland-vulkan"; }
+  };
+  class CTestFullscreenWindow : public CGUIWindowFullScreen
+  {
+  public:
+    CTestFullscreenWindow()
+    {
+      SetProperty("xmlfile", "");
+      m_loadType = KEEP_IN_MEMORY;
+      m_windowLoaded = true;
+    }
+    bool OnMessage(CGUIMessage& message) override
+    {
+      // The real fullscreen window redirects to the previous window when no
+      // player is active. This fixture needs its native fullscreen traversal
+      // contract without constructing a playback session.
+      if (message.GetMessage() == GUI_MSG_WINDOW_INIT)
+        return CGUIWindow::OnMessage(message);
+      return CGUIWindowFullScreen::OnMessage(message);
+    }
+    void Process(unsigned int currentTime, CDirtyRegionList& dirtyRegions) override
+    {
+      CGUIWindow::Process(currentTime, dirtyRegions);
+    }
+  };
+  class CDependencyControl : public CGUIControl
+  {
+  public:
+    explicit CDependencyControl(std::function<void()> evaluate)
+      : CGUIControl(WINDOW_FULLSCREEN_VIDEO, CHILD_ID, 0.0f, 0.0f, 10.0f, 10.0f),
+        m_evaluate(std::move(evaluate))
+    {
+    }
+    CDependencyControl* Clone() const override { return new CDependencyControl(*this); }
+    void Process(unsigned int currentTime, CDirtyRegionList& dirtyRegions) override
+    {
+      m_evaluate();
+      CGUIControl::Process(currentTime, dirtyRegions);
+    }
+
+  private:
+    std::function<void()> m_evaluate;
+  };
+  struct CScopedAnnouncementManager
+  {
+    CScopedAnnouncementManager()
+      : previous(CServiceBroker::GetAnnouncementManager()),
+        current(std::make_shared<ANNOUNCEMENT::CAnnouncementManager>())
+    {
+      CServiceBroker::RegisterAnnouncementManager(current);
+    }
+    ~CScopedAnnouncementManager()
+    {
+      if (previous)
+        CServiceBroker::RegisterAnnouncementManager(previous);
+      else
+        CServiceBroker::UnregisterAnnouncementManager();
+    }
+    std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> previous;
+    std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> current;
+  } announcementManager;
+  class CTestServiceManager : public CServiceManager
+  {
+  public:
+    void InstallPeripherals(CInputManager& inputManager,
+                            KODI::GAME::CControllerManager& controllerManager)
+    {
+      m_peripherals = std::make_unique<PERIPHERALS::CPeripherals>(inputManager, controllerManager);
+    }
+  };
+  struct CScopedMuteServices
+  {
+    CScopedMuteServices(CInputManager& inputManager,
+                        KODI::GAME::CControllerManager& controllerManager)
+      : previous(std::move(g_application.m_ServiceManager))
+    {
+      auto services = std::make_unique<CTestServiceManager>();
+      services->InstallPeripherals(inputManager, controllerManager);
+      g_application.m_ServiceManager = std::move(services);
+    }
+    ~CScopedMuteServices()
+    {
+      g_application.m_ServiceManager.reset();
+      g_application.m_ServiceManager = std::move(previous);
+    }
+    std::unique_ptr<CServiceManager> previous;
+  };
+
+  CNativeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  ADDON::CAddonMgr addonManager;
+  CInputManager inputManager;
+  KODI::GAME::CControllerManager controllerManager(addonManager);
+  CScopedMuteServices muteServices(inputManager, controllerManager);
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& advancedSettings = *CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  struct CRestoreSmartRedraw
+  {
+    explicit CRestoreSmartRedraw(bool& value) : target(value), original(value) {}
+    ~CRestoreSmartRedraw() { target = original; }
+    bool& target;
+    bool original;
+  } restoreSmartRedraw(advancedSettings.m_guiSmartRedraw);
+  advancedSettings.m_guiSmartRedraw = false;
+
+  const auto muted = info.Register("player.muted", WINDOW_FULLSCREEN_VIDEO);
+  const auto screenEmpty =
+      info.Register("string.isempty(system.screenresolution)", WINDOW_FULLSCREEN_VIDEO);
+  const auto screenNotEmpty =
+      info.Register("!string.isempty(system.screenresolution)", WINDOW_FULLSCREEN_VIDEO);
+  ASSERT_TRUE(muted);
+  ASSERT_TRUE(screenEmpty);
+  ASSERT_TRUE(screenNotEmpty);
+
+  std::array<bool, 3> booleanResults{};
+  std::array<int, 2> integerResults{};
+  std::array<bool, 2> integerAnswered{};
+  unsigned int queryPasses = 0;
+  auto* fullscreen = new CTestFullscreenWindow;
+  ASSERT_TRUE(manager.Add(fullscreen));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_FULLSCREEN_VIDEO);
+  auto* dependencyControl = new CDependencyControl(
+      [&]
+      {
+        const auto evaluateCached = [](const auto& expression)
+        {
+          const bool first = expression->Get(WINDOW_FULLSCREEN_VIDEO);
+          const bool cached = expression->Get(WINDOW_FULLSCREEN_VIDEO);
+          EXPECT_EQ(cached, first);
+          return cached;
+        };
+        booleanResults[0] = evaluateCached(muted);
+        booleanResults[1] = evaluateCached(screenEmpty);
+        booleanResults[2] = evaluateCached(screenNotEmpty);
+        integerAnswered[0] =
+            info.GetInt(integerResults[0], PVR_EPG_EVENT_PROGRESS, WINDOW_FULLSCREEN_VIDEO);
+        integerAnswered[1] =
+            info.GetInt(integerResults[1], PVR_TIMESHIFT_SEEKBAR, WINDOW_FULLSCREEN_VIDEO);
+        ++queryPasses;
+      });
+  dependencyControl->SetVisible(true);
+  fullscreen->AddControl(dependencyControl);
+
+  for (unsigned int pass = 0; pass < 2; ++pass)
+  {
+    const auto observation = manager.Process(pass + 1);
+    EXPECT_TRUE(observation.informationDependenciesComplete);
+    ASSERT_EQ(queryPasses, pass + 1);
+    EXPECT_NE(booleanResults[1], booleanResults[2]);
+    EXPECT_FALSE(integerAnswered[0]);
+    EXPECT_FALSE(integerAnswered[1]);
+    EXPECT_EQ(integerResults, (std::array<int, 2>{0, 0}));
+  }
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+}
+
+TEST(TestGUIProcessingObservation, AbsentPvrIntegersDoNotMaskActiveOrUnknownProviders)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CGUIInfoManager info;
+  auto& providers = info.GetInfoProviders();
+  const auto readPvrIntegers = [&](bool expectedComplete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    int epgProgress = -1;
+    int timeshiftSeekbar = -1;
+    EXPECT_FALSE(info.GetInt(epgProgress, PVR_EPG_EVENT_PROGRESS, WINDOW_ID));
+    EXPECT_FALSE(info.GetInt(timeshiftSeekbar, PVR_TIMESHIFT_SEEKBAR, WINDOW_ID));
+    EXPECT_EQ(epgProgress, 0);
+    EXPECT_EQ(timeshiftSeekbar, 0);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, expectedComplete);
+  };
+
+  // No PVR provider is authoritative for ordinary media; both labels resolve to zero.
+  readPvrIntegers(true);
+
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int, const CGUIInfo&, std::string*) const override
+    {
+      return false;
+    }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  providers.RegisterProvider(&foreign, false);
+  readPvrIntegers(false);
+  providers.UnregisterProvider(&foreign);
+
+  PVR::CPVRGUIInfo activePvr;
+  providers.RegisterProvider(&activePvr);
+  CFileItem ordinaryMedia("ordinary-media.mkv");
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    int epgProgress = -1;
+    ASSERT_TRUE(
+        providers.GetInt(epgProgress, &ordinaryMedia, WINDOW_ID, CGUIInfo(PVR_EPG_EVENT_PROGRESS)));
+    EXPECT_EQ(epgProgress, 0);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+    EXPECT_TRUE(scope.GetObservation().earliestDeadline);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    int timeshiftSeekbar = -1;
+    ASSERT_TRUE(providers.GetInt(timeshiftSeekbar, &ordinaryMedia, WINDOW_ID,
+                                 CGUIInfo(PVR_TIMESHIFT_SEEKBAR)));
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+  providers.UnregisterProvider(&activePvr);
 }
 
 TEST(TestGUIProcessingObservation, DecisiveBooleanOperandOwnsInformationWitness)
@@ -3551,4 +4305,480 @@ TEST(TestGUIProcessingObservation, CacheLevelAndBufferingHaveDistinctWakeAuthori
   oldState.caching = candidate.caching = false;
   candidate.isInMenu = true;
   EXPECT_EQ(oldState.ClassifyGuiCacheChange(candidate), Change::IMMEDIATE);
+}
+
+TEST(TestGUIProcessingObservation, VideoMetadataLabelsAndSkinBooleanPublish)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CScopedImageWakePort port;
+  CGUIInfoManager info;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  CFileItem item;
+  item.GetVideoInfoTag()->m_strTitle = "Published title";
+  item.GetVideoInfoTag()->SetYear(2026);
+  info.UpdateCurrentItem(item);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  const auto checkLabel = [&](int id, const std::string& expected)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(info.GetLabel(id, WINDOW_ID), expected);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  };
+  checkLabel(VIDEOPLAYER_TITLE, "Published title");
+  checkLabel(VIDEOPLAYER_YEAR, "2026");
+  info.ResetCurrentItem();
+  checkLabel(VIDEOPLAYER_YEAR, "");
+  checkLabel(VIDEOPLAYER_TITLE, "");
+
+  ADDON::CSkinSettingBool setting;
+  generation = work.SnapshotGuiWork();
+  setting.SetValue(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  setting.SetValue(true);
+  EXPECT_TRUE(setting.GetValue());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  setting.SetValue(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  setting.SetValue(false);
+  EXPECT_FALSE(setting.GetValue());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+}
+
+
+TEST(TestGUIProcessingObservation, ResourceSnapshotAcquisitionOwnsRacingPublication)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using KODI::UTILS::ResourceTelemetryStore;
+  ResourceTelemetryStore store;
+  int acquisitions = 0;
+  const auto acquire = [&]
+  {
+    ++acquisitions;
+    return store.AcquireGuiSnapshot();
+  };
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(GUIProcessingObservationScope::HasResourceSnapshotObservation());
+    EXPECT_EQ(GUIProcessingObservationScope::ResourceSnapshotForTraversal(acquire), nullptr);
+    EXPECT_TRUE(GUIProcessingObservationScope::HasResourceSnapshotObservation());
+    EXPECT_TRUE(store.Publish({}));
+    EXPECT_FALSE(store.Publish({}));
+    EXPECT_EQ(GUIProcessingObservationScope::ResourceSnapshotForTraversal(acquire), nullptr);
+    EXPECT_EQ(acquisitions, 1);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    const auto observed = GUIProcessingObservationScope::ResourceSnapshotForTraversal(acquire);
+    ASSERT_TRUE(observed);
+    EXPECT_TRUE(store.Publish({}));
+    EXPECT_NE(store.GetSnapshot(), observed);
+    EXPECT_EQ(GUIProcessingObservationScope::ResourceSnapshotForTraversal(acquire), observed);
+    EXPECT_EQ(acquisitions, 2);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(GUIProcessingObservationScope::ResourceSnapshotForTraversal(acquire),
+              store.GetSnapshot());
+    EXPECT_EQ(acquisitions, 3);
+  }
+}
+
+TEST(TestGUIProcessingObservation, AbsentContainerContentUsesWindowAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  constexpr int mediaId = 5102;
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup()
+    {
+      if (manager.GetWindow(5102))
+        manager.Remove(5102);
+    }
+  } cleanup{manager};
+  auto expression = info.Register("Container.Content(movies)", mediaId);
+  auto negated = info.Register("!Container.Content(movies)", mediaId);
+  ASSERT_TRUE(expression);
+  ASSERT_TRUE(negated);
+  const auto check = [&](bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(expression->Get(mediaId));
+    EXPECT_TRUE(negated->Get(mediaId));
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(true);
+  auto generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(manager.Add(new CEmptyParentMediaWindow(1)));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false); // An empty real media window is not an absent content producer.
+  generation = work.SnapshotGuiWork();
+  manager.Remove(mediaId);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true);
+}
+
+
+TEST(TestGUIProcessingObservation, DecisiveListExpressionDoesNotInheritIrrelevantItemDependency)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& info = gui.GetInfoManager();
+  CFileItem item;
+  item.SetFolder(true);
+  const auto check = [&](const char* text, const CGUIListItem* listItem, bool expected, bool complete)
+  {
+    SCOPED_TRACE(::testing::Message() << text << " explicit item=" << (listItem != nullptr));
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression);
+    ASSERT_TRUE(expression->ListItemDependent());
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID, listItem), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  info.ResetCache();
+  check("ListItem.IsFolder+false", &item, false, true);
+  // The first true operand short-circuits OR. An unqualified list-item
+  // witness cannot be replaced by an operand that was never evaluated.
+  check("ListItem.IsFolder|true", &item, true, false);
+  check("true|ListItem.IsFolder", &item, true, true);
+  // When the list-item operand is false, the qualified true operand is
+  // actually evaluated and can replace the incomplete witness.
+  CFileItem nonFolder;
+  nonFolder.SetFolder(false);
+  info.ResetCache();
+  check("ListItem.IsFolder|true", &nonFolder, true, true);
+  check("ListItem.IsFolder+true", &item, true, false);
+  check("ListItem.IsFolder", &item, true, false);
+  // A context-only cache value must not be overwritten by an explicit item
+  // and then reused after the item goes away without a cache reset.
+  check("ListItem.IsFolder+true", nullptr, false, false);
+  check("ListItem.IsFolder+true", &item, true, false);
+  check("ListItem.IsFolder+true", nullptr, false, false);
+  // An irrelevant list-item operand must not poison a qualified decisive
+  // container/window condition in the same expression.
+  check("!String.IsEqual(ListItem.DBType,musicvideo)+"
+        "[Container.Content(albums)|Window.IsActive(music)]", nullptr, false, true);
+
+  // Inspect each operand independently after the original assertions.
+  const auto inspect = [&](const char* text, bool expected, bool complete)
+  {
+    SCOPED_TRACE(text);
+    info.ResetCache();
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression);
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  inspect("Container.Content(albums)", false, true);
+  inspect("Window.IsActive(music)", false, true);
+  inspect("[Container.Content(albums)|Window.IsActive(music)]", false, true);
+  inspect("!String.IsEqual(ListItem.DBType,musicvideo)", true, false);
+}
+
+TEST(TestGUIProcessingObservation, NativeGpuTemperatureUsesResourcePublicationAuthority)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using KODI::UTILS::ResourceTelemetrySnapshot;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  settings->m_gpuTempCmd.clear();
+  CSystemGUIInfo system;
+  const CGUIInfo query(SYSTEM_RESOURCE_GRID_CURRENT, "gputemperature");
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(system.ObserveResourceInformation(query));
+    GUIProcessingObservationScope::ResourceSnapshotForTraversal([]
+    {
+      return std::shared_ptr<const ResourceTelemetrySnapshot>{};
+    });
+    std::string value;
+    EXPECT_TRUE(system.GetLabel(value, nullptr, WINDOW_ID, query, nullptr));
+    EXPECT_TRUE(system.ObserveResourceInformation(query));
+    EXPECT_TRUE(scope.GetObservation().earliestDeadline.has_value());
+  }
+  // Test classification only: never execute a custom temperature command.
+  settings->m_gpuTempCmd = "unused-test-command";
+  auto gpu = CGPUInfo::GetGPUInfo();
+  if (gpu && gpu->HasCustomTemperatureCommandConfigured())
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    GUIProcessingObservationScope::ResourceSnapshotForTraversal([]
+    {
+      return std::shared_ptr<const ResourceTelemetrySnapshot>{};
+    });
+    EXPECT_FALSE(system.ObserveResourceInformation(query));
+  }
+}
+
+TEST(TestGUIProcessingObservation, ObservedPlaybackTimingWakesOnlyForVisibleChanges)
+{
+  CScopedImageWakePort port;
+  CDataCacheCore cache;
+  auto& work = port.current->WorkAvailable();
+  PlaybackTimeSnapshot timing{0, 1000, 0, 10000, 2, 1, 20.0f};
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  auto generation = work.SnapshotGuiWork();
+  timing.current = 1200;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation); // no observed timing consumer
+
+  EXPECT_EQ(cache.GetPlayTime(true), 1200);
+  timing.current = 1400;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation); // still displayed as one second
+  timing.current = 1600;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  timing.current = 2600;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation); // one-shot observation consumed
+
+  EXPECT_FLOAT_EQ(cache.GetPlayPercentage(true), 26.0f);
+  timing.current = 2601;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  timing.current = 2700;
+  auto stale = timing;
+  stale.timelineGeneration = 1;
+  EXPECT_FALSE(cache.SetPlayTimes(stale));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  ASSERT_EQ(cache.AcquireGuiCacheProgress(), 47.0f);
+  timing.cacheOffsetPercentage = 20.1f;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  timing.cacheOffsetPercentage = 21.0f;
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  ASSERT_EQ(cache.AcquireGuiCacheProgress(), 48.0f);
+  timing.cacheOffsetPercentage.reset();
+  ASSERT_TRUE(cache.SetPlayTimes(timing));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(cache.AcquireGuiCacheProgress());
+
+  generation = work.SnapshotGuiWork();
+  EXPECT_EQ(cache.GetPlayTime(true), 2700);
+  cache.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_EQ(cache.GetPlayTime(), 0);
+  EXPECT_FALSE(cache.AcquireGuiCacheProgress());
+}
+
+TEST(TestGUIProcessingObservation, AbsentPvrPlaybackConditionsRetainProviderAuthority)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CGUIInfoManager info;
+  const auto check = [&](const char* text, bool expected, bool complete)
+  {
+    SCOPED_TRACE(text);
+    info.ResetCache();
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression);
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check("PVR.IsPlayingRecording", false, true);
+  check("PVR.IsPlayingEpgTag", false, true);
+  check("PVR.IsRecordingPlayingChannel", false, true);
+  check("PVR.IsPlayingActiveRecording", false, true);
+  check("Player.ChannelPreviewActive", false, true);
+  check("[PVR.IsRecordingPlayingChannel+!Player.ChannelPreviewActive]|"
+        "PVR.IsPlayingActiveRecording", false, true);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(info.GetLabel(PVR_EPG_EVENT_FINISH_TIME, WINDOW_ID).empty());
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int, const CGUIInfo&,
+                  std::string*) const override { return false; }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool& value, const CGUIListItem*, int, const CGUIInfo& query) const override
+    {
+      if (query.GetInfo() != PVR_IS_PLAYING_RECORDING)
+        return false;
+      value = true;
+      return true;
+    }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  check("PVR.IsPlayingRecording", true, false);
+  check("PVR.IsPlayingEpgTag", false, false);
+  check("Player.ChannelPreviewActive", false, false);
+  providers.UnregisterProvider(&foreign);
+  check("PVR.IsPlayingRecording", false, true);
+}
+
+TEST(TestGUIProcessingObservation, SystemClockLabelObservesWallClockDeadline)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CGUIInfoManager info;
+  const auto before = std::chrono::steady_clock::now();
+  GUIProcessingObservationScope scope(std::nullopt, true);
+  std::string value;
+  CFileItem item;
+  EXPECT_TRUE(info.GetInfoProviders().GetLabel(value, &item, WINDOW_ID,
+                                               CGUIInfo(SYSTEM_TIME, TIME_FORMAT_SS), nullptr));
+  EXPECT_FALSE(value.empty());
+  const auto observed = scope.GetObservation();
+  EXPECT_TRUE(observed.informationDependenciesComplete);
+  ASSERT_TRUE(observed.earliestDeadline);
+  EXPECT_GE(*observed.earliestDeadline, before);
+  EXPECT_LE(*observed.earliestDeadline, std::chrono::steady_clock::now() + std::chrono::seconds(1));
+
+  const auto dateBefore = std::chrono::steady_clock::now();
+  GUIProcessingObservationScope dateScope(std::nullopt, true);
+  EXPECT_TRUE(info.GetInfoProviders().GetLabel(value, &item, WINDOW_ID,
+                                               CGUIInfo(SYSTEM_DATE), nullptr));
+  const auto dateObservation = dateScope.GetObservation();
+  EXPECT_TRUE(dateObservation.informationDependenciesComplete);
+  ASSERT_TRUE(dateObservation.earliestDeadline);
+  EXPECT_GE(*dateObservation.earliestDeadline, dateBefore);
+  EXPECT_LE(*dateObservation.earliestDeadline,
+            std::chrono::steady_clock::now() + std::chrono::hours(24));
+}
+
+TEST(TestGUIProcessingObservation, StackDurationPublishesOnlyEffectiveChanges)
+{
+  using namespace std::chrono_literals;
+  CScopedImageWakePort port;
+  CApplicationStackHelper stack;
+  auto& work = port.current->WorkAvailable();
+
+  auto generation = work.SnapshotGuiWork();
+  stack.SetStackTotalTime(120s);
+  EXPECT_EQ(stack.GetStackTotalTime(), 120s);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  stack.SetStackTotalTime(120s);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  stack.SetStackTotalTime(0ms);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, DisplayObservationRequiresARegisteredWindowSystem)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CGUIInfoManager info;
+  const CGUIInfo resolution(SYSTEM_SCREEN_RESOLUTION);
+  auto& systemInfo = info.GetInfoProviders().GetSystemInfoProvider();
+
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(systemInfo.ObserveDisplayInformation(resolution));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(systemInfo.ObserveDisplayInformation(resolution));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  {
+    GUIProcessingObservationScope scope;
+    EXPECT_FALSE(systemInfo.ObserveDisplayInformation(resolution));
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+}
+
+TEST(TestGUIProcessingObservation, PvrEventClockLabelsReceiveBoundedDeadlines)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CGUIInfoManager info;
+  PVR::CPVRGUIInfo pvrInfo;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&pvrInfo);
+  CFileItem item;
+
+  const auto checkDeadline = [&](auto read)
+  {
+    const auto before = std::chrono::steady_clock::now();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    read();
+    const auto observation = scope.GetObservation();
+    EXPECT_TRUE(observation.informationDependenciesComplete);
+    ASSERT_TRUE(observation.earliestDeadline);
+    EXPECT_GE(*observation.earliestDeadline, before);
+    EXPECT_LE(*observation.earliestDeadline,
+              std::chrono::steady_clock::now() + std::chrono::seconds(1));
+  };
+
+  checkDeadline([&]
+  {
+    std::string value;
+    ASSERT_TRUE(providers.GetLabel(value, &item, WINDOW_ID,
+                                   CGUIInfo(PVR_EPG_EVENT_ELAPSED_TIME), nullptr));
+  });
+  checkDeadline([&]
+  {
+    int value{};
+    ASSERT_TRUE(providers.GetInt(value, &item, WINDOW_ID, CGUIInfo(PVR_EPG_EVENT_PROGRESS)));
+  });
+  providers.UnregisterProvider(&pvrInfo);
+}
+
+TEST(TestGUIWindowTransition, PlayerInformationAndSeekBarOwnDeferredDialogProcessing)
+{
+  class NativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+  };
+
+  CTestRunningDialog unknown(WINDOW_ID);
+  CGUIDialogPlayerProcessInfo processInfo;
+
+  EXPECT_FALSE(unknown.HasCompleteDeferredProcessingObservation());
+  EXPECT_TRUE(processInfo.HasCompleteDeferredProcessingObservation());
+  EXPECT_FALSE(processInfo.NeedsFrameMoveDuringDeferredProcessing());
+
+  CTestWinSystem legacyWinSystem;
+  CScopedWinSystemRegistration legacyRegistration(legacyWinSystem);
+  CGUIDialogSeekBar legacySeekBar;
+  EXPECT_FALSE(legacySeekBar.HasCompleteDeferredProcessingObservation());
+  EXPECT_TRUE(legacySeekBar.NeedsFrameMoveDuringDeferredProcessing());
+
+  NativeWinSystem nativeWinSystem;
+  CScopedWinSystemRegistration nativeRegistration(nativeWinSystem);
+  CGUIDialogSeekBar seekBar;
+  EXPECT_FALSE(seekBar.NeedsFrameMoveDuringDeferredProcessing());
+  EXPECT_TRUE(seekBar.HasCompleteDeferredProcessingObservation());
 }

@@ -427,12 +427,12 @@ void CGUIWindow::Close_Internal(bool forceClose /*= false*/, int nextWindowID /*
 
       // Perform the window out effect
       QueueAnimation(ANIM_TYPE_WINDOW_CLOSE);
-      m_closing = true;
+      SetWindowClosing(true);
     }
     return;
   }
 
-  m_closing = false;
+  SetWindowClosing(false);
   CGUIMessage msg(GUI_MSG_WINDOW_DEINIT, 0, 0, nextWindowID);
   OnMessage(msg);
 }
@@ -659,7 +659,7 @@ void CGUIWindow::OnInitWindow()
 
   // set our rendered state
   m_hasProcessed = false;
-  m_closing = false;
+  SetWindowClosing(false);
   m_active = true;
   ResetAnimations();  // we need to reset our animations as those windows that don't dynamically allocate
                       // need their anims reset. An alternative solution is turning off all non-dynamic
@@ -1025,9 +1025,35 @@ bool CGUIWindow::Animate(unsigned int currentTime)
   }
 }
 
+void CGUIWindow::SetWindowClosing(bool closing)
+{
+  if (m_closing == closing)
+    return;
+  m_closing = closing;
+  // IsAnimating(WINDOW_CLOSE) observes this state, not animation progress.
+  // Registration alone cannot publish the start or cancellation of a close.
+  if (m_animationsEnabled && IsDialog())
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+
+void CGUIWindow::SetWindowAnimationsEnabled(bool enabled)
+{
+  if (m_animationsEnabled == enabled)
+    return;
+  m_animationsEnabled = enabled;
+  if (m_closing && IsDialog())
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+
 void CGUIWindow::DisableAnimations()
 {
-  m_animationsEnabled = false;
+  SetWindowAnimationsEnabled(false);
 }
 
 // returns true if the control group with id groupID has controlID as
@@ -1141,7 +1167,7 @@ void CGUIWindow::SetDefaults()
   m_origins.clear();
   m_hasCamera = false;
   m_stereo = 0.f;
-  m_animationsEnabled = true;
+  SetWindowAnimationsEnabled(true);
   m_clearBackground = 0xff000000; // opaque black -> clear
   m_hitRect.SetRect(0, 0, static_cast<float>(m_coordsRes.iWidth), static_cast<float>(m_coordsRes.iHeight));
   m_menuControlID = 0;

@@ -188,7 +188,7 @@ void CGUIDialog::Open_Internal(bool bProcessRenderLoop, const std::string &param
   // could show it as well if we are in a different thread from the main rendering
   // thread (this should really be handled via a thread message though IMO)
   m_active = true;
-  m_closing = false;
+  SetWindowClosing(false);
   CServiceBroker::GetGUI()->GetWindowManager().RegisterDialog(this);
 
   // active this window

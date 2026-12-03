@@ -1885,6 +1885,7 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
           (ordinary || typeid(*dialog) == typeid(CGUIDialogSeekBar)) &&
           dialog->HasDormantVisibilityOnlyState();
       const bool settled = ordinary && dialog->HasSettledVisibilityProcessingState();
+      const bool completeObservation = dialog && dialog->HasCompleteDeferredProcessingObservation();
       const auto observeOpaque = [&]()
       {
         KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
@@ -1895,12 +1896,13 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
               {KODI::UTILS::CurrentFlightApplicationIteration(),
                static_cast<uint64_t>(window->GetID()), window->IsDialogRunning()});
       };
-      if (!visibilityOnly && !settled)
+      if (!visibilityOnly && !settled && !completeObservation)
         observeOpaque();
       const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
       if ((visibilityOnly && !dialog->HasDormantVisibilityOnlyState()) ||
-          (settled && !dialog->HasSettledVisibilityProcessingState()))
+          (settled && !dialog->HasSettledVisibilityProcessingState()) ||
+          (completeObservation && !dialog->HasCompleteDeferredProcessingObservation()))
         observeOpaque();
       // IsDialogRunning may dispatch into an add-on implementation. Only
       // query it here when the recorder will consume the observation.
@@ -2711,8 +2713,8 @@ bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
 {
   // Numeric activity of an absent dialog or the active history entry is
   // covered by registration/history notifications. Visibility (ignoreClosing
-  // false) also depends only on membership. Activity can additionally change
-  // during a registered dialog's opaque close animation.
+  // false) also depends only on membership. Exact built-in dialog types use
+  // CGUIWindow's published close state; unknown implementations remain opaque.
   id &= WINDOW_ID_MASK;
   if (!notificationQualified && (GetActiveWindow() & WINDOW_ID_MASK) == id)
     return true;
@@ -2726,7 +2728,10 @@ bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
   {
     if ((window->GetID() & WINDOW_ID_MASK) != id)
       continue;
-    if (notificationQualified && ignoreClosing)
+    if (notificationQualified && ignoreClosing &&
+        typeid(*window) != typeid(CGUIDialog) &&
+        typeid(*window) != typeid(CGUIDialogPlayerProcessInfo) &&
+        typeid(*window) != typeid(CGUIDialogSeekBar))
       *notificationQualified = false;
     if (!ignoreClosing || !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
       return true;

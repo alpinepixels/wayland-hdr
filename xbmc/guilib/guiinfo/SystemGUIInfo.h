@@ -50,6 +50,8 @@ public:
 
   // Qualify only snapshot-backed reads with a complete publication contract.
   bool ObserveResourceInformation(const CGUIInfo& info) const;
+  bool ObserveDisplayInformation(const CGUIInfo& info) const;
+  bool ObserveClockInformation(const CGUIInfo& info) const;
 
   float GetFPS() const { return m_fps; }
   void UpdateFPS();
