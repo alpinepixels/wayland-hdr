@@ -33,7 +33,7 @@ public:
       uint64_t ownerIdentity,
       uint64_t executionGeneration);
 
-  [[nodiscard]] std::optional<GpuTelemetryDeviceAuthority> GetDeviceAuthority() const;
+  [[nodiscard]] std::optional<GpuTelemetryDeviceAuthority> GetDeviceAuthority(bool observeGui = false) const;
 
   [[nodiscard]] bool Publish(GpuTelemetrySnapshot snapshot);
   [[nodiscard]] std::shared_ptr<const GpuTelemetrySnapshot> GetSnapshot() const;
@@ -46,6 +46,7 @@ private:
   std::optional<GpuTelemetryDeviceAuthority> m_authority;
   std::shared_ptr<const GpuTelemetrySnapshot> m_snapshot;
   uint64_t m_nextPublicationGeneration{};
+  mutable bool m_guiAuthorityObserved{false};
 };
 
 } // namespace KODI::UTILS

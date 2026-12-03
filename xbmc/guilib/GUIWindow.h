@@ -92,6 +92,10 @@ public:
   //! Opt out only if the implementation has no work, or an exact pending-work observation.
   virtual bool NeedsFrameMoveDuringDeferredProcessing() const { return true; }
 
+  //! Opt in only when DoProcess observes every deferred obligation of a derived dialog.
+  //! Unknown dialog implementations remain conservatively scheduled.
+  virtual bool HasCompleteDeferredProcessingObservation() const { return false; }
+
   void Close(bool forceClose = false, int nextWindowID = 0, bool enableSound = true, bool bWait = true);
 
   // OnAction() is called by our window manager.  We should process any messages
@@ -238,6 +242,8 @@ protected:
   virtual void OnWindowLoaded();
   virtual void OnInitWindow();
   void Close_Internal(bool forceClose = false, int nextWindowID = 0, bool enableSound = true);
+  void SetWindowClosing(bool closing);
+  void SetWindowAnimationsEnabled(bool enabled);
   EVENT_RESULT OnMouseAction(const CAction &action);
   bool Animate(unsigned int currentTime) override;
   bool CheckAnimation(ANIMATION_TYPE animType) override;

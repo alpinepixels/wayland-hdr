@@ -270,6 +270,8 @@ public:
 private:
   mutable CCriticalSection m_critSection;
 
+  void NotifyGuiStateChanged() const;
+
   bool ProcessNextPartInBookmark(CFileItem& item, CBookmark& bookmark);
 
   class StackPartInformation

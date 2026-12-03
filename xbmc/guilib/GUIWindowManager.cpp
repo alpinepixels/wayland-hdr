@@ -1719,13 +1719,25 @@ bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
   if (settings->m_guiSmartRedraw || settings->m_guiVisualizeDirtyRegions || !window ||
-      window->IsCustom() || window->IsDialog() || !window->SupportsGuiOnlyRetention() ||
-      !window->HasProcessed())
+      window->IsCustom() || window->IsDialog() || !window->HasProcessed())
+    return false;
+
+  const bool fullscreen = window->GetID() == WINDOW_FULLSCREEN_VIDEO;
+  if (fullscreen)
+  {
+    // Native fullscreen can publish a new GUI image (e.g. a subtitle change)
+    // without another Process traversal. Depth must belong to that publication,
+    // not the previous traversal whose range AfterRender has already reset.
+    if (!HasStableVideoOsd(true))
+      return false;
+  }
+  else if (!window->SupportsGuiOnlyRetention())
     return false;
 
   for (const auto& dialog : m_activeDialogs)
   {
-    if (dialog->IsDialogRunning())
+    if (dialog->IsDialogRunning() &&
+        (!fullscreen || !dialog->CanRetainGuiOnlyControl()))
       return false;
   }
 
@@ -1863,14 +1875,17 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
     // snapshot: an earlier dialog may open or close another dialog.
     if (window && window->IsDialog() && window->NeedsDialogProcessing())
     {
-      // Only these exact implementations inherit the ordinary visibility-only
-      // DoProcess path. A derived or active dialog may have opaque work even
-      // when it contributes no dirty region. The condition read itself still
-      // has to supply complete dependency evidence.
+      // Exact base dialogs have no independent DoProcess work beyond the
+      // observed control traversal and visibility/close/timer lifecycle.
+      // SeekBar's active FrameMove and all other derived implementations
+      // retain their independent conservative qualification.
       const auto* dialog = dynamic_cast<const CGUIDialog*>(window.get());
+      const bool ordinary = dialog && typeid(*dialog) == typeid(CGUIDialog);
       const bool visibilityOnly = dialog &&
-          (typeid(*dialog) == typeid(CGUIDialog) || typeid(*dialog) == typeid(CGUIDialogSeekBar)) &&
+          (ordinary || typeid(*dialog) == typeid(CGUIDialogSeekBar)) &&
           dialog->HasDormantVisibilityOnlyState();
+      const bool settled = ordinary && dialog->HasSettledVisibilityProcessingState();
+      const bool completeObservation = dialog && dialog->HasCompleteDeferredProcessingObservation();
       const auto observeOpaque = [&]()
       {
         KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
@@ -1881,11 +1896,13 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
               {KODI::UTILS::CurrentFlightApplicationIteration(),
                static_cast<uint64_t>(window->GetID()), window->IsDialogRunning()});
       };
-      if (!visibilityOnly)
+      if (!visibilityOnly && !settled && !completeObservation)
         observeOpaque();
       const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
       window->DoProcess(currentTime, m_dirtyregions);
-      if (visibilityOnly && !dialog->HasDormantVisibilityOnlyState())
+      if ((visibilityOnly && !dialog->HasDormantVisibilityOnlyState()) ||
+          (settled && !dialog->HasSettledVisibilityProcessingState()) ||
+          (completeObservation && !dialog->HasCompleteDeferredProcessingObservation()))
         observeOpaque();
       // IsDialogRunning may dispatch into an add-on implementation. Only
       // query it here when the recorder will consume the observation.
@@ -2184,14 +2201,24 @@ bool CGUIWindowManager::Render()
   bool hasRendered = false;
   const auto renderPreparedPass = [&]()
   {
-    if (!hasRendered && m_renderDepthDeferred)
+    if (!hasRendered &&
+        (m_renderDepthDeferred ||
+         (GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
+          CServiceBroker::GetWinSystem()->GetName() == "wayland-vulkan")))
     {
-      // Use the current window/dialog order and a fresh depth range. A retained
-      // or refused pass must not consume layers for a future reconstruction.
       auto& context = CServiceBroker::GetWinSystem()->GetGfxContext();
       std::unique_lock depthLock(context);
-      context.ResetDepth();
-      AssignRenderDepth(GetWindow(GetActiveWindow()));
+      auto* const window = GetWindow(GetActiveWindow());
+      // A fullscreen publication may be admitted after the last traversal's
+      // eager depth assignment has already been consumed. Requalify this scope
+      // at the actual draw, rather than relying solely on a traversal flag.
+      if (m_renderDepthDeferred ||
+          (window && window->GetID() == WINDOW_FULLSCREEN_VIDEO &&
+           CanDeferRenderDepth(window)))
+      {
+        context.ResetDepth();
+        AssignRenderDepth(window);
+      }
     }
     RenderPass();
   };
@@ -2685,8 +2712,9 @@ bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
                                        bool* notificationQualified) const
 {
   // Numeric activity of an absent dialog or the active history entry is
-  // covered by registration/history notifications. A registered dialog may
-  // change its close-animation state through an opaque implementation.
+  // covered by registration/history notifications. Visibility (ignoreClosing
+  // false) also depends only on membership. Exact built-in dialog types use
+  // CGUIWindow's published close state; unknown implementations remain opaque.
   id &= WINDOW_ID_MASK;
   if (!notificationQualified && (GetActiveWindow() & WINDOW_ID_MASK) == id)
     return true;
@@ -2700,7 +2728,10 @@ bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
   {
     if ((window->GetID() & WINDOW_ID_MASK) != id)
       continue;
-    if (notificationQualified)
+    if (notificationQualified && ignoreClosing &&
+        typeid(*window) != typeid(CGUIDialog) &&
+        typeid(*window) != typeid(CGUIDialogPlayerProcessInfo) &&
+        typeid(*window) != typeid(CGUIDialogSeekBar))
       *notificationQualified = false;
     if (!ignoreClosing || !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
       return true;

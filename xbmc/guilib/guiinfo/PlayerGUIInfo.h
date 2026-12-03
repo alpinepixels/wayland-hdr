@@ -68,10 +68,11 @@ private:
   int GetTotalPlayTime() const;
   int GetPlayTime() const;
   int GetPlayTimeRemaining() const;
-  float GetSeekPercent() const;
+  float GetSeekPercent(bool* notificationQualified = nullptr) const;
 
-  std::string GetCurrentPlayTime(TIME_FORMAT format) const;
-  std::string GetCurrentPlayTimeRemaining(TIME_FORMAT format) const;
+  std::string GetCurrentPlayTime(TIME_FORMAT format, bool* notificationQualified = nullptr) const;
+  std::string GetCurrentPlayTimeRemaining(TIME_FORMAT format,
+                                          bool* notificationQualified = nullptr) const;
   std::string GetDuration(TIME_FORMAT format) const;
   std::string GetCurrentSeekTime(TIME_FORMAT format) const;
   std::string GetSeekTime(TIME_FORMAT format) const;

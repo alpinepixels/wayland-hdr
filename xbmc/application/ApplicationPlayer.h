@@ -124,8 +124,8 @@ public:
 
   // proxy calls
   void AddSubtitle(const std::string& strSubPath);
-  bool CanPause() const;
-  bool CanSeek() const;
+  bool CanPause(bool* notificationQualified = nullptr) const;
+  bool CanSeek(bool* notificationQualified = nullptr) const;
   int GetAudioDelay() const;
   void GetAudioCapabilities(std::vector<IPlayerAudioCaps>& caps) const;
   int GetAudioStream();
@@ -134,11 +134,12 @@ public:
   std::vector<std::chrono::milliseconds> GetBookmarks() const;
   int GetCacheLevel(bool* notificationQualified = nullptr) const;
   float GetCachePercentage() const;
-  int GetChapterCount() const;
-  int GetChapter() const;
-  void GetChapterName(std::string& strChapterName, int chapterIdx = -1) const;
+  int GetChapterCount(bool* notificationQualified = nullptr) const;
+  int GetChapter(bool* notificationQualified = nullptr) const;
+  void GetChapterName(std::string& strChapterName, int chapterIdx = -1,
+                      bool* notificationQualified = nullptr) const;
   int64_t GetChapterPos(int chapterIdx = -1) const;
-  float GetPercentage() const;
+  float GetPercentage(bool observeGuiPercentage = false) const;
   std::string GetPlayerState();
   KODI::PLAYLIST::Id GetPreferredPlaylist() const;
   int GetSubtitleDelay() const;
@@ -149,7 +150,7 @@ public:
   bool GetSubtitleVisible() const;
   bool HasTeletextCache() const;
   std::shared_ptr<TextCacheStruct_t> GetTeletextCache();
-  int64_t GetTime() const;
+  int64_t GetTime(bool observeGuiSeconds = false) const;
   int64_t GetMinTime() const;
   int64_t GetMaxTime() const;
   time_t GetStartTime() const;
@@ -176,12 +177,12 @@ public:
   bool IsPaused() const;
   bool IsPausedPlayback(bool* notificationQualified = nullptr) const;
   bool IsPassthrough() const;
-  bool IsPlaying() const;
-  bool IsPlayingAudio() const;
-  bool IsPlayingVideo() const;
-  bool IsPlayingGame() const;
+  bool IsPlaying(bool* notificationQualified = nullptr) const;
+  bool IsPlayingAudio(bool* notificationQualified = nullptr) const;
+  bool IsPlayingVideo(bool* notificationQualified = nullptr) const;
+  bool IsPlayingGame(bool* notificationQualified = nullptr) const;
   bool IsPlayingRDS() const;
-  bool IsLiveStream() const;
+  bool IsLiveStream(bool* notificationQualified = nullptr) const;
   bool IsStreaming() const;
   void LoadPage(int p, int sp, unsigned char* buffer);
   bool OnAction(const CAction &action);
@@ -218,7 +219,7 @@ public:
   void SetVideoStream(int iStream);
   void SetVolume(float volume);
   void SetSpeed(float speed);
-  bool SupportsTempo() const;
+  bool SupportsTempo(bool* notificationQualified = nullptr) const;
 
   CVideoSettings GetVideoSettings() const;
   KODI::VIDEO::VideoSettingsPlaybackState

@@ -1314,27 +1314,35 @@ bool CApplicationPlayer::HasPlayer() const
   return player != nullptr;
 }
 
-int CApplicationPlayer::GetChapter() const
+int CApplicationPlayer::GetChapter(bool* notificationQualified) const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   if (player)
     return player->GetChapter();
   else
     return -1;
 }
 
-int CApplicationPlayer::GetChapterCount() const
+int CApplicationPlayer::GetChapterCount(bool* notificationQualified) const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   if (player)
     return player->GetChapterCount();
   else
     return 0;
 }
 
-void CApplicationPlayer::GetChapterName(std::string& strChapterName, int chapterIdx) const
+void CApplicationPlayer::GetChapterName(std::string& strChapterName,
+                                        int chapterIdx,
+                                        bool* notificationQualified) const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   if (player)
     player->GetChapterName(strChapterName, chapterIdx);
 }
@@ -1403,9 +1411,11 @@ bool CApplicationPlayer::IsPaused() const
   return (GetPlaySpeed() == 0);
 }
 
-bool CApplicationPlayer::IsPlaying() const
+bool CApplicationPlayer::IsPlaying(bool* notificationQualified) const
 {
   std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   return (player && player->IsPlaying());
 }
 
@@ -1427,19 +1437,32 @@ bool CApplicationPlayer::IsPausedPlayback(bool* notificationQualified) const
   return speed == 0.0f && player->IsPlaying();
 }
 
-bool CApplicationPlayer::IsPlayingAudio() const
+bool CApplicationPlayer::IsPlayingAudio(bool* notificationQualified) const
 {
-  return (IsPlaying() && !HasVideo() && HasAudio());
+  if (!notificationQualified)
+    return IsPlaying() && !HasVideo() && HasAudio();
+  const auto player = GetInternal();
+  *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
+  return player && player->IsPlaying() && !player->HasVideo() && player->HasAudio();
 }
 
-bool CApplicationPlayer::IsPlayingVideo() const
+bool CApplicationPlayer::IsPlayingVideo(bool* notificationQualified) const
 {
-  return (IsPlaying() && HasVideo());
+  if (!notificationQualified)
+    return IsPlaying() && HasVideo();
+  const auto player = GetInternal();
+  *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
+  return player && player->IsPlaying() && player->HasVideo();
 }
 
-bool CApplicationPlayer::IsPlayingGame() const
+bool CApplicationPlayer::IsPlayingGame(bool* notificationQualified) const
 {
-  return (IsPlaying() && HasGame());
+  const auto player = GetInternal();
+  // VideoPlayer inherits the fixed false HasGame() implementation. Its lifecycle
+  // is irrelevant to this negative answer. Other cores retain their own authority.
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
+  return player && player->IsPlaying() && player->HasGame();
 }
 
 bool CApplicationPlayer::IsPlayingRDS() const
@@ -1447,9 +1470,11 @@ bool CApplicationPlayer::IsPlayingRDS() const
   return (IsPlaying() && HasRDS());
 }
 
-bool CApplicationPlayer::IsLiveStream() const
+bool CApplicationPlayer::IsLiveStream(bool* notificationQualified) const
 {
   std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   if (player)
     return player->IsLiveStream();
 
@@ -1512,9 +1537,11 @@ bool CApplicationPlayer::IsPassthrough() const
   return (player && player->IsPassthrough());
 }
 
-bool CApplicationPlayer::CanSeek() const
+bool CApplicationPlayer::CanSeek(bool* notificationQualified) const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   return (player && player->CanSeek());
 }
 
@@ -1549,11 +1576,11 @@ void CApplicationPlayer::SeekTimeRelative(int64_t iTime)
   }
 }
 
-int64_t CApplicationPlayer::GetTime() const
+int64_t CApplicationPlayer::GetTime(bool observeGuiSeconds) const
 {
   std::shared_ptr<const IPlayer> player = GetInternal();
   if (player)
-    return CDataCacheCore::GetInstance().GetPlayTime();
+    return CDataCacheCore::GetInstance().GetPlayTime(observeGuiSeconds);
   else
     return 0;
 }
@@ -1590,8 +1617,8 @@ int64_t CApplicationPlayer::GetTotalTime() const
   std::shared_ptr<const IPlayer> player = GetInternal();
   if (player)
   {
-    int64_t total = CDataCacheCore::GetInstance().GetMaxTime() - CDataCacheCore::GetInstance().GetMinTime();
-    return total;
+    const auto timing = CDataCacheCore::GetInstance().GetPlayTimesSnapshot();
+    return timing.max - timing.min;
   }
   else
     return 0;
@@ -1676,9 +1703,11 @@ bool CApplicationPlayer::GetSubtitleVisible() const
   return player && player->GetSubtitleVisible();
 }
 
-bool CApplicationPlayer::CanPause() const
+bool CApplicationPlayer::CanPause(bool* notificationQualified) const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   return (player && player->CanPause());
 }
 
@@ -1700,12 +1729,12 @@ std::shared_ptr<TextCacheStruct_t> CApplicationPlayer::GetTeletextCache()
     return {};
 }
 
-float CApplicationPlayer::GetPercentage() const
+float CApplicationPlayer::GetPercentage(bool observeGuiPercentage) const
 {
   std::shared_ptr<const IPlayer> player = GetInternal();
   if (player)
   {
-    float fPercent = CDataCacheCore::GetInstance().GetPlayPercentage();
+    float fPercent = CDataCacheCore::GetInstance().GetPlayPercentage(observeGuiPercentage);
     return std::max(0.0f, std::min(fPercent, 100.0f));
   }
   else
@@ -2023,9 +2052,11 @@ float CApplicationPlayer::GetPlayTempo() const
     return 0;
 }
 
-bool CApplicationPlayer::SupportsTempo() const
+bool CApplicationPlayer::SupportsTempo(bool* notificationQualified) const
 {
   const std::shared_ptr<const IPlayer> player = GetInternal();
+  if (notificationQualified)
+    *notificationQualified = !player || typeid(*player) == typeid(CVideoPlayer);
   if (player)
     return player->SupportsTempo();
   else

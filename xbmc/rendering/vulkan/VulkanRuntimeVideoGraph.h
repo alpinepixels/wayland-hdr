@@ -177,6 +177,7 @@ public:
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> preparedCandidateTicket;
     KODI::UTILS::FlightVideoWorkIdentity flightIdentity;
     bool pendingSubmission{};
+    bool pendingSubmissionAccepted{};
     std::optional<VideoPictureIdentity> pendingSource;
     std::optional<RenderFrameHandle> pendingHandle;
     bool pendingBobOperation{};
@@ -190,6 +191,33 @@ public:
       return !pendingWorkTicket && (!preparedCandidateTicket || qualifiedPreparedCandidate) &&
              !producerTransactionActive && !pendingSubmission && !pendingBobOperation &&
              !preparedRead && !outstandingReadOwnership && !outstandingPreparationResource;
+    }
+
+    //! Timing-only certificate. The active transaction stays owned; a failed
+    //! submission, missing marker, other read or resource obligation cannot
+    //! share the scheduler deadline. Queue role and ordering are independently
+    //! validated by the scheduler, never inferred from this certificate.
+    [[nodiscard]] bool HasAcceptedSelectionTimingSubmission() const noexcept
+    {
+      return pendingSubmission && pendingSubmissionAccepted &&
+             producerTransactionActive && pendingWorkTicket && pendingWorkTicket->IsValid() &&
+             pendingSource == pendingWorkTicket->source && pendingHandle == pendingWorkTicket->handle &&
+             !pendingBobOperation && !preparedRead && !outstandingReadOwnership &&
+             !outstandingPreparationResource;
+    }
+
+    //! With a retained candidate, the queued head must be that candidate.
+    [[nodiscard]] bool HasAcceptedQueuedSelectionInput(RenderFrameHandle next) const noexcept
+    {
+      if (!next.HasGeneration() || !HasAcceptedSelectionTimingSubmission())
+        return false;
+      if (!preparedCandidateTicket)
+        return pendingWorkTicket->handle == next;
+      return preparedCandidateTicket->IsValid() && preparedCandidateTicket->handle == next &&
+             pendingWorkTicket->handle != next &&
+             preparedCandidateTicket->source.epoch == pendingWorkTicket->source.epoch &&
+             preparedCandidateTicket->source.timelineGeneration == pendingWorkTicket->source.timelineGeneration &&
+             preparedCandidateTicket->source.sequence < pendingWorkTicket->source.sequence;
     }
   };
 
@@ -643,6 +671,7 @@ private:
     RenderFrameHandle handle;
     KODI::VIDEO::GuiCompositionColorDomain color;
     std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation;
+    bool acceptedForSelectionTiming{};
   };
   std::optional<PendingSubmission> m_pendingSubmission;
   std::shared_ptr<PendingBobOperation> m_pendingBobOperation;

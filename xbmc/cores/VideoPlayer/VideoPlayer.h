@@ -47,10 +47,32 @@ struct SPlayerState
   SPlayerState() { Clear(); }
   bool IsCachingForGui() const { return !isInMenu && caching; }
   int CacheLevelForGui() const { return static_cast<int>(cache_level * 100); }
+  enum class GuiCacheChange
+  {
+    NONE,
+    ROUTINE_LEVEL,
+    IMMEDIATE,
+  };
+  GuiCacheChange ClassifyGuiCacheChange(const SPlayerState& other) const
+  {
+    // Capability and chapter consumers must not share the deferrable
+    // cache-level notification, including when both change in one publication.
+    if (canseek != other.canseek || canpause != other.canpause ||
+        cantempo != other.cantempo || chapter != other.chapter ||
+        chapters != other.chapters ||
+        IsCachingForGui() != other.IsCachingForGui())
+      return GuiCacheChange::IMMEDIATE;
+    if (CacheLevelForGui() == other.CacheLevelForGui())
+      return GuiCacheChange::NONE;
+    // A percentage change during buffering or menu playback retains the
+    // existing immediate GUI notification contract.
+    return !caching && !other.caching && !isInMenu && !other.isInMenu
+               ? GuiCacheChange::ROUTINE_LEVEL
+               : GuiCacheChange::IMMEDIATE;
+  }
   bool GuiCacheStateDiffers(const SPlayerState& other) const
   {
-    return IsCachingForGui() != other.IsCachingForGui() ||
-           CacheLevelForGui() != other.CacheLevelForGui();
+    return ClassifyGuiCacheChange(other) != GuiCacheChange::NONE;
   }
   void Clear()
   {
@@ -302,6 +324,7 @@ public:
   bool HasPendingRendererShutdown() const { return !m_renderManager.IsPlaybackStartAllowed(); }
   bool CanRetryRendererShutdown() const { return m_renderManager.CanRetryTerminalOutputDetach(); }
   bool IsPlaying() const override;
+  void StopThread(bool bWait = true) override;
   void Pause() override;
   bool HasVideo() const override;
   bool HasAudio() const override;
@@ -575,6 +598,7 @@ protected:
   void CloseDemuxer();
   void OpenDefaultStreams(bool reset = true);
   void UpdateHasVideoAudio();
+  void PublishStreamPresence(std::atomic_bool& presence, bool present);
 
   void UpdatePlayState(double timeout);
   void PublishGuiPlayerState(SPlayerState state);
@@ -781,8 +805,8 @@ protected:
   CEdl m_Edl;
   bool m_SkipCommercials;
 
-  bool m_HasVideo;
-  bool m_HasAudio;
+  std::atomic_bool m_HasVideo{false};
+  std::atomic_bool m_HasAudio{false};
 
   bool m_updateStreamDetails{false};
 

@@ -16,6 +16,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIMessage.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "windowing/WinSystem.h"
 
 #include <cmath>
 
@@ -30,6 +31,18 @@ CGUIDialogSeekBar::CGUIDialogSeekBar(void)
 }
 
 CGUIDialogSeekBar::~CGUIDialogSeekBar(void) = default;
+
+bool CGUIDialogSeekBar::NeedsFrameMoveDuringDeferredProcessing() const
+{
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  return !winSystem || !winSystem->UsesNativeOwnerMediaExecution();
+}
+
+bool CGUIDialogSeekBar::HasCompleteDeferredProcessingObservation() const
+{
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  return winSystem && winSystem->UsesNativeOwnerMediaExecution();
+}
 
 bool CGUIDialogSeekBar::OnMessage(CGUIMessage& message)
 {
@@ -53,6 +66,21 @@ bool CGUIDialogSeekBar::OnMessage(CGUIMessage& message)
 
 void CGUIDialogSeekBar::FrameMove()
 {
+  UpdateProgressControls();
+  CGUIDialog::FrameMove();
+}
+
+void CGUIDialogSeekBar::DoProcess(unsigned int currentTime, CDirtyRegionList& dirtyregions)
+{
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  if (winSystem && winSystem->UsesNativeOwnerMediaExecution())
+    UpdateProgressControls();
+
+  CGUIDialog::DoProcess(currentTime, dirtyregions);
+}
+
+void CGUIDialogSeekBar::UpdateProgressControls()
+{
   const auto& components = CServiceBroker::GetAppComponents();
   const auto appPlayer = components.GetComponent<CApplicationPlayer>();
   if (!appPlayer->HasPlayer())
@@ -73,7 +101,6 @@ void CGUIDialogSeekBar::FrameMove()
   if (timeshiftProgress != m_lastTimeshiftProgress)
     CONTROL_SELECT_ITEM(POPUP_SEEK_TIMESHIFT_PROGRESS, m_lastTimeshiftProgress = timeshiftProgress);
 
-  CGUIDialog::FrameMove();
 }
 
 int CGUIDialogSeekBar::GetProgress() const

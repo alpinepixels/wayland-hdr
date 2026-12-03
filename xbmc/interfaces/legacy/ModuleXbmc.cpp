@@ -347,7 +347,7 @@ namespace XBMCAddon
 
       bool ret;
       {
-        XBMCAddonUtils::GuiLock lock(nullptr, false);
+        XBMCAddonUtils::GuiLock lock(nullptr, false, XBMCAddonUtils::GuiLockAccess::READ_ONLY);
 
         int id = CServiceBroker::GetGUI()->GetWindowManager().GetTopmostModalDialog();
         if (id == WINDOW_INVALID)

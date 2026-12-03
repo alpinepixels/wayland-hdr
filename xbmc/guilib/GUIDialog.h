@@ -52,6 +52,7 @@ public:
   bool IsDialogRunning() const override { return m_active; }
   bool NeedsDialogProcessing() const override;
   bool HasDormantVisibilityOnlyState() const;
+  bool HasSettledVisibilityProcessingState() const;
   bool IsDialog() const override { return true; }
   bool IsModalDialog() const override { return m_modalityType == DialogModalityType::MODAL; }
   virtual DialogModalityType GetModalityType() const { return m_modalityType; }

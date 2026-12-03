@@ -984,6 +984,40 @@ TEST(TestWaylandFrameCallback, FeedbackDeferralRequiresExactLiveOrdinaryProtocol
   EXPECT_FALSE(Access::HasOnlyOutstandingOrdinaryFeedbackForTesting(candidate, 90, surface));
 }
 
+TEST(TestWaylandFrameCallback, FeedbackContinuationRequiresSingleOrdinaryPresentedReceipt)
+{
+  using Access = TEST::WaylandVulkanOutputRealizationTestAccess;
+  using Feedback = CWinSystemWayland::NativePresentationFeedback;
+  const KODI::WINDOWING::PresentationSurfaceIdentity surface{17};
+  CWinSystemWaylandVulkan system;
+  const auto qualifies = [&] {
+    return Access::HasExactOrdinaryPresentedFeedbackInboxForTesting(system, 90, surface);
+  };
+  EXPECT_FALSE(qualifies());
+  Feedback receipt{};
+  receipt.feedbackId = 90;
+  receipt.surfaceIdentityAtSubmission = surface;
+  receipt.result = Feedback::Result::PRESENTED;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  EXPECT_TRUE(qualifies());
+  EXPECT_EQ(Access::PendingNativePresentationFeedbackCount(system), 1U);
+  EXPECT_FALSE(Access::HasExactOrdinaryPresentedFeedbackInboxForTesting(system, 89, surface));
+  EXPECT_FALSE(Access::HasExactOrdinaryPresentedFeedbackInboxForTesting(system, 90, {18}));
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt, receipt});
+  EXPECT_FALSE(qualifies());
+  receipt.result = Feedback::Result::DISCARDED;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  EXPECT_FALSE(qualifies());
+  receipt.result = Feedback::Result::PRESENTED;
+  receipt.authorityIdentity = 42;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  EXPECT_FALSE(qualifies());
+  receipt.authorityIdentity = 0;
+  Access::SetFeedbackContinuationInboxForTesting(system, {receipt});
+  Access::SeedOwnerFeedbackForTesting(system, 91, surface);
+  EXPECT_FALSE(qualifies());
+}
+
 TEST(TestWaylandFrameCallback, CallbackDeferralRetainsActualPacingEventAndFeedbackInbox)
 {
   using Access = TEST::WaylandVulkanOutputRealizationTestAccess;
@@ -1081,6 +1115,65 @@ TEST(TestWaylandFrameCallback, IndependentLifecycleWithoutRuntimePreservesPendin
   uint64_t generation{};
   EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::ConsumeFrameCallbackRenderPermission(
       system, ready, generation));
+}
+
+TEST(TestWaylandFrameCallback, UnqualifiedSelectionRetryPreservesPreparationAndContentMailboxes)
+{
+  using Access = TEST::WaylandVulkanOutputRealizationTestAccess;
+  using namespace KODI::VIDEO;
+  using KODI::WINDOWING::RuntimeContentRequirement;
+  using KODI::WINDOWING::RuntimeContentRequirementPublication;
+  CWinSystemWaylandVulkan system;
+  bool videoPreparationFirst = true;
+  EXPECT_FALSE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
+  EXPECT_FALSE(videoPreparationFirst);
+
+  VideoOutputPreparationRequest request;
+  request.sourceIdentity = {3, 10, 7};
+  request.intentGeneration = 4;
+  request.rendererLifecycleGeneration = 5;
+  request.rendererExecutionGeneration = 6;
+  request.rendererPolicyGeneration = 7;
+  request.displayPolicyGeneration = 8;
+  request.settingsPolicyGeneration = 9;
+  request.desiredOutputState.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutputState.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutputState.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutputState.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.desiredOutputState.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+  request.desiredEncoding = OutputEncoding::PQ_BT2020;
+  request.desiredMode = VideoOutputMode::HDR_PQ;
+  request.outputImageDescription = OutputImageDescriptionContract{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, {}};
+  ASSERT_TRUE(request.IsValid());
+  ASSERT_TRUE(system.OnVideoOutputPreparationRequested(request));
+  EXPECT_TRUE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
+  EXPECT_TRUE(videoPreparationFirst);
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(std::nullopt));
+  // A supplied absolute deadline is not authority. An absent or expired
+  // committed selection must not consume preparation or content requests.
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+  EXPECT_EQ(Access::PendingVideoOutputPreparation(system), std::optional{request});
+
+  const RuntimeContentRequirementPublication publication{
+      RuntimeContentRequirement::SDR, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+  ASSERT_TRUE(publication.IsValid());
+  system.OnRuntimeContentRequirementChanged(publication);
+  EXPECT_TRUE(Access::ObservePendingRuntimeRequest(system, videoPreparationFirst));
+  EXPECT_FALSE(videoPreparationFirst);
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(std::nullopt));
+  // A supplied absolute deadline is not authority. An absent or expired
+  // committed selection must not consume preparation or content requests.
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+  EXPECT_FALSE(system.CanDeferVideoQueueReplenishmentForSelection(
+      std::chrono::steady_clock::now() - std::chrono::seconds(1)));
+  EXPECT_EQ(Access::PendingVideoOutputPreparation(system), std::optional{request});
+  EXPECT_EQ(Access::PendingRuntimeContentRequirement(system), std::optional{publication});
 }
 
 TEST(TestWaylandFrameCallback, IndependentPreparationCannotGrantCallbackPermission)

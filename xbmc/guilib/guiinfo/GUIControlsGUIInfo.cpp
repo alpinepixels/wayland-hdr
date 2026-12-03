@@ -20,6 +20,7 @@
 #include "guilib/GUIWindowManager.h"
 #include "guilib/GUIProcessingObservation.h"
 #include "guilib/IGUIContainer.h"
+#include "guilib/WindowIDs.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoHelper.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
@@ -49,6 +50,18 @@ void CGUIControlsGUIInfo::SetContainerMoving(int id, bool next, bool scrolling)
 void CGUIControlsGUIInfo::ResetContainerMovingCache()
 {
   m_containerMoves.clear();
+}
+
+bool CGUIControlsGUIInfo::CanObserveAbsentContainerContent(int contextWindow) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate())
+    return false;
+  const CGUIWindow* window = GUIINFO::GetWindow(contextWindow);
+  if (window && (window->GetID() == WINDOW_DIALOG_MUSIC_INFO ||
+                 window->GetID() == WINDOW_DIALOG_SONG_INFO ||
+                 window->GetID() == WINDOW_DIALOG_VIDEO_INFO))
+    return false;
+  return GUIINFO::GetMediaWindow(contextWindow) == nullptr;
 }
 
 bool CGUIControlsGUIInfo::InitCurrentItem(CFileItem* item)
@@ -314,6 +327,12 @@ bool CGUIControlsGUIInfo::GetLabel(std::string& value,
       }
       if (window)
       {
+        // An implicit property query can use the notified numeric context
+        // only when the resolved window is that exact context, not a fallback.
+        if (!info.GetData1() &&
+            (contextWindow == 0 || contextWindow == WINDOW_INVALID ||
+             window->GetID() != contextWindow))
+          GUIProcessingObservationScope::ObserveUnnotifiedInformation();
         value = window->GetProperty(info.GetData3()).asString();
         return true;
       }
@@ -752,7 +771,15 @@ bool CGUIControlsGUIInfo::GetBool(bool& value,
     }
     case WINDOW_IS_VISIBLE:
     {
-      if (info.GetData1())
+      if (info.GetData1() && GUIProcessingObservationScope::IsInformationCandidate())
+      {
+        bool qualified = false;
+        value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(
+            info.GetData1(), false, &qualified);
+        if (!qualified)
+          GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      }
+      else if (info.GetData1())
         value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowVisible(info.GetData1());
       else
         value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowVisible(info.GetData3());

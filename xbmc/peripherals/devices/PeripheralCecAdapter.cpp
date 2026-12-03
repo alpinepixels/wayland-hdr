@@ -9,11 +9,13 @@
 #include "PeripheralCecAdapter.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationEnums.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationVolumeHandling.h"
+#include "application/ApplicationWakeSignal.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -521,8 +523,17 @@ void CPeripheralCecAdapter::SetVolumeTarget(cec_logical_address address)
     appVolume->SetVolume(CApplicationVolumeHandling::VOLUME_MAXIMUM, false);
   }
 
-  std::unique_lock lock(m_critSection);
-  m_volumeTarget = address;
+  bool targetChanged = false;
+  {
+    std::unique_lock lock(m_critSection);
+    targetChanged = m_volumeTarget != address;
+    m_volumeTarget = address;
+  }
+  if (targetChanged)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 cec_logical_address CPeripheralCecAdapter::GetTvVolumeTarget(void)
@@ -546,11 +557,22 @@ void CPeripheralCecAdapter::SetAmpControlsVolume(bool bSetTo)
 
 void CPeripheralCecAdapter::SetAmpMuted(bool bSetTo)
 {
-  std::unique_lock lock(m_critSection);
-  /* the mute state belongs to whichever device handles volume, so leave it alone while the amp
-     reports one it is not acting on */
-  if (m_volumeTarget == CECDEVICE_AUDIOSYSTEM)
-    m_bIsMuted = bSetTo;
+  bool changed = false;
+  {
+    std::unique_lock lock(m_critSection);
+    /* the mute state belongs to whichever device handles volume, so leave it alone while the amp
+       reports one it is not acting on */
+    if (m_volumeTarget == CECDEVICE_AUDIOSYSTEM && m_bIsMuted != bSetTo)
+    {
+      m_bIsMuted = bSetTo;
+      changed = true;
+    }
+  }
+  if (changed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void CPeripheralCecAdapter::ProcessVolumeChange(void)
@@ -619,6 +641,8 @@ void CPeripheralCecAdapter::ProcessVolumeChange(void)
         std::unique_lock lock(m_critSection);
         m_bIsMuted = !m_bIsMuted;
       }
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
       break;
     case VOLUME_CHANGE_NONE:
       if (bSendRelease)

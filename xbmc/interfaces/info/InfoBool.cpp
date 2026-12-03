@@ -33,14 +33,21 @@ bool InfoBool::Get(int contextWindow, const CGUIListItem* item)
       Update(contextWindow, updateItem);
       return;
     }
-    GUIProcessingObservationScope::InformationReadScope read(
-        !m_listItemDependent && CanObserveInformationDependencies());
+    // A compound expression can be decided by an independent, qualified
+    // operand even when another operand refers to a list item. Individual
+    // list-item leaves still cannot certify their own mutable information.
+    GUIProcessingObservationScope::InformationReadScope read(CanObserveInformationDependencies());
     Update(contextWindow, updateItem);
     m_informationDependency = read.GetDependency();
     m_dependencyContext = dependencyContext;
   };
   if (item && m_listItemDependent)
+  {
     update(item);
+    // The explicit-item value and its dependency witness must never be reused
+    // as a cached implicit-context value in the same refresh generation.
+    m_refreshCounter = 0;
+  }
   else
   {
     const auto generation = m_parentRefreshCounter.ObserveRead();

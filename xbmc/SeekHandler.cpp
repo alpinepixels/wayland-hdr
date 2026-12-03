@@ -119,13 +119,13 @@ void CSeekHandler::Reset()
   SetRequireSeek(false);
   m_analogSeek = false;
   m_seekStep = 0;
-  m_seekSize = 0;
+  PublishSeekSize(0);
   ClearTimeCode();
 }
 
 void CSeekHandler::ClearSeekStepValue()
 {
-  m_seekStepValue = 0;
+  SetSeekStepValue(0);
 }
 
 void CSeekHandler::CancelSeekAndClearSeekStepValue()
@@ -134,7 +134,7 @@ void CSeekHandler::CancelSeekAndClearSeekStepValue()
   SetRequireSeek(false);
   m_analogSeek = false;
   m_seekStep = 0;
-  m_seekSize = 0;
+  PublishSeekSize(0);
   ClearSeekStepValue();
 }
 
@@ -215,7 +215,7 @@ void CSeekHandler::Seek(bool forward, float amount, float duration /* = 0 */, bo
   // calculate our seek amount
   if (analogSeek)
   {
-    m_seekStepValue = 0;
+    SetSeekStepValue(0);
 
     //100% over 1 second.
     float speed = 100.0f;
@@ -240,7 +240,7 @@ void CSeekHandler::Seek(bool forward, float amount, float duration /* = 0 */, bo
     const int seekSeconds = GetSeekStepSize(type, m_seekStep);
     if (seekSeconds != 0)
     {
-      m_seekStepValue = GetSeekStepValue(type, m_seekStep);
+      SetSeekStepValue(GetSeekStepValue(type, m_seekStep));
       SetSeekSize(seekSeconds);
     }
     else
@@ -264,7 +264,7 @@ void CSeekHandler::SeekSeconds(int seconds, int seekStepValue)
     return;
 
   std::unique_lock lock(m_critSection);
-  m_seekStepValue = seekStepValue;
+  SetSeekStepValue(seekStepValue);
   SetSeekSize(seconds);
 
   // perform relative seek
@@ -295,9 +295,28 @@ void CSeekHandler::SetSeekSize(double seekSize)
   const double minSeekSize{static_cast<double>(appPlayer->GetMinTime() - playTime) / 1000.0};
   const double maxSeekSize{static_cast<double>(appPlayer->GetMaxTime() - playTime) / 1000.0};
 
-  m_seekSize = seekSize > 0
-    ? std::min(seekSize, maxSeekSize)
-    : std::max(seekSize, minSeekSize);
+  PublishSeekSize(seekSize > 0 ? std::min(seekSize, maxSeekSize)
+                              : std::max(seekSize, minSeekSize));
+}
+
+void CSeekHandler::PublishSeekSize(double seekSize)
+{
+  const bool changed = MathUtils::round_int(m_seekSize) != MathUtils::round_int(seekSize);
+  m_seekSize = seekSize;
+  if (changed)
+    NotifySeekGuiState();
+}
+
+void CSeekHandler::SetSeekStepValue(int value)
+{
+  // ClearSeekStepValue is also a public entry point. All nested callers
+  // already hold this recursive critical section.
+  std::unique_lock lock(m_critSection);
+  if (m_seekStepValue != value)
+  {
+    m_seekStepValue = value;
+    NotifySeekGuiState();
+  }
 }
 
 bool CSeekHandler::InProgress(
@@ -561,7 +580,7 @@ bool CSeekHandler::SeekTimeCode(const CAction &action)
       const int seekSeconds = GetTimeCodeSeconds();
       std::unique_lock lock(m_critSection);
 
-      m_seekStepValue = 0;
+      SetSeekStepValue(0);
       g_application.SeekTime(seekSeconds);
       Reset();
       return true;

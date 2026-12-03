@@ -534,6 +534,25 @@ MakeResolvedVideoFieldProcessingRequirement(
                                               *selected, identity, framePtsTicks);
 }
 
+// A qualified progressive picture resolves to SINGLE regardless of the
+// configured deinterlacing method or the renderer's double-pass capability.
+// Publish that actual contract at materialization, not a provisional request.
+[[nodiscard]] inline std::optional<VideoFieldProcessingRequirement>
+MakeProgressiveVideoFieldProcessingRequirement(
+    const VideoSourceScanState& sourceScan,
+    const VideoExecutionScanState& executionScan,
+    const VideoSourceTemporalState& sourceTemporal,
+    VideoScanDeinterlaceIntent requested,
+    const VideoPictureIdentity& identity,
+    std::optional<double> framePtsTicks) noexcept
+{
+  if (sourceScan.scan != VideoSourceScanType::PROGRESSIVE ||
+      executionScan.scan != VideoSourceScanType::PROGRESSIVE)
+    return std::nullopt;
+  return MakeResolvedVideoFieldProcessingRequirement(sourceScan, executionScan, sourceTemporal,
+                                                      requested, false, identity, framePtsTicks);
+}
+
 [[nodiscard]] inline std::optional<VideoFieldExecutionSample> ResolveVideoFieldExecutionSample(
     const VideoFieldProcessingRequirement& requirement,
     const VideoPictureIdentity& identity,

@@ -43,6 +43,30 @@ struct TelemetryStatisticsSnapshot
   }
 };
 
+// The current value is inclusive at maximumAge. Observe the first clock tick
+// on which its value can change, without scheduling already-expired samples.
+template<typename T, typename Clock>
+[[nodiscard]] std::optional<typename Clock::time_point> TelemetryCurrentTransitionDeadline(
+    const TelemetryStatisticsSnapshot<T, Clock>& stat,
+    typename Clock::time_point now,
+    typename Clock::duration maximumAge)
+{
+  using Duration = typename Clock::duration;
+  using TimePoint = typename Clock::time_point;
+  if (!stat.current || maximumAge < Duration::zero())
+    return std::nullopt;
+  const auto sampledAt = stat.current->sampledAt;
+  if (now < sampledAt)
+    return sampledAt;
+  if (maximumAge == Duration::max() ||
+      sampledAt > TimePoint::max() - maximumAge - Duration{1})
+    return std::nullopt;
+  const auto expiresAt = sampledAt + maximumAge + Duration{1};
+  if (now >= expiresAt)
+    return std::nullopt;
+  return expiresAt;
+}
+
 /*! Constant-memory accumulator. Unweighted gauges use an arithmetic sample mean.
  *  Interval-derived values should use AddTimeWeighted; their mean is weighted by the
  *  duration represented by each observation. Current validity expires independently

@@ -62,6 +62,8 @@ public:
   using Collector =
       std::function<std::optional<GpuTelemetrySnapshot>(const GpuTelemetryDeviceAuthority&)>;
 
+  static constexpr auto SAMPLE_INTERVAL = std::chrono::seconds(1);
+
   static GpuTelemetrySamplingService& GetInstance();
 
   explicit GpuTelemetrySamplingService(GpuTelemetryStore& store = GpuTelemetryStore::GetInstance(),

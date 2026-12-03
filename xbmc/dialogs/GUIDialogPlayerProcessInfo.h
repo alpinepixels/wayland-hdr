@@ -38,6 +38,7 @@ public:
   bool OnAction(const CAction& action) override;
   // All presentation row updates and dialog timers belong to DoProcess, not FrameMove.
   bool NeedsFrameMoveDuringDeferredProcessing() const override { return false; }
+  bool HasCompleteDeferredProcessingObservation() const override { return true; }
 
 protected:
   void Open_Internal(bool bProcessRenderLoop, const std::string& param = "") override;

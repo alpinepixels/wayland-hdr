@@ -75,7 +75,8 @@ public:
                 const CFileItem* item,
                 int contextWindow,
                 const CGUIInfo& info,
-                std::string* fallback) const;
+                std::string* fallback,
+                bool currentItemQuery = false) const;
 
   /*!
    * @brief Get a GUIInfoManager integer value from one of the registered providers.
@@ -99,7 +100,8 @@ public:
                const CGUIListItem* item,
                int contextWindow,
                const CGUIInfo& info,
-               bool managerOwnsUnansweredQuery = false) const;
+               bool managerOwnsUnansweredQuery = false,
+               bool currentItemQuery = false) const;
 
   /*!
    * @brief Set new audio/video/subtitle stream info data at all registered providers.
@@ -122,6 +124,7 @@ public:
    * @return The system guiinfo provider.
    */
   CSystemGUIInfo& GetSystemInfoProvider() { return m_systemGUIInfo; }
+  const CSystemGUIInfo& GetSystemInfoProvider() const { return m_systemGUIInfo; }
 
   /*!
    * @brief Get the pictures guiinfo provider.
@@ -142,6 +145,10 @@ public:
   CLibraryGUIInfo& GetLibraryInfoProvider() { return m_libraryGUIInfo; }
 
 private:
+  bool HasOnlyKnownProviders() const;
+  bool HasPvrProvider() const;
+  bool IsObservableCurrentItem(const CFileItem* item) const;
+
   std::vector<IGUIInfoProvider*> m_providers;
 
   CAddonsGUIInfo m_addonsGUIInfo;

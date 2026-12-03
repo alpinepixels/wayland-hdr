@@ -20,7 +20,9 @@
 
 namespace XBMCAddonUtils
 {
-  GuiLock::GuiLock(XBMCAddon::LanguageHook* languageHook, bool offScreen)
+  GuiLock::GuiLock(XBMCAddon::LanguageHook* languageHook, bool offScreen,
+                   GuiLockAccess access,
+                   std::source_location publisher)
     : m_languageHook(languageHook), m_offScreen(offScreen)
   {
     if (!m_languageHook)
@@ -29,7 +31,7 @@ namespace XBMCAddonUtils
       m_languageHook->DelayedCallOpen();
 
     if (!m_offScreen)
-      g_application.LockFrameMoveGuard();
+      g_application.LockFrameMoveGuard(access == GuiLockAccess::READ_ONLY, publisher);
   }
 
   GuiLock::~GuiLock()

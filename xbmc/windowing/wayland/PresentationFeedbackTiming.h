@@ -191,6 +191,7 @@ enum class EarlyVideoSelectionCadenceBound
 {
   MAXIMUM_OFFSET,
   ALIGNED_NEAR_DUE_BOUNDARY,
+  ALIGNED_LATE_CADENCE_SIDE,
 };
 
 //! A bounded wake at the first grid step that could make a verified EARLY
@@ -253,7 +254,7 @@ inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
   // Retain the full offset bound for callers without that certificate and keep
   // the existing clock, freshness, target and refresh qualification unchanged.
   const bool alignedBoundary =
-      cadenceBound == EarlyVideoSelectionCadenceBound::ALIGNED_NEAR_DUE_BOUNDARY;
+      cadenceBound != EarlyVideoSelectionCadenceBound::MAXIMUM_OFFSET;
   const double holdMargin = KODI::VIDEO::CADENCE_HOLD_MARGIN_PERIODS *
                             std::max(periodNs, static_cast<double>(sample.refreshNs));
   double safeDistance = std::min(
@@ -264,8 +265,35 @@ inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
   // strictly earlier grid steps. The next grid step remains the minimum wake.
   if (alignedBoundary)
     safeDistance = std::nextafter(safeDistance, -std::numeric_limits<double>::infinity());
-  const auto skippedSteps =
-      static_cast<int64_t>(std::max(0.0, safeDistance) / sample.refreshNs);
+  auto skippedSteps = static_cast<int64_t>(std::max(0.0, safeDistance) / sample.refreshNs);
+  if (cadenceBound == EarlyVideoSelectionCadenceBound::ALIGNED_LATE_CADENCE_SIDE)
+  {
+    // An accepted EARLY observation may also certify an established late (-1)
+    // cadence side. HoldCadencePhase cannot advance raw time on that side.
+    // Skipping an evaluation is only equivalent if every omitted grid step
+    // would also retain that side. The projected phase drifts linearly with
+    // the difference between the observed media period and the physical grid.
+    // Bound the entire range, including the existing clock uncertainty. If it
+    // can wrap at half a period or establish a positive side, keep the original
+    // side-independent bound. No extra margin or timing estimate is invented.
+    const double rawDistance = std::nextafter(
+        std::min(distanceToNearDueUs * 1000.0 - CLOCK_GUARD_NS,
+                 static_cast<double>(MAXIMUM_WAIT_NS + sample.refreshNs)),
+        -std::numeric_limits<double>::infinity());
+    const auto lateSteps =
+        static_cast<int64_t>(std::max(0.0, rawDistance) / sample.refreshNs);
+    if (lateSteps > skippedSteps)
+    {
+      const double phase = std::remainder(-distanceToNearDueUs * 1000.0, periodNs);
+      const double drift = static_cast<double>(sample.refreshNs) - periodNs;
+      const double firstPhase = phase + drift;
+      const double lastPhase = phase + lateSteps * drift;
+      const double actualHoldMargin = KODI::VIDEO::CADENCE_HOLD_MARGIN_PERIODS * periodNs;
+      if (std::min(firstPhase, lastPhase) - CLOCK_GUARD_NS > -periodNs / 2.0 &&
+          std::max(firstPhase, lastPhase) + CLOCK_GUARD_NS < actualHoldMargin)
+        skippedSteps = lateSteps;
+    }
+  }
   const int64_t delay = *step - nowNs + skippedSteps * sample.refreshNs;
   const int64_t freshness = maximumSampleAgeNs - std::max<int64_t>(sampleAgeNs, 0);
   const int64_t bounded = std::min({delay, MAXIMUM_WAIT_NS, freshness});

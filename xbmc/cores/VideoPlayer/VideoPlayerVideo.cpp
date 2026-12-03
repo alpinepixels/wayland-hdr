@@ -1632,7 +1632,7 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   m_renderManager.HandleGUIRenderStarvation();
   const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(
       m_bAbortOutput, maxWaitTime, [this]() { return m_messageQueue.HasPriorityMessages(); },
-      pPicture->identity, presentationRequest);
+      pPicture->identity, presentationRequest, pPicture, &colorPolicy);
   if (!outputAdmission)
   {
     if (waitOutcome.reservation.IsValid())

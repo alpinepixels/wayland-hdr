@@ -820,6 +820,21 @@ public:
     system.HandleNativePresentationFeedback(feedback);
   }
 
+  static void SetFeedbackContinuationInboxForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::deque<CWinSystemWayland::NativePresentationFeedback> feedbacks)
+  {
+    std::lock_guard lock(system.m_firstPresentationFeedbackMutex);
+    system.m_pendingNativePresentationFeedback = std::move(feedbacks);
+  }
+
+  static bool HasExactOrdinaryPresentedFeedbackInboxForTesting(
+      CWinSystemWaylandVulkan& system, uint64_t identity,
+      KODI::WINDOWING::PresentationSurfaceIdentity surface)
+  {
+    return system.HasExactOrdinaryPresentedFeedbackInbox(identity, surface);
+  }
+
   static size_t PendingNativePresentationFeedbackCount(
       CWinSystemWaylandVulkan& system)
   {
@@ -1376,6 +1391,12 @@ public:
   static bool HasVideoOutputPreparationIntent(const CWinSystemWaylandVulkan& system)
   {
     return system.m_runtimeRecipe.videoOutputPreparationIntent.has_value();
+  }
+
+  static bool ObservePendingRuntimeRequest(CWinSystemWaylandVulkan& system,
+                                           bool& videoPreparationFirst)
+  {
+    return system.HasPendingOwnerRuntimeRequests(nullptr, true, &videoPreparationFirst);
   }
 
   static std::optional<KODI::VIDEO::VideoOutputPreparationRequest>

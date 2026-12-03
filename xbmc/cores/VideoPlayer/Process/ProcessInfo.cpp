@@ -9,6 +9,7 @@
 #include "ProcessInfo.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "cores/DataCacheCore.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
@@ -670,9 +671,14 @@ bool CProcessInfo::IsSeeking()
 
 void CProcessInfo::SetStateRealtime(bool state)
 {
-  std::unique_lock lock(m_stateSection);
-
-  m_realTimeStream = state;
+  {
+    std::unique_lock lock(m_stateSection);
+    if (m_realTimeStream == state)
+      return;
+    m_realTimeStream = state;
+  }
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 bool CProcessInfo::IsRealtimeStream()

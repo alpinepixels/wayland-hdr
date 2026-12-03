@@ -174,9 +174,15 @@ public:
   }
   [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferrals(
       uint64_t callbackIdentity, bool feedbackWait) override;
+  [[nodiscard]] bool CanDeferVideoQueueReplenishmentForSelection(
+      std::optional<std::chrono::steady_clock::time_point> deadline) override;
   [[nodiscard]] bool CanContinueOwnerPresentationWaitAfterCallback(
       const OwnerPresentationWaitDeferrals& deferrals) override;
-  [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait() override;
+  [[nodiscard]] bool CanSettleOwnerPresentationWaitFeedback(
+      const OwnerPresentationWaitDeferrals& deferrals) override;
+  [[nodiscard]] bool ReconcileOwnerPresentationWaitAfterFeedback(
+      const OwnerPresentationWaitDeferrals& deferrals) override;
+  [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait(bool* freshSelectionEvaluated = nullptr) override;
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
@@ -515,7 +521,14 @@ private:
           settlement) noexcept;
 
   [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerPresentationWaitDeferralsInternal(
-      uint64_t callbackIdentity, bool feedbackWait, bool callbackDelivered);
+      uint64_t callbackIdentity, bool feedbackWait, bool callbackDelivered,
+      bool selectionWait = false, bool* lateVideoPreparation = nullptr,
+      bool feedbackDelivered = false);
+  [[nodiscard]] bool HasExactOrdinaryPresentedFeedbackInbox(
+      uint64_t feedbackIdentity, KODI::WINDOWING::PresentationSurfaceIdentity surface);
+  bool ReconcileSteadyStateOwnerFrameCallback(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::VIDEO::PresentationTargetInstance& target);
   [[nodiscard]] bool CheckRuntimeOwnerThread() noexcept;
   [[nodiscard]] static std::optional<
       KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent>
@@ -553,7 +566,8 @@ private:
   [[nodiscard]] bool ProgressOwnerPresentationRelease(bool acceptedAcquireOnly,
                                                        bool* submittedStepAdvanced);
   [[nodiscard]] bool HasPendingOwnerRuntimeRequests(const char** blocker = nullptr,
-                                                    bool includeVideoPublications = true) const;
+                                                    bool includeVideoPublications = true,
+                                                    bool* videoPreparationFirst = nullptr) const;
   [[nodiscard]] bool ObserveNativeRenderOpportunity();
   [[nodiscard]] bool ProgressNativeRenderLifecycle(bool callbackReady,
                                                     uint64_t completedCallbackGeneration);
@@ -663,7 +677,9 @@ private:
       uint64_t targetGeneration = 0) noexcept;
   void ProgressQueuedVideoPreparation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
-      const KODI::VIDEO::VideoPresentationInfo& presentation) noexcept;
+      const KODI::VIDEO::VideoPresentationInfo& presentation,
+      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& requiredPendingHead =
+          std::nullopt) noexcept;
   void PublishCurrentVideoFrame(
       bool* reconciledCurrentT = nullptr,
       bool recordCurrentTReconciliation = false,
@@ -835,13 +851,23 @@ private:
     KODI::VIDEO::OutputOwnerInstanceIdentity runtimeOwner;
     uint64_t runtimeGeneration;
     KODI::VIDEO::VideoSelectionDeadline observation;
+    // If the queued head is still producer-owned, the due owner opportunity
+    // services its exact preparation before selection. This is not completion.
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead;
   };
   std::optional<OwnerVideoSelectionDeadline> m_ownerVideoSelectionDeadline;
   bool CommitOwnerEarlyVideoSelection(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::VIDEO::EarlyVideoSelectionWindow& timing,
       KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
-      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure);
+      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
+      std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead = std::nullopt);
+  bool AdmitOwnerSelectionWithPendingProducer(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const std::optional<KODI::VIDEO::EarlyVideoSelectionWindow>& timing,
+      KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
+      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
+      bool* freshSelectionEvaluated = nullptr);
   void ResetOwnerVideoSelectionDeadline() noexcept;
   [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};

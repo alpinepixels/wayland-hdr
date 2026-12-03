@@ -26,6 +26,7 @@
 #include "threads/test/TestHelpers.h"
 
 #include <atomic>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -781,6 +782,25 @@ TEST(TestApplicationWakeSignal, EarlierNotificationCannotBeLost)
   EXPECT_NE(observed, signal.Snapshot());
 }
 
+TEST(TestApplicationWakeSignal, DiagnosticPublisherIdentityPreservesWakeAuthority)
+{
+  using KODI::APPLICATION::WakePublisherIdentity;
+  constexpr auto identity = WakePublisherIdentity("xbmc/application/Application.cpp", 42);
+  static_assert(identity == WakePublisherIdentity("/home/build/xbmc/application/Application.cpp", 42));
+  static_assert(identity == WakePublisherIdentity("C:\\source\\xbmc\\application\\Application.cpp", 42));
+  static_assert(identity != WakePublisherIdentity("xbmc/application/Application.cpp", 43));
+  static_assert(identity != WakePublisherIdentity("xbmc/cores/DataCacheCore.cpp", 42));
+  CApplicationWakeSignal signal;
+  for (const auto reason : {ApplicationWakeReason::GUI_STATE, ApplicationWakeReason::SCRIPT_WORK})
+  {
+    const auto before = signal.Snapshot();
+    signal.Notify(reason, identity);
+    EXPECT_TRUE(signal.WaitForChangeFor(before, 0ms));
+    EXPECT_EQ(signal.Snapshot(), signal.SnapshotFor(CApplicationWakeSignal::ReasonBit(reason)));
+    EXPECT_EQ(signal.Snapshot(), signal.SnapshotGuiWork());
+  }
+}
+
 TEST(TestApplicationWakeSignal, NotifyReleasesWaitingOwner)
 {
   CApplicationWakeSignal signal;
@@ -1129,6 +1149,67 @@ TEST(TestApplicationWakeSignal, CallbackContinuationRejectsRacingIndependentWork
   signal.Notify(Reason::FRAME_CALLBACK, 47);
   signal.Close();
   EXPECT_FALSE(signal.CanContinueNativeMediaWaitAfterCallback(pass, true, {}, 47));
+}
+
+TEST(TestApplicationWakeSignal, FeedbackContinuationRetainsExactReasonBoundary)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  const auto deadline = std::chrono::steady_clock::now();
+  signal.Notify(Reason::FRAME_CALLBACK, 47);
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  const auto feedback = signal.ObserveExactReason(Reason::PRESENTATION_FEEDBACK).generation;
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  const auto returned = signal.Snapshot();
+  const auto observed = signal.ObserveNativeMediaFeedbackContinuation(pass, returned, true, {}, 47, 90);
+  ASSERT_TRUE(observed);
+  EXPECT_EQ(*observed, feedback);
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, {}, 47, 90));
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, {}, 47).notified);
+  uint64_t cursor{};
+  EXPECT_TRUE(signal.DispatchExactReasonSince(Reason::PRESENTATION_FEEDBACK, cursor, [] {}));
+  EXPECT_EQ(cursor, feedback);
+  CApplicationWakeSignal::NativeMediaWaitHints resumed{};
+  resumed.feedback = cursor;
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, true, resumed, 47).notified);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, true, resumed, 47).notified);
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, true, resumed, 47, 90));
+}
+
+TEST(TestApplicationWakeSignal, FeedbackContinuationRejectsIndependentAndRepeatedWork)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::APP_INPUT, Reason::GUI_STATE, Reason::WAYLAND_INPUT,
+                            Reason::SCRIPT_WORK, Reason::GPU_COMPLETION, Reason::VIDEO_ADMISSION,
+                            Reason::CALLBACK_INVALIDATED, Reason::OUTPUT_ENVIRONMENT,
+                            Reason::PRESENTATION_CANDIDATE, Reason::RENDER_MANAGER_MAINTENANCE,
+                            Reason::RENDER_MANAGER_RETIREMENT, Reason::FRAME_CALLBACK,
+                            Reason::PRESENTATION_FEEDBACK, Reason::UNSPECIFIED})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(Reason::FRAME_CALLBACK, 47);
+    signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+    const auto returned = signal.Snapshot();
+    EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, true, {}, 48, 90));
+    EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, true, {}, 47, 91));
+    EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned - 1, true, {}, 47, 90));
+    signal.Notify(reason, 90);
+    EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, signal.Snapshot(), true, {}, 47, 90));
+    CApplicationWakeSignal::NativeMediaWaitHints resumed{};
+    resumed.feedback = returned;
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(),
+                                               true, resumed, 47).notified);
+  }
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::FRAME_CALLBACK, 47);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  signal.Close();
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, signal.Snapshot(), true, {}, 47, 90));
 }
 
 TEST(TestApplicationWakeSignal, CallbackDeferralRejectsForeignRepeatedOrUnqualifiedCallbacks)
@@ -1829,4 +1910,52 @@ TEST(TestApplicationWakeSignal, WsiHintsPreserveCallbackFeedbackAndOtherObligati
   work.Close();
   EXPECT_FALSE(work.DispatchReasonsSince(reasons, wsiCursor, dispatch));
   EXPECT_EQ(calls, 2);
+}
+
+TEST(TestApplicationWakeSignal, QualifiedCacheLevelWaitPreservesGuiGenerationAndOtherWork)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::GUI_STATE, Reason::APP_INPUT, Reason::SCRIPT_WORK,
+                            Reason::PRESENTATION_FEEDBACK, Reason::VIDEO_ADMISSION,
+                            Reason::GPU_COMPLETION, Reason::CLOSE})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    const auto gui = signal.SnapshotGuiWork();
+    const auto due = std::chrono::steady_clock::now();
+    signal.Notify(Reason::PLAYER_CACHE_LEVEL);
+    const auto cacheGeneration = signal.Snapshot();
+    EXPECT_GT(signal.SnapshotGuiWork(), gui);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, due, false, {}).notified);
+    EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, due, false, {0, 0, true}).notified);
+    EXPECT_EQ(signal.ObserveExactReason(Reason::PLAYER_CACHE_LEVEL).generation, cacheGeneration);
+    signal.Notify(reason);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, due, false, {0, 0, true}).notified);
+    EXPECT_EQ(signal.ObserveExactReason(Reason::PLAYER_CACHE_LEVEL).generation, cacheGeneration);
+  }
+}
+
+TEST(TestApplicationWakeSignal, ReadOnlyGuardAcquisitionRetainsMutationAndContentionWakes)
+{
+  using Admission = KODI::APPLICATION::ExternalFrameMoveAdmission;
+  std::mutex guard;
+  unsigned wakes = 0;
+  Admission::AcquireGuard(guard, true, [&] { ++wakes; });
+  guard.unlock();
+  EXPECT_EQ(wakes, 0u);
+  Admission::AcquireGuard(guard, false, [&] { ++wakes; });
+  guard.unlock();
+  EXPECT_EQ(wakes, 1u);
+
+  std::promise<void> notified;
+  auto notification = notified.get_future();
+  guard.lock();
+  std::thread reader([&] {
+    Admission::AcquireGuard(guard, true, [&] { notified.set_value(); });
+    guard.unlock();
+  });
+  const auto status = notification.wait_for(2s);
+  guard.unlock();
+  reader.join();
+  EXPECT_EQ(status, std::future_status::ready);
 }

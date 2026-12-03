@@ -10,7 +10,9 @@
 
 #include "ServiceBroker.h"
 #include "WinSystem.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
+#include "application/ApplicationWakeSignal.h"
 #include "application/ApplicationPlayer.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -405,6 +407,7 @@ void CGraphicContext::SetVideoResolution(RESOLUTION res, bool forceUpdate)
 void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res, bool forceUpdate)
 {
   RESOLUTION lastRes = m_Resolution;
+  const bool oldFullScreenRoot = m_bFullScreenRoot;
 
   // If the user asked us to guess, go with desktop
   if (!IsValidResolution(res))
@@ -472,6 +475,13 @@ void CGraphicContext::SetVideoResolutionInternal(RESOLUTION res, bool forceUpdat
     CGUIComponent *gui = CServiceBroker::GetGUI();
     if (gui)
       gui->GetWindowManager().SendMessage(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WINDOW_RESIZE);
+
+    if (lastRes != m_Resolution || oldFullScreenRoot != m_bFullScreenRoot ||
+        origScreenWidth != m_iScreenWidth || origScreenHeight != m_iScreenHeight)
+    {
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+    }
   }
   else
   {

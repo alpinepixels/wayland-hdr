@@ -12,7 +12,9 @@
 #include "application/AppInboundProtocol.h"
 #include "cores/EdlEdit.h"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <utility>
 
@@ -28,21 +30,68 @@ CDataCacheCore& CDataCacheCore::GetInstance()
   return CServiceBroker::GetDataCacheCore();
 }
 
+namespace
+{
+bool GuiDurationDiffers(int64_t oldMin, int64_t oldMax, int64_t newMin, int64_t newMax)
+{
+  const auto oldDuration = oldMax - oldMin;
+  const auto newDuration = newMax - newMin;
+  return (oldDuration > 0) != (newDuration > 0) ||
+         std::lrint(static_cast<double>(oldDuration) / 1000.0) !=
+             std::lrint(static_cast<double>(newDuration) / 1000.0);
+}
+
+float PlayPercentage(int64_t current, int64_t min, int64_t max)
+{
+  const int64_t duration = max - min;
+  return duration > 0 ? current * 100 / static_cast<float>(duration) : 0.0f;
+}
+
+long GuiPercentage(int64_t current, int64_t min, int64_t max)
+{
+  return std::lrintf(std::clamp(PlayPercentage(current, min, max), 0.0f, 100.0f));
+}
+
+std::optional<float> CacheProgress(int64_t current, int64_t min, int64_t max,
+                                   std::optional<float> offset)
+{
+  if (!offset || !std::isfinite(*offset))
+    return std::nullopt;
+  return std::min(100.0f, std::clamp(PlayPercentage(current, min, max), 0.0f, 100.0f) + *offset);
+}
+
+std::optional<long> GuiCacheProgress(int64_t current, int64_t min, int64_t max,
+                                     std::optional<float> offset)
+{
+  const auto progress = CacheProgress(current, min, max, offset);
+  return progress ? std::optional<long>{std::lrintf(*progress)} : std::nullopt;
+}
+
+long GuiSeconds(int64_t current)
+{
+  return std::lrint(current * 0.001);
+}
+
+void NotifyTimelineGuiChange()
+{
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+} // namespace
+
 void CDataCacheCore::Reset()
 {
   bool hadGuiState = false;
   {
     std::unique_lock lock(m_stateSection);
     hadGuiState = m_stateInfo.m_lastSeekTime != std::chrono::steady_clock::time_point{} ||
-                  m_stateInfo.m_stateSeeking || m_stateInfo.m_speed != 1.0f;
+                  m_stateInfo.m_stateSeeking || m_stateInfo.m_speed != 1.0f ||
+                  m_stateInfo.m_tempo != 1.0f ||
+                  GuiDurationDiffers(m_timeInfo.m_timeMin, m_timeInfo.m_timeMax, 0, 0);
+    hadGuiState = ConsumeGuiTimingChange(0, 0, 0, std::nullopt) || hadGuiState;
     m_stateInfo = {};
     m_timeInfo = {};
     m_playerStateChanged = false;
-  }
-  if (hadGuiState)
-  {
-    if (auto port = CServiceBroker::GetAppPort())
-      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
   {
     std::unique_lock lock(m_videoPlayerSection);
@@ -55,8 +104,11 @@ void CDataCacheCore::Reset()
   }
   {
     std::unique_lock lock(m_contentSection);
+    hadGuiState = hadGuiState || !m_contentInfo.Empty();
     m_contentInfo.Reset();
   }
+  if (hadGuiState)
+    NotifyTimelineGuiChange();
 }
 
 void CDataCacheCore::ResetAudioCache()
@@ -386,11 +438,19 @@ int CDataCacheCore::GetAudioQueueDataLevel()
 
 void CDataCacheCore::SetEditList(const std::vector<EDL::Edit>& editList)
 {
-  std::unique_lock lock(m_contentSection);
-  m_contentInfo.SetEditList(editList);
+  {
+    std::unique_lock lock(m_contentSection);
+    const auto& previous = m_contentInfo.GetEditList();
+    if (std::equal(previous.begin(), previous.end(), editList.begin(), editList.end(),
+                   [](const EDL::Edit& a, const EDL::Edit& b)
+                   { return a.start == b.start && a.end == b.end && a.action == b.action; }))
+      return;
+    m_contentInfo.SetEditList(editList);
+  }
+  NotifyTimelineGuiChange();
 }
 
-const std::vector<EDL::Edit>& CDataCacheCore::GetEditList() const
+std::vector<EDL::Edit> CDataCacheCore::GetEditList() const
 {
   std::unique_lock lock(m_contentSection);
   return m_contentInfo.GetEditList();
@@ -398,11 +458,16 @@ const std::vector<EDL::Edit>& CDataCacheCore::GetEditList() const
 
 void CDataCacheCore::SetCuts(const std::vector<std::chrono::milliseconds>& cuts)
 {
-  std::unique_lock lock(m_contentSection);
-  m_contentInfo.SetCuts(cuts);
+  {
+    std::unique_lock lock(m_contentSection);
+    if (m_contentInfo.GetCuts() == cuts)
+      return;
+    m_contentInfo.SetCuts(cuts);
+  }
+  NotifyTimelineGuiChange();
 }
 
-const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetCuts() const
+std::vector<std::chrono::milliseconds> CDataCacheCore::GetCuts() const
 {
   std::unique_lock lock(m_contentSection);
   return m_contentInfo.GetCuts();
@@ -410,11 +475,16 @@ const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetCuts() const
 
 void CDataCacheCore::SetSceneMarkers(const std::vector<std::chrono::milliseconds>& sceneMarkers)
 {
-  std::unique_lock lock(m_contentSection);
-  m_contentInfo.SetSceneMarkers(sceneMarkers);
+  {
+    std::unique_lock lock(m_contentSection);
+    if (m_contentInfo.GetSceneMarkers() == sceneMarkers)
+      return;
+    m_contentInfo.SetSceneMarkers(sceneMarkers);
+  }
+  NotifyTimelineGuiChange();
 }
 
-const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetSceneMarkers() const
+std::vector<std::chrono::milliseconds> CDataCacheCore::GetSceneMarkers() const
 {
   std::unique_lock lock(m_contentSection);
   return m_contentInfo.GetSceneMarkers();
@@ -422,11 +492,16 @@ const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetSceneMarkers() 
 
 void CDataCacheCore::SetChapters(const std::vector<std::pair<std::string, int64_t>>& chapters)
 {
-  std::unique_lock lock(m_contentSection);
-  m_contentInfo.SetChapters(chapters);
+  {
+    std::unique_lock lock(m_contentSection);
+    if (m_contentInfo.GetChapters() == chapters)
+      return;
+    m_contentInfo.SetChapters(chapters);
+  }
+  NotifyTimelineGuiChange();
 }
 
-const std::vector<std::pair<std::string, int64_t>>& CDataCacheCore::GetChapters() const
+std::vector<std::pair<std::string, int64_t>> CDataCacheCore::GetChapters() const
 {
   std::unique_lock lock(m_contentSection);
   return m_contentInfo.GetChapters();
@@ -434,11 +509,16 @@ const std::vector<std::pair<std::string, int64_t>>& CDataCacheCore::GetChapters(
 
 void CDataCacheCore::SetBookmarks(const std::vector<std::chrono::milliseconds>& bookmarks)
 {
-  std::unique_lock lock(m_contentSection);
-  m_contentInfo.SetBookmarks(bookmarks);
+  {
+    std::unique_lock lock(m_contentSection);
+    if (m_contentInfo.GetBookmarks() == bookmarks)
+      return;
+    m_contentInfo.SetBookmarks(bookmarks);
+  }
+  NotifyTimelineGuiChange();
 }
 
-const std::vector<std::chrono::milliseconds>& CDataCacheCore::GetBookmarks() const
+std::vector<std::chrono::milliseconds> CDataCacheCore::GetBookmarks() const
 {
   std::unique_lock lock(m_contentSection);
   return m_contentInfo.GetBookmarks();
@@ -521,7 +601,11 @@ void CDataCacheCore::SetSpeed(float tempo, float speed)
 {
   std::unique_lock lock(m_stateSection);
 
-  const bool speedChanged = m_stateInfo.m_speed != speed;
+  // Tempo is visible through Player.IsTempo and Player.PlaySpeed only at
+  // normal playback speed. Publish effective changes without waking for
+  // a masked tempo update during trick play.
+  const bool speedChanged = m_stateInfo.m_speed != speed ||
+                            (speed == 1.0f && m_stateInfo.m_tempo != tempo);
   m_stateInfo.m_tempo = tempo;
   m_stateInfo.m_speed = speed;
   lock.unlock();
@@ -600,13 +684,56 @@ bool CDataCacheCore::GetVideoRender()
   return m_stateInfo.m_renderVideoLayer;
 }
 
+void CDataCacheCore::NotifyTimelineBoundsChange()
+{
+  {
+    std::unique_lock lock(m_contentSection);
+    if (m_contentInfo.Empty())
+      return;
+  }
+  NotifyTimelineGuiChange();
+}
+
+bool CDataCacheCore::ConsumeGuiTimingChange(int64_t current,
+                                           int64_t min,
+                                           int64_t max,
+                                           std::optional<float> cacheOffsetPercentage)
+{
+  const bool secondsChanged = m_guiSecondsObserved &&
+      GuiSeconds(m_timeInfo.m_time) != GuiSeconds(current);
+  const bool percentageChanged = m_guiPercentageObserved &&
+      GuiPercentage(m_timeInfo.m_time, m_timeInfo.m_timeMin, m_timeInfo.m_timeMax) !=
+      GuiPercentage(current, min, max);
+  const bool cacheProgressChanged = m_guiCacheProgressObserved &&
+      GuiCacheProgress(m_timeInfo.m_time, m_timeInfo.m_timeMin, m_timeInfo.m_timeMax,
+                       m_timeInfo.m_cacheOffsetPercentage) !=
+      GuiCacheProgress(current, min, max, cacheOffsetPercentage);
+  if (cacheProgressChanged)
+    m_guiCacheProgressObserved = false;
+  if (secondsChanged)
+    m_guiSecondsObserved = false;
+  if (percentageChanged)
+    m_guiPercentageObserved = false;
+  return secondsChanged || percentageChanged || cacheProgressChanged;
+}
+
 void CDataCacheCore::SetPlayTimes(time_t start, int64_t current, int64_t min, int64_t max)
 {
   std::unique_lock lock(m_stateSection);
+  const bool durationChanged =
+      GuiDurationDiffers(m_timeInfo.m_timeMin, m_timeInfo.m_timeMax, min, max);
+  const bool boundsChanged = m_timeInfo.m_startTime != start || m_timeInfo.m_timeMax != max;
+  const bool observedTimingChanged = ConsumeGuiTimingChange(current, min, max, std::nullopt);
   m_timeInfo.m_startTime = start;
   m_timeInfo.m_time = current;
   m_timeInfo.m_timeMin = min;
   m_timeInfo.m_timeMax = max;
+  m_timeInfo.m_cacheOffsetPercentage.reset();
+  lock.unlock();
+  if (durationChanged || observedTimingChanged)
+    NotifyTimelineGuiChange();
+  else if (boundsChanged)
+    NotifyTimelineBoundsChange();
 }
 
 bool CDataCacheCore::SetPlayTimes(const PlaybackTimeSnapshot& snapshot)
@@ -622,12 +749,24 @@ bool CDataCacheCore::SetPlayTimes(const PlaybackTimeSnapshot& snapshot)
     return false;
   }
 
+  const bool durationChanged = GuiDurationDiffers(m_timeInfo.m_timeMin, m_timeInfo.m_timeMax,
+                                                  snapshot.min, snapshot.max);
+  const bool boundsChanged = m_timeInfo.m_startTime != snapshot.startTime ||
+                             m_timeInfo.m_timeMax != snapshot.max;
+  const bool observedTimingChanged = ConsumeGuiTimingChange(
+      snapshot.current, snapshot.min, snapshot.max, snapshot.cacheOffsetPercentage);
   m_timeInfo.m_startTime = snapshot.startTime;
   m_timeInfo.m_time = snapshot.current;
   m_timeInfo.m_timeMin = snapshot.min;
   m_timeInfo.m_timeMax = snapshot.max;
   m_timeInfo.m_timelineGeneration = snapshot.timelineGeneration;
   m_timeInfo.m_playbackStateGeneration = snapshot.playbackStateGeneration;
+  m_timeInfo.m_cacheOffsetPercentage = snapshot.cacheOffsetPercentage;
+  lock.unlock();
+  if (durationChanged || observedTimingChanged)
+    NotifyTimelineGuiChange();
+  else if (boundsChanged)
+    NotifyTimelineBoundsChange();
 
   return true;
 }
@@ -652,6 +791,7 @@ PlaybackTimeSnapshot CDataCacheCore::GetPlayTimesSnapshot()
       m_timeInfo.m_timeMax,
       m_timeInfo.m_timelineGeneration,
       m_timeInfo.m_playbackStateGeneration,
+      m_timeInfo.m_cacheOffsetPercentage,
   };
 }
 
@@ -661,9 +801,10 @@ time_t CDataCacheCore::GetStartTime()
   return m_timeInfo.m_startTime;
 }
 
-int64_t CDataCacheCore::GetPlayTime()
+int64_t CDataCacheCore::GetPlayTime(bool observeGuiSeconds)
 {
   std::unique_lock lock(m_stateSection);
+  m_guiSecondsObserved |= observeGuiSeconds;
   return m_timeInfo.m_time;
 }
 
@@ -679,17 +820,38 @@ int64_t CDataCacheCore::GetMaxTime()
   return m_timeInfo.m_timeMax;
 }
 
-float CDataCacheCore::GetPlayPercentage()
+float CDataCacheCore::GetPlayPercentage(bool observeGuiPercentage)
 {
   std::unique_lock lock(m_stateSection);
+  m_guiPercentageObserved |= observeGuiPercentage;
 
   // Note: To calculate accurate percentage, all time data must be consistent,
   //       which is the case for data cache core. Calculation can not be done
   //       outside of data cache core or a possibility to lock the data cache
   //       core from outside would be needed.
-  int64_t iTotalTime = m_timeInfo.m_timeMax - m_timeInfo.m_timeMin;
-  if (iTotalTime <= 0)
-    return 0;
+  return PlayPercentage(m_timeInfo.m_time, m_timeInfo.m_timeMin, m_timeInfo.m_timeMax);
+}
 
-  return m_timeInfo.m_time * 100 / static_cast<float>(iTotalTime);
+std::optional<float> CDataCacheCore::AcquireGuiCacheProgress()
+{
+  std::unique_lock lock(m_stateSection);
+  const auto progress = CacheProgress(m_timeInfo.m_time, m_timeInfo.m_timeMin,
+                                      m_timeInfo.m_timeMax, m_timeInfo.m_cacheOffsetPercentage);
+  m_guiCacheProgressObserved = true;
+  return progress;
+}
+
+CDataCacheCore::GuiCacheProgressSnapshot CDataCacheCore::AcquireGuiCacheProgressSnapshot()
+{
+  std::unique_lock lock(m_stateSection);
+  const auto progress = CacheProgress(m_timeInfo.m_time, m_timeInfo.m_timeMin,
+                                      m_timeInfo.m_timeMax, m_timeInfo.m_cacheOffsetPercentage);
+  // Observe absence as well as a value. A later appearance of cache authority
+  // must wake a GUI that displayed the qualified no-cache result.
+  m_guiCacheProgressObserved = true;
+  m_guiPercentageObserved = true;
+  return {PlayPercentage(m_timeInfo.m_time, m_timeInfo.m_timeMin, m_timeInfo.m_timeMax),
+          std::chrono::milliseconds{std::max<int64_t>(
+              0, m_timeInfo.m_timeMax - m_timeInfo.m_timeMin)},
+          progress};
 }

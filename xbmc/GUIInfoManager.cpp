@@ -12073,7 +12073,8 @@ std::string CGUIInfoManager::GetLabel(int info, int contextWindow, std::string* 
   }
 
   std::string strLabel;
-  m_infoProviders.GetLabel(strLabel, m_currentFile.get(), contextWindow, CGUIInfo(info), fallback);
+  m_infoProviders.GetLabel(strLabel, m_currentFile.get(), contextWindow, CGUIInfo(info),
+                           fallback, true);
   return strLabel;
 }
 
@@ -12145,23 +12146,43 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
   if (id == STRING_IS_EMPTY)
   {
     const int operand = info.GetData1();
+    const auto observableSeekLabel = [](int id)
+    {
+      return id == PLAYER_SEEKNUMERIC || id == PLAYER_SEEKOFFSET ||
+             id == PLAYER_SEEKSTEPSIZE || id == PLAYER_SEEKSTEPVALUE;
+    };
+    const auto observableScreenResolution = [this](const CGUIInfo& label)
+    {
+      return label.GetInfo() == SYSTEM_SCREEN_RESOLUTION &&
+             m_infoProviders.GetSystemInfoProvider().ObserveDisplayInformation(label);
+    };
     if (operand >= MULTI_INFO_START && operand <= MULTI_INFO_END)
-      return GetMultiInfo(operand).GetInfo() == PLAYER_SEEKNUMERIC;
-    return operand == PLAYER_SEEKNUMERIC || operand == PVR_CHANNEL_NUMBER_INPUT;
+    {
+      const auto label = GetMultiInfo(operand);
+      return observableSeekLabel(label.GetInfo()) || label.GetInfo() == PLAYER_ITEM_ART ||
+             label.GetInfo() == PLAYER_DURATION || observableScreenResolution(label);
+    }
+    return observableSeekLabel(operand) || operand == PVR_CHANNEL_NUMBER_INPUT ||
+           operand == PLAYER_CHAPTERCOUNT || operand == PLAYER_CHAPTER ||
+           operand == PLAYER_CHAPTERNAME || operand == PLAYER_DURATION ||
+           observableScreenResolution(CGUIInfo(operand));
   }
-  if (id == INTEGER_GREATER_THAN && info.GetData1() == PLAYER_CACHELEVEL &&
+  if (((id == INTEGER_GREATER_THAN && info.GetData1() == PLAYER_CACHELEVEL) ||
+       ((id == INTEGER_IS_EQUAL || id == INTEGER_GREATER_THAN ||
+         id == INTEGER_GREATER_OR_EQUAL || id == INTEGER_LESS_THAN ||
+         id == INTEGER_LESS_OR_EQUAL) &&
+        (info.GetData1() == PLAYER_CHAPTERCOUNT || info.GetData1() == PLAYER_CHAPTER))) &&
       info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
     return GetMultiInfo(info.GetData2()).GetInfo() == INTEGER_VALUEOF;
 
-  // Only the literal comparison of an explicitly addressed window property
-  // is covered here. Dynamic operands and context-relative labels retain
-  // their conservative dependency contract.
+  // Literal window-property comparisons may enter dependency observation.
+  // The provider must still qualify the actual resolved window and context.
+  // Dynamic operands retain their conservative dependency contract.
   if (info.GetInfo() != STRING_IS_EQUAL || info.GetData2() < 0 ||
       info.GetData1() < MULTI_INFO_START || info.GetData1() > MULTI_INFO_END)
     return false;
   const auto operand = GetMultiInfo(info.GetData1());
-  return operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() &&
-         operand.GetData1() != WINDOW_INVALID;
+  return operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() != WINDOW_INVALID;
 }
 
 bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) const
@@ -12171,13 +12192,35 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
   {
     const auto info = GetMultiInfo(condition);
     return info.GetInfo() == PLAYER_HASPERFORMEDSEEK ||
-           (info.GetInfo() == WINDOW_IS_ACTIVE && info.GetData1() &&
-            info.GetData1() != WINDOW_INVALID) ||
+           info.GetInfo() == VIDEOPLAYER_CONTENT || info.GetInfo() == MUSICPLAYER_CONTENT ||
+           ((info.GetInfo() == WINDOW_IS_ACTIVE || info.GetInfo() == WINDOW_IS_VISIBLE) &&
+            info.GetData1() && info.GetData1() != WINDOW_INVALID) ||
+           (info.GetInfo() == WINDOW_IS_VISIBLE && !info.GetData1() &&
+            !info.GetData3().empty()) ||
+           info.GetInfo() == SKIN_BOOL ||
+           info.GetInfo() == CONTAINER_CONTENT ||
+           info.GetInfo() == SYSTEM_HAS_RESOURCE_STATISTIC ||
            CanObserveManagerBooleanDependency(info);
   }
-  return condition == PLAYER_SHOWINFO || condition == PLAYER_SHOWTIME ||
+  return IsPublishedPvrPlaybackCondition(condition) ||
+         condition == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE ||
+         condition == VIDEOPLAYER_HAS_EPG || condition == PLAYER_SHOWINFO ||
+         condition == PLAYER_CAN_SEEK || condition == PLAYER_CAN_PAUSE ||
+         condition == PLAYER_SUPPORTS_TEMPO || condition == PLAYER_HAS_GAME ||
+         condition == PLAYER_IS_LIVE || condition == PLAYER_MUTED ||
+         condition == PLAYER_HAS_VIDEO ||
+         condition == PLAYER_HAS_AUDIO || condition == PLAYER_HASDURATION ||
+         condition == PLAYER_CHAPTERCOUNT ||
+         condition == PLAYER_CHAPTER || condition == PLAYER_HAS_SCENE_MARKERS ||
+         condition == PLAYER_HAS_BOOKMARKS ||
+         condition == PLAYER_SHOWTIME ||
          condition == PLAYER_SEEKING || condition == PLAYER_PAUSED || condition == PLAYER_CACHING ||
          condition == PLAYER_FORWARDING || condition == PLAYER_REWINDING ||
+         condition == PLAYER_PLAYING || condition == PLAYER_IS_TEMPO ||
+         (condition >= static_cast<int>(PLAYER_REWINDING_2x) &&
+          condition <= static_cast<int>(PLAYER_REWINDING_32x)) ||
+         (condition >= static_cast<int>(PLAYER_FORWARDING_2x) &&
+          condition <= static_cast<int>(PLAYER_FORWARDING_32x)) ||
          condition == SYSTEM_ALWAYS_TRUE || condition == SYSTEM_ALWAYS_FALSE;
 }
 
@@ -12201,7 +12244,9 @@ bool CGUIInfoManager::GetBool(int condition1, int contextWindow, const CGUIListI
     bReturn = GetMultiInfoBool(GetMultiInfo(condition), contextWindow, item);
   }
   else if (!m_infoProviders.GetBool(bReturn, m_currentFile.get(), contextWindow,
-                                    CGUIInfo(condition)))
+                                    CGUIInfo(condition),
+                                    condition == PLAYER_CHAPTERCOUNT || condition == PLAYER_CHAPTER,
+                                    true))
   {
     // default: use integer value different from 0 as true
     int val;
@@ -12243,7 +12288,7 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
     }
   }
   else if (!m_infoProviders.GetBool(bReturn, m_currentFile.get(), contextWindow, info,
-                                    CanObserveManagerBooleanDependency(info)))
+                                    CanObserveManagerBooleanDependency(info), true))
   {
     switch (condition)
     {
@@ -12438,7 +12483,7 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& constinfo,
   }
 
   std::string strValue;
-  m_infoProviders.GetLabel(strValue, m_currentFile.get(), contextWindow, info, fallback);
+  m_infoProviders.GetLabel(strValue, m_currentFile.get(), contextWindow, info, fallback, true);
   return strValue;
 }
 
@@ -12464,15 +12509,26 @@ std::string CGUIInfoManager::GetImage(int info, int contextWindow, std::string* 
   return GetLabel(info, contextWindow, fallback);
 }
 
+void CGUIInfoManager::PublishCurrentItemInformation()
+{
+  // The current item, including its artwork, can be replaced by provider initialization.
+  // Invalidate cached expressions before waking the owner at the completed mutation boundary.
+  ResetCache();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
 void CGUIInfoManager::ResetCurrentItem()
 {
   m_currentFile = std::make_unique<CFileItem>();
   m_infoProviders.InitCurrentItem(nullptr);
+  PublishCurrentItemInformation();
 }
 
 void CGUIInfoManager::UpdateCurrentItem(const CFileItem& item)
 {
   m_currentFile->UpdateInfo(item);
+  PublishCurrentItemInformation();
 }
 
 void CGUIInfoManager::SetCurrentItem(const CFileItem& item)
@@ -12481,6 +12537,7 @@ void CGUIInfoManager::SetCurrentItem(const CFileItem& item)
   ART::FillInDefaultIcon(*m_currentFile);
 
   m_infoProviders.InitCurrentItem(m_currentFile.get());
+  PublishCurrentItemInformation();
 
   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Info, "OnChanged");
 }
@@ -12494,6 +12551,7 @@ void CGUIInfoManager::SetCurrentAlbumThumb(const std::string& thumbFileName)
     m_currentFile->SetArt("thumb", "");
     ART::FillInDefaultIcon(*m_currentFile);
   }
+  PublishCurrentItemInformation();
 }
 
 void CGUIInfoManager::Clear()
@@ -12824,6 +12882,7 @@ void CGUIInfoManager::SetCurrentVideoTag(const CVideoInfoTag& tag)
 {
   m_currentFile->SetFromVideoInfoTag(tag);
   m_currentFile->SetStartOffset(0);
+  PublishCurrentItemInformation();
 
   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Info, "OnChanged");
 }
@@ -12832,6 +12891,7 @@ void CGUIInfoManager::SetCurrentSongTag(const MUSIC_INFO::CMusicInfoTag& tag)
 {
   m_currentFile->SetFromMusicInfoTag(tag);
   m_currentFile->SetStartOffset(0);
+  PublishCurrentItemInformation();
 
   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Info, "OnChanged");
 }

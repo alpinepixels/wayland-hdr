@@ -715,6 +715,16 @@ constexpr uint32_t PVR_CAN_RECORD_PLAYING_CHANNEL    = PVR_CONDITIONS_START + 17
 constexpr uint32_t PVR_IS_RECORDING_PLAYING_CHANNEL  = PVR_CONDITIONS_START + 18;
 constexpr uint32_t PVR_IS_PLAYING_ACTIVE_RECORDING   = PVR_CONDITIONS_START + 19;
 
+inline constexpr bool IsPublishedPvrPlaybackCondition(uint32_t id)
+{
+  return id == PVR_IS_PLAYING_TV || id == PVR_IS_PLAYING_RADIO ||
+         id == PVR_IS_PLAYING_RECORDING || id == PVR_IS_PLAYING_EPGTAG ||
+         id == PVR_ACTUAL_STREAM_ENCRYPTED || id == PVR_HAS_TV_CHANNELS ||
+         id == PVR_HAS_RADIO_CHANNELS || id == PVR_IS_TIMESHIFTING ||
+         id == PVR_CAN_RECORD_PLAYING_CHANNEL || id == PVR_IS_RECORDING_PLAYING_CHANNEL ||
+         id == PVR_IS_PLAYING_ACTIVE_RECORDING;
+}
+
 constexpr uint32_t PVR_STRINGS_START                 = 1200;
 constexpr uint32_t PVR_NEXT_RECORDING_CHANNEL        = PVR_STRINGS_START;
 constexpr uint32_t PVR_NEXT_RECORDING_CHAN_ICO       = PVR_STRINGS_START + 1;

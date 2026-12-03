@@ -206,7 +206,7 @@ protected:
   int64_t m_time;
   int64_t m_timeMax;
   int64_t m_timeMin;
-  bool m_realTimeStream;
+  bool m_realTimeStream{false};
   bool m_isStreaming{false};
 
   // settings
