@@ -879,6 +879,197 @@ TEST_F(TestPythonBindings, ExceptionalExecutionSettlesBeforeInterpreterRetiremen
   std::remove(path.c_str());
 }
 
+
+TEST_F(TestPythonBindings, SwigCyclicReferencesRetire)
+{
+  ASSERT_TRUE(s_pythonUp);
+  ASSERT_TRUE(s_mainImportOk);
+
+  using XBMCAddon::AddonClass;
+  using XBMCAddon::Python::PythonLanguageHook;
+
+  PyThreadState* main = PyThreadState_Get();
+  PyThreadState* parent = PyThreadState_New(main->interp);
+
+  ASSERT_NE(parent, nullptr);
+
+  PyThreadState_Swap(parent);
+
+  PyThreadState* sub = Py_NewInterpreter();
+
+  ASSERT_NE(sub, nullptr);
+
+  AddonClass::Ref<PythonLanguageHook> hook(
+      new PythonLanguageHook(sub->interp));
+
+  hook->RegisterMe();
+
+  CAddonPythonInvoker invoker(nullptr);
+
+  CTestPythonInvokerAccess::InstallExecution(
+      invoker, parent, sub, hook.get());
+
+  const auto registered = [&]()
+  {
+    std::unique_lock lock(*hook.get());
+    return hook->GetRegisteredAddonClasses().size();
+  };
+
+  // Control: ordinary reference-counted destruction.
+  EXPECT_TRUE(RunPy(R"py(
+import xbmcgui
+import gc
+import sys
+import types
+import weakref
+
+gc.disable()
+
+item = xbmcgui.ListItem('control', '', '', True)
+del item
+gc.collect()
+)py"));
+
+  EXPECT_EQ(registered(), 0u)
+      << "Ordinary wrapper destruction failed";
+
+  // Control: cycles through ordinary Python objects,
+  // without a reference back from the native wrapper.
+  EXPECT_TRUE(RunPy(R"py(
+module = types.ModuleType('cycle_control')
+module.item = xbmcgui.ListItem('module cycle', '', '', True)
+module.cycle = module
+del module
+gc.collect()
+)py"));
+
+  EXPECT_EQ(registered(), 0u)
+      << "Ordinary Python module cycle was not collected";
+
+  // A direct cycle through the native instance dictionary.
+  EXPECT_TRUE(RunPy(R"py(
+item = xbmcgui.ListItem('direct cycle', '', '', True)
+print('GC direct wrapper tracked:', gc.is_tracked(item), flush=True)
+
+direct_ref = weakref.ref(item)
+item.__dict__['cycle'] = item
+
+del item
+gc.collect()
+
+print('GC direct wrapper survived:',
+      direct_ref() is not None, flush=True)
+assert direct_ref() is None
+)py"));
+
+  EXPECT_EQ(registered(), 0u)
+      << "Direct SWIG dictionary cycle was not collected";
+
+  // Break any surviving controlled cycle explicitly, so
+  // the next diagnostic is independent.
+  EXPECT_TRUE(RunPy(R"py(
+survivor = direct_ref()
+if survivor is not None:
+    survivor.__dict__.pop('cycle', None)
+del survivor, direct_ref
+gc.collect()
+)py"));
+
+  EXPECT_EQ(registered(), 0u)
+      << "Direct cycle cleanup failed";
+
+  // A Python subclass of a native SWIG type.
+  EXPECT_TRUE(RunPy(R"py(
+class Item(xbmcgui.ListItem):
+    pass
+
+item = Item('subclass cycle', '', '', True)
+print('GC subclass tracked:', gc.is_tracked(item), flush=True)
+
+subclass_ref = weakref.ref(item)
+item.__dict__['cycle'] = item
+
+del item
+gc.collect()
+
+print('GC subclass survived:',
+      subclass_ref() is not None, flush=True)
+assert subclass_ref() is None
+)py"));
+
+  EXPECT_EQ(registered(), 0u)
+      << "SWIG subclass dictionary cycle was not collected";
+
+  EXPECT_TRUE(RunPy(R"py(
+survivor = subclass_ref()
+if survivor is not None:
+    survivor.__dict__.pop('cycle', None)
+del survivor, subclass_ref
+gc.collect()
+)py"));
+
+  EXPECT_EQ(registered(), 0u)
+      << "Subclass cycle cleanup failed";
+
+  // Returned native values must use the same GC allocation
+  // and retirement contract as directly constructed values.
+  EXPECT_TRUE(RunPy(R"py(
+import xbmc
+
+li = xbmcgui.ListItem('returned object', '', '', True)
+tag = li.getVideoInfoTag()
+tag.setCast([xbmc.Actor('first'), xbmc.Actor('second')])
+actors = tag.getActors()
+
+assert len(actors) == 2
+assert all(gc.is_tracked(actor) for actor in actors)
+
+returned_refs = [weakref.ref(actor) for actor in actors]
+
+for actor in actors:
+    actor.__dict__['cycle'] = actor
+
+del actor, actors, tag, li
+gc.collect()
+
+assert all(ref() is None for ref in returned_refs)
+del returned_refs
+)py"));
+
+  EXPECT_EQ(registered(), 0u)
+      << "Returned native wrapper cycles were not collected";
+
+  // Leave a module-owned object for the actual production
+  // interpreter retirement mechanism, rather than manually
+  // unregistering it in the test.
+  EXPECT_TRUE(RunPy(R"py(
+module = types.ModuleType('retirement_probe')
+module.item = xbmcgui.ListItem('retirement', '', '', True)
+module.item.__dict__['cycle'] = module
+module.cycle = module
+sys.modules['retirement_probe'] = module
+del module
+gc.enable()
+)py"));
+
+  EXPECT_EQ(registered(), 1u);
+
+  PyEval_SaveThread();
+
+  CTestPythonInvokerAccess::Retire(invoker);
+
+  EXPECT_FALSE(hook->IsCallbackAdmissionOpen());
+
+  EXPECT_EQ(registered(), 0u)
+      << "Production interpreter retirement retained objects";
+
+  PyEval_RestoreThread(main);
+
+  EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
+
+  hook.reset();
+}
+
 TEST_F(TestPythonBindings, SharedTypesImmutable)
 {
 #if PY_VERSION_HEX < 0x030A0000

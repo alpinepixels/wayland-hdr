@@ -153,4 +153,199 @@ foreach(_d this thisown)
   string(REPLACE "${_orig_descr}" "${_fixed_descr}" _content "${_content}")
 endforeach()
 
+
+# Complete CPython cyclic GC participation for native
+# wrappers, including their allocation and destruction.
+#
+# Keep this coupled to the verified SWIG runtime patterns.
+function(_kodi_gc_replace old new)
+  string(FIND "${_content}" "${old}" _pos)
+
+  if(_pos EQUAL -1)
+    message(FATAL_ERROR
+      "SWIG GC rewrite pattern missing in ${FILE}: ${old}")
+  endif()
+
+  string(LENGTH "${old}" _length)
+  math(EXPR _next "${_pos} + ${_length}")
+  string(SUBSTRING "${_content}" ${_next} -1 _tail)
+  string(FIND "${_tail}" "${old}" _duplicate)
+
+  if(NOT _duplicate EQUAL -1)
+    message(FATAL_ERROR
+      "SWIG GC rewrite pattern duplicated in ${FILE}: ${old}")
+  endif()
+
+  string(REPLACE "${old}" "${new}" _content "${_content}")
+  set(_content "${_content}" PARENT_SCOPE)
+endfunction()
+
+_kodi_gc_replace(
+[===[SWIGRUNTIME void
+SwigPyObject_dealloc(PyObject *v)
+{]===]
+[===[SWIGRUNTIME int
+KodiSwig_GCTraverse(PyObject *v, visitproc visit, void *arg)
+{
+  SwigPyObject *sobj = (SwigPyObject *)v;
+
+  Py_VISIT(sobj->swigdict);
+  Py_VISIT(sobj->next);
+
+#if defined(SWIG_HEAPTYPES) && PY_VERSION_HEX >= 0x03090000
+  // The heap base implements this visit for its subclasses.
+  Py_VISIT((PyObject *)Py_TYPE(v));
+#endif
+
+  return 0;
+}
+
+SWIGRUNTIME int
+KodiSwig_GCClear(PyObject *v)
+{
+  SwigPyObject *sobj = (SwigPyObject *)v;
+
+  Py_CLEAR(sobj->swigdict);
+  Py_CLEAR(sobj->next);
+
+  return 0;
+}
+
+SWIGRUNTIME void
+KodiSwig_GCFree(PyObject *v)
+{
+  PyTypeObject *type = Py_TYPE(v);
+
+  type->tp_free(v);
+
+#ifdef SWIG_HEAPTYPES
+  // Instance allocation retains its heap type.
+  Py_DECREF(type);
+#endif
+}
+
+SWIGRUNTIME void
+SwigPyObject_dealloc(PyObject *v)
+{]===]
+)
+
+_kodi_gc_replace(
+[===[  PyObject *next = sobj->next;
+  if (sobj->own == SWIG_POINTER_OWN) {]===]
+[===[  PyObject_GC_UnTrack(v);
+
+  if (sobj->weakreflist != NULL)
+    PyObject_ClearWeakRefs(v);
+
+  if (sobj->own == SWIG_POINTER_OWN) {]===]
+)
+
+_kodi_gc_replace(
+[===[  SWIG_Py_XDECREF(next);
+  SWIG_Py_XDECREF(sobj->swigdict);
+  PyObject_Free(v);]===]
+[===[  KodiSwig_GCClear(v);
+  KodiSwig_GCFree(v);]===]
+)
+
+_kodi_gc_replace(
+[===[      Py_TPFLAGS_DEFAULT,                   /* tp_flags */
+      SwigPyObject_doc,                     /* tp_doc */
+      0,                                    /* tp_traverse */
+      0,                                    /* tp_clear */]===]
+[===[      Py_TPFLAGS_DEFAULT|Py_TPFLAGS_HAVE_GC, /* tp_flags */
+      SwigPyObject_doc,                     /* tp_doc */
+      KodiSwig_GCTraverse,                  /* tp_traverse */
+      KodiSwig_GCClear,                     /* tp_clear */]===]
+)
+
+_kodi_gc_replace(
+[===[    { Py_tp_dealloc, (void *)SwigPyObject_dealloc },]===]
+[===[    { Py_tp_dealloc, (void *)SwigPyObject_dealloc },
+    { Py_tp_traverse, (void *)KodiSwig_GCTraverse },
+    { Py_tp_clear, (void *)KodiSwig_GCClear },
+    { Py_tp_free, (void *)PyObject_GC_Del },]===]
+)
+
+_kodi_gc_replace(
+[===[    SWIG_RUNTIME_MODULE ".SwigPyObject",
+    sizeof(SwigPyObject),
+    0,
+    Py_TPFLAGS_DEFAULT|Py_TPFLAGS_BASETYPE,]===]
+[===[    SWIG_RUNTIME_MODULE ".SwigPyObject",
+    sizeof(SwigPyObject),
+    0,
+    Py_TPFLAGS_DEFAULT|Py_TPFLAGS_BASETYPE|Py_TPFLAGS_HAVE_GC,]===]
+)
+
+_kodi_gc_replace(
+[===[PyObject_New(SwigPyObject, SwigPyObject_Type())]===]
+[===[PyObject_GC_New(SwigPyObject, SwigPyObject_Type())]===]
+)
+
+_kodi_gc_replace(
+[===[  }
+  return (PyObject *)sobj;
+}
+
+/* -----------------------------------------------------------------------------
+ * Implements a simple Swig Packed type]===]
+[===[    PyObject_GC_Track((PyObject *)sobj);
+  }
+  return (PyObject *)sobj;
+}
+
+/* -----------------------------------------------------------------------------
+ * Implements a simple Swig Packed type]===]
+)
+
+_kodi_gc_replace(
+[===[PyObject_New(SwigPyObject, clientdata->pytype)]===]
+[===[PyObject_GC_New(SwigPyObject, clientdata->pytype)]===]
+)
+
+_kodi_gc_replace(
+[===[      newobj->next = 0;
+      return (PyObject*) newobj;]===]
+[===[      newobj->next = 0;
+
+      if (!(flags & SWIG_BUILTIN_TP_INIT))
+        PyObject_GC_Track((PyObject *)newobj);
+
+      return (PyObject*) newobj;]===]
+)
+
+_kodi_gc_replace(
+[===[        PyObject *next_self = alloc(clientdata->pytype, 0);
+        while (newobj->next)]===]
+[===[        PyObject *next_self = alloc(clientdata->pytype, 0);
+        if (!next_self)
+          return NULL;
+
+        while (newobj->next)]===]
+)
+
+_kodi_gc_replace(
+[===[  sobj = (SwigPyObject *)a;
+  if (sobj->weakreflist != NULL)
+    PyObject_ClearWeakRefs(a);
+  SWIG_Py_XDECREF(sobj->swigdict);]===]
+[===[  sobj = (SwigPyObject *)a;
+
+  PyObject_GC_UnTrack(a);
+
+  if (sobj->weakreflist != NULL)
+    PyObject_ClearWeakRefs(a);]===]
+)
+
+_kodi_gc_replace(
+[===[  if (PyType_IS_GC(Py_TYPE(a))) {
+    PyObject_GC_Del(a);
+  } else {
+    PyObject_Free(a);
+  }]===]
+[===[  KodiSwig_GCClear(a);
+  KodiSwig_GCFree(a);]===]
+)
+
 file(WRITE "${FILE}" "${_content}")
