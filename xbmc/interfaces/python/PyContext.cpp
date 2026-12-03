@@ -7,6 +7,9 @@
  */
 
 #include "PyContext.h"
+#include "PythonFlightRecorder.h"
+
+namespace PYFlight = KODI::PYTHON::FLIGHT;
 
 #include "utils/log.h"
 
@@ -81,6 +84,8 @@ namespace XBMCAddon
 
       if (cur->gilReleasedDepth == 0) // true if we are at the outermost
       {
+        PYFlight::ObserveCurrent();
+        PYFlight::Detail(PYFlight::Event::GilRelease);
         PyThreadState* _save;
         // this macro sets _save
         {
@@ -102,10 +107,12 @@ namespace XBMCAddon
       if (cur->gilReleasedDepth == 0) // are we back to zero?
       {
         PyThreadState* _save = cur->state;
+        PYFlight::Detail(PYFlight::Event::GilWait, PYFlight::Encoded(_save));
         // This macros uses _save
         {
           Py_BLOCK_THREADS
         }
+        PYFlight::Detail(PYFlight::Event::GilAcquired, PYFlight::Encoded(_save));
         cur->state = NULL; // clear the state to indicate we've reacquired the gil
 
         // we clear it only if we created it on this level.

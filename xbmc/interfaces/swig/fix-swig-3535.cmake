@@ -502,4 +502,168 @@ endif()
 
 endif()
 
+
+# Opt-in Python ownership trace. This header precedes the generated runtime,
+# since the ordinary user include block is emitted after SwigPyObject.
+_kodi_gc_replace(
+[===[#include <stdio.h>
+#include <stdlib.h>]===]
+[===[#include <stdio.h>
+#include <stdlib.h>
+#include "interfaces/python/PythonFlightRecorder.h"]===]
+)
+
+_kodi_gc_replace(
+[===[  SwigPyObject *sobj = (SwigPyObject *) v;
+  PyObject_GC_UnTrack(v);]===]
+[===[  SwigPyObject *sobj = (SwigPyObject *) v;
+  KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::WrapperDestroy,
+      KODI::PYTHON::FLIGHT::Encoded(v), KODI::PYTHON::FLIGHT::Encoded(sobj->ptr), 0, sobj->own);
+  PyObject_GC_UnTrack(v);]===]
+)
+_kodi_gc_replace(
+[===[  Py_CLEAR(sobj->swigdict);
+  Py_CLEAR(sobj->next);]===]
+[===[  KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::WrapperClear,
+      KODI::PYTHON::FLIGHT::Encoded(v));
+  Py_CLEAR(sobj->swigdict);
+  Py_CLEAR(sobj->next);]===]
+)
+_kodi_gc_replace(
+[===[    PyObject_GC_Track((PyObject *)sobj);]===]
+[===[    PyObject_GC_Track((PyObject *)sobj);
+    KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::WrapperCreate,
+        KODI::PYTHON::FLIGHT::Encoded(sobj), KODI::PYTHON::FLIGHT::Encoded(sobj->ptr), 0, sobj->own);]===]
+)
+string(REPLACE
+[===[  KodiSwig_freeze(builtin_pytype);]===]
+[===[  KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::TypeCreate,
+      KODI::PYTHON::FLIGHT::Encoded(builtin_pytype), 0, 0, 0, builtin_pytype->tp_name);
+  KodiSwig_freeze(builtin_pytype);]===]
+_content "${_content}")
+string(REGEX REPLACE
+[===[    builtin_pytype = (SwigPyBuiltin__[A-Za-z0-9_]+_clientdata.pytype);]===]
+[===[    builtin_pytype = \1;
+    KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::TypeReuse,
+        KODI::PYTHON::FLIGHT::Encoded(builtin_pytype), 0, 0, 0, builtin_pytype->tp_name);]===]
+_content "${_content}")
+
+
+# Bind heap type ownership to the main interpreter instead of an unbounded
+# static reference. SWIG_LINK_RUNTIME has no Python capsule owner.
+set(_kodi_old_create
+[===[  PyTypeObject *pytype = (PyTypeObject *)PyType_FromSpecWithBases(&spec, tuple_bases);
+  if (pytype) {
+    if (PyDict_Merge(pytype->tp_dict, dict, 1) == 0) {
+      SwigPyBuiltin_SetMetaType(pytype, type);
+      PyType_Modified(pytype);
+    } else {
+      pytype = 0;
+    }
+  }
+  Py_DECREF(dict);
+  return pytype;]===])
+set(_kodi_new_create
+[===[  if (!tuple_bases) {
+    Py_DECREF(dict);
+    return NULL;
+  }
+#if PY_VERSION_HEX >= 0x030C0000
+  PyTypeObject *pytype = (PyTypeObject *)PyType_FromMetaclass(type, NULL, &spec, tuple_bases);
+#else
+  PyTypeObject *pytype = (PyTypeObject *)PyType_FromSpecWithBases(&spec, tuple_bases);
+#endif
+  Py_DECREF(tuple_bases);
+  if (pytype) {
+    if (PyDict_Merge(pytype->tp_dict, dict, 1) == 0) {
+#if PY_VERSION_HEX < 0x030C0000
+      SwigPyBuiltin_SetMetaType(pytype, type);
+#endif
+      PyType_Modified(pytype);
+    } else {
+      Py_DECREF((PyObject *)pytype);
+      pytype = NULL;
+    }
+  }
+  Py_DECREF(dict);
+  return pytype;]===])
+
+string(REGEX MATCHALL "PyType_FromSpecWithBases\\(&spec, tuple_bases\\)" _kodi_create_sites "${_content}")
+list(LENGTH _kodi_create_sites _kodi_create_count)
+if(NOT _kodi_create_count EQUAL _nclasses)
+  message(FATAL_ERROR "Unexpected SWIG heap-type creation inventory in ${FILE}")
+endif()
+string(REPLACE "${_kodi_old_create}" "${_kodi_new_create}" _content "${_content}")
+string(FIND "${_content}" "${_kodi_old_create}" _kodi_old_left)
+string(REGEX MATCHALL "PyType_FromMetaclass\\(type, NULL, &spec, tuple_bases\\)" _kodi_new_sites "${_content}")
+list(LENGTH _kodi_new_sites _kodi_new_count)
+if(NOT _kodi_old_left EQUAL -1 OR NOT _kodi_new_count EQUAL _nclasses)
+  message(FATAL_ERROR "Incomplete SWIG heap-type creation rewrite in ${FILE}")
+endif()
+
+_kodi_gc_replace(
+[===[#include <stdio.h>
+#include <stdlib.h>
+#include "interfaces/python/PythonFlightRecorder.h"]===]
+[===[#include <stdio.h>
+#include <stdlib.h>
+#include "interfaces/python/PythonFlightRecorder.h"
+#if PY_VERSION_HEX >= 0x030C0000
+int KodiSwig_RetainSharedType(PyTypeObject* type);
+#endif]===])
+
+_kodi_gc_replace(
+[===[  tuple = PyTuple_New(base_count);
+  for (i = 0; i < base_count; ++i) {]===]
+[===[  tuple = PyTuple_New(base_count);
+  if (!tuple)
+    return NULL;
+  for (i = 0; i < base_count; ++i) {]===])
+
+# Publish the borrowed clientdata pointer only after the interpreter
+# has accepted the owning reference. Preserve the legacy static path.
+string(REGEX REPLACE
+[===[  (SwigPyBuiltin__[A-Za-z0-9_]+_clientdata.pytype) = builtin_pytype;]===]
+[===[#if defined(SWIG_HEAPTYPES) && PY_VERSION_HEX >= 0x030C0000
+  if (KodiSwig_RetainSharedType(builtin_pytype) != 0) {
+    Py_DECREF((PyObject *)builtin_pytype);
+    return -1;
+  }
+#endif
+  \1 = builtin_pytype;]===]
+_content "${_content}")
+
+string(REPLACE
+[===[  KodiSwig_freeze(builtin_pytype);
+  SWIG_Py_INCREF((PyObject *)builtin_pytype);
+  }]===]
+[===[  KodiSwig_freeze(builtin_pytype);
+#if defined(SWIG_HEAPTYPES) && PY_VERSION_HEX >= 0x030C0000
+  // The interpreter owner now holds the type; clientdata borrows it.
+  Py_DECREF((PyObject *)builtin_pytype);
+#else
+  SWIG_Py_INCREF((PyObject *)builtin_pytype);
+#endif
+  }]===]
+_content "${_content}")
+
+string(REGEX MATCHALL "KodiSwig_RetainSharedType\\(builtin_pytype\\)" _kodi_retain_sites "${_content}")
+list(LENGTH _kodi_retain_sites _kodi_retain_count)
+string(REGEX MATCHALL "The interpreter owner now holds the type" _kodi_release_sites "${_content}")
+list(LENGTH _kodi_release_sites _kodi_release_count)
+if(NOT _kodi_retain_count EQUAL _nclasses OR NOT _kodi_release_count EQUAL _nclasses)
+  message(FATAL_ERROR "Incomplete SWIG shared type ownership rewrite in ${FILE}")
+endif()
+
+set(_kodi_static_bases_old
+[===[  tuple_bases = SwigPyBuiltin_InitBases(bases);
+  pytype->tp_base = bases[0];]===])
+set(_kodi_static_bases_new
+[===[  tuple_bases = SwigPyBuiltin_InitBases(bases);
+  if (!tuple_bases)
+    return NULL;
+  pytype->tp_base = bases[0];]===])
+string(REPLACE "${_kodi_static_bases_old}" "${_kodi_static_bases_new}" _content "${_content}")
+
+
 file(WRITE "${FILE}" "${_content}")

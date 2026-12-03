@@ -13,6 +13,9 @@
 // clang-format on
 
 #include "PythonInvoker.h"
+#include "PythonFlightRecorder.h"
+
+namespace PYFlight = KODI::PYTHON::FLIGHT;
 
 #include "ServiceBroker.h"
 #include "addons/AddonManager.h"
@@ -144,6 +147,8 @@ bool CPythonInvoker::execute(const std::string& script, const std::vector<std::s
 
 bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring>& arguments)
 {
+  PYFlight::Scope flight(GetId(), PYFlight::Phase::Execute);
+  PYFlight::Mark(PYFlight::Event::ExecuteBegin, 0, 0, 0, 0, m_addon ? std::string_view(m_addon->ID()) : std::string_view{});
   // copy the code/script into a local string buffer
   {
     std::unique_lock lock(m_critical);
@@ -169,6 +174,8 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
   {
     if (!m_threadState)
     {
+      PYFlight::Scope creating(PYFlight::Phase::InterpreterCreate);
+      PYFlight::Mark(PYFlight::Event::InterpreterBegin);
       m_mainThreadState =
           PyThreadState_New(CServiceBroker::GetXBPython().GetMainThreadState()->interp);
 
@@ -176,10 +183,15 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
       {
         CLog::LogF(LOGERROR, "({}, {}) PyThreadState_New failed", GetId(), m_sourceFile);
         setState(InvokerStateFailed);
+        PYFlight::Mark(PYFlight::Event::ExecuteEnd, 0, 0, 0, static_cast<uint64_t>(InvokerStateFailed));
         return false;
       }
 
+      PYFlight::Mark(PYFlight::Event::ThreadStateNew, PYFlight::Encoded(m_mainThreadState));
+      PYFlight::Mark(PYFlight::Event::GilWait, PYFlight::Encoded(m_mainThreadState));
       PyEval_RestoreThread(m_mainThreadState);
+      PYFlight::ObserveCurrent();
+      PYFlight::Mark(PYFlight::Event::GilAcquired, PYFlight::Encoded(m_mainThreadState));
       l_threadState = Py_NewInterpreter();
 
       if (!l_threadState)
@@ -190,10 +202,12 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
         PyErr_Clear();
 
         PyThreadState_Clear(m_mainThreadState);
+        PYFlight::Mark(PYFlight::Event::ThreadStateDelete, PYFlight::Encoded(m_mainThreadState));
         PyThreadState_DeleteCurrent();
         m_mainThreadState = nullptr;
 
         setState(InvokerStateFailed);
+        PYFlight::Mark(PYFlight::Event::ExecuteEnd, 0, 0, 0, static_cast<uint64_t>(InvokerStateFailed));
 
         CLog::Log(LOGERROR, "CPythonInvoker({}, {}): FAILED to create interpreter",
                   GetId(), m_sourceFile);
@@ -203,11 +217,17 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
       // A successful Py_NewInterpreter leaves its new
       // thread state attached to this execution owner.
       newInterp = true;
+      PYFlight::ObserveThreads();
+      PYFlight::Mark(PYFlight::Event::InterpreterReady, PYFlight::Encoded(l_threadState));
     }
     else
     {
       l_threadState = m_threadState;
+      PYFlight::Mark(PYFlight::Event::Reuse, PYFlight::Encoded(l_threadState));
+      PYFlight::Mark(PYFlight::Event::GilWait, PYFlight::Encoded(l_threadState));
       PyEval_RestoreThread(l_threadState);
+      PYFlight::ObserveThreads();
+      PYFlight::Mark(PYFlight::Event::GilAcquired, PYFlight::Encoded(l_threadState));
     }
   }
 
@@ -216,6 +236,7 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
   // destruction of the interpreter.
   const auto detach = [](PyThreadState* state)
   {
+    PYFlight::Mark(PYFlight::Event::GilRelease, PYFlight::Encoded(state));
     PyEval_ReleaseThread(state);
   };
 
@@ -234,7 +255,9 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
       m_languageHook = new XBMCAddon::Python::PythonLanguageHook(l_threadState->interp);
       m_languageHook->RegisterMe();
 
+      PYFlight::Mark(PYFlight::Event::PreambleBegin);
       onInitialization();
+      PYFlight::Mark(PYFlight::Event::PreambleEnd);
       setState(InvokerStateInitialized);
 
       if (realFilename == m_sourceFile)
@@ -371,6 +394,7 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
 
           if (admitted)
           {
+            PYFlight::Scope scriptFlight(PYFlight::Phase::Script);
             XBMCAddon::Python::PyContext pycontext;
             executeScript(fp, realFilename, moduleDict);
           }
@@ -465,7 +489,14 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
     // threading.Thread whose completion join() observes. The scan then normally finds nothing
     // left; it remains for sub-threads the threading module does not track.
     lock.unlock();
-    JoinScriptThreads();
+    {
+      PYFlight::Scope joining(PYFlight::Phase::ThreadJoin);
+      PYFlight::ObserveThreads();
+      PYFlight::Mark(PYFlight::Event::ThreadJoinBegin);
+      JoinScriptThreads();
+      PYFlight::ObserveThreads();
+      PYFlight::Mark(PYFlight::Event::ThreadJoinEnd);
+    }
     lock.lock();
 
     // make sure all sub threads have finished
@@ -505,6 +536,7 @@ bool CPythonInvoker::execute(const std::string& script, std::vector<std::wstring
   gil.reset();
 
   setState(stateToSet);
+  PYFlight::Mark(PYFlight::Event::ExecuteEnd, 0, 0, 0, static_cast<uint64_t>(stateToSet));
 
   return true;
 }
@@ -544,6 +576,7 @@ bool CPythonInvoker::RunStopAction(
     bool notification,
     const std::function<void(PyThreadState*)>& action)
 {
+  PYFlight::Scope flight(GetId(), PYFlight::Phase::Stop);
   assert(lock.owns_lock());
 
   if (!m_threadState || m_stopAdmissionClosed)
@@ -572,6 +605,8 @@ bool CPythonInvoker::RunStopAction(
   }
 
   ++m_stopThreadStates;
+  PYFlight::Mark(PYFlight::Event::ThreadStateNew, PYFlight::Encoded(ts), PYFlight::Encoded(m_threadState), m_stopThreadStates);
+  PYFlight::Mark(PYFlight::Event::StopActionBegin, PYFlight::Encoded(ts), 0, 0, notification);
 
   if (notification)
     setState(InvokerStateStopping);
@@ -579,7 +614,10 @@ bool CPythonInvoker::RunStopAction(
   // Never acquire the GIL while holding the invoker mutex.
   lock.unlock();
 
+  PYFlight::Mark(PYFlight::Event::GilWait, PYFlight::Encoded(ts));
   PyEval_RestoreThread(ts);
+  PYFlight::ObserveCurrent();
+  PYFlight::Mark(PYFlight::Event::GilAcquired, PYFlight::Encoded(ts));
 
   const auto retire = [this](PyThreadState* state)
   {
@@ -597,7 +635,9 @@ bool CPythonInvoker::RunStopAction(
         m_stopStateIdentities.erase(it);
     }
 
+    PYFlight::Mark(PYFlight::Event::ThreadStateDelete, PYFlight::Encoded(state));
     PyThreadState_DeleteCurrent();
+    PYFlight::Mark(PYFlight::Event::StopActionEnd);
 
     // DeleteCurrent releases the GIL. The lifetime operation
     // is complete only after the Python thread state is gone.
@@ -648,6 +688,7 @@ void CPythonInvoker::CloseStopAdmission(
   assert(lock.owns_lock());
 
   m_stopAdmissionClosed = true;
+  PYFlight::Mark(PYFlight::Event::StopAdmissionClosed, 0, 0, m_stopThreadStates);
   m_stopThreadStatesChanged.notify_all();
 
   // A notification may still be waiting to acquire the GIL.
@@ -655,10 +696,13 @@ void CPythonInvoker::CloseStopAdmission(
   // invoker mutex while waiting for that operation to settle.
   m_stopThreadStatesChanged.wait(
       lock, [this] { return m_stopThreadStates == 0; });
+  PYFlight::Mark(PYFlight::Event::StopAdmissionSettled);
 }
 
 void CPythonInvoker::requestStop()
 {
+  PYFlight::Scope flight(GetId(), PYFlight::Phase::Stop);
+  PYFlight::Mark(PYFlight::Event::StopRequest);
   std::unique_lock lock(m_critical);
 
   if (m_stopAdmissionClosed || GetState() >= InvokerStateScriptDone)
@@ -734,7 +778,9 @@ void CPythonInvoker::JoinScriptThreads()
       }
       const auto joinStart = std::chrono::steady_clock::now();
 
+      PYFlight::Detail(PYFlight::Event::ThreadJoinBegin, ~static_cast<uint64_t>(threadId));
       PyObject* result = PyObject_CallMethod(thread, "join", nullptr);
+      PYFlight::Detail(PYFlight::Event::ThreadJoinEnd, ~static_cast<uint64_t>(threadId), 0, 0, result != nullptr);
       if (result)
       {
         Py_DECREF(result);
@@ -757,6 +803,8 @@ void CPythonInvoker::JoinScriptThreads()
 
 bool CPythonInvoker::stop(bool abort)
 {
+  PYFlight::Scope flight(GetId(), PYFlight::Phase::Stop);
+  PYFlight::Mark(PYFlight::Event::StopRequest, 0, 0, 0, abort);
   std::unique_lock lock(m_critical);
   const std::string sourceFile = m_sourceFile;
 
@@ -826,6 +874,7 @@ bool CPythonInvoker::stop(bool abort)
       lock, false,
       [this](PyThreadState* temporary)
       {
+        PYFlight::Mark(PYFlight::Event::StopEscalate);
         // Use the admitted temporary thread state's interpreter,
         // never an unprotected read of m_threadState.
         PyThreadState* state =
@@ -855,6 +904,8 @@ bool CPythonInvoker::stop(bool abort)
 // Always called from Invoker thread
 void CPythonInvoker::onExecutionDone()
 {
+  PYFlight::Scope flight(GetId(), PYFlight::Phase::Retire);
+  PYFlight::Mark(PYFlight::Event::RetireBegin);
   std::unique_lock lock(m_critical);
 
   CloseStopAdmission(lock);
@@ -878,7 +929,10 @@ void CPythonInvoker::onExecutionDone()
       stepStart = now;
     };
 
+    PYFlight::Mark(PYFlight::Event::GilWait, PYFlight::Encoded(retiringState));
     PyEval_RestoreThread(retiringState);
+    PYFlight::ObserveThreads();
+    PYFlight::Mark(PYFlight::Event::GilAcquired, PYFlight::Encoded(retiringState));
     timedStep("acquire-gil");
 
     if (m_languageHook.isNotNull())
@@ -891,31 +945,44 @@ void CPythonInvoker::onExecutionDone()
     }
 
     // Clear any lingering Python error state early, so it cannot affect
-    // the garbage collection or module dictionary clearing below.
+    // garbage collection or interpreter finalization below.
     PyErr_Clear();
 
     // Force a full GC cycle unconditionally before teardown.
-    PyGC_Collect();
-    timedStep("gc-before-clear");
+    {
+      PYFlight::Scope collecting(PYFlight::Phase::GC);
+      PYFlight::Mark(PYFlight::Event::GCBefore);
+      const auto count = PyGC_Collect();
+      PYFlight::Mark(PYFlight::Event::GCAfter, 0, 0, 0, static_cast<uint64_t>(count));
+    }
+    timedStep("gc-before-end");
 
-    // Pre-clear all module dictionaries before calling Py_EndInterpreter.
-    // This ensures SWIG destructors fire cleanly while the interpreter
-    // is still fully initialised, preventing a SIGSEGV inside
-    // _PyModule_ClearDict when Py_EndInterpreter tears down the interpreter.
-    PyObject* modules = PyImport_GetModuleDict();
-    if (modules)
-      PyDict_Clear(modules);
-    timedStep("clear-modules");
+    // Preserve the module registry until Py_EndInterpreter performs
+    // CPython's ordered module finalization. Clearing the registry here
+    // can strand imported object graphs beyond interpreter retirement.
+    // Keep the language hook registered throughout native destruction.
 
-    // Collect any objects that became unreachable after dict clearing.
-    PyGC_Collect();
-    timedStep("gc-after-clear");
+    // Complete the existing pre-finalization GC checkpoints.
+    {
+      PYFlight::Scope collecting(PYFlight::Phase::GC);
+      PYFlight::Mark(PYFlight::Event::GCBefore);
+      const auto count = PyGC_Collect();
+      PYFlight::Mark(PYFlight::Event::GCAfter, 0, 0, 0, static_cast<uint64_t>(count));
+    }
+    timedStep("gc-before-end-second");
 
     // Clear any Python error that may have been set by finalizers or
     // the previous GC, to avoid debug asserts inside Py_EndInterpreter.
     PyErr_Clear();
 
-    Py_EndInterpreter(retiringState);
+    {
+      PYFlight::Scope ending(PYFlight::Phase::InterpreterEnd);
+      const auto identity = PYFlight::Encoded(retiringState);
+      PYFlight::ObserveThreads();
+      PYFlight::Mark(PYFlight::Event::InterpreterEndBegin, identity);
+      Py_EndInterpreter(retiringState);
+      PYFlight::Mark(PYFlight::Event::InterpreterEndEnd, identity);
+    }
     timedStep("end-interpreter");
 
     // If objects remain, log them. The language hook is still registered,
@@ -934,6 +1001,7 @@ void CPythonInvoker::onExecutionDone()
 
     PyThreadState_Swap(m_mainThreadState);
     PyThreadState_Clear(m_mainThreadState);
+    PYFlight::Mark(PYFlight::Event::ThreadStateDelete, PYFlight::Encoded(m_mainThreadState));
     PyThreadState_DeleteCurrent();
     m_mainThreadState = nullptr;
 
@@ -949,11 +1017,14 @@ void CPythonInvoker::onExecutionDone()
 
   m_stoppedEvent.Set();
 
+  PYFlight::Mark(PYFlight::Event::RetireEnd);
   ILanguageInvoker::onExecutionDone();
 }
 
 void CPythonInvoker::onExecutionFailed()
 {
+  PYFlight::Scope flight(GetId(), PYFlight::Phase::Retire);
+  PYFlight::Mark(PYFlight::Event::Abandoned);
   {
     std::unique_lock lock(m_critical);
     m_stopAdmissionClosed = true;

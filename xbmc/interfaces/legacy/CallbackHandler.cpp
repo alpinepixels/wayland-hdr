@@ -8,6 +8,11 @@
 
 #include "CallbackHandler.h"
 
+#ifdef HAS_PYTHON
+#include "interfaces/python/PythonFlightRecorder.h"
+namespace PYFlight = KODI::PYTHON::FLIGHT;
+#endif
+
 #include "AddonUtils.h"
 #include "commons/Exception.h"
 #include "utils/log.h"
@@ -48,7 +53,18 @@ namespace XBMCAddon
     {
       std::unique_lock lock(critSection);
       if (IsCallbackAdmissionOpen())
+      {
         g_callQueue.push_back(new AsyncCallbackMessage(pending.get(), this));
+#ifdef HAS_PYTHON
+        PYFlight::Detail(PYFlight::Event::CallbackQueue, PYFlight::Encoded(g_callQueue.back().get()),
+                         PYFlight::Encoded(this), g_callQueue.size());
+#endif
+      }
+#ifdef HAS_PYTHON
+      else
+        PYFlight::Detail(PYFlight::Event::CallbackCancel, PYFlight::Encoded(pending.get()),
+                         PYFlight::Encoded(this), 0, 0, "rejected");
+#endif
     }
   }
 
@@ -79,6 +95,10 @@ namespace XBMCAddon
       {
         // remove it from the queue. No matter what we're done with
         //  this. Even if it doesn't execute for some reason.
+#ifdef HAS_PYTHON
+        PYFlight::Detail(PYFlight::Event::CallbackDispatch, PYFlight::Encoded(p.get()),
+                         PYFlight::Encoded(p->handler.get()), g_callQueue.size());
+#endif
         g_callQueue.erase(iter);
 
         // we need to release the critSection lock prior to grabbing the
@@ -103,6 +123,10 @@ namespace XBMCAddon
             try
             {
               // need to make the call
+#ifdef HAS_PYTHON
+              PYFlight::Detail(PYFlight::Event::CallbackDispatch, PYFlight::Encoded(p.get()),
+                               PYFlight::Encoded(p->handler.get()), 0, 1, "execute");
+#endif
               p->cb->executeCallback();
             }
             catch (XbmcCommons::Exception& e) { e.LogThrowMessage(); }
@@ -151,6 +175,10 @@ namespace XBMCAddon
         CLog::Log(LOGDEBUG,
                   "{}NEWADDON removing callback 0x{:x} from queue",
                   _tg.getSpaces(), (long)(p->cb.get()));
+#endif
+#ifdef HAS_PYTHON
+        PYFlight::Detail(PYFlight::Event::CallbackCancel, PYFlight::Encoded(p.get()),
+                         PYFlight::Encoded(p->handler.get()), g_callQueue.size(), 1, "removed");
 #endif
         retired.push_back(p);
         iter = g_callQueue.erase(iter);

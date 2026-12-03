@@ -43,6 +43,7 @@ enum class FlightComponent : uint16_t
   SDR_OUTPUT_LIFECYCLE = 24,
   GUI_ONLY_PQ_HANDOFF = 25,
   RESOURCE_ADMISSION = 26,
+  PYTHON_LIFECYCLE = 27,
 };
 
 // Owner-local resource admission observations. These records describe one exact attempt and

@@ -7,6 +7,9 @@
  */
 
 #include "CallbackHandler.h"
+#include "PythonFlightRecorder.h"
+
+namespace PYFlight = KODI::PYTHON::FLIGHT;
 
 #include "LanguageHook.h"
 
@@ -25,9 +28,13 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
       objectThreadState = PyThreadState_Get();
+      PYFlight::Detail(PYFlight::Event::Audit, PYFlight::Encoded(this), PYFlight::Encoded(owner), 0, 0, "callback-handler-create");
     }
 
-    PythonCallbackHandler::~PythonCallbackHandler() = default;
+    PythonCallbackHandler::~PythonCallbackHandler()
+    {
+      PYFlight::Detail(PYFlight::Event::Audit, PYFlight::Encoded(this), PYFlight::Encoded(m_owner.get()), 0, 0, "callback-handler-destroy");
+    }
 
     bool PythonCallbackHandler::IsCallbackAdmissionOpen() const
     {

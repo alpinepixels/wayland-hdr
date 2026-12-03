@@ -1802,3 +1802,14 @@ TEST(TestFlightRecorder, IndependentOwnerReleaseTraceHasBoundedProfileAdmission)
                                           FlightComponent::WAYLAND_PRESENT,
                                           FlightEvent::ADMIT, reason));
 }
+
+TEST(TestFlightRecorder, PythonLifecyclePreservesFocusedProfileBoundaries)
+{
+  using namespace KODI::UTILS;
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
+                                          FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE, 20));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::SHUTDOWN_OWNERSHIP,
+                                          FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE, 20));
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_NAVIGATION,
+                                           FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE, 20));
+}

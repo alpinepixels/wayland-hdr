@@ -8,6 +8,11 @@
 
 #include "ScriptInvocationManager.h"
 
+#ifdef HAS_PYTHON
+#include "interfaces/python/PythonFlightRecorder.h"
+namespace PYFlight = KODI::PYTHON::FLIGHT;
+#endif
+
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
 #include "application/ApplicationProcessTrace.h"
@@ -73,6 +78,9 @@ void CScriptInvocationManager::Process()
 
 void CScriptInvocationManager::Uninitialize()
 {
+#ifdef HAS_PYTHON
+  PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, 0, "manager-stop-begin");
+#endif
   std::unique_lock lock(m_critSection);
 
   // execute Process() once more to handle the remaining scripts
@@ -111,6 +119,9 @@ void CScriptInvocationManager::Uninitialize()
                         [](auto& handler) { handler.second->Uninitialize(); });
 
   m_invocationHandlers.clear();
+#ifdef HAS_PYTHON
+  PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, 0, "manager-stop-end");
+#endif
 }
 
 void CScriptInvocationManager::RegisterLanguageInvocationHandler(
@@ -262,6 +273,12 @@ int CScriptInvocationManager::ExecuteAsync(
     // After we leave the lock, m_lastInvokerThread can be released -> copy!
     auto invokerThread = m_lastInvokerThread;
     lock.unlock();
+#ifdef HAS_PYTHON
+    {
+      PYFlight::Scope flight(invokerThread->GetId(), PYFlight::Phase::Execute);
+      PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, 0, "manager-reuse");
+    }
+#endif
     invokerThread->Execute(script, arguments);
 
     return invokerThread->GetId();
@@ -275,6 +292,12 @@ int CScriptInvocationManager::ExecuteAsync(
     m_lastInvokerThread->SetAddon(addon);
 
   m_lastInvokerThread->SetId(m_nextId++);
+#ifdef HAS_PYTHON
+  {
+    PYFlight::Scope flight(m_lastInvokerThread->GetId(), PYFlight::Phase::Execute);
+    PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, reuseable, "manager-admit");
+  }
+#endif
   m_lastPluginHandle = pluginHandle;
 
   LanguageInvokerThread thread = {m_lastInvokerThread, script, false};

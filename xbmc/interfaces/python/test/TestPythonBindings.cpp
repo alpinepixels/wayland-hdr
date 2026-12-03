@@ -1167,6 +1167,63 @@ gc.enable()
   hook.reset();
 }
 
+
+TEST_F(TestPythonBindings, SharedTypeOwnershipSurvivesModuleReimport)
+{
+#if PY_VERSION_HEX < 0x030C0000
+  GTEST_SKIP() << "interpreter-owned SWIG heap types require Python 3.12+";
+#else
+  ASSERT_TRUE(s_pythonUp);
+  ASSERT_TRUE(s_mainImportOk);
+  PyThreadState* mainState = PyThreadState_Get();
+
+  PyObject* state = PyInterpreterState_GetDict(PyInterpreterState_Get());
+  ASSERT_NE(state, nullptr);
+  PyObject* owner = PyDict_GetItemString(state, "kodi.swig.shared_types");
+  ASSERT_NE(owner, nullptr);
+  ASSERT_TRUE(PyList_CheckExact(owner));
+  const Py_ssize_t count = PyList_Size(owner);
+  EXPECT_GE(count, 42);
+
+  const auto addonType = []() -> PyObject*
+  {
+    PyObject* module = PyImport_ImportModule("xbmcaddon");
+    if (!module)
+      return nullptr;
+    // The interpreter's module dict owns the imported module.
+    PyObject* type = PyDict_GetItemString(PyModule_GetDict(module), "Addon");
+    Py_DECREF(module);
+    return type;
+  };
+
+  PyObject* mainType = addonType();
+  ASSERT_NE(mainType, nullptr);
+  bool owned = false;
+  for (Py_ssize_t i = 0; i < count; ++i)
+    owned |= PyList_GET_ITEM(owner, i) == mainType;
+  EXPECT_TRUE(owned);
+
+  // Drop ordinary module ownership and collect, while keeping only the
+  // interpreter-wide owner. Reimport must reuse the same native type.
+  ASSERT_TRUE(RunPy("import sys, gc\n"
+                    "globals().pop('xbmcaddon', None)\n"
+                    "sys.modules.pop('xbmcaddon', None)\n"
+                    "gc.collect()\n"));
+  EXPECT_EQ(addonType(), mainType);
+  EXPECT_EQ(PyList_Size(owner), count);
+
+  PyThreadState* sub = Py_NewInterpreter();
+  ASSERT_NE(sub, nullptr);
+  EXPECT_EQ(addonType(), mainType);
+  Py_EndInterpreter(sub);
+  PyThreadState_Swap(mainState);
+
+  EXPECT_EQ(addonType(), mainType);
+  EXPECT_EQ(PyList_Size(owner), count);
+#endif
+}
+
+
 TEST_F(TestPythonBindings, SharedTypesImmutable)
 {
 #if PY_VERSION_HEX < 0x030A0000

@@ -3,6 +3,7 @@ set(SOURCES AddonPythonInvoker.cpp
             ContextItemAddonInvoker.cpp
             LanguageHook.cpp
             PythonInvoker.cpp
+            PythonFlightRecorder.cpp
             PythonToCppException.cpp
             XBPython.cpp
             PyContext.cpp)
@@ -13,6 +14,7 @@ set(HEADERS AddonPythonInvoker.h
             LanguageHook.h
             PyContext.h
             PythonInvoker.h
+            PythonFlightRecorder.h
             PythonToCppException.h
             pythreadstate.h
             XBPython.h)

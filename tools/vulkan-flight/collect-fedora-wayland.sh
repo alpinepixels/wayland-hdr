@@ -813,6 +813,9 @@ if ! prepare_recorder_storage; then
 fi
 export KODI_VULKAN_FLIGHT_RECORDER="$OUT/kodi/vulkan-flight.jsonl"
 export KODI_VULKAN_FLIGHT_PROFILE="$FLIGHT_PROFILE"
+if [[ "${KODI_PYTHON_FLIGHT:-0}" == 1 ]]; then
+  export KODI_PYTHON_FLIGHT_PATH="$OUT/kodi/python-flight.bin"
+fi
 if [[ "$(sha256sum "$BIN" | awk '{print $1}')" != "$BIN_SHA256" ]]; then
   printf 'Executable changed after identity capture; refusing to launch.\n' >&2
   exit 2
@@ -895,6 +898,11 @@ KODI_STATUS=$?
 KODI_PID=
 set -e
 record_capture_stage KODI_EXITED
+if [[ "${KODI_PYTHON_FLIGHT:-0}" == 1 ]]; then
+  python3 "$SCRIPT_DIR/python_flight_analyze.py" "$OUT/kodi/python-flight.bin" \
+    --output "$OUT/kodi/python-flight-analysis" --trim \
+    > "$OUT/kodi/python-flight-analysis.log" 2>&1 || true
+fi
 stop_drm_snapshotter
 stop_capture_monitors
 copy_recorder_artifacts

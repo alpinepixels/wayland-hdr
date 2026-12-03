@@ -8,6 +8,9 @@
 
 
 #include "LanguageHook.h"
+#include "PythonFlightRecorder.h"
+
+namespace PYFlight = KODI::PYTHON::FLIGHT;
 
 #include "CallbackHandler.h"
 #include "PyContext.h"
@@ -56,6 +59,7 @@ namespace XBMCAddon
     void PythonLanguageHook::RegisterMe()
     {
       XBMC_TRACE;
+      PYFlight::Detail(PYFlight::Event::HookRegister, PYFlight::Encoded(this), PYFlight::Encoded(m_interp));
       AddonClass::Ref<PythonLanguageHook> replaced;
       {
         std::unique_lock lock(hooksMutex);
@@ -68,6 +72,7 @@ namespace XBMCAddon
     void PythonLanguageHook::CloseCallbackAdmission()
     {
       XBMC_TRACE;
+      PYFlight::Detail(PYFlight::Event::HookClose, PYFlight::Encoded(this), PYFlight::Encoded(m_interp));
 
       // Close first, then synchronize with queue insertion and
       // detach every pending message belonging to this hook.
@@ -79,6 +84,7 @@ namespace XBMCAddon
     void PythonLanguageHook::UnregisterMe()
     {
       XBMC_TRACE;
+      PYFlight::Detail(PYFlight::Event::HookUnregister, PYFlight::Encoded(this), PYFlight::Encoded(m_interp));
       AddonClass::Ref<PythonLanguageHook> retired;
       {
         std::unique_lock lock(hooksMutex);
@@ -244,6 +250,7 @@ namespace XBMCAddon
         obj->Acquire();
 
       ++iter->second;
+      PYFlight::Detail(PYFlight::Event::NativeRegister, PYFlight::Encoded(obj), PYFlight::Encoded(this), iter->second, inserted);
     }
 
     void PythonLanguageHook::UnregisterAddonClassInstance(AddonClass* obj)
@@ -257,7 +264,9 @@ namespace XBMCAddon
 
         if (iter != currentObjects.end())
         {
-          if (--iter->second == 0)
+          --iter->second;
+          PYFlight::Detail(PYFlight::Event::NativeUnregister, PYFlight::Encoded(obj), PYFlight::Encoded(this), iter->second);
+          if (iter->second == 0)
           {
             currentObjects.erase(iter);
             removed = true;
@@ -293,6 +302,7 @@ namespace XBMCAddon
         return {};
 
       // Acquire while the registry still owns the object.
+      PYFlight::Detail(PYFlight::Event::CallbackTarget, PYFlight::Encoded(obj), PYFlight::Encoded(handler));
       return AddonClass::Ref<AddonClass>(obj);
     }
 

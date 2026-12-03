@@ -7,6 +7,11 @@
  */
 
 #include "AddonClass.h"
+
+#ifdef HAS_PYTHON
+#include "interfaces/python/PythonFlightRecorder.h"
+namespace PYFlight = KODI::PYTHON::FLIGHT;
+#endif
 #ifdef XBMC_ADDON_DEBUG_MEMORY
 #include "utils/log.h"
 #endif
@@ -20,6 +25,10 @@ namespace XBMCAddon
   // need a place to put the vtab
   AddonClass::~AddonClass()
   {
+#ifdef HAS_PYTHON
+    PYFlight::Detail(PYFlight::Event::NativeDestroy, PYFlight::Encoded(this),
+                     PYFlight::Encoded(languageHook));
+#endif
     m_isDeallocating= true;
 
     if (languageHook != NULL)
@@ -39,6 +48,10 @@ namespace XBMCAddon
 
     // check to see if we have a language hook that was prepared for this instantiation
     languageHook = LanguageHook::GetLanguageHook();
+#ifdef HAS_PYTHON
+    PYFlight::Detail(PYFlight::Event::NativeCreate, PYFlight::Encoded(this),
+                     PYFlight::Encoded(languageHook));
+#endif
     if (languageHook != NULL)
     {
       languageHook->Acquire();

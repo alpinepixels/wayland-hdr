@@ -13,6 +13,9 @@
 // clang-format on
 
 #include "XBPython.h"
+#include "PythonFlightRecorder.h"
+
+namespace PYFlight = KODI::PYTHON::FLIGHT;
 
 #include "ServiceBroker.h"
 #include "Util.h"
@@ -64,6 +67,9 @@ XBPython::XBPython()
 
   // *::GlobalInitializeModules() functions call PyImport_ExtendInittab(). PyImport_ExtendInittab() should
   // be called before Py_Initialize() as required by the Python documentation.
+  PYFlight::Scope flight(PYFlight::Phase::RuntimeInit);
+  PYFlight::Start();
+  PYFlight::Mark(PYFlight::Event::RuntimeBegin);
   CAddonPythonInvoker::GlobalInitializeModules();
 
 #ifdef HAS_WEB_INTERFACE
@@ -71,6 +77,9 @@ XBPython::XBPython()
 #endif
 
   Py_Initialize();
+  PYFlight::RuntimeReady(true);
+  PYFlight::ObserveThreads();
+  PYFlight::Mark(PYFlight::Event::RuntimeReady);
 
   // a module adopts types shared with the others only on its first init, so
   // init them together here rather than in whichever sub-interpreter a script
@@ -82,7 +91,9 @@ XBPython::XBPython()
 #endif
        })
   {
+    PYFlight::Detail(PYFlight::Event::ModuleInitBegin, 0, 0, 0, 0, module);
     PyObject* pyModule = PyImport_ImportModule(module);
+    PYFlight::Detail(PYFlight::Event::ModuleInitEnd, PYFlight::Encoded(pyModule), 0, 0, pyModule != nullptr, module);
     if (pyModule == nullptr)
     {
       CLog::Log(LOGFATAL, "python module {} failed to initialize", module);
@@ -104,14 +115,20 @@ XBPython::~XBPython()
 
   if (Py_IsInitialized())
   {
+    PYFlight::Scope flight(PYFlight::Phase::RuntimeFinalize);
+    PYFlight::Mark(PYFlight::Event::RuntimeFinalizeBegin);
     // Switch to the main interpreter thread before finalizing
     PyThreadState_Swap(m_mainThreadState);
+    PYFlight::ObserveThreads();
 
     // Clear all loaded modules to prevent circular references
     PyObject* modules = PyImport_GetModuleDict();
+    PYFlight::Mark(PYFlight::Event::ModulesClearBegin);
     PyDict_Clear(modules);
-
+    PYFlight::Mark(PYFlight::Event::ModulesClearEnd);
+    PYFlight::RuntimeReady(false);
     Py_Finalize();
+    PYFlight::Mark(PYFlight::Event::RuntimeFinalizeEnd);
   }
 }
 

@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "PythonFlightRecorder.h"
+
 
 //WARNING: since this will unlock/lock the python global interpreter lock,
 //         it will not work recursively
@@ -32,14 +34,19 @@ class CPyThreadState
     void Save()
     {
       if (!m_threadState)
+      {
+        KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::GilRelease);
         m_threadState = PyEval_SaveThread(); //same as Py_BEGIN_ALLOW_THREADS
+      }
     }
 
     void Restore()
     {
       if (m_threadState)
       {
-        PyEval_RestoreThread(m_threadState); //same as Py_END_ALLOW_THREADS
+        KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::GilWait, KODI::PYTHON::FLIGHT::Encoded(m_threadState));
+        PyEval_RestoreThread(m_threadState);
+        KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::GilAcquired, KODI::PYTHON::FLIGHT::Encoded(m_threadState)); //same as Py_END_ALLOW_THREADS
         m_threadState = NULL;
       }
     }

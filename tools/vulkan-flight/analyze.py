@@ -20,7 +20,7 @@ COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
               19: "presentation_ownership", 20: "shutdown_owner_admission",
               21: "gui_application", 22: "gui_output_lifecycle",
               23: "pq_gui_coordinator", 24: "sdr_output_lifecycle",
-              25: "gui_only_pq_handoff", 26: "resource_admission"}
+              25: "gui_only_pq_handoff", 26: "resource_admission", 27: "python_lifecycle"}
 VIDEO_SOURCE_CLASSES = {0: "UNKNOWN", 1: "CONTRADICTORY", 2: "SDR", 3: "HDR10",
                         4: "HLG", 5: "HDR10_PLUS", 6: "DOLBY_VISION_PROFILE_5",
                         7: "DOLBY_VISION_PROFILE_7", 8: "DOLBY_VISION_PROFILE_8_1",

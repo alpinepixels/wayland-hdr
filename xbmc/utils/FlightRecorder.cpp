@@ -486,7 +486,9 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
                                  FlightEvent event,
                                  uint16_t reason) noexcept
 {
-  if (profile == FlightRecorderProfile::FULL)
+  if (profile == FlightRecorderProfile::FULL ||
+      (profile == FlightRecorderProfile::SHUTDOWN_OWNERSHIP &&
+       component == FlightComponent::PYTHON_LIFECYCLE))
     return true;
 
   if (component == FlightComponent::WAYLAND_PRESENT &&

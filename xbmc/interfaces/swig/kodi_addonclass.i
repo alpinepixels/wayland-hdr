@@ -29,6 +29,7 @@
 #include "interfaces/legacy/Exception.h"
 #include "interfaces/legacy/LanguageHook.h"
 #include "interfaces/python/LanguageHook.h"
+#include "interfaces/python/PythonFlightRecorder.h"
 #include "interfaces/python/PythonToCppException.h"
 #include "commons/Exception.h"
 #include "utils/log.h"
@@ -47,6 +48,8 @@ KodiSwig_originatingHook(XBMCAddon::AddonClass* c)
 {
   if (!c)
     return;
+  KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::NativeAcquire,
+      KODI::PYTHON::FLIGHT::Encoded(c), 0, 0, 0, c->GetClassname());
   c->Acquire();
   const auto lh = KodiSwig_originatingHook(c);
   if (lh.isNotNull())
@@ -63,6 +66,8 @@ KodiSwig_originatingHook(XBMCAddon::AddonClass* c)
   if (lh.isNotNull())
     lh->UnregisterAddonClassInstance(c);
   c->dispose();
+  KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::NativeRelease,
+      KODI::PYTHON::FLIGHT::Encoded(c), 0, 0, 0, c->GetClassname());
   c->Release();
 }
 
@@ -73,6 +78,8 @@ KodiSwig_originatingHook(XBMCAddon::AddonClass* c)
   const auto lh = KodiSwig_originatingHook(c);
   if (lh.isNotNull())
     lh->UnregisterAddonClassInstance(c);
+  KODI::PYTHON::FLIGHT::Detail(KODI::PYTHON::FLIGHT::Event::NativeRelease,
+      KODI::PYTHON::FLIGHT::Encoded(c), 0, 0, 0, c->GetClassname());
   c->Release();
 }
 } // namespace
