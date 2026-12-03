@@ -460,8 +460,10 @@ public:
   //! A ready queue still requires an exact selection deadline; only an empty idle queue
   //! can wait on the producer alone. A completed preparation candidate may coexist
   //! with selection only while it names an authentic queued successor. Without the
-  //! progressive SDR restriction, an explicitly required head may be qualified only
-  //! when it is the supplied retained candidate itself; no later-head discovery.
+  //! progressive SDR restriction, an explicitly required head must be the supplied
+  //! retained candidate itself. A caller that independently certified completed
+  //! retained composition may instead request actual-head discovery (no required
+  //! head, non-null qualifiedSelectionHead). This does not certify GPU completion.
   [[nodiscard]] OwnerSubmittedVideoStep ObserveOwnerSubmittedVideoStep(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& prepared = std::nullopt,

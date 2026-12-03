@@ -4347,9 +4347,16 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
   if (blocked(retainedComposition && prepared != retainedComposition,
               "queued_composition_producer_mismatch"))
     return compatibility(OwnerCompatibilityWork::VIDEO_PRODUCER);
+  // A completed retained composition may belong to a later queued frame.
+  // Discover the actual selection frontier under the scheduler's locks; the
+  // retained resource keeps its own ticket and is not selected or adopted here.
+  RenderFrameHandle retainedSelectionHead{};
+  const auto observeRetainedSelection = [&](RenderFrameHandle& head) {
+    return m_renderManager->ObserveOwnerSubmittedVideoStep(
+        *ticket, retainedComposition, false, std::nullopt, &head);
+  };
   const auto submittedStep = !currentComposition ? SubmittedStep::UNQUALIFIED
-      : retainedComposition ? m_renderManager->ObserveOwnerSubmittedVideoStep(
-                                  *ticket, retainedComposition, false, retainedComposition->handle)
+      : retainedComposition ? observeRetainedSelection(retainedSelectionHead)
                             : m_renderManager->ObserveOwnerSubmittedVideoStep(
                                   *ticket, pq ? std::nullopt : prepared);
   // An exact completed queued candidate is retained input to selection, not
@@ -4428,7 +4435,7 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
   {
     if (retainedComposition &&
         (!m_ownerVideoSelectionDeadline ||
-         m_ownerVideoSelectionDeadline->observation.witness.next != retainedComposition->handle))
+         m_ownerVideoSelectionDeadline->observation.witness.next != retainedSelectionHead))
       return selectionUnavailable("retained_composition_frontier_changed");
     return *deadlines.videoSelection > now ? OwnerVideoWaitObservation{deadlines, false}
                                           : selectionUnavailable("selection_deadline_due");
@@ -4442,21 +4449,22 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
     // and reconciled the completed callback. The regular media boundary would
     // now evaluate the ready scheduler frontier; observing a witness alone
     // cannot create one. Allow that same evaluation once, for the exact
-    // submitted progressive SDR frame or exact completed retained PQ head. A
-    // real selection (or refusal) retains ordinary dispatch; no wait without a witness.
+    // submitted progressive SDR frame or exact completed retained PQ candidate
+    // and independently qualified queue head. A real selection (or refusal)
+    // retains ordinary dispatch; no wait without a witness.
+    RenderFrameHandle revalidatedHead{};
     if (freshSelectionEvaluated && independentSelection && source && ticket &&
         GetGfxContext().IsFullScreenVideo() && ticket->source == *source &&
         (retainedComposition
-             ? m_renderManager->ObserveOwnerSubmittedVideoStep(
-                   *ticket, retainedComposition, false, retainedComposition->handle) ==
-                   SubmittedStep::SELECTION_READY
+             ? (observeRetainedSelection(revalidatedHead) == SubmittedStep::SELECTION_READY &&
+                revalidatedHead == retainedSelectionHead)
              : !pq && runtime->OutputTransform().surfaceEncoding ==
                            KODI::VIDEO::OutputSurfaceEncoding::SDR &&
                    m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, prepared, true) ==
                        SubmittedStep::SELECTION_READY))
     {
       const bool evaluated = m_renderManager->ProgressOwnerReadyVideoSelection(
-          &*ticket, retainedComposition ? std::optional{retainedComposition->handle} : std::nullopt);
+          &*ticket, retainedComposition ? std::optional{retainedSelectionHead} : std::nullopt);
       const auto currentAfter = m_renderManager->GetVideoPresentationInfo();
       // A WAIT decision can retire PRESENT_PAST. Its witness cannot qualify
       // until the actual renderer retirement consumer has drained ownership.
@@ -4469,7 +4477,7 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
     }
     return selectionUnavailable("selection_witness_missing");
   }
-  if (retainedComposition && timing->next != retainedComposition->handle)
+  if (retainedComposition && timing->next != retainedSelectionHead)
     return selectionUnavailable("retained_composition_frontier_changed");
   auto qualification = KODI::UTILS::FlightVideoSelectionWaitQualification::NOT_ELIGIBLE_PASS;
   auto failure = KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::NONE;

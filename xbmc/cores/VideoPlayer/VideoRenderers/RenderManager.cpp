@@ -8286,13 +8286,16 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
   // neither a future source number nor a graph-local ticket is sufficient.
   if (requiredSelectionHead || qualifiedSelectionHead)
   {
-    // The active/later producer timing certificate remains progressive SDR-only.
-    // A separately qualified completed retained composition can instead name its
-    // exact queued head. It cannot request discovery of a different/later head.
+    // The active producer timing certificate remains progressive SDR-only.
+    // For a separately qualified completed retained composition, a caller may
+    // either name that exact head or request discovery of the actual queue head.
+    // Discovery does not promote the retained tail or authorize producer work.
     const bool exactRetainedHead = !requireProgressiveSdr && prepared &&
                                   requiredSelectionHead && !qualifiedSelectionHead &&
                                   prepared->handle == *requiredSelectionHead;
-    if (!prepared || (!requireProgressiveSdr && !exactRetainedHead) ||
+    const bool retainedHeadDiscovery = !requireProgressiveSdr && prepared &&
+                                       !requiredSelectionHead && qualifiedSelectionHead;
+    if (!prepared || (!requireProgressiveSdr && !exactRetainedHead && !retainedHeadDiscovery) ||
         m_presentstep != PRESENT_READY || m_queued.empty() ||
         (requiredSelectionHead && m_queued.front() != *requiredSelectionHead))
       return Step::UNQUALIFIED;

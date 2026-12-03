@@ -20095,7 +20095,27 @@ TEST(TestRenderManagerSchedulerBoundary, OwnerProducerWaitRequiresExactSubmitted
       << "RETAINED_COMPLETED_HEAD_MUST_QUALIFY_WITHOUT_SDR_RESTRICTION";
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared, false, tail.handle),
             Step::UNQUALIFIED);
+  // The caller has independently certified a completed retained composition for
+  // the tail. Selection authority belongs to the actual queue head, not the tail.
+  ASSERT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, false, std::nullopt,
+                                                   &qualifiedHead), Step::SELECTION_READY)
+      << "RETAINED_COMPLETED_TAIL_MUST_QUALIFY_ACTUAL_HEAD";
+  EXPECT_EQ(qualifiedHead, queued.handle);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, prepared, false, std::nullopt,
+                                                   &qualifiedHead), Step::SELECTION_READY);
+  EXPECT_EQ(qualifiedHead, queued.handle);
+  auto staleTail = tailTicket;
+  ++staleTail.runtimeGeneration;
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, staleTail, false, std::nullopt,
+                                                   &qualifiedHead), Step::UNQUALIFIED);
+  EXPECT_FALSE(qualifiedHead.HasGeneration());
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, std::nullopt, false, std::nullopt,
+                                                   &qualifiedHead), Step::UNQUALIFIED);
+  EXPECT_FALSE(qualifiedHead.HasGeneration());
   clock.SetTimelineGeneration(2);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, false, std::nullopt,
+                                                   &qualifiedHead), Step::UNQUALIFIED);
+  EXPECT_FALSE(qualifiedHead.HasGeneration());
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, true, queued.handle),
             Step::UNQUALIFIED);
   EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket), Step::UNQUALIFIED);
