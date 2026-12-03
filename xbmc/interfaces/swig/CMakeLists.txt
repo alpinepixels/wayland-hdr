@@ -40,7 +40,12 @@ function(generate_file file)
                              -DFILE=${CMAKE_CURRENT_BINARY_DIR}/${CPP_FILE}
                              -DSWIG_VERSION=${_swig_version}
                              -P ${CMAKE_CURRENT_SOURCE_DIR}/fix-swig-3535.cmake
+                     COMMAND ${CMAKE_COMMAND}
+                             -DFILE=${CMAKE_CURRENT_BINARY_DIR}/${CPP_FILE}
+                             -DMODULE=${module_name}
+                             -P ${CMAKE_CURRENT_SOURCE_DIR}/trace-python-api.cmake
                      DEPENDS SWIG::SWIG ${CMAKE_CURRENT_SOURCE_DIR}/${file}
+                             ${CMAKE_CURRENT_SOURCE_DIR}/trace-python-api.cmake
                              ${CMAKE_CURRENT_SOURCE_DIR}/fix-swig-3535.cmake
                      DEPFILE ${DEP_FILE})
 

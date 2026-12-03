@@ -25,7 +25,7 @@ enum class Event : uint16_t
   CallbackQueue, CallbackDispatch, CallbackCancel, NativeCreate, NativeDestroy,
   NativeAcquire, NativeRelease, ModuleInitBegin, ModuleInitEnd,
   StopEscalate, StopAdmissionSettled, PreambleBegin, PreambleEnd,
-  GilBatch, GilCpuBatch, GilSlow
+  GilBatch, GilCpuBatch, GilSlow, ApiBatch, ApiCpuBatch, ApiGilBatch
 };
 
 enum class Phase : uint64_t
@@ -49,6 +49,34 @@ void Detail(Event event, uint64_t a = 0, uint64_t b = 0, uint64_t size = 0,
 // Called only with a valid attached state and interpreter. Observes all thread states.
 void ObserveThreads() noexcept;
 void ObserveCurrent() noexcept;
+
+// Compile-time identity of the generated wrapper, not of user data.
+consteval uint64_t ApiId(std::string_view name)
+{
+  if (name.find("__SWIG_") != std::string_view::npos)
+    return 0; // Overload helper: the public dispatcher owns the call.
+  uint64_t id = 14695981039346656037ULL;
+  for (unsigned char ch : name)
+    id = (id ^ ch) * 1099511628211ULL;
+  return id;
+}
+
+class ApiScope
+{
+public:
+  explicit ApiScope(uint64_t id) noexcept;
+  ~ApiScope();
+  ApiScope(const ApiScope&) = delete;
+  ApiScope& operator=(const ApiScope&) = delete;
+  void Release() noexcept { ++m_releases; }
+  void Acquire(uint64_t wait) noexcept { ++m_acquires; m_wait += wait; }
+
+private:
+  uint64_t m_id{0};
+  uint64_t m_owner, m_interp, m_state, m_phase, m_start, m_cpu;
+  uint64_t m_acquires, m_releases, m_wait;
+  ApiScope* m_parent;
+};
 
 class Scope
 {

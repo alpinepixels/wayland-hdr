@@ -24,7 +24,7 @@ NAMES = {i: name for start, words in [
          'WrapperDestroy WrapperClear TypeCreate TypeReuse CallbackQueue CallbackDispatch '
          'CallbackCancel NativeCreate NativeDestroy NativeAcquire NativeRelease ModuleInitBegin '
          'ModuleInitEnd StopEscalate StopAdmissionSettled PreambleBegin PreambleEnd '
-         'GilBatch GilCpuBatch GilSlow')]
+         'GilBatch GilCpuBatch GilSlow ApiBatch ApiCpuBatch ApiGilBatch')]
          for i, name in enumerate(words.split(), start)}
 PAIRS = dict(zip('RuntimeBegin RuntimeFinalizeBegin ExecuteBegin InterpreterBegin RetireBegin GilWait ThreadJoinBegin GCBefore InterpreterEndBegin ModuleInitBegin StopActionBegin StopAdmissionClosed PreambleBegin'.split(),
                  'RuntimeReady RuntimeFinalizeEnd ExecuteEnd InterpreterReady RetireEnd GilAcquired ThreadJoinEnd GCAfter InterpreterEndEnd ModuleInitEnd StopActionEnd StopAdmissionSettled PreambleEnd'.split()))
@@ -117,7 +117,7 @@ def analyze(path, out, trim=False):
                     owners.pop(interp,None)
     problems['overflow'] = max(0,attempted-capacity)
     problems['missing'] = max(0,min(attempted,capacity)-available)
-    if flags != 34:
+    if flags not in (34, 98):
         problems['unexpected_flags'] += 1
     if any(counts[NAMES[i]] for i in range(1,6)):
         problems['unexpected_allocator_events'] += 1
