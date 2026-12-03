@@ -9,6 +9,7 @@
 #include "ServiceBroker.h"
 #include "cores/AudioEngine/AESinkFactory.h"
 #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+#include "cores/AudioEngine/Engines/ActiveAE/ActiveAESound.h"
 #include "cores/AudioEngine/Interfaces/AESink.h"
 #include "cores/AudioEngine/Utils/AEAudioFormat.h"
 #include "cores/AudioEngine/Utils/AEDeviceInfo.h"
@@ -258,4 +259,147 @@ TEST_F(TestActiveAEErrorRetry, SettingChangeWakesTheErrorRetry)
 
   EXPECT_TRUE(CFakeDriver::WaitForAttemptOn(SPEAKERS, before, 1s))
       << "the engine did not try the newly selected device within a second of the change";
+}
+
+
+namespace
+{
+class SoundRetirementProbe : public ActiveAE::CActiveAE
+{
+public:
+  IAE::SoundPtr MakeProbe(
+      std::weak_ptr<ActiveAE::CActiveAESound>& witness)
+  {
+    auto sound = std::make_shared<ActiveAE::CActiveAESound>(
+        "sound-retirement-probe", this);
+
+    witness = sound;
+    return PublishSound(std::move(sound));
+  }
+
+  void ConsumeData(int expectedSignal)
+  {
+    Actor::Message* message = nullptr;
+    ASSERT_TRUE(m_dataPort.ReceiveOutMessage(&message));
+    ASSERT_NE(message, nullptr);
+
+    EXPECT_EQ(message->signal, expectedSignal);
+
+    // AE_TOP is the common registration/retirement state.
+    // Disable conversion: this fixture has no physical sink.
+    m_state = 0;
+    m_settings.guisoundmode = AE_SOUND_OFF;
+
+    StateMachine(message->signal, &m_dataPort, message);
+    message->Release();
+  }
+
+  void AddPlayingReferences()
+  {
+    ASSERT_EQ(m_sounds.size(), 1u);
+    m_sounds_playing.push_back({m_sounds.front(), 0});
+    m_sounds_playing.push_back({m_sounds.front(), 0});
+  }
+
+  size_t PlayingCount() const
+  {
+    return m_sounds_playing.size();
+  }
+
+  size_t RegisteredCount() const
+  {
+    return m_sounds.size();
+  }
+};
+} // namespace
+
+TEST_F(TestActiveAEErrorRetry, SoundOwnershipSettlesDuringRetirement)
+{
+  using ActiveAE::CActiveAEDataProtocol;
+  using ActiveAE::CActiveAESound;
+
+  SoundRetirementProbe engine;
+
+  // Normal actor registration and release, including
+  // multiple outstanding playback references.
+  std::weak_ptr<CActiveAESound> normal;
+
+  auto first = engine.MakeProbe(normal);
+  ASSERT_TRUE(first);
+
+  engine.ConsumeData(CActiveAEDataProtocol::NEWSOUND);
+  ASSERT_EQ(engine.RegisteredCount(), 1u);
+
+  engine.AddPlayingReferences();
+  EXPECT_EQ(engine.PlayingCount(), 2u);
+
+  first.reset();
+  EXPECT_FALSE(normal.expired());
+
+  engine.ConsumeData(CActiveAEDataProtocol::FREESOUND);
+
+  EXPECT_EQ(engine.RegisteredCount(), 0u);
+  EXPECT_EQ(engine.PlayingCount(), 0u);
+  EXPECT_TRUE(normal.expired());
+
+  // A release queued before the consumer stops must
+  // retire even if registration was never consumed.
+  std::weak_ptr<CActiveAESound> pending;
+
+  auto second = engine.MakeProbe(pending);
+  ASSERT_TRUE(second);
+
+  second->Play();
+  second->Stop();
+  second.reset();
+
+  EXPECT_FALSE(pending.expired());
+
+  // An already-registered sound whose release is queued
+  // must also be retired by terminal disposal.
+  //
+  // Use a separate probe below so the pending actor
+  // messages above remain deliberately unconsumed.
+
+  engine.Shutdown();
+
+  EXPECT_TRUE(pending.expired());
+  EXPECT_EQ(engine.RegisteredCount(), 0u);
+  EXPECT_EQ(engine.PlayingCount(), 0u);
+
+  std::weak_ptr<CActiveAESound> rejected;
+  auto denied = engine.MakeProbe(rejected);
+  EXPECT_FALSE(denied);
+  EXPECT_TRUE(rejected.expired());
+
+  // Shutdown is idempotent.
+  engine.Shutdown();
+
+  SoundRetirementProbe registeredEngine;
+  std::weak_ptr<CActiveAESound> registered;
+  std::weak_ptr<CActiveAESound> late;
+
+  auto third = registeredEngine.MakeProbe(registered);
+  ASSERT_TRUE(third);
+  registeredEngine.ConsumeData(CActiveAEDataProtocol::NEWSOUND);
+
+  auto fourth = registeredEngine.MakeProbe(late);
+  ASSERT_TRUE(fourth);
+  registeredEngine.ConsumeData(CActiveAEDataProtocol::NEWSOUND);
+
+  third.reset();
+
+  registeredEngine.Shutdown();
+
+  EXPECT_TRUE(registered.expired());
+  EXPECT_FALSE(late.expired());
+  EXPECT_EQ(registeredEngine.RegisteredCount(), 0u);
+
+  // No new actor work after admission closes. An
+  // existing client handle remains valid until release.
+  fourth->Play();
+  fourth->Stop();
+  fourth.reset();
+
+  EXPECT_TRUE(late.expired());
 }

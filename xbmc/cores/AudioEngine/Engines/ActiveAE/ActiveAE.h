@@ -26,6 +26,7 @@
 #include <optional>
 #include <queue>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -578,6 +579,7 @@ private:
   void FreeSound(IAESound* sound) override;
 
 protected:
+  IAE::SoundPtr PublishSound(std::shared_ptr<CActiveAESound> sound);
   void PlaySound(CActiveAESound *sound);
   static uint8_t **AllocSoundSample(SampleConfig &config, int &samples, int &bytes_per_sample, int &planes, int &linesize);
   static void FreeSoundSample(uint8_t **data);
@@ -719,13 +721,20 @@ protected:
   unsigned int m_streamIdGen;
 
   // gui sounds
+  // Client ownership and message admission share a lock.
+  // Actor-owned registration and playback state remain
+  // confined to the engine thread until it has joined.
+  CCriticalSection m_soundClientLock;
+  bool m_soundAdmissionOpen{true};
+  std::unordered_map<IAESound*, std::shared_ptr<CActiveAESound>> m_soundClients;
+
   struct SoundState
   {
-    CActiveAESound *sound;
+    std::shared_ptr<CActiveAESound> sound;
     int samples_played;
   };
   std::list<SoundState> m_sounds_playing;
-  std::vector<CActiveAESound*> m_sounds;
+  std::vector<std::shared_ptr<CActiveAESound>> m_sounds;
 
   float m_volume; // volume on a 0..1 scale corresponding to a proportion along the dB scale
   float m_volumeScaled; // multiplier to scale samples in order to achieve the volume specified in m_volume

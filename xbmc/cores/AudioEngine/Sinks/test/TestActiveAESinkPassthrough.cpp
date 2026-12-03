@@ -946,11 +946,21 @@ class CTestActiveAE final : public CActiveAE
 public:
   unsigned int StreamIdGeneratorForTest() const { return m_streamIdGen; }
 
-  CActiveAEStream* CreateStreamForTest(AEAudioFormat format)
+  auto CreateStreamForTest(AEAudioFormat format)
   {
     MsgStreamNew message{};
     message.format = format;
-    return CreateStream(&message);
+
+    // The engine owns the registered stream. Retire it
+    // through the ordinary engine operation on every
+    // test exit, including a fatal assertion.
+    const auto retire = [this](CActiveAEStream* stream)
+    {
+      DiscardStream(stream);
+    };
+
+    return std::unique_ptr<CActiveAEStream, decltype(retire)>{
+        CreateStream(&message), retire};
   }
 
   void ConfigureDemandDrivenBufferingForTest()
@@ -1175,7 +1185,8 @@ TEST(TestActiveAESinkPassthrough, FirstGeneratedStreamUsesNonZeroSourceDomain)
   CTestActiveAE activeAE;
   EXPECT_EQ(activeAE.StreamIdGeneratorForTest(), 1U);
 
-  ASSERT_NE(activeAE.CreateStreamForTest(PcmPoolFormat(1)), nullptr);
+  auto stream = activeAE.CreateStreamForTest(PcmPoolFormat(1));
+  ASSERT_NE(stream.get(), nullptr);
   EXPECT_EQ(activeAE.StreamIdGeneratorForTest(), 2U);
 
   auto authority = std::make_shared<AudioSubmissionAuthority>();

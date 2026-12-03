@@ -1743,6 +1743,11 @@ CActiveAE::~CActiveAE()
 
 void CActiveAE::Dispose()
 {
+  {
+    std::unique_lock lock(m_soundClientLock);
+    m_soundAdmissionOpen = false;
+  }
+
   if (m_isWinSysReg)
   {
     CWinSystemBase *winsystem = CServiceBroker::GetWinSystem();
@@ -1754,8 +1759,17 @@ void CActiveAE::Dispose()
   m_bStop = true;
   m_outMsgEvent.Set();
   StopThread();
+
+  // No sound consumer remains. Queued actor payloads
+  // and published engine references can now retire.
   m_controlPort.Purge();
   m_dataPort.Purge();
+  m_sounds_playing.clear();
+  m_sounds.clear();
+  m_aeGUISoundForce = false;
+
+  // Client handles that still exist retain their own
+  // references until their deleters release them.
   m_sink.Dispose();
 }
 
@@ -1853,14 +1867,18 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CActiveAEDataProtocol::NEWSOUND:
-          CActiveAESound *sound;
-          sound = *(CActiveAESound**)msg->data;
-          if (sound)
+        {
+          auto* payload =
+              static_cast<CPayloadWrap<std::shared_ptr<CActiveAESound>>*>(
+                  msg->payloadObj.get());
+
+          if (payload && *payload->GetPlayload())
           {
-            m_sounds.push_back(sound);
+            m_sounds.push_back(*payload->GetPlayload());
             ResampleSounds();
           }
           return;
+        }
         case CActiveAEDataProtocol::FREESTREAM:
           MsgStreamFree *msgStreamFree;
           msgStreamFree = *(MsgStreamFree**)msg->data;
@@ -1868,9 +1886,16 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           msg->Reply(CActiveAEDataProtocol::ACC);
           return;
         case CActiveAEDataProtocol::FREESOUND:
-          sound = *(CActiveAESound**)msg->data;
-          DiscardSound(sound);
+        {
+          auto* payload =
+              static_cast<CPayloadWrap<std::shared_ptr<CActiveAESound>>*>(
+                  msg->payloadObj.get());
+
+          if (payload && *payload->GetPlayload())
+            DiscardSound(payload->GetPlayload()->get());
+
           return;
+        }
         case CActiveAEDataProtocol::DRAINSTREAM:
           CActiveAEStream *stream;
           stream = *(CActiveAEStream**)msg->data;
@@ -2234,10 +2259,16 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
           fade->stream->m_fadingSamples = -1;
           return;
         case CActiveAEControlProtocol::STOPSOUND:
-          CActiveAESound *sound;
-          sound = *(CActiveAESound**)msg->data;
-          SStopSound(sound);
+        {
+          auto* payload =
+              static_cast<CPayloadWrap<std::shared_ptr<CActiveAESound>>*>(
+                  msg->payloadObj.get());
+
+          if (payload && *payload->GetPlayload())
+            SStopSound(payload->GetPlayload()->get());
+
           return;
+        }
         default:
           break;
         }
@@ -2247,20 +2278,30 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
         switch (signal)
         {
         case CActiveAEDataProtocol::PLAYSOUND:
-          CActiveAESound *sound;
-          sound = *(CActiveAESound**)msg->data;
-          if (sound)
-          {
-            if (m_settings.guisoundmode == AE_SOUND_OFF ||
-               (m_settings.guisoundmode == AE_SOUND_IDLE && !m_streams.empty()))
-              return;
+        {
+          auto* payload =
+              static_cast<CPayloadWrap<std::shared_ptr<CActiveAESound>>*>(
+                  msg->payloadObj.get());
 
-            SoundState st = {sound, 0};
-            m_sounds_playing.push_back(st);
-            m_extTimeout = 0ms;
-            m_state = AE_TOP_CONFIGURED_PLAY;
-          }
+          if (!payload || !*payload->GetPlayload())
+            return;
+
+          const auto& sound = *payload->GetPlayload();
+
+          // Playback requires an established engine registration.
+          if (std::find(m_sounds.begin(), m_sounds.end(), sound) ==
+              m_sounds.end())
+            return;
+
+          if (m_settings.guisoundmode == AE_SOUND_OFF ||
+              (m_settings.guisoundmode == AE_SOUND_IDLE && !m_streams.empty()))
+            return;
+
+          m_sounds_playing.push_back({sound, 0});
+          m_extTimeout = 0ms;
+          m_state = AE_TOP_CONFIGURED_PLAY;
           return;
+        }
         case CActiveAEDataProtocol::NEWSTREAM:
         {
           auto* payload =
@@ -3126,7 +3167,7 @@ void CActiveAE::Configure(
        (m_settings.guisoundmode == AE_SOUND_IDLE && m_streams.empty()) ||
        m_aeGUISoundForce)
     {
-      std::vector<CActiveAESound*>::iterator it;
+      std::vector<std::shared_ptr<CActiveAESound>>::iterator it;
       for (it = m_sounds.begin(); it != m_sounds.end(); ++it)
       {
         (*it)->SetConverted(false);
@@ -3421,35 +3462,29 @@ void CActiveAE::ClearDiscardedBuffers()
   }
 }
 
-void CActiveAE::SStopSound(CActiveAESound *sound)
+void CActiveAE::SStopSound(CActiveAESound* sound)
 {
-  std::list<SoundState>::iterator it;
-  for (it=m_sounds_playing.begin(); it!=m_sounds_playing.end(); ++it)
+  for (auto it = m_sounds_playing.begin(); it != m_sounds_playing.end();)
   {
-    if (it->sound == sound)
+    if (it->sound.get() == sound)
     {
       if (sound->GetChannel() != AE_CH_NULL)
         m_aeGUISoundForce = false;
-      m_sounds_playing.erase(it);
-      return;
+
+      it = m_sounds_playing.erase(it);
     }
+    else
+      ++it;
   }
 }
 
-void CActiveAE::DiscardSound(CActiveAESound *sound)
+void CActiveAE::DiscardSound(CActiveAESound* sound)
 {
   SStopSound(sound);
 
-  std::vector<CActiveAESound*>::iterator it;
-  for (it=m_sounds.begin(); it!=m_sounds.end(); ++it)
-  {
-    if ((*it) == sound)
-    {
-      m_sounds.erase(it);
-      delete sound;
-      return;
-    }
-  }
+  std::erase_if(m_sounds,
+                [sound](const auto& registered)
+                { return registered.get() == sound; });
 }
 
 void CActiveAE::ChangeResamplers()
@@ -5534,7 +5569,7 @@ void CActiveAE::MixSounds(CSoundPacket &dstSample)
   for (it = m_sounds_playing.begin(); it != m_sounds_playing.end(); )
   {
     if (!it->sound->IsConverted())
-      ResampleSound(it->sound);
+      ResampleSound(it->sound.get());
     int available_samples = it->sound->GetSound(false)->nb_samples - it->samples_played;
     int mix_samples = std::min(max_samples, available_samples);
     int start = it->samples_played *
@@ -6379,26 +6414,98 @@ IAE::SoundPtr CActiveAE::MakeSound(const std::string& file)
 
   sound->Finish();
 
-  // register sound
-  m_dataPort.SendOutMessage(CActiveAEDataProtocol::NEWSOUND, &sound, sizeof(CActiveAESound*));
-
-  // transfer ownership to std::unique_ptr that unregisters the sound
-  return {sound.release(), IAESoundDeleter(*this)};
+  return PublishSound(std::shared_ptr<CActiveAESound>(std::move(sound)));
 }
 
-void CActiveAE::FreeSound(IAESound *sound)
+IAE::SoundPtr CActiveAE::PublishSound(std::shared_ptr<CActiveAESound> sound)
 {
-  m_dataPort.SendOutMessage(CActiveAEDataProtocol::FREESOUND, &sound, sizeof(CActiveAESound*));
+  if (!sound)
+    return nullptr;
+
+  std::unique_lock lock(m_soundClientLock);
+
+  if (!m_soundAdmissionOpen)
+    return nullptr;
+
+  auto* identity = sound.get();
+  const auto [it, inserted] = m_soundClients.emplace(identity, sound);
+
+  if (!inserted)
+    return nullptr;
+
+  try
+  {
+    m_dataPort.SendOutMessage(
+        CActiveAEDataProtocol::NEWSOUND,
+        new CPayloadWrap<std::shared_ptr<CActiveAESound>>(sound));
+  }
+  catch (...)
+  {
+    m_soundClients.erase(it);
+    throw;
+  }
+
+  return {identity, IAESoundDeleter(*this)};
 }
 
-void CActiveAE::PlaySound(CActiveAESound *sound)
+void CActiveAE::FreeSound(IAESound* sound)
 {
-  m_dataPort.SendOutMessage(CActiveAEDataProtocol::PLAYSOUND, &sound, sizeof(CActiveAESound*));
+  std::shared_ptr<CActiveAESound> retiring;
+
+  {
+    std::unique_lock lock(m_soundClientLock);
+    const auto it = m_soundClients.find(sound);
+
+    if (it == m_soundClients.end())
+      return;
+
+    retiring = it->second;
+
+    if (m_soundAdmissionOpen)
+    {
+      m_dataPort.SendOutMessage(
+          CActiveAEDataProtocol::FREESOUND,
+          new CPayloadWrap<std::shared_ptr<CActiveAESound>>(retiring));
+    }
+
+    m_soundClients.erase(it);
+  }
+
+  // Drop the client reference outside the admission lock.
+  // Queued messages and active engine state independently
+  // retain anything still needed by the consumer.
 }
 
-void CActiveAE::StopSound(CActiveAESound *sound)
+void CActiveAE::PlaySound(CActiveAESound* sound)
 {
-  m_controlPort.SendOutMessage(CActiveAEControlProtocol::STOPSOUND, &sound, sizeof(CActiveAESound*));
+  std::unique_lock lock(m_soundClientLock);
+
+  if (!m_soundAdmissionOpen)
+    return;
+
+  const auto it = m_soundClients.find(sound);
+  if (it == m_soundClients.end())
+    return;
+
+  m_dataPort.SendOutMessage(
+      CActiveAEDataProtocol::PLAYSOUND,
+      new CPayloadWrap<std::shared_ptr<CActiveAESound>>(it->second));
+}
+
+void CActiveAE::StopSound(CActiveAESound* sound)
+{
+  std::unique_lock lock(m_soundClientLock);
+
+  if (!m_soundAdmissionOpen)
+    return;
+
+  const auto it = m_soundClients.find(sound);
+  if (it == m_soundClients.end())
+    return;
+
+  m_controlPort.SendOutMessage(
+      CActiveAEControlProtocol::STOPSOUND,
+      new CPayloadWrap<std::shared_ptr<CActiveAESound>>(it->second));
 }
 
 /**
@@ -6413,12 +6520,12 @@ void CActiveAE::ResampleSounds()
       !m_aeGUISoundForce)
     return;
 
-  std::vector<CActiveAESound*>::iterator it;
+  std::vector<std::shared_ptr<CActiveAESound>>::iterator it;
   for (it = m_sounds.begin(); it != m_sounds.end(); ++it)
   {
     if (!(*it)->IsConverted())
     {
-      ResampleSound(*it);
+      ResampleSound(it->get());
       // only do one sound, then yield to main loop
       break;
     }
