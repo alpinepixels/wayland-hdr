@@ -236,9 +236,14 @@ namespace XBMCAddon
     void PythonLanguageHook::RegisterAddonClassInstance(AddonClass* obj)
     {
       XBMC_TRACE;
-      std::unique_lock l(*this);
-      obj->Acquire();
-      currentObjects.insert(obj);
+      std::unique_lock lock(*this);
+
+      const auto [iter, inserted] = currentObjects.try_emplace(obj, 0);
+
+      if (inserted)
+        obj->Acquire();
+
+      ++iter->second;
     }
 
     void PythonLanguageHook::UnregisterAddonClassInstance(AddonClass* obj)
@@ -247,7 +252,17 @@ namespace XBMCAddon
       bool removed = false;
       {
         std::unique_lock lock(*this);
-        removed = currentObjects.erase(obj) > 0;
+
+        const auto iter = currentObjects.find(obj);
+
+        if (iter != currentObjects.end())
+        {
+          if (--iter->second == 0)
+          {
+            currentObjects.erase(iter);
+            removed = true;
+          }
+        }
       }
 
       // Transfer the registry's reference out of the collection

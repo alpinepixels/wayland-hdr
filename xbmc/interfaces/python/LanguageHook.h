@@ -12,6 +12,7 @@
 #include "threads/Event.h"
 
 #include <atomic>
+#include <cstddef>
 #include <map>
 #include <mutex>
 #include <set>
@@ -33,7 +34,9 @@ namespace XBMCAddon
     {
       PyInterpreterState* m_interp;
       CCriticalSection crit;
-      std::set<AddonClass*> currentObjects;
+      // One strong registry reference per object. The value
+      // records outstanding registrations, not references.
+      std::map<AddonClass*, std::size_t> currentObjects;
       std::atomic<bool> m_callbackAdmissionOpen{true};
 
       // This constructor is only used to instantiate the global LanguageHook
@@ -87,9 +90,12 @@ namespace XBMCAddon
         return !currentObjects.empty();
       }
 
-      // You should hold the lock on the LanguageHook itself if you're
-      // going to do anything with the set that gets returned.
-      inline std::set<AddonClass*>& GetRegisteredAddonClasses() { return currentObjects; }
+      // The caller must retain the language hook lock while
+      // inspecting the registered objects.
+      const std::map<AddonClass*, std::size_t>& GetRegisteredAddonClasses() const
+      {
+        return currentObjects;
+      }
 
       bool IsCallbackAdmissionOpen() const
       {

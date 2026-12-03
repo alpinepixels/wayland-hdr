@@ -352,10 +352,30 @@ TEST(TestAsyncCallbackRetirement, RegisteredTargetPinSurvivesRemoval)
   auto* raw = target.get();
   auto* handler = target->Handler();
 
+  // A second owning wrapper registers the same native object.
+  hook->RegisterAddonClassInstance(raw);
+
+  // Removing one registration must not retire the target.
+  hook->UnregisterAddonClassInstance(raw);
+
+  EXPECT_TRUE(hook->HasRegisteredAddonClassInstance(raw));
+
+  EXPECT_EQ(
+      hook->AcquireRegisteredCallbackTarget(raw, handler).get(),
+      raw);
+
   auto pin = hook->AcquireRegisteredCallbackTarget(raw, handler);
   EXPECT_EQ(pin.get(), raw);
 
   target.reset();
+
+  // The final registration retires registry ownership.
+  hook->UnregisterAddonClassInstance(raw);
+
+  EXPECT_FALSE(hook->HasRegisteredAddonClassInstance(raw));
+
+  // Repeated removal must not release another reference.
+  // The independently acquired callback pin remains alive.
   hook->UnregisterAddonClassInstance(raw);
 
   EXPECT_EQ(retired, 0);
