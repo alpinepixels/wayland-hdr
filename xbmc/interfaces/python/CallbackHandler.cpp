@@ -30,18 +30,19 @@ namespace XBMCAddon
      * Now we are answering the question as to whether or not we are in the
      *  PyThreadState that we were in when we started.
      */
-    bool PythonCallbackHandler::isStateOk(AddonClass* obj)
+    AddonClass::Ref<AddonClass> PythonCallbackHandler::AcquireCallbackTarget(
+        AddonClass* obj)
     {
       XBMC_TRACE;
       PyThreadState* state = PyThreadState_Get();
-      if (objectThreadState == state)
-      {
-        // make sure the interpreter is still active.
-        AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook> lh(XBMCAddon::Python::PythonLanguageHook::GetIfExists(state->interp));
-        if (lh.isNotNull() && lh->HasRegisteredAddonClassInstance(obj) && lh.get() == obj->GetLanguageHook())
-          return true;
-      }
-      return false;
+      if (objectThreadState != state)
+        return {};
+
+      const auto hook = PythonLanguageHook::GetIfExists(state->interp);
+      if (hook.isNull())
+        return {};
+
+      return hook->AcquireRegisteredCallbackTarget(obj, this);
     }
 
     /**

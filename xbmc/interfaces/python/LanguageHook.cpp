@@ -13,6 +13,7 @@
 #include "PyContext.h"
 #include "ServiceBroker.h"
 #include "XBPython.h"
+#include "interfaces/legacy/AddonCallback.h"
 #include "interfaces/legacy/AddonUtils.h"
 #include "utils/log.h"
 
@@ -55,15 +56,28 @@ namespace XBMCAddon
     void PythonLanguageHook::RegisterMe()
     {
       XBMC_TRACE;
-      std::unique_lock lock(hooksMutex);
-      hooks[m_interp] = AddonClass::Ref<PythonLanguageHook>(this);
+      AddonClass::Ref<PythonLanguageHook> replaced;
+      {
+        std::unique_lock lock(hooksMutex);
+        auto& entry = hooks[m_interp];
+        replaced = entry;
+        entry = AddonClass::Ref<PythonLanguageHook>(this);
+      }
     }
 
     void PythonLanguageHook::UnregisterMe()
     {
       XBMC_TRACE;
-      std::unique_lock lock(hooksMutex);
-      hooks.erase(m_interp);
+      AddonClass::Ref<PythonLanguageHook> retired;
+      {
+        std::unique_lock lock(hooksMutex);
+        const auto iter = hooks.find(m_interp);
+        if (iter != hooks.end() && iter->second.get() == this)
+        {
+          retired = iter->second;
+          hooks.erase(iter);
+        }
+      }
     }
 
     static AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook> g_languageHook;
@@ -90,6 +104,9 @@ namespace XBMCAddon
 
     bool PythonLanguageHook::IsAddonClassInstanceRegistered(AddonClass* obj)
     {
+      // Registry membership and hook ownership remain stable
+      // throughout the traversal.
+      std::unique_lock lock(hooksMutex);
       for (const auto& iter : hooks)
       {
         if (iter.second->HasRegisteredAddonClassInstance(obj))
@@ -216,9 +233,40 @@ namespace XBMCAddon
     void PythonLanguageHook::UnregisterAddonClassInstance(AddonClass* obj)
     {
       XBMC_TRACE;
-      std::unique_lock l(*this);
-      if (currentObjects.erase(obj) > 0)
+      bool removed = false;
+      {
+        std::unique_lock lock(*this);
+        removed = currentObjects.erase(obj) > 0;
+      }
+
+      // Transfer the registry's reference out of the collection
+      // before releasing it. Destructors may enter other systems.
+      if (removed)
         obj->Release();
+    }
+
+    AddonClass::Ref<AddonClass> PythonLanguageHook::AcquireRegisteredCallbackTarget(
+        AddonClass* obj, const CallbackHandler* handler)
+    {
+      XBMC_TRACE;
+      std::unique_lock lock(*this);
+
+      // The raw address is used only as a lookup key until the
+      // registry's existing strong ownership is established.
+      if (!obj || !handler || !currentObjects.contains(obj))
+        return {};
+
+      if (obj->GetLanguageHook() != this)
+        return {};
+
+      // A reused object address must not qualify an old callback
+      // belonging to a different per-object handler.
+      const auto* callbackTarget = dynamic_cast<const AddonCallback*>(obj);
+      if (!callbackTarget || !callbackTarget->HasCallbackHandler(handler))
+        return {};
+
+      // Acquire while the registry still owns the object.
+      return AddonClass::Ref<AddonClass>(obj);
     }
 
     bool PythonLanguageHook::HasRegisteredAddonClassInstance(AddonClass* obj)

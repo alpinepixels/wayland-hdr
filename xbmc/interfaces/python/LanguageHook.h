@@ -76,6 +76,9 @@ namespace XBMCAddon
       void RegisterAddonClassInstance(AddonClass* obj);
       void UnregisterAddonClassInstance(AddonClass* obj);
       bool HasRegisteredAddonClassInstance(AddonClass* obj);
+
+      AddonClass::Ref<AddonClass> AcquireRegisteredCallbackTarget(
+          AddonClass* obj, const CallbackHandler* handler);
       inline bool HasRegisteredAddonClasses()
       {
         std::unique_lock l(*this);

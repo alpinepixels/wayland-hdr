@@ -38,6 +38,12 @@ namespace XBMCAddon
     ~AddonCallback() override;
 
     inline void setHandler(CallbackHandler* _handler) { handler = _handler; }
+    // The handler is assigned during callback object construction.
+    bool HasCallbackHandler(const CallbackHandler* callbackHandler) const
+    {
+      return handler.get() == callbackHandler;
+    }
+
     void invokeCallback(Callback* callback);
   };
 }

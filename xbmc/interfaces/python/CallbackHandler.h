@@ -33,7 +33,7 @@ namespace XBMCAddon
        *  handling callbacks in the appropriate thread.
        */
       PythonCallbackHandler();
-      bool isStateOk(AddonClass* obj) override;
+      AddonClass::Ref<AddonClass> AcquireCallbackTarget(AddonClass* obj) override;
       bool shouldRemoveCallback(AddonClass* obj, void* threadState) override;
     };
   }

@@ -51,7 +51,9 @@ namespace XBMCAddon
     static void makePendingCalls();
     static void clearPendingCalls(void* userData);
 
-    virtual bool isStateOk(AddonClass* obj) =  0;
+    // Return an owned target only when callback execution is
+    // permitted in the current language execution context.
+    virtual AddonClass::Ref<AddonClass> AcquireCallbackTarget(AddonClass* obj) = 0;
     virtual bool shouldRemoveCallback(AddonClass* obj, void* userData) = 0;
   };
 

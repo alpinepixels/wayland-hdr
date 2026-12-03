@@ -7,6 +7,12 @@
  */
 
 #include "interfaces/legacy/CallbackHandler.h"
+#include "interfaces/legacy/AddonCallback.h"
+#include "interfaces/python/LanguageHook.h"
+
+#include <atomic>
+#include <barrier>
+#include <thread>
 
 #include <cstdio>
 #include <cstdlib>
@@ -47,9 +53,10 @@ public:
     ++m_counts.handlers;
   }
 
-  bool isStateOk(AddonClass*) override
+  AddonClass::Ref<AddonClass> AcquireCallbackTarget(AddonClass* obj) override
   {
-    return m_ready;
+    return m_ready ? AddonClass::Ref<AddonClass>(obj)
+                   : AddonClass::Ref<AddonClass>();
   }
 
   bool shouldRemoveCallback(AddonClass*, void* data) override
@@ -232,6 +239,256 @@ TEST(TestAsyncCallbackRetirement, ExecutedMessagesReleaseOwnedReferences)
   EXPECT_EQ(counts.executed, 8);
 
   RetardedAsyncCallbackHandler::clearPendingCalls(&group);
+}
+
+
+using XBMCAddon::AddonCallback;
+using XBMCAddon::CallbackHandler;
+using XBMCAddon::SetLanguageHookGuard;
+using XBMCAddon::Python::PythonLanguageHook;
+
+class RegistryProbeHandler final : public RetardedAsyncCallbackHandler
+{
+public:
+  explicit RegistryProbeHandler(PythonLanguageHook& hook) : m_hook(hook)
+  {
+  }
+
+  AddonClass::Ref<AddonClass> AcquireCallbackTarget(AddonClass* obj) override
+  {
+    return m_hook.AcquireRegisteredCallbackTarget(obj, this);
+  }
+
+  bool shouldRemoveCallback(AddonClass*, void* data) override
+  {
+    return data == &m_hook;
+  }
+
+private:
+  PythonLanguageHook& m_hook;
+};
+
+class RegistryProbeHook final : public PythonLanguageHook
+{
+public:
+  explicit RegistryProbeHook(PyInterpreterState* identity)
+    : PythonLanguageHook(identity)
+  {
+  }
+
+  CallbackHandler* GetCallbackHandler() override
+  {
+    return new RegistryProbeHandler(*this);
+  }
+};
+
+class RegistryProbeTarget final : public AddonCallback
+{
+public:
+  explicit RegistryProbeTarget(int& retired) : m_retired(retired)
+  {
+  }
+
+  ~RegistryProbeTarget() override
+  {
+    ++m_retired;
+  }
+
+  CallbackHandler* Handler() const
+  {
+    return handler.get();
+  }
+
+private:
+  int& m_retired;
+};
+
+// Unlike the original retirement fixture, this callback
+// deliberately does not own its target.
+class WeakRegistryCallback final : public Callback
+{
+public:
+  WeakRegistryCallback(AddonClass* obj, int& executed)
+    : Callback(obj), m_executed(executed)
+  {
+  }
+
+  void executeCallback() override
+  {
+    ++m_executed;
+  }
+
+private:
+  int& m_executed;
+};
+
+TEST(TestAsyncCallbackRetirement, RegisteredTargetPinSurvivesRemoval)
+{
+  int identity = 0;
+  int retired = 0;
+
+  AddonClass::Ref<RegistryProbeHook> hook(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&identity)));
+
+  AddonClass::Ref<RegistryProbeTarget> target;
+  {
+    SetLanguageHookGuard guard(hook.get());
+    target = new RegistryProbeTarget(retired);
+  }
+
+  hook->RegisterAddonClassInstance(target.get());
+
+  auto* raw = target.get();
+  auto* handler = target->Handler();
+
+  auto pin = hook->AcquireRegisteredCallbackTarget(raw, handler);
+  EXPECT_EQ(pin.get(), raw);
+
+  target.reset();
+  hook->UnregisterAddonClassInstance(raw);
+
+  EXPECT_EQ(retired, 0);
+
+  // The existing pin survives removal, but registration
+  // removal must prevent any new ownership acquisition.
+  if (pin.isNotNull())
+  {
+    EXPECT_TRUE(
+        hook->AcquireRegisteredCallbackTarget(raw, handler).isNull());
+  }
+
+  pin.reset();
+  EXPECT_EQ(retired, 1);
+}
+
+TEST(TestAsyncCallbackRetirement, RejectsMismatchedCallbackHandler)
+{
+  int identity = 0;
+  int retired = 0;
+
+  AddonClass::Ref<RegistryProbeHook> hook(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&identity)));
+
+  AddonClass::Ref<RegistryProbeTarget> target;
+  {
+    SetLanguageHookGuard guard(hook.get());
+    target = new RegistryProbeTarget(retired);
+  }
+
+  hook->RegisterAddonClassInstance(target.get());
+
+  AddonClass::Ref<RegistryProbeHandler> unrelated(
+      new RegistryProbeHandler(*hook.get()));
+
+  EXPECT_TRUE(
+      hook->AcquireRegisteredCallbackTarget(
+          target.get(), unrelated.get()).isNull());
+
+  EXPECT_EQ(
+      hook->AcquireRegisteredCallbackTarget(
+          target.get(), target->Handler()).get(),
+      target.get());
+
+  hook->UnregisterAddonClassInstance(target.get());
+  target.reset();
+
+  EXPECT_EQ(retired, 1);
+}
+
+TEST(TestAsyncCallbackRetirement, ExpiredWeakTargetDoesNotExecute)
+{
+  int identity = 0;
+  int retired = 0;
+  int executed = 0;
+
+  AddonClass::Ref<RegistryProbeHook> hook(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&identity)));
+
+  AddonClass::Ref<RegistryProbeTarget> target;
+  {
+    SetLanguageHookGuard guard(hook.get());
+    target = new RegistryProbeTarget(retired);
+  }
+
+  hook->RegisterAddonClassInstance(target.get());
+
+  // Verify positive execution before exercising cancellation.
+  target->invokeCallback(
+      new WeakRegistryCallback(target.get(), executed));
+
+  RetardedAsyncCallbackHandler::makePendingCalls();
+
+  EXPECT_EQ(executed, 1);
+
+  target->invokeCallback(
+      new WeakRegistryCallback(target.get(), executed));
+
+  hook->UnregisterAddonClassInstance(target.get());
+  target.reset();
+
+  // Queued callback ownership must not keep the target alive.
+  EXPECT_EQ(retired, 1);
+
+  RetardedAsyncCallbackHandler::makePendingCalls();
+
+  // The expired target cannot be acquired or executed.
+  EXPECT_EQ(executed, 1);
+
+  RetardedAsyncCallbackHandler::clearPendingCalls(hook.get());
+}
+
+TEST(TestAsyncCallbackRetirement, RegistryTraversalDuringConcurrentRetirement)
+{
+  int anchorIdentity = 0;
+  int transientIdentity = 0;
+
+  AddonClass::Ref<RegistryProbeHook> anchor(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&anchorIdentity)));
+
+  AddonClass::Ref<RegistryProbeHook> transient(
+      new RegistryProbeHook(
+          reinterpret_cast<PyInterpreterState*>(&transientIdentity)));
+
+  AddonClass::Ref<AddonClass> target(new AddonClass);
+
+  anchor->RegisterMe();
+  anchor->RegisterAddonClassInstance(target.get());
+
+  std::atomic<bool> missing{false};
+  std::barrier<> start(2);
+
+  std::thread reader([&]
+  {
+    start.arrive_and_wait();
+
+    for (int i = 0; i < 4000; ++i)
+    {
+      if (!PythonLanguageHook::IsAddonClassInstanceRegistered(target.get()))
+        missing.store(true);
+    }
+  });
+
+  start.arrive_and_wait();
+
+  for (int i = 0; i < 4000; ++i)
+  {
+    transient->RegisterMe();
+    transient->UnregisterMe();
+  }
+
+  reader.join();
+
+  EXPECT_FALSE(missing.load());
+
+  anchor->UnregisterAddonClassInstance(target.get());
+  anchor->UnregisterMe();
+
+  EXPECT_FALSE(
+      PythonLanguageHook::IsAddonClassInstanceRegistered(target.get()));
 }
 
 #if GTEST_HAS_DEATH_TEST && defined(TARGET_LINUX)

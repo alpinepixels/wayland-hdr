@@ -56,8 +56,10 @@ namespace XBMCAddon
     {
       AddonClass::Ref<AsyncCallbackMessage> p(*iter);
 
-      // only call when we are in the right thread state
-      if(p->handler->isStateOk(p->cb->getObject()))
+      // Selection must acquire target ownership while the
+      // language-specific registration protection is held.
+      auto ref = p->handler->AcquireCallbackTarget(p->cb->getObject());
+      if (ref.isNotNull())
       {
         // remove it from the queue. No matter what we're done with
         //  this. Even if it doesn't execute for some reason.
@@ -78,10 +80,8 @@ namespace XBMCAddon
           CLog::Log(LOGDEBUG, "{}NEWADDON executing callback 0x{:x}", _tg.getSpaces(),
                     (long)(p->cb.get()));
 #endif
-          AddonClass* obj = (p->cb->getObject());
-          AddonClass::Ref<AddonClass> ref(obj);
-          std::unique_lock lock2(*obj);
-          if (!p->cb->getObject()->isDeallocating())
+          std::unique_lock lock2(*ref.get());
+          if (!ref->isDeallocating())
           {
             try
             {
