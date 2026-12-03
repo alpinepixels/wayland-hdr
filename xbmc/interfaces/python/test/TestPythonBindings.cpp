@@ -309,6 +309,72 @@ del li, tag
 assert actors[0].getRole() == 'lead', actors[0].getRole()
 del actors
 )py"));
+
+  using XBMCAddon::AddonClass;
+  using XBMCAddon::Python::PythonLanguageHook;
+
+  PyThreadState* mainState = PyThreadState_Get();
+  PyThreadState* sub = Py_NewInterpreter();
+
+  ASSERT_NE(sub, nullptr);
+
+  AddonClass::Ref<PythonLanguageHook> hook(
+      new PythonLanguageHook(sub->interp));
+
+  hook->RegisterMe();
+
+  EXPECT_FALSE(hook->HasRegisteredAddonClasses());
+
+  EXPECT_TRUE(RunPy(R"py(
+import xbmc, xbmcgui
+li = xbmcgui.ListItem('registry ownership', '', '', True)
+tag = li.getVideoInfoTag()
+tag.setCast([xbmc.Actor('a', 'lead'), xbmc.Actor('b')])
+actors = tag.getActors()
+assert len(actors) == 2
+assert all(a.thisown for a in actors)
+del li, tag
+)py"));
+
+  {
+    std::unique_lock lock(*hook.get());
+
+    // AddonClass consumes the construction hook once.
+    // getActors creates two native values during one call.
+    // Only the first has originating interpreter ownership.
+    EXPECT_EQ(hook->GetRegisteredAddonClasses().size(), 1u);
+
+    for (const auto& [object, registrations] :
+         hook->GetRegisteredAddonClasses())
+    {
+      EXPECT_EQ(object->GetLanguageHook(), hook.get());
+      EXPECT_EQ(registrations, 1u);
+    }
+  }
+
+  EXPECT_TRUE(RunPy(R"py(
+assert actors[0].getName() == 'a'
+assert actors[1].getName() == 'b'
+del actors
+import gc
+gc.collect()
+)py"));
+
+  EXPECT_FALSE(hook->HasRegisteredAddonClasses());
+
+  // Close callback admission but preserve legitimate
+  // wrapper cleanup until interpreter destruction.
+  hook->CloseCallbackAdmission();
+
+  Py_EndInterpreter(sub);
+
+  EXPECT_FALSE(hook->HasRegisteredAddonClasses());
+
+  hook->UnregisterMe();
+
+  PyThreadState_Swap(mainState);
+
+  EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
 }
 
 // PyType_Ready mirrors tp_init into the class dict as a wrapper_descriptor; autodoc's constructor docstring injection replaces it with a method_descriptor that runs a second construction

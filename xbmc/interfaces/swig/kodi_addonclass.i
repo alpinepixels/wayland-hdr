@@ -18,8 +18,10 @@
    than repeated per class. %feature("ref") is emitted wherever SWIG takes
    ownership of a pointer, %feature("unref") in the destructor wrapper.
 
-   Registration with the language hook is not optional bookkeeping: it is what
-   gates queued callback delivery through PythonCallbackHandler::isStateOk. */
+   Callback registration belongs to the object's originating
+   language hook. Native objects without a Python language hook
+   still participate in ordinary reference counting, but do
+   not acquire interpreter callback registry ownership. */
 
 %{
 #include "interfaces/legacy/AddonClass.h"
@@ -33,13 +35,20 @@
 
 namespace
 {
+[[maybe_unused]] inline
+XBMCAddon::AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook>
+KodiSwig_originatingHook(XBMCAddon::AddonClass* c)
+{
+  return dynamic_cast<XBMCAddon::Python::PythonLanguageHook*>(
+      c->GetLanguageHook());
+}
+
 [[maybe_unused]] inline void KodiSwig_acquire(XBMCAddon::AddonClass* c)
 {
   if (!c)
     return;
   c->Acquire();
-  XBMCAddon::AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook> lh =
-      XBMCAddon::Python::PythonLanguageHook::GetIfExists(PyThreadState_Get()->interp);
+  const auto lh = KodiSwig_originatingHook(c);
   if (lh.isNotNull())
     lh->RegisterAddonClassInstance(c);
 }
@@ -50,10 +59,7 @@ namespace
 {
   if (!c)
     return;
-  XBMCAddon::AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook> lh =
-      XBMCAddon::AddonClass::Ref<XBMCAddon::AddonClass>(c->GetLanguageHook());
-  if (lh.isNull())
-    lh = XBMCAddon::Python::PythonLanguageHook::GetIfExists(PyThreadState_Get()->interp);
+  const auto lh = KodiSwig_originatingHook(c);
   if (lh.isNotNull())
     lh->UnregisterAddonClassInstance(c);
   c->dispose();
@@ -64,10 +70,7 @@ namespace
 {
   if (!c)
     return;
-  XBMCAddon::AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook> lh =
-      XBMCAddon::AddonClass::Ref<XBMCAddon::AddonClass>(c->GetLanguageHook());
-  if (lh.isNull())
-    lh = XBMCAddon::Python::PythonLanguageHook::GetIfExists(PyThreadState_Get()->interp);
+  const auto lh = KodiSwig_originatingHook(c);
   if (lh.isNotNull())
     lh->UnregisterAddonClassInstance(c);
   c->Release();
