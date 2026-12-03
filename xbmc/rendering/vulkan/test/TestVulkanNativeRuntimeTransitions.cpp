@@ -373,6 +373,7 @@ struct OutputEnvironmentScenario
   bool qualifyRendererReconfigureBaseline{false};
   bool qualifyPlatformPresentationResetBaseline{false};
   bool qualifyReconfigurePendingBobRetry{false};
+  bool qualifyReconfigurePendingProgressiveRetry{false};
 };
 struct NativeSdrSuccessorScenario
 {
@@ -766,8 +767,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       scenario.nativeSdrSuccessor.rejectPqPredecessorStaleDrawable;
   const auto qualifyQueuedGuiWatermarkProvenance =
       scenario.guiRecovery.qualifyQueuedGuiWatermarkProvenance;
-  const auto qualifyReconfigurePendingBobRetry =
-      scenario.outputEnvironment.qualifyReconfigurePendingBobRetry;
+  const auto qualifyReconfigurePendingProgressiveRetry =
+      scenario.outputEnvironment.qualifyReconfigurePendingProgressiveRetry;
+  const auto qualifyReconfigurePendingVideoRetry =
+      scenario.outputEnvironment.qualifyReconfigurePendingBobRetry ||
+      qualifyReconfigurePendingProgressiveRetry;
   const auto initialPqStartup = scenario.startup.initialPqStartup;
   const auto initialTargetGenerationAhead = scenario.startup.initialTargetGenerationAhead;
   const auto refreshVideoIntentBeforeFirstCurrent =
@@ -1148,7 +1152,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
   snapshots.outputEnvironment.guiReferenceWhiteProvenance =
       GuiReferenceWhiteProvenance::SYSTEM_POLICY;
-  if (qualifyReconfigurePendingBobRetry)
+  if (qualifyReconfigurePendingVideoRetry)
   {
     // Use the real window-system resolver so the later owner-thread environment refresh
     // reproduces these same display/range/reference-white facts.
@@ -1158,7 +1162,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     snapshots.hasOutputEnvironment = resolvedEnvironment.hasOutputEnvironment;
   }
   VideoColorPolicySnapshots colorPublication;
-  if (qualifyReconfigurePendingBobRetry)
+  if (qualifyReconfigurePendingVideoRetry)
   {
     const auto initial = system.GetVideoColorPolicyAuthority().Publish(snapshots);
     EXPECT_EQ(initial.outputEnvironment.Identity(), (OutputEnvironmentIdentity{1, 1}));
@@ -4107,7 +4111,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
 
     CDVDClock clock;
-    if (qualifyReconfigurePendingBobRetry)
+    if (qualifyReconfigurePendingVideoRetry)
       clock.SetTimelineGeneration(1);
     CTestVulkanNativeRenderMsg renderMessage;
     CRenderManager renderManager(clock, &renderMessage, system.GetPresentationTargetAuthority(),
@@ -4177,7 +4181,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     VideoPicture reconfigurePicture;
     reconfigurePicture.identity = {91, 1, 1};
     const KODI::VIDEO::VideoSourceColorEncoding reconfigureEncoding =
-        qualifyReconfigurePendingBobRetry
+        qualifyReconfigurePendingVideoRetry
             ? KODI::VIDEO::VideoSourceColorEncoding{
                   AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
                   KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT}
@@ -4186,16 +4190,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
     reconfigurePicture.sourceColorState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
         64, 36, 64, 36,
-        qualifyReconfigurePendingBobRetry ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUV420P10LE,
+        qualifyReconfigurePendingVideoRetry ? AV_PIX_FMT_YUV420P : AV_PIX_FMT_YUV420P10LE,
         reconfigureEncoding);
     reconfigurePicture.sourceColorState.classification =
-        qualifyReconfigurePendingBobRetry ? KODI::VIDEO::VideoSourceClassification::SDR
+        qualifyReconfigurePendingVideoRetry ? KODI::VIDEO::VideoSourceClassification::SDR
                                           : reconfigurePicture.sourceColorState.classification;
     reconfigurePicture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(
-        qualifyReconfigurePendingBobRetry, qualifyReconfigurePendingBobRetry);
+        qualifyReconfigurePendingVideoRetry &&
+            !qualifyReconfigurePendingProgressiveRetry,
+        qualifyReconfigurePendingVideoRetry &&
+            !qualifyReconfigurePendingProgressiveRetry);
     reconfigurePicture.executionScanState =
         KODI::VIDEO::MakeVideoExecutionScanStateFromSource(reconfigurePicture.sourceScanState);
-    if (qualifyReconfigurePendingBobRetry)
+    if (qualifyReconfigurePendingVideoRetry)
     {
       reconfigurePicture.sourceTemporalState =
           KODI::VIDEO::MakeVideoSourceTemporalState(25, 1, false, false, 0);
@@ -4207,7 +4214,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     reconfigurePicture.iDisplayWidth = 64;
     reconfigurePicture.iDisplayHeight = 36;
     ASSERT_TRUE(renderer.Configure(reconfigurePicture,
-                                   qualifyReconfigurePendingBobRetry ? 25.0F : 59.94F, 0));
+                                   qualifyReconfigurePendingVideoRetry ? 25.0F : 59.94F, 0));
     ASSERT_TRUE(CTestVulkanNativeTransportAccess::BindRenderer(renderManager, &renderer));
     detachReconfigureVideoGraph.renderer = &renderer;
     // The renderer is declared after the detach guard, so an early ASSERT return destroys it
@@ -4247,7 +4254,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(repeatedPta.active->generation, startupPta.active->generation);
     EXPECT_EQ(repeatedPta.active->identity, startupPta.active->identity);
 
-    if (qualifyReconfigurePendingBobRetry)
+    if (qualifyReconfigurePendingVideoRetry)
     {
       const auto activeEnvironment = activeRuntime->OutputEnvironment();
       ASSERT_TRUE(activeEnvironment);
@@ -4392,7 +4399,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto bobFieldRequirement = MakeResolvedVideoFieldProcessingRequirement(
           bobPicture.sourceScanState, bobPicture.executionScanState,
           bobPicture.sourceTemporalState,
-          VideoScanDeinterlaceIntent::RENDER_BOB,
+          qualifyReconfigurePendingProgressiveRetry
+              ? VideoScanDeinterlaceIntent::NONE
+              : VideoScanDeinterlaceIntent::RENDER_BOB,
           renderer.WantsDoublePass(), bobPicture.identity, 0);
       ASSERT_TRUE(bobFieldRequirement);
       VideoColorRenderRequest exactBobRequest;
@@ -4410,7 +4419,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           CTestVulkanNativeTransportAccess::RendererExecutionGeneration(renderManager);
       exactBobRequest.displayGeneration = bobPolicy.displayGeneration;
       exactBobRequest.settingsGeneration = bobPolicy.settingsGeneration;
-      exactBobRequest.scanMode = SourceScanMode::INTERLACED;
+      exactBobRequest.scanMode = qualifyReconfigurePendingProgressiveRetry
+                                     ? SourceScanMode::PROGRESSIVE
+                                     : SourceScanMode::INTERLACED;
       exactBobRequest.outputEnvironment = bobPolicy.outputEnvironment;
       exactBobRequest.fieldRequirement = *bobFieldRequirement;
       const RendererOutputEnvironmentMismatchObservation activeRuntimeEvidence{
@@ -4424,7 +4435,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto applicationRequest = applicationPolicy.CurrentRequest();
       ASSERT_TRUE(applicationRequest);
       EXPECT_TRUE(system.IsPendingVideoOutputEnvironmentTransition(
-          exactBobRequest, activeRuntimeEvidence, *applicationRequest));
+          exactBobRequest, activeRuntimeEvidence, *applicationRequest))
+          << "exact current source qualifies for environment transition retention";
       auto wrongRendererRequest = exactBobRequest;
       ++wrongRendererRequest.rendererGeneration;
       EXPECT_FALSE(system.IsPendingVideoOutputEnvironmentTransition(
@@ -4451,7 +4463,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       volatile std::atomic_bool stopSubmission{false};
       const auto renderCallsBefore = admissionState.renderCalls;
       const auto firstPicture = renderManager.AddVideoPicture(
-          bobPicture, stopSubmission, EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
+          bobPicture, stopSubmission,
+          qualifyReconfigurePendingProgressiveRetry
+              ? EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE
+              : EINTERLACEMETHOD::VS_INTERLACEMETHOD_RENDER_BOB,
           CRenderManager::PresentationRequestType::NORMAL, *bobReservation, bobPolicy);
       EXPECT_EQ(admissionState.renderCalls, renderCallsBefore)
           << "an environment-mismatched Bob source must not reach producer execution";
@@ -4461,6 +4476,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_FALSE(CTestVulkanNativeTransportAccess::InspectQueuedPresentation(
           renderManager, bobReservation->handle))
           << "retry retention issues no work ticket or presentation permit";
+
+      // Progressive admission has no field-pair execution obligation. The
+      // remaining fixture specifically qualifies the existing Bob lifecycle.
+      if (qualifyReconfigurePendingProgressiveRetry)
+        return;
 
       // The controller's ordinary owner progression creates the matching candidate only after
       // the picture has been retained. Until exact activation, this does not authorize the old
@@ -4965,6 +4985,31 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_TRUE(system.IsPendingVideoOutputEnvironmentTransition(
           latestBobRequest, activeRuntimeEvidence, *latestApplicationRequest))
           << "the exact same source retried with the latest policy and environment may defer";
+
+      // Progressive direct SDR must qualify against the same exact latest
+      // environment successor without manufacturing a field-pair obligation.
+      auto progressiveRequest = latestBobRequest;
+      progressiveRequest.scanMode = SourceScanMode::PROGRESSIVE;
+      const auto progressiveScan = MakeVideoSourceScanStateFromFrame(false, false);
+      const auto progressiveFieldRequirement =
+          MakeResolvedVideoFieldProcessingRequirement(
+              progressiveScan,
+              MakeVideoExecutionScanStateFromSource(progressiveScan),
+              bobPicture.sourceTemporalState,
+              VideoScanDeinterlaceIntent::NONE,
+              false, progressiveRequest.identity, 0);
+      ASSERT_TRUE(progressiveFieldRequirement);
+      progressiveRequest.fieldRequirement = *progressiveFieldRequirement;
+      ASSERT_TRUE(progressiveRequest.IsGenerationQualified());
+      EXPECT_TRUE(system.IsPendingVideoOutputEnvironmentTransition(
+          progressiveRequest, activeRuntimeEvidence, *latestApplicationRequest))
+          << "progressive source qualifies against the superseding environment";
+
+      auto staleProgressiveRequest = progressiveRequest;
+      staleProgressiveRequest.outputEnvironment = exactBobRequest.outputEnvironment;
+      EXPECT_FALSE(system.IsPendingVideoOutputEnvironmentTransition(
+          staleProgressiveRequest, activeRuntimeEvidence, *latestApplicationRequest))
+          << "progressive retention cannot authorize stale environment facts";
 
       const auto latestRetryReservation = renderManager.ReservePresentation(bobPicture.identity);
       ASSERT_TRUE(latestRetryReservation);
@@ -30125,6 +30170,19 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+     RendererReconfigureRetainsExactProgressivePictureWhileEnvironmentSuccessorAwaitsOwnerProgress)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::NORMAL,
+          .outputEnvironment = {
+              .qualifyRendererReconfigureBaseline = true,
+              .qualifyReconfigurePendingProgressiveRetry = true,
+          },
+      });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      PlatformPresentationResetRetainsExactActiveSdrOutputBaseline)
 {
     RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
@@ -32895,6 +32953,8 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "outputEnvironment.qualifyPlatformPresentationResetBaseline");
   expectDisabled(defaults.outputEnvironment.qualifyReconfigurePendingBobRetry,
                  "outputEnvironment.qualifyReconfigurePendingBobRetry");
+  expectDisabled(defaults.outputEnvironment.qualifyReconfigurePendingProgressiveRetry,
+                 "outputEnvironment.qualifyReconfigurePendingProgressiveRetry");
   expectDisabled(defaults.presentationPermit.qualifyPresentationPermitRevocation,
                  "presentationPermit.qualifyPresentationPermitRevocation");
   expectDisabled(defaults.presentationPermit.qualifyPresentationPermitFlushRevocation,

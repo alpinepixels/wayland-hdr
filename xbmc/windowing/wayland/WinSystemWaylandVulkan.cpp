@@ -13918,13 +13918,25 @@ bool CWinSystemWaylandVulkan::IsPendingVideoOutputEnvironmentTransition(
   using namespace KODI::VIDEO;
   using KODI::WINDOWING::RuntimeOutputParticipants;
 
+  // Environment replacement does not invalidate the decoded source.
+  // Retention is independent of field-pair execution: progressive SDR
+  // pictures may await the same exact controller-authorized successor.
+  const bool bobPicture =
+      request.scanMode == SourceScanMode::INTERLACED &&
+      request.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB &&
+      request.fieldRequirement.fieldPairRequired;
+  const bool progressiveSdrPicture =
+      request.scanMode == SourceScanMode::PROGRESSIVE &&
+      request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+      request.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE &&
+      !request.fieldRequirement.fieldPairRequired &&
+      !request.fieldRequirement.fieldTimestampsRequired;
+
   if (!m_runtimeController || !request.IsGenerationQualified() ||
       request.disposition != PolicyDisposition::SUPPORTED ||
       request.execution != ColorExecutionDisposition::DIRECT ||
-      request.scanMode != SourceScanMode::INTERLACED ||
-      request.fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::RENDER_BOB ||
-      !request.fieldRequirement.fieldPairRequired || !request.outputEnvironment ||
-      !applicationRequest.IsValid())
+      (!bobPicture && !progressiveSdrPicture) ||
+      !request.outputEnvironment || !applicationRequest.IsValid())
     return false;
 
   const auto pending = m_runtimeController->ObservePendingEnvironmentTransition();
