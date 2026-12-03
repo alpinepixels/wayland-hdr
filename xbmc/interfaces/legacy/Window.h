@@ -14,6 +14,7 @@
 #include "swighelper.h"
 
 #include <limits.h>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -188,11 +189,20 @@ namespace XBMCAddon
       friend class WindowDialogMixin;
       bool isDisposed = false;
 
+#ifndef SWIG
+      // Only existing-window proxies are owned here.
+      // Python-created GUI windows retain their existing
+      // GUI window manager ownership and retirement path.
+      std::unique_ptr<InterceptorBase> m_existingWindowProxy;
+#endif
+
       void doAddControl(Control* pControl, CCriticalSection* gcontext, bool wait);
       void doRemoveControl(Control* pControl, CCriticalSection* gcontext, bool wait);
 
     protected:
 #ifndef SWIG
+      // Non-owning access to either the existing-window
+      // proxy or the GUI manager's Python-created window.
       InterceptorBase* window;
       int iWindowId = -1;
 

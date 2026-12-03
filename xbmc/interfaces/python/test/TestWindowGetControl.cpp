@@ -173,3 +173,51 @@ TEST_F(TestWindowGetControl, ToggleButtonWrapsAsControlButton)
   ASSERT_NE(control, nullptr);
   EXPECT_NE(dynamic_cast<XBMCAddon::xbmcgui::ControlButton*>(control), nullptr);
 }
+
+
+TEST_F(TestWindowGetControl, ExistingWindowProxyPreservesBorrowedWindow)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+
+  CGUIWindow* original = manager.GetWindow(WINDOW_ID);
+
+  ASSERT_NE(original, nullptr);
+
+  for (int i = 0; i < 256; ++i)
+  {
+    SCOPED_TRACE(i);
+
+    {
+      XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+
+      wrapper.setProperty("proxyownership", "retained");
+
+      EXPECT_EQ("retained", wrapper.getProperty("proxyownership"));
+
+      if (i % 2 == 0)
+      {
+        wrapper.dispose();
+        wrapper.dispose();
+      }
+    }
+
+    // The independently owned proxy has retired. The
+    // underlying borrowed GUI window must remain intact.
+    ASSERT_EQ(manager.GetWindow(WINDOW_ID), original);
+
+    EXPECT_NE(original->GetControl(BUTTON_ID), nullptr);
+    EXPECT_NE(original->GetControl(TOGGLE_ID), nullptr);
+  }
+
+  // Confirm the same native window remains accessible
+  // through a newly constructed wrapper.
+  {
+    XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+
+    EXPECT_EQ("retained", wrapper.getProperty("proxyownership"));
+
+    ASSERT_NE(wrapper.getControl(BUTTON_ID), nullptr);
+  }
+
+  EXPECT_EQ(manager.GetWindow(WINDOW_ID), original);
+}

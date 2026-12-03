@@ -112,7 +112,9 @@ namespace XBMCAddon
         if (!pWindow)
           throw WindowException("Window id does not exist");
 
-        setWindow(new ProxyExistingWindowInterceptor(pWindow));
+        m_existingWindowProxy =
+            std::make_unique<ProxyExistingWindowInterceptor>(pWindow);
+        setWindow(m_existingWindowProxy.get());
       }
     }
 
