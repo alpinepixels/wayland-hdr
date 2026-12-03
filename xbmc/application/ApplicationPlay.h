@@ -15,6 +15,7 @@
 #include <string>
 
 class CApplicationStackHelper;
+class CApplicationPlayer;
 
 /*!
  * \brief Helper class to gather all playback details for a file item.
@@ -23,7 +24,11 @@ class CApplicationStackHelper;
 class CApplicationPlay
 {
 public:
-  explicit CApplicationPlay(CApplicationStackHelper& stackHelper) : m_stackHelper(stackHelper) {}
+  CApplicationPlay(CApplicationStackHelper& stackHelper,
+                   const CApplicationPlayer& admissionOwner)
+    : m_stackHelper(stackHelper), m_admissionOwner(admissionOwner)
+  {
+  }
   CApplicationPlay() = delete;
 
   enum class GatherPlaybackDetailsResult : uint8_t
@@ -91,6 +96,7 @@ private:
   void DetermineFullScreen();
 
   CApplicationStackHelper& m_stackHelper;
+  const CApplicationPlayer& m_admissionOwner;
   CFileItem m_item;
   std::string m_player;
   CPlayerOptions m_options;

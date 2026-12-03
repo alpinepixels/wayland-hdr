@@ -8,6 +8,7 @@
 
 #include "ApplicationPlay.h"
 
+#include "ApplicationPlayer.h"
 #include "ApplicationStackHelper.h"
 #include "FileItem.h"
 #include "PlayListPlayer.h"
@@ -51,6 +52,9 @@ bool CApplicationPlay::ResolvePath()
   size_t itemResolveAttempt{0};
   while (itemResolveAttempt < MAX_ITEM_RESOLVE_ATTEMPTS)
   {
+    if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+      return false;
+
     itemResolveAttempt++;
 
     if (const std::unique_ptr<IDirectory> dir{CDirectoryFactory::Create(m_item)};
@@ -59,6 +63,9 @@ bool CApplicationPlay::ResolvePath()
       CLog::LogF(LOGERROR, "Error resolving item. Item '{}' is not playable.", m_item.GetDynPath());
       return false;
     }
+
+    if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+      return false;
 
     std::string newDynPath{m_item.GetDynPath()};
     if (newDynPath == lastDynPath)
@@ -330,6 +337,9 @@ void CApplicationPlay::DetermineFullScreen()
 CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDetails(
     const CFileItem& item, std::string player, bool restart)
 {
+  if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+    return GatherPlaybackDetailsResult::RESULT_ERROR;
+
   m_item = item;
   m_player = std::move(player);
 
@@ -348,9 +358,15 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
     m_stackHelper.GetStackPartAndOptions(m_item, m_options, restart);
   }
 
+  if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+    return GatherPlaybackDetailsResult::RESULT_ERROR;
+
   // Ensure the MIME type has been retrieved for http:// and shout:// streams
   if (m_item.GetMimeType().empty())
     m_item.FillInMimeType();
+
+  if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+    return GatherPlaybackDetailsResult::RESULT_ERROR;
 
   if (VIDEO::IsDiscStub(m_item))
     return GatherPlaybackDetailsResult::RESULT_SUCCESS; // all done
@@ -358,7 +374,7 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
   if (PLAYLIST::IsPlayList(m_item) && !m_item.IsGame())
     return GatherPlaybackDetailsResult::RESULT_ERROR; // non-game playlists not supported
 
-  if (!ResolvePath())
+  if (!ResolvePath() || !m_admissionOwner.IsPlaybackAdmissionOpen())
     return GatherPlaybackDetailsResult::RESULT_ERROR;
 
   if (!isStack)
@@ -370,11 +386,22 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
     GetOptionsAndUpdateItem();
   }
 
-  if (!GetPlaylistIfDisc())
+  if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+    return GatherPlaybackDetailsResult::RESULT_ERROR;
+
+  const bool playlistSelected = GetPlaylistIfDisc();
+
+  if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+    return GatherPlaybackDetailsResult::RESULT_ERROR;
+
+  if (!playlistSelected)
     return GatherPlaybackDetailsResult::
         RESULT_NO_PLAYLIST_SELECTED; // Playlist needed but none selected (ie. user cancelled) so abort playback
 
   DetermineFullScreen();
+
+  if (!m_admissionOwner.IsPlaybackAdmissionOpen())
+    return GatherPlaybackDetailsResult::RESULT_ERROR;
 
   // Stereo streams may have lower quality, i.e. 32bit vs 16 bit
   m_options.preferStereo =

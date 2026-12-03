@@ -176,6 +176,7 @@ public:
   bool IsInitialized() const { return !m_bInitializing; }
   void DoneInitializing() { m_bInitializing = false; }
   bool IsStopping() const { return m_bStop; }
+  [[nodiscard]] bool IsPlaybackAdmissionOpen() const;
 
   bool CreateGUI();
   bool InitWindow(RESOLUTION res = RES_INVALID, bool rendererCandidate = false);

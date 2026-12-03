@@ -3,7 +3,12 @@
  *  SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include "FileItem.h"
+#include "FileItemList.h"
+#include "application/Application.h"
+#include "application/ApplicationPlayer.h"
 #include "application/ApplicationPresentationPolicy.h"
+#include "messaging/ApplicationMessenger.h"
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
@@ -469,4 +474,120 @@ TEST(TestApplicationPresentationPolicy, CurrentOwnerPresentationObligations)
   // Reobserved deadlines can shorten but cannot replenish the previous budget.
   EXPECT_EQ(BoundOwnerWaitDeadline(now + 4ms, now + 1ms, now + 8ms), now + 1ms);
   EXPECT_EQ(BoundOwnerWaitDeadline(now + 1ms, now + 7ms, std::nullopt), now + 1ms);
+}
+
+
+TEST(TestApplicationPresentationPolicy, ShutdownClosesPlaybackWithoutStoppingOwner)
+{
+  CApplication application;
+  const auto player = application.GetComponent<CApplicationPlayer>();
+
+  ASSERT_TRUE(player->IsPlaybackAdmissionOpen());
+  ASSERT_TRUE(application.IsPlaybackAdmissionOpen());
+  ASSERT_FALSE(application.IsStopping());
+
+  player->ClosePlaybackAdmission();
+
+  EXPECT_FALSE(player->IsPlaybackAdmissionOpen());
+  EXPECT_FALSE(application.IsPlaybackAdmissionOpen());
+
+  // The application owner must still be available for
+  // exact renderer and platform retirement.
+  EXPECT_FALSE(application.IsStopping());
+
+  CFileItem item("plugin://shutdown.admission.test/", false);
+
+  EXPECT_FALSE(application.PlayFile(item, "", false));
+  EXPECT_FALSE(application.PlayMedia(
+      item, "", KODI::PLAYLIST::Id::TYPE_NONE));
+  EXPECT_FALSE(player->QueueNextFile(item));
+
+  player->ClosePlaybackAdmission();
+
+  EXPECT_FALSE(application.IsPlaybackAdmissionOpen());
+  EXPECT_FALSE(application.IsStopping());
+
+  // The closure is scoped to the component lifetime.
+  CApplicationPlayer independentPlayer;
+  EXPECT_TRUE(independentPlayer.IsPlaybackAdmissionOpen());
+}
+
+TEST(TestApplicationPresentationPolicy, QueuedPlaybackPayloadRetiresDuringCleanup)
+{
+  KODI::MESSAGING::CApplicationMessenger messenger;
+
+  auto item = std::make_shared<CFileItem>("/video/queued.mkv", false);
+  std::weak_ptr<CFileItem> observer = item;
+
+  auto list = std::make_unique<CFileItemList>();
+  list->Add(item);
+
+  item.reset();
+
+  messenger.PostMsg(TMSG_MEDIA_PLAY, -1, -1, list.release());
+
+  ASSERT_FALSE(observer.expired());
+
+  messenger.Stop();
+  messenger.Cleanup();
+
+  EXPECT_TRUE(observer.expired());
+
+  // Repeated cleanup cannot retire the same payload twice.
+  messenger.Cleanup();
+  EXPECT_TRUE(observer.expired());
+}
+
+TEST(TestApplicationPresentationPolicy, RejectedPlaybackPayloadRetiresAtIngress)
+{
+  KODI::MESSAGING::CApplicationMessenger messenger;
+  messenger.Stop();
+
+  auto item = std::make_shared<CFileItem>("/video/rejected.mkv", false);
+  std::weak_ptr<CFileItem> observer = item;
+
+  auto list = std::make_unique<CFileItemList>();
+  list->Add(item);
+
+  item.reset();
+
+  messenger.PostMsg(TMSG_MEDIA_PLAY, -1, -1, list.release());
+
+  EXPECT_TRUE(observer.expired());
+}
+
+TEST(TestApplicationPresentationPolicy, StoppedMessengerRejectsImmediatePlaybackDispatch)
+{
+  class Receiver : public KODI::MESSAGING::IMessageTarget
+  {
+  public:
+    int GetMessageMask() override { return TMSG_MASK_PLAYLISTPLAYER; }
+
+    void OnApplicationMessage(KODI::MESSAGING::ThreadMessage*) override
+    {
+      ++calls;
+    }
+
+    unsigned int calls{0};
+  };
+
+  Receiver receiver;
+  KODI::MESSAGING::CApplicationMessenger messenger;
+
+  messenger.SetGUIThread(CThread::GetCurrentThreadId());
+  messenger.RegisterReceiver(&receiver);
+
+  // Positive control: ordinary immediate dispatch still works.
+  messenger.SendMsg(TMSG_MEDIA_PLAY, 0, 0,
+                    new CFileItem("/video/control.mkv", false));
+
+  ASSERT_EQ(receiver.calls, 1u);
+
+  messenger.Stop();
+
+  EXPECT_EQ(messenger.SendMsg(TMSG_MEDIA_PLAY, 0, 0,
+                             new CFileItem("/video/rejected.mkv", false)),
+            -1);
+
+  EXPECT_EQ(receiver.calls, 1u);
 }

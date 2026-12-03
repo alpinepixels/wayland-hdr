@@ -43,6 +43,18 @@ public:
   CApplicationPlayer();
 
   // player management
+  // Terminal application shutdown admission. Closing this
+  // does not retire the existing player or its renderer.
+  void ClosePlaybackAdmission() noexcept
+  {
+    m_playbackAdmissionOpen.store(false, std::memory_order_release);
+  }
+
+  [[nodiscard]] bool IsPlaybackAdmissionOpen() const noexcept
+  {
+    return m_playbackAdmissionOpen.load(std::memory_order_acquire);
+  }
+
   bool ClosePlayer();
   void ResetPlayer();
   std::string GetCurrentPlayer() const;
@@ -287,6 +299,8 @@ private:
   void CreatePlayer(const CPlayerCoreFactory &factory, const std::string &player, IPlayerCallback& callback);
   bool CloseFile(const std::shared_ptr<IPlayer>& player, bool reopen = false);
   bool ReleasePlayer(const std::shared_ptr<IPlayer>& player, bool close);
+
+  std::atomic<bool> m_playbackAdmissionOpen{true};
 
   std::shared_ptr<IPlayer> m_pPlayer;
   mutable CCriticalSection m_playerLock;

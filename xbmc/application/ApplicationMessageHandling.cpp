@@ -457,9 +457,17 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
 
     case TMSG_APPLICATION_PLAY_MEDIA:
     {
-      const std::unique_ptr<CFileItem> item{static_cast<CFileItem*>(pMsg->lpVoid)};
-      const auto playlistId = static_cast<PLAYLIST::Id>(pMsg->param1);
-      m_app.PlayMedia(*item, pMsg->strParam, playlistId);
+      auto* item = static_cast<CFileItem*>(pMsg->lpVoid);
+
+      std::unique_ptr<CFileItem> directOwner;
+      if (!pMsg->sharedPayload)
+        directOwner.reset(item);
+
+      if (item && m_app.IsPlaybackAdmissionOpen())
+      {
+        const auto playlistId = static_cast<PLAYLIST::Id>(pMsg->param1);
+        m_app.PlayMedia(*item, pMsg->strParam, playlistId);
+      }
       break;
     }
 
@@ -583,6 +591,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
     case GUI_MSG_QUEUE_NEXT_ITEM:
     {
+      if (!m_app.IsPlaybackAdmissionOpen())
+        return true;
+
       // Check to see if our playlist player has a new item for us,
       // and if so, we check whether our current player wants the file
       int iNext = CServiceBroker::GetPlaylistPlayer().GetNextItemIdx();
@@ -600,6 +611,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       CURL url(file.GetDynPath());
       if (url.IsProtocol("plugin"))
         XFILE::CPluginDirectory::GetPluginResult(url.Get(), file, false);
+
+      if (!m_app.IsPlaybackAdmissionOpen())
+        return true;
 
       // Don't queue if next media type is different from current one
       bool bNothingToQueue = false;
@@ -621,6 +635,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
           !XFILE::CUPnPDirectory::GetResource(file.GetDynURL(), file))
         return true;
 #endif
+
+      if (!m_app.IsPlaybackAdmissionOpen())
+        return true;
 
       // ok - send the file to the player, if it accepts it
       if (appPlayer->QueueNextFile(file))
@@ -703,13 +720,14 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       m_app.m_playerEvent.Set();
 
       if (const auto stackHelper{m_app.GetComponent<CApplicationStackHelper>()};
+          m_app.IsPlaybackAdmissionOpen() &&
           stackHelper->IsPlayingStack() && stackHelper->HasNextStackPartFileItem())
       {
         // If current stack part finished then play the next part
         if (stackHelper->IsCurrentPartFinished())
         {
           m_app.PlayFile(stackHelper->SetNextStackPartAsCurrent(), "", true);
-          if (!m_app.WasPlaybackCancelled())
+          if (m_app.IsPlaybackAdmissionOpen() && !m_app.WasPlaybackCancelled())
             return true;
 
           // Selection of next part playlist cancelled so create bookmark for next part

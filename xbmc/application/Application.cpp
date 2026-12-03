@@ -4615,6 +4615,11 @@ void CApplication::CloseAppInboundPort()
   m_pMsgHandling->Close();
 }
 
+bool CApplication::IsPlaybackAdmissionOpen() const
+{
+  return GetComponent<CApplicationPlayer>()->IsPlaybackAdmissionOpen();
+}
+
 bool CApplication::Stop(int exitCode)
 {
 #if defined(TARGET_ANDROID)
@@ -4624,13 +4629,15 @@ bool CApplication::Stop(int exitCode)
     return false;
 #endif
 
+  const auto appPlayer = GetComponent<CApplicationPlayer>();
+  appPlayer->ClosePlaybackAdmission();
+
   CLog::Log(LOGINFO, "Stopping the application...");
   m_deferredStartupVideoPlayback = false;
 
   bool success = true;
 
   CLog::Log(LOGINFO, "Stopping player");
-  const auto appPlayer = GetComponent<CApplicationPlayer>();
   bool playerClosed = false;
   TimedShutdownStep("app/close-player", [&] { playerClosed = appPlayer->ClosePlayer(); });
   if (!playerClosed)
@@ -4805,14 +4812,24 @@ private:
 
 bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIST::Id playlistId)
 {
+  if (!IsPlaybackAdmissionOpen())
+    return false;
+
   // if the item is a plugin we need to resolve the plugin paths
   if (URIUtils::HasPluginPath(item) && !XFILE::CPluginDirectory::GetResolvedPluginResult(item))
+    return false;
+
+  if (!IsPlaybackAdmissionOpen())
     return false;
 
   if (PLAYLIST::IsSmartPlayList(item))
   {
     CFileItemList items;
     CUtil::GetRecursiveListing(item.GetPath(), items, "", DIR_FLAG_NO_FILE_DIRS);
+
+    if (!IsPlaybackAdmissionOpen())
+      return false;
+
     if (items.Size())
     {
       PLAYLIST::CSmartPlaylist smartpl;
@@ -4840,6 +4857,11 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
     std::unique_ptr<PLAYLIST::CPlayList> playlist;
     CCreateAndLoadPlayList getPlaylist(item, playlist);
     bool cancelled = !CGUIDialogBusy::Wait(&getPlaylist, 100, true);
+
+    // Nested GUI processing may have retired the dialog
+    // and closed playback admission during the wait.
+    if (!IsPlaybackAdmissionOpen())
+      return false;
 
     if (dlgCache)
     {
@@ -4895,6 +4917,9 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
 
 bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRestart /* = false */)
 {
+  if (!IsPlaybackAdmissionOpen())
+    return false;
+
   const auto appPlayer{GetComponent<CApplicationPlayer>()};
   const auto stackHelper{GetComponent<CApplicationStackHelper>()};
 
@@ -4911,9 +4936,11 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
 
   using enum CApplicationPlay::GatherPlaybackDetailsResult;
 
-  CApplicationPlay appPlay{*stackHelper};
-  if (const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart)};
-      result == RESULT_ERROR)
+  CApplicationPlay appPlay{*stackHelper, *appPlayer};
+
+  const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart)};
+
+  if (!appPlayer->IsPlaybackAdmissionOpen() || result == RESULT_ERROR)
     return false;
   else if (result == RESULT_NO_PLAYLIST_SELECTED)
   {
@@ -4949,8 +4976,14 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
       dMsgCount > 0)
     CLog::LogF(LOGDEBUG, "Ignored {} playback thread messages", dMsgCount);
 
+  if (!appPlayer->IsPlaybackAdmissionOpen())
+    return false;
+
   appPlayer->OpenFile(resolvedItem, appPlay.GetPlayerOptions(),
                       m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(), *this);
+
+  if (!appPlayer->IsPlaybackAdmissionOpen())
+    return false;
 
   const auto appVolume{GetComponent<CApplicationVolumeHandling>()};
   appPlayer->SetVolume(appVolume->GetVolumeRatio());
@@ -4977,7 +5010,8 @@ void CApplication::PlaybackCleanup()
     CGUIComponent* gui = CServiceBroker::GetGUI();
     if (gui)
       CServiceBroker::GetGUI()->GetAudioManager().Enable(true);
-    appPlayer->OpenNext(m_ServiceManager->GetPlayerCoreFactory());
+    if (appPlayer->IsPlaybackAdmissionOpen())
+      appPlayer->OpenNext(m_ServiceManager->GetPlayerCoreFactory());
   }
 
   if (!appPlayer->IsPlayingVideo())
@@ -5703,6 +5737,9 @@ void CApplication::CheckDelayedPlayerRestart()
 
 void CApplication::Restart(bool bSamePosition)
 {
+  if (!IsPlaybackAdmissionOpen())
+    return;
+
   // this function gets called when the user changes a setting (like noninterleaved)
   // and which means we gotta close & reopen the current playing file
 
@@ -5968,6 +6005,9 @@ bool CApplication::ProcessAndStartPlaylist(const std::string& strPlayList,
                                            PLAYLIST::Id playlistId,
                                            int track)
 {
+  if (!IsPlaybackAdmissionOpen())
+    return false;
+
   CLog::Log(LOGDEBUG, "CApplication::ProcessAndStartPlaylist({}, {})", strPlayList,
             static_cast<int>(playlistId));
 

@@ -8,6 +8,9 @@
 
 #include "ApplicationMessenger.h"
 
+#include "FileItem.h"
+#include "FileItemList.h"
+
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
 #include "application/ApplicationProcessTrace.h"
@@ -54,7 +57,37 @@ void CDelayedMessage::Process()
                                                m_msg.lpVoid, m_msg.strParam, m_msg.params);
 }
 
+namespace
+{
+bool IsOwnedPlaybackMessage(uint32_t id)
+{
+  return id == TMSG_MEDIA_PLAY || id == TMSG_APPLICATION_PLAY_MEDIA;
+}
+
+void AdoptPlaybackPayload(ThreadMessage& message)
+{
+  if (!message.lpVoid || message.sharedPayload)
+    return;
+
+  if (message.dwMessage == TMSG_APPLICATION_PLAY_MEDIA ||
+      (message.dwMessage == TMSG_MEDIA_PLAY && message.param2 == 0))
+  {
+    message.sharedPayload.reset(static_cast<CFileItem*>(message.lpVoid));
+  }
+  else if (message.dwMessage == TMSG_MEDIA_PLAY)
+  {
+    message.sharedPayload.reset(static_cast<CFileItemList*>(message.lpVoid));
+  }
+}
+} // namespace
+
 CApplicationMessenger::CApplicationMessenger() = default;
+
+void CApplicationMessenger::Stop()
+{
+  std::unique_lock lock(m_critSection);
+  m_bStop = true;
+}
 
 CApplicationMessenger::~CApplicationMessenger()
 {
@@ -63,33 +96,35 @@ CApplicationMessenger::~CApplicationMessenger()
 
 void CApplicationMessenger::Cleanup()
 {
-  std::unique_lock lock(m_critSection);
+  std::queue<ThreadMessage*> messages;
+  std::queue<ThreadMessage*> windowMessages;
 
-  while (!m_vecMessages.empty())
   {
-    ThreadMessage* pMsg = m_vecMessages.front();
-
-    if (pMsg->waitEvent)
-      pMsg->waitEvent->Set();
-
-    delete pMsg;
-    m_vecMessages.pop();
+    std::unique_lock lock(m_critSection);
+    messages.swap(m_vecMessages);
+    windowMessages.swap(m_vecWindowMessages);
   }
 
-  while (!m_vecWindowMessages.empty())
+  const auto dispose = [](auto& queue)
   {
-    ThreadMessage* pMsg = m_vecWindowMessages.front();
+    while (!queue.empty())
+    {
+      std::unique_ptr<ThreadMessage> message(queue.front());
+      queue.pop();
 
-    if (pMsg->waitEvent)
-      pMsg->waitEvent->Set();
+      if (message->waitEvent)
+        message->waitEvent->Set();
+    }
+  };
 
-    delete pMsg;
-    m_vecWindowMessages.pop();
-  }
+  dispose(messages);
+  dispose(windowMessages);
 }
 
-int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
+int CApplicationMessenger::SendMsg(ThreadMessage message, bool wait)
 {
+  AdoptPlaybackPayload(message);
+
   std::shared_ptr<CEvent> waitEvent;
   std::shared_ptr<int> result;
 
@@ -114,17 +149,19 @@ int CApplicationMessenger::SendMsg(ThreadMessage&& message, bool wait)
     }
   }
 
-  if (m_bStop)
-    return -1;
-
-  ThreadMessage* msg = new ThreadMessage(std::move(message));
+  auto msg = std::make_unique<ThreadMessage>(std::move(message));
 
   std::unique_lock lock(m_critSection);
 
+  if (m_bStop)
+    return -1;
+
   if (msg->dwMessage == TMSG_GUI_MESSAGE)
-    m_vecWindowMessages.push(msg);
+    m_vecWindowMessages.push(msg.get());
   else
-    m_vecMessages.push(msg);
+    m_vecMessages.push(msg.get());
+
+  msg.release();
   lock.unlock();
   if (auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(ApplicationWakeReason::MESSAGE);
@@ -255,6 +292,15 @@ void CApplicationMessenger::ProcessMessages()
 
 void CApplicationMessenger::ProcessMessage(ThreadMessage* pMsg)
 {
+  // Synchronous owner-thread dispatch also reaches this
+  // boundary. Do not bypass shutdown for playback payloads.
+  if (IsOwnedPlaybackMessage(pMsg->dwMessage))
+  {
+    std::unique_lock lock(m_critSection);
+    if (m_bStop)
+      return;
+  }
+
   //special case for this that we handle ourselves
   if (pMsg->dwMessage == TMSG_CALLBACK)
   {

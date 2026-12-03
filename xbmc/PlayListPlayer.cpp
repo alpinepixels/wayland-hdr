@@ -197,6 +197,9 @@ int CPlayListPlayer::GetNextItemIdx()
 
 bool CPlayListPlayer::PlayNext(int offset, bool bAutoPlay)
 {
+  if (!g_application.IsPlaybackAdmissionOpen())
+    return false;
+
   int iSong = GetNextItemIdx(offset);
   const CPlayList& playlist = GetPlaylist(m_iCurrentPlayList);
 
@@ -225,6 +228,9 @@ bool CPlayListPlayer::PlayNext(int offset, bool bAutoPlay)
 
 bool CPlayListPlayer::PlayPrevious()
 {
+  if (!g_application.IsPlaybackAdmissionOpen())
+    return false;
+
   if (m_iCurrentPlayList == Id::TYPE_NONE)
     return false;
 
@@ -257,6 +263,9 @@ bool CPlayListPlayer::IsSingleItemNonRepeatPlaylist() const
 
 bool CPlayListPlayer::Play()
 {
+  if (!g_application.IsPlaybackAdmissionOpen())
+    return false;
+
   if (m_iCurrentPlayList == Id::TYPE_NONE)
     return false;
 
@@ -269,6 +278,9 @@ bool CPlayListPlayer::Play()
 
 bool CPlayListPlayer::PlayItemIdx(int itemIdx)
 {
+  if (!g_application.IsPlaybackAdmissionOpen())
+    return false;
+
   if (m_iCurrentPlayList == Id::TYPE_NONE)
     return false;
 
@@ -287,6 +299,9 @@ bool CPlayListPlayer::PlayItemIdx(int itemIdx)
 
 bool CPlayListPlayer::Play(const CFileItemPtr& pItem, const std::string& player)
 {
+  if (!g_application.IsPlaybackAdmissionOpen())
+    return false;
+
   Id playlistId;
   bool isVideo{IsVideo(*pItem)};
   bool isAudio{MUSIC::IsAudio(*pItem)};
@@ -332,6 +347,9 @@ bool CPlayListPlayer::Play(int iSong,
                            bool bAutoPlay /* = false */,
                            bool bPlayPrevious /* = false */)
 {
+  if (!g_application.IsPlaybackAdmissionOpen())
+    return false;
+
   if (m_iCurrentPlayList == Id::TYPE_NONE)
     return false;
 
@@ -348,7 +366,12 @@ bool CPlayListPlayer::Play(int iSong,
   // if they refer to each other in a loop
   for (int i=0; i<5; i++)
   {
-    if(!playlist.Expand(iSong))
+    const bool expanded = playlist.Expand(iSong);
+
+    if (!g_application.IsPlaybackAdmissionOpen())
+      return false;
+
+    if (!expanded)
       break;
   }
 
@@ -363,6 +386,10 @@ bool CPlayListPlayer::Play(int iSong,
 
   const auto playAttempt = std::chrono::steady_clock::now();
   bool ret = g_application.PlayFile(*item, player, bAutoPlay);
+
+  if (!g_application.IsPlaybackAdmissionOpen())
+    return false;
+
   if (!ret)
   {
     CLog::Log(LOGERROR, "Playlist Player: skipping unplayable item: {}, path [{}]", m_iCurrentSong,
@@ -962,6 +989,20 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
 
   case TMSG_MEDIA_PLAY:
   {
+    std::unique_ptr<CFileItem> directItemOwner;
+    std::unique_ptr<CFileItemList> directListOwner;
+
+    if (!pMsg->sharedPayload && pMsg->lpVoid)
+    {
+      if (pMsg->param2 == 0)
+        directItemOwner.reset(static_cast<CFileItem*>(pMsg->lpVoid));
+      else
+        directListOwner.reset(static_cast<CFileItemList*>(pMsg->lpVoid));
+    }
+
+    if (!appPlayer->IsPlaybackAdmissionOpen())
+      return;
+
     wakeScreensaver();
 
     // first check if we were called from the PlayFile() function
@@ -980,7 +1021,6 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
 
       CFileItem *item = static_cast<CFileItem*>(pMsg->lpVoid);
       g_application.PlayFile(*item, "", pMsg->param1 != 0);
-      delete item;
       return;
     }
 
@@ -1013,6 +1053,9 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
           {
             return;
           }
+          if (!appPlayer->IsPlaybackAdmissionOpen())
+            return;
+
           const bool isVideo{VIDEO::IsVideo(*item)};
           const bool isAudio{MUSIC::IsAudio(*item)};
           if (isAudio || isVideo)
@@ -1045,7 +1088,6 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
         }
       }
 
-      delete list;
     }
     else if (Id{pMsg->param1} == Id::TYPE_MUSIC || Id{pMsg->param1} == Id::TYPE_VIDEO)
     {

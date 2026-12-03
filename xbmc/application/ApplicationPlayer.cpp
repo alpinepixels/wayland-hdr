@@ -1150,7 +1150,7 @@ bool CApplicationPlayer::ReleasePlayer(const std::shared_ptr<IPlayer>& player, b
 void CApplicationPlayer::CreatePlayer(const CPlayerCoreFactory &factory, const std::string &player, IPlayerCallback& callback)
 {
   std::unique_lock lock(m_playerLock);
-  if (!m_pPlayer)
+  if (IsPlaybackAdmissionOpen() && !m_pPlayer)
   {
     CDataCacheCore::GetInstance().Reset();
     m_pPlayer = factory.CreatePlayer(player, callback);
@@ -1178,6 +1178,9 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
                                   const CPlayerCoreFactory &factory,
                                   const std::string &playerName, IPlayerCallback& callback)
 {
+  if (!IsPlaybackAdmissionOpen())
+    return false;
+
   m_seekHandler.ResetAndClearSeekStepValue();
 
   // get player type
@@ -1223,6 +1226,12 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
         m_nextItem.pItem.reset();
         return false;
       }
+      if (!IsPlaybackAdmissionOpen())
+      {
+        m_nextItem = {};
+        return false;
+      }
+
       if (player->m_name != newPlayer)
       {
         std::unique_lock lock(m_playerLock);
@@ -1248,6 +1257,9 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
     player.reset();
   }
 
+  if (!IsPlaybackAdmissionOpen())
+    return false;
+
   if (!player)
   {
     CreatePlayer(factory, newPlayer, callback);
@@ -1261,6 +1273,9 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
       return false;
     }
   }
+
+  if (!IsPlaybackAdmissionOpen())
+    return false;
 
   bool ret = player->OpenFile(item, options);
   CLog::Log(LOGINFO,
@@ -1280,13 +1295,17 @@ bool CApplicationPlayer::OpenFile(const CFileItem& item, const CPlayerOptions& o
 
 void CApplicationPlayer::OpenNext(const CPlayerCoreFactory &factory)
 {
-  if (m_nextItem.pItem)
-  {
-    OpenFile(*m_nextItem.pItem, m_nextItem.options,
-             factory,
-             m_nextItem.playerName, *m_nextItem.callback);
-    m_nextItem.pItem.reset();
-  }
+  // Consume the deferred request before opening. Its item
+  // remains alive independently of reentrant retirement.
+  auto next = std::move(m_nextItem);
+  m_nextItem = {};
+
+  if (!IsPlaybackAdmissionOpen())
+    return;
+
+  if (next.pItem && next.callback)
+    OpenFile(*next.pItem, next.options, factory,
+             next.playerName, *next.callback);
 }
 
 bool CApplicationPlayer::HasPlayer() const
@@ -1741,6 +1760,9 @@ std::string CApplicationPlayer::GetPlayerState()
 
 bool CApplicationPlayer::QueueNextFile(const CFileItem &file)
 {
+  if (!IsPlaybackAdmissionOpen())
+    return false;
+
   std::shared_ptr<IPlayer> player = GetInternal();
   return (player && player->QueueNextFile(file));
 }
