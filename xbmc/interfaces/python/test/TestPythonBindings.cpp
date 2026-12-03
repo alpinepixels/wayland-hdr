@@ -456,6 +456,31 @@ TEST_F(TestPythonBindings, TwoSubInterpreters)
   ASSERT_TRUE(s_mainImportOk);
   PyThreadState* mainState = PyThreadState_Get();
 
+  const auto variableLink = []() -> PyObject*
+  {
+    PyObject* module = PyImport_AddModule("xbmcgui");
+    if (!module)
+      return nullptr;
+
+    return PyDict_GetItemString(PyModule_GetDict(module), "cvar");
+  };
+
+  PyObject* mainLink = variableLink();
+  ASSERT_NE(mainLink, nullptr);
+
+  // The variable list must contain each registration
+  // exactly once, regardless of interpreter imports.
+  const char* checkVariables = R"py(
+import xbmcgui
+names = str(xbmcgui.cvar).strip('()').split(', ')
+assert len(names) == 248, len(names)
+assert len(set(names)) == len(names)
+for name in names:
+    assert getattr(xbmcgui, name) == getattr(xbmcgui.cvar, name)
+)py";
+
+  EXPECT_TRUE(RunPy(checkVariables));
+
   PyThreadState* first = Py_NewInterpreter();
   ASSERT_NE(first, nullptr);
   EXPECT_TRUE(RunPy(R"py(
@@ -463,6 +488,11 @@ import xbmcgui
 li = xbmcgui.ListItem('first', '', '', True)
 assert li.getLabel() == 'first'
 )py"));
+
+  PyObject* firstLink = variableLink();
+  EXPECT_NE(firstLink, nullptr);
+  EXPECT_NE(firstLink, mainLink);
+  EXPECT_TRUE(RunPy(checkVariables));
 
   PyThreadState_Swap(mainState);
   PyThreadState* second = Py_NewInterpreter();
@@ -473,9 +503,18 @@ li = xbmcgui.ListItem('second', '', '', True)
 assert li.getLabel() == 'second'
 del li
 )py"));
+  PyObject* secondLink = variableLink();
+  EXPECT_NE(secondLink, nullptr);
+  EXPECT_NE(secondLink, firstLink);
+  EXPECT_NE(secondLink, mainLink);
+  EXPECT_TRUE(RunPy(checkVariables));
+
   Py_EndInterpreter(second);
 
   PyThreadState_Swap(first);
+
+  EXPECT_EQ(variableLink(), firstLink);
+  EXPECT_TRUE(RunPy(checkVariables));
   EXPECT_TRUE(RunPy(R"py(
 li2 = xbmcgui.ListItem('again', '', '', True)
 assert li2.getLabel() == 'again'
@@ -485,6 +524,10 @@ del li, li2
   Py_EndInterpreter(first);
 
   PyThreadState_Swap(mainState);
+
+  EXPECT_EQ(variableLink(), mainLink);
+  EXPECT_TRUE(RunPy(checkVariables));
+
   EXPECT_TRUE(RunPy(R"py(
 import xbmcgui
 assert xbmcgui.ListItem('main', '', '', True).getLabel() == 'main'

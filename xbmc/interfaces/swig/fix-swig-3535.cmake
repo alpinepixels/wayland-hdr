@@ -348,4 +348,158 @@ _kodi_gc_replace(
   KodiSwig_GCFree(a);]===]
 )
 
+
+# Complete variable-link instance ownership and reference
+# publication. Binding types remain shared; instances do not.
+
+_kodi_gc_replace(
+[===[  while (var) {
+    swig_globalvar *n = var->next;
+    free(var->name);
+    free(var);
+    var = n;
+  }
+}]===]
+[===[  while (var) {
+    swig_globalvar *n = var->next;
+    free(var->name);
+    free(var);
+    var = n;
+  }
+
+  PyTypeObject *type = Py_TYPE(o);
+  const bool heapType = (type->tp_flags & Py_TPFLAGS_HEAPTYPE) != 0;
+
+  PyObject_Free(o);
+
+  if (heapType)
+    Py_DECREF(type);
+}]===]
+)
+
+_kodi_gc_replace(
+[===[  swig_varlinkobject *result = PyObject_New(swig_varlinkobject, SwigVarLink_Type());]===]
+[===[  PyTypeObject *type = SwigVarLink_Type();
+  if (!type)
+    return NULL;
+
+  swig_varlinkobject *result = PyObject_New(swig_varlinkobject, type);]===]
+)
+
+set(_kodi_varlink_old
+[===[SWIGINTERN void@KODI_SPACE@
+SWIG_Python_addvarlink(PyObject *p, const char *name, PyObject *(*get_attr)(void), int (*set_attr)(PyObject *p)) {
+  swig_varlinkobject *v = (swig_varlinkobject *) p;
+  swig_globalvar *gv = (swig_globalvar *) malloc(sizeof(swig_globalvar));
+  if (gv) {
+    size_t size = strlen(name)+1;
+    gv->name = (char *)malloc(size);
+    if (gv->name) {
+      memcpy(gv->name, name, size);
+      gv->get_attr = get_attr;
+      gv->set_attr = set_attr;
+      gv->next = v->vars;
+    }
+  }
+  v->vars = gv;
+}]===])
+string(REPLACE "@KODI_SPACE@" " " _kodi_varlink_old "${_kodi_varlink_old}")
+_kodi_gc_replace(
+"${_kodi_varlink_old}"
+[===[SWIGINTERN int
+SWIG_Python_addvarlink(PyObject *p, const char *name, PyObject *(*get_attr)(void), int (*set_attr)(PyObject *p)) {
+  swig_varlinkobject *v = (swig_varlinkobject *) p;
+  swig_globalvar *gv = (swig_globalvar *) malloc(sizeof(swig_globalvar));
+
+  if (!gv) {
+    PyErr_NoMemory();
+    return -1;
+  }
+
+  size_t size = strlen(name)+1;
+  gv->name = (char *)malloc(size);
+
+  if (!gv->name) {
+    free(gv);
+    PyErr_NoMemory();
+    return -1;
+  }
+
+  memcpy(gv->name, name, size);
+  gv->get_attr = get_attr;
+  gv->set_attr = set_attr;
+  gv->next = v->vars;
+  v->vars = gv;
+
+  return 0;
+}]===]
+)
+
+
+get_filename_component(_kodi_binding_name "${FILE}" NAME)
+
+if(_kodi_binding_name STREQUAL "AddonModuleXbmcgui.i.cpp")
+
+_kodi_gc_replace(
+[===[  globals = SWIG_globals();
+  if (!globals) {
+    PyErr_SetString(PyExc_TypeError, "Failure to create SWIG globals.");
+    return -1;
+  }
+  PyDict_SetItemString(md, "cvar", globals);]===]
+[===[  globals = SWIG_newvarlink();
+  if (!globals)
+    return -1;
+
+  const int kodiGlobalsResult = PyDict_SetItemString(md, "cvar", globals);
+  Py_DECREF(globals);
+
+  if (kodiGlobalsResult != 0)
+    return -1;
+
+  // The module dictionary now owns the variable-link instance.
+  // The local pointer borrows that ownership during initialisation.]===]
+)
+
+
+string(REGEX MATCHALL "SWIG_addvarlink\\(globals," _kodi_registrations "${_content}")
+list(LENGTH _kodi_registrations _kodi_registration_count)
+
+string(REGEX MATCHALL "PyObject_GetAttrString\\(globals," _kodi_publications "${_content}")
+list(LENGTH _kodi_publications _kodi_publication_count)
+
+if(NOT _kodi_registration_count EQUAL 248 OR
+   NOT _kodi_publication_count EQUAL _kodi_registration_count)
+  message(FATAL_ERROR "Unexpected SWIG GUI variable publication inventory")
+endif()
+
+string(REGEX REPLACE
+[===[  SWIG_addvarlink\(globals, ([^
+]+)\);]===]
+[===[  if (SWIG_addvarlink(globals, \1) != 0)
+    return -1;]===]
+_content "${_content}")
+
+string(REGEX REPLACE
+[===[  PyDict_SetItemString\(md, "([A-Za-z0-9_]+)", PyObject_GetAttrString\(globals, "([A-Za-z0-9_]+)"\)\);]===]
+[===[  {
+    PyObject *value = PyObject_GetAttrString(globals, "\2");
+    if (!value)
+      return -1;
+
+    const int result = PyDict_SetItemString(md, "\1", value);
+    Py_DECREF(value);
+
+    if (result != 0)
+      return -1;
+  }]===]
+_content "${_content}")
+
+string(FIND "${_content}" "  SWIG_addvarlink(globals," _kodi_unchecked)
+if(NOT _kodi_unchecked EQUAL -1)
+  message(FATAL_ERROR "Unchecked SWIG variable registration remains")
+endif()
+
+endif()
+
 file(WRITE "${FILE}" "${_content}")
