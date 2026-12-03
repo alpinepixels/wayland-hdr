@@ -685,6 +685,12 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
 
   # Enable unit-test related targets
   enable_testing()
+  if(TARGET ${APP_NAME_LC}::Python)
+    set_property(SOURCE xbmc/test/xbmc-test.cpp
+                 APPEND PROPERTY COMPILE_DEFINITIONS
+                 KODI_TEST_CALLBACK_RETIREMENT_CHILD=1)
+  endif()
+
   gtest_add_tests(${APP_NAME_LC}-test "" ${test_sources})
   find_program(TEST_DPKG_DEB_EXECUTABLE NAMES dpkg-deb)
   find_program(TEST_RSYNC_EXECUTABLE NAMES rsync)

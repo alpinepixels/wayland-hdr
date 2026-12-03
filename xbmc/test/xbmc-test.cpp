@@ -23,8 +23,18 @@
 
 #include <gtest/gtest.h>
 
+#if defined(KODI_TEST_CALLBACK_RETIREMENT_CHILD) && GTEST_HAS_DEATH_TEST && defined(TARGET_LINUX)
+int RunCallbackRetirementExitChild();
+#endif
+
 int main(int argc, char **argv)
 {
+#if defined(KODI_TEST_CALLBACK_RETIREMENT_CHILD) && GTEST_HAS_DEATH_TEST && defined(TARGET_LINUX)
+  if (argc == 2 &&
+      std::strcmp(argv[1], "--callback-retirement-test-child") == 0)
+    return RunCallbackRetirementExitChild();
+#endif
+
   // Run this before Google Test and Kodi's global test environment. Recorder tests exec this
   // process in a fresh address space so the child's normal atexit writer is tested without
   // inheriting the parent test runner's shutdown handlers.

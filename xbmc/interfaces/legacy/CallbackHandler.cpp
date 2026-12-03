@@ -42,24 +42,10 @@ namespace XBMCAddon
     g_callQueue.push_back(new AsyncCallbackMessage(cb,this));
   }
 
-  RetardedAsyncCallbackHandler::~RetardedAsyncCallbackHandler()
-  {
-    XBMC_TRACE;
-    std::unique_lock lock(critSection);
-
-    // find any messages that might be there because of me ... and remove them
-    CallbackQueue::iterator iter = g_callQueue.begin();
-    while (iter != g_callQueue.end())
-    {
-      if ((*iter)->handler.get() == this) // then this message is because of me
-      {
-        g_callQueue.erase(iter);
-        iter = g_callQueue.begin();
-      }
-      else
-        ++iter;
-    }
-  }
+  // Queued messages own their handler references.
+  // Final handler release must not re-enter the owning queue,
+  // including during destruction of the queue itself.
+  RetardedAsyncCallbackHandler::~RetardedAsyncCallbackHandler() = default;
 
   void RetardedAsyncCallbackHandler::makePendingCalls()
   {
@@ -109,6 +95,12 @@ namespace XBMCAddon
                         reinterpret_cast<int64_t>(p->cb.get()));
             }
           }
+
+          // Release object and message ownership while the
+          // queue mutex remains unlocked.
+          lock2.unlock();
+          ref.reset();
+          p.reset();
         }
 
         // since the state of the iterator may have been corrupted by
@@ -125,6 +117,10 @@ namespace XBMCAddon
   void RetardedAsyncCallbackHandler::clearPendingCalls(void* userData)
   {
     XBMC_TRACE;
+
+    // Keep cancelled messages alive until queue mutation is
+    // complete and the queue mutex has been released.
+    CallbackQueue retired;
     std::unique_lock lock(critSection);
     CallbackQueue::iterator iter = g_callQueue.begin();
     while (iter != g_callQueue.end())
@@ -138,11 +134,15 @@ namespace XBMCAddon
                   "{}NEWADDON removing callback 0x{:x} for PyThreadState 0x{:x} from queue",
                   _tg.getSpaces(), (long)(p->cb.get()), (long)userData);
 #endif
+        retired.push_back(p);
         iter = g_callQueue.erase(iter);
       }
       else
         ++iter;
     }
+
+    lock.unlock();
+    retired.clear();
   }
 }
 
