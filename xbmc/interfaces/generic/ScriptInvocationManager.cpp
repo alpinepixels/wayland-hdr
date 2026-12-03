@@ -190,7 +190,16 @@ int CScriptInvocationManager::GetReusablePluginHandle(const std::string& script)
 
   if (m_lastInvokerThread)
   {
-    if (m_lastInvokerThread->Reuseable(script))
+    CLanguageInvokerThread::ReuseDecision reason;
+    const bool eligible = m_lastInvokerThread->Reuseable(script, &reason);
+#ifdef HAS_PYTHON
+    {
+      PYFlight::Scope flight(m_lastInvokerThread->GetId(), PYFlight::Phase::Execute);
+      PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, static_cast<uint64_t>(reason),
+                       "manager-handle-check");
+    }
+#endif
+    if (eligible)
       return m_lastPluginHandle;
     m_lastInvokerThread->Release();
     m_lastInvokerThread = nullptr;
@@ -205,7 +214,16 @@ std::shared_ptr<ILanguageInvoker> CScriptInvocationManager::GetLanguageInvoker(
 
   if (m_lastInvokerThread)
   {
-    if (m_lastInvokerThread->Reuseable(script))
+    CLanguageInvokerThread::ReuseDecision reason;
+    const bool eligible = m_lastInvokerThread->Reuseable(script, &reason);
+#ifdef HAS_PYTHON
+    {
+      PYFlight::Scope flight(m_lastInvokerThread->GetId(), PYFlight::Phase::Execute);
+      PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, static_cast<uint64_t>(reason),
+                       "manager-invoker-check");
+    }
+#endif
+    if (eligible)
     {
       CLog::Log(LOGDEBUG, "{} - Reusing LanguageInvokerThread {} for script {}", __FUNCTION__,
                 m_lastInvokerThread->GetId(), script);

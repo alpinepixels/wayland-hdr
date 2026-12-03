@@ -24,7 +24,8 @@ enum class Event : uint16_t
   WrapperCreate, WrapperDestroy, WrapperClear, TypeCreate, TypeReuse,
   CallbackQueue, CallbackDispatch, CallbackCancel, NativeCreate, NativeDestroy,
   NativeAcquire, NativeRelease, ModuleInitBegin, ModuleInitEnd,
-  StopEscalate, StopAdmissionSettled, PreambleBegin, PreambleEnd
+  StopEscalate, StopAdmissionSettled, PreambleBegin, PreambleEnd,
+  GilBatch, GilCpuBatch, GilSlow
 };
 
 enum class Phase : uint64_t
