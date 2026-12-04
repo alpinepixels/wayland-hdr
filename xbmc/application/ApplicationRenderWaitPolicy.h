@@ -740,6 +740,29 @@ inline bool CanDeferPlayerCacheLevelAtSelectionWait(
          until <= *current.videoSelection && until <= now + std::chrono::milliseconds(32);
 }
 
+struct NativeSelectionWaitDeferrals
+{
+  bool queueTail{};
+  bool playerCacheLevel{};
+};
+
+//! Keep reason-specific deferral decisions at the same wait boundary.
+inline NativeSelectionWaitDeferrals DescribeNativeSelectionWaitDeferrals(
+    NativeOwnerWaitCause cause,
+    bool selectionWaitPolicy,
+    bool qualifiedQueueTail,
+    bool quietCacheGui,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point until) noexcept
+{
+  const bool queueTail = selectionWaitPolicy && qualifiedQueueTail;
+  // Routine cache percentages are GUI information, not queue admission.
+  // Keep the GUI generation outstanding and every other wake reason live.
+  return {queueTail, CanDeferPlayerCacheLevelAtSelectionWait(
+                         cause, selectionWaitPolicy && quietCacheGui, current, now, until)};
+}
+
 //! Scheduling bound only; does not grant rendering or presentation authority.
 inline float RetainedGuiFeedbackWaitBoundMs(float ordinaryBoundMs,
                                             float refreshHz,

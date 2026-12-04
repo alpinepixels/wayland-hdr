@@ -2106,18 +2106,20 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
           pass.ownerDeadline.has_value(), current.videoSelection.has_value(),
           static_cast<unsigned int>(waitCause));
     }
-    const bool deferQueueTail = deferReleaseQueueTail || presentationDeferrals.queueTail ||
-                                deferSelectionQueueTail;
     const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
-    const bool deferPlayerCacheLevel = KODI::APPLICATION::CanDeferPlayerCacheLevelAtSelectionWait(
-        waitCause, deferSelectionQueueTail && quietNativeMediaWait &&
-                       windowManager.GetActiveWindowOrDialog() == WINDOW_FULLSCREEN_VIDEO &&
-                       windowManager.HasStableVideoOsd(true) &&
-                       !GetComponent<CApplicationPlayer>()->IsCaching() &&
-                       !windowManager.HasPendingInvalidation() &&
-                       !windowManager.HasPendingGuiPublication() &&
-                       appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration,
+    const auto selectionDeferrals = KODI::APPLICATION::DescribeNativeSelectionWaitDeferrals(
+        waitCause, selectionQueueTailPolicy, deferSelectionQueueTail,
+        selectionQueueTailPolicy && quietNativeMediaWait &&
+            windowManager.GetActiveWindowOrDialog() == WINDOW_FULLSCREEN_VIDEO &&
+            windowManager.HasStableVideoOsd(true) &&
+            !GetComponent<CApplicationPlayer>()->IsCaching() &&
+            !windowManager.HasPendingInvalidation() &&
+            !windowManager.HasPendingGuiPublication() &&
+            appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration,
         current, now, until);
+    const bool deferQueueTail = deferReleaseQueueTail || presentationDeferrals.queueTail ||
+                                selectionDeferrals.queueTail;
+    const bool deferPlayerCacheLevel = selectionDeferrals.playerCacheLevel;
     const auto traceNativeWait = [&](auto bound, auto base,
                                      KODI::APPLICATION::NativeOwnerWaitCause cause,
                                      bool execution, uint64_t callbackIdentity) {

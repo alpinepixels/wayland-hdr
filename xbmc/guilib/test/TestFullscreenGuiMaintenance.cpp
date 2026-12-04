@@ -1068,6 +1068,31 @@ TEST(TestFullscreenGuiMaintenance, RoutineCacheLevelSharesBoundedExactSelectionO
                                                        now, now + 20ms));
 }
 
+TEST(TestFullscreenGuiMaintenance, RoutineCacheLevelDoesNotRequireQueueTailAuthority)
+{
+  using namespace KODI::APPLICATION;
+  using Cause = NativeOwnerWaitCause;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationDeadlines current;
+  current.videoSelection = now + 27ms;
+  const auto observe = [&](Cause cause, bool selection, bool tail, bool quiet,
+                           auto until) {
+    return DescribeNativeSelectionWaitDeferrals(cause, selection, tail, quiet, current, now, until);
+  };
+  const auto independent = observe(Cause::EXACT_DEADLINE, true, false, true, now + 27ms);
+  EXPECT_FALSE(independent.queueTail);
+  EXPECT_TRUE(independent.playerCacheLevel) << "CACHE_LEVEL_MUST_NOT_REQUIRE_QUEUE_TAIL_AUTHORITY";
+  const auto both = observe(Cause::EXACT_DEADLINE, true, true, true, now + 27ms);
+  EXPECT_TRUE(both.queueTail);
+  EXPECT_TRUE(both.playerCacheLevel);
+  EXPECT_FALSE(observe(Cause::EXACT_DEADLINE, false, false, true, now + 27ms).playerCacheLevel);
+  EXPECT_FALSE(observe(Cause::EXACT_DEADLINE, true, false, false, now + 27ms).playerCacheLevel);
+  EXPECT_FALSE(observe(Cause::RETRY_SELECTION, true, false, true, now + 1ms).playerCacheLevel);
+  EXPECT_FALSE(observe(Cause::EXACT_DEADLINE, true, false, true, now + 28ms).playerCacheLevel);
+  current.presentationRelease = now + 20ms;
+  EXPECT_FALSE(observe(Cause::EXACT_DEADLINE, true, false, true, now + 20ms).playerCacheLevel);
+}
+
 TEST(TestFullscreenGuiMaintenance, LateTailReobservesOnlyProvisionalCompatibilityFeedback)
 {
   using namespace KODI::APPLICATION;
