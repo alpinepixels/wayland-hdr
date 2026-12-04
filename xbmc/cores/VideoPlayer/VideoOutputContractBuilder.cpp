@@ -139,6 +139,7 @@ bool HasSameOutputAdapterEnvironment(const VideoOutputAdapterPreparation& left,
          left.metadata.nativeHlg == right.metadata.nativeHlg &&
          left.metadata.preparedResourceGeneration == right.metadata.preparedResourceGeneration &&
          left.metadata.kind == right.metadata.kind &&
+         left.metadata.retainedRuntimeMetadata == right.metadata.retainedRuntimeMetadata &&
          left.target.executionContextGeneration == right.target.executionContextGeneration &&
          left.target.encoding == right.target.encoding && left.target.range == right.target.range &&
          left.target.allocationWidth == right.target.allocationWidth &&
@@ -258,6 +259,12 @@ VideoOutputContractBuildResult BuildVideoOutputContracts(
        gamescopeSignal.staticMetadata.IsStructurallyValid());
 
   if (preparation.metadata.generation == 0 ||
+      (preparation.metadata.retainedRuntimeMetadata &&
+       (!preparation.metadata.retainedRuntimeMetadata->IsValid() ||
+        preparation.metadata.kind != OutputMetadataPreparationKind::PREPARED_RESOURCE ||
+        preparation.metadata.encoding != OutputSurfaceEncoding::PQ ||
+        policy.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+        policy.desiredOutput.encoding != OutputEncoding::PQ_BT2020)) ||
       (preparation.metadata.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
        preparation.metadata.preparedResourceGeneration == 0) ||
       (preparation.metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR &&

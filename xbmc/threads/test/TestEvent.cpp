@@ -2014,3 +2014,115 @@ TEST(TestApplicationWakeSignal, ReadOnlyGuardAcquisitionRetainsMutationAndConten
   reader.join();
   EXPECT_EQ(status, std::future_status::ready);
 }
+
+TEST(TestApplicationWakeSignal, ExactVideoAdmissionContinuationPreservesAllWakeAuthorities)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  // This earlier retirement is already serviced by its ordinary owner consumer.
+  signal.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  const auto retired = signal.Snapshot();
+  auto hints = CApplicationWakeSignal::NativeMediaWaitHints::FromServicedGenerations(retired, 0, 0);
+  signal.Notify(Reason::VIDEO_ADMISSION, 42);
+  const auto returned = signal.Snapshot();
+  const auto deadline = std::chrono::steady_clock::now();
+  ASSERT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, hints).notified);
+  const auto admission = signal.ObserveNativeMediaVideoAdmissionContinuation(pass, returned, hints);
+  ASSERT_TRUE(admission) << "EXACT_SERVICED_VIDEO_ADMISSION_MUST_SHARE_RELEASE_WAIT";
+  EXPECT_EQ(*admission, returned);
+  // Classification never consumes the wake. All three cursors must reach it.
+  for (auto missing : {0, 1, 2})
+  {
+    auto partial = hints;
+    partial.ReconcileVideoAdmission(missing == 0 ? retired : returned,
+                                    missing == 1 ? retired : returned,
+                                    missing == 2 ? retired : returned);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, partial).notified);
+  }
+  hints.ReconcileVideoAdmission(returned, returned, returned);
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, false, hints).notified);
+  signal.Notify(Reason::VIDEO_ADMISSION, 43);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, hints).notified);
+  EXPECT_FALSE(signal.ObserveNativeMediaVideoAdmissionContinuation(pass, signal.Snapshot(), hints));
+}
+
+TEST(TestApplicationWakeSignal, VideoAdmissionContinuationRejectsCompetingAndRepeatedWork)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::VIDEO_ADMISSION, Reason::GPU_COMPLETION, Reason::APP_INPUT,
+                            Reason::GUI_STATE, Reason::PRESENTATION_FEEDBACK, Reason::FRAME_CALLBACK,
+                            Reason::VIDEO_QUEUE_REPLENISHMENT, Reason::RENDER_MANAGER_RETIREMENT,
+                            Reason::RENDER_MANAGER_MAINTENANCE, Reason::OUTPUT_ENVIRONMENT,
+                            Reason::PLAYER_CACHE_LEVEL, Reason::UNSPECIFIED})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(Reason::VIDEO_ADMISSION, 42);
+    const auto returned = signal.Snapshot();
+    ASSERT_TRUE(signal.ObserveNativeMediaVideoAdmissionContinuation(pass, returned, {}));
+    signal.Notify(reason, 43);
+    EXPECT_FALSE(signal.ObserveNativeMediaVideoAdmissionContinuation(pass, returned, {}));
+    EXPECT_FALSE(signal.ObserveNativeMediaVideoAdmissionContinuation(pass, signal.Snapshot(), {}));
+  }
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::VIDEO_ADMISSION, 42);
+  signal.Close();
+  EXPECT_FALSE(signal.ObserveNativeMediaVideoAdmissionContinuation(pass, signal.Snapshot(), {}));
+}
+
+TEST(TestApplicationWakeSignal, InitialReleaseWaitReconcilesPreviouslyServicedAdmission)
+{
+  using Reason = ApplicationWakeReason;
+  using Hints = CApplicationWakeSignal::NativeMediaWaitHints;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::VIDEO_ADMISSION, 42);
+  const auto generation = signal.Snapshot();
+  const auto due = std::chrono::steady_clock::now();
+  CApplicationWakeSignal::Generation configuration{}, retirement{}, preparation{};
+  const auto makeHints = [&] {
+    return Hints::FromServicedGenerations(retirement, 0, preparation, false, configuration);
+  };
+  const auto notified = [&] {
+    return signal.WaitForNativeMediaUntil(pass, due, false, makeHints()).notified;
+  };
+  EXPECT_TRUE(notified());
+  ASSERT_TRUE(signal.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION),
+                                          configuration, [] {}));
+  EXPECT_TRUE(notified());
+  ASSERT_TRUE(signal.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
+                                              CApplicationWakeSignal::ReasonBit(Reason::RENDER_MANAGER_RETIREMENT),
+                                          retirement, [] {}));
+  EXPECT_TRUE(notified());
+  ASSERT_TRUE(signal.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
+                                              CApplicationWakeSignal::ReasonBit(Reason::VIDEO_QUEUE_REPLENISHMENT),
+                                          preparation, [] {}));
+  ASSERT_EQ(configuration, generation);
+  ASSERT_EQ(retirement, generation);
+  ASSERT_EQ(preparation, generation);
+  EXPECT_FALSE(notified()) << "INITIAL_RELEASE_WAIT_MUST_RECONCILE_SERVICED_ADMISSION";
+  signal.Notify(Reason::VIDEO_ADMISSION, 43);
+  EXPECT_TRUE(notified());
+}
+
+TEST(TestApplicationWakeSignal, InitialReleaseAdmissionKeepsIndependentReasonsActionable)
+{
+  using Reason = ApplicationWakeReason;
+  using Hints = CApplicationWakeSignal::NativeMediaWaitHints;
+  for (const auto reason : {Reason::APP_INPUT, Reason::GUI_STATE, Reason::GPU_COMPLETION,
+                            Reason::PRESENTATION_FEEDBACK, Reason::FRAME_CALLBACK,
+                            Reason::VIDEO_QUEUE_REPLENISHMENT, Reason::RENDER_MANAGER_RETIREMENT,
+                            Reason::RENDER_MANAGER_MAINTENANCE, Reason::PLAYER_CACHE_LEVEL,
+                            Reason::VIDEO_ADMISSION})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(Reason::VIDEO_ADMISSION, 42);
+    const auto generation = signal.Snapshot();
+    const auto hints = Hints::FromServicedGenerations(generation, 0, generation, false, generation);
+    signal.Notify(reason, 43);
+    EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(), false, hints).notified);
+  }
+}

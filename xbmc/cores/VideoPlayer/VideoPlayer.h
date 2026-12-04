@@ -411,6 +411,10 @@ public:
   void FrameMove() override;
   bool ProgressOwnerVideoSelection(const CRenderManager* manager,
                                    const KODI::VIDEO::VideoSelectionDeadline& observation) override;
+  bool ProgressOwnerVideoSelectionAt(
+      const CRenderManager* manager,
+      const KODI::VIDEO::VideoSelectionDeadline& observation,
+      std::chrono::steady_clock::time_point now) override;
   void ProgressOwnerVideoAdmission();
   bool ProgressOwnerReadyVideoSelection();
   void ProgressOwnerVideoConfiguration();

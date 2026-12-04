@@ -454,6 +454,84 @@ enum class NativeOwnerWaitCause : uint16_t
   NO_OBLIGATION = 16,
 };
 
+//! A continuation may reuse the original absolute release wait only while the
+//! same backend witness and independent obligations remain current.
+inline bool CanContinueOwnerReleaseAdmissionWait(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point until,
+    uint64_t originalIdentity,
+    uint64_t currentIdentity,
+    bool quietGui,
+    bool competingWork) noexcept
+{
+  return quietGui && !competingWork && originalIdentity != 0 &&
+         originalIdentity == currentIdentity && pass.idlePresentPass &&
+         pass.idleAwaitingRelease && !pass.ownerExecutionBlocked && !pass.ownerReobserve &&
+         !pass.frameCallbackPending && !pass.postPresentationCallback &&
+         !pass.pendingFrameCallbackIdentity && !pass.idleAwaitingOutput &&
+         !pass.idleAwaitingAdmission && !pass.idleAwaitingVideoAdmission &&
+         !pass.idleAwaitingVideoSelection && !pass.idleAwaitingFeedback &&
+         !current.videoSelection && current.presentationRelease &&
+         current.presentationRelease == pass.ownerDeadline &&
+         until == *current.presentationRelease && now < until;
+}
+
+//! Service one exact admission using the ordinary owner consumers. Revalidate
+//! after each authority boundary; a failure retains all independently actionable
+//! reasons and returns to ordinary dispatch. Cursors are the actual consumers',
+//! not a replacement global wait snapshot.
+template<typename Revalidate, typename Retire, typename Configure, typename Prepare>
+inline std::optional<CApplicationWakeSignal::NativeMediaWaitHints>
+ServiceOwnerReleaseVideoAdmission(
+    const CApplicationWakeSignal& work,
+    CApplicationWakeSignal::Generation observed,
+    CApplicationWakeSignal::Generation returned,
+    CApplicationWakeSignal::NativeMediaWaitHints hints,
+    CApplicationWakeSignal::Generation& configuration,
+    const CApplicationWakeSignal::Generation& retirement,
+    const CApplicationWakeSignal::Generation& preparation,
+    Revalidate&& revalidate,
+    Retire&& retire,
+    Configure&& configure,
+    Prepare&& prepare,
+    const char*& result)
+{
+  const auto admission = work.ObserveNativeMediaVideoAdmissionContinuation(observed, returned, hints);
+  if (!admission || *admission <= configuration || !revalidate())
+  {
+    result = "release_before_service";
+    return std::nullopt;
+  }
+  retire();
+  // The sole-wake probe already accounted for any earlier serviced retirement
+  // hint. Check that no newer notification races this exact dispatch. The wait
+  // itself continues to use the original pass generation, not admission - 1.
+  if (!revalidate() || !work.DispatchExactReasonSince(
+          ApplicationWakeReason::VIDEO_ADMISSION, configuration, configure,
+          CApplicationWakeSignal::ExactDispatchBoundary{*admission, *admission - 1}))
+  {
+    result = "admission_dispatch";
+    return std::nullopt;
+  }
+  if (!revalidate())
+  {
+    result = "release_after_configuration";
+    return std::nullopt;
+  }
+  const bool published = prepare();
+  hints.ReconcileVideoAdmission(configuration, retirement, preparation);
+  if (published || hints.admission != *admission || !revalidate() ||
+      work.ObserveNativeMediaVideoAdmissionContinuation(observed, returned, hints) != admission)
+  {
+    result = "release_after_service";
+    return std::nullopt;
+  }
+  result = "qualified";
+  return hints;
+}
+
 //! Native owner waits use the current absolute obligation. An expired or replaced
 //! independently admitted deadline returns to dispatch, never to legacy pacing.
 inline std::optional<std::chrono::steady_clock::time_point> NativeOwnerWaitDeadline(

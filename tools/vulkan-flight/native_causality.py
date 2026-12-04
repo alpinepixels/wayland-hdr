@@ -92,9 +92,11 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                 row["native_media_hints"] = ({"retirement": f[8], "replenishment": f[9]}
                                              if f[7] else None)
                 row["deferred_callback_identity"] = f[10]
-                row["callback_feedback_identity"] = 0 if f[5] & 4 else f[11]
+                row["callback_feedback_identity"] = 0 if f[5] & (4 | 8) else f[11]
                 if f[5] & 4:
                     row["feedback_continuation_generation"] = f[11]
+                elif f[5] & 8:
+                    row["video_admission_continuation_generation"] = f[11]
             elif op == 4:
                 row.update(after=f[7], end_ns=f[8], notified=bool(f[9]), closed=bool(f[10]))
                 # A nonzero appended result distinguishes prospective admission
@@ -322,6 +324,24 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                     and dispatches[d].get("returned_ns", row["start_ns"] + 1) <= row["start_ns"]
                     for d in feedback_issue["dispatches"]) else None)
         row["reconciled_feedback_generation"] = feedback_dispatch
+        # Only the carried admission with all three ordinary consumers returned
+        # is reconciled. A later admission or an incomplete dispatch stays eligible.
+        admission_cursor = row.get("video_admission_continuation_generation", 0)
+        admission_issue = issues.get((row["signal"], admission_cursor))
+        admission_dispatch = None
+        if (admission_issue and admission_issue["reason"] == 10
+                and admission_cursor in row["candidate_generations"]
+                and len(row["candidate_generations"]) == row["after"] - row["before"]):
+            masks = {dispatches[d]["mask"] for d in admission_issue["dispatches"]
+                     if dispatches[d]["iteration"] == row["iteration"]
+                     and dispatches[d]["through"] == admission_cursor
+                     and dispatches[d].get("returned_ns", row["start_ns"] + 1) <= row["start_ns"]}
+            # configuration: admission only; preparation: admission and replenishment;
+            # retirement: the existing multi-reason mask includes renderer retirement.
+            if ((1 << 10) in masks and ((1 << 10) | (1 << 11)) in masks
+                    and any(mask & (1 << 16) for mask in masks)):
+                admission_dispatch = admission_cursor
+        row["reconciled_video_admission_generation"] = admission_dispatch
         def eligible(g):
             reason = issues[row["signal"], g]["reason"]
             if reason == 11:
@@ -334,6 +354,8 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
                 return g != deferred_callback
             if reason == 9:
                 return g != feedback_dispatch
+            if reason == 10:
+                return g != admission_dispatch
             return True
         row["wake_eligible_generations"] = [g for g in row["candidate_generations"] if eligible(g)]
         row["wake_eligible_reasons"] = sorted({issues[row["signal"], g]["reason"]

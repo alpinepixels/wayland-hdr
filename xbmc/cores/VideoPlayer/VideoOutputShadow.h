@@ -117,6 +117,12 @@ struct CurrentOutputAuthorizationCommand
            policy.settingsGeneration == authorization.settingsGeneration &&
            mailboxGeneration != 0 && qualificationGeneration != 0 &&
            !runtimeOutputCandidateScope && !runtimeOutputContracts &&
+           (!preparation || !preparation->metadata.retainedRuntimeMetadata ||
+            (preparation->metadata.retainedRuntimeMetadata->IsValid() &&
+             authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
+             !candidatePreparationScope && !candidateFrameAuthorization &&
+             policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+             policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020)) &&
            (!candidatePreparationScope ||
             (candidatePreparationScope->IsValid() && authorization.targetUse &&
              authorization.targetUse->targetGeneration ==
@@ -198,6 +204,8 @@ struct CurrentOutputAuthorizationCommand
          left.policy.safeFallbackExecution == right.policy.safeFallbackExecution &&
          left.candidatePreparationScope == right.candidatePreparationScope &&
          left.runtimeOutputCandidateScope == right.runtimeOutputCandidateScope &&
+         (left.preparation ? left.preparation->metadata.retainedRuntimeMetadata : std::nullopt) ==
+             (right.preparation ? right.preparation->metadata.retainedRuntimeMetadata : std::nullopt) &&
          left.runtimeOutputContracts.has_value() == right.runtimeOutputContracts.has_value() &&
          (!left.runtimeOutputContracts ||
           HasSameVideoOutputContracts(*left.runtimeOutputContracts,
@@ -935,6 +943,13 @@ public:
       const OutputCoordinatorActivationReservation& reservation,
       OutputOwnerInstanceIdentity ownerIdentity,
       OutputSurfaceEncoding expectedEncoding = OutputSurfaceEncoding::PQ) noexcept;
+  // Observe retained runtime metadata only for an exact recovered frame on the
+  // committed target. Caller has validated the current work ticket and PTA lease.
+  [[nodiscard]] std::optional<OutputImageDescriptionPreparationPublication>
+  ObserveRetainedPqTimelineMetadata(
+      const CurrentOutputAuthorizationCommand& command,
+      const VideoPresentationWorkTicket& ticket,
+      const PresentationTargetUseCorrelation& exactActiveTarget) const;
   //! Whether the exact current physical output already owns the requested description.
   [[nodiscard]] bool HasActiveRuntimeMetadataFor(
       const CurrentOutputAuthorizationCommand& command,
@@ -1035,6 +1050,8 @@ private:
   [[nodiscard]] bool RequiresGuiCompositeOwnerReplacement(
       const VideoOutputContractChangePlan& changes,
       const PendingOutputRecord& pending) const noexcept;
+  [[nodiscard]] bool RetainedRuntimeMetadataMatchesActive(
+      const OutputImageDescriptionPreparation& requested) const noexcept;
   [[nodiscard]] bool MetadataPhysicalPreparationMatchesActive(
       const OutputImageDescriptionPreparation& requested) const noexcept;
   void MarkCorrelationBindingsRetiring(OutputTransitionCorrelation correlation) noexcept;

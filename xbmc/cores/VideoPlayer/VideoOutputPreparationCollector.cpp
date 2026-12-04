@@ -99,7 +99,8 @@ bool SamePublication(const OutputImageDescriptionPreparationPublication& left,
 {
   return SameMetadataSemantics(left, right) &&
          left.preparedResourceGeneration == right.preparedResourceGeneration &&
-         left.kind == right.kind;
+         left.kind == right.kind &&
+         left.retainedRuntimeMetadata == right.retainedRuntimeMetadata;
 }
 
 bool SamePublication(const VideoRenderTargetPreparationPublication& left,
@@ -140,6 +141,12 @@ bool IsValid(const OutputImageDescriptionPreparationPublication& value)
                       IsValidEnum(value.staticMetadata) && IsValidEnum(value.nativeHlg) &&
                       IsValidEnum(value.kind);
   if (!common)
+    return false;
+  if (value.retainedRuntimeMetadata &&
+      (!value.retainedRuntimeMetadata->IsValid() ||
+       value.kind != OutputMetadataPreparationKind::PREPARED_RESOURCE ||
+       value.availability != OutputPreparationAvailability::AVAILABLE ||
+       value.encoding != OutputSurfaceEncoding::PQ || value.preparedResourceGeneration == 0))
     return false;
   if (value.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE)
     return value.availability != OutputPreparationAvailability::AVAILABLE ||
@@ -402,7 +409,8 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
       m_metadata->publication.staticMetadata,
       m_metadata->publication.nativeHlg,
       m_metadata->publication.preparedResourceGeneration,
-      m_metadata->publication.kind};
+      m_metadata->publication.kind,
+      m_metadata->publication.retainedRuntimeMetadata};
   result.preparation.target = {m_target->semanticGeneration,
                                target.executionContextGeneration,
                                target.encoding,
@@ -510,7 +518,40 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishImage
     const OutputImageDescriptionPreparationPublication& publication)
 {
   std::scoped_lock lock(m_mutex);
+  if (publication.retainedRuntimeMetadata)
+    return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
   return m_collector.PublishImageDescription(publication);
+}
+
+bool VideoOutputPreparationAuthority::PublishRetainedRuntimeMetadata(
+    OutputImageDescriptionPreparationPublication publication,
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputPolicyContract& policy,
+    uint64_t executionContextGeneration,
+    const VideoOutputContracts& committed)
+{
+  std::scoped_lock lock(m_mutex);
+  if (!publication.retainedRuntimeMetadata ||
+      (static_cast<uint8_t>(m_collector.StoredComponentMask()) &
+       static_cast<uint8_t>(OutputPreparationComponentMask::OUTPUT_METADATA)))
+    return false;
+
+  // A timeline reset starts an empty collector. This is the first logical
+  // publication in that lifetime; the physical resource generation is unchanged.
+  publication.publicationGeneration = 1;
+  auto recovered = m_collector;
+  if (recovered.PublishImageDescription(publication).status !=
+      OutputPreparationPublicationStatus::PUBLISHED)
+    return false;
+  const auto preparation = recovered.Prepare(authorization, policy.desiredOutput,
+                                             executionContextGeneration, policy.outputEnvironment);
+  if (!preparation.IsValid())
+    return false;
+  const auto built = BuildVideoOutputContracts(policy, preparation.preparation);
+  if (!built.IsValid() || !HasSameVideoOutputContracts(built.contracts, committed))
+    return false;
+  m_collector = std::move(recovered);
+  return true;
 }
 
 OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishRenderTarget(
@@ -746,7 +787,8 @@ VideoOutputPreparationAuthority::PublishCandidateImageDescription(
   const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
                                                        scope.desiredOutputState.mode,
                                                        scope.gamescopeWsiHdr10.has_value());
-  if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
+  if (publication.retainedRuntimeMetadata ||
+      (publication.availability == OutputPreparationAvailability::AVAILABLE &&
       (!contract || publication.kind != contract->metadataKind ||
        publication.preparedResourceGeneration != scope.imageDescriptionResourceGeneration ||
        publication.encoding != contract->surfaceEncoding ||
@@ -756,7 +798,7 @@ VideoOutputPreparationAuthority::PublishCandidateImageDescription(
         (publication.staticMetadata != OutputPreparationSupport::UNSUPPORTED ||
          publication.nativeHlg != OutputPreparationSupport::UNSUPPORTED)) ||
        publication.nativeHlg != OutputPreparationSupport::UNSUPPORTED ||
-       publication.range != scope.presentationIdentity.output.range))
+       publication.range != scope.presentationIdentity.output.range)))
     return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
   return m_candidate->collector.PublishImageDescription(publication);
 }

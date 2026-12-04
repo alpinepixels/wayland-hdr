@@ -1736,7 +1736,8 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         KODI::UTILS::FlightRecorderIsEnabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     const uint64_t waitDeferrals = static_cast<uint64_t>(deferQueueTail) |
         (static_cast<uint64_t>(reconciled && reconciled->deferPlayerCacheLevel) << 1) |
-        (static_cast<uint64_t>(reconciled && reconciled->feedback != 0) << 2);
+        (static_cast<uint64_t>(reconciled && reconciled->feedback != 0) << 2) |
+        (static_cast<uint64_t>(reconciled && reconciled->admission != 0) << 3);
     if (waitStartNs != 0)
       KODI::UTILS::RecordFlightEvent(
           KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::SPAN_BEGIN, 0,
@@ -1755,6 +1756,8 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
            reconciled ? reconciled->retirement : 0,
            reconciled ? reconciled->replenishment : 0,
            carriedCallbackIdentity ? carriedCallbackIdentity : presentationDeferrals.frameCallbackIdentity,
+           // Admission continuation is exclusive of callback/feedback continuation.
+           reconciled && reconciled->admission ? reconciled->admission :
            reconciled && reconciled->feedback ? reconciled->feedback
                                              : presentationDeferrals.feedbackIdentity});
     // Admission records a prospective continuation only. The callback must first
@@ -2142,19 +2145,146 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     if (until > now)
     {
       const float boundMs = std::chrono::duration<float, std::milli>(until - now).count();
+      const bool exactReleaseWait =
+          !deferQueueTail && !deferPlayerCacheLevel && !exactExecution &&
+          !displayAdaptationPollDeadline &&
+          waitCause == KODI::APPLICATION::NativeOwnerWaitCause::EXACT_DEADLINE &&
+          pass.idleAwaitingRelease && current.presentationRelease == until;
       const auto reconciled = GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution()
                                   ? std::optional{CApplicationWakeSignal::NativeMediaWaitHints::
                                                       FromServicedGenerations(
                                                           m_lastOwnerRendererRetirementNotification,
                                                           m_lastOwnerVideoReplenishmentNotification,
                                                           m_lastOwnerVideoPreparationNotification,
-                                                          deferPlayerCacheLevel)}
+                                                          deferPlayerCacheLevel,
+                                                          exactReleaseWait &&
+                                                                  m_lastOwnerVideoAdmissionNotification > wakeGeneration &&
+                                                                  m_lastOwnerRendererRetirementNotification > wakeGeneration &&
+                                                                  m_lastOwnerVideoPreparationNotification > wakeGeneration
+                                                              ? m_lastOwnerVideoAdmissionNotification : 0)}
                                   : std::nullopt;
+      // Observe the already armed pending PQ release, never a new presentation permit.
+      const char* releaseWaitBlocker = "wait_scope";
+      const uint64_t releaseWaitIdentity =
+          reconciled && exactReleaseWait
+              ? currentWinSystem->ObserveOwnerPendingReleaseWaitIdentity(&releaseWaitBlocker)
+              : 0;
       bool callbackDeferred = false;
       const auto result = waitForWork(wakeGeneration, until, boundMs, deferQueueTail, exactExecution,
                                       reconciled, reconciled ? presentationDeferrals
                                                              : OwnerPresentationWaitDeferrals{},
                                       &callbackDeferred);
+      // A sole admission wake is real work. Service its existing consumers now,
+      // not at the release deadline, and resume only the unchanged exact wait.
+      // This is one bounded continuation, never another scheduler or retry loop.
+      const auto continueReleaseAdmission = [&]() {
+        using KODI::APPLICATION::OwnerNativeWork;
+        if (!reconciled || callbackDeferred || !result.notified || result.closedAtReturn || m_bStop)
+          return false;
+        auto& work = appWakePort->WorkAvailable();
+        if (!releaseWaitIdentity || std::chrono::steady_clock::now() >= until)
+        {
+          if (exactReleaseWait && KODI::UTILS::CAUSAL::Enabled())
+          {
+            const auto admission = work.ObserveExactReason(ApplicationWakeReason::VIDEO_ADMISSION).generation;
+            if (admission > wakeGeneration && admission <= result.generationAtReturn)
+              KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                  "VULKAN-FRAME-DISPATCH OWNER_RELEASE_ADMISSION_ELIGIBILITY iteration={} generation={} blocker={}",
+                  appIteration, admission, releaseWaitIdentity ? "deadline_due" : releaseWaitBlocker);
+          }
+          return false;
+        }
+        const auto admission = work.ObserveNativeMediaVideoAdmissionContinuation(
+            wakeGeneration, result.generationAtReturn, *reconciled);
+        if (!admission || *admission <= m_lastOwnerVideoAdmissionNotification)
+        {
+          if (KODI::UTILS::CAUSAL::Enabled())
+          {
+            const auto generation = work.ObserveExactReason(ApplicationWakeReason::VIDEO_ADMISSION).generation;
+            if (generation > wakeGeneration && generation <= result.generationAtReturn)
+              KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                  "VULKAN-FRAME-DISPATCH OWNER_RELEASE_ADMISSION_ELIGIBILITY iteration={} generation={} blocker={}",
+                  appIteration, generation, admission ? "configuration_already_serviced" : "wake_authority");
+          }
+          return false;
+        }
+        const auto continuationStart = std::chrono::steady_clock::now();
+        const auto continuationCpu = KODI::UTILS::CAUSAL::Enabled() ? KODI::UTILS::CAUSAL::CpuNs() : 0;
+        const auto trace = [&](const char* reason) {
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "VULKAN-FRAME-DISPATCH OWNER_RELEASE_ADMISSION_CONTINUATION iteration={} generation={} witness={} result={} elapsedNs={} cpuNs={}",
+              appIteration, *admission, releaseWaitIdentity, reason,
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - continuationStart).count(),
+              continuationCpu ? KODI::UTILS::CAUSAL::CpuNs() - continuationCpu : 0);
+        };
+        const auto appPlayer = GetComponent<CApplicationPlayer>();
+        const auto quietScope = [&]() {
+          guiActiveObservation.reset();
+          return !m_bStop && !work.IsClosed() &&
+                 GetComponent<CApplicationPowerHandling>()->GetRenderGUI() &&
+                 !appPlayer->GetSubtitleVisible() && CanMaintainFullscreenGuiProcessing(*appPlayer) &&
+                 hasQuietNativeMediaGui() &&
+                 !CServiceBroker::GetDataCacheCore().HasPendingAVInfoChanges() &&
+                 !CScriptInvocationManager::GetInstance().HasPendingOwnerWork() &&
+                 !(eventServer && eventServer->Running() && eventServer->HasPendingInput());
+        };
+        const auto sameRelease = [&]() {
+          const auto latest = currentWinSystem->GetOwnerPresentationDeadlines();
+          const auto identity = currentWinSystem->ObserveOwnerPendingReleaseWaitIdentity();
+          return KODI::APPLICATION::CanContinueOwnerReleaseAdmissionWait(
+              pass, latest, std::chrono::steady_clock::now(), until, releaseWaitIdentity,
+              identity, quietScope(), work.Snapshot() != result.generationAtReturn);
+        };
+        if (!quietScope() || work.ObserveNativeMediaVideoAdmissionContinuation(
+                                 wakeGeneration, result.generationAtReturn, *reconciled) != admission)
+        {
+          trace("competing_work_or_gui");
+          return false;
+        }
+        // The decoder may have published routine PQ preparation or content while
+        // the owner slept. Reuse the normal publication reconciler before testing
+        // the original release certificate; changed requests remain fail-closed.
+        currentWinSystem->ReconcileOwnerPresentationPublications();
+        const char* serviceResult = "unqualified";
+        const auto resumed = KODI::APPLICATION::ServiceOwnerReleaseVideoAdmission(
+            work, wakeGeneration, result.generationAtReturn, *reconciled,
+            m_lastOwnerVideoAdmissionNotification, m_lastOwnerRendererRetirementNotification,
+            m_lastOwnerVideoPreparationNotification, sameRelease,
+            [&] { static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::RENDERER_RETIREMENT)); },
+            [&] { appPlayer->ProgressOwnerVideoConfiguration(); },
+            [&] {
+              bool published = false;
+              static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::VIDEO_PREPARATION, &published));
+              return published;
+            }, serviceResult);
+        if (!resumed)
+        {
+          trace(serviceResult);
+          return false;
+        }
+        // Retain the already armed GPU-release obligation and original deadline.
+        // No fresh global snapshot, no additional selection or observer arming.
+        const auto resumedAt = std::chrono::steady_clock::now();
+        if (resumedAt >= until)
+        {
+          trace("deadline_due");
+          return false;
+        }
+        trace("qualified");
+        traceNativeWait(until, *deadline, waitCause, exactExecution, 0);
+        static_cast<void>(waitForWork(
+            wakeGeneration, until,
+            std::chrono::duration<float, std::milli>(until - resumedAt).count(),
+            false, exactExecution, *resumed));
+        return true;
+      };
+      if (continueReleaseAdmission())
+      {
+        if (!m_bStop && std::chrono::steady_clock::now() - now > 17ms)
+          CTimeUtils::UpdateFrameTime(false);
+        return;
+      }
       // A queued preparation completion may be the sole reason interrupting a
       // compatibility output wait. Reuse the ordinary GPU consumer now; only
       // its settled exact transaction and a still-live ordinary feedback
@@ -2780,7 +2910,7 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
           if (ownerGuiConsidered)
             compatibilityWork = videoWait.compatibilityWork;
           const auto now = std::chrono::steady_clock::now();
-          const bool currentWork = !m_bStop && !work.IsClosed() && observed == work.Snapshot();
+          bool currentWork = !m_bStop && !work.IsClosed() && observed == work.Snapshot();
           // An independent producer must have considered the GUI scope before
           // a settled video tuple can replace the compatibility collector.
           auto qualifiedWait = videoWait;
@@ -2793,6 +2923,24 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
               qualifiedWait.retry != OwnerVideoRetry::NONE ||
               qualifiedWait.deadlines.videoSelection || qualifiedWait.deadlines.presentationRelease;
           ownerPass = KODI::APPLICATION::DescribeOwnerVideoWait(qualifiedWait, now, currentWork);
+          // A live physical receipt does not prevent preparation of the exact
+          // queued producer. Only the positively admitted preparation transaction
+          // can replace compatibility; retain the existing output wait and its
+          // ordinary GPU observer/feedback continuation.
+          if (!ownerPass && currentWork && ownerGuiConsidered &&
+              compatibilityWork == OwnerCompatibilityWork::FRAME_GRAPH &&
+              winSystem->ProgressOwnerQueuedPreparationForFeedbackWait())
+          {
+            const auto currentDeadlines = winSystem->GetOwnerPresentationDeadlines();
+            if (!m_bStop && !work.IsClosed() && observed == work.Snapshot() &&
+                !currentDeadlines.presentationRelease && !currentDeadlines.videoSelection)
+            {
+              OwnerPresentationReadiness readiness;
+              readiness.steadyStateIdle = true;
+              ownerPass = KODI::APPLICATION::DescribeOwnerRenderPass(readiness);
+            }
+          }
+          currentWork = !m_bStop && !work.IsClosed() && observed == work.Snapshot();
           const auto outstanding = winSystem->GetOwnerPresentationDeadlines();
           if (!ownerPass && currentWork && !outstanding.presentationRelease &&
               !outstanding.videoSelection && winSystem->ObserveOwnerFrameExecutionBlocked())

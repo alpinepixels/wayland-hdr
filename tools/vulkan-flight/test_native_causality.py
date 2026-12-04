@@ -170,6 +170,24 @@ class NativeCausalityTest(unittest.TestCase):
             self.assertEqual(w["wake_eligible_generations"], [3] if completed else [2,3])
             self.assertEqual(w["callback_feedback_identity"], 0)
 
+    def test_video_admission_continuation_requires_three_consumers_and_keeps_later_wake(self):
+        admission = event(11,40,12,[0,1,6,11,2],10)
+        masks = [1 << 10, (1 << 10) | (1 << 11), (1 << 10) | (1 << 16)]
+        for missing in (None, 0, 1, 2):
+            dispatched = []
+            for i, mask in enumerate(masks):
+                dispatched.append(event(12+i*2,83,1,[1,2,0,1,mask,55+i]))
+                if i != missing:
+                    dispatched.append(event(13+i*2,83,4,[1,2,0,1,mask,55+i]))
+            wait = event(20,97,1,[1,2,0,20,30,8,0,1,0,0,0,1])
+            later = event(21,40,12,[1,2,7,21,2],10)
+            end = event(22,97,4,[1,2,0,20,30,8,0,2,22,1,0,1])
+            w = report(admission, *dispatched, wait, later, end)["absolute_waits"][0]
+            self.assertEqual(w["candidate_generations"], [1,2])
+            self.assertEqual(w["reconciled_video_admission_generation"], 1 if missing is None else None)
+            self.assertEqual(w["wake_eligible_generations"], [2] if missing is None else [1,2])
+            self.assertEqual(w["callback_feedback_identity"], 0)
+
     def test_exact_callback_wait_does_not_exclude_foreign_repeated_or_incomplete_evidence(self):
         arm = event(10,97,1,[1,2,0,10,30,0,0,1,0,0,47,90])
         for notifications, after in (([event(11,40,12,[0,1,48,11,2],5)],1),

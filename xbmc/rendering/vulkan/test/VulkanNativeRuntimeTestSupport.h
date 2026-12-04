@@ -542,6 +542,23 @@ public:
     return manager.m_lastRenderPts;
   }
 
+  static double CurrentUnadjustedRenderPts(CRenderManager& manager)
+  {
+    auto* const winSystem = CServiceBroker::GetWinSystem();
+    if (!winSystem)
+      return DVD_NOPTS_VALUE;
+    const auto clock = manager.m_dvdClock.GetTimingSnapshot();
+    const auto timing = winSystem->GetFrameSelectionTiming();
+    const double displayLatency = static_cast<double>(manager.m_latencyTweak) +
+                                  static_cast<double>(
+                                      winSystem->GetGfxContext().GetDisplayLatency()) -
+                                  static_cast<double>(manager.m_videoDelay) -
+                                  static_cast<double>(timing.adjustmentMs);
+    const bool pauseFreezesPresentationTime =
+        clock.paused && !(manager.m_pRenderer && manager.m_pRenderer->VideoBypassesFramebuffer());
+    return clock.mediaTime + (pauseFreezesPresentationTime ? 0.0 : DVD_MSEC_TO_TIME(displayLatency));
+  }
+
   static std::string SlotOwnershipSnapshot(CRenderManager& manager)
   {
     std::lock_guard lock(manager.m_presentlock);
@@ -1153,6 +1170,39 @@ protected:
   void UpdateGuiRender(bool) override {}
   void UpdateVideoRender(bool) override {}
   CVideoSettings GetVideoSettings() const override { return {}; }
+};
+
+class CTestRenderManagerOwnerLoop final : public IRenderLoop
+{
+public:
+  CTestRenderManagerOwnerLoop(CWinSystemBase& system, CRenderManager& manager)
+    : m_system{system}, m_manager{manager}
+  {
+    m_system.RegisterRenderLoop(this);
+  }
+
+  ~CTestRenderManagerOwnerLoop() override { m_system.UnregisterRenderLoop(this); }
+
+  void FrameMove() override { m_manager.FrameMove(); }
+
+  bool ProgressOwnerVideoSelection(
+      const CRenderManager* manager,
+      const KODI::VIDEO::VideoSelectionDeadline& observation) override
+  {
+    return manager == &m_manager && m_manager.ProgressOwnerVideoSelection(observation);
+  }
+
+  bool ProgressOwnerVideoSelectionAt(
+      const CRenderManager* manager,
+      const KODI::VIDEO::VideoSelectionDeadline& observation,
+      std::chrono::steady_clock::time_point now) override
+  {
+    return manager == &m_manager && m_manager.ProgressOwnerVideoSelectionAt(observation, now);
+  }
+
+private:
+  CWinSystemBase& m_system;
+  CRenderManager& m_manager;
 };
 
 class CTestVulkanNativeRenderManagerCleanup final

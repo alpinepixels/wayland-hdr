@@ -393,6 +393,7 @@ bool HasSameOutputAdapterPreparation(
          left.metadata.preparedResourceGeneration ==
              right.metadata.preparedResourceGeneration &&
          left.metadata.kind == right.metadata.kind &&
+         left.metadata.retainedRuntimeMetadata == right.metadata.retainedRuntimeMetadata &&
          left.target.generation == right.target.generation &&
          left.target.executionContextGeneration == right.target.executionContextGeneration &&
          left.target.encoding == right.target.encoding && left.target.range == right.target.range &&
@@ -432,6 +433,7 @@ bool HasSameNonGuiOutputAdapterPreparation(
          left.metadata.preparedResourceGeneration ==
              right.metadata.preparedResourceGeneration &&
          left.metadata.kind == right.metadata.kind &&
+         left.metadata.retainedRuntimeMetadata == right.metadata.retainedRuntimeMetadata &&
          left.target.executionContextGeneration == right.target.executionContextGeneration &&
          left.target.encoding == right.target.encoding && left.target.range == right.target.range &&
          left.target.allocationWidth == right.target.allocationWidth &&
@@ -5560,6 +5562,41 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       }
     }
 
+    // A seek revokes the collector, not the exact committed PQ description. Seed
+    // the new collector only after its independently collected S/T/G can rebuild
+    // the same complete output contract. The earlier ticket checks established
+    // CURRENT ownership; re-observe the physical target before borrowing I.
+    if (renderedFrame.workTicket && winSystem && !m_outputAdapterPreparation &&
+        current->policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+        guiSnapshot.IsValid() && guiSnapshot.facts.preparedResourceGeneration ==
+                                     renderedFrame.workTicket->runtimeGeneration)
+    {
+      const auto physical = winSystem->GetPresentationTargetAuthority().Snapshot();
+      if (physical.active && physical.active->AdmitsNewUse() && !physical.preparing)
+      {
+        const PresentationTargetUseCorrelation target{physical.active->generation,
+                                                      physical.active->identity};
+        std::unique_lock shadowLock(m_outputShadowMutex);
+        const auto metadata = m_outputShadowObserver.ObserveRetainedPqTimelineMetadata(
+            *current, *renderedFrame.workTicket, target);
+        const auto* active = m_outputShadowObserver.Coordinator().GetDrawableActive();
+        if (metadata && active && m_outputPreparationAuthority.PublishRetainedRuntimeMetadata(
+                *metadata, current->authorization, current->policy,
+                renderedFrame.workTicket->executionContextGeneration, active->contracts))
+        {
+          // A late ordinary READY callback must not replace the exact retained resource.
+          m_lastOutputImageDescriptionPreparationCommand.reset();
+          CLog::Log(LOGDEBUG,
+                    "OUTPUT-PQ-TIMELINE-METADATA state=RETAINED owner={} token={} source={}:{}:{}",
+                    metadata->retainedRuntimeMetadata->owner.value,
+                    metadata->retainedRuntimeMetadata->token.generation,
+                    renderedFrame.identity.epoch, renderedFrame.identity.sequence,
+                    renderedFrame.identity.timelineGeneration);
+          anyAccepted = true;
+        }
+      }
+    }
+
     if (anyAccepted)
       revocation = TryPromoteOutputAdapterPreparationLocked("POST_RENDER_PRODUCER_BATCH");
 
@@ -8007,7 +8044,14 @@ bool CRenderManager::HasActionableResolutionUpdate() const
 bool CRenderManager::ProgressOwnerVideoSelection(
     const KODI::VIDEO::VideoSelectionDeadline& observed)
 {
-  if (std::chrono::steady_clock::now() < observed.deadline)
+  return ProgressOwnerVideoSelectionAt(observed, std::chrono::steady_clock::now());
+}
+
+bool CRenderManager::ProgressOwnerVideoSelectionAt(
+    const KODI::VIDEO::VideoSelectionDeadline& observed,
+    std::chrono::steady_clock::time_point now)
+{
+  if (now < observed.deadline)
     return false;
 
   const auto* const backend = CServiceBroker::GetWinSystem();
@@ -8322,6 +8366,14 @@ bool CRenderManager::IsConfigured() const
     return true;
   else
     return false;
+}
+
+bool CRenderManager::CanShareOwnerVideoAdmissionWait() const
+{
+  std::unique_lock stateLock(m_statelock);
+  return m_renderState == STATE_CONFIGURED && m_pRenderer && !m_terminalShutdownPending &&
+         !m_bTriggerUpdateResolution && !m_hasCaptures.load(std::memory_order_acquire) &&
+         !m_processingReexecutionRequested.load(std::memory_order_acquire);
 }
 
 void CRenderManager::ShowVideo(bool enable)
@@ -11421,7 +11473,8 @@ CRenderManager::PublishOutputAdapterPreparationLocked(
         old.metadata.nativeHlg != next.metadata.nativeHlg || old.metadata.kind != next.metadata.kind;
     const bool metadataResourceChanged =
         old.metadata.generation != next.metadata.generation ||
-        old.metadata.preparedResourceGeneration != next.metadata.preparedResourceGeneration;
+        old.metadata.preparedResourceGeneration != next.metadata.preparedResourceGeneration ||
+        old.metadata.retainedRuntimeMetadata != next.metadata.retainedRuntimeMetadata;
     const bool targetChanged = old.target.generation != next.target.generation ||
                                old.target.executionContextGeneration !=
                                    next.target.executionContextGeneration ||
@@ -11764,6 +11817,25 @@ CRenderManager::BuildOutputImageDescriptionPreparationCommandLocked(const char* 
     std::unique_lock shadowLock(m_outputShadowMutex);
     if (m_outputShadowObserver.HasActiveRuntimeMetadataFor(*exactOutputCommand, *parameters))
       return std::nullopt;
+    if (m_outputAdapterPreparation && m_outputAdapterPreparation->metadata.retainedRuntimeMetadata &&
+        currentFrame.workTicket && !currentFrame.workTicketRevoked &&
+        IsVideoPresentationWorkAuthorityCurrentLocked(*currentFrame.workTicket))
+    {
+      const auto physical = m_presentationTargetAuthority.Snapshot();
+      if (physical.active && physical.active->AdmitsNewUse() && !physical.preparing)
+      {
+        const auto metadata = m_outputShadowObserver.ObserveRetainedPqTimelineMetadata(
+            *current, *currentFrame.workTicket,
+            {physical.active->generation, physical.active->identity});
+        if (metadata && metadata->retainedRuntimeMetadata ==
+                            m_outputAdapterPreparation->metadata.retainedRuntimeMetadata &&
+            metadata->preparedResourceGeneration ==
+                m_outputAdapterPreparation->metadata.preparedResourceGeneration &&
+            HasSameQualifiedPhysicalAuthorization(current->authorization,
+                                                  exactOutputCommand->authorization))
+          return std::nullopt;
+      }
+    }
     if (const auto* binding = m_outputShadowObserver.MetadataOwnerBinding())
     {
       activeMetadataOwner = binding->ownerInstanceIdentity
@@ -12033,10 +12105,16 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
     if ((event->type == MailboxEventType::INVALIDATION &&
          (event->invalidationMode == InvalidationMode::REQUALIFY_COMMITTED_OUTPUT ||
           event->invalidationMode == InvalidationMode::REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE)) ||
-        (event->type == MailboxEventType::COMMAND && needsTimelineRebindWitness))
+        (event->type == MailboxEventType::COMMAND &&
+         (needsTimelineRebindWitness ||
+          (event->command && event->command->preparation &&
+           event->command->preparation->metadata.retainedRuntimeMetadata))))
     {
       const auto presentation = m_presentationTargetAuthority.Snapshot();
-      if (presentation.active && presentation.active->AdmitsNewUse())
+      const bool retainedMetadata = event->command && event->command->preparation &&
+          event->command->preparation->metadata.retainedRuntimeMetadata.has_value();
+      if (presentation.active && presentation.active->AdmitsNewUse() &&
+          (!retainedMetadata || !presentation.preparing))
         exactActiveTarget = KODI::VIDEO::PresentationTargetUseCorrelation{
             presentation.active->generation, presentation.active->identity};
     }
@@ -12155,7 +12233,8 @@ void CRenderManager::DrainOutputShadowMailbox(const std::function<void()>& after
       }
       else if (preparation.metadata.kind ==
                    KODI::VIDEO::OutputMetadataPreparationKind::PREPARED_RESOURCE &&
-               preparation.metadata.preparedResourceGeneration != 0)
+               preparation.metadata.preparedResourceGeneration != 0 &&
+               !preparation.metadata.retainedRuntimeMetadata)
       {
         // This immutable adapter preparation is only promoted by the collector after the exact
         // image-description READY publication has passed owner/request qualification.

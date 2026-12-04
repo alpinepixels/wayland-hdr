@@ -536,14 +536,15 @@ void CWinSystemBase::DriveRenderLoop()
 
 bool CWinSystemBase::ProgressRegisteredVideoSelection(
     const CRenderManager* manager,
-    const KODI::VIDEO::VideoSelectionDeadline& observation)
+    const KODI::VIDEO::VideoSelectionDeadline& observation,
+    std::chrono::steady_clock::time_point now)
 {
   if (!manager)
     return false;
   std::unique_lock lock(m_renderLoopSection);
   for (auto* client : m_renderLoopClients)
   {
-    if (client->ProgressOwnerVideoSelection(manager, observation))
+    if (client->ProgressOwnerVideoSelectionAt(manager, observation, now))
       return true;
   }
   return false;

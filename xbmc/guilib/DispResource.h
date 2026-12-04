@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <chrono>
+
 // interface for registering into windowing
 // to get notified about display events
 // interface only, does not control lifetime of the object
@@ -42,5 +44,14 @@ public:
                                            const KODI::VIDEO::VideoSelectionDeadline&)
   {
     return false;
+  }
+
+  virtual bool ProgressOwnerVideoSelectionAt(
+      const CRenderManager* manager,
+      const KODI::VIDEO::VideoSelectionDeadline& observation,
+      std::chrono::steady_clock::time_point now)
+  {
+    static_cast<void>(now);
+    return ProgressOwnerVideoSelection(manager, observation);
   }
 };

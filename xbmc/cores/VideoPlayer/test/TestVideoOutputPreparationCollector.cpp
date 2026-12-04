@@ -1683,6 +1683,59 @@ TEST(TestVideoOutputPreparationAuthority, SharesCollectorHistoryAcrossParticipan
   EXPECT_TRUE(authority.Prepare(Authorization(), PqOutput(), 9).IsValid());
 }
 
+TEST(TestVideoOutputPreparationAuthority, RetainedPqMetadataRequiresCompleteEquivalentTuple)
+{
+  VideoOutputPreparationAuthority original;
+  ASSERT_EQ(original.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(original.PublishImageDescription(Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(original.PublishRenderTarget(Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(original.PublishGui(Gui()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  const auto auth = Authorization();
+  const VideoOutputPolicyContract policy{PqOutput(), 6, 7, 8, std::nullopt};
+  const auto previous = original.Prepare(auth, policy.desiredOutput, 9);
+  ASSERT_TRUE(previous.IsValid());
+  const auto committed = BuildVideoOutputContracts(policy, previous.preparation);
+  ASSERT_TRUE(committed.IsValid());
+
+  VideoOutputPreparationAuthority recovered;
+  ASSERT_EQ(recovered.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(recovered.PublishRenderTarget(Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto metadata = Metadata();
+  const RetainedRuntimeMetadataIdentity identity{{30}, {{12}, 5}, {19}};
+  metadata.retainedRuntimeMetadata = identity;
+  EXPECT_EQ(recovered.PublishImageDescription(metadata).status,
+            OutputPreparationPublicationStatus::INVALID);
+  EXPECT_FALSE(recovered.PublishRetainedRuntimeMetadata(
+      metadata, auth, policy, 9, committed.contracts));
+  EXPECT_EQ(recovered.StoredComponentCount(), 2U);
+  ASSERT_EQ(recovered.PublishGui(Gui()).status, OutputPreparationPublicationStatus::PUBLISHED);
+  auto changed = committed.contracts;
+  ++changed.outputWidth;
+  EXPECT_FALSE(recovered.PublishRetainedRuntimeMetadata(metadata, auth, policy, 9, changed));
+  EXPECT_EQ(recovered.StoredComponentCount(), 3U);
+  auto invalid = metadata;
+  invalid.retainedRuntimeMetadata->token = {};
+  EXPECT_FALSE(recovered.PublishRetainedRuntimeMetadata(
+      invalid, auth, policy, 9, committed.contracts));
+  EXPECT_EQ(recovered.StoredComponentCount(), 3U);
+  ASSERT_TRUE(recovered.PublishRetainedRuntimeMetadata(metadata, auth, policy, 9,
+                                                        committed.contracts));
+  const auto prepared = recovered.Prepare(auth, policy.desiredOutput, 9);
+  ASSERT_TRUE(prepared.IsValid());
+  EXPECT_EQ(prepared.preparation.metadata.retainedRuntimeMetadata, std::optional{identity});
+  EXPECT_EQ(prepared.preparation.metadata.preparedResourceGeneration,
+            metadata.preparedResourceGeneration);
+  EXPECT_FALSE(recovered.PublishRetainedRuntimeMetadata(metadata, auth, policy, 9,
+                                                         committed.contracts));
+  EXPECT_EQ(recovered.StoredComponentCount(), 4U);
+}
+
 TEST(TestVideoOutputPreparationAuthority, EquivalentRepublishAndSingleComponentChangeAreScoped)
 {
   VideoOutputPreparationAuthority authority;

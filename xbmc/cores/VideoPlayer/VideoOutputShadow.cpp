@@ -1397,6 +1397,144 @@ bool VideoOutputShadowObserver::RequiresGuiCompositeOwnerReplacement(
          binding->ownerInstanceIdentity != candidateOwner;
 }
 
+bool VideoOutputShadowObserver::RetainedRuntimeMetadataMatchesActive(
+    const OutputImageDescriptionPreparation& requested) const noexcept
+{
+  const auto* active = m_coordinator.GetDrawableActive();
+  const auto& retained = requested.retainedRuntimeMetadata;
+  if (!active || !retained || !retained->IsValid() || m_coordinator.GetPending() ||
+      !active->transitionProvenance || active->transitionProvenance != retained->correlation ||
+      m_coordinator.Correlate(active->transitionGeneration) != retained->correlation ||
+      !active->resources.metadata.HasToken() || active->resources.metadata.token != retained->token ||
+      requested.kind != OutputMetadataPreparationKind::PREPARED_RESOURCE ||
+      requested.encoding != OutputSurfaceEncoding::PQ || !requested.preparedResourceGeneration)
+    return false;
+  return std::count_if(m_ownerBindings.begin(), m_ownerBindings.end(), [&](const auto& binding)
+  {
+    return binding.kind == OutputResourceKind::METADATA &&
+           binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
+           binding.currentOwner == active->ownerIdentity && binding.correlation == retained->correlation &&
+           binding.ownerInstanceIdentity == retained->owner &&
+           binding.creationOwnerInstanceIdentity == retained->owner &&
+           binding.requirement == active->resources.metadata &&
+           binding.ownerResourceGeneration == requested.preparedResourceGeneration;
+  }) == 1;
+}
+
+std::optional<OutputImageDescriptionPreparationPublication>
+VideoOutputShadowObserver::ObserveRetainedPqTimelineMetadata(
+    const CurrentOutputAuthorizationCommand& command,
+    const VideoPresentationWorkTicket& ticket,
+    const PresentationTargetUseCorrelation& exactActiveTarget) const
+{
+  const auto* active = m_coordinator.GetDrawableActive();
+  const auto& auth = command.authorization;
+  if (!active || m_coordinator.GetPending() ||
+      !auth.IsValid() || auth.owner != OutputAuthorizationOwner::PRESENTATION ||
+      !ticket.IsValid() || ticket.source != auth.identity || ticket.handle != auth.handle ||
+      ticket.presentationTargetGeneration != exactActiveTarget.targetGeneration.value ||
+      ticket.presentationTargetIdentity != exactActiveTarget.targetIdentity ||
+      active->targetUse != exactActiveTarget || (auth.targetUse && auth.targetUse != exactActiveTarget) ||
+      command.candidatePreparationScope || command.candidateFrameAuthorization ||
+      active->authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      auth.rendererGeneration != active->authorization.rendererGeneration ||
+      auth.displayGeneration != active->authorization.displayGeneration ||
+      auth.settingsGeneration != active->authorization.settingsGeneration ||
+      command.policy.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
+      command.policy.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+      active->contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+      active->contracts.gui.encoding != GuiCompositeEncoding::SDR_IN_PQ ||
+      active->contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
+      !active->contracts.videoRenderTargetRequired ||
+      active->contracts.executionContextGeneration != ticket.executionContextGeneration ||
+      !active->resources.runtimeOutputTarget || !active->resources.runtimeOutputTarget->HasToken() ||
+      !active->transitionProvenance)
+    return std::nullopt;
+
+  // The invalidation witness authorizes the initial collector seed only. Once
+  // the equivalent command rebinds ACTIVE, the witness is consumed. Further
+  // ordinary requests must validate the retained resource against the committed
+  // command rather than require a second invalidation witness.
+  const bool timelineRebind = NeedsTimelineRebindWitness();
+  if (timelineRebind)
+  {
+    if (auth.identity.timelineGeneration <= active->authorization.identity.timelineGeneration ||
+        m_timelineRequalification->coordinator.coordinatorLifetimeIdentity !=
+            m_coordinator.LifetimeIdentity() ||
+        m_timelineRequalification->active !=
+            CurrentOutputInvalidationProvenance::Capture(m_coordinator).active)
+      return std::nullopt;
+  }
+  else
+  {
+    // This is not a second rebind path. Only the already-committed, tagged
+    // resource may qualify, and only within its requalified source lifetime.
+    // A competing invalidation or a changed complete output tuple must not
+    // borrow the old description.
+    if (m_requiresRequalification || !m_currentCommand || !m_authorization ||
+        !command.preparation || !m_currentCommand->preparation ||
+        !command.preparation->metadata.retainedRuntimeMetadata ||
+        command.preparation->metadata.retainedRuntimeMetadata !=
+            m_currentCommand->preparation->metadata.retainedRuntimeMetadata ||
+        command.preparation->metadata.preparedResourceGeneration !=
+            m_currentCommand->preparation->metadata.preparedResourceGeneration ||
+        !HasSameQualifiedPhysicalAuthorization(*m_authorization, active->authorization) ||
+        !HasSameQualifiedPhysicalAuthorization(m_currentCommand->authorization,
+                                               active->authorization) ||
+        (m_currentCommand->authorization.targetUse &&
+         m_currentCommand->authorization.targetUse != exactActiveTarget) ||
+        auth.identity.epoch != active->authorization.identity.epoch ||
+        auth.identity.timelineGeneration != active->authorization.identity.timelineGeneration ||
+        auth.identity.sequence < active->authorization.identity.sequence ||
+        !RetainedRuntimeMetadataMatchesActive(command.preparation->metadata))
+      return std::nullopt;
+
+    const auto built = BuildVideoOutputContracts(command.policy, *command.preparation);
+    if (!built.IsValid() || !HasSameVideoOutputContracts(built.contracts, active->contracts))
+      return std::nullopt;
+  }
+
+  const auto description = BuildOutputImageDescriptionPreparationContract(
+      command.policy.desiredOutput, active->contracts.surface.range);
+  if (!description || !HasSameOutputImageDescriptionContract(*description, active->contracts.metadata))
+    return std::nullopt;
+
+  const OutputOwnerInstanceIdentity owner{ticket.runtimeOwnerIdentity};
+  const auto ownsRuntime = std::count_if(m_ownerBindings.begin(), m_ownerBindings.end(),
+      [&](const auto& binding)
+  {
+    return binding.kind == OutputResourceKind::RUNTIME_OUTPUT_TARGET &&
+           binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE &&
+           binding.currentOwner == active->ownerIdentity &&
+           binding.ownerInstanceIdentity == owner && binding.creationOwnerInstanceIdentity == owner &&
+           binding.requirement == *active->resources.runtimeOutputTarget &&
+           (!binding.ownerResourceGeneration || binding.ownerResourceGeneration == ticket.runtimeGeneration);
+  });
+  if (ownsRuntime != 1)
+    return std::nullopt;
+
+  for (const auto& binding : m_ownerBindings)
+  {
+    if (binding.kind != OutputResourceKind::METADATA ||
+        binding.lifecycle != OutputOwnerBindingLifecycle::ACTIVE ||
+        binding.currentOwner != active->ownerIdentity || binding.ownerInstanceIdentity != owner ||
+        !binding.ownerResourceGeneration || !binding.requirement.HasToken())
+      continue;
+    const RetainedRuntimeMetadataIdentity identity{owner, *active->transitionProvenance,
+                                                   *binding.requirement.token};
+    const OutputImageDescriptionPreparation preparation{
+        1, description->encoding, description->primaries, description->transfer, description->range,
+        OutputPreparationSupport::SUPPORTED, OutputPreparationSupport::UNSUPPORTED,
+        *binding.ownerResourceGeneration, OutputMetadataPreparationKind::PREPARED_RESOURCE, identity};
+    if (RetainedRuntimeMetadataMatchesActive(preparation))
+      return OutputImageDescriptionPreparationPublication{
+          0, OutputPreparationAvailability::AVAILABLE, preparation.encoding, preparation.primaries,
+          preparation.transfer, preparation.range, preparation.staticMetadata, preparation.nativeHlg,
+          preparation.preparedResourceGeneration, preparation.kind, identity};
+  }
+  return std::nullopt;
+}
+
 bool VideoOutputShadowObserver::HasActiveRuntimeMetadataFor(
     const CurrentOutputAuthorizationCommand& command,
     const OutputImageDescriptionContract& description) const noexcept
@@ -1416,6 +1554,12 @@ bool VideoOutputShadowObserver::HasActiveRuntimeMetadataFor(
       command.qualificationGeneration != m_currentCommand->qualificationGeneration ||
       !HasSameOutputImageDescriptionContract(active->contracts.metadata, description))
     return false;
+
+  if (command.preparation && m_currentCommand->preparation &&
+      command.preparation->metadata.retainedRuntimeMetadata &&
+      command.preparation->metadata.retainedRuntimeMetadata ==
+          m_currentCommand->preparation->metadata.retainedRuntimeMetadata)
+    return RetainedRuntimeMetadataMatchesActive(command.preparation->metadata);
 
   const auto binding = std::find_if(
       m_ownerBindings.rbegin(), m_ownerBindings.rend(),
@@ -1470,6 +1614,9 @@ bool VideoOutputShadowObserver::MetadataPhysicalPreparationMatchesActive(
   const auto& active = m_coordinator.GetActive();
   if (!active || !active->resources.metadata.IsWellFormed())
     return false;
+
+  if (requested.retainedRuntimeMetadata)
+    return RetainedRuntimeMetadataMatchesActive(requested);
 
   const bool requestedResource =
       requested.kind == OutputMetadataPreparationKind::PREPARED_RESOURCE &&
@@ -3458,6 +3605,30 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
     }
     else
     {
+      const auto& commandMetadata = event.command->preparation;
+      if (commandMetadata && commandMetadata->metadata.retainedRuntimeMetadata)
+      {
+        const auto* active = m_coordinator.GetDrawableActive();
+        const auto& auth = event.command->authorization;
+        if (!active || !exactActiveTarget || active->targetUse != exactActiveTarget ||
+            (auth.targetUse && auth.targetUse != exactActiveTarget) ||
+            event.command->candidatePreparationScope || event.command->candidateFrameAuthorization ||
+            auth.owner != OutputAuthorizationOwner::PRESENTATION ||
+            auth.rendererGeneration != active->authorization.rendererGeneration ||
+            auth.displayGeneration != active->authorization.displayGeneration ||
+            auth.settingsGeneration != active->authorization.settingsGeneration ||
+            (!NeedsTimelineRebindWitness() &&
+             (m_requiresRequalification || auth.identity.timelineGeneration !=
+                  active->authorization.identity.timelineGeneration)) ||
+            !HasSameVideoOutputContracts(active->contracts, built.contracts) ||
+            !RetainedRuntimeMetadataMatchesActive(commandMetadata->metadata))
+        {
+          observation.classification = VideoOutputShadowClassification::REJECTED;
+          observation.reason = VideoOutputShadowReason::STALE_CANDIDATE_PRESENTATION_TARGET;
+          observation.shouldLog = true;
+          return observation;
+        }
+      }
       bool exactCandidateVideoTargetSuccessor{false};
       const auto activeBeforeCandidateRequest = m_coordinator.GetActive();
       const bool sameActiveVideoContracts =
@@ -3871,7 +4042,7 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             previousPending &&
             CandidateFrameSupersedesPendingAuthorization(*previousPending, *event.command,
                                                          m_currentCommand);
-        // A timeline change revokes frame execution, not an unchanged native SDR output.
+        // A timeline change revokes frame execution, not an unchanged committed output.
         // Require the same exact drawable predecessor at invalidation and command commit.
         // A command may precede frame target-use admission; do not fabricate its targetUse.
         const auto& authorization = event.command->authorization;
@@ -3886,11 +4057,15 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             authorization.rendererGeneration == activeBeforeRequest->authorization.rendererGeneration &&
             authorization.displayGeneration == activeBeforeRequest->authorization.displayGeneration &&
             authorization.settingsGeneration == activeBeforeRequest->authorization.settingsGeneration &&
-            built.contracts.surface.encoding == OutputSurfaceEncoding::SDR &&
-            built.contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT &&
+            ((built.contracts.surface.encoding == OutputSurfaceEncoding::SDR &&
+              built.contracts.gui.encoding == GuiCompositeEncoding::SDR_DIRECT &&
+              event.command->preparation->metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR) ||
+             (built.contracts.surface.encoding == OutputSurfaceEncoding::PQ &&
+              built.contracts.gui.encoding == GuiCompositeEncoding::SDR_IN_PQ &&
+              event.command->preparation->metadata.retainedRuntimeMetadata &&
+              RetainedRuntimeMetadataMatchesActive(event.command->preparation->metadata))) &&
             built.contracts.participants == OutputParticipantComposition::VIDEO_GUI &&
             built.contracts.videoRenderTargetRequired &&
-            event.command->preparation->metadata.kind == OutputMetadataPreparationKind::NATIVE_SDR &&
             m_coordinator.GetDrawableActive() && activeBeforeRequest->resources.runtimeOutputTarget &&
             activeBeforeRequest->resources.runtimeOutputTarget->HasToken() && exactActiveTarget &&
             activeBeforeRequest->targetUse == exactActiveTarget &&
@@ -3903,6 +4078,13 @@ VideoOutputShadowObservation VideoOutputShadowObserver::CommitPrepared(
             (m_requiresRequalification && !sameTargetTimelineRebind) ||
             metadataPhysicalReplacement || candidateTakeover ||
             exactCandidateVideoTargetSuccessor;
+        if (event.command->preparation->metadata.retainedRuntimeMetadata && forceSuccessor)
+        {
+          observation.classification = VideoOutputShadowClassification::REJECTED;
+          observation.reason = VideoOutputShadowReason::STALE_CANDIDATE_PRESENTATION_TARGET;
+          observation.shouldLog = true;
+          return observation;
+        }
         const auto pendingRoleBefore = previousPending ? static_cast<int>(previousPending->state) : -1;
         const auto requested =
             m_coordinator.Request(event.command->authorization, built.contracts, 0, forceSuccessor);

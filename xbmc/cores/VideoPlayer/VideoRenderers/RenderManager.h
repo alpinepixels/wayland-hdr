@@ -362,6 +362,8 @@ public:
   void UpdateSourceLifetimeTimeline(uint64_t timelineGeneration, std::string_view reason);
   void UpdateSourceLifetimeEpoch(uint32_t epoch, std::string_view reason);
   bool IsConfigured() const;
+  //! A routine admission can share a release wait only without separate maintenance work.
+  [[nodiscard]] bool CanShareOwnerVideoAdmissionWait() const;
   //! True only for an empty, running scheduler with no outstanding slot ownership.
   //! Observation only: grants neither presentation authority nor permission to sleep.
   [[nodiscard]] bool CanWaitForVideoProducer() const;
@@ -430,6 +432,9 @@ public:
   // Selection only, on the registered application owner. A successful call
   // means the scheduler evaluated the exact due frontier, not that it selected.
   [[nodiscard]] bool ProgressOwnerVideoSelection(const KODI::VIDEO::VideoSelectionDeadline& observed);
+  [[nodiscard]] bool ProgressOwnerVideoSelectionAt(
+      const KODI::VIDEO::VideoSelectionDeadline& observed,
+      std::chrono::steady_clock::time_point now);
   //! Evaluate a fresh ready queue frontier without entering FrameMove.
   bool ProgressOwnerReadyVideoSelection(
       const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted = nullptr,

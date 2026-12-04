@@ -1160,3 +1160,104 @@ TEST(TestFullscreenGuiMaintenance, FeedbackFallbackProjectsOnlyFreshExactSelecti
   current = observed.deadlines;
   EXPECT_FALSE(project());
 }
+
+TEST(TestFullscreenGuiMaintenance, ReleaseAdmissionContinuationRetainsExactAuthority)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = std::chrono::steady_clock::time_point{};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.presentationRelease = now + 10ms;
+  const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(pass);
+  EXPECT_TRUE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+                                                  9, 9, true, false));
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+                                                   9, 10, true, false));
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+                                                   0, 0, true, false));
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 9ms,
+                                                   9, 9, true, false));
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now + 10ms, now + 10ms,
+                                                   9, 9, true, false));
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+                                                   9, 9, false, false));
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+                                                   9, 9, true, true));
+  deadlines.videoSelection = now + 5ms;
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+                                                   9, 9, true, false));
+  deadlines.videoSelection.reset();
+  deadlines.presentationRelease.reset();
+  EXPECT_FALSE(CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+                                                   9, 9, true, false));
+}
+
+TEST(TestFullscreenGuiMaintenance, JoinedReleaseAdmissionServicesConsumersBeforeResuming)
+{
+  using namespace KODI::APPLICATION;
+  using Reason = ApplicationWakeReason;
+  for (int interrupt = 0; interrupt < 6; ++interrupt)
+  {
+    SCOPED_TRACE(interrupt);
+    CApplicationWakeSignal work;
+    const auto observed = work.Snapshot();
+    work.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+    uint64_t retirement = work.Snapshot(), configuration{}, preparation{};
+    const auto hints = CApplicationWakeSignal::NativeMediaWaitHints::FromServicedGenerations(retirement, 0, 0);
+    work.Notify(Reason::VIDEO_ADMISSION, 42);
+    const auto returned = work.Snapshot();
+    const auto now = std::chrono::steady_clock::time_point{};
+    OwnerPresentationDeadlines deadlines;
+    deadlines.presentationRelease = now + 10ms;
+    const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+    ASSERT_TRUE(pass);
+    uint64_t identity = 9;
+    int order = 0;
+    const char* result = "unknown";
+    const auto resumed = ServiceOwnerReleaseVideoAdmission(
+        work, observed, returned, hints, configuration, retirement, preparation,
+        [&] {
+          return CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
+              9, identity, true, work.Snapshot() != returned);
+        },
+        [&] {
+          EXPECT_EQ(++order, 1);
+          EXPECT_TRUE(work.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
+              CApplicationWakeSignal::ReasonBit(Reason::RENDER_MANAGER_RETIREMENT), retirement, [] {}));
+          if (interrupt == 1)
+            work.Notify(Reason::PRESENTATION_FEEDBACK, 81);
+          if (interrupt == 2)
+            identity = 10;
+        },
+        [&] {
+          EXPECT_EQ(++order, 2);
+          if (interrupt == 3)
+            work.Notify(Reason::VIDEO_ADMISSION, 43);
+        },
+        [&] {
+          EXPECT_EQ(++order, 3);
+          if (interrupt != 4)
+            EXPECT_TRUE(work.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
+                CApplicationWakeSignal::ReasonBit(Reason::VIDEO_QUEUE_REPLENISHMENT), preparation, [] {}));
+          return interrupt == 5; // A new publication requires ordinary dispatch.
+        }, result);
+    if (interrupt == 0)
+    {
+      ASSERT_TRUE(resumed) << "EXACT_SERVICED_VIDEO_ADMISSION_MUST_RESUME_RELEASE_WAIT";
+      EXPECT_EQ(order, 3);
+      EXPECT_EQ(configuration, returned);
+      EXPECT_EQ(retirement, returned);
+      EXPECT_EQ(preparation, returned);
+      EXPECT_STREQ(result, "qualified");
+      EXPECT_FALSE(work.WaitForNativeMediaUntil(observed, now + 10ms, false, *resumed).notified);
+      work.Notify(Reason::PRESENTATION_FEEDBACK, 81);
+      EXPECT_TRUE(work.WaitForNativeMediaUntil(observed, now + 10ms, false, *resumed).notified);
+    }
+    else
+    {
+      EXPECT_FALSE(resumed);
+      EXPECT_EQ(order, interrupt <= 2 ? 1 : interrupt == 3 ? 2 : 3);
+      EXPECT_TRUE(work.WaitForNativeMediaUntil(observed, now + 10ms, false, hints).notified);
+    }
+  }
+}

@@ -60,6 +60,7 @@ struct OutputImageDescriptionPreparationPublication
   // This is neither publication ordering nor normalized semantic identity.
   uint64_t preparedResourceGeneration{0};
   OutputMetadataPreparationKind kind{OutputMetadataPreparationKind::PREPARED_RESOURCE};
+  std::optional<RetainedRuntimeMetadataIdentity> retainedRuntimeMetadata{};
 };
 
 struct VideoRenderTargetPreparationPublication
@@ -631,6 +632,14 @@ public:
       const OutputSurfacePreparationPublication& publication);
   [[nodiscard]] OutputPreparationPublicationResult PublishImageDescription(
       const OutputImageDescriptionPreparationPublication& publication);
+  // Seed an empty metadata slot only when the complete recovered S/I/T/G tuple
+  // describes the exact committed output. No partial metadata adoption on mismatch.
+  [[nodiscard]] bool PublishRetainedRuntimeMetadata(
+      OutputImageDescriptionPreparationPublication publication,
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputPolicyContract& policy,
+      uint64_t executionContextGeneration,
+      const VideoOutputContracts& committed);
   [[nodiscard]] OutputPreparationPublicationResult PublishRenderTarget(
       const VideoRenderTargetPreparationPublication& publication);
   // Assigns the next application-lifetime render-target publication generation atomically with

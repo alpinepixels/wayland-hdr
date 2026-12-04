@@ -7065,6 +7065,14 @@ bool CVideoPlayer::ProgressOwnerVideoSelection(
   return manager == &m_renderManager && m_renderManager.ProgressOwnerVideoSelection(observation);
 }
 
+bool CVideoPlayer::ProgressOwnerVideoSelectionAt(
+    const CRenderManager* manager,
+    const KODI::VIDEO::VideoSelectionDeadline& observation,
+    std::chrono::steady_clock::time_point now)
+{
+  return manager == &m_renderManager && m_renderManager.ProgressOwnerVideoSelectionAt(observation, now);
+}
+
 bool CVideoPlayer::ProgressOwnerReadyVideoSelection()
 {
   m_renderManager.ProgressOwnerReadyVideoSelection();

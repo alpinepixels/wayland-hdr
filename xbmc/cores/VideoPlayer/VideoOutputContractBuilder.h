@@ -38,6 +38,20 @@ struct PhysicalOutputSurfacePreparation
   OutputPreparationSupport nativeHlg{OutputPreparationSupport::UNSUPPORTED};
 };
 
+// A republished runtime-owned description is not an ordinary external description.
+// Retain its exact physical identity across collector qualification lifetimes.
+struct RetainedRuntimeMetadataIdentity
+{
+  OutputOwnerInstanceIdentity owner;
+  OutputTransitionCorrelation correlation;
+  OutputResourceToken token;
+  [[nodiscard]] bool IsValid() const
+  {
+    return owner.IsValid() && correlation.IsValid() && token.IsValid();
+  }
+  bool operator==(const RetainedRuntimeMetadataIdentity&) const = default;
+};
+
 struct OutputImageDescriptionPreparation
 {
   // Collector-owned normalized semantic generation.
@@ -51,6 +65,7 @@ struct OutputImageDescriptionPreparation
   // Producer-owned identity of the concrete prepared metadata resource.
   uint64_t preparedResourceGeneration{0};
   OutputMetadataPreparationKind kind{OutputMetadataPreparationKind::PREPARED_RESOURCE};
+  std::optional<RetainedRuntimeMetadataIdentity> retainedRuntimeMetadata{};
 };
 
 struct VideoRenderTargetPreparation

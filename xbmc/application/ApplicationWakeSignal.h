@@ -216,6 +216,8 @@ public:
         m_previousExecutionGeneration = m_reasonGenerations[ReasonIndex(reason)];
         m_executionNotificationMarker = relatedIdentity;
       }
+      if (reason == ApplicationWakeReason::VIDEO_ADMISSION)
+        m_previousVideoAdmissionGeneration = m_reasonGenerations[ReasonIndex(reason)];
       m_reasonGenerations[ReasonIndex(reason)] = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
@@ -326,13 +328,24 @@ public:
     Generation feedback{};
     // An exact execution reason already consumed on the owner.
     Generation execution{};
+    // VIDEO_ADMISSION has configuration, retirement and preparation consumers.
+    // Only their oldest actually serviced generation may share the original wait.
+    Generation admission{};
+
+    void ReconcileVideoAdmission(Generation configuration, Generation retirement,
+                                 Generation preparation) noexcept
+    {
+      admission = std::min({configuration, retirement, preparation});
+    }
 
     static constexpr NativeMediaWaitHints FromServicedGenerations(
         Generation retirement, Generation replenishmentAdmission, Generation preparation,
-        bool deferPlayerCacheLevel = false) noexcept
+        bool deferPlayerCacheLevel = false,
+        Generation configuration = 0) noexcept
     {
       return {retirement, std::min({retirement, replenishmentAdmission, preparation}),
-              deferPlayerCacheLevel};
+              deferPlayerCacheLevel, 0, 0,
+              std::min({configuration, retirement, preparation})};
     }
   };
 
@@ -409,6 +422,21 @@ public:
                : std::optional{NativeMediaExecutionContinuation{execution, m_executionNotificationMarker}};
   }
 
+  //! A single exact admission wake may be serviced on the owner before resuming
+  //! an existing release wait. The probe never acknowledges any notification.
+  [[nodiscard]] std::optional<Generation> ObserveNativeMediaVideoAdmissionContinuation(
+      Generation observed, Generation returned, NativeMediaWaitHints reconciled) const
+  {
+    std::lock_guard lock(m_mutex);
+    const auto admission = m_reasonGenerations[ReasonIndex(ApplicationWakeReason::VIDEO_ADMISSION)];
+    if (admission <= observed || admission != returned || returned != m_generation ||
+        m_previousVideoAdmissionGeneration > observed)
+      return std::nullopt;
+    reconciled.admission = admission;
+    return HasNativeMediaWorkLocked(observed, false, reconciled, 0)
+               ? std::nullopt : std::optional{admission};
+  }
+
 private:
   bool IsSingleNewFrameCallbackLocked(Generation observed, uint64_t identity) const noexcept
   {
@@ -429,10 +457,14 @@ private:
                                                               deferredFrameCallbackIdentity);
     constexpr auto feedback = ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK);
     constexpr auto execution = ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
-    const auto excluded = retirement | replenishment | feedback | execution | (deferCallback ? callback : 0) |
+    constexpr auto admission = ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION);
+    const auto excluded = retirement | replenishment | feedback | execution | admission |
+        (deferCallback ? callback : 0) |
         (reconciled.deferPlayerCacheLevel ? ReasonBit(ApplicationWakeReason::PLAYER_CACHE_LEVEL)
                                          : 0);
     return m_closed || LatestGenerationLocked(~excluded) > observed ||
+           m_reasonGenerations[ReasonIndex(ApplicationWakeReason::VIDEO_ADMISSION)] >
+               std::max(observed, reconciled.admission) ||
            m_reasonGenerations[ReasonIndex(ApplicationWakeReason::GPU_COMPLETION)] >
                std::max(observed, reconciled.execution) ||
            m_reasonGenerations[ReasonIndex(ApplicationWakeReason::PRESENTATION_FEEDBACK)] >
@@ -508,6 +540,7 @@ private:
   Generation m_previousFeedbackGeneration{};
   uint64_t m_feedbackNotificationIdentity{};
   Generation m_previousExecutionGeneration{};
+  Generation m_previousVideoAdmissionGeneration{};
   uint64_t m_executionNotificationMarker{};
   bool m_closed{false};
 };

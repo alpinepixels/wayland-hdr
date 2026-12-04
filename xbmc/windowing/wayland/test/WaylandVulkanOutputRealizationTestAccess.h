@@ -1,6 +1,8 @@
 #pragma once
 
 #include "rendering/vulkan/test/VulkanRuntimeGenerationControllerTestAccess.h"
+#include "rendering/vulkan/VulkanVideoDiagnosticMode.h"
+#include "windowing/GraphicContext.h"
 #include "windowing/wayland/ColorManager.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 
@@ -26,6 +28,14 @@ namespace KODI::WINDOWING::WAYLAND::TEST
 class WaylandVulkanOutputRealizationTestAccess
 {
 public:
+  static void SetFullScreenVideoStateForTesting(CGraphicContext& context, bool enabled)
+  {
+    // This represents a completed GUI-window transition without invoking the
+    // resolution-change messenger, which has no application thread in these tests.
+    std::unique_lock lock(context);
+    context.m_bFullScreenVideo = enabled;
+  }
+
   static void SetColorManagerForTesting(CWinSystemWayland& system,
                                         std::unique_ptr<CColorManager> colorManager)
   {
@@ -110,6 +120,25 @@ public:
     return system.AssociateNativePresentationFeedback(identity, authority, 0);
   }
 
+  static bool CompleteOwnerFeedbackForTesting(CWinSystemWayland& system,
+                                              uint64_t identity,
+                                              PresentationSurfaceIdentity surface)
+  {
+    std::unique_lock lock(system.m_surfaceSubmissionsMutex);
+    const auto submission = std::find_if(
+        system.m_surfaceSubmissions.begin(), system.m_surfaceSubmissions.end(),
+        [identity, surface](const auto& candidate) {
+          return candidate.feedbackId == identity &&
+                 candidate.surfaceIdentityAtSubmission == surface;
+        });
+    if (submission == system.m_surfaceSubmissions.end() ||
+        !submission->nativePresentationAuthorityBound ||
+        submission->nativePresentationFeedbackTerminal)
+      return false;
+    submission->nativePresentationFeedbackTerminal = true;
+    return true;
+  }
+
   static bool HasOnlyOutstandingOrdinaryFeedbackForTesting(
       CWinSystemWayland& system, uint64_t identity, PresentationSurfaceIdentity surface)
   {
@@ -136,6 +165,11 @@ public:
   static bool ReconcileCompletedOwnerFrameCallbackForTesting(CWinSystemWayland& system)
   {
     return system.ReconcileCompletedOwnerFrameCallback();
+  }
+
+  static bool HasOwnerFrameCallbackForTesting(const CWinSystemWayland& system)
+  {
+    return system.HasFrameCallbackTraceRequest();
   }
 
   static void InvalidateFrameCallback(CWinSystemWayland& system)
@@ -1564,6 +1598,36 @@ public:
   static bool HasRenderManager(const CWinSystemWaylandVulkan& system)
   {
     return system.m_renderManager != nullptr;
+  }
+
+  static bool CanContinueQueuedVideoPreparationOnPqForTesting(
+      CWinSystemWaylandVulkan& system,
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime)
+  {
+    return system.CanContinueQueuedVideoPreparationOnPq(runtime);
+  }
+
+  static auto ObserveOwnerVideoWaitForTesting(
+      CWinSystemWaylandVulkan& system,
+      bool* freshSelectionEvaluated = nullptr)
+  {
+    bool localFreshSelectionEvaluated = false;
+    return system.ObserveOwnerVideoWait(freshSelectionEvaluated ? freshSelectionEvaluated
+                                                                : &localFreshSelectionEvaluated);
+  }
+
+  static std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  OwnerSelectionPendingProducerHeadForTesting(const CWinSystemWaylandVulkan& system)
+  {
+    return system.m_ownerVideoSelectionDeadline
+               ? system.m_ownerVideoSelectionDeadline->pendingProducerHead
+               : std::nullopt;
+  }
+
+  static bool ProgressOwnerVideoSelectionAtForTesting(
+      CWinSystemWaylandVulkan& system, std::chrono::steady_clock::time_point now)
+  {
+    return system.ProgressOwnerVideoSelectionAt(now);
   }
 
   static KODI::RENDERING::VULKAN::VulkanNativeOutputPolicySnapshot CurrentOutputPolicy(

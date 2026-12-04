@@ -345,6 +345,14 @@ public:
   {
     return {};
   }
+  //! Identity of an already armed pending-output release wait, not a new permit.
+  //! Unsupported backends and unresolved lifecycle work return zero.
+  [[nodiscard]] virtual uint64_t ObserveOwnerPendingReleaseWaitIdentity(const char** blocker = nullptr)
+  {
+    if (blocker)
+      *blocker = "unsupported_backend";
+    return 0;
+  }
   //! Owner-only observation of an exact, bounded native presentation hold.
   [[nodiscard]] virtual std::optional<KODI::VIDEO::VideoPresentationReleaseHold>
   GetOwnerVideoSelectionHold(const CRenderManager* /*manager*/) const noexcept
@@ -428,6 +436,10 @@ public:
   //! True only for a current accepted frame execution with a registered completion
   //! notification and an independently callable owner continuation.
   [[nodiscard]] virtual bool ObserveOwnerFrameExecutionBlocked() { return false; }
+
+  //! Progress one exact queued preparation while ordinary physical feedback is live.
+  //! True certifies the existing output wait, not selection or presentation permission.
+  [[nodiscard]] virtual bool ProgressOwnerQueuedPreparationForFeedbackWait() { return false; }
 
   //! Owner-local queued preparation completion probe. A live ordinary feedback
   //! identity is returned only for the exact accepted (or just settled) marker.
@@ -1289,7 +1301,8 @@ protected:
   // Keep the registered player's lifetime protected by the existing registry
   // lock. The manager pointer is an identity, not a borrowed execution target.
   bool ProgressRegisteredVideoSelection(const CRenderManager* manager,
-                                        const KODI::VIDEO::VideoSelectionDeadline& observation);
+                                        const KODI::VIDEO::VideoSelectionDeadline& observation,
+                                        std::chrono::steady_clock::time_point now);
   CCriticalSection m_renderLoopSection;
   std::vector<IRenderLoop*> m_renderLoopClients;
 

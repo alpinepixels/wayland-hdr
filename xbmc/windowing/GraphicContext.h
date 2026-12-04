@@ -19,6 +19,11 @@
 #include <string>
 #include <vector>
 
+namespace KODI::WINDOWING::WAYLAND::TEST
+{
+class WaylandVulkanOutputRealizationTestAccess;
+}
+
 #define D3DPRESENTFLAG_INTERLACED   1
 #define D3DPRESENTFLAG_WIDESCREEN   2
 #define D3DPRESENTFLAG_PROGRESSIVE  4
@@ -61,6 +66,8 @@ enum RENDER_ORDER
 
 class CGraphicContext : public CCriticalSection
 {
+  friend class KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
 public:
   CGraphicContext(void);
   virtual ~CGraphicContext();
