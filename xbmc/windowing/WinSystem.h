@@ -417,6 +417,13 @@ public:
   //! notification and an independently callable owner continuation.
   [[nodiscard]] virtual bool ObserveOwnerFrameExecutionBlocked() { return false; }
 
+  //! Owner-local queued preparation completion probe. A live ordinary feedback
+  //! identity is returned only for the exact accepted (or just settled) marker.
+  [[nodiscard]] virtual uint64_t ObserveOwnerQueuedPreparationFeedback(uint64_t, bool)
+  {
+    return 0;
+  }
+
   //! Register accepted GPU execution for asynchronous notification independently of the
   //! last presentation wait classification. No admission or presentation authority is granted.
   //! The top-level native owner may share an already submitted copy's settlement

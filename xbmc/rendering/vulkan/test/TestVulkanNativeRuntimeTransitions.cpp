@@ -25303,6 +25303,36 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    "preparation bridge while A remains current";
             if (qualifyRetainedQueuedCompositionObservation)
             {
+              const auto transform = mutablePqVideoCandidate->OutputTransformGeneration();
+              const auto realization = mutablePqVideoCandidate->RealizationGeneration();
+              const auto& preparationExecutor = composition->PreparationExecutor();
+              const auto pending = preparationExecutor.PendingCompletionToken();
+              ASSERT_TRUE(pending);
+              EXPECT_FALSE(preparationExecutor.HasVideoReadLease());
+              EXPECT_TRUE(preparationExecutor.HasGuiLease());
+              const auto guiIdentity =
+                  mutablePqVideoCandidate->GuiGraph()->Targets().CurrentContentIdentity();
+              ASSERT_TRUE(guiIdentity);
+              EXPECT_FALSE(preparationExecutor.HasGuiLeaseFor(*guiIdentity));
+              EXPECT_TRUE(preparationExecutor.HasAcceptedQueuedPreparationRead(
+                  futureBPreparationSnapshot->workTicket, *pending));
+              auto wrongMarker = *pending;
+              ++wrongMarker.timelineValue;
+              EXPECT_FALSE(preparationExecutor.HasAcceptedQueuedPreparationGuiRead(
+                  *guiIdentity, wrongMarker));
+              auto wrongGuiIdentity = *guiIdentity;
+              ++wrongGuiIdentity.contentGeneration;
+              EXPECT_FALSE(preparationExecutor.HasAcceptedQueuedPreparationGuiRead(
+                  wrongGuiIdentity, *pending));
+              EXPECT_FALSE(preparationExecutor.HasAcceptedQueuedPreparationRead(
+                  futureBPreparationSnapshot->workTicket, wrongMarker));
+              EXPECT_EQ(coordinator->ObservePendingQueuedVideoGuiCompletion(
+                            renderManager, transform, realization),
+                        pending);
+              EXPECT_FALSE(coordinator->ObservePendingQueuedVideoGuiCompletion(
+                  renderManager, transform + 1, realization));
+              EXPECT_FALSE(coordinator->ObservePendingQueuedVideoGuiCompletion(
+                  renderManager, transform, realization + 1));
               EXPECT_FALSE(coordinator->CanObservePqContinuationWithQueuedPreparation());
               EXPECT_FALSE(coordinator->ObserveCompletedQueuedVideoGui(
                   renderManager, mutablePqVideoCandidate->OutputTransformGeneration(),
@@ -26729,6 +26759,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto transform = mutablePqVideoCandidate->OutputTransformGeneration();
               const auto realization = mutablePqVideoCandidate->RealizationGeneration();
               const auto submissions = composition->PreparationExecutor().SubmissionCount();
+              EXPECT_FALSE(coordinator->ObservePendingQueuedVideoGuiCompletion(
+                  renderManager, transform, realization));
               ASSERT_EQ(coordinator->ObserveCompletedQueuedVideoGui(renderManager, transform,
                                                                     realization),
                         std::optional{futureBPreparationSnapshot->workTicket});

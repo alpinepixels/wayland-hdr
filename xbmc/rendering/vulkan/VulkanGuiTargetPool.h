@@ -266,6 +266,10 @@ public:
       VulkanGuiCompletedTargetLease& lease) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus MarkConsumerPending(
       VulkanGuiCompletedTargetLease& lease, const VulkanCompletionToken& token) noexcept;
+  //! Observe the exact transferred reader without reopening its readable lease.
+  [[nodiscard]] bool HasPendingConsumerUse(
+      const VulkanGuiCompletedTargetLease& lease,
+      const VulkanCompletionToken& token) const noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus Poll() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   //! Emit a bounded read-only snapshot of the existing nonterminal slot and reader owners.

@@ -5126,6 +5126,90 @@ CWinSystemWaylandVulkan::ObserveOwnerPresentationWaitDeferralsInternal(
   return deferrals;
 }
 
+uint64_t CWinSystemWaylandVulkan::ObserveOwnerQueuedPreparationFeedback(uint64_t marker,
+                                                                        bool settled)
+{
+  // This scope only qualifies continuation after the ordinary GPU notification.
+  // It cannot replace the independent completion observer, create a permit, or
+  // turn a physical presentation receipt into proof of GPU completion.
+  if (!marker || !CheckRuntimeOwnerThread() || IsFrameOpen() ||
+      !GetGfxContext().IsFullScreenVideo() || !CanUseSteadyStateGuiRuntime() ||
+      !CanServiceSteadyStateOwnerRuntime() || !m_renderManager ||
+      m_pendingVideoGraphDetach || m_runtimeRecipeUpdatePending ||
+      m_pendingArmedCandidateOwnerWake || HasPendingOutputTransition() ||
+      HasPendingOwnerRuntimeRequests() || HasFrameCallbackTraceRequest() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession() ||
+      (m_latchWindowTarget && !m_latchWindowTarget->submitted))
+    return 0;
+  const auto deadlines = GetOwnerPresentationDeadlines();
+  if (deadlines.videoSelection || deadlines.presentationRelease)
+    return 0;
+  auto* const runtime = RuntimeBundle();
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (!runtime || runtime != m_runtimeController->CurrentExecutionRuntime() || !surface ||
+      HasOpenVulkanSdrReservation(*surface) || !runtime->PqOutputContract() ||
+      !runtime->IsVideoFrameExpected() || !runtime->HasPresentedVideoFrame() ||
+      runtime->IsVideoOnlyDiagnosticActive() || !runtime->WaylandTarget() ||
+      !runtime->WaylandTarget()->Target().IsReady() || !runtime->VideoGraph() ||
+      !runtime->PqOutputGraph() || !runtime->PqPresentationGraph() ||
+      runtime->PqOutputGraph()->HasOutstandingOwnership() ||
+      runtime->PqPresentationGraph()->HasOutstandingOwnership())
+    return 0;
+  const auto* const coordinator = runtime->FrameCoordinator();
+  if (!coordinator || coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      coordinator->HasPendingVideoGraphAttachment() || coordinator->HasPendingSdrOutputFlight() ||
+      coordinator->ObservePendingFrameExecutionCompletion())
+    return 0;
+  const auto prepared = coordinator->QueuedVideoGuiWorkTicket();
+  const auto ticket = runtime->PresentedVideoWorkTicket();
+  const auto current = m_renderManager->ObserveCurrentPresentationTransport();
+  const auto& permit = current.presentationPermit;
+  if (!prepared || !ticket || !current.IsCurrent() || current.workTicket != ticket ||
+      !permit || permit->workTicket != *ticket || !permit->feedbackId ||
+      m_renderManager->GetVideoPresentationPermitState(*permit) !=
+          KODI::VIDEO::VideoPresentationPermitState::SUBMITTED ||
+      m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, prepared) !=
+          CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY ||
+      !HasOnlyOutstandingOrdinaryPresentationFeedback(permit->feedbackId, *surface))
+    return 0;
+  const auto native = m_renderManager->GetVideoPresentationPermitNativeAttempt(*permit);
+  if (!native || native->surfaceGeneration != surface->generation ||
+      native->executionContextGeneration != ticket->executionContextGeneration ||
+      native->swapchainGeneration != runtime->SwapchainGeneration())
+    return 0;
+  const auto commands = runtime->ObserveRuntimeCommands();
+  if (commands.sameOwnerOtherGenerationOutstanding || commands.unknownOutstanding ||
+      commands.otherRuntimeOutstanding)
+    return 0;
+  const auto transform = runtime->OutputTransformGeneration();
+  const auto realization = runtime->RealizationGeneration();
+  if (settled)
+  {
+    const auto* const output = coordinator->PreparedVideoGuiOutput();
+    if (commands.runtimeOutstanding || !output || output->producerCompletion.timelineValue != marker ||
+        coordinator->ObserveCompletedQueuedVideoGui(*m_renderManager, transform, realization) != prepared ||
+        !coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(*prepared) ||
+        !runtime->HasCurrentOwnerVideoComposition(prepared))
+      return 0;
+  }
+  else
+  {
+    const auto pending = coordinator->ObservePendingQueuedVideoGuiCompletion(
+        *m_renderManager, transform, realization);
+    const auto dependency = PendingOwnerExecutionCompletion(*runtime);
+    const auto* const foundation = runtime->Foundation();
+    const auto* const authority = foundation ? foundation->CompletionIfPresent() : nullptr;
+    if (commands.runtimeOutstanding != 1 || !pending || pending->timelineValue != marker ||
+        !dependency || dependency->Token() != *pending || !authority ||
+        authority->Poll(*pending) != VulkanCompletionPollStatus::COMPLETE)
+      return 0;
+  }
+  return HasOnlyOutstandingOrdinaryPresentationFeedback(permit->feedbackId, *surface)
+             ? permit->feedbackId : 0;
+}
+
 bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked()
 {
   // Match the independent continuation's runtime, target and graph guards. A

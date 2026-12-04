@@ -186,6 +186,8 @@ public:
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
+  [[nodiscard]] uint64_t ObserveOwnerQueuedPreparationFeedback(uint64_t marker,
+                                                               bool settled) override;
   [[nodiscard]] uint64_t ObserveOwnerVideoCallbackWait() override;
   void ArmOwnerExecutionCompletion(
       bool allowCallbackCopySettlement = false,

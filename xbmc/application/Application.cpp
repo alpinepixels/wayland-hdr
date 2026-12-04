@@ -2155,6 +2155,84 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
                                       reconciled, reconciled ? presentationDeferrals
                                                              : OwnerPresentationWaitDeferrals{},
                                       &callbackDeferred);
+      // A queued preparation completion may be the sole reason interrupting a
+      // compatibility output wait. Reuse the ordinary GPU consumer now; only
+      // its settled exact transaction and a still-live ordinary feedback
+      // request can admit the existing feedback wait without a full owner pass.
+      const auto continueQueuedPreparation = [&]() {
+        using KODI::APPLICATION::OwnerNativeWork;
+        using Cause = KODI::APPLICATION::NativeOwnerWaitCause;
+        if (!reconciled || callbackDeferred || !result.notified || result.closedAtReturn ||
+            m_bStop || waitCause != Cause::OUTPUT_FALLBACK || displayAdaptationPollDeadline ||
+            !KODI::APPLICATION::CanReobserveFeedbackAfterOutputFallback(
+                pass, currentWinSystem->GetOwnerPresentationDeadlines(), true, exactExecution))
+          return;
+        auto& work = appWakePort->WorkAvailable();
+        const auto execution = work.ObserveNativeMediaExecutionContinuation(
+            wakeGeneration, result.generationAtReturn, deferQueueTail, *reconciled);
+        if (!execution || execution->generation <= m_lastOwnerExecutionNotification)
+          return;
+        guiActiveObservation.reset();
+        if (!hasQuietNativeMediaGui() || (eventServer && eventServer->Running() &&
+                                          eventServer->HasPendingInput()))
+          return;
+        const auto feedback = currentWinSystem->ObserveOwnerQueuedPreparationFeedback(
+            execution->marker, false);
+        if (!feedback || work.ObserveNativeMediaExecutionContinuation(
+                             wakeGeneration, result.generationAtReturn, deferQueueTail,
+                             *reconciled) != execution)
+          return;
+        bool nativeProgressed = false;
+        const bool downstream = DispatchOwnerNativeWork(OwnerNativeWork::EXECUTION,
+                                                        &nativeProgressed);
+        if (m_lastOwnerExecutionNotification != execution->generation || downstream ||
+            nativeProgressed || m_bStop || work.IsClosed())
+          return;
+        static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::RENDERER_RETIREMENT));
+        if (currentWinSystem->ObserveOwnerQueuedPreparationFeedback(execution->marker, true) !=
+            feedback)
+          return;
+        const auto refreshed = currentWinSystem->ObserveOwnerVideoWait();
+        const auto latest = currentWinSystem->GetOwnerPresentationDeadlines();
+        guiActiveObservation.reset();
+        const bool quietGui = hasQuietNativeMediaGui();
+        const auto projected = KODI::APPLICATION::DescribeReconciledOutputFeedbackWait(
+            pass, refreshed, latest, quietGui, exactExecution, !m_bStop && !work.IsClosed());
+        if (!projected || (eventServer && eventServer->Running() && eventServer->HasPendingInput()))
+          return;
+        current = latest;
+        const auto resumedAt = std::chrono::steady_clock::now();
+        Cause resumedCause{};
+        const auto feedbackBound = KODI::APPLICATION::NativeOwnerWaitDeadline(
+            *projected, latest, resumedAt, false, &resumedCause);
+        if (!feedbackBound || resumedCause != Cause::FEEDBACK)
+          return;
+        const auto resumedUntil = boundNativeWait(*feedbackBound, resumedAt);
+        if (resumedUntil <= resumedAt)
+          return;
+        // Do not cancel a live execution dependency merely because the wait
+        // changed classification. The existing arming path revalidates it.
+        currentWinSystem->ArmOwnerExecutionCompletion(false, std::nullopt);
+        auto resumed = CApplicationWakeSignal::NativeMediaWaitHints::FromServicedGenerations(
+            m_lastOwnerRendererRetirementNotification, m_lastOwnerVideoReplenishmentNotification,
+            m_lastOwnerVideoPreparationNotification);
+        resumed.execution = m_lastOwnerExecutionNotification;
+        if (work.ObserveNativeMediaExecutionContinuation(
+                wakeGeneration, result.generationAtReturn, false, resumed) != execution ||
+            currentWinSystem->ObserveOwnerQueuedPreparationFeedback(execution->marker, true) !=
+                feedback || std::chrono::steady_clock::now() >= resumedUntil)
+          return;
+        pass = *projected;
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+            "VULKAN-FRAME-DISPATCH OWNER_QUEUED_PREPARATION_FEEDBACK_CONTINUATION iteration={} marker={} feedback={} generation={}",
+            appIteration, execution->marker, feedback, execution->generation);
+        traceNativeWait(resumedUntil, *feedbackBound, resumedCause, false, 0);
+        static_cast<void>(waitForWork(
+            wakeGeneration, resumedUntil,
+            std::chrono::duration<float, std::milli>(resumedUntil - resumedAt).count(),
+            false, false, resumed));
+      };
+      continueQueuedPreparation();
       // The callback and feedback are separate authorities, but their already
       // qualified ordinary settlement need not start an entire application pass.
       // Settle feedback immediately and only rearm from a fresh exact selection

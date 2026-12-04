@@ -274,6 +274,20 @@ public:
   [[nodiscard]] bool HasVideoLease() const noexcept { return m_videoLease.has_value(); }
   //! True while either the current-source or preparation-only video read is owned.
   [[nodiscard]] bool HasVideoReadLease() const noexcept;
+  //! A queued preparation read is transferred to the publication owner on submission.
+  //! PENDING is entered only after every required resource marker has been attached.
+  //! This observes accepted submission identity, not readability or GPU completion.
+  [[nodiscard]] bool HasAcceptedQueuedPreparationRead(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const VulkanCompletionToken& token) const noexcept
+  {
+    return ticket.IsValid() && PendingCompletionToken() == std::optional{token} &&
+           m_completionDependency.IsValid() && m_completionDependency.Token() == token &&
+           m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+           m_input.source == ticket.source && m_input.workTicket == std::optional{ticket} &&
+           m_preparationVideoLease && !m_preparationVideoLease->IsValid() &&
+           m_preparationVideoLease->WorkTicket() == ticket && !m_videoLease;
+  }
   [[nodiscard]] bool HasGuiLease() const noexcept { return m_guiLease.has_value(); }
   //! Confirms that the in-flight GUI read is the exact immutable snapshot admitted for this
   //! composition. A newer current GUI snapshot does not revoke this lease.
@@ -282,6 +296,19 @@ public:
   {
     return m_guiLease && m_guiLease->IsValid() && m_guiContentIdentity &&
            *m_guiContentIdentity == identity;
+  }
+  //! The accepted GUI read belongs to the pool until its exact marker is settled.
+  //! Unlike HasGuiLeaseFor, this does not require a readable lease.
+  [[nodiscard]] bool HasAcceptedQueuedPreparationGuiRead(
+      const VulkanGuiCurrentContentIdentity& identity,
+      const VulkanCompletionToken& token) const noexcept
+  {
+    return identity.IsValid() && PendingCompletionToken() == std::optional{token} &&
+           m_completionDependency.IsValid() && m_completionDependency.Token() == token &&
+           m_input.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
+           m_preparationVideoLease && m_guiPool && m_guiLease && !m_guiLease->IsValid() &&
+           m_guiContentIdentity == std::optional{identity} &&
+           m_guiPool->HasPendingConsumerUse(*m_guiLease, token);
   }
   [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.has_value(); }
   [[nodiscard]] std::optional<VulkanCompositionTargetIdentity> OutputTargetIdentity() const noexcept

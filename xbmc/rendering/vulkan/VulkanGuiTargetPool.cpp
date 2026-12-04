@@ -1528,6 +1528,31 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::MarkConsumerPending(
   return recorded == VulkanGuiTargetPoolStatus::ACQUIRED ? FinishConsumerUse(lease) : recorded;
 }
 
+bool VulkanGuiTargetPool::HasPendingConsumerUse(
+    const VulkanGuiCompletedTargetLease& lease,
+    const VulkanCompletionToken& token) const noexcept
+{
+  // FinishConsumerUse relinquishes the readable lease but retains its immutable
+  // slot and consumer identities. Do not use FindConsumer, which requires readability.
+  if (lease.m_active || lease.m_pool || !lease.m_consumerLeaseIdentity ||
+      !token.IsValid() || token.executionContext != m_executionContext ||
+      !m_completion || token.executionContext != m_completion->ExecutionContext() ||
+      token.queue != m_completion->QueueCoordinate() ||
+      token.semaphore != m_completion->Semaphore())
+    return false;
+  const auto* slot = Find(lease.m_identity);
+  if (!slot || !slot->contentValid || !slot->target ||
+      slot->contentGeneration != lease.m_contentGeneration ||
+      (slot->state != VulkanGuiTargetSlotState::CONSUMER_PENDING &&
+       slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED))
+    return false;
+  const auto consumer = std::find_if(
+      slot->consumers.begin(), slot->consumers.end(),
+      [&](const ConsumerUse& use) { return use.identity == lease.m_consumerLeaseIdentity; });
+  return consumer != slot->consumers.end() && consumer->pending &&
+         consumer->completionRecorded && consumer->completion == token;
+}
+
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
 {
   for (auto& slot : m_slots)

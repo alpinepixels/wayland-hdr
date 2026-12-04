@@ -220,6 +220,32 @@ bool VulkanRuntimeFrameCoordinator::HasPreparedVideoGuiOutput() const noexcept
          m_preparedVideoGui->completed->IsValid();
 }
 
+std::optional<VulkanCompletionToken>
+VulkanRuntimeFrameCoordinator::ObservePendingQueuedVideoGuiCompletion(
+    const CRenderManager& renderManager, uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) const noexcept
+{
+  if (!m_pqOutput || !m_gui || !m_video || !m_composition || !m_preparedVideoGui ||
+      m_preparedVideoGui->completed || !m_preparationDescriptor ||
+      !outputTransformGeneration || !realizationGeneration)
+    return std::nullopt;
+  const auto& prepared = *m_preparedVideoGui;
+  const auto& executor = m_composition->PreparationExecutor();
+  const auto token = executor.PendingCompletionToken();
+  if (!token || !executor.HasOutputLease() ||
+      !executor.HasAcceptedQueuedPreparationRead(prepared.snapshot.workTicket, *token) ||
+      !executor.HasAcceptedQueuedPreparationGuiRead(prepared.guiContent, *token) ||
+      prepared.input.outputTransformGeneration != outputTransformGeneration ||
+      prepared.input.realizationGeneration != realizationGeneration ||
+      m_gui->Targets().PoolGeneration() != prepared.guiContent.target.poolGeneration ||
+      m_gui->Targets().ExecutionContext() != prepared.guiContent.target.executionContext ||
+      renderManager.GetVideoPresentationWorkTicketState(prepared.snapshot.workTicket) !=
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(prepared.snapshot, true))
+    return std::nullopt;
+  return token;
+}
+
 std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
 VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedVideoGui(
     const CRenderManager& renderManager,

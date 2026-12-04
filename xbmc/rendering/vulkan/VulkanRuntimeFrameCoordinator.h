@@ -541,6 +541,11 @@ public:
       const KODI::VIDEO::PresentationTargetIdentity& target) noexcept;
 
   [[nodiscard]] bool HasPreparedVideoGuiOutput() const noexcept;
+  //! Exact accepted queued preparation, independent of current-frame execution.
+  //! No polling, resource transfer or adoption authority is granted.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingQueuedVideoGuiCompletion(
+      const CRenderManager& renderManager, uint64_t outputTransformGeneration,
+      uint64_t realizationGeneration) const noexcept;
   //! Completion observation only: queued preparation has no independent outstanding
   //! execution obligation. This grants neither adoption nor retirement authority.
   [[nodiscard]] bool CanObservePqContinuationWithQueuedPreparation() const noexcept;

@@ -211,6 +211,11 @@ public:
         m_previousFeedbackGeneration = m_reasonGenerations[ReasonIndex(reason)];
         m_feedbackNotificationIdentity = relatedIdentity;
       }
+      if (reason == ApplicationWakeReason::GPU_COMPLETION)
+      {
+        m_previousExecutionGeneration = m_reasonGenerations[ReasonIndex(reason)];
+        m_executionNotificationMarker = relatedIdentity;
+      }
       m_reasonGenerations[ReasonIndex(reason)] = after;
     }
     const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
@@ -319,6 +324,8 @@ public:
     bool deferPlayerCacheLevel{false};
     // Exact feedback already consumed by the owner. Never a fresh global snapshot.
     Generation feedback{};
+    // An exact execution reason already consumed on the owner.
+    Generation execution{};
 
     static constexpr NativeMediaWaitHints FromServicedGenerations(
         Generation retirement, Generation replenishmentAdmission, Generation preparation,
@@ -377,6 +384,31 @@ public:
                ? std::nullopt : std::optional{feedback};
   }
 
+  struct NativeMediaExecutionContinuation
+  {
+    Generation generation{};
+    uint64_t marker{};
+    bool operator==(const NativeMediaExecutionContinuation&) const noexcept = default;
+  };
+
+  //! Only one exact new execution hint, with no competing actionable work.
+  //! This is a probe, not an acknowledgement or evidence of GPU completion.
+  [[nodiscard]] std::optional<NativeMediaExecutionContinuation>
+  ObserveNativeMediaExecutionContinuation(Generation observed, Generation returned,
+                                          bool deferQueueTail,
+                                          NativeMediaWaitHints reconciled) const
+  {
+    std::lock_guard lock(m_mutex);
+    const auto execution = m_reasonGenerations[ReasonIndex(ApplicationWakeReason::GPU_COMPLETION)];
+    if (!m_executionNotificationMarker || execution <= observed || execution > returned ||
+        m_previousExecutionGeneration > observed)
+      return std::nullopt;
+    reconciled.execution = execution;
+    return HasNativeMediaWorkLocked(observed, deferQueueTail, reconciled, 0)
+               ? std::nullopt
+               : std::optional{NativeMediaExecutionContinuation{execution, m_executionNotificationMarker}};
+  }
+
 private:
   bool IsSingleNewFrameCallbackLocked(Generation observed, uint64_t identity) const noexcept
   {
@@ -396,10 +428,13 @@ private:
     const bool deferCallback = IsSingleNewFrameCallbackLocked(observed,
                                                               deferredFrameCallbackIdentity);
     constexpr auto feedback = ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK);
-    const auto excluded = retirement | replenishment | feedback | (deferCallback ? callback : 0) |
+    constexpr auto execution = ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
+    const auto excluded = retirement | replenishment | feedback | execution | (deferCallback ? callback : 0) |
         (reconciled.deferPlayerCacheLevel ? ReasonBit(ApplicationWakeReason::PLAYER_CACHE_LEVEL)
                                          : 0);
     return m_closed || LatestGenerationLocked(~excluded) > observed ||
+           m_reasonGenerations[ReasonIndex(ApplicationWakeReason::GPU_COMPLETION)] >
+               std::max(observed, reconciled.execution) ||
            m_reasonGenerations[ReasonIndex(ApplicationWakeReason::PRESENTATION_FEEDBACK)] >
                std::max(observed, reconciled.feedback) ||
            m_reasonGenerations[ReasonIndex(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT)] >
@@ -472,5 +507,7 @@ private:
   uint64_t m_frameCallbackNotificationIdentity{};
   Generation m_previousFeedbackGeneration{};
   uint64_t m_feedbackNotificationIdentity{};
+  Generation m_previousExecutionGeneration{};
+  uint64_t m_executionNotificationMarker{};
   bool m_closed{false};
 };
