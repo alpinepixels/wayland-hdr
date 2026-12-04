@@ -1881,20 +1881,63 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     const bool exactExecution = pass.ownerExecutionBlocked ||
         (pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
          currentWinSystem->ObserveOwnerFrameExecutionBlocked());
-    const auto isQuietNativeMediaWait = [&] {
+    const auto hasQuietNativeMediaGui = [&] {
       // Unknown information providers still require their already armed GUI
       // maintenance deadline. They do not, by themselves, require an independent
       // full media dispatch before that deadline. boundNativeWait() retains the
       // absolute GUI boundary, including on feedback continuation.
-      return (pass.frameCallbackPending || pass.idleAwaitingFeedback ||
-              pass.idleAwaitingVideoSelection) &&
-             KODI::APPLICATION::CanShareNativeMediaWaitWithGuiObservation(
+      return KODI::APPLICATION::CanShareNativeMediaWaitWithGuiObservation(
                  ownerObservation, m_fullscreenGuiProcessDeadline,
                  std::chrono::steady_clock::now(), !currentGuiActive()) &&
              m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
              appWakePort->WorkAvailable().SnapshotGuiWork() == m_fullscreenGuiWorkGeneration &&
              GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution();
     };
+    const auto isQuietNativeMediaWait = [&] {
+      return (pass.frameCallbackPending || pass.idleAwaitingFeedback ||
+              pass.idleAwaitingVideoSelection) && hasQuietNativeMediaGui();
+    };
+    // Compatibility may have reconciled the final command or preparation lease
+    // after its initial wait rejection. Reobserve once at the actual wait boundary;
+    // do not carry the stale output fallback into an otherwise settled feedback wait.
+    // No selection evaluation, notification acknowledgement or new rendering scope.
+    if (!m_bStop && !displayAdaptationPollDeadline &&
+        KODI::APPLICATION::CanReobserveFeedbackAfterOutputFallback(
+            pass, current, true, exactExecution))
+    {
+      const auto appPlayer = GetComponent<CApplicationPlayer>();
+      const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+      auto& work = appWakePort->WorkAvailable();
+      if (!work.IsClosed() && currentWinSystem->GetGfxContext().IsFullScreenVideo() &&
+          !windowManager.IsNested() && windowManager.HasStableVideoOsd(true) &&
+          appPlayer->IsPlayingVideo() && appPlayer->IsRenderingVideoLayer() &&
+          !appPlayer->IsPausedPlayback() && appPlayer->GetPlaySpeed() == 1.0f &&
+          !appPlayer->IsCaching() && !appPlayer->IsInMenu() &&
+          !appPlayer->GetSeekHandler().InProgress() && hasQuietNativeMediaGui())
+      {
+        const auto generation = work.Snapshot();
+        const auto refreshed = currentWinSystem->ObserveOwnerVideoWait();
+        const auto latest = currentWinSystem->GetOwnerPresentationDeadlines();
+        guiActiveObservation.reset();
+        const bool quietGui = hasQuietNativeMediaGui();
+        const auto projected = KODI::APPLICATION::DescribeReconciledOutputFeedbackWait(
+            pass, refreshed, latest, quietGui, exactExecution,
+            !m_bStop && !work.IsClosed() && generation == work.Snapshot());
+        if (projected)
+        {
+          pass = *projected;
+          current = latest;
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "VULKAN-FRAME-DISPATCH OWNER_OUTPUT_FALLBACK_FEEDBACK_REOBSERVED iteration={}",
+              appIteration);
+        }
+        else if (latest.videoSelection || latest.presentationRelease)
+        {
+          // A new deadline must be serviced by the ordinary dispatch boundary.
+          return;
+        }
+      }
+    }
     // Only provisional compatibility feedback is eligible for this single late
     // observation. Keep the pass generation and all reason-specific generations.
     if (!m_bStop && KODI::APPLICATION::CanReobserveSelectionAfterFeedbackFallback(

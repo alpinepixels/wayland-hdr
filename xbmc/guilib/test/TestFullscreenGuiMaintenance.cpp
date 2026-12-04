@@ -439,6 +439,98 @@ TEST(TestFullscreenGuiMaintenance, FeedbackBlockedSelectionUsesBoundedFeedbackWa
   EXPECT_FALSE(DescribeOwnerVideoRetry(observation, true));
 }
 
+TEST(TestFullscreenGuiMaintenance, ReconciledOutputFallbackUsesFreshFeedbackAuthority)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  const auto pass = DescribeOwnerRenderPass(readiness);
+  NativeOwnerWaitCause cause{};
+  ASSERT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 2ms);
+  ASSERT_EQ(cause, NativeOwnerWaitCause::OUTPUT_FALLBACK);
+
+  OwnerVideoWaitObservation observed;
+  observed.retry = OwnerVideoRetry::FEEDBACK;
+  const auto refreshed = DescribeReconciledOutputFeedbackWait(pass, observed, {}, true, false, true);
+  ASSERT_TRUE(refreshed) << "RECONCILED_OUTPUT_MUST_USE_FRESH_FEEDBACK_AUTHORITY";
+  EXPECT_FALSE(refreshed->idleAwaitingOutput);
+  EXPECT_TRUE(refreshed->idleAwaitingFeedback);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*refreshed, {}, now, false, &cause), now + 15ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::FEEDBACK);
+}
+
+TEST(TestFullscreenGuiMaintenance, ReconciledOutputFeedbackRejectsIndependentObligations)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  auto pass = DescribeOwnerRenderPass(readiness);
+  OwnerVideoWaitObservation observed;
+  observed.retry = OwnerVideoRetry::FEEDBACK;
+  OwnerPresentationDeadlines current;
+  const auto project = [&](bool quiet = true, bool exact = false, bool unchanged = true) {
+    return DescribeReconciledOutputFeedbackWait(pass, observed, current, quiet, exact, unchanged);
+  };
+  EXPECT_FALSE(project(false));
+  EXPECT_FALSE(project(true, true));
+  EXPECT_FALSE(project(true, false, false));
+  current.videoSelection = now + 1ms;
+  EXPECT_FALSE(project());
+  current.videoSelection.reset();
+  current.presentationRelease = now + 1ms;
+  EXPECT_FALSE(project());
+  current.presentationRelease.reset();
+  observed.deadlines.videoSelection = now + 1ms;
+  EXPECT_FALSE(project());
+  observed.deadlines.videoSelection.reset();
+  observed.deadlines.presentationRelease = now + 1ms;
+  EXPECT_FALSE(project());
+  observed.deadlines.presentationRelease.reset();
+  observed.compatibilityWork = OwnerCompatibilityWork::FRAME_GRAPH;
+  EXPECT_FALSE(project());
+  observed.compatibilityWork = OwnerCompatibilityWork::NONE;
+  observed.retry = OwnerVideoRetry::SELECTION;
+  EXPECT_FALSE(project());
+  observed.retry = OwnerVideoRetry::NONE;
+  EXPECT_FALSE(project());
+  observed.retry = OwnerVideoRetry::FEEDBACK;
+  observed.producerIdle = true;
+  EXPECT_FALSE(project());
+  observed.producerIdle = false;
+  for (auto flag : {&OwnerRenderPassOpportunity::idleAwaitingAdmission,
+                    &OwnerRenderPassOpportunity::idleAwaitingVideoAdmission,
+                    &OwnerRenderPassOpportunity::idleAwaitingRelease,
+                    &OwnerRenderPassOpportunity::idleAwaitingVideoSelection,
+                    &OwnerRenderPassOpportunity::idleAwaitingFeedback,
+                    &OwnerRenderPassOpportunity::frameCallbackPending,
+                    &OwnerRenderPassOpportunity::postPresentationCallback,
+                    &OwnerRenderPassOpportunity::ownerExecutionBlocked,
+                    &OwnerRenderPassOpportunity::ownerProducerIdle,
+                    &OwnerRenderPassOpportunity::settledGui,
+                    &OwnerRenderPassOpportunity::ownerReobserve})
+  {
+    pass.*flag = true;
+    EXPECT_FALSE(project());
+    pass.*flag = false;
+  }
+  pass.pendingFrameCallbackIdentity = 1;
+  EXPECT_FALSE(project());
+  pass.pendingFrameCallbackIdentity = 0;
+  pass.ownerDeadline = now + 1ms;
+  EXPECT_FALSE(project());
+  pass.ownerDeadline.reset();
+  pass.readiness.outputRetry = true;
+  EXPECT_FALSE(project());
+  pass.readiness.outputRetry = false;
+  pass.readiness.ordinaryGuiFeedbackPending = true;
+  EXPECT_FALSE(project());
+  pass.readiness.ordinaryGuiFeedbackPending = false;
+  pass.readiness.steadyStateIdle = false;
+  EXPECT_FALSE(project());
+}
+
 TEST(TestFullscreenGuiMaintenance, HeldReleaseRetainsPriorityOverExpiredSelection)
 {
   using namespace KODI::APPLICATION;

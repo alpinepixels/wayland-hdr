@@ -334,6 +334,42 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerVideoRetry(
   return pass;
 }
 
+//! A completed compatibility pass may retain an obsolete output-wait projection.
+//! Only a fresh, independently qualified feedback wait can replace that projection.
+inline bool CanReobserveFeedbackAfterOutputFallback(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    bool quietGui,
+    bool exactExecution) noexcept
+{
+  return quietGui && !exactExecution && pass.idlePresentPass && pass.idleAwaitingOutput &&
+         pass.readiness.steadyStateIdle && !pass.readiness.outputRetry &&
+         !pass.readiness.ordinaryGuiFeedbackPending && !pass.ownerExecutionBlocked &&
+         !pass.frameCallbackPending && !pass.postPresentationCallback &&
+         !pass.pendingFrameCallbackIdentity && !pass.ownerReobserve &&
+         !pass.idleAwaitingAdmission && !pass.idleAwaitingVideoAdmission &&
+         !pass.idleAwaitingRelease && !pass.idleAwaitingVideoSelection &&
+         !pass.idleAwaitingFeedback && !pass.ownerProducerIdle && !pass.settledGui &&
+         !pass.ownerDeadline && !current.videoSelection && !current.presentationRelease;
+}
+
+inline std::optional<OwnerRenderPassOpportunity> DescribeReconciledOutputFeedbackWait(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerVideoWaitObservation& observed,
+    const OwnerPresentationDeadlines& current,
+    bool quietGui,
+    bool exactExecution,
+    bool unchangedWork) noexcept
+{
+  if (!unchangedWork || !CanReobserveFeedbackAfterOutputFallback(pass, current, quietGui,
+                                                                 exactExecution) ||
+      observed.compatibilityWork != OwnerCompatibilityWork::NONE || observed.producerIdle ||
+      observed.retry != OwnerVideoRetry::FEEDBACK || observed.deadlines.videoSelection ||
+      observed.deadlines.presentationRelease)
+    return std::nullopt;
+  return DescribeOwnerVideoRetry(observed, true);
+}
+
 //! A current native callback is an existing scheduling obligation, not a request to
 //! query PrepareRenderFrame again. A due independent operation retains priority.
 inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerCallbackWait(
