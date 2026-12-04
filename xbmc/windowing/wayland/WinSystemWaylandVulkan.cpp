@@ -4415,11 +4415,11 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
   // does not authorize a new deadline, a draw, or an unbounded wait.
   if (OutstandingNativePresentationFeedbackCount() != 0)
   {
-    // A settled SDR selection frontier blocked only by presentation feedback
-    // has a producer of notifications already. Reuse the bounded feedback wait
-    // instead of polling a scheduler that cannot yet commit its timing witness.
-    // Keep existing exact deadlines and other output modes on their own path.
-    if (!pq && independentSelection && !deadlines.videoSelection &&
+    // A settled selection frontier blocked only by presentation feedback
+    // has a producer of notifications already, regardless of output encoding.
+    // Reuse the bounded feedback wait instead of polling a scheduler that
+    // cannot yet commit its timing witness. Preserve independent deadlines.
+    if (independentSelection && !deadlines.videoSelection &&
         !deadlines.presentationRelease)
     {
       KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
