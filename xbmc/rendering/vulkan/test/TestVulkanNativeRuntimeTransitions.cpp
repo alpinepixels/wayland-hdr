@@ -866,6 +866,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   bool futureTCompletedWhileACurrent{};
   bool futureTPublishedAfterBSelection{};
   bool preparedVideoGuiAdoptedByOwner{};
+  bool adoptedPqSubmissionObserved{};
   bool presentRenderLateTProgressionQualified{};
   bool pendingCurrentTBlockedAtLatePresentQualified{};
   bool lateTDeferredDuringVideoReplacementQualified{};
@@ -27731,7 +27732,33 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           {
             CompleteTimeline(state);
           }
+          const bool observeAdoptedPq = qualifyRetainedQueuedCompositionObservation &&
+                                        index == 1 && !adoptedPqSubmissionObserved;
+          const bool autoCompleteBeforeObservation = state.autoComplete;
+          if (observeAdoptedPq)
+            state.autoComplete = false;
+          const auto observeAdoptedSubmission = [&]()
+          {
+            if (!observeAdoptedPq || adoptedPqSubmissionObserved)
+              return;
+            auto* const coordinator = mutablePqVideoCandidate->FrameCoordinator();
+            const auto& output = mutablePqVideoCandidate->PqOutputGraph()->Executor();
+            if (output.State() != VulkanPqOutputExecutorStatus::PENDING ||
+                output.CurrentWorkTicket() != std::optional{issue.ticket} ||
+                coordinator->HasPreparedVideoGuiOutput())
+              return;
+            adoptedPqSubmissionObserved = true;
+            EXPECT_EQ(mutablePqVideoCandidate->CompositionGraph()->Executor().SubmissionCount(),
+                      selectedBCurrentCompositionSubmissions);
+            EXPECT_GT(output.CompletionToken().timelineValue, state.completedValue);
+            EXPECT_TRUE(coordinator->OwnsSubmittedVideoPqOutput())
+                << "ADOPTED_PQ_OUTPUT_MUST_RETAIN_COORDINATOR";
+            EXPECT_EQ(coordinator->ObservePendingFrameExecutionCompletion(),
+                      std::optional{output.CompletionToken()})
+                << "ADOPTED_PQ_OUTPUT_MUST_RETAIN_COORDINATOR: exact completion marker";
+          };
           const bool began = system.BeginRender();
+          observeAdoptedSubmission();
           observeTicket("after-begin-render");
           if (qualifyPresentRenderLateTProgression && index == 1 && progression == 0)
           {
@@ -27991,6 +28018,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               state.autoComplete = true;
             }
           }
+          observeAdoptedSubmission();
           observeTicket("after-present-render");
           if (const auto submitted =
                   CTestVulkanNativeTransportAccess::SubmittedPermitFor(
@@ -28023,6 +28051,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    delayedCompletionOwnerPass, 0});
             }
           }
+          observeAdoptedSubmission();
+          if (observeAdoptedPq)
+            state.autoComplete = autoCompleteBeforeObservation;
           observeTicket("after-end-render");
           if (qualifyFutureTBeforeCurrentSelection && index == 1 && progression < 8)
           {
@@ -28995,6 +29026,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                          << " wsi=" << issue.wsi.serial << " wsiReleased="
                          << issue.releaseObserved << " feedback=" << issue.feedbackId
                          << " accepted=" << issue.attempt.IsValid();
+      }
+      if (qualifyRetainedQueuedCompositionObservation)
+      {
+        EXPECT_TRUE(adoptedPqSubmissionObserved)
+            << "ADOPTED_PQ_OUTPUT_MUST_RETAIN_COORDINATOR: accepted pending B must be observed";
       }
       if (qualifyFutureTBeforeCurrentSelection)
       {

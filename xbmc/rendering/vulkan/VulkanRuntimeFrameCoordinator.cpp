@@ -2517,6 +2517,64 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
   return ReconcileComposition();
 }
 
+bool VulkanRuntimeFrameCoordinator::HasCompletedProducerWithIdleExecutor(
+    const VulkanCompositionTargetLease& lease,
+    const VulkanCompletionToken& producer) const noexcept
+{
+  if (!m_composition || !lease.IsValid() || !producer.IsValid() ||
+      producer.executionContext != m_composition->ExecutionContext())
+    return false;
+  const auto& executor = m_composition->Executor();
+  if (executor.State() != VulkanCompositionFrameStatus::SUCCESS ||
+      executor.HasPendingCompletionToken() || executor.HasOutputLease() ||
+      executor.HasCompletedResult() || executor.HasVideoLease() ||
+      executor.HasVideoReadLease() || executor.HasGuiLease())
+    return false;
+
+  // The preparation executor has already settled the producer. Its exact pool
+  // slot may be PENDING again because the PQ consumer reserved a dependent read.
+  // Neither that reservation nor an idle ordinary executor is completion proof.
+  const auto slot = m_composition->Targets().ObserveSlot(lease.Identity().slot);
+  return slot && slot->identity == lease.Identity() && slot->targetValid &&
+         slot->producerComplete && slot->producerCompletion == producer &&
+         (slot->state == VulkanCompositionTargetSlotState::COMPLETE ||
+          slot->state == VulkanCompositionTargetSlotState::PENDING);
+}
+
+bool VulkanRuntimeFrameCoordinator::CanProgressAdoptedVideoPqOutput(
+    const VulkanRuntimeFrameInput& currentInput) const noexcept
+{
+  if (!m_pqOutput || m_output || !m_compositionTarget || m_pendingCompositionTarget ||
+      m_pendingPqSubmitted || HasPendingVideoGraphAttachment() ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE ||
+      m_input.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
+      currentInput.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
+      !m_input.videoFrame || !m_input.videoFrame->IsValid() ||
+      !m_input.videoFrame->workTicket || m_input.videoFrame->fieldOperation ||
+      !currentInput.videoFrame || !currentInput.videoFrame->IsValid() ||
+      !currentInput.videoExpected || !m_input.videoExpected ||
+      currentInput.videoFrame->workTicket != m_input.videoFrame->workTicket ||
+      currentInput.videoFrame->source != m_input.videoFrame->source ||
+      currentInput.outputTransformGeneration != m_input.outputTransformGeneration ||
+      currentInput.realizationGeneration != m_input.realizationGeneration ||
+      m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+      currentInput.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return false;
+
+  const auto& completed = *m_compositionTarget;
+  if (!completed.IsValid() || completed.lease.Identity() != completed.view.identity ||
+      completed.videoSourceIdentity != std::optional{m_input.videoFrame->source} ||
+      completed.workTicket != m_input.videoFrame->workTicket || completed.fieldOutputOperation ||
+      completed.mode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+      completed.executionContext != m_pqOutput->ExecutionContext() ||
+      !HasCompletedProducerWithIdleExecutor(completed.lease, completed.producerCompletion))
+    return false;
+
+  const auto slot = m_composition->Targets().ObserveSlot(completed.view.identity.slot);
+  return slot && slot->state == VulkanCompositionTargetSlotState::COMPLETE &&
+         !slot->dependentReadReserved && !slot->dependentReadSubmitted;
+}
+
 VulkanRuntimeFrameCoordinatorStatus
 VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
     uint64_t diagnosticOpportunityIdentity) noexcept
@@ -2592,7 +2650,11 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
   }
 
   const auto compositionBefore = m_composition->Executor().State();
-  const auto compositionStatus = m_composition->Executor().Reconcile();
+  const bool producerAlreadySettled = HasCompletedProducerWithIdleExecutor(
+      m_pendingCompositionTarget->lease, m_pendingCompositionTarget->producerCompletion);
+  const auto compositionStatus = producerAlreadySettled
+                                     ? VulkanCompositionFrameStatus::COMPLETE
+                                     : m_composition->Executor().Reconcile();
   const auto compositionAfter = m_composition->Executor().State();
   const bool compositionPending = compositionStatus == VulkanCompositionFrameStatus::PENDING;
   emit(KODI::UTILS::FlightPqGuiReconcileReason::COMPOSITION_RECONCILE,
@@ -2825,7 +2887,7 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
 
   const auto executorBeforeRearm = m_composition->Executor().State();
-  const bool rearmed = m_composition->Executor().RearmForNextFrame();
+  const bool rearmed = producerAlreadySettled || m_composition->Executor().RearmForNextFrame();
   emit(KODI::UTILS::FlightPqGuiReconcileReason::EXECUTOR_REARM,
        static_cast<uint16_t>(rearmed),
        {invocation, diagnosticOpportunityIdentity, 1,
@@ -3846,9 +3908,14 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
   const auto compositionState = m_composition
                                     ? m_composition->Executor().State()
                                     : VulkanCompositionFrameStatus::INVALID_STATE;
+  const bool producerAlreadySettled =
+      m_pendingCompositionTarget && m_pqOutput && IsVideoCompositionMode(m_input.compositionMode) &&
+      m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      HasCompletedProducerWithIdleExecutor(m_pendingCompositionTarget->lease,
+                                           m_pendingCompositionTarget->producerCompletion);
   const bool exactCompositionSubmission =
       failedUnsubmittedVideoComposition &&
-      (compositionState == VulkanCompositionFrameStatus::COMPLETE ||
+      (producerAlreadySettled || compositionState == VulkanCompositionFrameStatus::COMPLETE ||
        (compositionState == VulkanCompositionFrameStatus::PENDING &&
         m_composition->Executor().HasPendingCompletionToken() &&
         m_composition->Executor().PendingCompletionValue() ==
@@ -3863,10 +3930,16 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
   // The transferred producer lease has no submitted downstream consumer.
   // Keep it until the executor observes completion and the pool accepts release.
   auto& executor = m_composition->Executor();
-  const auto status = executor.Reconcile();
+  const auto status = producerAlreadySettled ? VulkanCompositionFrameStatus::COMPLETE
+                                            : executor.Reconcile();
   if (status == VulkanCompositionFrameStatus::PENDING)
     return m_state;
   if (status != VulkanCompositionFrameStatus::COMPLETE)
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  if (producerAlreadySettled &&
+      m_composition->Targets().State(m_pendingCompositionTarget->view.identity.slot) ==
+          VulkanCompositionTargetSlotState::PENDING &&
+      m_composition->Targets().Poll() == VulkanCompositionTargetPoolStatus::CONTAINED)
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   const auto targetIdentity = m_pendingCompositionTarget->view.identity;
   const auto completionValue = m_pendingCompositionTarget->producerCompletion.timelineValue;
@@ -3876,7 +3949,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
       VulkanCompositionTargetPoolStatus::ACQUIRED)
     return m_state;
   m_pendingCompositionTarget.reset();
-  if (!executor.RearmForNextFrame())
+  if (!producerAlreadySettled && !executor.RearmForNextFrame())
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   ResetTransient();
   if (exactCompositionSubmission)

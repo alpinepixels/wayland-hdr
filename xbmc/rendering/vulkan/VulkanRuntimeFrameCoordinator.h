@@ -599,6 +599,10 @@ public:
   {
     return m_pendingVideoRuntimeGeneration;
   }
+  //! Admit an already-completed, adopted VIDEO_GUI producer to the coordinator-owned PQ path.
+  //! This observes only the exact retained lease and input; it submits no work.
+  [[nodiscard]] bool CanProgressAdoptedVideoPqOutput(
+      const VulkanRuntimeFrameInput& currentInput) const noexcept;
   [[nodiscard]] std::optional<VulkanCompletedCompositionTarget> TakeCompletedComposition() noexcept;
   //! Read-only source identity for the exact completed VIDEO_GUI composition retained by this
   //! coordinator. It does not transfer the composition target or its lease.
@@ -718,6 +722,9 @@ private:
       bool allowOutputSubmission = true) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileOutput(
       uint64_t diagnosticOpportunityIdentity) noexcept;
+  [[nodiscard]] bool HasCompletedProducerWithIdleExecutor(
+      const VulkanCompositionTargetLease& lease,
+      const VulkanCompletionToken& producer) const noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoGui(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingGuiOnlySdr(

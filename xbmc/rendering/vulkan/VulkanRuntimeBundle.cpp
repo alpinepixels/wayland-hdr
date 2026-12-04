@@ -4243,6 +4243,25 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
           static_cast<int>(m_native.pqOutput->Executor().State()),
           m_native.pqOutput->Publication().HasCurrent());
     }
+    else if (mode == NativeFrameProgressMode::NORMAL && IsActive() &&
+             videoDiagnosticMode == VulkanVideoDiagnosticMode::NORMAL &&
+             !m_videoGraphDetachPending && !m_unsubmittedPresentationRevoked &&
+             m_frameCoordinator->CanProgressAdoptedVideoPqOutput(input))
+    {
+      // The completed preparation has become the exact current VIDEO_GUI input.
+      // Keep its lease in the existing coordinator transaction through the PQ
+      // consumer, so completion and presentation release have one owner.
+      const auto status = m_frameCoordinator->Reconcile(diagnosticOpportunityIdentity);
+      if (progressFlightEnabled)
+      {
+        progressFlags |= uint64_t{1} << 13;
+        progressResult = static_cast<int>(status);
+      }
+      LogVideoGuiCompositionState(2, static_cast<int>(status), &input.videoFrame->source);
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO, "VULKAN-FRAME-DISPATCH PQ_OUTPUT_ADOPTED_COORDINATOR status={} outputState={}",
+          static_cast<int>(status), static_cast<int>(m_native.pqOutput->Executor().State()));
+    }
     else
     {
       auto completed = m_frameCoordinator->TakeCompletedComposition();
