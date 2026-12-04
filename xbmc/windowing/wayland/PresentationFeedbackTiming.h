@@ -194,6 +194,23 @@ enum class EarlyVideoSelectionCadenceBound
   ALIGNED_LATE_CADENCE_SIDE,
 };
 
+//! Select the cadence bound only for an admitted fullscreen video execution.
+//! PQ requires the runtime's exact output contract and an expected video frame;
+//! the late-side certificate remains limited to the existing SDR lane.
+inline EarlyVideoSelectionCadenceBound QualifyEarlyVideoSelectionCadenceBound(
+    bool fullscreenVideo,
+    bool pqOutputContract,
+    bool videoFrameExpected,
+    bool lateCadenceSide)
+{
+  if (!fullscreenVideo || (pqOutputContract && !videoFrameExpected))
+    return EarlyVideoSelectionCadenceBound::MAXIMUM_OFFSET;
+  if (pqOutputContract)
+    return EarlyVideoSelectionCadenceBound::ALIGNED_NEAR_DUE_BOUNDARY;
+  return lateCadenceSide ? EarlyVideoSelectionCadenceBound::ALIGNED_LATE_CADENCE_SIDE
+                          : EarlyVideoSelectionCadenceBound::ALIGNED_NEAR_DUE_BOUNDARY;
+}
+
 //! A bounded wake at the first grid step that could make a verified EARLY
 //! picture eligible. The caller supplies the raw (pre-cadence-hold) distance
 //! to the near-due boundary in DVD clock microseconds. A stale anchor or

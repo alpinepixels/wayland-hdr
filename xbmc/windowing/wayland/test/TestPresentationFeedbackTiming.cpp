@@ -576,6 +576,46 @@ TEST(TestPresentationFeedbackTiming, AlignedNearDueBoundPreservesCadenceEligibil
   }
 }
 
+TEST(TestPresentationFeedbackTiming, NearDueBoundRequiresQualifiedPqVideoExecution)
+{
+  using Bound = EarlyVideoSelectionCadenceBound;
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, true, true, false),
+            Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, true, false, false),
+            Bound::MAXIMUM_OFFSET);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(false, true, true, false),
+            Bound::MAXIMUM_OFFSET);
+
+  // Existing SDR admission and its narrower late-side certificate retain
+  // their established classification.
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, false, false, false),
+            Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, false, true, true),
+            Bound::ALIGNED_LATE_CADENCE_SIDE);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(false, false, true, true),
+            Bound::MAXIMUM_OFFSET);
+
+  constexpr int64_t refresh = 8'333'333;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  const int64_t now = sample.presentedNs + 1'000'000;
+  const auto target =
+      ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target);
+  const auto nearDueBound = QualifyEarlyVideoSelectionCadenceBound(true, true, true, false);
+  const auto pqDelay = ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 30'000.0, refresh / 1000.0, nullptr,
+      nearDueBound);
+  const auto conservativeDelay = ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target, lead, margin, age, 30'000.0, refresh / 1000.0, nullptr,
+      Bound::MAXIMUM_OFFSET);
+  ASSERT_TRUE(pqDelay && conservativeDelay);
+  EXPECT_GT(*pqDelay, *conservativeDelay)
+      << "the qualified PQ route must consume the aligned boundary's additional safe grid steps";
+}
+
 TEST(TestPresentationFeedbackTiming, StableLateCadenceSideSkipsOnlyEarlyStatePreservingSteps)
 {
   using Bound = EarlyVideoSelectionCadenceBound;

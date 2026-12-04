@@ -4113,16 +4113,16 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
     return false;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
   selectionQualification = SelectionQualification::DEADLINE_UNQUALIFIED;
-  using CadenceBound = KODI::WINDOWING::WAYLAND::EarlyVideoSelectionCadenceBound;
-  // Restrict the tighter near-due bound to the ordinary fullscreen SDR lane.
-  // The scheduler still evaluates the real clock and cadence side at the wake.
-  const bool alignedSdr = GetGfxContext().IsFullScreenVideo() &&
-                          !runtime.PqOutputContract().has_value();
-  auto cadenceBound = alignedSdr ? CadenceBound::ALIGNED_NEAR_DUE_BOUNDARY
-                                 : CadenceBound::MAXIMUM_OFFSET;
-  if (alignedSdr && timing.lateCadenceSide &&
-      runtime.OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR)
-    cadenceBound = CadenceBound::ALIGNED_LATE_CADENCE_SIDE;
+  // The selected frame is still evaluated against the live clock and cadence
+  // side at the wake. PQ may use the aligned near-due boundary only while this
+  // exact runtime carries its PQ output contract and expects video execution.
+  const bool pqOutputContract = runtime.PqOutputContract().has_value();
+  const bool lateSdrCadenceSide =
+      !pqOutputContract && timing.lateCadenceSide &&
+      runtime.OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  const auto cadenceBound = KODI::WINDOWING::WAYLAND::QualifyEarlyVideoSelectionCadenceBound(
+      GetGfxContext().IsFullScreenVideo(), pqOutputContract, runtime.IsVideoFrameExpected(),
+      lateSdrCadenceSide);
   const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
       {presentedNs, refreshNs}, nowNs,
       m_selectedTargetVblankNs.load(std::memory_order_relaxed),
