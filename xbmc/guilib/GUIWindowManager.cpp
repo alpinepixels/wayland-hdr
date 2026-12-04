@@ -718,7 +718,10 @@ bool CGUIWindowManager::Add(CGUIWindow* pWindow)
       return false;
     }
 
-    m_mapWindows.insert(std::make_pair(id, windowPtr));
+    {
+      std::lock_guard registryLock(m_windowRegistryMutex);
+      m_mapWindows.insert(std::make_pair(id, windowPtr));
+    }
     m_processWindowSnapshot.reset();
     NotifyWindowInformationChanged();
   }
@@ -793,7 +796,14 @@ void CGUIWindowManager::Remove(int id)
     // Release the cached snapshot before dropping map ownership.
     // An in-progress Process call independently retains its snapshot.
     m_processWindowSnapshot.reset();
-    m_mapWindows.erase(it);
+    std::shared_ptr<CGUIWindow> retired;
+    {
+      std::lock_guard registryLock(m_windowRegistryMutex);
+      retired = std::move(it->second);
+      m_mapWindows.erase(it);
+    }
+    // Release registry ownership outside the narrow lock, on the original owner.
+    retired.reset();
     NotifyWindowInformationChanged();
   }
   else
@@ -2444,6 +2454,32 @@ CGUIWindow* CGUIWindowManager::GetWindow(int id) const
   if (it != m_mapWindows.end())
     return it->second.get();
   return nullptr;
+}
+
+std::weak_ptr<CGUIWindow> CGUIWindowManager::GetWindowIdentity(int id) const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  const auto it = m_mapWindows.find(id);
+  return it != m_mapWindows.end() ? std::weak_ptr<CGUIWindow>{it->second}
+                                 : std::weak_ptr<CGUIWindow>{};
+}
+
+bool CGUIWindowManager::TryGetRegisteredWindowProperty(
+    int id, const std::weak_ptr<CGUIWindow>& identity, const std::string& key, CVariant& value) const
+{
+  // A caller may own a language lock: neither lock may block. Keep the map
+  // owner in place until the copied property is complete, without taking
+  // another shared owner that could destroy a GUI window on this thread.
+  std::unique_lock registryLock(m_windowRegistryMutex, std::try_to_lock);
+  if (!registryLock.owns_lock())
+    return false;
+
+  const auto it = m_mapWindows.find(id);
+  if (it == m_mapWindows.end() || identity.owner_before(it->second) ||
+      it->second.owner_before(identity))
+    return false;
+
+  return it->second->TryGetProperty(key, value);
 }
 
 bool CGUIWindowManager::ProcessRenderLoop(bool renderOnly)

@@ -112,6 +112,9 @@ namespace XBMCAddon
         if (!pWindow)
           throw WindowException("Window id does not exist");
 
+        m_existingWindowRegistrationId = existingWindowId;
+        m_existingWindowIdentity =
+            CServiceBroker::GetGUI()->GetWindowManager().GetWindowIdentity(existingWindowId);
         m_existingWindowProxy =
             std::make_unique<ProxyExistingWindowInterceptor>(pWindow);
         setWindow(m_existingWindowProxy.get());
@@ -632,11 +635,31 @@ namespace XBMCAddon
     String Window::getProperty(const char* key)
     {
       XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
       std::string lowerKey = key;
       StringUtils::ToLower(lowerKey);
-      std::string value = ref(window)->GetProperty(lowerKey).asString();
-      return value;
+
+      if (existingWindow && m_existingWindowProxy)
+      {
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        CVariant value;
+        if (manager.TryGetRegisteredWindowProperty(m_existingWindowRegistrationId,
+                                                  m_existingWindowIdentity, lowerKey, value))
+          return value.asString();
+
+        // Contended reads keep the original language/graphics lock order.
+        // Revalidate registration under graphics ownership before dereference.
+        SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                        languageHook);
+        const auto current = manager.GetWindowIdentity(m_existingWindowRegistrationId);
+        if (current.expired() || current.owner_before(m_existingWindowIdentity) ||
+            m_existingWindowIdentity.owner_before(current))
+          throw WindowException("Window id does not exist");
+        return manager.GetWindow(m_existingWindowRegistrationId)->GetProperty(lowerKey).asString();
+      }
+
+      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                      languageHook);
+      return ref(window)->GetProperty(lowerKey).asString();
     }
 
     void Window::clearProperty(const char* key)

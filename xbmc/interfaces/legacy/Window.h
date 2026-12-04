@@ -18,6 +18,10 @@
 #include <mutex>
 #include <vector>
 
+#ifndef SWIG
+class CGUIWindow;
+#endif
+
 namespace XBMCAddon
 {
   namespace xbmcgui
@@ -194,6 +198,8 @@ namespace XBMCAddon
       // Python-created GUI windows retain their existing
       // GUI window manager ownership and retirement path.
       std::unique_ptr<InterceptorBase> m_existingWindowProxy;
+      std::weak_ptr<CGUIWindow> m_existingWindowIdentity;
+      int m_existingWindowRegistrationId{-1};
 #endif
 
       void doAddControl(Control* pControl, CCriticalSection* gcontext, bool wait);

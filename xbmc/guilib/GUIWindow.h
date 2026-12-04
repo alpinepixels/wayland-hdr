@@ -192,6 +192,9 @@ public:
    */
   CVariant GetProperty(const std::string &key) const;
 
+  // Copy a property only when its existing lock is immediately available.
+  bool TryGetProperty(const std::string& key, CVariant& value) const;
+
   /*! \brief Clear a all the window's properties
    \sa SetProperty, HasProperty, GetProperty
    */
@@ -309,6 +312,7 @@ protected:
   bool m_custom;
 
 private:
+  CVariant GetPropertyLocked(const std::string& key) const;
   std::map<std::string, CVariant, icompare> m_mapProperties;
   std::map<INFO::InfoPtr, bool> m_xmlIncludeConditions; ///< \brief used to store conditions used to resolve includes for this window
 };

@@ -20,6 +20,7 @@
 #include <deque>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -222,6 +223,16 @@ public:
    */
   CGUIWindow* GetWindow(int id) const;
 
+  // Non-owning registration identity; never extends native window lifetime.
+  std::weak_ptr<CGUIWindow> GetWindowIdentity(int id) const;
+
+  // Nonblocking property read, validated against the original registration.
+  // False means the caller must use the existing synchronized path.
+  bool TryGetRegisteredWindowProperty(int id,
+                                      const std::weak_ptr<CGUIWindow>& identity,
+                                      const std::string& key,
+                                      CVariant& value) const;
+
   /*! \brief Return the dialog window with the given id or null.
    *
    * \param id the dialog window id
@@ -358,6 +369,9 @@ private:
 
   bool HandleAction(const CAction &action) const;
 
+  // Registry mutation also holds the graphics lock. The narrow lock is
+  // never held across callbacks, window destruction or graphics lock acquisition.
+  mutable std::mutex m_windowRegistryMutex;
   std::unordered_map<int, std::shared_ptr<CGUIWindow>> m_mapWindows;
 
   // Immutable processing snapshot, invalidated under the graphics

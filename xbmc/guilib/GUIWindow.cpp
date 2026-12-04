@@ -1222,6 +1222,21 @@ void CGUIWindow::SetProperty(const std::string &strKey, const CVariant &value)
 CVariant CGUIWindow::GetProperty(const std::string &strKey) const
 {
   std::unique_lock<CCriticalSection> lock(const_cast<CGUIWindow&>(*this));
+  return GetPropertyLocked(strKey);
+}
+
+bool CGUIWindow::TryGetProperty(const std::string& key, CVariant& value) const
+{
+  std::unique_lock<CCriticalSection> lock(const_cast<CGUIWindow&>(*this), std::try_to_lock);
+  if (!lock.owns_lock())
+    return false;
+
+  value = GetPropertyLocked(key);
+  return true;
+}
+
+CVariant CGUIWindow::GetPropertyLocked(const std::string& strKey) const
+{
   std::map<std::string, CVariant, icompare>::const_iterator iter = m_mapProperties.find(strKey);
   if (iter == m_mapProperties.end())
     return CVariant(CVariant::VariantTypeNull);
