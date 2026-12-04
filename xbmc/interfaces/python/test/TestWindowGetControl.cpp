@@ -12,6 +12,7 @@
 #include "application/Application.h"
 #include "guilib/GUIButtonControl.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIDialog.h"
 #include "guilib/GUILabel.h"
 #include "guilib/GUITexture.h"
 #include "guilib/GUIToggleButtonControl.h"
@@ -19,18 +20,21 @@
 #include "guilib/GUIWindowManager.h"
 #include "interfaces/legacy/Control.h"
 #include "interfaces/legacy/LanguageHook.h"
+#include "interfaces/legacy/ModuleXbmcgui.h"
 #include "interfaces/legacy/ListItem.h"
 #include "interfaces/legacy/Window.h"
 #include "interfaces/legacy/WindowException.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
 #include "utils/Variant.h"
+#include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
 #include <chrono>
 #include <future>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -1096,4 +1100,87 @@ TEST_F(TestWindowGetControl, ContendedBorrowedPropertyMutationRejectsReplacement
   EXPECT_EQ(hook->closes, 1u);
   EXPECT_EQ(manager.GetWindow(id)->GetProperty("key").asString(), "replacement");
   manager.Remove(id);
+}
+
+
+TEST_F(TestWindowGetControl, UncontendedWindowIdObservationsAvoidLanguageTransitions)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_EQ(XBMCAddon::LanguageHook::GetLanguageHook(), hook.get());
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowId(), manager.GetActiveWindow());
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), WINDOW_INVALID);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, WindowDialogObservationPreservesModalOrdering)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int firstId = WINDOW_ID + 40;
+  constexpr int secondId = WINDOW_ID + 41;
+  constexpr int modelessId = WINDOW_ID + 42;
+  auto* first = new CGUIDialog(firstId, "");
+  auto* second = new CGUIDialog(secondId, "");
+  auto* modeless = new CGUIDialog(modelessId, "", DialogModalityType::MODELESS);
+  ASSERT_TRUE(manager.Add(first));
+  ASSERT_TRUE(manager.Add(second));
+  ASSERT_TRUE(manager.Add(modeless));
+  manager.RegisterDialog(first);
+  manager.RegisterDialog(second);
+  manager.RegisterDialog(modeless);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), secondId);
+  manager.RemoveDialog(secondId);
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), firstId);
+  manager.RemoveDialog(firstId);
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), WINDOW_INVALID);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  manager.Remove(modelessId);
+  manager.Remove(secondId);
+  manager.Remove(firstId);
+}
+
+TEST_F(TestWindowGetControl, ContendedWindowIdObservationsPreserveLanguageBoundary)
+{
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  using Query = long (*)();
+  const Query queries[] = {XBMCAddon::xbmcgui::getCurrentWindowId,
+                           XBMCAddon::xbmcgui::getCurrentWindowDialogId};
+  const long expected[] = {manager.GetActiveWindow(), manager.GetTopmostModalDialog()};
+  for (unsigned int i = 0; i < 2; ++i)
+  {
+    std::promise<void> ready;
+    std::promise<void> release;
+    auto readyFuture = ready.get_future();
+    auto released = release.get_future();
+    std::thread holder([&]
+    {
+      std::unique_lock lock(gfx);
+      ready.set_value();
+      // A bounded wait prevents a broken fast path from hanging the test.
+      released.wait_for(std::chrono::seconds(2));
+    });
+    readyFuture.wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      release.set_value();
+      signalled = true;
+    };
+    EXPECT_EQ(queries[i](), expected[i]);
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  }
 }
