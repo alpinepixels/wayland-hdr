@@ -15,6 +15,11 @@
 #include "dialogs/GUIDialogNumeric.h"
 #include "dialogs/GUIDialogProgress.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIBaseContainer.h"
+#include "guilib/GUIFixedListContainer.h"
+#include "guilib/GUIListContainer.h"
+#include "guilib/GUIPanelContainer.h"
+#include "guilib/GUIWrappingListContainer.h"
 #include "guilib/GUIControlGroupList.h"
 #include "guilib/GUITextBox.h"
 #include "guilib/GUIWindowManager.h"
@@ -38,8 +43,40 @@
 #include "view/GUIViewState.h"
 #include "windows/GUIMediaWindow.h"
 
+#include <typeinfo>
+
 using namespace KODI::GUILIB;
 using namespace KODI::GUILIB::GUIINFO;
+
+namespace
+{
+const CGUIControl* ResolveContainerConditionControl(int contextWindow, const CGUIInfo& info)
+{
+  if (info.GetData1())
+  {
+    CGUIWindow* window = GUIINFO::GetWindow(contextWindow);
+    return window ? window->GetControl(info.GetData1()) : nullptr;
+  }
+  return GUIINFO::GetActiveContainer(0, contextWindow);
+}
+} // namespace
+
+std::optional<bool> CGUIControlsGUIInfo::TryGetContainerUpdating(int contextWindow,
+                                                                 const CGUIInfo& info) const
+{
+  if (info.GetInfo() != CONTAINER_ISUPDATING)
+    return std::nullopt;
+  const auto* control = ResolveContainerConditionControl(contextWindow, info);
+  if (!control)
+    return std::nullopt;
+  // Only these concrete controls have the audited IsUpdating semantics.
+  // Do not bypass custom GetCondition implementations or unanswered queries.
+  const auto& type = typeid(*control);
+  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer) &&
+      type != typeid(CGUIWrappingListContainer) && type != typeid(CGUIPanelContainer))
+    return std::nullopt;
+  return static_cast<const CGUIBaseContainer*>(control)->TryIsUpdating();
+}
 
 void CGUIControlsGUIInfo::SetContainerMoving(int id, bool next, bool scrolling)
 {
@@ -595,27 +632,10 @@ bool CGUIControlsGUIInfo::GetBool(bool& value,
     case CONTAINER_ISUPDATING:
     case CONTAINER_HAS_PARENT_ITEM:
     {
-      if (info.GetData1())
+      if (const auto* control = ResolveContainerConditionControl(contextWindow, info))
       {
-        CGUIWindow* window{GUIINFO::GetWindow(contextWindow)};
-        if (window)
-        {
-          const CGUIControl* control = window->GetControl(info.GetData1());
-          if (control)
-          {
-            value = control->GetCondition(info.GetInfo(), info.GetData2());
-            return true;
-          }
-        }
-      }
-      else
-      {
-        const CGUIControl* activeContainer = GUIINFO::GetActiveContainer(0, contextWindow);
-        if (activeContainer)
-        {
-          value = activeContainer->GetCondition(info.GetInfo(), info.GetData2());
-          return true;
-        }
+        value = control->GetCondition(info.GetInfo(), info.GetData2());
+        return true;
       }
       break;
     }

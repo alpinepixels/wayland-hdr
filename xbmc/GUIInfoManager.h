@@ -100,6 +100,8 @@ public:
   // result means the ordinary evaluator must run after releasing those guards.
   static bool IsBoundedWindowCondition(std::string_view expression);
   std::optional<bool> TryEvaluateWindowCondition(const std::string& expression, int context);
+  // Internal single-condition dispatch; requires the same guards as above.
+  std::optional<bool> TryGetContainerUpdating(int condition, int context);
 
   // Only boolean routes with an explicit producer contract may certify a cached read.
   bool CanObserveBooleanInformationDependency(int condition) const;

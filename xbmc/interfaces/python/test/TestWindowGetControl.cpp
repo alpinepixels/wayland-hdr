@@ -14,6 +14,11 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUILabel.h"
+#include "guilib/GUIListContainer.h"
+#include "guilib/listproviders/DirectoryProvider.h"
+#include "guilib/listproviders/MultiProvider.h"
+#include "guilib/listproviders/StaticProvider.h"
+#include "utils/XBMCTinyXML.h"
 #include "guilib/GUITexture.h"
 #include "guilib/GUIToggleButtonControl.h"
 #include "guilib/GUIWindow.h"
@@ -1341,4 +1346,222 @@ TEST_F(TestWindowGetControl, ContendedWindowConditionRetainsLanguageBoundary)
     EXPECT_EQ(hook->opens, 1u);
     EXPECT_EQ(hook->closes, 1u);
   }
+}
+
+
+TEST_F(TestWindowGetControl, UncontendedContainerConditionAvoidsLanguageTransitions)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = WINDOW_ID + 60;
+  constexpr int controlId = 55;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, controlId, 0, 0, 100, 100, VERTICAL,
+                                        CScroller{}, 0);
+  dialog->AddControl(control);
+  control->SetFocus(true);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  gui.GetInfoManager().ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container.IsUpdating"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+class CContainerUpdatingTestAccess
+{
+public:
+  static void Install(CGUIBaseContainer& container, std::unique_ptr<IListProvider> provider)
+  {
+    // Build the fixture without starting a directory job or subscribing to services.
+    container.m_listProvider = std::move(provider);
+  }
+  static CCriticalSection& Section(CDirectoryProvider& provider, bool subscription)
+  {
+    return subscription ? provider.m_subscriptionSection : provider.m_section;
+  }
+};
+
+TEST_F(TestWindowGetControl, ContainerConditionPreservesProviderStateAndRefresh)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 61;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, id);
+  auto* directory = provider.get();
+  CContainerUpdatingTestAccess::Install(*control, std::move(provider));
+  dialog->AddControl(control);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  info.ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_TRUE(directory->OnEventPublished());
+  // A newly invalidated provider must not bypass the existing expression epoch.
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  EXPECT_TRUE(info.EvaluateBool("Container(55).IsUpdating", id));
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, ContendedContainerProviderDoesNotPublishFailedObservation)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 62;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, id);
+  auto* directory = provider.get();
+  CContainerUpdatingTestAccess::Install(*control, std::move(provider));
+  dialog->AddControl(control);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (bool subscription : {false, true})
+  {
+    directory->Reset();
+    info.ResetCache();
+    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+    info.ResetCache();
+    std::promise<void> ready, release;
+    auto released = release.get_future();
+    std::thread holder([&]
+    {
+      std::unique_lock lock(CContainerUpdatingTestAccess::Section(*directory, subscription));
+      ready.set_value();
+      released.wait_for(std::chrono::seconds(3));
+    });
+    ready.get_future().wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      release.set_value();
+      signalled = true;
+      directory->OnEventPublished();
+    };
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  }
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, UnknownContainerProviderRetainsLanguageBoundary)
+{
+  class UnknownProvider final : public IListProvider
+  {
+  public:
+    UnknownProvider() : IListProvider(0) {}
+    std::unique_ptr<IListProvider> Clone() override { return std::make_unique<UnknownProvider>(); }
+    bool Update(bool) override { return false; }
+    void Fetch(std::vector<std::shared_ptr<CGUIListItem>>&) override {}
+    bool IsUpdating() const override { return true; }
+    bool OnClick(const std::shared_ptr<CGUIListItem>&) override { return false; }
+  };
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = WINDOW_ID + 63;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  CContainerUpdatingTestAccess::Install(*control, std::make_unique<UnknownProvider>());
+  dialog->AddControl(control);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  gui.GetInfoManager().ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, ContainerConditionPreservesExternalProviderPrecedence)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  class ExternalProvider : public CGUIControlsGUIInfo
+  {
+  public:
+    bool GetBool(bool& value, const CGUIListItem*, int, const CGUIInfo& info) const override
+    {
+      if (info.GetInfo() != CONTAINER_ISUPDATING)
+        return false;
+      value = true;
+      return true;
+    }
+  } provider;
+  auto& info = CServiceBroker::GetGUI()->GetInfoManager();
+  info.RegisterInfoProvider(&provider);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  info.UnregisterInfoProvider(&provider);
+  // No control is present; even a negative answer needs the regular chain.
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ContainerProviderObservationPreservesStaticAndCompositeSemantics)
+{
+  TiXmlElement content("content");
+  CDirectoryProvider directory(&content, WINDOW_ID);
+  EXPECT_EQ(directory.TryIsUpdating(), std::optional<bool>{false});
+  EXPECT_TRUE(directory.OnEventPublished());
+  EXPECT_EQ(directory.TryIsUpdating(), std::optional<bool>{true});
+  CStaticListProvider staticProvider(std::vector<CGUIStaticItemPtr>{});
+  EXPECT_EQ(staticProvider.TryIsUpdating(), std::optional<bool>{false});
+  class Composite final : public CMultiProvider
+  {
+  public:
+    Composite() : CMultiProvider(nullptr, WINDOW_ID) {}
+    bool IsUpdating() const override { return true; }
+  } custom;
+  EXPECT_FALSE(custom.TryIsUpdating().has_value());
+  CMultiProvider empty(nullptr, WINDOW_ID);
+  EXPECT_EQ(empty.TryIsUpdating(), std::optional<bool>{false});
+
+  TiXmlElement parent("root");
+  auto* dynamic = new TiXmlElement("content");
+  dynamic->LinkEndChild(new TiXmlText("plugin://test/"));
+  parent.LinkEndChild(dynamic);
+  auto* fixed = new TiXmlElement("content");
+  fixed->LinkEndChild(new TiXmlElement("item"));
+  parent.LinkEndChild(fixed);
+  CMultiProvider mixed(dynamic, WINDOW_ID);
+  EXPECT_EQ(mixed.TryIsUpdating(), std::optional<bool>{false});
+  // A cloned directory provider has INVALIDATED state. Its static sibling
+  // remains idle; the composite must report the pending directory update.
+  auto cloned = mixed.Clone();
+  EXPECT_EQ(cloned->TryIsUpdating(), std::optional<bool>{true});
 }

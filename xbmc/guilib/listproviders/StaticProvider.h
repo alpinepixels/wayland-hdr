@@ -26,6 +26,7 @@ public:
   // Implementation of IListProvider
   std::unique_ptr<IListProvider> Clone() override;
   bool Update(bool forceRefresh) override;
+  std::optional<bool> TryIsUpdating() const override;
   void Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items) override;
   bool OnClick(const std::shared_ptr<CGUIListItem>& item) override;
   bool OnInfo(const std::shared_ptr<CGUIListItem>& item) override { return false; }

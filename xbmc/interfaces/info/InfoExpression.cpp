@@ -37,6 +37,12 @@ void InfoSingle::Update(int contextWindow, const CGUIListItem* item)
   m_value = m_infoMgr->GetBool(m_condition, context, item);
 }
 
+std::optional<bool> InfoSingle::TryUpdate(int contextWindow)
+{
+  const int context = m_context == DEFAULT_CONTEXT ? contextWindow : m_context;
+  return m_infoMgr->TryGetContainerUpdating(m_condition, context);
+}
+
 void InfoExpression::Initialize(CGUIInfoManager* infoMgr)
 {
   InfoBool::Initialize(infoMgr);

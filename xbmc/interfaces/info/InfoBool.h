@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 class CGUIListItem;
@@ -92,6 +93,11 @@ public:
   const std::string &GetExpression() const { return m_expression; }
   bool ListItemDependent() const { return m_listItemDependent; }
 protected:
+  // Used by a qualified single condition while the manager owns the GUI and
+  // information guards. A failed update leaves the cache and witness intact.
+  std::optional<bool> TryGetWithoutItem(int contextWindow);
+  virtual std::optional<bool> TryUpdate(int contextWindow) { return std::nullopt; }
+
   // Unknown/custom expression implementations must opt in explicitly.
   virtual bool CanObserveInformationDependencies() const { return false; }
 

@@ -94,7 +94,7 @@ bool CGUIInfoProviders::HasBoundedWindowConditionRoute() const
   {
     if (provider == &m_guiControlsGUIInfo)
       return true;
-    // PVR explicitly declines these two window information IDs before
+    // PVR explicitly declines these bounded controls information IDs before
     // accessing its own locks or metadata. Other providers are not admitted.
     if (typeid(*provider) != typeid(PVR::CPVRGUIInfo))
       return false;
