@@ -294,7 +294,7 @@ public:
 #endif
 private:
   bool CanUseGuiOnlyWindow(bool requirePublicationWork) const;
-  bool HasQualifiedVideoDialogs(bool forProcessing) const;
+  bool HasQualifiedVideoDialogs(bool forProcessing, bool allowPointerOnly) const;
   bool CanDeferRenderDepth(const CGUIWindow* window) const;
   void AssignRenderDepth(CGUIWindow* window);
   void RenderPass() const;

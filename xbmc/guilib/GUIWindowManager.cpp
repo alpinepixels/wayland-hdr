@@ -1620,19 +1620,22 @@ bool CGUIWindowManager::HasStableVideoOsd(bool allowEmpty) const
       fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
     return false;
 
-  return (allowEmpty && m_activeDialogs.empty()) || HasQualifiedVideoDialogs(false);
+  return (allowEmpty && m_activeDialogs.empty()) || HasQualifiedVideoDialogs(false, allowEmpty);
 }
 
-bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing) const
+bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing, bool allowPointerOnly) const
 {
   // The caller holds the graphics lock and has qualified the fullscreen window.
-  // Publication retention accepts the ordinary OSD; processing deferral only
-  // accepts the built-in Process Info dialog and its qualified companions.
+  // Publication retention accepts the ordinary OSD; processing deferral accepts
+  // the built-in Process Info dialog and a separately observed native pointer.
+  // A pointer alone must not qualify an otherwise unsupported companion.
   const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
   const bool estuary = skin && skin->ID() == "skin.estuary";
   constexpr int ESTUARY_TOP_BAR_OVERLAY = 11109;
   bool foundOsd = false;
   bool foundMediaInfo = false;
+  bool foundPointer = false;
+  bool foundCompanion = false;
   for (const auto& dialog : m_activeDialogs)
   {
     if (!dialog->IsDialogRunning())
@@ -1660,6 +1663,15 @@ bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing) const
         return false;
       foundMediaInfo = true;
     }
+    else if (id == WINDOW_DIALOG_POINTER)
+    {
+      const auto* pointer = dynamic_cast<const CGUIWindowPointer*>(dialog.get());
+      if (foundPointer || !pointer || pointer->IsCustom() || pointer->IsModalDialog() ||
+          !pointer->HasCompleteDeferredProcessingObservation() ||
+          !pointer->HasSettledVisibilityProcessingState() || !pointer->CanRetainGuiOnlyControl())
+        return false;
+      foundPointer = true;
+    }
     else
     {
       const bool companion = estuary && !dialog->IsModalDialog() &&
@@ -1670,6 +1682,7 @@ bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing) const
                 "Custom_1109_TopBarOverlay.xml")));
       if (!companion)
         return false;
+      foundCompanion = true;
     }
 
     // Retention has its own unrendered-content gate. Processing additionally
@@ -1678,7 +1691,8 @@ bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing) const
       return false;
   }
 
-  return foundMediaInfo || (!forProcessing && foundOsd);
+  return foundMediaInfo || (!forProcessing && foundOsd) ||
+         (allowPointerOnly && foundPointer && !foundCompanion);
 }
 
 bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool requireProcessInfo) const
@@ -1701,7 +1715,7 @@ bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool requireProcessInf
   if (m_activeDialogs.empty())
     return !requireProcessInfo;
 
-  return HasQualifiedVideoDialogs(true);
+  return HasQualifiedVideoDialogs(true, !requireProcessInfo);
 }
 
 bool CGUIWindowManager::CanDeferRenderDepth(const CGUIWindow* window) const

@@ -978,6 +978,11 @@ bool CInputManager::IsMouseActive()
   return m_Mouse.IsActive();
 }
 
+std::optional<CMouseStat::ActiveClock::time_point> CInputManager::GetMouseActiveDeadline() const
+{
+  return m_Mouse.GetActiveDeadline();
+}
+
 MOUSE_STATE CInputManager::GetMouseState()
 {
   return m_Mouse.GetState();

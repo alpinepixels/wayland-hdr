@@ -145,6 +145,7 @@ public:
    * \return true if active, false otherwise
    */
   bool IsMouseActive();
+  [[nodiscard]] std::optional<CMouseStat::ActiveClock::time_point> GetMouseActiveDeadline() const;
 
   /*! \brief Get the current state of the mouse, such as click or drag operation
    *

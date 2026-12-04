@@ -17,6 +17,8 @@ public:
   CGUIWindowPointer(void);
   ~CGUIWindowPointer(void) override;
   void Process(unsigned int currentTime, CDirtyRegionList &dirtyregions) override;
+  bool HasCompleteDeferredProcessingObservation() const override;
+  bool NeedsFrameMoveDuringDeferredProcessing() const override;
 protected:
   void SetPointer(int pointer);
   void OnWindowLoaded() override;

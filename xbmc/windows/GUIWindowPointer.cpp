@@ -9,6 +9,7 @@
 #include "GUIWindowPointer.h"
 
 #include "ServiceBroker.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "input/InputManager.h"
 #include "input/mouse/MouseStat.h"
 #include "windowing/WinSystem.h"
@@ -55,14 +56,34 @@ bool CGUIWindowPointer::NeedsDialogProcessing() const
           CServiceBroker::GetInputManager().IsMouseActive());
 }
 
+bool CGUIWindowPointer::HasCompleteDeferredProcessingObservation() const
+{
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  return winSystem && winSystem->UsesNativeOwnerMediaExecution();
+}
+
+bool CGUIWindowPointer::NeedsFrameMoveDuringDeferredProcessing() const
+{
+  return !HasCompleteDeferredProcessingObservation();
+}
+
 void CGUIWindowPointer::UpdateVisibility()
 {
-  if(CServiceBroker::GetWinSystem()->HasCursor())
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  if (winSystem->HasCursor() && CServiceBroker::GetInputManager().IsMouseActive())
   {
-    if (CServiceBroker::GetInputManager().IsMouseActive())
-      Open();
-    else
-      Close();
+    // The observed deadline belongs to the current visible cursor. New input,
+    // visibility or capability changes invalidate the GUI work generation.
+    // Renewed activity can only move this deadline later; an earlier retained
+    // observation is conservative until the next traversal.
+    if (HasCompleteDeferredProcessingObservation())
+    {
+      if (const auto deadline = CServiceBroker::GetInputManager().GetMouseActiveDeadline())
+        KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*deadline);
+      else
+        KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    }
+    Open();
   }
   else
   {

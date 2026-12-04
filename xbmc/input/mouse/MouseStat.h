@@ -10,7 +10,9 @@
 
 #include "windowing/XBMC_events.h"
 
+#include <chrono>
 #include <mutex>
+#include <optional>
 
 /// \ingroup mouse
 /// \{
@@ -110,11 +112,13 @@ public:
   void Initialize();
   void HandleEvent(const XBMC_Event& newEvent);
   void SetResolution(int maxX, int maxY, float speedX, float speedY);
-  bool IsActive();
+  using ActiveClock = std::chrono::steady_clock;
+  bool IsActive(ActiveClock::time_point now = ActiveClock::now());
+  [[nodiscard]] std::optional<ActiveClock::time_point> GetActiveDeadline() const;
   bool IsEnabled() const;
 
   void SetActive(bool active = true);
-  void SetState(MOUSE_STATE state) { m_pointerState = state; }
+  void SetState(MOUSE_STATE state);
   void SetEnabled(bool enabled = true);
   MOUSE_STATE GetState() const { return m_pointerState; }
   uint32_t GetKey() const;
@@ -224,6 +228,7 @@ private:
 
   // active/click timers
   unsigned int m_lastActiveTime;
+  ActiveClock::time_point m_activeDeadline{};
 
   bool bClick[MOUSE_MAX_BUTTON]{};
   bool bDoubleClick[MOUSE_MAX_BUTTON]{};

@@ -265,6 +265,7 @@ void CMouseStat::UpdateActiveState(bool active, bool changeEnabled)
     if (changeEnabled)
       m_mouseEnabled = active;
     m_lastActiveTime = CTimeUtils::GetFrameTime();
+    m_activeDeadline = ActiveClock::now() + std::chrono::milliseconds(MOUSE_ACTIVE_LENGTH);
     m_mouseState.active = active;
     changed = wasVisible != (active && m_mouseEnabled);
     showOsMouse = active && !m_mouseEnabled;
@@ -272,16 +273,21 @@ void CMouseStat::UpdateActiveState(bool active, bool changeEnabled)
   PublishMouseVisibility(changed, showOsMouse);
 }
 
-// An active pointer retains its existing periodic servicing. Expiry and new
-// activity are serialized so an old expiry cannot erase newly published input.
-bool CMouseStat::IsActive()
+// Native cursor visibility expires at the same monotonic deadline published to
+// GUI processing. Legacy backends retain their frame-clock expiry contract.
+// Expiry and renewed activity are serialized under the visibility lock.
+bool CMouseStat::IsActive(ActiveClock::time_point now)
 {
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  const bool native = winSystem && winSystem->UsesNativeOwnerMediaExecution();
   bool expired = false;
   bool wasVisible = false;
   bool visible;
   {
     std::unique_lock lock(m_visibilityMutex);
-    if (m_mouseState.active && (CTimeUtils::GetFrameTime() - m_lastActiveTime > MOUSE_ACTIVE_LENGTH))
+    const bool pastDeadline = native ? now >= m_activeDeadline
+                                     : CTimeUtils::GetFrameTime() - m_lastActiveTime > MOUSE_ACTIVE_LENGTH;
+    if (m_mouseState.active && pastDeadline)
     {
       expired = true;
       wasVisible = m_mouseEnabled;
@@ -293,6 +299,29 @@ bool CMouseStat::IsActive()
   if (expired)
     PublishMouseVisibility(wasVisible, false);
   return visible;
+}
+
+std::optional<CMouseStat::ActiveClock::time_point> CMouseStat::GetActiveDeadline() const
+{
+  std::unique_lock lock(m_visibilityMutex);
+  if (m_mouseState.active && m_mouseEnabled)
+    return m_activeDeadline;
+  return std::nullopt;
+}
+
+void CMouseStat::SetState(MOUSE_STATE state)
+{
+  if (m_pointerState == state)
+    return;
+  m_pointerState = state;
+  // Cursor image changes need their own GUI observation invalidation, even
+  // when visibility is unchanged. Input movement already publishes APP_INPUT.
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  if (winSystem && winSystem->UsesNativeOwnerMediaExecution() && GetActiveDeadline())
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void CMouseStat::SetEnabled(bool enabled)

@@ -70,6 +70,7 @@
 #include "utils/ResourceTelemetry.h"
 #include "video/VideoInfoTag.h"
 #include "windows/GUIMediaWindow.h"
+#include "windows/GUIWindowPointer.h"
 
 #include <array>
 #include <functional>
@@ -4781,4 +4782,171 @@ TEST(TestGUIWindowTransition, PlayerInformationAndSeekBarOwnDeferredDialogProces
   CGUIDialogSeekBar seekBar;
   EXPECT_FALSE(seekBar.NeedsFrameMoveDuringDeferredProcessing());
   EXPECT_TRUE(seekBar.HasCompleteDeferredProcessingObservation());
+}
+
+TEST(TestGUIWindowTransition, NativeStationaryPointerQualifiesRetainedFullscreen)
+{
+  class CNativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+  };
+  class CSettledPointer : public CGUIWindowPointer
+  {
+  public:
+    void SetSettled(bool settled)
+    {
+      CGUIWindow::m_active = true;
+      m_wasRunning = settled;
+      m_hasProcessed = true;
+      m_bInvalidated = false;
+    }
+    void SetRunning(bool running) { CGUIWindow::m_active = running; }
+  };
+
+  CNativeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* pointer = new CSettledPointer;
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(pointer));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  CDirtyRegionList dirtyRegions;
+  fullscreen->DoProcess(1, dirtyRegions);
+  ASSERT_TRUE(fullscreen->HasProcessed());
+  pointer->SetSettled(false);
+  manager.RegisterDialog(pointer);
+  EXPECT_FALSE(manager.HasStableVideoOsd(true));
+  pointer->SetSettled(true);
+  EXPECT_TRUE(pointer->HasCompleteDeferredProcessingObservation())
+      << "NATIVE_POINTER_MUST_OWN_VISIBILITY_OBSERVATION";
+  EXPECT_TRUE(manager.HasStableVideoOsd(true))
+      << "STATIONARY_POINTER_MUST_ALLOW_NATIVE_RETENTION";
+  EXPECT_FALSE(manager.HasStableVideoOsd()); // not an ordinary video OSD
+  {
+    CTestWinSystem legacy;
+    CScopedWinSystemRegistration legacyRegistration(legacy);
+    EXPECT_FALSE(pointer->HasCompleteDeferredProcessingObservation());
+    EXPECT_FALSE(manager.HasStableVideoOsd(true));
+  }
+  pointer->SetRunning(false);
+  manager.RemoveDialog(WINDOW_DIALOG_POINTER);
+  manager.Remove(WINDOW_DIALOG_POINTER);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+}
+
+TEST(TestGUIProcessingObservation, NativePointerDeadlineIsExactAndRenewalPreservesAuthority)
+{
+  class CNativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+  };
+  using Clock = CMouseStat::ActiveClock;
+  CScopedImageWakePort port;
+  CNativeWinSystem winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  CMouseStat mouse;
+  auto& work = port.current->WorkAvailable();
+  mouse.SetActive(false);
+  EXPECT_FALSE(mouse.GetActiveDeadline());
+  const auto before = Clock::now();
+  mouse.SetEnabled(true);
+  const auto deadline = mouse.GetActiveDeadline();
+  ASSERT_TRUE(deadline);
+  EXPECT_GE(*deadline, before + std::chrono::milliseconds(MOUSE_ACTIVE_LENGTH));
+  EXPECT_LE(*deadline, Clock::now() + std::chrono::milliseconds(MOUSE_ACTIVE_LENGTH));
+  auto generation = work.SnapshotGuiWork();
+  EXPECT_TRUE(mouse.IsActive(*deadline - Clock::duration{1}));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  mouse.SetState(MOUSE_STATE_FOCUS);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  mouse.SetState(MOUSE_STATE_FOCUS);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  mouse.SetActive(true);
+  const auto renewed = mouse.GetActiveDeadline();
+  ASSERT_TRUE(renewed);
+  EXPECT_GE(*renewed, *deadline);
+  EXPECT_TRUE(mouse.IsActive(*renewed - Clock::duration{1}));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(mouse.IsActive(*renewed));
+  EXPECT_FALSE(mouse.GetActiveDeadline());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  EXPECT_FALSE(mouse.IsActive(*renewed));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  mouse.SetEnabled(true);
+  EXPECT_TRUE(mouse.GetActiveDeadline());
+  mouse.SetEnabled(false);
+  EXPECT_FALSE(mouse.GetActiveDeadline());
+  EXPECT_FALSE(mouse.IsActive());
+}
+
+TEST(TestGUIProcessingObservation, NativePointerVisibilityPublishesDeadlineIntoTraversal)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  class CNativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+  };
+  class CPointer : public CGUIWindowPointer
+  {
+  public:
+    using CGUIWindowPointer::UpdateVisibility;
+  };
+  class CInputServices : public CServiceManager
+  {
+  public:
+    CInputServices() { m_inputManager = std::make_unique<CInputManager>(); }
+  };
+  struct CScopedInputServices
+  {
+    CScopedInputServices() : previous(std::move(g_application.m_ServiceManager))
+    {
+      g_application.m_ServiceManager = std::make_unique<CInputServices>();
+    }
+    ~CScopedInputServices()
+    {
+      g_application.m_ServiceManager.reset();
+      g_application.m_ServiceManager = std::move(previous);
+    }
+    std::unique_ptr<CServiceManager> previous;
+  };
+
+  CNativeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedInputServices services;
+  auto& input = CServiceBroker::GetInputManager();
+  CPointer pointer;
+  input.SetMouseEnabled(true);
+  const auto deadline = input.GetMouseActiveDeadline();
+  ASSERT_TRUE(deadline);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    pointer.UpdateVisibility();
+    const auto observation = scope.GetObservation();
+    EXPECT_EQ(observation.earliestDeadline, deadline);
+    EXPECT_TRUE(observation.informationDependenciesComplete);
+    EXPECT_FALSE(observation.requiresCadence);
+    EXPECT_EQ(KODI::APPLICATION::FullscreenGuiMaintenanceDeadline(
+                  observation, CMouseStat::ActiveClock::now()), deadline);
+  }
+  input.SetMouseActive(false);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    pointer.UpdateVisibility();
+    EXPECT_FALSE(scope.GetObservation().earliestDeadline);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
 }
