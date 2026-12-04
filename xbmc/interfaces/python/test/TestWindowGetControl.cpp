@@ -16,16 +16,34 @@
 #include "guilib/GUIWindow.h"
 #include "guilib/GUIWindowManager.h"
 #include "interfaces/legacy/Control.h"
+#include "interfaces/legacy/LanguageHook.h"
 #include "interfaces/legacy/Window.h"
+#include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
 #include "windowing/WinSystem.h"
 
 #include <memory>
+#include <thread>
 
 #include <gtest/gtest.h>
 
 namespace
 {
+
+class DisposalProbeHook final : public XBMCAddon::LanguageHook
+{
+public:
+  void DelayedCallOpen() override { ++opens; }
+  void DelayedCallClose() override { ++closes; }
+  void RegisterPlayerCallback(IPlayerCallback*) override {}
+  void UnregisterPlayerCallback(IPlayerCallback*) override {}
+  void RegisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  void UnregisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  bool WaitForEvent(CEvent&, unsigned int) override { return false; }
+
+  unsigned int opens{0};
+  unsigned int closes{0};
+};
 
 constexpr int WINDOW_ID = 5000;
 constexpr int BUTTON_ID = 5001;
@@ -220,4 +238,64 @@ TEST_F(TestWindowGetControl, ExistingWindowProxyPreservesBorrowedWindow)
   }
 
   EXPECT_EQ(manager.GetWindow(WINDOW_ID), original);
+}
+
+// Run off the GUI process thread, as ordinary Python invokers do.
+TEST_F(TestWindowGetControl, BorrowedWindowWithoutControlsDisposesLocally)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* original = manager.GetWindow(WINDOW_ID);
+  ASSERT_NE(original, nullptr);
+  std::thread worker([]
+  {
+    ASSERT_FALSE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+    XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+    {
+      XBMCAddon::SetLanguageHookGuard language(hook.get());
+      XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+      wrapper.setProperty("proxyownership", "preserved");
+      EXPECT_EQ("preserved", wrapper.getProperty("proxyownership"));
+      hook->opens = hook->closes = 0;
+      wrapper.dispose();
+      wrapper.dispose();
+    }
+    EXPECT_EQ(hook->opens, 0u);
+    EXPECT_EQ(hook->closes, 0u);
+  });
+  worker.join();
+  ASSERT_EQ(manager.GetWindow(WINDOW_ID), original);
+  EXPECT_NE(original->GetControl(BUTTON_ID), nullptr);
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  EXPECT_EQ("preserved", wrapper.getProperty("proxyownership"));
+}
+
+TEST_F(TestWindowGetControl, BorrowedWindowWithControlsStillInvalidatesThem)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* original = manager.GetWindow(WINDOW_ID);
+  ASSERT_NE(original, nullptr);
+  std::thread worker([]
+  {
+    ASSERT_FALSE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+    XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+    {
+      XBMCAddon::SetLanguageHookGuard language(hook.get());
+      XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+      XBMCAddon::AddonClass::Ref<XBMCAddon::xbmcgui::Control> control(
+          wrapper.getControl(BUTTON_ID));
+      ASSERT_TRUE(control.isNotNull());
+      EXPECT_EQ(control->getId(), BUTTON_ID);
+      hook->opens = hook->closes = 0;
+      wrapper.dispose();
+      EXPECT_EQ(control->getId(), 0);
+      EXPECT_EQ(hook->opens, 1u);
+      EXPECT_EQ(hook->closes, 1u);
+      wrapper.dispose();
+    }
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  });
+  worker.join();
+  ASSERT_EQ(manager.GetWindow(WINDOW_ID), original);
+  EXPECT_NE(original->GetControl(BUTTON_ID), nullptr);
 }

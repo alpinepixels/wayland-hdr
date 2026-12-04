@@ -136,6 +136,16 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
 
+      // An existing-window proxy owns no GUI window. If it has no control
+      // wrappers left to invalidate, disposal is entirely local, including
+      // the repeated call from the C++ destructor after SWIG disposal.
+      // Keep the existing GUI retirement path for all other windows.
+      if (existingWindow && m_existingWindowProxy && vecControls.empty())
+      {
+        isDisposed = true;
+        return;
+      }
+
       //! @todo rework locking
       // Python GIL and CServiceBroker::GetWinSystem()->GetGfxContext() are deadlock happy
       // dispose is called from GUIWindowManager and in this case DelayGuard must not be used.
