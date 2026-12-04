@@ -24,11 +24,12 @@ namespace XBMCAddon
       if (listItem == nullptr)
         throw new XBMCAddon::WrongTypeException("None not allowed as argument for listitem");
       AddonClass::Ref<xbmcgui::ListItem> pListItem(listItem);
-      pListItem->item->SetPath(url);
-      pListItem->item->SetFolder(isFolder);
+      const auto fileItem = pListItem->GetItemForNativeUse();
+      fileItem->SetPath(url);
+      fileItem->SetFolder(isFolder);
 
       // call the directory class to add our item
-      return XFILE::CPluginDirectory::AddItem(handle, pListItem->item.get(), totalItems);
+      return XFILE::CPluginDirectory::AddItem(handle, fileItem.get(), totalItems);
     }
 
     bool addDirectoryItems(int handle,
@@ -41,9 +42,10 @@ namespace XBMCAddon
         const String& url = item.first();
         const XBMCAddon::xbmcgui::ListItem* pListItem = item.second();
         bool bIsFolder = item.GetNumValuesSet() > 2 ? item.third() : false;
-        pListItem->item->SetPath(url);
-        pListItem->item->SetFolder(bIsFolder);
-        fitems.Add(pListItem->item);
+        const auto fileItem = pListItem->GetItemForNativeUse();
+        fileItem->SetPath(url);
+        fileItem->SetFolder(bIsFolder);
+        fitems.Add(fileItem);
       }
 
       // call the directory class to add our items
@@ -62,7 +64,7 @@ namespace XBMCAddon
       if (listItem == nullptr)
         throw new XBMCAddon::WrongTypeException("None not allowed as argument for listitem");
       AddonClass::Ref<xbmcgui::ListItem> pListItem(listItem);
-      XFILE::CPluginDirectory::SetResolvedUrl(handle, succeeded, pListItem->item.get());
+      XFILE::CPluginDirectory::SetResolvedUrl(handle, succeeded, pListItem->GetItemForNativeUse().get());
     }
 
     void addSortMethod(int handle, int sortMethod, const String& clabelMask, const String& clabel2Mask)

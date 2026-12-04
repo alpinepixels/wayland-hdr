@@ -23,6 +23,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -54,8 +55,18 @@ namespace XBMCAddon
     {
     public:
 #if !defined SWIG && !defined DOXYGEN_SHOULD_SKIP_THIS
+      // Native access may retain either the item or a raw alias. Once exposed,
+      // never admit private preparation again, even if shared_ptr counts fall.
+      CFileItemPtr GetItemForNativeUse() const;
+
+    private:
+      class Access;
       CFileItemPtr item;
-      bool m_offscreen;
+      const bool m_offscreen;
+      mutable std::mutex m_preparationMutex;
+      mutable bool m_privatePreparation{false};
+
+    public:
 #endif
 
 #ifdef DOXYGEN_SHOULD_USE_THIS
@@ -1357,7 +1368,7 @@ private:
       void setSpecialSortRaw(std::string specialSort);
       void setContentLookupRaw(bool enable);
       void addArtRaw(std::string type, const std::string& url);
-      // Caller must hold the same GuiLock as setProperty.
+      // Caller must hold the same Access boundary as setProperty.
       void setPropertyRaw(const char* key, const String& value);
       void addPropertyRaw(std::string type, const CVariant& value);
       void addSubtitlesRaw(const std::vector<std::string>& subtitles);

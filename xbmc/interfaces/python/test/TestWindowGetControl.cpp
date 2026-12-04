@@ -22,6 +22,7 @@
 #include "interfaces/legacy/WindowException.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
+#include "utils/Variant.h"
 #include "windowing/WinSystem.h"
 
 #include <chrono>
@@ -316,39 +317,68 @@ TEST(TestListItemBatch, PropertiesUseOneBoundary)
 {
   XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
   XBMCAddon::SetLanguageHookGuard language(hook.get());
-  XBMCAddon::xbmcgui::ListItem batch("", "", "", true);
-  XBMCAddon::xbmcgui::ListItem scalar("", "", "", true);
-  XBMCAddon::Properties values;
-  values["MixedCase"] = "value";
-  values["StartOffset"] = "2.5";
-  values["fanart_image"] = "fanart.jpg";
-  hook->opens = hook->closes = 0;
-  batch.setProperties(values);
-  EXPECT_EQ(hook->opens, 1u);
-  EXPECT_EQ(hook->closes, 1u);
-  for (const auto& entry : values)
-    scalar.setProperty(entry.first.c_str(), entry.second);
-  for (const auto& entry : values)
-    EXPECT_EQ(batch.getProperty(entry.first.c_str()), scalar.getProperty(entry.first.c_str()));
-  EXPECT_EQ(batch.getProperty("mixedcase"), "value");
-  EXPECT_EQ(batch.getArt("fanart"), "fanart.jpg");
+  for (bool exposed : {false, true})
+  {
+    SCOPED_TRACE(exposed ? "native exposure" : "private preparation");
+    XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+    XBMCAddon::xbmcgui::ListItem batch("", "", "", true);
+    XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+    XBMCAddon::xbmcgui::ListItem scalar("", "", "", true);
+    ASSERT_EQ(batch.GetLanguageHook(), hook.get());
+    ASSERT_EQ(scalar.GetLanguageHook(), hook.get());
+    XBMCAddon::Properties values;
+    values["MixedCase"] = "value";
+    values["StartOffset"] = "2.5";
+    values["fanart_image"] = "fanart.jpg";
+    CFileItemPtr nativeBatch;
+    CFileItemPtr nativeScalar;
+    if (exposed)
+    {
+      nativeBatch = batch.GetItemForNativeUse();
+      nativeScalar = scalar.GetItemForNativeUse();
+      ASSERT_NE(nativeBatch, nullptr);
+      ASSERT_NE(nativeScalar, nullptr);
+    }
+    hook->opens = hook->closes = 0;
+    batch.setProperties(values);
+    EXPECT_EQ(hook->opens, exposed ? 1u : 0u);
+    EXPECT_EQ(hook->closes, exposed ? 1u : 0u);
+    for (const auto& entry : values)
+      scalar.setProperty(entry.first.c_str(), entry.second);
+    for (const auto& entry : values)
+      EXPECT_EQ(batch.getProperty(entry.first.c_str()), scalar.getProperty(entry.first.c_str()));
+    EXPECT_EQ(batch.getProperty("mixedcase"), "value");
+    EXPECT_EQ(batch.getArt("fanart"), "fanart.jpg");
+  }
 }
 
 TEST(TestListItemBatch, ContextMenuUsesOneBoundary)
 {
   XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
   XBMCAddon::SetLanguageHookGuard language(hook.get());
-  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
-  using Entry = XBMCAddon::Tuple<XBMCAddon::String, XBMCAddon::String>;
-  const std::vector<Entry> entries{{"one", "action1"}, {"two", "action2"},
-                                   {"three", "action3"}};
-  hook->opens = hook->closes = 0;
-  item.addContextMenuItems(entries);
-  EXPECT_EQ(hook->opens, 1u);
-  EXPECT_EQ(hook->closes, 1u);
-  EXPECT_EQ(item.getProperty("contextmenulabel(0)"), "one");
-  EXPECT_EQ(item.getProperty("contextmenuaction(1)"), "action2");
-  EXPECT_EQ(item.getProperty("contextmenuaction(2)"), "action3");
+  for (bool exposed : {false, true})
+  {
+    SCOPED_TRACE(exposed ? "native exposure" : "private preparation");
+    XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+    XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+    ASSERT_EQ(item.GetLanguageHook(), hook.get());
+    using Entry = XBMCAddon::Tuple<XBMCAddon::String, XBMCAddon::String>;
+    const std::vector<Entry> entries{{"one", "action1"}, {"two", "action2"},
+                                     {"three", "action3"}};
+    CFileItemPtr native;
+    if (exposed)
+    {
+      native = item.GetItemForNativeUse();
+      ASSERT_NE(native, nullptr);
+    }
+    hook->opens = hook->closes = 0;
+    item.addContextMenuItems(entries);
+    EXPECT_EQ(hook->opens, exposed ? 1u : 0u);
+    EXPECT_EQ(hook->closes, exposed ? 1u : 0u);
+    EXPECT_EQ(item.getProperty("contextmenulabel(0)"), "one");
+    EXPECT_EQ(item.getProperty("contextmenuaction(1)"), "action2");
+    EXPECT_EQ(item.getProperty("contextmenuaction(2)"), "action3");
+  }
 }
 
 TEST(TestListItemBatch, EmptyAndInvalidBatchesPreserveSemantics)
@@ -554,4 +584,177 @@ TEST_F(TestWindowGetControl, CreatedWindowExhaustionRetainsLanguageBoundary)
   EXPECT_EQ(hook->opens, 1u);
   EXPECT_EQ(hook->closes, 1u);
   manager.Remove(WINDOW_PYTHON_END);
+}
+
+TEST_F(TestWindowGetControl, PrivateListItemPreparationAvoidsLanguageTransitions)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  XBMCAddon::Properties properties;
+  properties["MiXeD"] = "value";
+  properties["startoffset"] = "2.5";
+  properties["fanart_image"] = "fanart.jpg";
+  hook->opens = hook->closes = 0;
+  item.setProperties(properties);
+  item.setProperty("other", "second");
+  item.setLabel2("label2");
+  EXPECT_EQ(item.getLabel2(), "label2");
+  EXPECT_EQ(item.getProperty("mixed"), "value");
+  EXPECT_EQ(item.getProperty("other"), "second");
+  EXPECT_EQ(item.getArt("fanart"), "fanart.jpg");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, NativeListItemExposurePermanentlyRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  item.setProperty("key", "before");
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetProperty("key").asString(), "before");
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "published");
+  EXPECT_EQ(native->GetProperty("key").asString(), "published");
+  native.reset();
+  EXPECT_EQ(item.getProperty("key"), "published");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, BorrowedListItemRetainsLegacySynchronization)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  auto native = std::make_shared<CFileItem>();
+  XBMCAddon::xbmcgui::ListItem item(native);
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "borrowed");
+  EXPECT_EQ(item.getProperty("key"), "borrowed");
+  EXPECT_EQ(native->GetProperty("key").asString(), "borrowed");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ListItemInfoTagAliasRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  ASSERT_NE(tag, nullptr);
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "after alias");
+  EXPECT_EQ(item.getProperty("key"), "after alias");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ListItemUnknownOperationRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  hook->opens = hook->closes = 0;
+  item.getDateTime(); // Still outside the audited local preparation operations.
+  EXPECT_EQ(item.getLabel(), "");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ListItemNativeExposureSynchronizesPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  std::promise<void> started;
+  auto ready = started.get_future();
+  std::thread worker([&] {
+    item.setProperty("key", "first");
+    started.set_value();
+    for (int i = 0; i < 100; ++i)
+      item.setProperty("key", "final");
+  });
+  ready.wait();
+  auto native = item.GetItemForNativeUse();
+  worker.join();
+  EXPECT_EQ(native->GetProperty("key").asString(), "final");
+  hook->opens = hook->closes = 0;
+  EXPECT_EQ(item.getProperty("key"), "final");
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+}
+
+TEST_F(TestWindowGetControl, OffscreenListItemAdmitsPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::Properties properties;
+  properties["MiXeD"] = "value";
+  hook->opens = hook->closes = 0;
+  item.setProperties(properties);
+  item.setLabel2("secondary");
+  EXPECT_EQ(item.getProperty("mixed"), "value");
+  EXPECT_EQ(item.getLabel2(), "secondary");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, PrivateListItemLabelPreservesNativeSemantics)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  XBMCAddon::xbmcgui::ListItem parent("", "", "", true);
+  ASSERT_EQ(item.GetLanguageHook(), hook.get());
+  ASSERT_EQ(parent.GetLanguageHook(), hook.get());
+  hook->opens = hook->closes = 0;
+  item.setLabel("Caf\xc3\xa9");
+  item.setProperty("key", "value");
+  EXPECT_EQ(item.getLabel(), "Caf\xc3\xa9");
+  parent.setLabel("..");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetSortLabel(), L"Caf\u00e9");
+  auto folder = parent.GetItemForNativeUse();
+  EXPECT_TRUE(folder->IsParentFolder());
+  EXPECT_TRUE(folder->IsFolder());
+  EXPECT_TRUE(folder->IsLabelPreformatted());
+  EXPECT_EQ(folder->GetLabel(), "..");
+}
+
+TEST_F(TestWindowGetControl, OffscreenListItemExposureRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  item.setLabel("private");
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetLabel(), "private");
+  native.reset();
+  hook->opens = hook->closes = 0;
+  item.setLabel("published");
+  EXPECT_EQ(item.getLabel(), "published");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, OffscreenListItemInfoTagAliasRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  item.setLabel("private");
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  ASSERT_NE(tag, nullptr);
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "after alias");
+  EXPECT_EQ(item.getProperty("key"), "after alias");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
 }

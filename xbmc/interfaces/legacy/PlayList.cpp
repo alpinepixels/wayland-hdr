@@ -45,9 +45,10 @@ namespace XBMCAddon
       {
         // an optional listitem was passed
         // set m_strPath to the passed url
-        listitem->item->SetPath(url);
+        const auto fileItem = listitem->GetItemForNativeUse();
+        fileItem->SetPath(url);
 
-        items.Add(listitem->item);
+        items.Add(fileItem);
       }
       else
       {

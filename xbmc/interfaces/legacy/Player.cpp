@@ -103,9 +103,10 @@ namespace XBMCAddon
         if (listitem.isSet())
         {
           // set m_strPath to the passed url
-          listitem->item->SetPath(item.c_str());
+          const auto fileItem = listitem->GetItemForNativeUse();
+          fileItem->SetPath(item.c_str());
           CServiceBroker::GetAppMessenger()->PostMsg(
-              TMSG_MEDIA_PLAY, 0, 0, static_cast<void*>(new CFileItem(*listitem->item)));
+              TMSG_MEDIA_PLAY, 0, 0, static_cast<void*>(new CFileItem(*fileItem)));
         }
         else
         {
@@ -422,7 +423,7 @@ namespace XBMCAddon
       if (!getAppPlayer()->IsPlaying())
         throw PlayerException("Kodi is not playing any file");
 
-      CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_ITEM, 0, item->item);
+      CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_ITEM, 0, item->GetItemForNativeUse());
       CServiceBroker::GetGUI()->GetWindowManager().SendMessage(msg);
     }
 

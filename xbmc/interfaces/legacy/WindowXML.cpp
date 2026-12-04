@@ -172,9 +172,8 @@ namespace XBMCAddon
 
         //----------------------------------------------------
         // Former AddItem call
-        //AddItem(ritem->item, pos);
         {
-          CFileItemPtr& fileItem = ritem->item;
+          const CFileItemPtr fileItem = ritem->GetItemForNativeUse();
           if (position == INT_MAX || position > A(m_vecItems)->Size())
           {
             A(m_vecItems)->Add(fileItem);
@@ -200,7 +199,7 @@ namespace XBMCAddon
     for (auto item : items)
       {
         AddonClass::Ref<ListItem> ritem = item.which() == XBMCAddon::first ? ListItem::fromString(item.former()) : AddonClass::Ref<ListItem>(item.later());
-        CFileItemPtr& fileItem = ritem->item;
+        const CFileItemPtr fileItem = ritem->GetItemForNativeUse();
         A(m_vecItems)->Add(fileItem);
       }
       A(m_viewControl).SetItems(*(A(m_vecItems)));
@@ -247,11 +246,7 @@ namespace XBMCAddon
         throw WindowException("Index out of range (%i)",position);
       }
 
-      ListItem* sListItem = new ListItem();
-      sListItem->item = fi;
-
-      // let's hope someone reference counts this.
-      return sListItem;
+      return new ListItem(fi);
     }
 
     int WindowXML::getListSize()
