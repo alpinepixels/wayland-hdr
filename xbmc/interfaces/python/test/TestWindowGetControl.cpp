@@ -17,6 +17,7 @@
 #include "guilib/GUIWindowManager.h"
 #include "interfaces/legacy/Control.h"
 #include "interfaces/legacy/LanguageHook.h"
+#include "interfaces/legacy/ListItem.h"
 #include "interfaces/legacy/Window.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
@@ -298,4 +299,64 @@ TEST_F(TestWindowGetControl, BorrowedWindowWithControlsStillInvalidatesThem)
   worker.join();
   ASSERT_EQ(manager.GetWindow(WINDOW_ID), original);
   EXPECT_NE(original->GetControl(BUTTON_ID), nullptr);
+}
+
+
+TEST(TestListItemBatch, PropertiesUseOneBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem batch("", "", "", true);
+  XBMCAddon::xbmcgui::ListItem scalar("", "", "", true);
+  XBMCAddon::Properties values;
+  values["MixedCase"] = "value";
+  values["StartOffset"] = "2.5";
+  values["fanart_image"] = "fanart.jpg";
+  hook->opens = hook->closes = 0;
+  batch.setProperties(values);
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  for (const auto& entry : values)
+    scalar.setProperty(entry.first.c_str(), entry.second);
+  for (const auto& entry : values)
+    EXPECT_EQ(batch.getProperty(entry.first.c_str()), scalar.getProperty(entry.first.c_str()));
+  EXPECT_EQ(batch.getProperty("mixedcase"), "value");
+  EXPECT_EQ(batch.getArt("fanart"), "fanart.jpg");
+}
+
+TEST(TestListItemBatch, ContextMenuUsesOneBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  using Entry = XBMCAddon::Tuple<XBMCAddon::String, XBMCAddon::String>;
+  const std::vector<Entry> entries{{"one", "action1"}, {"two", "action2"},
+                                   {"three", "action3"}};
+  hook->opens = hook->closes = 0;
+  item.addContextMenuItems(entries);
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  EXPECT_EQ(item.getProperty("contextmenulabel(0)"), "one");
+  EXPECT_EQ(item.getProperty("contextmenuaction(1)"), "action2");
+  EXPECT_EQ(item.getProperty("contextmenuaction(2)"), "action3");
+}
+
+TEST(TestListItemBatch, EmptyAndInvalidBatchesPreserveSemantics)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  hook->opens = hook->closes = 0;
+  item.setProperties({});
+  item.addContextMenuItems({});
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  using Entry = XBMCAddon::Tuple<XBMCAddon::String, XBMCAddon::String>;
+  const std::vector<Entry> entries{Entry("valid", "action"), Entry("invalid"),
+                                   Entry("unreachable", "action3")};
+  EXPECT_THROW(item.addContextMenuItems(entries), XBMCAddon::xbmcgui::ListItemException);
+  EXPECT_EQ(hook->opens, hook->closes);
+  EXPECT_EQ(item.getProperty("contextmenulabel(0)"), "valid");
+  EXPECT_EQ(item.getProperty("contextmenulabel(1)"), "");
+  EXPECT_EQ(item.getProperty("contextmenulabel(2)"), "");
 }

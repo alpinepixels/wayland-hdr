@@ -1357,6 +1357,8 @@ private:
       void setSpecialSortRaw(std::string specialSort);
       void setContentLookupRaw(bool enable);
       void addArtRaw(std::string type, const std::string& url);
+      // Caller must hold the same GuiLock as setProperty.
+      void setPropertyRaw(const char* key, const String& value);
       void addPropertyRaw(std::string type, const CVariant& value);
       void addSubtitlesRaw(const std::vector<std::string>& subtitles);
     };

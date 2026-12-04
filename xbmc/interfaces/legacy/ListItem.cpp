@@ -229,6 +229,11 @@ namespace XBMCAddon
     void ListItem::setProperty(const char * key, const String& value)
     {
       XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      setPropertyRaw(key, value);
+    }
+
+    void ListItem::setPropertyRaw(const char* key, const String& value)
+    {
       String lowerKey = key;
       StringUtils::ToLower(lowerKey);
       if (lowerKey == "startoffset")
@@ -269,8 +274,12 @@ namespace XBMCAddon
 
     void ListItem::setProperties(const Properties& dictionary)
     {
+      if (dictionary.empty())
+        return;
+
+      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
       for (const auto& it : dictionary)
-        setProperty(it.first.c_str(), it.second);
+        setPropertyRaw(it.first.c_str(), it.second);
     }
 
     String ListItem::getProperty(const char* key)
@@ -908,13 +917,17 @@ namespace XBMCAddon
 
     void ListItem::addContextMenuItems(const std::vector<Tuple<String,String> >& items, bool replaceItems /* = false */)
     {
+      if (items.empty())
+        return;
+
+      // Retain the existing entry order and partial updates on invalid input.
+      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
       for (size_t i = 0; i < items.size(); ++i)
       {
         auto& tuple = items[i];
         if (tuple.GetNumValuesSet() != 2)
           throw ListItemException("Must pass in a list of tuples of pairs of strings. One entry in the list only has %d elements.",tuple.GetNumValuesSet());
 
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
         item->SetProperty(StringUtils::Format("contextmenulabel({})", i), tuple.first());
         item->SetProperty(StringUtils::Format("contextmenuaction({})", i), tuple.second());
       }
