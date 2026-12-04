@@ -37,7 +37,15 @@ public:
    \param allowCancel whether the user can cancel the wait, defaults to true.
    \return true if the event completed, false if cancelled.
    */
-  static bool WaitOnEvent(CEvent &event, unsigned int displaytime = 100, bool allowCancel = true);
+  enum class InitialWaitPolicy
+  {
+    RETAIN_OWNER,
+    ADMIT_EXTERNAL_CALLS,
+  };
+  static bool WaitOnEvent(CEvent& event,
+                          unsigned int displaytime = 100,
+                          bool allowCancel = true,
+                          InitialWaitPolicy initialWait = InitialWaitPolicy::RETAIN_OWNER);
 
 private:
   CGUIDialogBusy();

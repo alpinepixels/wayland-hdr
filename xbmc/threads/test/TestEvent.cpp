@@ -8,6 +8,7 @@
 
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
+#include "application/ApplicationEventWait.h"
 #include "application/ApplicationWakeSignal.h"
 #include "ServiceBroker.h"
 #include "dialogs/GUIDialogKaiToast.h"
@@ -1958,4 +1959,71 @@ TEST(TestApplicationWakeSignal, ReadOnlyGuardAcquisitionRetainsMutationAndConten
   guard.unlock();
   reader.join();
   EXPECT_EQ(status, std::future_status::ready);
+}
+
+
+TEST(TestApplicationEventWait, ExternalCallerAdmittedDuringEventWait)
+{
+  CCriticalSection frameMove;
+  CCriticalSection graphics;
+  CEvent done;
+  frameMove.lock();
+  frameMove.lock();
+  graphics.lock();
+  graphics.lock();
+  graphics.lock();
+
+  bool admitted = false;
+  std::thread external([&] {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (done.getNumWaits() == 0 && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    if (done.getNumWaits() != 0)
+    {
+      std::unique_lock frame(frameMove, std::try_to_lock);
+      if (frame.owns_lock())
+      {
+        std::unique_lock gfx(graphics, std::try_to_lock);
+        admitted = gfx.owns_lock();
+      }
+    }
+    done.Set();
+  });
+
+  const bool ready = KODI::APPLICATION::WaitForEventWithExternalCalls(
+      done, 3s, frameMove, graphics);
+  external.join();
+  EXPECT_TRUE(ready);
+  EXPECT_TRUE(admitted);
+  // exit() returns the restored recursive depth and leaves the lock released.
+  EXPECT_EQ(graphics.exit(), 3u);
+  EXPECT_EQ(frameMove.exit(), 2u);
+}
+
+TEST(TestApplicationEventWait, TimeoutRestoresRecursiveOwnership)
+{
+  CCriticalSection frameMove;
+  CCriticalSection graphics;
+  CEvent done;
+  frameMove.lock();
+  graphics.lock();
+  graphics.lock();
+  EXPECT_FALSE(KODI::APPLICATION::WaitForEventWithExternalCalls(
+      done, 1ms, frameMove, graphics));
+  EXPECT_EQ(graphics.exit(), 2u);
+  EXPECT_EQ(frameMove.exit(), 1u);
+}
+
+TEST(TestApplicationEventWait, SignalledAutoResetEventIsConsumedOnce)
+{
+  CCriticalSection frameMove;
+  CCriticalSection graphics;
+  CEvent done(false, true);
+  frameMove.lock();
+  EXPECT_TRUE(KODI::APPLICATION::WaitForEventWithExternalCalls(
+      done, 0ms, frameMove, graphics));
+  EXPECT_FALSE(KODI::APPLICATION::WaitForEventWithExternalCalls(
+      done, 0ms, frameMove, graphics));
+  EXPECT_EQ(graphics.exit(), 0u);
+  EXPECT_EQ(frameMove.exit(), 1u);
 }

@@ -283,6 +283,9 @@ public:
   // Immediate read admission only. On success pair with UnlockFrameMoveGuard().
   [[nodiscard]] bool TryLockFrameMoveGuardForRead();
 
+  // Event-only owner handoff. Do not access GUI/application state until it returns.
+  bool WaitForEventWithExternalCalls(CEvent& event, std::chrono::milliseconds timeout);
+
 protected:
   bool OnSettingsSaving() const override;
   void PlaybackCleanup();

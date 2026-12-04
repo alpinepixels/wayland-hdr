@@ -7,6 +7,7 @@
  */
 
 #include "GUIDialogBusy.h"
+#include "application/Application.h"
 
 #include "ServiceBroker.h"
 #include "guilib/GUIComponent.h"
@@ -71,10 +72,17 @@ bool CGUIDialogBusy::Wait(IRunnable *runnable, unsigned int displaytime, bool al
   return true;
 }
 
-bool CGUIDialogBusy::WaitOnEvent(CEvent &event, unsigned int displaytime /* = 100 */, bool allowCancel /* = true */)
+bool CGUIDialogBusy::WaitOnEvent(CEvent& event,
+                                 unsigned int displaytime,
+                                 bool allowCancel,
+                                 InitialWaitPolicy initialWait)
 {
   bool cancelled = false;
-  if (!event.Wait(std::chrono::milliseconds(displaytime)))
+  const auto timeout = std::chrono::milliseconds(displaytime);
+  const bool eventReady = initialWait == InitialWaitPolicy::ADMIT_EXTERNAL_CALLS
+                              ? g_application.WaitForEventWithExternalCalls(event, timeout)
+                              : event.Wait(timeout);
+  if (!eventReady)
   {
     auto* dialog = static_cast<CGUIDialogBusy*>(
         CServiceBroker::GetGUI()->GetWindowManager().GetWindow(WINDOW_DIALOG_BUSY));

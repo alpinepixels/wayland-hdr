@@ -7,6 +7,7 @@
  */
 
 #include "Application.h"
+#include "application/ApplicationEventWait.h"
 #include "utils/FlightOwnerCausality.h"
 #include "utils/RenderEligibilityDiagnostics.h"
 
@@ -3865,6 +3866,19 @@ bool CApplication::TryLockFrameMoveGuardForRead()
   graphics.release();
   frame.release();
   return true;
+}
+
+bool CApplication::WaitForEventWithExternalCalls(CEvent& event, std::chrono::milliseconds timeout)
+{
+  const auto messenger = CServiceBroker::GetAppMessenger();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  // This handoff is for the application owner only. Other callers retain
+  // their existing wait and must not release any external-call ownership.
+  if (!messenger || !messenger->IsProcessThread() || !winSystem)
+    return event.Wait(timeout);
+
+  return KODI::APPLICATION::WaitForEventWithExternalCalls(
+      event, timeout, m_frameMoveGuard, winSystem->GetGfxContext());
 }
 
 void CApplication::UnlockFrameMoveGuard()

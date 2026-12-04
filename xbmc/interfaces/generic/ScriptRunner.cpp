@@ -7,6 +7,7 @@
  */
 
 #include "ScriptRunner.h"
+#include "application/Application.h"
 
 #include "ServiceBroker.h"
 #include "URL.h"
@@ -117,7 +118,7 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
   // keep the render loop alive
   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
   {
-    if (!m_scriptDone.Wait(20ms))
+    if (!g_application.WaitForEventWithExternalCalls(m_scriptDone, 20ms))
     {
       // observe the script until it's finished while showing the busy dialog
       CRunningScriptObserver scriptObs(scriptId, m_scriptDone);
@@ -130,7 +131,9 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
         if (!progress->WaitOnEvent(m_scriptDone))
           cancelled = true;
       }
-      else if (!CGUIDialogBusy::WaitOnEvent(m_scriptDone, 200))
+      else if (!CGUIDialogBusy::WaitOnEvent(
+                   m_scriptDone, 200, true,
+                   CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS))
         cancelled = true;
 
       scriptObs.Abort();
