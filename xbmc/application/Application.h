@@ -280,6 +280,9 @@ public:
   */
   void UnlockFrameMoveGuard();
 
+  // Immediate read admission only. On success pair with UnlockFrameMoveGuard().
+  [[nodiscard]] bool TryLockFrameMoveGuardForRead();
+
 protected:
   bool OnSettingsSaving() const override;
   void PlaybackCleanup();

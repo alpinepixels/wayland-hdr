@@ -144,6 +144,10 @@ public:
    */
   CLibraryGUIInfo& GetLibraryInfoProvider() { return m_libraryGUIInfo; }
 
+  // True only when the dispatch prefix for window conditions is bounded.
+  // The caller owns the graphics guard protecting provider registration.
+  bool HasBoundedWindowConditionRoute() const;
+
 private:
   bool HasOnlyKnownProviders() const;
   bool HasPvrProvider() const;

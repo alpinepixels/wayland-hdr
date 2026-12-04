@@ -1659,6 +1659,11 @@ bool CPVRGUIInfo::GetBool(bool& value,
                           int contextWindow,
                           const CGUIInfo& info) const
 {
+  // These IDs belong to the GUI controls provider. Decline before taking
+  // the PVR lock or inspecting current-item radio metadata.
+  if (info.GetInfo() == SYSTEM_HAS_ACTIVE_MODAL_DIALOG || info.GetInfo() == WINDOW_IS_VISIBLE)
+    return false;
+
   if (!item->IsFileItem())
     return false;
 

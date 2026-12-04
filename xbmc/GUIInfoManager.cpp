@@ -12140,6 +12140,35 @@ bool CGUIInfoManager::EvaluateBool(const std::string& expression,
   return false;
 }
 
+bool CGUIInfoManager::IsBoundedWindowCondition(std::string_view expression)
+{
+  // Admit only the literal routes audited for immediate execution. Filename
+  // visibility can acquire per-window property locks; compound, dynamic and
+  // other provider expressions retain the original boundary.
+  return StringUtils::EqualsNoCase(expression, "System.HasActiveModalDialog") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(fullscreenvideo)");
+}
+
+std::optional<bool> CGUIInfoManager::TryEvaluateWindowCondition(const std::string& expression,
+                                                               int context)
+{
+  if (!IsBoundedWindowCondition(expression) ||
+      KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() ||
+      !m_infoProviders.HasBoundedWindowConditionRoute())
+    return std::nullopt;
+
+  std::unique_lock info(m_critInfo, std::try_to_lock);
+  if (!info.owns_lock())
+    return std::nullopt;
+  std::unique_lock multi(m_critMultiInfo, std::try_to_lock);
+  if (!multi.owns_lock())
+    return std::nullopt;
+
+  // Both locks are recursive. Use the existing expression registration,
+  // provider precedence and refresh epoch, not a second observation cache.
+  return EvaluateBool(expression, context);
+}
+
 bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) const
 {
   const auto id = info.GetInfo();

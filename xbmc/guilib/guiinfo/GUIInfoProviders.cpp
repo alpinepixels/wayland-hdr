@@ -88,6 +88,20 @@ bool CGUIInfoProviders::InitCurrentItem(CFileItem* item) const
   return bReturn;
 }
 
+bool CGUIInfoProviders::HasBoundedWindowConditionRoute() const
+{
+  for (const auto* provider : m_providers)
+  {
+    if (provider == &m_guiControlsGUIInfo)
+      return true;
+    // PVR explicitly declines these two window information IDs before
+    // accessing its own locks or metadata. Other providers are not admitted.
+    if (typeid(*provider) != typeid(PVR::CPVRGUIInfo))
+      return false;
+  }
+  return false;
+}
+
 bool CGUIInfoProviders::HasOnlyKnownProviders() const
 {
   return std::ranges::all_of(m_providers, [&](const auto* p)

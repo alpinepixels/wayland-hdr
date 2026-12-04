@@ -20,6 +20,7 @@
 #include "Util.h"
 #include "addons/Skin.h"
 #include "aojsonrpc.h"
+#include "application/Application.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPowerHandling.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
@@ -348,6 +349,23 @@ namespace XBMCAddon
       XBMC_TRACE;
       if (!condition)
         return false;
+
+      if (CGUIInfoManager::IsBoundedWindowCondition(condition) &&
+          g_application.TryLockFrameMoveGuardForRead())
+      {
+        struct ReadGuard
+        {
+          ~ReadGuard() { g_application.UnlockFrameMoveGuard(); }
+        } guard;
+
+        auto* gui = CServiceBroker::GetGUI();
+        auto& windows = gui->GetWindowManager();
+        int id = windows.GetTopmostModalDialog();
+        if (id == WINDOW_INVALID)
+          id = windows.GetActiveWindow();
+        if (auto value = gui->GetInfoManager().TryEvaluateWindowCondition(condition, id))
+          return *value;
+      }
 
       bool ret;
       {

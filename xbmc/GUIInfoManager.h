@@ -16,6 +16,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -94,6 +95,11 @@ public:
   bool EvaluateBool(const std::string& expression,
                     int context,
                     const std::shared_ptr<CGUIListItem>& item = nullptr);
+
+  // The caller must hold both the frame-move and graphics guards. A missing
+  // result means the ordinary evaluator must run after releasing those guards.
+  static bool IsBoundedWindowCondition(std::string_view expression);
+  std::optional<bool> TryEvaluateWindowCondition(const std::string& expression, int context);
 
   // Only boolean routes with an explicit producer contract may certify a cached read.
   bool CanObserveBooleanInformationDependency(int condition) const;

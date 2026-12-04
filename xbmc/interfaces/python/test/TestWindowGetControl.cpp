@@ -18,8 +18,11 @@
 #include "guilib/GUIToggleButtonControl.h"
 #include "guilib/GUIWindow.h"
 #include "guilib/GUIWindowManager.h"
+#include "guilib/guiinfo/GUIInfo.h"
+#include "guilib/guiinfo/GUIInfoLabels.h"
 #include "interfaces/legacy/Control.h"
 #include "interfaces/legacy/LanguageHook.h"
+#include "interfaces/legacy/ModuleXbmc.h"
 #include "interfaces/legacy/ModuleXbmcgui.h"
 #include "interfaces/legacy/ListItem.h"
 #include "interfaces/legacy/Window.h"
@@ -1180,6 +1183,161 @@ TEST_F(TestWindowGetControl, ContendedWindowIdObservationsPreserveLanguageBounda
     if (!signalled)
       release.set_value();
     holder.join();
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  }
+}
+
+
+TEST_F(TestWindowGetControl, UncontendedWindowConditionsAvoidLanguageTransitions)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+  auto* dialog = new CGUIDialog(WINDOW_ID + 50, "");
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.RemoveDialog(WINDOW_ID + 50);
+  manager.Remove(WINDOW_ID + 50);
+  auto* visible = new CGUIDialog(WINDOW_FULLSCREEN_VIDEO, "", DialogModalityType::MODELESS);
+  ASSERT_TRUE(manager.Add(visible));
+  manager.RegisterDialog(visible);
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+  manager.RemoveDialog(WINDOW_FULLSCREEN_VIDEO);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+  info.ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("system.hasactivemodaldialog"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, WindowConditionPreservesClosingDialogAndRefresh)
+{
+  class ClosingDialog : public CGUIDialog
+  {
+  public:
+    ClosingDialog(int id) : CGUIDialog(id, "") {}
+    void SetClosing(bool closing)
+    {
+      SetWindowAnimationsEnabled(true);
+      SetWindowClosing(closing);
+    }
+  };
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 51;
+  auto* dialog = new ClosingDialog(id);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  dialog->SetClosing(true);
+  // Preserve the same refresh semantics as the registered evaluator, including
+  // the original topmost-dialog context while a closing dialog remains visible.
+  EXPECT_EQ(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"),
+            info.EvaluateBool("System.HasActiveModalDialog", id));
+  info.ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  dialog->SetClosing(false);
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, UnknownWindowConditionsRetainLanguageBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("true"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog + true"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(MyVideoNav.xml)"));
+  EXPECT_EQ(hook->opens, 3u);
+  EXPECT_EQ(hook->closes, 3u);
+}
+
+TEST_F(TestWindowGetControl, WindowConditionPreservesExternalProviderPrecedence)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  class ExternalProvider : public CGUIControlsGUIInfo
+  {
+  public:
+    bool GetBool(bool& value, const CGUIListItem*, int, const CGUIInfo& info) const override
+    {
+      if (info.GetInfo() != SYSTEM_HAS_ACTIVE_MODAL_DIALOG)
+        return false;
+      value = true;
+      return true;
+    }
+  } provider;
+  auto& info = CServiceBroker::GetGUI()->GetInfoManager();
+  info.RegisterInfoProvider(&provider);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  info.UnregisterInfoProvider(&provider);
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+}
+
+TEST_F(TestWindowGetControl, ContendedWindowConditionRetainsLanguageBoundary)
+{
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (const bool frameContention : {false, true})
+  {
+    std::promise<void> ready;
+    std::promise<void> release;
+    auto released = release.get_future();
+    std::thread holder([&]
+    {
+      if (frameContention)
+      {
+        g_application.LockFrameMoveGuard(true);
+        ready.set_value();
+        released.wait_for(std::chrono::seconds(2));
+        g_application.UnlockFrameMoveGuard();
+      }
+      else
+      {
+        std::unique_lock lock(gfx);
+        ready.set_value();
+        released.wait_for(std::chrono::seconds(2));
+      }
+    });
+    ready.get_future().wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      release.set_value();
+      signalled = true;
+    };
+    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
     EXPECT_EQ(hook->opens, 1u);
     EXPECT_EQ(hook->closes, 1u);
   }

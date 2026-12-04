@@ -3849,6 +3849,24 @@ void CApplication::LockFrameMoveGuard(bool readOnly, std::source_location publis
   }
 }
 
+bool CApplication::TryLockFrameMoveGuardForRead()
+{
+  // Keep the existing acquisition order. A failed try never registers a
+  // waiting caller, publishes a wake, or holds either guard across fallback.
+  std::unique_lock frame(m_frameMoveGuard, std::try_to_lock);
+  if (!frame.owns_lock())
+    return false;
+
+  std::unique_lock graphics(CServiceBroker::GetWinSystem()->GetGfxContext(), std::try_to_lock);
+  if (!graphics.owns_lock())
+    return false;
+
+  ++m_WaitingExternalCalls;
+  graphics.release();
+  frame.release();
+  return true;
+}
+
 void CApplication::UnlockFrameMoveGuard()
 {
   CServiceBroker::GetWinSystem()->GetGfxContext().unlock();
