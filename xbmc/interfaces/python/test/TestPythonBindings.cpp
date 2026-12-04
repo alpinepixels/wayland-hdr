@@ -12,6 +12,7 @@
 #include "filesystem/SpecialProtocol.h"
 #include "interfaces/python/AddonPythonInvoker.h"
 #include "interfaces/legacy/AddonCallback.h"
+#include "interfaces/legacy/Monitor.h"
 #include "interfaces/python/LanguageHook.h"
 
 #include <gtest/gtest.h>
@@ -665,6 +666,203 @@ TEST_F(TestPythonBindings, CallbackAdmissionClosesBeforeInterpreterDestruction)
   EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
 }
 
+
+namespace
+{
+class MonitorWaitHook final : public XBMCAddon::Python::PythonLanguageHook
+{
+public:
+  explicit MonitorWaitHook(PyInterpreterState* interpreter) : PythonLanguageHook(interpreter) {}
+
+  void RegisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  void UnregisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+
+  void DelayedCallOpen() override
+  {
+    ++opens;
+    PythonLanguageHook::DelayedCallOpen();
+    blocked.Set();
+  }
+
+  void DelayedCallClose() override
+  {
+    PythonLanguageHook::DelayedCallClose();
+    ++closes;
+  }
+
+  unsigned int opens{0};
+  unsigned int closes{0};
+  CEvent blocked{true};
+};
+
+class MonitorWaitTarget final : public XBMCAddon::xbmc::Monitor
+{
+public:
+  void onSettingsChanged() override
+  {
+    EXPECT_EQ(PyThreadState_Get(), expectedThread);
+    ++callbacks;
+    if (abortOnCallback)
+      AbortNotify();
+  }
+
+  PyThreadState* expectedThread{nullptr};
+  unsigned int callbacks{0};
+  bool abortOnCallback{true};
+};
+
+// All objects and their handlers are retired before ending the interpreter.
+class MonitorWaitContext
+{
+public:
+  MonitorWaitContext() : parent(PyThreadState_Get()), state(Py_NewInterpreter())
+  {
+    if (!state)
+      return;
+    hook = new MonitorWaitHook(state->interp);
+    hook->RegisterMe();
+    XBMCAddon::SetLanguageHookGuard guard(hook.get());
+    monitor = new MonitorWaitTarget;
+    monitor->expectedThread = state;
+    hook->RegisterAddonClassInstance(monitor.get());
+  }
+
+  ~MonitorWaitContext()
+  {
+    if (!state)
+      return;
+    hook->CloseCallbackAdmission();
+    hook->UnregisterAddonClassInstance(monitor.get());
+    monitor.reset();
+    Py_EndInterpreter(state);
+    hook->UnregisterMe();
+    PyThreadState_Swap(parent);
+    hook.reset();
+  }
+
+  PyThreadState* parent;
+  PyThreadState* state;
+  XBMCAddon::AddonClass::Ref<MonitorWaitHook> hook;
+  XBMCAddon::AddonClass::Ref<MonitorWaitTarget> monitor;
+};
+} // namespace
+
+TEST_F(TestPythonBindings, MonitorIdleWaitReleasesLanguageLockOnce)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(context.monitor->waitForAbort(0.25));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(250));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+}
+
+TEST_F(TestPythonBindings, MonitorAlreadyAbortedDoesNotEnterLanguageWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.monitor->OnSettingsChanged();
+  context.monitor->AbortNotify();
+  EXPECT_TRUE(context.monitor->waitForAbort(-1));
+  EXPECT_EQ(context.hook->opens, 0u);
+  EXPECT_EQ(context.hook->closes, 0u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+}
+
+TEST_F(TestPythonBindings, MonitorQueuedCallbackServicesBeforeBlockingAgain)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.monitor->OnSettingsChanged();
+  EXPECT_TRUE(context.monitor->waitForAbort(2));
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+TEST_F(TestPythonBindings, MonitorPublicationWakesWaitOnOwningThread)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  std::thread producer([&context] {
+    if (context.hook->blocked.Wait(std::chrono::seconds(2)))
+      context.monitor->OnSettingsChanged();
+  });
+  const bool aborted = context.monitor->waitForAbort(2);
+  producer.join();
+  EXPECT_TRUE(aborted);
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+TEST_F(TestPythonBindings, MonitorAbortWakesWithoutCallbackPublication)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  std::thread producer([&context] {
+    if (context.hook->blocked.Wait(std::chrono::seconds(2)))
+      context.monitor->AbortNotify();
+  });
+  const bool aborted = context.monitor->waitForAbort(2);
+  producer.join();
+  EXPECT_TRUE(aborted);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+TEST_F(TestPythonBindings, MonitorIgnoresCallbacksForOtherThreadStates)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  auto* other = PyThreadState_New(context.state->interp);
+  ASSERT_NE(other, nullptr);
+  PyThreadState_Swap(other);
+  XBMCAddon::AddonClass::Ref<MonitorWaitTarget> target;
+  {
+    XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+    target = new MonitorWaitTarget;
+  }
+  target->expectedThread = other;
+  context.hook->RegisterAddonClassInstance(target.get());
+  target->OnSettingsChanged();
+  PyThreadState_Swap(context.state);
+  EXPECT_FALSE(context.monitor->waitForAbort(0.25));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+  EXPECT_EQ(target->callbacks, 0u);
+  PyThreadState_Swap(other);
+  context.hook->MakePendingCalls();
+  EXPECT_EQ(target->callbacks, 1u);
+  context.hook->UnregisterAddonClassInstance(target.get());
+  target.reset();
+  PyThreadState_Clear(other);
+  PyThreadState_Swap(context.state);
+  PyThreadState_Delete(other);
+}
+
+TEST_F(TestPythonBindings, MonitorStaleCallbackDoesNotRearmWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.hook->UnregisterAddonClassInstance(context.monitor.get());
+  context.monitor->OnSettingsChanged();
+  EXPECT_FALSE(context.monitor->waitForAbort(0.25));
+  EXPECT_EQ(context.hook->opens, 2u);
+  EXPECT_EQ(context.hook->closes, 2u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  context.hook->RegisterAddonClassInstance(context.monitor.get());
+}
 
 TEST_F(TestPythonBindings, StopRequestRecordsIntentAndRetiresTemporaryState)
 {

@@ -12,6 +12,9 @@
 #include "CallbackHandler.h"
 #include "threads/Event.h"
 
+#include <chrono>
+#include <optional>
+
 /**
  * This class is an interface that can be used to define programming language
  * specific hooks.
@@ -61,6 +64,14 @@ namespace XBMCAddon
     virtual void DelayedCallClose() { }
 
     virtual void MakePendingCalls() {}
+
+    // A language with callback publication notifications can service abort
+    // waits without periodic reacquisition of its interpreter lock. An
+    // unsupported hook leaves the original polling path in control.
+    virtual std::optional<bool> WaitForMonitorAbort(CEvent&, std::chrono::milliseconds)
+    {
+      return std::nullopt;
+    }
 
     /**
      * For scripting languages that need a global callback handler, this

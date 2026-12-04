@@ -40,6 +40,14 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
       int timeoutMS = ceil(timeout * 1000);
+      if (languageHook)
+      {
+        const auto duration = timeoutMS <= 0 ? std::chrono::milliseconds::max()
+                                             : std::chrono::milliseconds(timeoutMS);
+        if (const auto result = languageHook->WaitForMonitorAbort(abortEvent, duration))
+          return *result;
+      }
+
       XbmcThreads::EndTime<> endTime{std::chrono::milliseconds(timeoutMS)};
 
       if (timeoutMS <= 0)

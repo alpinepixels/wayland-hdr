@@ -17,6 +17,7 @@ namespace PYFlight = KODI::PYTHON::FLIGHT;
 #include "commons/Exception.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <mutex>
 #include <vector>
 
@@ -39,6 +40,32 @@ namespace XBMCAddon
 
   static CCriticalSection critSection;
   static CallbackQueue g_callQueue;
+  static std::vector<RetardedAsyncCallbackHandler::CallbackWait*> g_callbackWaits;
+
+  RetardedAsyncCallbackHandler::CallbackWait::CallbackWait(const void* owner, const void* thread)
+    : m_owner(owner), m_thread(thread)
+  {
+    std::unique_lock lock(critSection);
+    // Inspect already queued work and register under the same lock used
+    // for publication, so there is no check-to-sleep gap.
+    if (std::any_of(g_callQueue.begin(), g_callQueue.end(),
+                    [this](const auto& message) { return Matches(*message->handler.get()); }))
+      m_event.Set();
+    g_callbackWaits.push_back(this);
+  }
+
+  RetardedAsyncCallbackHandler::CallbackWait::~CallbackWait()
+  {
+    std::unique_lock lock(critSection);
+    std::erase(g_callbackWaits, this);
+  }
+
+  bool RetardedAsyncCallbackHandler::CallbackWait::Matches(
+      const RetardedAsyncCallbackHandler& handler) const
+  {
+    return handler.IsCallbackAdmissionOpen() &&
+           handler.BelongsToCallbackThread(m_owner, m_thread);
+  }
 
   void RetardedAsyncCallbackHandler::invokeCallback(Callback* cb)
   {
@@ -55,6 +82,11 @@ namespace XBMCAddon
       if (IsCallbackAdmissionOpen())
       {
         g_callQueue.push_back(new AsyncCallbackMessage(pending.get(), this));
+        for (auto* waiter : g_callbackWaits)
+        {
+          if (waiter->Matches(*this))
+            waiter->GetEvent().Set();
+        }
 #ifdef HAS_PYTHON
         PYFlight::Detail(PYFlight::Event::CallbackQueue, PYFlight::Encoded(g_callQueue.back().get()),
                          PYFlight::Encoded(this), g_callQueue.size());

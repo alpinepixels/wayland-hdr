@@ -44,6 +44,46 @@ namespace XBMCAddon
       PythonCallbackHandler::makePendingCalls();
     }
 
+    std::optional<bool> PythonLanguageHook::WaitForMonitorAbort(
+        CEvent& event, std::chrono::milliseconds timeout)
+    {
+      if (event.Signaled())
+        return true;
+
+      using Clock = std::chrono::steady_clock;
+      const bool infinite = timeout == std::chrono::milliseconds::max();
+      const auto deadline = infinite ? Clock::time_point::max() : Clock::now() + timeout;
+      auto* state = PyThreadState_Get();
+      // Match the same execution context as AcquireCallbackTarget, even
+      // when the calling thread did not construct this Monitor.
+      const auto owner = GetIfExists(state->interp);
+      RetardedAsyncCallbackHandler::CallbackWait wake(owner.get(), state);
+      XbmcThreads::CEventGroup events{&event, &wake.GetEvent()};
+
+      while (true)
+      {
+        if (event.Signaled())
+          return true;
+        const auto now = Clock::now();
+        if (!infinite && now >= deadline)
+          return false;
+
+        const auto remaining = infinite ? std::chrono::milliseconds::max()
+                                        : std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+        {
+          DelayedCallGuard guard(this);
+          events.wait(remaining);
+        }
+
+        if (event.Signaled())
+          return true;
+        // Dispatch only in the original Python thread with its GIL held.
+        // The registration persists across dispatch so arrivals cannot be
+        // lost. Undispatchable old queue entries do not re-arm the event.
+        MakePendingCalls();
+      }
+    }
+
     void PythonLanguageHook::DelayedCallOpen()
     {
       XBMC_TRACE;

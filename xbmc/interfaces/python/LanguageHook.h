@@ -50,6 +50,8 @@ namespace XBMCAddon
       void DelayedCallOpen() override;
       void DelayedCallClose() override;
       void MakePendingCalls() override;
+      std::optional<bool> WaitForMonitorAbort(CEvent& event,
+                                              std::chrono::milliseconds timeout) override;
 
       /**
        * PythonCallbackHandler expects to be instantiated PER AddonClass instance
