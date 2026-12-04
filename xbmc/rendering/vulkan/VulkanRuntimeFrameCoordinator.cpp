@@ -232,31 +232,10 @@ VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedVideoGui(
     return std::nullopt;
 
   const auto& prepared = *m_preparedVideoGui;
-  const auto& completed = *prepared.completed;
   const auto& ticket = prepared.snapshot.workTicket;
-  const auto& executor = m_composition->PreparationExecutor();
-  if (executor.State() != VulkanCompositionFrameStatus::SUCCESS ||
-      executor.HasPendingCompletionToken() || executor.HasOutputLease() ||
-      executor.HasCompletedResult() || executor.HasGuiLease() || executor.HasVideoReadLease() ||
-      completed.workTicket != std::optional{ticket} ||
-      completed.videoSourceIdentity != std::optional{ticket.source} ||
-      completed.fieldOutputOperation != prepared.snapshot.fieldOutputOperation ||
-      completed.executionContext != m_composition->ExecutionContext() ||
-      completed.lease.Identity() != completed.view.identity ||
+  if (!CanObservePqContinuationWithQueuedPreparation() ||
       prepared.input.outputTransformGeneration != outputTransformGeneration ||
-      prepared.input.realizationGeneration != realizationGeneration ||
-      m_gui->Targets().PoolGeneration() != prepared.guiContent.target.poolGeneration ||
-      m_gui->Targets().ExecutionContext() != prepared.guiContent.target.executionContext ||
-      completed.guiContentIdentity != std::optional{prepared.guiContent})
-    return std::nullopt;
-
-  // Pool ownership must agree with the completed result; do not poll or infer
-  // completion from the absence of an executor token.
-  const auto slot = m_composition->Targets().ObserveSlot(completed.view.identity.slot);
-  if (!slot || slot->identity != completed.view.identity || !slot->targetValid ||
-      slot->state != VulkanCompositionTargetSlotState::COMPLETE || !slot->producerComplete ||
-      slot->producerCompletion != completed.producerCompletion || slot->dependentReadReserved ||
-      slot->dependentReadSubmitted)
+      prepared.input.realizationGeneration != realizationGeneration)
     return std::nullopt;
 
   // Geometry and the queued role are revalidated under the existing scheduler
@@ -1775,8 +1754,83 @@ VulkanRuntimeFrameCoordinator::ObservePendingSdrVideoContinuation() const noexce
   const auto& output = m_output->Executor();
   if (!output.OwnsAcceptedDependentRead(pending.view.identity, pending.producerDependency))
     return std::nullopt;
-  return m_composition->Executor().ObservePendingSdrContinuation(
-      pending.producerCompletion, output.CompletionToken());
+  return m_composition->Executor().ObservePendingCompositionContinuation(
+      pending.producerCompletion, output.CompletionToken(),
+      KODI::UTILS::FlightVulkanCommandStage::SDR_OUTPUT);
+}
+
+bool VulkanRuntimeFrameCoordinator::CanObservePqContinuationWithQueuedPreparation() const noexcept
+{
+  if (!m_preparedVideoGui)
+    return !m_preparationDescriptor;
+  if (!m_pqOutput || !m_gui || !m_video || !m_composition || m_preparationDescriptor ||
+      !HasPreparedVideoGuiOutput())
+    return false;
+
+  const auto& prepared = *m_preparedVideoGui;
+  const auto& completed = *prepared.completed;
+  const auto& ticket = prepared.snapshot.workTicket;
+  const auto& executor = m_composition->PreparationExecutor();
+  if (!prepared.snapshot.IsValid() ||
+      executor.State() != VulkanCompositionFrameStatus::SUCCESS ||
+      executor.HasPendingCompletionToken() || executor.HasOutputLease() ||
+      executor.HasCompletedResult() || executor.HasGuiLease() || executor.HasVideoReadLease() ||
+      completed.workTicket != std::optional{ticket} ||
+      completed.videoSourceIdentity != std::optional{ticket.source} ||
+      completed.fieldOutputOperation != prepared.snapshot.fieldOutputOperation ||
+      completed.executionContext != m_composition->ExecutionContext() ||
+      completed.lease.Identity() != completed.view.identity ||
+      m_gui->Targets().PoolGeneration() != prepared.guiContent.target.poolGeneration ||
+      m_gui->Targets().ExecutionContext() != prepared.guiContent.target.executionContext ||
+      completed.guiContentIdentity != std::optional{prepared.guiContent})
+    return false;
+
+  // Completion is certified by the retained lease and the exact terminal pool slot,
+  // not by a missing pending token. No scheduler selection or adoption is performed.
+  const auto slot = m_composition->Targets().ObserveSlot(completed.view.identity.slot);
+  return slot && slot->identity == completed.view.identity && slot->targetValid &&
+         slot->state == VulkanCompositionTargetSlotState::COMPLETE && slot->producerComplete &&
+         slot->producerCompletion == completed.producerCompletion && !slot->dependentReadReserved &&
+         !slot->dependentReadSubmitted;
+}
+
+std::optional<VulkanGpuCompletionDependency>
+VulkanRuntimeFrameCoordinator::ObservePendingPqVideoContinuation() const noexcept
+{
+  if (!m_composition || m_output || !OwnsSubmittedVideoPqOutput() || m_pendingVideo ||
+      !CanObservePqContinuationWithQueuedPreparation() || m_sdrOutputFlight ||
+      m_pendingSdrSubmitted ||
+      m_pendingGuiOnlyPqSubmitted || m_heldFirstCandidateSdr ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested || !m_input.videoExpected ||
+      !m_input.videoFrame->IsValid() || m_input.videoFrame->fieldOperation ||
+      m_input.videoFrame->candidateAuthorization || m_input.videoFrame->candidateInputRetentionLease)
+    return std::nullopt;
+
+  const auto& pending = *m_pendingCompositionTarget;
+  const auto& output = m_pqOutput->Executor();
+  if (m_preparedVideoGui)
+  {
+    const auto& prepared = *m_preparedVideoGui;
+    // The retained result is an independent queued transaction, never the source
+    // or target whose accepted consumer we are about to observe.
+    if (prepared.completed->view.identity.slot == pending.view.identity.slot ||
+        pending.workTicket == prepared.completed->workTicket ||
+        pending.videoSourceIdentity == prepared.completed->videoSourceIdentity ||
+        prepared.input.outputTransformGeneration != m_input.outputTransformGeneration ||
+        prepared.input.realizationGeneration != m_input.realizationGeneration)
+      return std::nullopt;
+  }
+  if (pending.fieldOutputOperation || pending.mode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+      pending.executionContext != m_composition->ExecutionContext() ||
+      !output.OwnsAcceptedDependentRead(pending.view.identity, pending.producerDependency))
+    return std::nullopt;
+
+  // Both submissions already own their exact leases and share an accepted GPU dependency.
+  // Observe the consumer marker without reclaiming either command or publishing anything.
+  return m_composition->Executor().ObservePendingCompositionContinuation(
+      pending.producerCompletion, output.CompletionToken(),
+      KODI::UTILS::FlightVulkanCommandStage::PQ_OUTPUT);
 }
 
 std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendingSdrOutputForTicket(
@@ -1799,6 +1853,8 @@ VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const no
     return std::nullopt;
 
   if (const auto continuation = ObservePendingSdrVideoContinuation())
+    return continuation->Token();
+  if (const auto continuation = ObservePendingPqVideoContinuation())
     return continuation->Token();
 
   // Executor PENDING states carry issued completion tokens for accepted work. Do not

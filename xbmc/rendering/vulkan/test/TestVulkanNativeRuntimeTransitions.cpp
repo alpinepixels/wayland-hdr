@@ -25303,6 +25303,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    "preparation bridge while A remains current";
             if (qualifyRetainedQueuedCompositionObservation)
             {
+              EXPECT_FALSE(coordinator->CanObservePqContinuationWithQueuedPreparation());
               EXPECT_FALSE(coordinator->ObserveCompletedQueuedVideoGui(
                   renderManager, mutablePqVideoCandidate->OutputTransformGeneration(),
                   mutablePqVideoCandidate->RealizationGeneration()));
@@ -26743,6 +26744,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(composition->PreparationExecutor().SubmissionCount(), submissions);
               EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source);
               EXPECT_EQ(coordinator->PreparedVideoGuiOutput(), preparedBComposition);
+              const auto retainedIdentity = preparedBComposition->view.identity;
+              const auto retainedCompletion = preparedBComposition->producerCompletion;
+              const auto timelineSubmissions = state.timelineSignals.size();
+              EXPECT_TRUE(coordinator->CanObservePqContinuationWithQueuedPreparation())
+                  << "COMPLETED_RETAINED_PREPARATION_MUST_ALLOW_PQ_CONTINUATION";
+              EXPECT_EQ(coordinator->PreparedVideoGuiOutput(), preparedBComposition);
+              EXPECT_EQ(preparedBComposition->view.identity, retainedIdentity);
+              EXPECT_EQ(preparedBComposition->producerCompletion, retainedCompletion);
+              EXPECT_EQ(composition->PreparationExecutor().SubmissionCount(), submissions);
+              EXPECT_EQ(state.timelineSignals.size(), timelineSubmissions);
+              EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source);
               // An additional acquired target is independently owned, if the pool
               // has capacity. It may not be hidden by the completed certificate.
               VulkanCompositionTargetLease extra;

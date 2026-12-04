@@ -413,6 +413,9 @@ public:
   //! Exact accepted downstream dependency, or no consolidation authority.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrVideoContinuation()
       const noexcept;
+  //! Exact accepted downstream dependency of an ordinary source-bearing PQ transaction.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingPqVideoContinuation()
+      const noexcept;
   //! The accepted chained output must belong to this exact selected work ticket.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrOutputForTicket(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
@@ -538,6 +541,9 @@ public:
       const KODI::VIDEO::PresentationTargetIdentity& target) noexcept;
 
   [[nodiscard]] bool HasPreparedVideoGuiOutput() const noexcept;
+  //! Completion observation only: queued preparation has no independent outstanding
+  //! execution obligation. This grants neither adoption nor retirement authority.
+  [[nodiscard]] bool CanObservePqContinuationWithQueuedPreparation() const noexcept;
   //! Owner-local scheduling observation: the exact retained composition is physically
   //! complete, still queued and authoritative. It conveys no adoption or release right.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>

@@ -868,8 +868,12 @@ VulkanRuntimeBundle::ObservePendingExecutionCompletion() const noexcept
   if (!IsActive() || !m_nativeReady || !foundation)
     return std::nullopt;
   if (m_frameCoordinator)
+  {
     if (const auto continuation = m_frameCoordinator->ObservePendingSdrVideoContinuation())
       return continuation;
+    if (const auto continuation = m_frameCoordinator->ObservePendingPqVideoContinuation())
+      return continuation;
+  }
   return foundation->Commands().ObservePendingRuntimeCompletion(CommandOrigin());
 }
 

@@ -883,12 +883,15 @@ std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRu
                   : std::nullopt;
 }
 
-std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingSdrContinuation(
+std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingCompositionContinuation(
     const VulkanCommandOrigin& origin,
     const VulkanCompletionToken& producer,
-    const VulkanCompletionToken& consumer) const noexcept
+    const VulkanCompletionToken& consumer,
+    KODI::UTILS::FlightVulkanCommandStage outputStage) const noexcept
 {
-  if (!origin.IsValid() || !origin.runtimeLocalDependenciesQualified || !m_completionAuthority ||
+  using Stage = KODI::UTILS::FlightVulkanCommandStage;
+  if ((outputStage != Stage::SDR_OUTPUT && outputStage != Stage::PQ_OUTPUT) ||
+      !origin.IsValid() || !origin.runtimeLocalDependenciesQualified || !m_completionAuthority ||
       origin.executionContext != m_identity || !producer.IsValid() || !consumer.IsValid() ||
       producer.executionContext != m_identity || consumer.executionContext != m_identity ||
       producer.queue != m_queue || consumer.queue != m_queue ||
@@ -908,7 +911,7 @@ std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingSd
         slot.stage == KODI::UTILS::FlightVulkanCommandStage::COMPOSITION)
       producerAccepted = true;
     else if (slot.completion == consumer && slot.origin == origin &&
-             slot.stage == KODI::UTILS::FlightVulkanCommandStage::SDR_OUTPUT)
+             slot.stage == outputStage)
       consumerAccepted = true;
     else if (slot.completion.timelineValue <= consumer.timelineValue)
       return std::nullopt;

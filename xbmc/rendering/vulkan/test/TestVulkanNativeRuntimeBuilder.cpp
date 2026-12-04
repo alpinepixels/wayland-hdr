@@ -3891,23 +3891,35 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket));
     EXPECT_EQ(state.submissions.size(), admittedSubmissions);
     ASSERT_TRUE(coordinator->OwnsSubmittedVideoPqOutput());
-    const auto composition = coordinator->ObservePendingFrameExecutionCompletion();
+    const auto composition = bundle.CompositionGraph()->Executor().PendingCompletionToken();
     ASSERT_TRUE(composition);
     const auto output = pq->Executor().CompletionToken();
     ASSERT_TRUE(output.IsValid());
     ASSERT_LT(composition->timelineValue, output.timelineValue);
+    ASSERT_EQ(coordinator->ObservePendingFrameExecutionCompletion(), std::optional{output})
+        << "ACCEPTED_PQ_CHAIN_MUST_OBSERVE_DOWNSTREAM_MARKER";
+    const auto dependency = bundle.ObservePendingExecutionCompletion();
+    ASSERT_TRUE(dependency);
+    EXPECT_EQ(dependency->Token(), output);
     const auto submissions = state.submissions.size();
     const auto draws = state.pqOutputDrawCalls;
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(*composition));
-    auto foreign = *composition;
+    auto foreign = output;
     ++foreign.presentationGeneration;
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(foreign));
     state.completedValue = composition->timelineValue;
-    EXPECT_EQ(bundle.ReconcileCompletedFrameExecution(*composition),
-              VulkanRuntimeFrameCoordinatorStatus::PENDING);
-    EXPECT_EQ(coordinator->ObservePendingFrameExecutionCompletion(), std::optional{output});
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(*composition));
+    EXPECT_EQ(coordinator->ObservePendingFrameExecutionCompletion(), std::optional{output});
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(output));
+    EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    EXPECT_FALSE(pq->Executor().HasCompletedResult());
+    if (source == first)
+      EXPECT_FALSE(pq->Publication().HasCurrent());
+    else
+    {
+      ASSERT_TRUE(pq->Publication().Current());
+      EXPECT_EQ(pq->Publication().Current()->videoSourceIdentity, std::optional{first});
+    }
     state.completedValue = output.timelineValue;
     const auto terminal = bundle.ReconcileCompletedFrameExecution(output);
     if (source == first)

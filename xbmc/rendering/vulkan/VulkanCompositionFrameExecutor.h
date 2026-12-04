@@ -237,14 +237,17 @@ public:
   {
     return m_commandPool && m_commandPool->FreeSlots() != 0;
   }
-  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingSdrContinuation(
-      const VulkanCompletionToken& producer, const VulkanCompletionToken& consumer) const noexcept
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingCompositionContinuation(
+      const VulkanCompletionToken& producer,
+      const VulkanCompletionToken& consumer,
+      KODI::UTILS::FlightVulkanCommandStage outputStage) const noexcept
   {
     if (!m_commandPool || !m_outputTransferred || !m_completionDependency.IsValid() ||
         PendingCompletionToken() != std::optional{producer} ||
         m_completionDependency.Token() != producer)
       return std::nullopt;
-    return m_commandPool->ObservePendingSdrContinuation(m_commandOrigin, producer, consumer);
+    return m_commandPool->ObservePendingCompositionContinuation(m_commandOrigin, producer, consumer,
+                                                                outputStage);
   }
   //! Binds the active graph provider when a video graph is admitted after a
   //! GUI-only transaction has already been accepted.

@@ -117,6 +117,17 @@ public:
   {
     return m_request.pendingSourceRead.IsValid();
   }
+  [[nodiscard]] bool OwnsAcceptedDependentRead(
+      const VulkanCompositionTargetIdentity& source,
+      const VulkanGpuCompletionDependency& producer) const noexcept
+  {
+    return m_state == VulkanPqOutputExecutorStatus::PENDING && m_outputLease.IsValid() &&
+           m_request.pendingSourceRead.IsValid() && producer.IsValid() &&
+           m_request.pendingSourceRead.Identity() == source &&
+           m_request.sourceView.identity == source &&
+           m_request.pendingSourceRead.Dependency() == producer &&
+           m_completionDependency.IsValid() && m_completionDependency.Token() == m_token;
+  }
   [[nodiscard]] const std::optional<::VideoPictureIdentity>& CurrentSourceIdentity() const noexcept
   {
     return m_request.videoSourceIdentity;
