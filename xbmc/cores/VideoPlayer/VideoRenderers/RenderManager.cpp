@@ -3303,6 +3303,16 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
     if (permit.handle.index > 0 && permit.handle.index < m_QueueSize)
     {
       auto& slot = m_slots[permit.handle.index];
+      if (outcome == KODI::VIDEO::VideoPresentationFeedbackOutcome::PRESENTED &&
+          record->second.nativeAttempt.IsValid() && !permit.output.fieldOutputOperation &&
+          (slot.state == RenderSlotState::PRESENT_CURRENT ||
+           slot.state == RenderSlotState::PRESENT_PAST) &&
+          slot.presentation && slot.presentation->handle == permit.handle &&
+          slot.presentation->identity == permit.source &&
+          slot.presentation->workTicket == permit.workTicket &&
+          !slot.presentation->workTicketRevoked &&
+          slot.presentation->presentMethod != PRESENT_METHOD_BOB)
+        slot.physicallyPresentedTicket = permit.workTicket;
       if (slot.presentation && slot.presentation->handle == permit.handle &&
           slot.presentation->presentationPermit == permit)
       {
@@ -3333,6 +3343,23 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
       KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
       static_cast<uint16_t>(State::UNKNOWN), 9, {feedbackId, 0, 0, 0, 0, 0, 0, 0});
   return false;
+}
+
+bool CRenderManager::HasPhysicallyPresentedVideoWorkTicket(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const
+{
+  std::unique_lock lock(m_presentlock);
+  if (!IsVideoPresentationWorkAuthorityCurrentLocked(ticket) || ticket.handle.index <= 0 ||
+      ticket.handle.index >= m_QueueSize)
+    return false;
+  const auto& slot = m_slots[ticket.handle.index];
+  return (slot.state == RenderSlotState::PRESENT_CURRENT ||
+          slot.state == RenderSlotState::PRESENT_PAST) &&
+         slot.presentation && slot.presentation->handle == ticket.handle &&
+         slot.presentation->identity == ticket.source && slot.presentation->workTicket == ticket &&
+         !slot.presentation->workTicketRevoked &&
+         slot.presentation->presentMethod != PRESENT_METHOD_BOB &&
+         slot.physicallyPresentedTicket == ticket;
 }
 
 KODI::VIDEO::VideoPresentationPermitState CRenderManager::GetVideoPresentationPermitState(
@@ -19528,6 +19555,7 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   if (next == RenderSlotState::FREE || next == RenderSlotState::UNAVAILABLE)
   {
     slot.candidateInputRetentionLease.reset();
+    slot.physicallyPresentedTicket.reset();
     slot.presentation.reset();
     slot.retirementReason = RendererRetirementReason::NONE;
     slot.retirementNotificationPending = false;

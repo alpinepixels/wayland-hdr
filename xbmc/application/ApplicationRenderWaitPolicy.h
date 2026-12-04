@@ -454,6 +454,19 @@ enum class NativeOwnerWaitCause : uint16_t
   NO_OBLIGATION = 16,
 };
 
+//! Initial release observation follows one bounded steady-state publication reconciliation.
+//! Neither reconciliation nor observation may mint a release or consume a wake generation.
+template<class Reconcile, class Observe>
+inline uint64_t ObserveInitialOwnerReleaseWaitIdentity(bool exactReleaseScope,
+                                                       Reconcile&& reconcile,
+                                                       Observe&& observe)
+{
+  if (!exactReleaseScope)
+    return 0;
+  reconcile();
+  return observe();
+}
+
 //! A continuation may reuse the original absolute release wait only while the
 //! same backend witness and independent obligations remain current.
 inline bool CanContinueOwnerReleaseAdmissionWait(

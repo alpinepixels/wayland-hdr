@@ -2163,12 +2163,19 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
                                                                   m_lastOwnerVideoPreparationNotification > wakeGeneration
                                                               ? m_lastOwnerVideoAdmissionNotification : 0)}
                                   : std::nullopt;
-      // Observe the already armed pending PQ release, never a new presentation permit.
+      // A routine producer publication can arrive between release arming and the
+      // initial wait. Reconcile it through the existing steady-state consumer
+      // before observing the exact certificate. Keep the original wake snapshot
+      // and deadline; an unresolved or changed release still fails qualification.
       const char* releaseWaitBlocker = "wait_scope";
       const uint64_t releaseWaitIdentity =
-          reconciled && exactReleaseWait
-              ? currentWinSystem->ObserveOwnerPendingReleaseWaitIdentity(&releaseWaitBlocker)
-              : 0;
+          KODI::APPLICATION::ObserveInitialOwnerReleaseWaitIdentity(
+              reconciled && exactReleaseWait && !m_bStop &&
+                  !appWakePort->WorkAvailable().IsClosed(),
+              [&] { currentWinSystem->ReconcileOwnerPresentationPublications(); },
+              [&] {
+                return currentWinSystem->ObserveOwnerPendingReleaseWaitIdentity(&releaseWaitBlocker);
+              });
       bool callbackDeferred = false;
       const auto result = waitForWork(wakeGeneration, until, boundMs, deferQueueTail, exactExecution,
                                       reconciled, reconciled ? presentationDeferrals

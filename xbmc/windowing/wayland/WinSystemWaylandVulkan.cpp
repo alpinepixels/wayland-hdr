@@ -12308,10 +12308,10 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   // frame. Prefer that exact retained near-due source before allowing a newer
   // frame to occupy the single PQ publication, but only while the normal
   // coordinator and output graph are idle and have genuine capacity, and only
-  // while that source is not already the runtime's presented source. The
-  // scheduler keeps every superseded frame as its retained (PRESENT_PAST) frame;
-  // re-selecting the one just presented produces no new output and keeps the
-  // newly selected frame from adopting its prepared T until a later pass.
+  // while that source is not already the runtime's published source or proven
+  // physically presented by exact native feedback. Publication can advance to
+  // the newer CURRENT before the retained frame is reconsidered; publication
+  // identity alone cannot establish the retained frame's terminal outcome.
   if (runtime->FrameCoordinator() && runtime->PqOutputGraph() && runtime->VideoGraph() &&
       runtime->PqOutputGraph()->CanAcceptComposition() &&
       !runtime->PqOutputGraph()->Publication().Current() &&
@@ -12327,9 +12327,9 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
                                        retained->identity, std::nullopt,
                                        retained->workTicket->rendererExecutionGeneration)
                                  : std::nullopt;
-    const bool retainedAlreadyPresented =
+    const bool retainedAlreadyPublished =
         retained && previousRuntimeSource == std::optional{retained->identity};
-    if (retained && retained->workTicket && !retainedAlreadyPresented &&
+    if (retained && retained->workTicket && !retainedAlreadyPublished &&
         retained->presentationEligibility ==
             KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE &&
         retained->presentationEligibilityReason ==
@@ -12338,21 +12338,36 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
         exactTarget->key.workTicket == retained->workTicket &&
         exactTarget->key.executionContext == runtime->VideoGraph()->ExecutionContext())
     {
-      // A newly eligible retained source may appear between observations. An
-      // independent request for a different ticket may not overtake it.
-      if (ownerSelectedTicket && retained->workTicket != std::optional{*ownerSelectedTicket})
-        return;
-      retainedNearDueSelected = true;
-      KODI_VIDEO_DIAGNOSTIC_LOG(
-          LOGINFO,
-          "VIDEO-GEOMETRY-RETAINED-WORK selected=1 reason=EXACT_COMPLETED_T_AND_RM_ELIGIBLE "
-          "frame={}:{}:{} ticket={} current={}:{}:{} runtimeOwner={} runtimeGeneration={}",
-          retained->identity.epoch, retained->identity.sequence,
-          retained->identity.timelineGeneration, retained->workTicket->identity.value,
-          presentation.identity.epoch, presentation.identity.sequence,
-          presentation.identity.timelineGeneration, runtime->OwnerInstanceIdentity().value,
-          runtime->Generation());
-      presentation = *retained;
+      if (m_renderManager->HasPhysicallyPresentedVideoWorkTicket(*retained->workTicket))
+      {
+        KODI_VIDEO_DIAGNOSTIC_LOG(
+            LOGINFO,
+            "VIDEO-GEOMETRY-RETAINED-WORK selected=0 reason=EXACT_PRESENTED_FEEDBACK "
+            "frame={}:{}:{} ticket={} current={}:{}:{} runtimeOwner={} runtimeGeneration={}",
+            retained->identity.epoch, retained->identity.sequence,
+            retained->identity.timelineGeneration, retained->workTicket->identity.value,
+            presentation.identity.epoch, presentation.identity.sequence,
+            presentation.identity.timelineGeneration, runtime->OwnerInstanceIdentity().value,
+            runtime->Generation());
+      }
+      else
+      {
+        // A newly eligible retained source may appear between observations. An
+        // independent request for a different ticket may not overtake it.
+        if (ownerSelectedTicket && retained->workTicket != std::optional{*ownerSelectedTicket})
+          return;
+        retainedNearDueSelected = true;
+        KODI_VIDEO_DIAGNOSTIC_LOG(
+            LOGINFO,
+            "VIDEO-GEOMETRY-RETAINED-WORK selected=1 reason=EXACT_COMPLETED_T_AND_RM_ELIGIBLE "
+            "frame={}:{}:{} ticket={} current={}:{}:{} runtimeOwner={} runtimeGeneration={}",
+            retained->identity.epoch, retained->identity.sequence,
+            retained->identity.timelineGeneration, retained->workTicket->identity.value,
+            presentation.identity.epoch, presentation.identity.sequence,
+            presentation.identity.timelineGeneration, runtime->OwnerInstanceIdentity().value,
+            runtime->Generation());
+        presentation = *retained;
+      }
     }
   }
 

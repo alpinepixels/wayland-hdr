@@ -6461,6 +6461,96 @@ TEST(TestRenderManagerNativePresentationIssue,
 }
 
 TEST(TestRenderManagerNativePresentationIssue,
+     PresentedFeedbackSurvivesCurrentToPastAndPermitConsumption)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  auto frameA = Access::MakeFrame(1, 50);
+  const auto ticketA = Access::AttachIssueTicket(manager, frameA, 1);
+  ASSERT_TRUE(ticketA.IsValid());
+  Access::SetCurrent(manager, frameA);
+  const auto permit = manager.ReserveVideoPresentationPermit(
+      ticketA, Access::ExactIssueOutput(ticketA, 1, 0), 4001);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 1, 1});
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+  // The scheduler advances independently of the outstanding physical feedback.
+  auto frameB = Access::MakeFrame(2, 51);
+  const auto ticketB = Access::AttachIssueTicket(manager, frameB, 2);
+  ASSERT_TRUE(ticketB.IsValid());
+  Access::SetQueued(manager, frameB);
+  ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), frameB));
+  EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+  EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+      4002, VideoPresentationFeedbackOutcome::PRESENTED));
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+  ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+      permit->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+  ASSERT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA))
+      << "EXACT_PRESENTED_FEEDBACK_MUST_SURVIVE_PERMIT_CONSUMPTION";
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+  EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+      permit->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+  EXPECT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+  // A newer work ticket in the same physical slot must not inherit this proof.
+  auto replacement = Access::MakeFrame(1, 52);
+  const auto replacementTicket = Access::AttachIssueTicket(manager, replacement, 3);
+  ASSERT_TRUE(replacementTicket.IsValid());
+  Access::SetPast(manager, replacement);
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(replacementTicket));
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
+     DiscardedAndInvalidatedFeedbackDoNotProveRetainedPresentation)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  auto frame = Access::MakeFrame(1, 60);
+  const auto ticket = Access::AttachIssueTicket(manager, frame, 1);
+  ASSERT_TRUE(ticket.IsValid());
+  Access::SetCurrent(manager, frame);
+  const auto permit = manager.ReserveVideoPresentationPermit(
+      ticket, Access::ExactIssueOutput(ticket, 1, 0), 5001);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 1, 1});
+  ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+      permit->feedbackId, VideoPresentationFeedbackOutcome::DISCARDED));
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticket));
+  // The ordinary repaint contract can reserve the same CURRENT after discard.
+  const auto retry = manager.ReserveVideoPresentationPermit(
+      ticket, Access::ExactIssueOutput(ticket, 2, 1), 5002);
+  ASSERT_TRUE(retry);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*retry));
+  manager.FinishVideoPresentationIssue(*retry, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 2, 2});
+  ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+      retry->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+  EXPECT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticket));
+  auto frameB = Access::MakeFrame(2, 61);
+  const auto ticketB = Access::AttachIssueTicket(manager, frameB, 2);
+  ASSERT_TRUE(ticketB.IsValid());
+  Access::SetQueued(manager, frameB);
+  ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), frameB));
+  EXPECT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticket));
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticket));
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
      ExactCurrentTicketCanBeExplicitlyReReservedForRepaint)
 {
   using namespace KODI::VIDEO;

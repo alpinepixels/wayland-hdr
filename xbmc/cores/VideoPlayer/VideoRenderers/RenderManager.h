@@ -556,6 +556,10 @@ public:
   [[nodiscard]] bool ObserveVideoPresentationFeedback(
       uint64_t feedbackId,
       KODI::VIDEO::VideoPresentationFeedbackOutcome outcome) noexcept;
+  // Exact successful native feedback, scoped to a still-live whole-frame ticket.
+  // Native issue, discarded feedback and terminal permit lookup are not proof.
+  [[nodiscard]] bool HasPhysicallyPresentedVideoWorkTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationPermitState
   GetVideoPresentationPermitState(
       const KODI::VIDEO::VideoPresentationPermit& permit) const;
@@ -1655,6 +1659,9 @@ protected:
     RenderSlotState state{RenderSlotState::UNAVAILABLE};
     std::optional<PresentationFrame> presentation;
     std::optional<SelectionReservationTiming> selectionReservation;
+    // Terminal PRESENTED evidence survives permit consumption and CURRENT -> PAST.
+    // It belongs to this exact slot/ticket, not the runtime's source publication.
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> physicallyPresentedTicket;
     RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
     bool retirementNotificationPending{false};
     uint64_t physicallyCompletedGeneration{0};

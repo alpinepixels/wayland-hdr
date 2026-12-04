@@ -1261,3 +1261,59 @@ TEST(TestFullscreenGuiMaintenance, JoinedReleaseAdmissionServicesConsumersBefore
     }
   }
 }
+
+TEST(TestFullscreenGuiMaintenance, InitialReleaseWaitReconcilesRoutinePublicationBeforeObservation)
+{
+  using namespace KODI::APPLICATION;
+  CApplicationWakeSignal work;
+  const auto generation = work.Snapshot();
+  bool publicationPending = true;
+  int reconciliations = 0;
+  int observations = 0;
+  const auto identity = ObserveInitialOwnerReleaseWaitIdentity(
+      true,
+      [&] {
+        ++reconciliations;
+        publicationPending = false;
+        work.Notify(ApplicationWakeReason::VIDEO_ADMISSION, 42);
+      },
+      [&]() -> uint64_t {
+        ++observations;
+        return publicationPending ? 0 : 9;
+      });
+  ASSERT_EQ(identity, 9u) << "ROUTINE_PUBLICATION_MUST_PRECEDE_INITIAL_RELEASE_OBSERVATION";
+  EXPECT_EQ(reconciliations, 1);
+  EXPECT_EQ(observations, 1);
+  EXPECT_GT(work.Snapshot(), generation);
+  EXPECT_GT(work.ObserveExactReason(ApplicationWakeReason::VIDEO_ADMISSION).generation, generation);
+}
+
+TEST(TestFullscreenGuiMaintenance, InitialReleasePublicationReconciliationPreservesRefusal)
+{
+  using namespace KODI::APPLICATION;
+  for (int scenario = 0; scenario < 3; ++scenario)
+  {
+    SCOPED_TRACE(scenario);
+    int reconciliations = 0;
+    int observations = 0;
+    bool pending = true;
+    uint64_t release = 9;
+    const auto identity = ObserveInitialOwnerReleaseWaitIdentity(
+        scenario != 0,
+        [&] {
+          ++reconciliations;
+          if (scenario == 2)
+          {
+            pending = false;
+            release = 0; // The original release was revoked.
+          }
+        },
+        [&] {
+          ++observations;
+          return pending ? uint64_t{0} : release;
+        });
+    EXPECT_EQ(identity, 0u);
+    EXPECT_EQ(reconciliations, scenario == 0 ? 0 : 1);
+    EXPECT_EQ(observations, scenario == 0 ? 0 : 1);
+  }
+}
