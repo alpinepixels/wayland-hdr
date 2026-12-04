@@ -1222,11 +1222,8 @@ bool CSystemGUIInfo::GetBool(bool& value,
       value = CServiceBroker::GetSettingsComponent()->GetProfileManager()->UsingLoginScreen();
       return true;
     case SYSTEM_INTERNET_STATE:
-    {
-      g_sysinfo.GetInfo(info.GetInfo());
       value = g_sysinfo.HasInternet();
       return true;
-    }
     case SYSTEM_HAS_CORE_ID:
       value = CServiceBroker::GetCPUInfo()->HasCoreId(info.GetData1());
       return true;

@@ -12,6 +12,7 @@
 #include "jobs/Job.h"
 #include "settings/ISubSettings.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -63,8 +64,8 @@ public:
   bool DoWork() override;
   const CSysData &GetData() const;
 
-  static CSysData::INTERNET_STATE GetInternetState();
 private:
+  static CSysData::INTERNET_STATE GetInternetState();
   static bool SystemUpTime(int iInputMinutes, int &iMinutes, int &iHours, int &iDays);
   static std::string GetSystemUpTime(bool bTotalUptime);
   static std::string GetMACAddress();
@@ -177,11 +178,12 @@ protected:
   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
 
 private:
-  CSysData m_info;
+  // The worker publishes an immutable snapshot; readers never perform network I/O.
+  // Use the shared_ptr atomic functions for the supported platform toolchains.
+  std::shared_ptr<const CSysData> m_info{std::make_shared<const CSysData>()};
   std::string m_privacyPolicy;
   static WindowsVersion m_WinVer;
   int m_iSystemTimeTotalUp; // Uptime in minutes!
-  void Reset();
 };
 
 extern CSysInfo g_sysinfo;

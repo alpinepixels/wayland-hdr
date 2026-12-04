@@ -8,12 +8,18 @@
 
 #include "GUIInfoManager.h"
 #include "ServiceBroker.h"
+#include "jobs/JobManager.h"
+#include "test/MtTestUtils.h"
+#include "threads/Event.h"
 #include "settings/Settings.h"
 #include "utils/CPUInfo.h"
 #include "utils/SystemInfo.h"
 #if defined(TARGET_WINDOWS)
 #include "platform/win32/CharsetConverter.h"
 #endif
+
+#include <atomic>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -325,4 +331,161 @@ TEST_F(TestSystemInfo, GetDiskSpace)
   EXPECT_EQ(iTotal, iTotalFree + iTotalUsed) << "'GetDiskSpace()' return 'TotalFree + TotalUsed' not equal to 'Total' for directory '/'";
   EXPECT_EQ(100, iPercentFree + iPercentUsed) << "'GetDiskSpace()' return 'PercentFree + PercentUsed' not equal to '100' for directory '/'";
 #endif
+}
+
+namespace
+{
+struct ConnectivityWork
+{
+  CEvent entered{true};
+  CEvent release{true};
+  std::atomic<unsigned int> submitted{0};
+  CSysData::INTERNET_STATE result{CSysData::CONNECTED};
+  bool success{true};
+};
+
+class ConnectivityJob : public CSysInfoJob
+{
+public:
+  explicit ConnectivityJob(ConnectivityWork& work) : m_work(work) {}
+
+  void SetResult(CSysData::INTERNET_STATE result)
+  {
+    // GetData exposes the job's own non-const storage through a const view.
+    // Populate this test job without invoking a real HTTP probe.
+    const_cast<CSysData&>(GetData()).internetState = result;
+  }
+
+  bool DoWork() override
+  {
+    m_work.entered.Set();
+    if (!m_work.release.Wait(std::chrono::seconds(10)))
+      return false;
+    SetResult(m_work.result);
+    return m_work.success;
+  }
+
+private:
+  ConnectivityWork& m_work;
+};
+
+class ConnectivityInfo : public CSysInfo
+{
+public:
+  explicit ConnectivityInfo(ConnectivityWork& work) : m_work(work) {}
+
+  void Seed(CSysData::INTERNET_STATE state)
+  {
+    ConnectivityJob job(m_work);
+    job.SetResult(state);
+    OnJobComplete(0, true, &job);
+  }
+
+protected:
+  CJob* GetJob() const override
+  {
+    ++m_work.submitted;
+    return new ConnectivityJob(m_work);
+  }
+
+private:
+  ConnectivityWork& m_work;
+};
+} // namespace
+
+class TestSystemInfoConnectivity : public testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    m_previous = CServiceBroker::GetJobManager();
+    CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
+  }
+
+  void TearDown() override
+  {
+    m_work.release.Set();
+    CServiceBroker::GetJobManager()->CancelJobs();
+    CServiceBroker::RegisterJobManager(m_previous);
+  }
+
+  bool WaitForCompletion()
+  {
+    return ConditionPoll::poll(5000, [this] { return !m_info.IsUpdating(); });
+  }
+
+  ConnectivityWork m_work;
+  ConnectivityInfo m_info{m_work};
+  std::shared_ptr<CJobManager> m_previous;
+};
+
+TEST_F(TestSystemInfoConnectivity, KnownStateRequestsRefreshWithoutWaiting)
+{
+  m_info.Seed(CSysData::CONNECTED);
+  m_work.result = CSysData::DISCONNECTED;
+  m_info.Refresh();
+  EXPECT_TRUE(m_info.HasInternet());
+  ASSERT_EQ(m_work.submitted.load(), 1u);
+  ASSERT_TRUE(m_work.entered.Wait(std::chrono::seconds(5)));
+  EXPECT_TRUE(m_info.IsUpdating());
+  EXPECT_TRUE(m_info.HasInternet());
+  m_work.release.Set();
+  ASSERT_TRUE(WaitForCompletion());
+  EXPECT_FALSE(m_info.HasInternet());
+  EXPECT_EQ(m_work.submitted.load(), 1u);
+}
+
+TEST_F(TestSystemInfoConnectivity, ColdReadersShareOnePendingRefresh)
+{
+  std::atomic<unsigned int> positive{0};
+  std::vector<std::thread> readers;
+  for (unsigned int i = 0; i < 12; ++i)
+  {
+    readers.emplace_back([&] {
+      if (m_info.HasInternet())
+        ++positive;
+    });
+  }
+  for (auto& reader : readers)
+    reader.join();
+  EXPECT_EQ(positive.load(), 0u);
+  ASSERT_EQ(m_work.submitted.load(), 1u);
+  ASSERT_TRUE(m_work.entered.Wait(std::chrono::seconds(5)));
+  EXPECT_TRUE(m_info.IsUpdating());
+  m_work.release.Set();
+  ASSERT_TRUE(WaitForCompletion());
+  EXPECT_TRUE(m_info.HasInternet());
+  EXPECT_EQ(m_work.submitted.load(), 1u);
+}
+
+TEST_F(TestSystemInfoConnectivity, FailedRefreshRetainsCompletedState)
+{
+  m_info.Seed(CSysData::CONNECTED);
+  m_work.result = CSysData::DISCONNECTED;
+  m_work.success = false;
+  m_info.Refresh();
+  EXPECT_TRUE(m_info.HasInternet());
+  ASSERT_TRUE(m_work.entered.Wait(std::chrono::seconds(5)));
+  m_work.release.Set();
+  ASSERT_TRUE(WaitForCompletion());
+  EXPECT_TRUE(m_info.HasInternet());
+  EXPECT_EQ(m_work.submitted.load(), 1u);
+}
+
+TEST_F(TestSystemInfoConnectivity, RejectedSubmissionDoesNotStrandRefresh)
+{
+  m_info.Seed(CSysData::DISCONNECTED);
+  const auto jobs = CServiceBroker::GetJobManager();
+  jobs->CancelJobs();
+  m_info.Refresh();
+  EXPECT_FALSE(m_info.HasInternet());
+  EXPECT_FALSE(m_info.IsUpdating());
+  EXPECT_EQ(m_work.submitted.load(), 1u);
+  jobs->Restart();
+  EXPECT_FALSE(m_info.HasInternet());
+  ASSERT_TRUE(m_work.entered.Wait(std::chrono::seconds(5)));
+  EXPECT_EQ(m_work.submitted.load(), 2u);
+  m_work.release.Set();
+  ASSERT_TRUE(WaitForCompletion());
+  EXPECT_TRUE(m_info.HasInternet());
 }

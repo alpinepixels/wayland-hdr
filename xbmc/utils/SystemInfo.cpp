@@ -447,51 +447,47 @@ std::string CSysInfoJob::GetSystemUpTime(bool bTotalUptime)
 
 std::string CSysInfo::TranslateInfo(int info) const
 {
+  const auto snapshot = std::atomic_load(&m_info);
   switch(info)
   {
   case SYSTEM_VIDEO_ENCODER_INFO:
-    return m_info.videoEncoder;
+    return snapshot->videoEncoder;
   case NETWORK_MAC_ADDRESS:
-    return m_info.macAddress;
+    return snapshot->macAddress;
   case NETWORK_IP_ADDRESS:
-    return m_info.ipAddress;
+    return snapshot->ipAddress;
   case NETWORK_SUBNET_MASK:
-    return m_info.netMask;
+    return snapshot->netMask;
   case NETWORK_GATEWAY_ADDRESS:
-    return m_info.gatewayAddress;
+    return snapshot->gatewayAddress;
   case NETWORK_DNS1_ADDRESS:
-    return !m_info.dnsServers.empty()
-               ? m_info.dnsServers.at(0)
+    return !snapshot->dnsServers.empty()
+               ? snapshot->dnsServers.at(0)
                : CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(231);
   case NETWORK_DNS2_ADDRESS:
-    return m_info.dnsServers.size() > 1
-               ? m_info.dnsServers.at(1)
+    return snapshot->dnsServers.size() > 1
+               ? snapshot->dnsServers.at(1)
                : CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(231);
   case NETWORK_LINK_STATE:
-    return m_info.networkLinkState;
+    return snapshot->networkLinkState;
   case SYSTEM_OS_VERSION_INFO:
-    return m_info.osVersionInfo;
+    return snapshot->osVersionInfo;
   case SYSTEM_CPUFREQUENCY:
-    return m_info.cpuFrequency;
+    return snapshot->cpuFrequency;
   case SYSTEM_UPTIME:
-    return m_info.systemUptime;
+    return snapshot->systemUptime;
   case SYSTEM_TOTALUPTIME:
-    return m_info.systemTotalUptime;
+    return snapshot->systemTotalUptime;
   case SYSTEM_INTERNET_STATE:
-    if (m_info.internetState == CSysData::CONNECTED)
+    if (snapshot->internetState == CSysData::CONNECTED)
       return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13296);
     else
       return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13297);
   case SYSTEM_BATTERY_LEVEL:
-    return m_info.batteryLevel;
+    return snapshot->batteryLevel;
   default:
     return "";
   }
-}
-
-void CSysInfo::Reset()
-{
-  m_info.Reset();
 }
 
 CSysInfo::CSysInfo(void) : CInfoLoader(15 * 1000)
@@ -1131,9 +1127,10 @@ int CSysInfo::GetXbmcBitness(void)
 
 bool CSysInfo::HasInternet()
 {
-  if (m_info.internetState != CSysData::UNKNOWN)
-    return m_info.internetState == CSysData::CONNECTED;
-  return (m_info.internetState = CSysInfoJob::GetInternetState()) == CSysData::CONNECTED;
+  RefreshIfNeeded();
+  // Unknown is not a positive connectivity result. Keep the last completed
+  // result during refresh; the existing worker is the only probe producer.
+  return std::atomic_load(&m_info)->internetState == CSysData::CONNECTED;
 }
 
 std::string CSysInfo::GetHddSpaceInfo(int drive, bool shortText)
@@ -1591,6 +1588,8 @@ CJob *CSysInfo::GetJob() const
 
 void CSysInfo::OnJobComplete(unsigned int jobID, bool success, CJob *job)
 {
-  m_info = static_cast<CSysInfoJob*>(job)->GetData();
+  if (success)
+    std::atomic_store(&m_info,
+                      std::make_shared<const CSysData>(static_cast<CSysInfoJob*>(job)->GetData()));
   CInfoLoader::OnJobComplete(jobID, success, job);
 }
