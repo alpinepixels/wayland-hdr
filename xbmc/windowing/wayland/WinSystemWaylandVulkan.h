@@ -165,6 +165,7 @@ public:
   [[nodiscard]] std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
       const noexcept override;
   [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
+  void ReconcileOwnerPresentationPublications() noexcept override;
   [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override;
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationReleaseHold>
   GetOwnerVideoSelectionHold(const CRenderManager* manager) const noexcept override;
@@ -183,6 +184,8 @@ public:
   [[nodiscard]] bool ReconcileOwnerPresentationWaitAfterFeedback(
       const OwnerPresentationWaitDeferrals& deferrals) override;
   [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait(bool* freshSelectionEvaluated = nullptr) override;
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+  ObserveOwnerPendingPqReleaseAfterRender() override;
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
@@ -840,18 +843,19 @@ private:
   std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
   [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
   // A prospective scheduling witness, not a completed publication or native permit.
-  struct OwnerPendingSdrRelease
+  struct OwnerPendingOutputRelease
   {
     const CRenderManager* manager;
     KODI::VIDEO::VideoPresentationWorkTicket ticket;
     KODI::RENDERING::VULKAN::VulkanCompletionToken completion;
     int64_t targetVblankNs;
     std::chrono::steady_clock::time_point deadline;
+    bool pq{};
     bool observationDeferred{};
   };
-  std::optional<OwnerPendingSdrRelease> m_ownerPendingSdrRelease;
-  [[nodiscard]] bool IsOwnerPendingSdrReleaseCurrent() const noexcept;
-  [[nodiscard]] bool AdmitOwnerPendingSdrRelease();
+  std::optional<OwnerPendingOutputRelease> m_ownerPendingOutputRelease;
+  [[nodiscard]] bool IsOwnerPendingOutputReleaseCurrent() const noexcept;
+  [[nodiscard]] bool AdmitOwnerPendingOutputRelease();
   struct OwnerVideoSelectionDeadline
   {
     const CRenderManager* manager;

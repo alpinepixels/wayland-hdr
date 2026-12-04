@@ -533,6 +533,9 @@ public:
   //! Observe an accepted chained ordinary SDR output, without claiming publication or completion.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveOwnerPendingSdrOutput(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
+  //! Observe an isolated, accepted source-bearing PQ output for its selected release.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObserveOwnerPendingPqOutput(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   //! Settle only an accepted native presentation copy after exact GPU completion.
   //! Does not acquire an image, issue a present, or prove compositor release/presentation.
   //! True means the existing transaction was serviced, not that every dependency is settled.

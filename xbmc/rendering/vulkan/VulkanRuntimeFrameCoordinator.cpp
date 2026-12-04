@@ -1868,6 +1868,48 @@ std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendi
   return dependency ? std::optional{dependency->Token()} : std::nullopt;
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendingPqOutputForTicket(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  if (!ticket.IsValid() || !m_composition || m_output || !OwnsSubmittedVideoPqOutput() ||
+      m_pendingVideo || HasPendingVideoGraphAttachment() ||
+      !CanObservePqContinuationWithQueuedPreparation() || m_sdrOutputFlight ||
+      m_pendingSdrSubmitted || m_pendingGuiOnlyPqSubmitted || m_heldFirstCandidateSdr ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested || !m_input.videoExpected ||
+      !m_input.videoFrame->IsValid() || m_input.videoFrame->fieldOperation ||
+      m_input.videoFrame->candidateAuthorization || m_input.videoFrame->candidateInputRetentionLease ||
+      m_input.videoFrame->workTicket != std::optional{ticket})
+    return std::nullopt;
+
+  const auto& pending = *m_pendingCompositionTarget;
+  const auto& output = m_pqOutput->Executor();
+  if (pending.fieldOutputOperation || pending.mode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+      pending.executionContext != m_composition->ExecutionContext() ||
+      !output.OwnsAcceptedDependentRead(pending.view.identity, pending.producerDependency))
+    return std::nullopt;
+  if (m_preparedVideoGui)
+  {
+    const auto& prepared = *m_preparedVideoGui;
+    if (prepared.completed->view.identity.slot == pending.view.identity.slot ||
+        pending.workTicket == prepared.completed->workTicket ||
+        pending.videoSourceIdentity == prepared.completed->videoSourceIdentity ||
+        prepared.input.outputTransformGeneration != m_input.outputTransformGeneration ||
+        prepared.input.realizationGeneration != m_input.realizationGeneration)
+      return std::nullopt;
+  }
+
+  // A still-pending producer needs the existing exact chained certificate. A
+  // completed producer must not be mistaken for an independent pending command.
+  if (m_composition->Executor().HasPendingCompletionToken())
+  {
+    const auto chain = ObservePendingPqVideoContinuation();
+    if (!chain || chain->Token() != output.CompletionToken())
+      return std::nullopt;
+  }
+  return output.CompletionToken();
+}
+
 std::optional<VulkanCompletionToken>
 VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const noexcept
 {

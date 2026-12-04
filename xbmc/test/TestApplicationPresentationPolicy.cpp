@@ -610,3 +610,86 @@ TEST(TestApplicationPresentationPolicy, StoppedMessengerRejectsImmediatePlayback
 
   EXPECT_EQ(receiver.calls, 1u);
 }
+
+TEST(TestApplicationPresentationPolicy, ExactUnchangedNativeVideoContentRequest)
+{
+  CApplicationPresentationPolicy policy;
+  const auto gui = policy.SetGuiOutputMode(GuiOutputMode::SDR, true);
+  EXPECT_FALSE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::NONE,
+                                                          gui.request));
+  const auto sdr = policy.SetContentRequirement(RuntimeContentRequirement::SDR);
+  EXPECT_TRUE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::SDR,
+                                                         sdr.request));
+  const auto hdr = policy.SetContentRequirement(RuntimeContentRequirement::HDR);
+  EXPECT_TRUE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::HDR,
+                                                         hdr.request))
+      << "UNCHANGED_HDR_CONTENT_MUST_ADMIT_EXACT_ACTIVE_REQUEST";
+  EXPECT_FALSE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::SDR,
+                                                          hdr.request));
+  EXPECT_FALSE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::HDR,
+                                                          sdr.request));
+  auto stale = hdr.request;
+  ++stale.generation;
+  EXPECT_FALSE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::HDR, stale));
+  stale = hdr.request;
+  stale.participants = RuntimeOutputParticipants::GUI_ONLY;
+  EXPECT_FALSE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::HDR, stale));
+  EXPECT_EQ(policy.CurrentRequest(), std::optional{hdr.request});
+  const auto guiHdr = policy.SetGuiOutputMode(GuiOutputMode::HDR, true);
+  EXPECT_TRUE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::HDR,
+                                                         guiHdr.request));
+  const auto processed = policy.SetContentRequirement(RuntimeContentRequirement::SDR);
+  EXPECT_FALSE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::SDR,
+                                                          processed.request));
+  EXPECT_FALSE(policy.HasCurrentNativeVideoContentRequest(RuntimeContentRequirement::HDR,
+                                                          processed.request));
+}
+
+TEST(TestApplicationPresentationPolicy, AcceptedOutputReobservedBeforeCompletionArm)
+{
+  using namespace KODI::APPLICATION;
+  using namespace std::chrono_literals;
+  const auto now = std::chrono::steady_clock::time_point{} + 100ms;
+  const auto due = now + 8ms;
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  const auto pass = DescribeOwnerRenderPass(readiness);
+  bool submitted = false;
+  bool unchanged = true;
+  unsigned observations = 0;
+  const auto observe = [&]() -> std::optional<std::chrono::steady_clock::time_point> {
+    ++observations;
+    return submitted ? std::optional{due} : std::nullopt;
+  };
+  const auto current = [&] { return unchanged; };
+  EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, {}, true, now, observe, current));
+  submitted = true;
+  const auto projected =
+      ReobserveOwnerOutputReleaseAfterRender(pass, {}, true, now, observe, current);
+  ASSERT_TRUE(projected) << "ACCEPTED_OUTPUT_MUST_REOBSERVE_RELEASE_BEFORE_ARM";
+  EXPECT_TRUE(projected->idleAwaitingRelease);
+  EXPECT_FALSE(projected->idleAwaitingOutput);
+  EXPECT_EQ(projected->ownerDeadline, std::optional{due});
+  OwnerPresentationDeadlines accepted;
+  accepted.presentationRelease = due;
+  NativeOwnerWaitCause cause{};
+  EXPECT_EQ(NativeOwnerWaitDeadline(*projected, accepted, now, false, &cause),
+            std::optional{due});
+  EXPECT_EQ(cause, NativeOwnerWaitCause::EXACT_DEADLINE);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*projected, {}, now, false, &cause),
+            std::optional{now});
+  EXPECT_EQ(cause, NativeOwnerWaitCause::SUPERSEDED_DEADLINE);
+  EXPECT_EQ(observations, 2U);
+  EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, accepted, true, now, observe, current));
+  EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, {}, false, now, observe, current));
+  auto callback = pass;
+  callback.frameCallbackPending = true;
+  EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(callback, {}, true, now, observe, current));
+  EXPECT_EQ(observations, 2U);
+  unchanged = false;
+  EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, {}, true, now, observe, current));
+  unchanged = true;
+  EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, {}, true, due, observe, current));
+  submitted = false;
+  EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, {}, true, now, observe, current));
+}

@@ -75,6 +75,18 @@ std::optional<RuntimeOutputRequest> CApplicationPresentationPolicy::CurrentReque
   return m_currentRequest;
 }
 
+bool CApplicationPresentationPolicy::HasCurrentNativeVideoContentRequest(
+    RuntimeContentRequirement content, const RuntimeOutputRequest& request) const
+{
+  std::lock_guard lock(m_mutex);
+  const bool nativeDomain =
+      (content == RuntimeContentRequirement::SDR && request.domain == RuntimeOutputDomain::SDR) ||
+      (content == RuntimeContentRequirement::HDR && request.domain == RuntimeOutputDomain::HDR);
+  return nativeDomain && m_content == content && request.IsValid() &&
+         request.participants == RuntimeOutputParticipants::VIDEO_GUI &&
+         m_currentRequest == std::optional{request};
+}
+
 bool CApplicationPresentationPolicy::HasCurrentGuiOnlyRequest() const
 {
   std::lock_guard lock(m_mutex);

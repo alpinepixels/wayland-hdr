@@ -419,6 +419,9 @@ public:
   //! The accepted chained output must belong to this exact selected work ticket.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingSdrOutputForTicket(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
+  //! Exact accepted PQ output; never a publication or presentation permit.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingPqOutputForTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   //! Qualification for ordinary source-bearing SDR reconciliation only. Does not grant
   //! new input admission, completion, or native presentation authority.
   [[nodiscard]] bool CanReconcileAcceptedSdrVideo(uint64_t runtimeGeneration) const noexcept;

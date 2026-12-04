@@ -370,6 +370,28 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeReconciledOutputFeedbac
   return DescribeOwnerVideoRetry(observed, true);
 }
 
+//! Reobserve only the provisional output wait after rendering has accepted work.
+//! The backend supplies an exact release witness; the original pass wake generation
+//! remains authoritative. Do not call the observer for a competing wait or GUI work.
+template<class ObserveRelease, class StillCurrent>
+inline std::optional<OwnerRenderPassOpportunity> ReobserveOwnerOutputReleaseAfterRender(
+    const OwnerRenderPassOpportunity& pass,
+    const OwnerPresentationDeadlines& current,
+    bool quietGui,
+    std::chrono::steady_clock::time_point now,
+    ObserveRelease&& observeRelease,
+    StillCurrent&& stillCurrent)
+{
+  if (!CanReobserveFeedbackAfterOutputFallback(pass, current, quietGui, false))
+    return std::nullopt;
+  const auto release = observeRelease();
+  if (!release || !stillCurrent())
+    return std::nullopt;
+  OwnerPresentationDeadlines deadlines;
+  deadlines.presentationRelease = release;
+  return DescribeOwnerDeadlineWait(deadlines, now, true);
+}
+
 //! A current native callback is an existing scheduling obligation, not a request to
 //! query PrepareRenderFrame again. A due independent operation retains priority.
 inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerCallbackWait(

@@ -2722,6 +2722,7 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
     if (ownerLifecycle.has_value())
       compatibilityWork = OwnerCompatibilityWork::RUNTIME_LIFECYCLE;
     std::optional<RenderPassOpportunity> ownerPass;
+    bool qualifiedVideoRenderScope = false;
     if (!ownerLifecycle && notificationDriven && !appWakePort->WorkAvailable().IsClosed())
     {
       auto& work = appWakePort->WorkAvailable();
@@ -2756,6 +2757,7 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
           windowManager.RequestGuiPublication();
         else
         {
+          qualifiedVideoRenderScope = ownerGuiConsidered;
           // A successful due selection can publish a new exact source and its latch
           // before composition has been admitted. Continue that source here, after
           // media and GUI servicing, rather than requiring an empty owner pass to
@@ -2914,7 +2916,55 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
           "VULKAN-FRAME-DISPATCH OWNER_COMPATIBILITY iteration={} lifecycle={} work={}",
           KODI::UTILS::CurrentFlightApplicationIteration(), ownerLifecycle.has_value(),
           static_cast<int>(compatibilityWork));
-      return DispatchCompatibilityRender(ownerGuiConsidered, ownerLifecycle);
+      auto pass = DispatchCompatibilityRender(ownerGuiConsidered, ownerLifecycle);
+      // Compatibility may have accepted a new PQ output after the early wait
+      // observation. Reobserve once, before the outer pass arms completion.
+      // Keep lifecycle, callback, nested and dirty GUI scopes conservative.
+      if (qualifiedVideoRenderScope && !ownerLifecycle.has_value() && !m_bStop &&
+          !appWakePort->WorkAvailable().IsClosed() &&
+          KODI::APPLICATION::CanReobserveFeedbackAfterOutputFallback(pass, {}, true, false))
+      {
+        auto* const winSystem = CServiceBroker::GetWinSystem();
+        auto& work = appWakePort->WorkAvailable();
+        const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+        const auto appPlayer = GetComponent<CApplicationPlayer>();
+        const auto now = std::chrono::steady_clock::now();
+        const auto quiet = [&] {
+          return !m_bStop && !work.IsClosed() &&
+                 GetComponent<CApplicationPowerHandling>()->GetRenderGUI() &&
+                 !winSystem->RequiresDisplayAdaptationPoll() &&
+                 winSystem->GetGfxContext().IsFullScreenVideo() && !windowManager.IsNested() &&
+                 windowManager.GetActiveWindow() == m_lastProcessedActiveWindow &&
+                 windowManager.HasStableVideoOsd(true) && !windowManager.HasUnrenderedGuiChanges() &&
+                 !windowManager.HasPendingInvalidation() && !windowManager.HasPendingGuiPublication() &&
+                 appPlayer->IsPlayingVideo() && appPlayer->IsRenderingVideoLayer() &&
+                 !appPlayer->IsPausedPlayback() && appPlayer->GetPlaySpeed() == 1.0f &&
+                 !appPlayer->IsCaching() && !appPlayer->IsInMenu() &&
+                 !appPlayer->GetSeekHandler().InProgress() &&
+                 appPlayer->CanSkipPlayerGuiPassForRetainedVideo() &&
+                 KODI::APPLICATION::CanShareNativeMediaWaitWithGuiObservation(
+                     CurrentOwnerGuiObservation(), m_fullscreenGuiProcessDeadline,
+                     std::chrono::steady_clock::now(),
+                     m_fullscreenGuiWorkGeneration == m_guiWorkAtPassStart &&
+                     work.SnapshotGuiWork() == m_fullscreenGuiWorkGeneration);
+        };
+        if (quiet())
+        {
+          const auto generation = work.Snapshot();
+          const auto projected = KODI::APPLICATION::ReobserveOwnerOutputReleaseAfterRender(
+              pass, winSystem->GetOwnerPresentationDeadlines(), true, now,
+              [&] { return winSystem->ObserveOwnerPendingPqReleaseAfterRender(); },
+              [&] { return quiet() && generation == work.Snapshot(); });
+          if (projected)
+          {
+            pass = *projected;
+            KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                "VULKAN-FRAME-DISPATCH OWNER_PQ_RELEASE_AFTER_RENDER iteration={}",
+                KODI::UTILS::CurrentFlightApplicationIteration());
+          }
+        }
+      }
+      return pass;
     }
     // The backend gave a positive independent observation, but it expired or
     // was superseded before projection. Reobserve on the owner; never consume
@@ -5963,6 +6013,12 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
       !appPlayer->IsRenderingVideoLayer() || appPlayer->IsCaching() || appPlayer->IsInMenu() ||
       appPlayer->GetSeekHandler().InProgress())
     return false;
+
+  // A routine publication is an owner obligation, not a new output transition. Settle
+  // only an exact unchanged requirement before observing the presentation frontier.
+  // Retain the original work snapshot: any newly published work still blocks dispatch.
+  if (independentPresentationAllowed && !allowReadyRelease && !m_bStop && !work.IsClosed())
+    winSystem->ReconcileOwnerPresentationPublications();
 
   // Accepted native acquisition already owns its immutable output and permit. Resume it
   // before fresh media selection; a successful attempt consumes this pass's independent

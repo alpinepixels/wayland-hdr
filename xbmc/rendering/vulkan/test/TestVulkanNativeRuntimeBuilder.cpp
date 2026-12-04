@@ -3903,6 +3903,16 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_EQ(dependency->Token(), output);
     const auto submissions = state.submissions.size();
     const auto draws = state.pqOutputDrawCalls;
+    auto wrongTicket = ticket;
+    ++wrongTicket.identity.value;
+    EXPECT_FALSE(bundle.ObserveOwnerPendingPqOutput(wrongTicket));
+    if (source == first)
+      EXPECT_EQ(bundle.ObserveOwnerPendingPqOutput(ticket), std::optional{output})
+          << "ACCEPTED_PQ_OUTPUT_MUST_ADMIT_EXACT_RELEASE_OBSERVATION";
+    else
+      EXPECT_FALSE(bundle.ObserveOwnerPendingPqOutput(ticket))
+          << "An occupied predecessor publication must preserve independent observation";
+    EXPECT_EQ(state.submissions.size(), submissions);
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(*composition));
     auto foreign = output;
     ++foreign.presentationGeneration;
@@ -3953,6 +3963,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_EQ(publication->workTicket, std::optional{ticket});
     EXPECT_EQ(publication->completion, output);
     EXPECT_FALSE(coordinator->OwnsSubmittedVideoPqOutput());
+    EXPECT_FALSE(bundle.ObserveOwnerPendingPqOutput(ticket));
     EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(output));
     EXPECT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
     EXPECT_EQ(state.submissions.size(), submissions);

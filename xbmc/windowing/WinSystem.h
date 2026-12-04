@@ -335,6 +335,10 @@ public:
     return {};
   }
 
+  //! Settle routine source/output publications before observing the native presentation frontier.
+  //! This does not grant rendering permission or consume a presentation deadline.
+  virtual void ReconcileOwnerPresentationPublications() noexcept {}
+
   //! Owner-thread snapshot of independently qualified deadlines from the current render pass.
   //! Empty means no qualified deadline, not an expired deadline. Grants no rendering permission.
   [[nodiscard]] virtual OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept
@@ -396,6 +400,14 @@ public:
     if (freshSelectionEvaluated)
       *freshSelectionEvaluated = false;
     return {{}, false, OwnerVideoRetry::NONE, OwnerCompatibilityWork::TARGET_OR_MODE};
+  }
+
+  //! Reobserve a submitted PQ output after compatibility rendering accepted it.
+  //! A returned deadline is a scheduling witness, never a completion or resource permit.
+  [[nodiscard]] virtual std::optional<std::chrono::steady_clock::time_point>
+  ObserveOwnerPendingPqReleaseAfterRender()
+  {
+    return std::nullopt;
   }
 
   //! Fresh owner-local certificate of physically settled ordinary GUI content.

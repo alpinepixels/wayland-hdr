@@ -59,6 +59,11 @@ public:
   [[nodiscard]] KODI::WINDOWING::RuntimeContentRequirement GetContentRequirement() const;
   [[nodiscard]] std::optional<KODI::WINDOWING::RuntimeOutputRequest> CurrentRequest() const;
   [[nodiscard]] bool HasCurrentGuiOnlyRequest() const;
+  //! Atomically observe an unchanged source requirement and exact active video request.
+  //! A source SDR request under a PQ GUI preference is not a native SDR reaffirmation.
+  [[nodiscard]] bool HasCurrentNativeVideoContentRequest(
+      KODI::WINDOWING::RuntimeContentRequirement content,
+      const KODI::WINDOWING::RuntimeOutputRequest& request) const;
 
 private:
   [[nodiscard]] Update Recompute(GuiOutputMode normalizedMode,

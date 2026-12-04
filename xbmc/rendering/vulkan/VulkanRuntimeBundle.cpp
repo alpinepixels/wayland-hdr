@@ -1026,6 +1026,41 @@ std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveOwnerPendingSdr
   return output && dependency && dependency->Token() == *output ? output : std::nullopt;
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveOwnerPendingPqOutput(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  if (!IsActive() || !m_nativeReady || !m_videoFrameExpected || !m_native.video ||
+      m_videoGraphDetachPending || m_unsubmittedPresentationRevoked || !m_pqOutputContract ||
+      m_outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      !ticket.IsValid() || ticket.runtimeOwnerIdentity != m_ownerInstanceIdentity.value ||
+      ticket.runtimeGeneration != m_generation ||
+      ticket.presentationTargetGeneration != OutputPresentationTargetGeneration() ||
+      ticket.presentationTargetIdentity != OutputPresentationTargetIdentity() ||
+      !HasPresentedVideoFrameExact(ticket.source, ticket) || !m_frameCoordinator ||
+      !m_native.composition || !m_native.pqOutput || m_native.pqOutput->Publication().Current() ||
+      !m_native.pqPresentation || m_native.pqPresentation->IsPending() ||
+      m_native.pqPresentation->HasPendingAcquire() ||
+      m_native.pqPresentation->IsWaitingForPresentRelease() ||
+      m_native.pqPresentation->ActivePermit() || m_native.pqPresentation->ReadyOutput())
+    return std::nullopt;
+  const auto output = m_frameCoordinator->ObservePendingPqOutputForTicket(ticket);
+  const auto dependency = ObservePendingExecutionCompletion();
+  if (!output || !dependency || dependency->Token() != *output ||
+      m_frameCoordinator->ObservePendingFrameExecutionCompletion() != output)
+    return std::nullopt;
+
+  // Unlike ordinary earliest-marker observation, prospective release must not
+  // defer any other command's progress. The chain certificate proves both
+  // accepted commands if the producer is still pending; otherwise require one.
+  const auto commands = ObserveRuntimeCommands();
+  const auto expected = m_native.composition->Executor().HasPendingCompletionToken() ? 2U : 1U;
+  if (commands.runtimeOutstanding != expected || commands.sameOwnerOtherGenerationOutstanding ||
+      commands.unknownOutstanding || commands.otherRuntimeOutstanding)
+    return std::nullopt;
+  return output;
+}
+
 bool VulkanRuntimeBundle::ReconcileCompletedNativePresentationCopy(
     const VulkanCompletionToken& completion) noexcept
 {
