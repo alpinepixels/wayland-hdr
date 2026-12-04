@@ -1210,13 +1210,20 @@ void CGUIWindow::SetProperty(const std::string &strKey, const CVariant &value)
 {
   {
     std::unique_lock<CCriticalSection> lock(*this);
-    const auto existing = m_mapProperties.find(strKey);
-    if (existing != m_mapProperties.end() && existing->second == value)
+    if (!SetPropertyLocked(strKey, value))
       return;
-    m_mapProperties[strKey] = value;
   }
   if (auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
+bool CGUIWindow::SetPropertyLocked(const std::string& key, const CVariant& value)
+{
+  const auto existing = m_mapProperties.find(key);
+  if (existing != m_mapProperties.end() && existing->second == value)
+    return false;
+  m_mapProperties[key] = value;
+  return true;
 }
 
 CVariant CGUIWindow::GetProperty(const std::string &strKey) const
@@ -1248,12 +1255,19 @@ void CGUIWindow::ClearProperties()
 {
   {
     std::unique_lock<CCriticalSection> lock(*this);
-    if (m_mapProperties.empty())
+    if (!ClearPropertiesLocked())
       return;
-    m_mapProperties.clear();
   }
   if (auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
+bool CGUIWindow::ClearPropertiesLocked()
+{
+  if (m_mapProperties.empty())
+    return false;
+  m_mapProperties.clear();
+  return true;
 }
 
 std::vector<std::string> CGUIWindow::GetPropertyNames() const

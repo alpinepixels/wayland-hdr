@@ -200,6 +200,8 @@ namespace XBMCAddon
       std::unique_ptr<InterceptorBase> m_existingWindowProxy;
       std::weak_ptr<CGUIWindow> m_existingWindowIdentity;
       int m_existingWindowRegistrationId{-1};
+      CGUIWindow* GetBorrowedWindowForProperty() const;
+      void SetPropertyValue(const char* key, const String& value);
 #endif
 
       void doAddControl(Control* pControl, CCriticalSection* gcontext, bool wait);

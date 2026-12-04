@@ -642,14 +642,44 @@ namespace XBMCAddon
       return resInfo.iWidth;
     }
 
-    void Window::setProperty(const char* key, const String& value)
+    CGUIWindow* Window::GetBorrowedWindowForProperty() const
     {
-      XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+      // Caller owns graphics synchronization, excluding registry replacement.
+      auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+      const auto current = manager.GetWindowIdentity(m_existingWindowRegistrationId);
+      if (current.expired() || current.owner_before(m_existingWindowIdentity) ||
+          m_existingWindowIdentity.owner_before(current))
+        throw WindowException("Window id does not exist");
+      return manager.GetWindow(m_existingWindowRegistrationId);
+    }
+
+    void Window::SetPropertyValue(const char* key, const String& value)
+    {
       std::string lowerKey = key;
       StringUtils::ToLower(lowerKey);
 
+      if (existingWindow && m_existingWindowProxy)
+      {
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        if (manager.TrySetRegisteredWindowProperty(m_existingWindowRegistrationId,
+                                                   m_existingWindowIdentity, lowerKey, value))
+          return;
+
+        SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                        languageHook);
+        GetBorrowedWindowForProperty()->SetProperty(lowerKey, value);
+        return;
+      }
+
+      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                      languageHook);
       ref(window)->SetProperty(lowerKey, value);
+    }
+
+    void Window::setProperty(const char* key, const String& value)
+    {
+      XBMC_TRACE;
+      SetPropertyValue(key, value);
     }
 
     String Window::getProperty(const char* key)
@@ -670,11 +700,7 @@ namespace XBMCAddon
         // Revalidate registration under graphics ownership before dereference.
         SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
                                         languageHook);
-        const auto current = manager.GetWindowIdentity(m_existingWindowRegistrationId);
-        if (current.expired() || current.owner_before(m_existingWindowIdentity) ||
-            m_existingWindowIdentity.owner_before(current))
-          throw WindowException("Window id does not exist");
-        return manager.GetWindow(m_existingWindowRegistrationId)->GetProperty(lowerKey).asString();
+        return GetBorrowedWindowForProperty()->GetProperty(lowerKey).asString();
       }
 
       SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
@@ -686,17 +712,27 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
       if (!key) return;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
-
-      std::string lowerKey = key;
-      StringUtils::ToLower(lowerKey);
-      ref(window)->SetProperty(lowerKey, "");
+      SetPropertyValue(key, "");
     }
 
     void Window::clearProperties()
     {
       XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+      if (existingWindow && m_existingWindowProxy)
+      {
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        if (manager.TryClearRegisteredWindowProperties(m_existingWindowRegistrationId,
+                                                       m_existingWindowIdentity))
+          return;
+
+        SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                        languageHook);
+        GetBorrowedWindowForProperty()->ClearProperties();
+        return;
+      }
+
+      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                      languageHook);
       ref(window)->ClearProperties();
     }
 

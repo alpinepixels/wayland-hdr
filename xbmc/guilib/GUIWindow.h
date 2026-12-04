@@ -312,6 +312,10 @@ protected:
   bool m_custom;
 
 private:
+  friend class CGUIWindowManager;
+  // Caller owns the window critical section. True means the property map changed.
+  bool SetPropertyLocked(const std::string& key, const CVariant& value);
+  bool ClearPropertiesLocked();
   CVariant GetPropertyLocked(const std::string& key) const;
   std::map<std::string, CVariant, icompare> m_mapProperties;
   std::map<INFO::InfoPtr, bool> m_xmlIncludeConditions; ///< \brief used to store conditions used to resolve includes for this window

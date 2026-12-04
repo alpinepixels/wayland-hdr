@@ -2482,6 +2482,54 @@ bool CGUIWindowManager::TryGetRegisteredWindowProperty(
   return it->second->TryGetProperty(key, value);
 }
 
+template<typename Mutation>
+bool CGUIWindowManager::TryMutateRegisteredWindowProperties(
+    int id, const std::weak_ptr<CGUIWindow>& identity, Mutation mutation)
+{
+  bool changed;
+  {
+    // As with the property read, do not wait for either native lock while
+    // retaining the language lock, or acquire another native window owner.
+    std::unique_lock registryLock(m_windowRegistryMutex, std::try_to_lock);
+    if (!registryLock.owns_lock())
+      return false;
+
+    const auto it = m_mapWindows.find(id);
+    if (it == m_mapWindows.end() || identity.owner_before(it->second) ||
+        it->second.owner_before(identity))
+      return false;
+
+    std::unique_lock<CCriticalSection> propertyLock(*it->second, std::try_to_lock);
+    if (!propertyLock.owns_lock())
+      return false;
+    changed = mutation(*it->second);
+  }
+
+  // The property is already committed. Publish the same level-change hint
+  // as the blocking native path, outside both locks and without dereferencing
+  // the window again. Retirement may proceed on its original owner thread.
+  if (changed)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+  return true;
+}
+
+bool CGUIWindowManager::TrySetRegisteredWindowProperty(
+    int id, const std::weak_ptr<CGUIWindow>& identity, const std::string& key, const CVariant& value)
+{
+  return TryMutateRegisteredWindowProperties(id, identity, [&](CGUIWindow& window)
+                                            { return window.SetPropertyLocked(key, value); });
+}
+
+bool CGUIWindowManager::TryClearRegisteredWindowProperties(
+    int id, const std::weak_ptr<CGUIWindow>& identity)
+{
+  return TryMutateRegisteredWindowProperties(id, identity, [](CGUIWindow& window)
+                                            { return window.ClearPropertiesLocked(); });
+}
+
 bool CGUIWindowManager::ProcessRenderLoop(bool renderOnly)
 {
   bool renderGui = true;

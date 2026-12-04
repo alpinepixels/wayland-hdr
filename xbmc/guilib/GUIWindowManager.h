@@ -233,6 +233,14 @@ public:
                                       const std::string& key,
                                       CVariant& value) const;
 
+  // Same registration and nonblocking lock contract as the read. True also
+  // includes unchanged values; notifications are emitted only for mutations.
+  bool TrySetRegisteredWindowProperty(int id,
+                                      const std::weak_ptr<CGUIWindow>& identity,
+                                      const std::string& key,
+                                      const CVariant& value);
+  bool TryClearRegisteredWindowProperties(int id, const std::weak_ptr<CGUIWindow>& identity);
+
   /*! \brief Return the dialog window with the given id or null.
    *
    * \param id the dialog window id
@@ -304,6 +312,10 @@ public:
   void DumpTextureUse();
 #endif
 private:
+  template<typename Mutation>
+  bool TryMutateRegisteredWindowProperties(int id,
+                                           const std::weak_ptr<CGUIWindow>& identity,
+                                           Mutation mutation);
   bool CanUseGuiOnlyWindow(bool requirePublicationWork) const;
   bool HasQualifiedVideoDialogs(bool forProcessing) const;
   bool CanDeferRenderDepth(const CGUIWindow* window) const;
