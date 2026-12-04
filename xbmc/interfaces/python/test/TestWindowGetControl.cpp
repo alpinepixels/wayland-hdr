@@ -643,7 +643,7 @@ TEST_F(TestWindowGetControl, ListItemInfoTagAliasRetiresPrivatePreparation)
   XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
   XBMCAddon::SetLanguageHookGuard language(hook.get());
   XBMCAddon::xbmcgui::ListItem item;
-  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagMusic> tag(item.getMusicInfoTag());
   ASSERT_NE(tag, nullptr);
   hook->opens = hook->closes = 0;
   item.setProperty("key", "after alias");
@@ -750,11 +750,155 @@ TEST_F(TestWindowGetControl, OffscreenListItemInfoTagAliasRetiresPrivatePreparat
   XBMCAddon::SetLanguageHookGuard language(hook.get());
   XBMCAddon::xbmcgui::ListItem item("", "", "", true);
   item.setLabel("private");
-  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagMusic> tag(item.getMusicInfoTag());
   ASSERT_NE(tag, nullptr);
   hook->opens = hook->closes = 0;
   item.setProperty("key", "after alias");
   EXPECT_EQ(item.getProperty("key"), "after alias");
   EXPECT_EQ(hook->opens, 2u);
   EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagAliasesSharePrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> second(item.getVideoInfoTag());
+  ASSERT_EQ(item.GetLanguageHook(), hook.get());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  ASSERT_EQ(second->GetLanguageHook(), hook.get());
+  tag->setTitle(" Title ");
+  tag->setPlot("Plot");
+  tag->setYear(2026);
+  tag->setRating(8.5f, 42, "test", true);
+  tag->setUniqueID("id", "test", true);
+  tag->setGenres({"Drama"});
+  tag->setDuration(120);
+  item.setProperty("key", "value");
+  EXPECT_EQ(second->getTitle(), "Title");
+  EXPECT_EQ(second->getPlot(), "Plot");
+  EXPECT_EQ(second->getYear(), 2026);
+  EXPECT_DOUBLE_EQ(second->getRating("test"), 8.5);
+  EXPECT_EQ(second->getUniqueID("test"), "id");
+  EXPECT_EQ(second->getGenres(), std::vector<XBMCAddon::String>{"Drama"});
+  EXPECT_EQ(second->getDuration(), 120u);
+  EXPECT_EQ(item.getProperty("key"), "value");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagPublicationRetiresBothParticipants)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  tag->setTitle("before");
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "before");
+  hook->opens = hook->closes = 0;
+  tag->setTitle("after");
+  item.setProperty("key", "published");
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "after");
+  native.reset();
+  tag->setPlot("still published");
+  EXPECT_EQ(hook->opens, 3u);
+  EXPECT_EQ(hook->closes, 3u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagSurvivesPrivateParentWrapper)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  auto item = std::make_unique<XBMCAddon::xbmcgui::ListItem>("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item->getVideoInfoTag());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  tag->setTitle("before");
+  item.reset();
+  tag->setTitle("after");
+  EXPECT_EQ(tag->getTitle(), "after");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagResolvesReplacementAfterNativePublication)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  auto native = item.GetItemForNativeUse();
+  CFileItem replacement;
+  *native = replacement;
+  ASSERT_FALSE(native->HasVideoInfoTag());
+  tag->setTitle("replacement");
+  ASSERT_TRUE(native->HasVideoInfoTag());
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "replacement");
+}
+
+TEST_F(TestWindowGetControl, VideoTagUnknownOperationRetiresSharedPreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  hook->opens = hook->closes = 0;
+  tag->getPictureURL();
+  item.setProperty("key", "retired");
+  tag->setTitle("retired");
+  EXPECT_EQ(hook->opens, 3u);
+  EXPECT_EQ(hook->closes, 3u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagBorrowedAndStandaloneKeepLegacyBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  auto native = std::make_shared<CFileItem>();
+  XBMCAddon::xbmcgui::ListItem item(native);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  XBMCAddon::xbmc::InfoTagVideo standalone(true);
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  ASSERT_EQ(standalone.GetLanguageHook(), hook.get());
+  hook->opens = hook->closes = 0;
+  tag->setTitle("borrowed");
+  standalone.setTitle("standalone");
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "borrowed");
+  EXPECT_EQ(standalone.getTitle(), "standalone");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagPreparationRetirementWaitsForActiveAccess)
+{
+  XBMCAddon::ListItemPreparation preparation(true);
+  auto access = preparation.Acquire(true);
+  ASSERT_TRUE(access.owns_lock());
+  std::promise<void> started;
+  std::promise<void> retired;
+  auto startedFuture = started.get_future();
+  auto retiredFuture = retired.get_future();
+  std::thread publisher([&] {
+    started.set_value();
+    preparation.Retire();
+    retired.set_value();
+  });
+  startedFuture.wait();
+  EXPECT_EQ(retiredFuture.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  access.unlock();
+  publisher.join();
+  EXPECT_EQ(retiredFuture.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_FALSE(preparation.Acquire(true).owns_lock());
 }

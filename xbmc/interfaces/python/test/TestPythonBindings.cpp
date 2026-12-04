@@ -345,6 +345,28 @@ tag.setCast([xbmc.Actor('a', 'lead'), xbmc.Actor('b')])
 )py"));
 }
 
+TEST_F(TestPythonBindings, VideoTagAliasOutlivesListItemWrapper)
+{
+  if (!s_pythonUp)
+    GTEST_SKIP() << "python runtime not initialized";
+  ASSERT_TRUE(s_mainImportOk);
+  EXPECT_TRUE(RunPy(R"py(
+import xbmcgui
+li = xbmcgui.ListItem('owner', offscreen=True)
+a = li.getVideoInfoTag()
+b = li.getVideoInfoTag()
+a.setTitle('first')
+assert b.getTitle() == 'first'
+del li
+a.setTitle('second')
+assert b.getTitle() == 'second'
+del a
+b.setPlot('still alive')
+assert b.getPlot() == 'still alive'
+del b
+)py"));
+}
+
 // python owns each object in a returned list
 TEST_F(TestPythonBindings, ListElementsAreOwned)
 {

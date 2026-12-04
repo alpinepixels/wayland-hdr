@@ -52,15 +52,13 @@ namespace XBMCAddon
              bool localPreparation = false,
              XBMCAddonUtils::GuiLockAccess access = XBMCAddonUtils::GuiLockAccess::MAY_MUTATE,
              std::source_location publisher = std::source_location::current())
-        : m_preparationLock(owner.m_preparationMutex)
+        : m_preparationLock(owner.m_preparation->Acquire(localPreparation))
       {
-        if (owner.m_privatePreparation && localPreparation)
+        if (m_preparationLock.owns_lock())
           return;
 
         // Unknown work and raw aliases retire admission permanently. Release
         // the private lock BEFORE entering the legacy language/GUI boundary.
-        owner.m_privatePreparation = false;
-        m_preparationLock.unlock();
         m_guiLock.emplace(owner.languageHook, owner.m_offscreen, access, publisher);
       }
 
@@ -73,8 +71,7 @@ namespace XBMCAddon
     {
       // Publication waits for any in-progress private operation to complete.
       // No private operation takes the frame-move or graphics guard.
-      std::lock_guard lock(m_preparationMutex);
-      m_privatePreparation = false;
+      m_preparation->Retire();
       return item;
     }
 
@@ -83,7 +80,7 @@ namespace XBMCAddon
                        const String& path,
                        bool offscreen) :
       m_offscreen(offscreen),
-      m_privatePreparation(true)
+      m_preparation(std::make_shared<ListItemPreparation>(true))
     {
       item.reset();
 
@@ -992,8 +989,10 @@ namespace XBMCAddon
 
     xbmc::InfoTagVideo* ListItem::getVideoInfoTag()
     {
-      Access lock(*this);
-      return new xbmc::InfoTagVideo(GetVideoInfoTag(), m_offscreen);
+      Access lock(*this, true);
+      // Materialize the tag inside the same boundary as subsequent preparation.
+      GetVideoInfoTag();
+      return new xbmc::InfoTagVideo(item, m_preparation, m_offscreen);
     }
 
     xbmc::InfoTagMusic* ListItem::getMusicInfoTag()

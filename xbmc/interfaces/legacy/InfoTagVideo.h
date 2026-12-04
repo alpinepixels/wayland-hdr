@@ -14,8 +14,16 @@
 #include "utils/StreamDetails.h"
 #include "video/VideoInfoTag.h"
 
+#ifndef SWIG
+#include <memory>
+class CFileItem;
+#endif
+
 namespace XBMCAddon
 {
+#ifndef SWIG
+  class ListItemPreparation;
+#endif
   namespace xbmc
   {
     ///
@@ -904,9 +912,18 @@ namespace XBMCAddon
       CVideoInfoTag* infoTag;
       bool offscreen;
       bool owned;
+#ifndef SWIG
+      class Access;
+      // Retain the native item, not its replaceable raw video-tag pointer.
+      std::shared_ptr<CFileItem> m_item;
+      std::shared_ptr<ListItemPreparation> m_preparation;
+#endif
 
     public:
 #ifndef SWIG
+      InfoTagVideo(std::shared_ptr<CFileItem> item,
+                   std::shared_ptr<ListItemPreparation> preparation,
+                   bool offscreen);
       explicit InfoTagVideo(const CVideoInfoTag* tag);
       explicit InfoTagVideo(CVideoInfoTag* tag, bool offscreen = false);
 #endif

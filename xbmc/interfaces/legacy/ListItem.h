@@ -30,6 +30,31 @@
 
 namespace XBMCAddon
 {
+#if !defined SWIG && !defined DOXYGEN_SHOULD_SKIP_THIS
+  // Shared by a ListItem and its video metadata aliases. Admission is monotonic;
+  // native publication and unaudited work retire the entire preparation domain.
+  class ListItemPreparation
+  {
+  public:
+    explicit ListItemPreparation(bool privateItem) : m_private(privateItem) {}
+
+    std::unique_lock<std::mutex> Acquire(bool local)
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_private && local)
+        return lock;
+      m_private = false;
+      return {};
+    }
+
+    void Retire() { Acquire(false); }
+
+  private:
+    std::mutex m_mutex;
+    bool m_private;
+  };
+#endif
+
   namespace xbmcgui
   {
     XBMCCOMMONS_STANDARD_EXCEPTION(ListItemException);
@@ -63,8 +88,8 @@ namespace XBMCAddon
       class Access;
       CFileItemPtr item;
       const bool m_offscreen;
-      mutable std::mutex m_preparationMutex;
-      mutable bool m_privatePreparation{false};
+      const std::shared_ptr<ListItemPreparation> m_preparation =
+          std::make_shared<ListItemPreparation>(false);
 
     public:
 #endif
