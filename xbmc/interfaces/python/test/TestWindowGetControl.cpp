@@ -442,3 +442,116 @@ TEST_F(TestWindowGetControl, ContendedBorrowedPropertyReadUsesExistingBoundary)
   EXPECT_EQ(hook->closes, 1u);
   manager.Remove(id);
 }
+
+
+TEST_F(TestWindowGetControl, BorrowedConstructionAvoidsLanguageTransitions)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* native = manager.GetWindow(WINDOW_ID);
+  ASSERT_NE(native, nullptr);
+  native->SetProperty("identity", "original");
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  EXPECT_EQ(wrapper.getProperty("identity"), "original");
+  EXPECT_EQ(manager.GetWindow(WINDOW_ID), native);
+}
+
+TEST_F(TestWindowGetControl, ContendedBorrowedConstructionResolvesReplacement)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
+  constexpr int id = WINDOW_ID + 20;
+  ASSERT_TRUE(manager.Add(new CGUIWindow(id, "")));
+  std::promise<void> fallback;
+  auto fallbackReady = fallback.get_future();
+  std::thread worker;
+  {
+    std::unique_lock lock(graphics);
+    worker = std::thread([&]
+    {
+      XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+      XBMCAddon::SetLanguageHookGuard language(hook.get());
+      hook->onOpen = [&] { fallback.set_value(); };
+      EXPECT_NO_THROW({
+        XBMCAddon::xbmcgui::Window wrapper(id);
+        hook->onOpen = {};
+        EXPECT_EQ(hook->opens, 1u);
+        EXPECT_EQ(hook->closes, 1u);
+        EXPECT_EQ(wrapper.getProperty("identity"), "replacement");
+      });
+    });
+    // The worker must open the language boundary before waiting for graphics.
+    // Keep this wait bounded even if a regression blocks before opening it.
+    const auto status = fallbackReady.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(status, std::future_status::ready);
+    if (status == std::future_status::ready)
+    {
+      manager.Remove(id);
+      auto* replacement = new CGUIWindow(id, "");
+      replacement->SetProperty("identity", "replacement");
+      EXPECT_TRUE(manager.Add(replacement));
+    }
+  }
+  worker.join();
+  manager.Remove(id);
+}
+
+namespace
+{
+class DestructionProbeWindow : public CGUIWindow
+{
+public:
+  DestructionProbeWindow(int id, std::shared_ptr<std::thread::id> destroyedOn)
+    : CGUIWindow(id, ""), m_destroyedOn(std::move(destroyedOn))
+  {
+  }
+  ~DestructionProbeWindow() override { *m_destroyedOn = std::this_thread::get_id(); }
+
+private:
+  std::shared_ptr<std::thread::id> m_destroyedOn;
+};
+} // namespace
+
+TEST_F(TestWindowGetControl, BorrowedConstructionDoesNotRetainNativeWindow)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 21;
+  auto destroyedOn = std::make_shared<std::thread::id>();
+  ASSERT_TRUE(manager.Add(new DestructionProbeWindow(id, destroyedOn)));
+  XBMCAddon::xbmcgui::Window wrapper(id);
+  manager.Remove(id);
+  EXPECT_EQ(*destroyedOn, std::this_thread::get_id());
+  EXPECT_THROW(wrapper.getProperty("identity"), XBMCAddon::xbmcgui::WindowException);
+  ASSERT_TRUE(manager.Add(new CGUIWindow(id, "")));
+  EXPECT_THROW(wrapper.getProperty("identity"), XBMCAddon::xbmcgui::WindowException);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, MissingBorrowedWindowStillThrows)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 22;
+  ASSERT_EQ(manager.GetWindow(id), nullptr);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_THROW((void)XBMCAddon::xbmcgui::Window(id), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, CreatedWindowExhaustionRetainsLanguageBoundary)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  ASSERT_TRUE(manager.Add(new CGUIWindow(WINDOW_PYTHON_END, "")));
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  // Exercise the existing Window(-1) path without creating an owning
+  // interceptor in this borrowed-window fixture.
+  EXPECT_THROW((void)XBMCAddon::xbmcgui::Window(-1), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  manager.Remove(WINDOW_PYTHON_END);
+}

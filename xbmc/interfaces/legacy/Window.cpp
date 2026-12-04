@@ -94,31 +94,51 @@ namespace XBMCAddon
       m_actionEvent(true)
     {
       XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+      auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
 
       if (existingWindowId == -1)
       {
+        SingleLockWithDelayGuard gslock(graphics, languageHook);
         // in this case just do the other constructor.
         canPulse = true;
         existingWindow = false;
 
         setWindow(new Interceptor<CGUIWindow>("CGUIWindow",this,getNextAvailableWindowId()));
+        return;
       }
-      else
+
+      // Borrowed construction only reads the registry and installs a local
+      // interceptor. Keep graphics ownership for the entire binding, including
+      // the native GetID() in setWindow(). No new native owner is acquired.
+      const auto bindExistingWindow = [this, existingWindowId]()
       {
-        // user specified window id, use this one if it exists
-        // It is not possible to capture key presses or button presses
-        CGUIWindow* pWindow = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(existingWindowId);
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        CGUIWindow* pWindow = manager.GetWindow(existingWindowId);
         if (!pWindow)
           throw WindowException("Window id does not exist");
 
         m_existingWindowRegistrationId = existingWindowId;
-        m_existingWindowIdentity =
-            CServiceBroker::GetGUI()->GetWindowManager().GetWindowIdentity(existingWindowId);
+        m_existingWindowIdentity = manager.GetWindowIdentity(existingWindowId);
         m_existingWindowProxy =
             std::make_unique<ProxyExistingWindowInterceptor>(pWindow);
         setWindow(m_existingWindowProxy.get());
+      };
+
+      // Never wait for graphics ownership while retaining the language lock.
+      // The registry getters recursively acquire the same graphics lock.
+      {
+        std::unique_lock lock(graphics, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+          bindExistingWindow();
+          return;
+        }
       }
+
+      // Contention uses the original language/graphics ordering. Resolve the
+      // registration only after the blocking lock has been acquired.
+      SingleLockWithDelayGuard gslock(graphics, languageHook);
+      bindExistingWindow();
     }
 
     Window::~Window()
