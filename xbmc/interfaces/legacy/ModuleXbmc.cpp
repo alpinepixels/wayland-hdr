@@ -51,6 +51,7 @@
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <vector>
 
 using namespace KODI;
@@ -156,10 +157,13 @@ namespace XBMCAddon
         {
           DelayedCallGuard dcguard;
           lh = dcguard.getLanguageHook(); // borrow this
-          long nextSleep = endTime.GetTimeLeft().count();
-          if (nextSleep > 100)
-            nextSleep = 100; // only sleep for 100 millis
-          KODI::TIME::Sleep(std::chrono::milliseconds(nextSleep));
+          // GetTimeLeft truncates fractional milliseconds. While the deadline
+          // is still pending, a zero-duration sleep would spin and reacquire
+          // the language lock repeatedly instead of waiting.
+          const auto nextSleep = std::clamp(endTime.GetTimeLeft(),
+                                            std::chrono::milliseconds{1},
+                                            std::chrono::milliseconds{100});
+          KODI::TIME::Sleep(nextSleep);
         }
         if (lh != NULL)
           lh->MakePendingCalls();

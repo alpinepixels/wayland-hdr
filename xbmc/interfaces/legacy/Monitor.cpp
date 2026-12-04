@@ -49,7 +49,9 @@ namespace XBMCAddon
       {
         {
           DelayedCallGuard dg(languageHook);
-          auto timeout = std::min(endTime.GetTimeLeft(), 100ms);
+          // A pending sub-millisecond remainder must block, not repeatedly
+          // poll the abort event and reacquire the language lock.
+          const auto timeout = std::clamp(endTime.GetTimeLeft(), 1ms, 100ms);
           if (abortEvent.Wait(timeout))
             return true;
         }
