@@ -4655,6 +4655,84 @@ TEST_F(VulkanOwnerPresentationCopyTest, ExactAcceptedCopySettlesWithoutNativeIss
   }
 }
 
+TEST_F(VulkanOwnerPresentationCopyTest, IsolatedPqCopyProjectsAcceptedMarkerWithoutCompletingIt)
+{
+  using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;
+  TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+  auto built = BuildGuiOnlyPqRuntime(state, system, nullptr, 2);
+  ASSERT_TRUE(built.Succeeded());
+  auto& bundle = *built.bundle;
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto input = GuiOnlyFrameInput(bundle);
+  input.outputTransform = bundle.OutputTransform();
+  input.outputTransformGeneration = bundle.OutputTransformGeneration();
+  input.ordinaryGuiDemandTarget = bundle.WaylandTarget()->Target().Identity();
+  state.autoComplete = false;
+  ASSERT_EQ(bundle.FrameCoordinator()->Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  const auto composition = bundle.ObservePendingExecutionCompletion();
+  ASSERT_TRUE(composition);
+  const auto output = bundle.PqOutputGraph()->Executor().CompletionToken();
+  ASSERT_TRUE(output.IsValid());
+  ASSERT_LT(composition->Token().timelineValue, output.timelineValue);
+  state.completedValue = composition->Token().timelineValue;
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(composition->Token()),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  state.completedValue = output.timelineValue;
+  ASSERT_EQ(bundle.ProgressCompletedFrameForOwner(output),
+            VulkanOwnerFrameProgress::RECONCILIATION_ATTEMPTED);
+  ASSERT_FALSE(bundle.ObservePendingExecutionCompletion());
+  ASSERT_TRUE(bundle.PqOutputGraph()->Publication().HasCurrent());
+  const auto receipt = bundle.PresentCompletedOutputForPresentationTarget(
+      {bundle.OutputPresentationTargetGeneration()}, bundle.OutputPresentationTargetIdentity(),
+      701, {}, {}, 0);
+  ASSERT_EQ(receipt.presentation, NativeDisposition::SUBMITTED);
+  const auto copy = bundle.ObserveSubmittedNativePresentationCopyCompletion();
+  ASSERT_TRUE(copy);
+  const auto pending = bundle.ObservePendingExecutionCompletion();
+  ASSERT_TRUE(pending);
+  const auto marker = pending->Token();
+  auto projected = *copy;
+  projected.presentationGeneration = 0;
+  ASSERT_EQ(marker, projected);
+  ASSERT_NE(copy->presentationGeneration, 0U);
+  ASSERT_EQ(bundle.ObserveRuntimeCommands().runtimeOutstanding, 1U);
+  ASSERT_EQ(bundle.ObserveSubmittedPqCopyForExecutionCompletion(marker, true), copy)
+      << "ISOLATED_PQ_COPY_MUST_PROJECT_EXACT_ACCEPTED_MARKER";
+  EXPECT_EQ(bundle.ObserveSubmittedPqCopyForExecutionCompletion(marker), copy);
+  EXPECT_FALSE(bundle.ObserveSubmittedPqCopyForExecutionCompletion(*copy, true));
+  EXPECT_FALSE(bundle.ObserveSubmittedPqCopyForExecutionCompletion(output, true));
+  auto foreign = marker;
+  ++foreign.timelineValue;
+  EXPECT_FALSE(bundle.ObserveSubmittedPqCopyForExecutionCompletion(foreign, true));
+  foreign = marker;
+  ++foreign.queue.index;
+  EXPECT_FALSE(bundle.ObserveSubmittedPqCopyForExecutionCompletion(foreign, true));
+  EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(*copy));
+  EXPECT_EQ(bundle.ObserveSubmittedPqCopyForExecutionCompletion(marker, true), copy);
+  // A later accepted GUI command must retain independent observation authority.
+  auto& gui = bundle.GuiGraph()->Frame();
+  ASSERT_EQ(gui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(gui.RecordClear(0xff204060), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(gui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_GT(bundle.ObserveRuntimeCommands().runtimeOutstanding, 1U);
+  EXPECT_EQ(bundle.ObserveSubmittedPqCopyForExecutionCompletion(marker), copy);
+  EXPECT_FALSE(bundle.ObserveSubmittedPqCopyForExecutionCompletion(marker, true));
+  const auto submits = state.submissions.size();
+  const auto releases = state.releasedSwapchainImages;
+  CompleteTimeline(state);
+  ASSERT_TRUE(bundle.ReconcileCompletedNativePresentationCopy(*copy));
+  ASSERT_EQ(gui.Poll(), VulkanGuiConsumerStatus::RECORDED);
+  EXPECT_FALSE(bundle.ObserveSubmittedPqCopyForExecutionCompletion(marker, true));
+  EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(*copy));
+  EXPECT_EQ(state.submissions.size(), submits);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_EQ(state.releasedSwapchainImages, releases);
+}
+
 TEST_F(VulkanOwnerPresentationCopyTest, NoImageDoesNotGrantAnotherAcquire)
 {
   using NativeDisposition = VulkanRuntimeBundle::VulkanNativePresentationDisposition;

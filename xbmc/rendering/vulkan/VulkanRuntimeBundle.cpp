@@ -943,6 +943,29 @@ std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveSubmittedSdrCop
   return dependency && dependency->Token() == completion ? copy : std::nullopt;
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveSubmittedPqCopyForExecutionCompletion(
+    const VulkanCompletionToken& completion, bool requireIsolation) const noexcept
+{
+  if (!m_pqOutputContract || !completion.IsValid() || completion.presentationGeneration != 0)
+    return std::nullopt;
+  const auto copy = ObserveSubmittedNativePresentationCopyCompletion();
+  if (!copy || !copy->presentationGeneration || copy->presentationGeneration != SwapchainGeneration())
+    return std::nullopt;
+  auto marker = *copy;
+  marker.presentationGeneration = 0;
+  const auto dependency = ObservePendingExecutionCompletion();
+  if (marker != completion || !dependency || dependency->Token() != completion)
+    return std::nullopt;
+  if (requireIsolation)
+  {
+    const auto commands = ObserveRuntimeCommands();
+    if (commands.runtimeOutstanding != 1 || commands.sameOwnerOtherGenerationOutstanding ||
+        commands.unknownOutstanding || commands.otherRuntimeOutstanding)
+      return std::nullopt;
+  }
+  return copy;
+}
+
 bool VulkanRuntimeBundle::CanDeferSubmittedSdrCopyCompletion(
     const VulkanCompletionToken& completion) const noexcept
 {

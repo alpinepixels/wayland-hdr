@@ -526,6 +526,11 @@ private:
       bool feedbackDelivered = false);
   [[nodiscard]] bool HasExactOrdinaryPresentedFeedbackInbox(
       uint64_t feedbackIdentity, KODI::WINDOWING::PresentationSurfaceIdentity surface);
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanCompletionToken>
+  ObserveOwnerPqCallbackCopy(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanCompletionToken& completion,
+      uint64_t callbackIdentity);
   bool ReconcileSteadyStateOwnerFrameCallback(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::VIDEO::PresentationTargetInstance& target);

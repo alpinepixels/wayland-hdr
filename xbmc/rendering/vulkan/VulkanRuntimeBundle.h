@@ -514,6 +514,10 @@ public:
   //! WSI copy token. The command token has no presentation-generation decoration.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedSdrCopyForExecutionCompletion(
       const VulkanCompletionToken& completion) const noexcept;
+  //! Observe a PQ copy's canonical accepted marker as its exact WSI completion token.
+  //! The callback consumer additionally requires isolation from other accepted commands.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedPqCopyForExecutionCompletion(
+      const VulkanCompletionToken& completion, bool requireIsolation = false) const noexcept;
   //! Owner-only observation: the exact submitted SDR copy is the remaining frame
   //! execution obligation. The caller must independently qualify a callback wake.
   //! Accepts the canonical runtime command token, not the WSI-decorated token.

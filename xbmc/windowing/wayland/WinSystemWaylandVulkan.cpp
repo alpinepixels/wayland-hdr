@@ -3265,9 +3265,62 @@ std::optional<bool> CWinSystemWaylandVulkan::DispatchOwnerRuntimeLifecycle()
   return ready;
 }
 
+std::optional<VulkanCompletionToken> CWinSystemWaylandVulkan::ObserveOwnerPqCallbackCopy(
+    VulkanRuntimeBundle& runtime, const VulkanCompletionToken& completion, uint64_t callbackIdentity)
+{
+  // A live callback may take over only the exact already-submitted ordinary copy.
+  // Pending composition/output, unrelated commands and uncertain native issue retain
+  // their own completion observers. A callback does not certify GPU completion.
+  if (!callbackIdentity || !m_submittedCallbackFeedback ||
+      m_submittedCallbackFeedback->callbackIdentity != callbackIdentity ||
+      !m_renderManager || !GetGfxContext().IsFullScreenVideo() || IsFrameOpen() ||
+      !CanUseSteadyStateGuiRuntime() || &runtime != RuntimeBundle() ||
+      !runtime.PqOutputContract() || !runtime.IsVideoFrameExpected() ||
+      runtime.IsVideoOnlyDiagnosticActive() || m_pendingVideoGraphDetach ||
+      m_runtimeRecipeUpdatePending || m_pendingArmedCandidateOwnerWake ||
+      m_callbackIndependentFirstPresentationPermit || HasPendingOutputTransition() ||
+      HasPendingOwnerRuntimeRequests() ||
+      m_runtimeController->NeedsTerminalVideoActivationProgress() ||
+      m_runtimeController->HasRetainedPredecessorAwaitingRetirement() ||
+      m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
+    return std::nullopt;
+
+  const auto copy = runtime.ObserveSubmittedPqCopyForExecutionCompletion(completion, true);
+  const auto* const graph = runtime.PqPresentationGraph();
+  const auto* const coordinator = runtime.FrameCoordinator();
+  if (!copy || !graph || !coordinator ||
+      coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      coordinator->HasPendingVideoGraphAttachment() ||
+      coordinator->ObservePendingFrameExecutionCompletion() ||
+      (coordinator->HasQueuedVideoGuiTransaction() && !coordinator->HasPreparedVideoGuiOutput()) ||
+      graph->HasPendingAcquire() || graph->IsWaitingForPresentRelease() || graph->ReadyOutput())
+    return std::nullopt;
+
+  const auto& joined = *m_submittedCallbackFeedback;
+  const auto* const output = graph->SubmittedOutput();
+  const auto& permit = graph->ActivePermit();
+  const auto surface = GetPresentationSurfaceIdentity();
+  if (!surface || HasOpenVulkanSdrReservation(*surface) || !output || !permit ||
+      !permit->IsValid() || permit->workTicket != joined.ticket ||
+      output->workTicket != std::optional{joined.ticket} ||
+      permit->feedbackId != joined.feedbackIdentity ||
+      !runtime.HasPresentedVideoFrameExact(joined.ticket.source, joined.ticket) ||
+      !m_renderManager->ValidateVideoPresentationWorkTicket(joined.ticket) ||
+      m_renderManager->GetVideoPresentationPermitState(*permit) !=
+          KODI::VIDEO::VideoPresentationPermitState::SUBMITTED)
+    return std::nullopt;
+  const auto native = m_renderManager->GetVideoPresentationPermitNativeAttempt(*permit);
+  if (!native || native->surfaceGeneration != surface->generation ||
+      native->executionContextGeneration != copy->executionContext.contextGeneration ||
+      native->swapchainGeneration != copy->presentationGeneration)
+    return std::nullopt;
+  return copy;
+}
+
 bool CWinSystemWaylandVulkan::ReconcileSteadyStateOwnerFrameCallback(
     VulkanRuntimeBundle& runtime, const KODI::VIDEO::PresentationTargetInstance& target)
 {
+  const auto callbackIdentity = PendingFrameCallbackDiagnosticIdentity();
   if (HasPendingOwnerRuntimeRequests() || m_callbackIndependentFirstPresentationPermit ||
       !m_frameCallbackPacingTargetIdentity ||
       m_frameCallbackPacingTargetIdentity->generation != target.generation ||
@@ -3275,6 +3328,22 @@ bool CWinSystemWaylandVulkan::ReconcileSteadyStateOwnerFrameCallback(
       !ReconcileCompletedOwnerFrameCallback())
     return false;
 
+  // Revalidate the accepted PQ copy before consuming the joined callback witness.
+  // Reconciliation polls the exact GPU token. An early callback leaves the copy
+  // owned; normal completion observation is rearmed by the next owner wait.
+  if (runtime.PqOutputContract())
+  {
+    const auto dependency = PendingOwnerExecutionCompletion(runtime);
+    const auto copy = dependency ? ObserveOwnerPqCallbackCopy(runtime, dependency->Token(), callbackIdentity)
+                                 : std::nullopt;
+    if (copy && runtime.ReconcileCompletedNativePresentationCopy(*copy))
+    {
+      m_idleExactCompletionWake.MarkCompleted(dependency->Token());
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_STEADY_RECONCILE iteration={} cause=pq_callback_copy",
+          KODI::UTILS::CurrentFlightApplicationIteration());
+    }
+  }
   m_frameCallbackPacingTargetIdentity.reset();
   m_submittedCallbackFeedback.reset();
   KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
@@ -5168,13 +5237,27 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(
   // submitted SDR frame. Its existing consumer attempts exact copy reconciliation.
   // A callback is not GPU completion: if it arrives early (or becomes invalid),
   // the next pass observes the copy again and restores the independent observer.
-  // Never defer an output-progress wait, candidate, PQ or other accepted command.
+  // Never defer an output-progress wait, candidate or unrelated accepted command.
   if (allowCallbackCopySettlement && runtime == RuntimeBundle() &&
       !m_callbackIndependentFirstPresentationPermit &&
       runtime->CanDeferSubmittedSdrCopyCompletion(*exact))
   {
     const auto callback = ObserveOwnerVideoCallbackWait();
     if (callback != 0)
+    {
+      RecordGpuDependency(*exact, 0, KODI::UTILS::FlightEvent::DEFER, 4, callback);
+      foundation->CancelCompletionObservation();
+      return;
+    }
+  }
+
+  // PQ uses the same callback opportunity only after independently certifying the
+  // exact joined native submission and the absence of any other accepted command.
+  if (allowCallbackCopySettlement && runtime == RuntimeBundle() && runtime->PqOutputContract())
+  {
+    const auto callback = ObserveOwnerVideoCallbackWait();
+    if (callback && ObserveOwnerPqCallbackCopy(*runtime, *exact, callback) &&
+        ObserveOwnerVideoCallbackWait() == callback)
     {
       RecordGpuDependency(*exact, 0, KODI::UTILS::FlightEvent::DEFER, 4, callback);
       foundation->CancelCompletionObservation();
@@ -5229,7 +5312,9 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion() noexcept
         m_runtimeController->FirstPresentationPromotionConsumed() &&
         m_idleExactCompletionWake.ShouldWaitForExact(std::optional{token}) &&
         runtime->ReconcileCompletedNativePresentationCopy(
-            runtime->ObserveSubmittedSdrCopyForExecutionCompletion(token).value_or(token)))
+            (runtime->PqOutputContract()
+                 ? runtime->ObserveSubmittedPqCopyForExecutionCompletion(token)
+                 : runtime->ObserveSubmittedSdrCopyForExecutionCompletion(token)).value_or(token)))
     {
       RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 2);
       m_idleExactCompletionWake.MarkCompleted(token);
@@ -10639,7 +10724,7 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
   // revalidates the current submitted ticket, permit, target and live feedback.
   if (exactSteadyStateNativeCallback &&
       disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
-      runtime && !runtime->PqOutputContract() && attempt.submittedVideoWorkTicket &&
+      runtime && attempt.submittedVideoWorkTicket &&
       presentationFeedbackId != 0 && newCallbackIdentity != 0 &&
       PendingFrameCallbackDiagnosticIdentity() == newCallbackIdentity)
     m_submittedCallbackFeedback = SubmittedCallbackFeedback{
