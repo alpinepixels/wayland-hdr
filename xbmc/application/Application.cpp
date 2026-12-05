@@ -2376,8 +2376,12 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
       // witness. This is one continuation, never a loop or a renewed retry.
       const auto continueFeedback = [&]() {
         using KODI::APPLICATION::OwnerNativeWork;
-        if (!callbackDeferred || !reconciled || !result.notified || result.closedAtReturn ||
-            m_bStop || std::chrono::steady_clock::now() >= until ||
+        const bool independent = presentationDeferrals.independentFeedbackTicket.has_value() &&
+                                 !presentationDeferrals.frameCallbackIdentity && !deferQueueTail &&
+                                 !deferPlayerCacheLevel && !callbackDeferred &&
+                                 pass.idleAwaitingFeedback && !pass.frameCallbackPending;
+        if ((!callbackDeferred && !independent) || !reconciled || !result.notified ||
+            result.closedAtReturn || m_bStop || std::chrono::steady_clock::now() >= until ||
             !presentationDeferrals.feedbackIdentity)
           return;
         auto& work = appWakePort->WorkAvailable();
@@ -2391,11 +2395,11 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         const auto continuationCpu = traceCausal ? KODI::UTILS::CAUSAL::CpuNs() : 0;
         const auto trace = [&](const char* reason) {
           KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "VULKAN-FRAME-DISPATCH OWNER_FEEDBACK_CONTINUATION iteration={} feedback={} result={} elapsedNs={} cpuNs={}",
+              "VULKAN-FRAME-DISPATCH OWNER_FEEDBACK_CONTINUATION iteration={} feedback={} result={} elapsedNs={} cpuNs={} independent={}",
               appIteration, presentationDeferrals.feedbackIdentity, reason,
               std::chrono::duration_cast<std::chrono::nanoseconds>(
                   std::chrono::steady_clock::now() - continuationStart).count(),
-              continuationCpu ? KODI::UTILS::CAUSAL::CpuNs() - continuationCpu : 0);
+              continuationCpu ? KODI::UTILS::CAUSAL::CpuNs() - continuationCpu : 0, independent);
         };
         guiActiveObservation.reset();
         if (!isQuietNativeMediaWait() || (eventServer && eventServer->Running() &&
@@ -2403,6 +2407,13 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
             !currentWinSystem->CanSettleOwnerPresentationWaitFeedback(presentationDeferrals))
         {
           trace("qualification");
+          return;
+        }
+        if (independent && work.ObserveNativeMediaFeedbackContinuation(
+                               wakeGeneration, result.generationAtReturn, false, *reconciled,
+                               0, presentationDeferrals.feedbackIdentity) != feedback)
+        {
+          trace("feedback_competing_work");
           return;
         }
         // Existing owner consumer and its actual reason cursor, never a
@@ -2469,14 +2480,17 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         if (resumedUntil <= resumedAt ||
             !KODI::APPLICATION::CanDeferQueueTailAtSelectionWait(
                 *projected, latest, resumedAt, resumedUntil, false, true) ||
-            !currentWinSystem->CanDeferVideoQueueReplenishmentForSelection(latest.videoSelection))
+            (!independent &&
+             !currentWinSystem->CanDeferVideoQueueReplenishmentForSelection(latest.videoSelection)))
         {
           trace("selection_wait");
           return;
         }
+        // Independent PQ feedback does not confer SDR queue-tail deferral authority.
+        const bool resumeDeferQueueTail = !independent;
         // Maintain the ordinary accepted GPU observer contract even though this
         // owner opportunity did not enter the full application pass.
-        currentWinSystem->ArmOwnerExecutionCompletion(true, std::nullopt);
+        currentWinSystem->ArmOwnerExecutionCompletion(!independent, std::nullopt);
         auto resumed = CApplicationWakeSignal::NativeMediaWaitHints::FromServicedGenerations(
             m_lastOwnerRendererRetirementNotification, m_lastOwnerVideoReplenishmentNotification,
             m_lastOwnerVideoPreparationNotification);
@@ -2484,7 +2498,7 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         // Revalidate the original boundary with only the actually serviced
         // feedback and callback excluded. Later generations remain actionable.
         if (work.ObserveNativeMediaFeedbackContinuation(
-                wakeGeneration, result.generationAtReturn, true, resumed,
+                wakeGeneration, result.generationAtReturn, resumeDeferQueueTail, resumed,
                 presentationDeferrals.frameCallbackIdentity,
                 presentationDeferrals.feedbackIdentity) != feedback ||
             std::chrono::steady_clock::now() >= resumedUntil)
@@ -2499,7 +2513,8 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         static_cast<void>(waitForWork(
             wakeGeneration, resumedUntil,
             std::chrono::duration<float, std::milli>(resumedUntil - resumedAt).count(),
-            true, false, resumed, {}, nullptr, presentationDeferrals.frameCallbackIdentity));
+            resumeDeferQueueTail, false, resumed, {}, nullptr,
+            presentationDeferrals.frameCallbackIdentity));
       };
       continueFeedback();
       if (!m_bStop && std::chrono::steady_clock::now() - now > 17ms)

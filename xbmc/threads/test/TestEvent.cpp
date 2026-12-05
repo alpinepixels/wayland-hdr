@@ -1212,6 +1212,56 @@ TEST(TestApplicationWakeSignal, FeedbackContinuationRejectsIndependentAndRepeate
   EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, signal.Snapshot(), true, {}, 47, 90));
 }
 
+TEST(TestApplicationWakeSignal, IndependentFeedbackContinuationPreservesExactWakeAuthority)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  const auto returned = signal.Snapshot();
+  const auto exact = signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, {}, 0, 90);
+  ASSERT_TRUE(exact) << "EXACT_INDEPENDENT_FEEDBACK_MUST_QUALIFY_WITHOUT_CALLBACK";
+  EXPECT_EQ(*exact, returned);
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, true, {}, 0, 90));
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, {}, 0, 91));
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(), false, {}).notified);
+  uint64_t cursor{};
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::PRESENTATION_FEEDBACK, cursor, [] {}));
+  EXPECT_EQ(cursor, *exact);
+  CApplicationWakeSignal::NativeMediaWaitHints resumed{};
+  resumed.feedback = cursor;
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(), false, resumed).notified);
+  signal.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(), false, resumed).notified);
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, resumed, 0, 90));
+}
+
+TEST(TestApplicationWakeSignal, IndependentFeedbackContinuationRejectsCompetingAuthority)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::FRAME_CALLBACK, Reason::PRESENTATION_FEEDBACK,
+                            Reason::GPU_COMPLETION, Reason::VIDEO_ADMISSION,
+                            Reason::VIDEO_QUEUE_REPLENISHMENT, Reason::PLAYER_CACHE_LEVEL,
+                            Reason::APP_INPUT, Reason::OUTPUT_ENVIRONMENT, Reason::CALLBACK_INVALIDATED})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+    const auto returned = signal.Snapshot();
+    signal.Notify(reason, 90);
+    EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, {}, 0, 90));
+  }
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  const auto returned = signal.Snapshot();
+  CApplicationWakeSignal::NativeMediaWaitHints hints{};
+  hints.deferPlayerCacheLevel = true;
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, hints, 0, 90));
+  signal.Close();
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, {}, 0, 90));
+}
+
 TEST(TestApplicationWakeSignal, ExactExecutionContinuationPreservesOtherWakeAuthorities)
 {
   using Reason = ApplicationWakeReason;

@@ -381,7 +381,8 @@ public:
   }
 
   //! Classify the exact feedback returned by the earlier wait without acknowledging it.
-  //! The callback must be the same one whose completion probe already qualified.
+  //! A carried callback must have qualified its completion probe. Independent feedback
+  //! carries no callback and cannot defer queue-tail or cache notifications.
   [[nodiscard]] std::optional<Generation> ObserveNativeMediaFeedbackContinuation(
       Generation observed, Generation returned, bool deferQueueTail,
       NativeMediaWaitHints reconciled, uint64_t callbackIdentity, uint64_t feedbackIdentity) const
@@ -390,7 +391,8 @@ public:
     const auto feedback = m_reasonGenerations[ReasonIndex(ApplicationWakeReason::PRESENTATION_FEEDBACK)];
     if (!feedbackIdentity || m_feedbackNotificationIdentity != feedbackIdentity ||
         feedback <= observed || feedback > returned || m_previousFeedbackGeneration > observed ||
-        !IsSingleNewFrameCallbackLocked(observed, callbackIdentity))
+        (callbackIdentity ? !IsSingleNewFrameCallbackLocked(observed, callbackIdentity)
+                          : deferQueueTail || reconciled.deferPlayerCacheLevel))
       return std::nullopt;
     reconciled.feedback = feedback;
     return HasNativeMediaWorkLocked(observed, deferQueueTail, reconciled, callbackIdentity)

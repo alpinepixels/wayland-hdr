@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
+#include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "windowing/RuntimeOutputRequest.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
@@ -117,6 +118,11 @@ struct OwnerPresentationWaitDeferrals
   bool queueTail{};
   uint64_t frameCallbackIdentity{};
   uint64_t feedbackIdentity{};
+  // Independent ordinary feedback carries the exact submitted CURRENT ticket.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> independentFeedbackTicket{};
+  // A completed future composition may coexist with the submitted presentation.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedFeedbackPreparation{};
+  uint64_t retainedFeedbackCompletion{};
 };
 
 //! Concrete obligations that still require the compatibility collector. A failed

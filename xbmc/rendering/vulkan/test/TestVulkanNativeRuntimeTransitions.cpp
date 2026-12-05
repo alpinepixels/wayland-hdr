@@ -25248,7 +25248,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                            : qualifyPqProducerSelectionDeadline
                                  ? CTestVulkanNativeTransportAccess::CurrentUnadjustedRenderPts(
                                        renderManager) +
-                                       frameDuration * 1.75
+                                       frameDuration * (qualifyPqPreparationWithFeedback ? 3.5 : 1.75)
                                  : CTestVulkanNativeTransportAccess::NextNearDuePresentationPts(
                                        renderManager, frameDuration);
           std::optional<RenderFrameHandle> precedingQueuedHandle;
@@ -25483,6 +25483,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                         transport.presentationPermit);
               EXPECT_EQ(system.ObserveOwnerQueuedPreparationFeedback(completion->timelineValue, false), 0U)
                   << "pending GPU work is not completion";
+              EXPECT_EQ(system.ObserveOwnerPresentationWaitDeferrals(0, true).feedbackIdentity, 0U)
+                  << "pending queued composition must not qualify independent feedback";
               CompleteTimeline(state);
               ASSERT_EQ(system.ObserveOwnerQueuedPreparationFeedback(completion->timelineValue, false),
                         pendingCadenceFeedbackId);
@@ -25505,6 +25507,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               }
               EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::HasOnlyOutstandingOrdinaryFeedbackForTesting(
                   system, pendingCadenceFeedbackId, *surface));
+              const auto independent = system.ObserveOwnerPresentationWaitDeferrals(0, true);
+              ASSERT_EQ(independent.feedbackIdentity, pendingCadenceFeedbackId)
+                  << "EXACT_RETAINED_FUTURE_COMPOSITION_MUST_ADMIT_INDEPENDENT_FEEDBACK";
+              ASSERT_EQ(independent.independentFeedbackTicket, std::optional{issue.ticket});
+              ASSERT_EQ(independent.retainedFeedbackPreparation, queuedB->workTicket);
+              ASSERT_EQ(independent.retainedFeedbackCompletion, completion->timelineValue);
+              EXPECT_FALSE(independent.queueTail);
+              EXPECT_EQ(independent.frameCallbackIdentity, 0U);
+              ASSERT_TRUE(coordinator->PreparedVideoGuiOutput());
+              const auto retainedTarget = coordinator->PreparedVideoGuiOutput()->view.identity;
+              const auto retainedCompletion = coordinator->PreparedVideoGuiOutput()->producerCompletion;
+              EXPECT_FALSE(system.CanSettleOwnerPresentationWaitFeedback(independent))
+                  << "a live feedback request is not a delivered receipt";
               timespec stamp{};
               ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &stamp), 0);
               ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::CompleteOwnerFeedbackForTesting(
@@ -25513,8 +25528,64 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   system, {pendingCadenceFeedbackId, 0,
                            CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED,
                            stamp, 16'683'350, 1, 0, CLOCK_MONOTONIC, true, 0, 0, *surface});
+              auto wrong = independent;
+              ++wrong.retainedFeedbackCompletion;
+              EXPECT_FALSE(system.CanSettleOwnerPresentationWaitFeedback(wrong));
+              ASSERT_TRUE(system.CanSettleOwnerPresentationWaitFeedback(independent));
               static_cast<void>(system.ProgressOwnerPresentationFeedback());
               EXPECT_FALSE(system.ObserveOwnerQueuedPreparationFeedback(completion->timelineValue, true));
+              EXPECT_FALSE(system.ReconcileOwnerPresentationWaitAfterFeedback(wrong));
+              ASSERT_TRUE(system.ReconcileOwnerPresentationWaitAfterFeedback(independent));
+              ASSERT_TRUE(coordinator->PreparedVideoGuiOutput());
+              EXPECT_EQ(coordinator->PreparedVideoGuiOutput()->view.identity, retainedTarget);
+              EXPECT_EQ(coordinator->PreparedVideoGuiOutput()->producerCompletion, retainedCompletion);
+              EXPECT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
+              EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket, std::optional{issue.ticket});
+              EXPECT_TRUE(renderManager.HasPhysicallyPresentedVideoWorkTicket(issue.ticket));
+              EXPECT_TRUE(CTestVulkanNativeTransportAccess::InspectQueuedPresentation(
+                  renderManager, queuedB->workTicket->handle));
+
+              // Establish a real EARLY scheduler decision from the delivered
+              // feedback grid. Fault-inject only its cached backend target so
+              // the exact frontier remains valid but deadline commitment fails.
+              const auto selectionHead = precedingQueuedHandle.value_or(queuedB->workTicket->handle);
+              ASSERT_TRUE(system.GetFrameSelectionTiming().anchored);
+              ASSERT_TRUE(renderManager.ProgressOwnerReadyVideoSelection(&issue.ticket, selectionHead));
+              renderManager.ProgressOwnerRendererRetirement();
+              const auto oldTiming = renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
+              ASSERT_TRUE(oldTiming);
+              ASSERT_EQ(oldTiming->next, selectionHead);
+              ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
+              WaylandVulkanOutputRealizationTestAccess::InvalidateSelectionVblankTargetForTesting(system);
+              // A read-only observation must not gain an evaluation opportunity.
+              static_cast<void>(system.ObserveOwnerVideoWait());
+              ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
+              const auto unchangedTiming = renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
+              ASSERT_TRUE(unchangedTiming);
+              ASSERT_EQ(unchangedTiming->observationGeneration, oldTiming->observationGeneration);
+              ASSERT_EQ(unchangedTiming->next, oldTiming->next);
+
+              bool refreshed = false;
+              static_cast<void>(system.ObserveOwnerVideoWait(&refreshed));
+              ASSERT_TRUE(refreshed)
+                  << "STALE_PQ_FEEDBACK_SELECTION_MUST_REFRESH_EXACT_FRONTIER";
+              const auto freshTiming = renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
+              ASSERT_TRUE(freshTiming);
+              EXPECT_NE(freshTiming->observationGeneration, oldTiming->observationGeneration);
+              EXPECT_EQ(freshTiming->next, selectionHead);
+              EXPECT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection)
+                  << "fresh evaluation is not itself deadline commitment";
+              static_cast<void>(system.ProgressOwnerVideoPreparation());
+              static_cast<void>(system.ProgressOwnerSelectedVideoPublication());
+              renderManager.ProgressOwnerRendererRetirement();
+              static_cast<void>(system.ObserveOwnerVideoWait());
+              EXPECT_TRUE(system.GetOwnerPresentationDeadlines().videoSelection)
+                  << "fresh witness must qualify through ordinary deadline commitment";
+              EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket, std::optional{issue.ticket});
+              ASSERT_TRUE(coordinator->PreparedVideoGuiOutput());
+              EXPECT_EQ(coordinator->PreparedVideoGuiOutput()->view.identity, retainedTarget);
+              EXPECT_EQ(coordinator->PreparedVideoGuiOutput()->producerCompletion, retainedCompletion);
+              EXPECT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
               return;
             }
             if (qualifyPqProducerSelectionDeadline)

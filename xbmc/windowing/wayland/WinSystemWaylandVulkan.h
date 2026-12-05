@@ -683,7 +683,12 @@ private:
   [[nodiscard]] bool CanContinueQueuedVideoPreparationOnPq(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle*
-  ObserveOwnerQueuedPreparationFeedbackRuntime();
+  ObserveOwnerPqFeedbackWaitRuntime();
+  [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerIndependentPqFeedbackWait(
+      bool feedbackDelivered);
+  [[nodiscard]] bool QualifyOwnerIndependentPqFeedbackComposition(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const OwnerPresentationWaitDeferrals& deferrals) const;
   [[nodiscard]] uint64_t ObserveOwnerQueuedPreparationFeedbackPermit(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::VIDEO::VideoPresentationWorkTicket& queued);

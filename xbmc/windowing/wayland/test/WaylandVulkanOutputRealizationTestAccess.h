@@ -1607,6 +1607,13 @@ public:
     return system.CanContinueQueuedVideoPreparationOnPq(runtime);
   }
 
+  // Fault injection at the timing boundary only: leave the real scheduler
+  // witness, feedback, queue and retained composition untouched.
+  static void InvalidateSelectionVblankTargetForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.m_selectedTargetVblankNs.store(0, std::memory_order_relaxed);
+  }
+
   static auto ObserveOwnerVideoWaitForTesting(
       CWinSystemWaylandVulkan& system,
       bool* freshSelectionEvaluated = nullptr)
