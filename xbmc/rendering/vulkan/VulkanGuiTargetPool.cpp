@@ -627,6 +627,29 @@ bool VulkanGuiTargetPool::ConsumeFullReconstructionRequest() noexcept
   return std::exchange(m_fullReconstructionRequest, false);
 }
 
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ContainGuiFrame(
+    const VulkanGuiFrameExecutor& executor, const VulkanGuiFrameTransaction& transaction) noexcept
+{
+  if (!executor.IsContainedTransaction(transaction))
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  for (auto& slot : m_slots)
+  {
+    if (slot.state != VulkanGuiTargetSlotState::GUI_PENDING || slot.target || slot.pixelProbe ||
+        !slot.consumers.empty() || slot.identity.executionContext != transaction.executionContext ||
+        slot.identity.targetGeneration != transaction.targetGeneration ||
+        slot.guiSequence != transaction.sequence || slot.guiToken != transaction.completionToken)
+      continue;
+
+    // The executor owns the submitted target and has already transferred it and
+    // its dependencies into exact deferred retirement (or terminal containment).
+    // Only the pool's producer reservation is discharged here; never publish it.
+    Contain(slot);
+    slot.contentValid = false;
+    return VulkanGuiTargetPoolStatus::CONTAINED;
+  }
+  return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+}
+
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::CompleteGuiFrame(
     VulkanGuiFrameExecutor& executor,
     const VulkanGuiFrameTransaction& transaction,

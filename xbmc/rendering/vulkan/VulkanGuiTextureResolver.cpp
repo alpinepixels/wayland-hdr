@@ -48,14 +48,34 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::Resolve(
   return ResolveInternal(source, false);
 }
 
+VulkanGuiTextureResolveResult VulkanGuiTextureResolver::Resolve(
+    std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source) noexcept
+{
+  if (!source)
+    return {};
+  const auto& snapshot = *source;
+  return ResolveInternal(snapshot, false, std::move(source));
+}
+
 VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveForDraw(
     const VulkanGuiTextureSourceSnapshot& source) noexcept
 {
   return ResolveInternal(source, true);
 }
 
+VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveForDraw(
+    std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source) noexcept
+{
+  if (!source)
+    return {};
+  const auto& snapshot = *source;
+  return ResolveInternal(snapshot, true, std::move(source));
+}
+
 VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
-    const VulkanGuiTextureSourceSnapshot& source, bool allowPendingDependency) noexcept
+    const VulkanGuiTextureSourceSnapshot& source,
+    bool allowPendingDependency,
+    std::shared_ptr<const VulkanGuiTextureSourceSnapshot> sourceOwner) noexcept
 {
   VulkanGuiTextureResolveResult result;
   const auto finish = [&](VulkanGuiTextureResolveStatus status) {
@@ -160,7 +180,8 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
   Entry entry;
   try
   {
-    entry.source = std::make_shared<VulkanGuiTextureSourceSnapshot>(source);
+    entry.source = sourceOwner ? std::move(sourceOwner)
+                               : std::make_shared<const VulkanGuiTextureSourceSnapshot>(source);
     VulkanGuiTextureUploadRequest request{m_identity, m_physicalDevice, m_device, source.Extent(),
                                           source.Pixels().data(), source.Pixels().size(),
                                           static_cast<size_t>(source.Extent().width) * 4, 256};
@@ -434,6 +455,16 @@ void VulkanGuiTextureResolver::AppendOutstandingDiagnosticKey(std::vector<uint64
 
 bool VulkanGuiTextureResolver::RetireSource(uint64_t sourceIdentity) noexcept
 {
+  return RetireSourceInternal(sourceIdentity, true);
+}
+
+bool VulkanGuiTextureResolver::RetireDestroyedSource(uint64_t sourceIdentity) noexcept
+{
+  return RetireSourceInternal(sourceIdentity, false);
+}
+
+bool VulkanGuiTextureResolver::RetireSourceInternal(uint64_t sourceIdentity, bool revoke) noexcept
+{
   if (sourceIdentity == 0)
     return false;
   m_retiredSources[sourceIdentity] = true;
@@ -442,7 +473,10 @@ bool VulkanGuiTextureResolver::RetireSource(uint64_t sourceIdentity) noexcept
     return true;
   const auto state = it->second.state;
   it->second.retired = true;
-  if (it->second.pendingBinding)
+  // CPU-source destruction closes admission, but cannot invalidate an immutable
+  // upload/draw dependency already issued to a consumer. Its shared binding
+  // retains the image and descriptor until the exact consumer completes.
+  if (revoke && it->second.pendingBinding)
     it->second.pendingBinding->Revoke();
   RecordEntryLifecycle(sourceIdentity, state, state, 12, 1, &it->second);
   if (it->second.state == VulkanGuiTextureResolverEntryState::READY ||

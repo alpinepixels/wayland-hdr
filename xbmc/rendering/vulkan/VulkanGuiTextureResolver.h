@@ -81,12 +81,19 @@ public:
 
   [[nodiscard]] VulkanGuiTextureResolveResult Resolve(
       const VulkanGuiTextureSourceSnapshot& source) noexcept;
+  [[nodiscard]] VulkanGuiTextureResolveResult Resolve(
+      std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source) noexcept;
   //! Production draw admission may consume an accepted, exact upload dependency.
   //! Resolve() remains the host-READY-only compatibility/query contract.
   [[nodiscard]] VulkanGuiTextureResolveResult ResolveForDraw(
       const VulkanGuiTextureSourceSnapshot& source) noexcept;
+  [[nodiscard]] VulkanGuiTextureResolveResult ResolveForDraw(
+      std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source) noexcept;
   [[nodiscard]] VulkanGuiTextureResolverPollStatus Poll() noexcept;
+  //! Semantic revocation (for example, a superseded source generation).
   [[nodiscard]] bool RetireSource(uint64_t sourceIdentity) noexcept;
+  //! End CPU-source admission without revoking immutable dependencies already issued.
+  [[nodiscard]] bool RetireDestroyedSource(uint64_t sourceIdentity) noexcept;
   [[nodiscard]] GraphicsExecutionContextIdentity ExecutionContext() const noexcept { return m_identity; }
   [[nodiscard]] std::size_t EntryCount() const noexcept { return m_entries.size(); }
   [[nodiscard]] bool HasOutstandingWork() const noexcept;
@@ -101,6 +108,8 @@ public:
   [[nodiscard]] VulkanGuiTextureResolverEntryState State(uint64_t sourceIdentity) const noexcept;
 
 private:
+  friend class VulkanGuiTextureResolverTestAccess;
+
   struct Entry
   {
     std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source;
@@ -127,6 +136,7 @@ private:
     FAILED,
   };
 
+  [[nodiscard]] bool RetireSourceInternal(uint64_t sourceIdentity, bool revoke) noexcept;
   [[nodiscard]] PublicationAttempt TryPublishBinding(uint64_t sourceIdentity, Entry& entry) noexcept;
   [[nodiscard]] bool TryCreatePendingBinding(uint64_t sourceIdentity, Entry& entry) noexcept;
   void RecordPendingBindingAdmission(uint64_t sourceIdentity,
@@ -134,7 +144,9 @@ private:
                                     VulkanGuiTexturePendingBindingAdmission reason,
                                     VkResult nativeResult = VK_SUCCESS) const noexcept;
   [[nodiscard]] VulkanGuiTextureResolveResult ResolveInternal(
-      const VulkanGuiTextureSourceSnapshot& source, bool allowPendingDependency) noexcept;
+      const VulkanGuiTextureSourceSnapshot& source,
+      bool allowPendingDependency,
+      std::shared_ptr<const VulkanGuiTextureSourceSnapshot> sourceOwner = {}) noexcept;
   void RecordEntryLifecycle(uint64_t sourceIdentity,
                             VulkanGuiTextureResolverEntryState before,
                             VulkanGuiTextureResolverEntryState after,

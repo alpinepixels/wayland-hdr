@@ -1,4 +1,5 @@
 #include "VulkanGuiTextureResolverTestHelpers.h"
+#include "VulkanGuiTextureResolverTestAccess.h"
 #include "../VulkanGuiResourceRetirement.h"
 #include "../VulkanDeferredRetirement.h"
 
@@ -7,18 +8,6 @@
 
 using namespace KODI::RENDERING::VULKAN;
 using namespace KODI::RENDERING::VULKAN::TEST::RESOLVER;
-
-namespace KODI::RENDERING::VULKAN
-{
-class VulkanGuiTextureResolverTestAccess
-{
-public:
-  static void DestroyAfterTerminalAuthority(VulkanDeferredRetirement& retirement) noexcept
-  {
-    retirement.DestroyAfterTerminalAuthority();
-  }
-};
-} // namespace KODI::RENDERING::VULKAN
 
 TEST(VulkanGuiTextureResolverTest, DefaultSourceIsRejectedBeforeNativeAccess)
 {

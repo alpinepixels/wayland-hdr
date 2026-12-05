@@ -3,6 +3,8 @@
 #include "guilib/Texture.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
+
+#include <utility>
 namespace KODI::RENDERING::VULKAN
 {
 namespace
@@ -51,6 +53,22 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveForDraw(
   return ResolveInternal(texture, true);
 }
 
+VulkanGuiTextureResolverPollStatus VulkanGuiLiveTextureAssociation::Poll() noexcept
+{
+  for (auto it = m_sources.begin(); it != m_sources.end();)
+  {
+    if (!it->second.sourceLifetime.expired())
+    {
+      ++it;
+      continue;
+    }
+    if (m_resolver && it->second.snapshot)
+      static_cast<void>(m_resolver->RetireDestroyedSource(it->second.snapshot->Identity()));
+    it = m_sources.erase(it);
+  }
+  return m_resolver ? m_resolver->Poll() : VulkanGuiTextureResolverPollStatus::FAILED;
+}
+
 VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
     const CTexture& texture, bool allowPendingDependency) noexcept
 {
@@ -68,8 +86,8 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
 
   if (const auto found = m_sources.find(identity); found != m_sources.end())
   {
-    auto result = allowPendingDependency ? m_resolver->ResolveForDraw(*found->second.snapshot)
-                                         : m_resolver->Resolve(*found->second.snapshot);
+    auto result = allowPendingDependency ? m_resolver->ResolveForDraw(found->second.snapshot)
+                                         : m_resolver->Resolve(found->second.snapshot);
     if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
     {
       KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -82,7 +100,7 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
     return result;
   }
 
-  const auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
+  auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture);
   if (captured.status != VulkanGuiTextureSourceSnapshotStatus::SUCCESS)
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -103,9 +121,12 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
   }
 
   std::shared_ptr<const VulkanGuiTextureSourceSnapshot> replacement;
+  std::weak_ptr<const char> sourceLifetime;
   try
   {
-    replacement = std::make_shared<const VulkanGuiTextureSourceSnapshot>(captured.snapshot);
+    sourceLifetime = texture.SourceLifetimeToken();
+    replacement = std::make_shared<const VulkanGuiTextureSourceSnapshot>(
+        std::move(captured.snapshot));
   }
   catch (...)
   {
@@ -125,9 +146,9 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
       ++it;
   }
 
-  m_sources.emplace(identity, Entry{replacement});
-  auto result = allowPendingDependency ? m_resolver->ResolveForDraw(*replacement)
-                                       : m_resolver->Resolve(*replacement);
+  m_sources.emplace(identity, Entry{replacement, std::move(sourceLifetime)});
+  auto result = allowPendingDependency ? m_resolver->ResolveForDraw(replacement)
+                                       : m_resolver->Resolve(replacement);
   if (result.status == VulkanGuiTextureResolveStatus::INVALID_SOURCE)
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(

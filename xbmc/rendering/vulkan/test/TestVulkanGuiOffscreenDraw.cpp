@@ -29,6 +29,10 @@ namespace KODI::RENDERING::VULKAN::TEST
 class VulkanGuiConsumerTestAccess
 {
 public:
+  static uint64_t SnapshotIdentity(const VulkanGuiConsumer& consumer, const CTexture& texture)
+  {
+    return consumer.m_association.SnapshotIdentity(texture.SourceIdentity());
+  }
   static size_t OverlapHistorySize(const VulkanGuiConsumer& consumer)
   {
     return consumer.m_recordedItems.size();
@@ -1996,6 +2000,103 @@ TEST_F(VulkanGuiOffscreenDrawTest,
       << "valid initial content must make materialization idempotent";
 
   EXPECT_TRUE(pooledBridge.HasDefinedContent());
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, DestroyedSourceDoesNotContainAcceptedPooledFrame)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto seed = consumer->TakeCompletedTarget();
+  ASSERT_TRUE(seed && seed->target);
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(seed->target));
+  VulkanGuiTargetPool targetPool(std::move(targets), *completion, Identity(), {64, 32}, 94);
+  VulkanGuiFrameBridge pooledBridge(*consumer, targetPool);
+
+  for (const bool uploadAlreadyCompleted : {false, true})
+  {
+    auto source = std::make_unique<ConsumerSourceTexture>();
+    state->command.counter = completion->LastAllocatedValue();
+    ASSERT_EQ(pooledBridge.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+    const auto item = ConsumerItem(*source);
+    ASSERT_EQ(pooledBridge.ConsumeDrawItem(item), VulkanGuiConsumerStatus::RECORDED);
+    const auto uploadValue = completion->LastAllocatedValue();
+    const auto identity = VulkanGuiConsumerTestAccess::SnapshotIdentity(*consumer, *source);
+    ASSERT_NE(identity, 0U);
+    ASSERT_EQ(pooledBridge.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+    const auto drawToken = consumer->Transaction().completionToken;
+    ASSERT_GT(drawToken.timelineValue, uploadValue);
+    if (uploadAlreadyCompleted)
+    {
+      state->command.counter = uploadValue;
+      ASSERT_EQ(pooledBridge.Poll(), VulkanGuiConsumerStatus::PENDING);
+      ASSERT_EQ(resolver->State(identity), VulkanGuiTextureResolverEntryState::PUBLICATION_PENDING);
+    }
+
+    source.reset();
+    EXPECT_EQ(pooledBridge.Poll(), VulkanGuiConsumerStatus::PENDING);
+    EXPECT_EQ(consumer->AssociationCount(), 0U);
+    EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::GUI_PENDING);
+    EXPECT_TRUE(targetPool.HasOutstandingOwnership());
+    state->command.counter = uploadValue;
+    EXPECT_EQ(pooledBridge.Poll(), VulkanGuiConsumerStatus::PENDING);
+    EXPECT_EQ(resolver->EntryCount(), 0U);
+    EXPECT_TRUE(targetPool.HasOutstandingOwnership());
+
+    state->command.counter = drawToken.timelineValue;
+    ASSERT_EQ(pooledBridge.Poll(), VulkanGuiConsumerStatus::RECORDED);
+    ASSERT_EQ(consumer->State(), VulkanGuiFrameExecutorState::TARGET_UNAVAILABLE);
+    auto lease = pooledBridge.TakeCompletedLease();
+    ASSERT_TRUE(lease && lease->IsValid());
+    // This is also the obsolete-runtime drain contract: release without presentation.
+    ASSERT_EQ(targetPool.ReleaseUnconsumed(*lease), VulkanGuiTargetPoolStatus::ACQUIRED);
+    EXPECT_FALSE(targetPool.HasOutstandingOwnership());
+    EXPECT_FALSE(resolver->HasOutstandingWork());
+  }
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, ExplicitlyRevokedPooledFrameSettlesExactContainedReservation)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  ASSERT_EQ(consumer->BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(consumer->EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
+  auto seed = consumer->TakeCompletedTarget();
+  ASSERT_TRUE(seed && seed->target);
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::move(seed->target));
+  VulkanGuiTargetPool targetPool(std::move(targets), *completion, Identity(), {64, 32}, 95);
+  VulkanGuiFrameBridge pooledBridge(*consumer, targetPool);
+
+  ConsumerSourceTexture source;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(pooledBridge.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(pooledBridge.ConsumeDrawItem(ConsumerItem(source)), VulkanGuiConsumerStatus::RECORDED);
+  const auto uploadValue = completion->LastAllocatedValue();
+  const auto identity = VulkanGuiConsumerTestAccess::SnapshotIdentity(*consumer, source);
+  ASSERT_NE(identity, 0U);
+  ASSERT_EQ(pooledBridge.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+  const auto token = consumer->Transaction().completionToken;
+  ASSERT_GT(token.timelineValue, uploadValue);
+  ASSERT_TRUE(resolver->RetireSource(identity));
+  state->command.counter = uploadValue;
+  EXPECT_EQ(pooledBridge.Poll(), VulkanGuiConsumerStatus::PENDING);
+  EXPECT_TRUE(targetPool.HasOutstandingOwnership());
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::GUI_PENDING);
+
+  state->command.counter = token.timelineValue;
+  EXPECT_EQ(pooledBridge.Poll(), VulkanGuiConsumerStatus::CONTAINED);
+  EXPECT_EQ(consumer->State(), VulkanGuiFrameExecutorState::CONTAINED);
+  EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::CONTAINED);
+  EXPECT_FALSE(targetPool.HasOutstandingOwnership());
+  EXPECT_FALSE(pooledBridge.HasDefinedContent());
+  EXPECT_FALSE(pooledBridge.HasUnconsumedCompletedLease());
+  EXPECT_EQ(pooledBridge.Poll(), VulkanGuiConsumerStatus::CONTAINED);
+  EXPECT_FALSE(targetPool.HasOutstandingOwnership());
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, OwnerGuiRecordingAndExactCompletionPreservePredecessor)

@@ -57,6 +57,19 @@ TextureSourceInstanceIdentity AllocateTextureSourceInstanceIdentity() noexcept
   return {};
 }
 
+std::shared_ptr<const char> CTexture::SourceLifetimeToken() const
+{
+  auto token = m_sourceLifetimeToken.load(std::memory_order_acquire);
+  if (token)
+    return token;
+
+  auto created = std::make_shared<const char>(0);
+  if (!m_sourceLifetimeToken.compare_exchange_strong(
+          token, created, std::memory_order_acq_rel, std::memory_order_acquire))
+    return token;
+  return created;
+}
+
 /************************************************************************/
 /*                                                                      */
 /************************************************************************/

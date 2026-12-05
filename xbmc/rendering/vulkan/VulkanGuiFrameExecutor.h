@@ -142,6 +142,18 @@ public:
   [[nodiscard]] bool HasRecordedDraws() const noexcept { return m_geometryDrawCount != 0; }
   void SetAbortEmptyFrame(bool enabled) noexcept { m_abortEmptyFrame = enabled; }
   [[nodiscard]] VulkanGuiOffscreenPollStatus Poll(const VulkanGuiFrameTransaction&) noexcept;
+  //! A terminal disposition of this exact submitted transaction, not a GPU-completion witness.
+  [[nodiscard]] bool IsContainedTransaction(const VulkanGuiFrameTransaction& transaction) const noexcept
+  {
+    return m_state == VulkanGuiFrameExecutorState::CONTAINED && transaction.IsValid() &&
+           transaction.completionToken.IsValid() &&
+           transaction.completionToken == m_pending.completionToken &&
+           transaction.executionContext == m_pending.executionContext &&
+           transaction.targetGeneration == m_pending.targetGeneration &&
+           transaction.sequence == m_pending.sequence &&
+           transaction.recording.instance == m_pending.recording.instance &&
+           transaction.recording.commandBuffer == m_pending.recording.commandBuffer;
+  }
   [[nodiscard]] std::optional<VulkanCompletedDrawTarget> TakeCompletedTarget() noexcept;
   [[nodiscard]] bool InstallTarget(std::unique_ptr<VulkanOffscreenTarget>&,
                                    bool contentValid = false,

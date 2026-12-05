@@ -1,8 +1,10 @@
 #include "VulkanGuiTextureResolverTestHelpers.h"
+#include "VulkanGuiTextureResolverTestAccess.h"
 #include "rendering/vulkan/VulkanGuiLiveTextureAssociation.h"
 
 #include "guilib/Texture.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <gtest/gtest.h>
@@ -62,6 +64,28 @@ TEST(VulkanGuiLiveTextureAssociationTest, FirstAndRepeatedObservationShareOneSna
   ASSERT_EQ(fixture.association.Resolve(texture).status, VulkanGuiTextureResolveStatus::PENDING);
   EXPECT_EQ(fixture.association.SnapshotIdentity(identity), snapshot);
   EXPECT_EQ(fixture.association.AssociationCount(), 1U);
+}
+
+TEST(VulkanGuiLiveTextureAssociationTest, ResolverSharesImmutableSnapshotPixelStorage)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  AssociationFixture fixture;
+  SourceTexture texture;
+  const auto identity = texture.SourceIdentity();
+
+  ASSERT_EQ(fixture.association.Resolve(texture).status, VulkanGuiTextureResolveStatus::PENDING);
+  const auto associated = fixture.association.Snapshot(identity);
+  ASSERT_TRUE(associated);
+  const auto retained = VulkanGuiTextureResolverTestAccess::RetainedSource(
+      *fixture.resolver, associated->Identity());
+  ASSERT_TRUE(retained);
+
+  EXPECT_EQ(retained.get(), associated.get());
+  EXPECT_EQ(retained->Pixels().data(), associated->Pixels().data());
+
+  const std::array<uint8_t, 16> expected{1, 2, 3, 4, 5, 6, 7, 8,
+                                         9, 10, 11, 12, 13, 14, 15, 16};
+  EXPECT_TRUE(std::equal(expected.begin(), expected.end(), fixture.state.mapped.begin()));
 }
 
 TEST(VulkanGuiLiveTextureAssociationTest, MutationReplacesAndRetiresOldSnapshot)
@@ -147,4 +171,40 @@ TEST(VulkanGuiLiveTextureAssociationTest, CpuSourceCanBeReleasedAfterCapture)
   ASSERT_EQ(fixture.association.Resolve(*texture).status, VulkanGuiTextureResolveStatus::PENDING);
   texture.reset();
   EXPECT_NE(fixture.association.SnapshotIdentity(identity), 0U);
+}
+
+TEST(VulkanGuiLiveTextureAssociationTest,
+     DestroyedTextureRetiresAssociationAndDefersAcceptedUploadUntilCompletion)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  AssociationFixture fixture;
+  auto texture = std::make_unique<SourceTexture>();
+  const auto identity = texture->SourceIdentity();
+  auto draw = fixture.association.ResolveForDraw(*texture);
+  ASSERT_EQ(draw.status, VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY);
+  ASSERT_TRUE(draw.dependencyLease.IsValid());
+  const auto snapshot = fixture.association.Snapshot(identity);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(fixture.state.imageCreates, 1);
+  ASSERT_EQ(fixture.state.uploadCopies, 1);
+
+  texture.reset();
+  static_cast<void>(fixture.association.Poll());
+
+  EXPECT_EQ(fixture.association.AssociationCount(), 0U);
+  EXPECT_TRUE(draw.dependencyLease.IsValid());
+  EXPECT_EQ(fixture.resolver->ResolveForDraw(snapshot).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.state.imageDestroys, 0);
+
+  fixture.state.command.counter = fixture.completion->LastAllocatedValue();
+  static_cast<void>(fixture.association.Poll());
+  EXPECT_EQ(fixture.resolver->EntryCount(), 0U);
+  EXPECT_TRUE(draw.dependencyLease.IsValid());
+  EXPECT_EQ(fixture.resolver->Resolve(snapshot).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.state.imageDestroys, 0);
+  draw.dependencyLease = {};
+  EXPECT_EQ(fixture.state.imageDestroys, 1);
+  EXPECT_EQ(fixture.state.descriptorFrees, 1);
 }

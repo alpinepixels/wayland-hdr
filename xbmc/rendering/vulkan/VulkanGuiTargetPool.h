@@ -245,6 +245,10 @@ public:
   [[nodiscard]] VulkanGuiTargetPoolStatus MarkGuiPending(const VulkanGuiFrameTransaction&) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus CancelGuiFrame(VulkanGuiFrameExecutor& executor,
                                                          bool invalidateContent = false) noexcept;
+  //! Reconcile a submitted producer whose executor has taken the exact terminal
+  //! containment path. Native resources remain under the executor's retirement authority.
+  [[nodiscard]] VulkanGuiTargetPoolStatus ContainGuiFrame(
+      const VulkanGuiFrameExecutor& executor, const VulkanGuiFrameTransaction& transaction) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus CompleteGuiFrame(
       VulkanGuiFrameExecutor& executor,
       const VulkanGuiFrameTransaction& transaction,

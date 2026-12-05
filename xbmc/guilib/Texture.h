@@ -12,6 +12,7 @@
 #include "guilib/TextureBase.h"
 #include "guilib/TextureFormats.h"
 
+#include <atomic>
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -42,6 +43,8 @@ public:
   {
     return {m_sourceInstanceIdentity, SourceGeneration()};
   }
+  //! Lazily published token for caches that must retire observations when this texture dies.
+  [[nodiscard]] std::shared_ptr<const char> SourceLifetimeToken() const;
 
   static std::unique_ptr<CTexture> CreateTexture(unsigned int width = 0,
                                                  unsigned int height = 0,
@@ -174,4 +177,5 @@ protected:
 
 private:
   TextureSourceInstanceIdentity m_sourceInstanceIdentity{AllocateTextureSourceInstanceIdentity()};
+  mutable std::atomic<std::shared_ptr<const char>> m_sourceLifetimeToken;
 };

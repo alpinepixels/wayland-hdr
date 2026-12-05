@@ -20,7 +20,7 @@ public:
 
   [[nodiscard]] VulkanGuiTextureResolveResult Resolve(const CTexture& texture) noexcept;
   [[nodiscard]] VulkanGuiTextureResolveResult ResolveForDraw(const CTexture& texture) noexcept;
-  [[nodiscard]] VulkanGuiTextureResolverPollStatus Poll() noexcept { return m_resolver ? m_resolver->Poll() : VulkanGuiTextureResolverPollStatus::FAILED; }
+  [[nodiscard]] VulkanGuiTextureResolverPollStatus Poll() noexcept;
   void SetResolver(VulkanGuiTextureResolver& resolver) noexcept { m_resolver = &resolver; }
   [[nodiscard]] std::size_t AssociationCount() const noexcept { return m_sources.size(); }
   [[nodiscard]] uint64_t SnapshotIdentity(GUITextureSourceIdentity identity) const noexcept;
@@ -33,6 +33,7 @@ private:
   struct Entry
   {
     std::shared_ptr<const VulkanGuiTextureSourceSnapshot> snapshot;
+    std::weak_ptr<const char> sourceLifetime;
   };
 
   VulkanGuiTextureResolver* m_resolver{};

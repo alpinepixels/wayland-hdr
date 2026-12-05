@@ -1009,6 +1009,8 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::Poll() noexcept
                                  static_cast<uint64_t>(status), 3, 0, false);
     return result;
   }
+  if (m_frame.State() == VulkanGuiFrameExecutorState::CONTAINED)
+    return VulkanGuiConsumerStatus::CONTAINED;
   if (m_frameEnded && !m_materializationComplete)
   {
     RecordGuiConsumerFrameReturn(403, static_cast<uint64_t>(VulkanGuiConsumerStatus::INCOMPLETE),
@@ -1062,6 +1064,18 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::Poll(
 {
   const auto stateBefore = m_frame.State();
   const auto status = Poll();
+  if (stateBefore == VulkanGuiFrameExecutorState::FRAME_PENDING &&
+      m_frame.State() == VulkanGuiFrameExecutorState::CONTAINED)
+  {
+    const auto disposition = pool.ContainGuiFrame(m_frame, m_transaction);
+    if (disposition == VulkanGuiTargetPoolStatus::CONTAINED)
+      m_pixelProbeSelection.reset();
+    else
+      CLog::Log(LOGERROR, "VULKAN-GUI-PROGRESS phase=CONTAINED_FRAME_DISPOSITION "
+                         "result=REJECTED targetGeneration={} sequence={} completionToken={}",
+                m_transaction.targetGeneration, m_transaction.sequence,
+                m_transaction.completionToken.timelineValue);
+  }
   if (m_frame.State() != VulkanGuiFrameExecutorState::COMPLETED)
   {
     RecordGuiConsumerFrameReturn(500, static_cast<uint64_t>(status), stateBefore,
