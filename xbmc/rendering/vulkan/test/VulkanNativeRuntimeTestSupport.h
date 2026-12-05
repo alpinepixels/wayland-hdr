@@ -1706,7 +1706,8 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                         float maximumLinearComponent = 1.0F,
                         float referenceWhiteNits = 203.0F,
                         std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket =
-                            std::nullopt)
+                            std::nullopt,
+                        bool knownSignalEnvelope = true)
 {
   auto& producer = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(graph);
   const auto context = graph.ExecutionContext();
@@ -1771,12 +1772,17 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
       color,
       true,
       true,
-      KODI::VIDEO::LinearSignalEnvelope::Proven(
-          color, 0.0F, maximumLinearComponent, referenceWhiteNits,
-          KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT,
-          targetGeneration),
-      {KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE, workGeneration,
-       workGeneration},
+      knownSignalEnvelope
+          ? KODI::VIDEO::LinearSignalEnvelope::Proven(
+                color, 0.0F, maximumLinearComponent, referenceWhiteNits,
+                KODI::VIDEO::LinearSignalEnvelopeProvenance::PROVEN_BY_PRODUCER_CONTRACT,
+                targetGeneration)
+          : KODI::VIDEO::LinearSignalEnvelope::Unknown(color, targetGeneration),
+      knownSignalEnvelope
+          ? KODI::VIDEO::LinearSignalEnvelopePolicyIdentity{
+                KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE,
+                workGeneration, workGeneration}
+          : KODI::VIDEO::LinearSignalEnvelopePolicyIdentity{},
       std::move(workTicket)};
   return producer.Publication().Publish(
              producer.TargetPool(), target, candidate,

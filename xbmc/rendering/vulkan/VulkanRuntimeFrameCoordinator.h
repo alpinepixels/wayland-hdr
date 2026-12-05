@@ -264,6 +264,9 @@ struct VulkanRuntimeFrameInput
   // Exact ticket supplied only by the independently qualified selected progressive owner.
   // Compatibility, candidate, GUI refresh and drain admissions do not supply this witness.
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> selectedSdrDependencyContinuation;
+  // Ordinary ACTIVE progression alone may discard a pre-issue PQ signal rejection.
+  // Candidate first-present, preparation, diagnostic and drain admission remain conservative.
+  bool allowRejectedPqVideoRetirement{};
 };
 
 //! Immutable identity of the controller-owned candidate for first-present SDR completion.
@@ -606,7 +609,7 @@ public:
   [[nodiscard]] bool HasAcceptedVideoCompositionSource(const VideoPictureIdentity& source) const noexcept
   {
     return source.IsPresentationAdmissible() && m_input.videoFrame &&
-           m_input.videoFrame->source == source &&
+           m_input.videoFrame->source == source && !IsRejectedPqVideoInput(m_input) &&
            (m_lastAcceptedCompositionMode == VulkanCompositionMode::VIDEO_GUI ||
             m_lastAcceptedCompositionMode == VulkanCompositionMode::VIDEO_ONLY) &&
            m_state != VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED &&
@@ -701,6 +704,10 @@ private:
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingGuiOnlyPq(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] bool IsExactPendingSdrVideo() const noexcept;
+  [[nodiscard]] bool IsRejectedPqVideoInput(const VulkanRuntimeFrameInput& input) const noexcept;
+  [[nodiscard]] bool BeginRejectedPqVideoRetirement(
+      VulkanRuntimePqOutputProgressStatus status) noexcept;
+  [[nodiscard]] bool HasExactRejectedPqProducer() const noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcilePendingVideoSdr(
       uint64_t diagnosticOpportunityIdentity) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus SubmitPendingSdr(
@@ -739,6 +746,10 @@ private:
   VulkanCompletedSdrOutputPublication m_firstCandidateSdrPublication;
   std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrPublishedBinding;
   bool m_firstCandidateSdrCancellationRequested{};
+  // Rejection is not a successful composition baseline. Retain the exact ticket to
+  // suppress re-admission (including GUI refresh) after the producer lease retires.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_rejectedPqVideoTicket;
+  bool m_retiringRejectedPqVideo{};
   bool m_pendingPqSubmitted{};
   bool m_pendingSdrSubmitted{};
   bool m_pendingGuiOnlyPqSubmitted{};

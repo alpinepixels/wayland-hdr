@@ -521,7 +521,7 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
     CRenderManager& renderManager,
     const VulkanRuntimeFrameInput& selectedInput) noexcept
 {
-  if (!m_preparedVideoGui || !m_preparedVideoGui->completed || !m_video ||
+  if (IsRejectedPqVideoInput(selectedInput) || !m_preparedVideoGui || !m_preparedVideoGui->completed || !m_video ||
       m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       selectedInput.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
       !selectedInput.videoExpected || !selectedInput.videoFrame ||
@@ -732,10 +732,17 @@ bool VulkanRuntimeFrameCoordinator::ReleaseTerminalCandidateVideoInputRetention(
   return released;
 }
 
+bool VulkanRuntimeFrameCoordinator::IsRejectedPqVideoInput(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  return m_rejectedPqVideoTicket && input.videoFrame &&
+         input.videoFrame->workTicket == m_rejectedPqVideoTicket;
+}
+
 bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
     const VulkanRuntimeFrameInput& input) const noexcept
 {
-  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+  if (IsRejectedPqVideoInput(input) || m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       !IsVideoCompositionMode(input.compositionMode) || !input.videoExpected ||
       !input.videoFrame || !input.videoFrame->IsValid())
     return false;
@@ -789,7 +796,7 @@ bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
   // This is deliberately not part of HasUnconsumedAcceptedVideoInput: drain and
   // candidate execution use that video-only contract. GUI mutation is independently
   // eligible only after a successful VIDEO_GUI transaction against this exact source.
-  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui || !m_video ||
+  if (IsRejectedPqVideoInput(input) || m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui || !m_video ||
       !m_composition || (!m_pqOutput && !m_output) || m_pendingVideo || m_preparedVideoGui ||
       !m_lastVideoGuiTransaction || !m_input.videoFrame || !input.videoExpected ||
       input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoFrame ||
@@ -866,6 +873,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     uint64_t diagnosticOpportunityIdentity,
     VulkanVideoAdmissionRejection& rejection) noexcept
 {
+  // No newer GUI snapshot, placement or capacity notification can re-authorize
+  // an already rejected exact picture. A new work ticket is a different input.
+  if (IsVideoCompositionMode(input.compositionMode) && IsRejectedPqVideoInput(input))
+    return m_state;
   auto compositionMode = input.compositionMode;
   auto effectiveInput = input;
   KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -1518,6 +1529,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
             m_pendingCompositionTarget->IsValid(),
             m_pendingCompositionTarget->producerDependency.Token().timelineValue,
             input.outputTransformGeneration);
+        if (BeginRejectedPqVideoRetirement(pqStatus))
+          return m_state;
         m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
         return m_state;
       }
@@ -2191,6 +2204,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileImpl
     uint64_t diagnosticOpportunityIdentity) noexcept
 {
   ProgressFirstCandidateSdrCancellation();
+  if (m_retiringRejectedPqVideo && m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    return ReconcileRevokedCandidate(diagnosticOpportunityIdentity);
   if (m_sdrOutputFlight)
   {
     const auto outputStatus = ReconcileOutput(diagnosticOpportunityIdentity);
@@ -2477,6 +2492,8 @@ VulkanRuntimeFrameCoordinator::ReconcilePendingVideoGui(
             static_cast<uint64_t>(m_pqOutput->Executor().State()),
             m_pendingCompositionTarget->producerDependency.Token().timelineValue,
             0, 0, 0, 0, 0, 0});
+      if (BeginRejectedPqVideoRetirement(pqStatus))
+        return ReconcileRevokedCandidate(diagnosticOpportunityIdentity);
       return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
     }
     m_pendingPqSubmitted = true;
@@ -3583,9 +3600,73 @@ bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGra
   return true;
 }
 
+bool VulkanRuntimeFrameCoordinator::HasExactRejectedPqProducer() const noexcept
+{
+  if (!m_input.allowRejectedPqVideoRetirement || !m_input.videoFrame ||
+      !m_input.videoFrame->workTicket || !m_input.videoFrame->IsValid() ||
+      m_input.videoFrame->fieldOperation || m_input.videoFrame->candidateAuthorization ||
+      m_input.videoFrame->candidateInputRetentionLease ||
+      !IsVideoCompositionMode(m_input.compositionMode) || !m_composition || !m_pqOutput ||
+      !m_pendingCompositionTarget || !m_pendingCompositionTarget->IsValid() ||
+      m_pendingPqSubmitted || m_pendingGuiOnlyPqSubmitted || m_pendingSdrSubmitted ||
+      m_sdrOutputFlight)
+    return false;
+
+  const auto& target = *m_pendingCompositionTarget;
+  const auto& producer = m_composition->Executor();
+  const auto& consumer = m_pqOutput->Executor();
+  const auto rejection = m_pqOutput->LastPendingExecutorStatus();
+  return (rejection == VulkanPqOutputExecutorStatus::UNKNOWN_INPUT_ENVELOPE ||
+          rejection == VulkanPqOutputExecutorStatus::INPUT_OUT_OF_SIGNAL_DOMAIN) &&
+         target.videoSourceIdentity == std::optional{m_input.videoFrame->source} &&
+         target.workTicket == m_input.videoFrame->workTicket && !target.fieldOutputOperation &&
+         target.executionContext == m_composition->ExecutionContext() &&
+         target.executionContext == m_pqOutput->ExecutionContext() &&
+         target.lease.Identity() == target.view.identity &&
+         producer.OwnsTransferredOutput(target.view.identity, target.producerCompletion) &&
+         consumer.State() == VulkanPqOutputExecutorStatus::COMPLETE &&
+         !consumer.HasPendingSourceRead() && !consumer.HasOutputLease() &&
+         !consumer.HasCompletedResult() && !consumer.CompletionToken().IsValid() &&
+         consumer.CurrentSourceTargetIdentity() == target.view.identity &&
+         consumer.CurrentSourceIdentity() == target.videoSourceIdentity &&
+         consumer.CurrentWorkTicket() == target.workTicket &&
+         m_composition->Targets().DependentReadCount(target.view.identity) ==
+             std::optional<uint8_t>{0};
+}
+
+bool VulkanRuntimeFrameCoordinator::BeginRejectedPqVideoRetirement(
+    VulkanRuntimePqOutputProgressStatus status) noexcept
+{
+  if (status != VulkanRuntimePqOutputProgressStatus::EXECUTION_FAILED ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !HasExactRejectedPqProducer())
+    return false;
+
+  m_rejectedPqVideoTicket = m_input.videoFrame->workTicket;
+  m_retiringRejectedPqVideo = true;
+  if (m_lastVideoGuiTransaction &&
+      m_lastVideoGuiTransaction->workTicket == m_rejectedPqVideoTicket)
+    m_lastVideoGuiTransaction.reset();
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO, "VULKAN-FAILED-COMPOSITION result=RETIRE_PENDING ticket={} targetGeneration={} "
+               "producerCompletion={}",
+      m_rejectedPqVideoTicket->identity.value,
+      m_pendingCompositionTarget->view.identity.targetGeneration,
+      m_pendingCompositionTarget->producerCompletion.timelineValue);
+  return true;
+}
+
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevokedCandidate(
     uint64_t diagnosticOpportunityIdentity) noexcept
 {
+  // A signal rejection is only retryable at the transaction boundary after the
+  // exact producer is terminal. Do not reuse this branch for uncertain consumers.
+  if (m_retiringRejectedPqVideo &&
+      (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING ||
+       !HasExactRejectedPqProducer() || !IsRejectedPqVideoInput(m_input)))
+  {
+    m_retiringRejectedPqVideo = false;
+    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  }
   // Already-submitted consumers still own their exact producer dependencies.
   if (m_pendingPqSubmitted || m_pendingGuiOnlyPqSubmitted || m_pendingSdrSubmitted)
     return Reconcile(diagnosticOpportunityIdentity);
@@ -3647,7 +3728,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
   if (status == VulkanCompositionFrameStatus::PENDING)
     return m_state;
   if (status != VulkanCompositionFrameStatus::COMPLETE)
+  {
+    m_retiringRejectedPqVideo = false;
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  }
   const auto targetIdentity = m_pendingCompositionTarget->view.identity;
   const auto completionValue = m_pendingCompositionTarget->producerCompletion.timelineValue;
   const auto source = m_pendingCompositionTarget->videoSourceIdentity;
@@ -3656,9 +3740,24 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ReconcileRevo
       VulkanCompositionTargetPoolStatus::ACQUIRED)
     return m_state;
   m_pendingCompositionTarget.reset();
+  const bool rejectedVideo = m_retiringRejectedPqVideo;
+  m_retiringRejectedPqVideo = false;
   if (!executor.RearmForNextFrame())
     return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
   ResetTransient();
+  if (rejectedVideo)
+  {
+    // The rejected ticket is exhausted, not presented. Leave all older valid
+    // output publications untouched; only a different eligible input may start.
+    m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGINFO, "VULKAN-FAILED-COMPOSITION result=RETIRED ticket={} targetGeneration={} "
+                 "producerCompletion={}",
+        ticket->identity.value, targetIdentity.targetGeneration, completionValue);
+    if (!ActivatePendingVideoGraph())
+      return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+    return m_state;
+  }
   if (exactCompositionSubmission)
   {
     // Keep the coordinator failure latched. The owner is quiescing, and turning this failed

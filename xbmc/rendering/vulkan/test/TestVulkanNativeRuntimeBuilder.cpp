@@ -3955,6 +3955,192 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_videoGraphAttachState = nullptr;
 }
 
+// Pre-issue signal rejection must retire only its producer, not poison the ACTIVE runtime.
+static void QualifyActivePqRejectedProducerRetirement(bool unknownEnvelope)
+{
+  CScopedRuntimeProgressGuiRegistration guiRegistration;
+  ScopedVideoGraphAttachState attachState;
+  TEST::NativeGraphState state;
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+  auto result = BuildGuiOnlyPqRuntime(state, system, nullptr, 2);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_EQ(bundle.WaylandTarget()->CommitPresentation(1),
+            VulkanRuntimeWaylandTargetStatus::SUCCESS);
+  ASSERT_TRUE(TEST::VulkanRuntimeBundleTestAccess::SimulateActiveWithInjectedPqTarget(bundle));
+  TEST::VulkanRuntimeBundleTestAccess::SetOutputTransformForTest(
+      bundle, bundle.OutputTransform(), bundle.OutputTransformGeneration(),
+      bundle.SwapchainGeneration());
+  ASSERT_TRUE(bundle.Activate());
+  ASSERT_EQ(bundle.AttachVideoGraph(VideoGraphAttachRequest()).disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
+  auto* coordinator = bundle.FrameCoordinator();
+  auto* pq = bundle.PqOutputGraph();
+  ASSERT_NE(coordinator, nullptr);
+  ASSERT_NE(pq, nullptr);
+  ASSERT_FALSE(coordinator->OwnsSubmittedVideoPqOutput());
+  const KODI::VIDEO::GuiCompositionColorDomain hdrDomain{
+      KODI::VIDEO::GuiColorModel::RGB, KODI::VIDEO::GuiColorPrimaries::BT2020,
+      KODI::VIDEO::GuiColorTransfer::LINEAR,
+      KODI::VIDEO::GuiColorDomainQualification::QUALIFIED};
+  const VideoPictureIdentity first{8, 71, 4};
+  const VideoPictureIdentity rejected{8, 72, 4};
+  const VideoPictureIdentity next{8, 73, 4};
+  const auto maximum = KODI::VIDEO::HdrLinearWorkingScale::NitsToWorkingUnits(
+      static_cast<float>(KODI::VIDEO::HDR10_PQ_OUTPUT_MAX_NITS));
+  uint64_t firstGeneration{};
+  for (const auto& source : {first, rejected, next})
+  {
+    SCOPED_TRACE(source.sequence);
+    const std::size_t slot = source.sequence - first.sequence;
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    ticket.identity = {1, source.sequence};
+    ticket.source = source;
+    ticket.handle = RenderFrameHandle{static_cast<int>(slot), source.sequence};
+    ticket.timelineGeneration = source.timelineGeneration;
+    ticket.schedulerLifecycleGeneration = 1;
+    ticket.rendererLifecycleGeneration = 1;
+    ticket.rendererExecutionGeneration = 7;
+    ticket.runtimeOwnerIdentity = bundle.OwnerInstanceIdentity().value;
+    ticket.runtimeGeneration = bundle.Generation();
+    ticket.executionContextGeneration = bundle.CompositionGraph()->ExecutionContext().contextGeneration;
+    ticket.presentationTargetGeneration = bundle.OutputPresentationTargetGeneration();
+    ticket.presentationTargetIdentity = bundle.OutputPresentationTargetIdentity();
+    ticket.outputPolicyAuthorityIdentity = 1;
+    ticket.outputPolicyGeneration = 1;
+    ticket.rendererPolicyGeneration = 1;
+    ticket.displayPolicyGeneration = 1;
+    ticket.settingsPolicyGeneration = 1;
+    ASSERT_TRUE(ticket.IsValid());
+    const bool bad = source == rejected;
+    ASSERT_TRUE(PublishVideoTarget(
+        *bundle.VideoGraph(), *bundle.Foundation(), source, source.sequence, slot, hdrDomain,
+        bad && !unknownEnvelope ? maximum * 2.0F : maximum,
+        KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT, ticket,
+        !bad || !unknownEnvelope));
+    ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+    auto input = GuiOnlyFrameInput(bundle);
+    input.outputTransform = bundle.OutputTransform();
+    input.outputTransformGeneration = bundle.OutputTransformGeneration();
+    input.realizationGeneration = bundle.RealizationGeneration();
+    input.videoExpected = true;
+    input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+    input.videoFrame = MakeCanonicalVideoFrame(bundle, source);
+    ASSERT_TRUE(input.videoFrame->IsValid());
+    ASSERT_EQ(input.videoFrame->workTicket, std::optional{ticket});
+    ASSERT_TRUE(bundle.SetPresentedVideoFrame(true, input.videoFrame));
+    state.autoComplete = false;
+    const auto drawsBefore = state.pqOutputDrawCalls;
+    const auto submissionsBefore = state.submissions.size();
+    const bool admitted = bundle.ProgressOwnerVideoComposition(ticket);
+    if (bad)
+    {
+      const auto rejectedSubmissions = state.submissions.size();
+      EXPECT_GT(rejectedSubmissions, submissionsBefore);
+      ASSERT_EQ(pq->LastPendingExecutorStatus(), std::optional{
+          unknownEnvelope ? VulkanPqOutputExecutorStatus::UNKNOWN_INPUT_ENVELOPE
+                          : VulkanPqOutputExecutorStatus::INPUT_OUT_OF_SIGNAL_DOMAIN});
+      EXPECT_EQ(state.pqOutputDrawCalls, drawsBefore);
+      ASSERT_TRUE(pq->Publication().Current());
+      EXPECT_EQ(pq->Publication().Current()->publicationGeneration, firstGeneration);
+      EXPECT_EQ(pq->Publication().Current()->videoSourceIdentity, std::optional{first});
+      // Keep baseline-red teardown safe: complete and drain the exact issued producer.
+      if (!admitted || coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::PENDING)
+      {
+        ADD_FAILURE() << "REJECTED_PQ_PRODUCER_MUST_RETIRE";
+        state.completedValue = state.lastTimelineSignalValue;
+        static_cast<void>(coordinator->ReconcileRevokedCandidate(0));
+        state.autoComplete = true;
+        auto prior = pq->Publication().Take();
+        if (prior)
+          static_cast<void>(prior->lease.RetireComplete());
+        return;
+      }
+      ASSERT_TRUE(coordinator->HasPendingCompositionTargetForDiagnostics());
+      const auto producer = coordinator->ObservePendingFrameExecutionCompletion();
+      ASSERT_TRUE(producer);
+      const auto target = coordinator->PendingCompositionTargetIdentityForDiagnostics();
+      ASSERT_TRUE(target);
+      EXPECT_FALSE(coordinator->HasAcceptedVideoCompositionSource(source));
+      EXPECT_FALSE(coordinator->OwnsSubmittedVideoPqOutput());
+      EXPECT_EQ(bundle.CompositionGraph()->Targets().DependentReadCount(*target),
+                std::optional<uint8_t>{0});
+      EXPECT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      EXPECT_TRUE(coordinator->HasPendingCompositionTargetForDiagnostics());
+      EXPECT_FALSE(bundle.ReconcileCompletedFrameExecution(*producer));
+      EXPECT_EQ(state.submissions.size(), rejectedSubmissions);
+      state.completedValue = producer->timelineValue;
+      ASSERT_EQ(bundle.ReconcileCompletedFrameExecution(*producer),
+                VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+      EXPECT_FALSE(coordinator->HasPendingCompositionTargetForDiagnostics());
+      EXPECT_EQ(bundle.CompositionGraph()->Executor().State(),
+                VulkanCompositionFrameStatus::SUCCESS);
+      EXPECT_FALSE(coordinator->HasAcceptedVideoCompositionSource(source));
+      EXPECT_FALSE(coordinator->HasUnconsumedAcceptedVideoInput(input));
+      EXPECT_FALSE(coordinator->HasCurrentVideoGuiComposition(input));
+      EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket));
+      EXPECT_EQ(state.submissions.size(), rejectedSubmissions);
+      state.autoComplete = true;
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+      const auto afterGui = state.submissions.size();
+      EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(ticket));
+      EXPECT_EQ(coordinator->Advance(input), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+      EXPECT_EQ(state.submissions.size(), afterGui);
+      ASSERT_TRUE(pq->Publication().Current());
+      EXPECT_EQ(pq->Publication().Current()->publicationGeneration, firstGeneration);
+      continue;
+    }
+
+    ASSERT_TRUE(admitted);
+    ASSERT_TRUE(coordinator->OwnsSubmittedVideoPqOutput());
+    const auto producer = coordinator->ObservePendingFrameExecutionCompletion();
+    ASSERT_TRUE(producer);
+    const auto output = pq->Executor().CompletionToken();
+    ASSERT_TRUE(output.IsValid());
+    ASSERT_LT(producer->timelineValue, output.timelineValue);
+    state.completedValue = producer->timelineValue;
+    ASSERT_EQ(bundle.ReconcileCompletedFrameExecution(*producer),
+              VulkanRuntimeFrameCoordinatorStatus::PENDING);
+    state.completedValue = output.timelineValue;
+    const auto terminal = bundle.ReconcileCompletedFrameExecution(output);
+    if (source == first)
+    {
+      ASSERT_EQ(terminal, VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+      ASSERT_TRUE(pq->Publication().Current());
+      firstGeneration = pq->Publication().Current()->publicationGeneration;
+    }
+    else
+    {
+      ASSERT_EQ(terminal, VulkanRuntimeFrameCoordinatorStatus::PENDING);
+      ASSERT_TRUE(pq->Publication().Current());
+      EXPECT_EQ(pq->Publication().Current()->publicationGeneration, firstGeneration);
+      auto prior = pq->Publication().Take();
+      ASSERT_TRUE(prior);
+      ASSERT_EQ(prior->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+      ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+    }
+    ASSERT_TRUE(pq->Publication().Current());
+    EXPECT_EQ(pq->Publication().Current()->videoSourceIdentity, std::optional{source});
+    EXPECT_EQ(pq->Publication().Current()->workTicket, std::optional{ticket});
+    EXPECT_EQ(pq->Publication().Current()->completion, output);
+    state.autoComplete = true;
+  }
+  auto last = pq->Publication().Take();
+  ASSERT_TRUE(last);
+  ASSERT_EQ(last->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  result.bundle.reset();
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, UnknownPqEnvelopeRetiresExactProducerAndAdmitsSuccessor)
+{
+  QualifyActivePqRejectedProducerRetirement(true);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, OutOfDomainPqEnvelopeRetiresExactProducerAndAdmitsSuccessor)
+{
+  QualifyActivePqRejectedProducerRetirement(false);
+}
+
 // G3: a GUI mutation against the same CURRENT HDR picture must enter the real
 // ACTIVE runtime's VIDEO_GUI -> PQ output path without inventing a decoded frame
 // or bypassing source/ticket checks. This fixture consumes the completed PQ

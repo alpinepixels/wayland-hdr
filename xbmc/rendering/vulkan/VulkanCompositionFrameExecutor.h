@@ -285,6 +285,16 @@ public:
   {
     return m_outputLease ? std::optional{m_outputIdentity} : std::nullopt;
   }
+  //! Read-only proof of an exact issued producer whose target lease was transferred.
+  //! OutputTargetIdentity() deliberately describes only a still-owned lease.
+  [[nodiscard]] bool OwnsTransferredOutput(const VulkanCompositionTargetIdentity& identity,
+                                           const VulkanCompletionToken& token) const noexcept
+  {
+    return m_outputTransferred && identity == m_outputIdentity && token.IsValid() &&
+           token == m_token &&
+           (m_state == VulkanCompositionFrameStatus::PENDING ||
+            m_state == VulkanCompositionFrameStatus::COMPLETE);
+  }
   [[nodiscard]] uint64_t GuiGeneration() const noexcept { return m_guiIdentity.slotGeneration; }
   [[nodiscard]] uint32_t CompositionRecordCount() const noexcept { return m_recordCount; }
   [[nodiscard]] uint32_t SubmissionCount() const noexcept { return m_submissionCount; }
