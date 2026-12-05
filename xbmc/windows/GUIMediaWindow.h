@@ -64,6 +64,11 @@ public:
   // custom methods
   virtual bool CanFilterAdvanced() { return m_canFilterAdvanced; }
   virtual bool IsFiltered();
+  bool OwnsAdvancedFilterEdit(const std::shared_ptr<CGUIListItem>& token) const
+  {
+    return token && token == m_advancedFilterEditToken &&
+           m_advancedFilterEditGeneration == m_directoryRequestGeneration && IsActive();
+  }
   virtual bool IsSameStartFolder(const std::string &dir);
 
   virtual std::string GetRootPath() { return ""; }

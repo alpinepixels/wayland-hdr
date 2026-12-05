@@ -649,8 +649,7 @@ bool CGUIMediaWindow::OnMessage(CGUIMessage& message)
     CancelDirectoryPreparation();
     break;
   case GUI_MSG_MEDIA_WINDOW_ADVANCED_FILTER_EDIT:
-    if (message.GetItem() && message.GetItem() == m_advancedFilterEditToken &&
-        m_advancedFilterEditGeneration == m_directoryRequestGeneration && IsActive())
+    if (OwnsAdvancedFilterEdit(message.GetItem()))
       BeginAdvancedFilterPreparation(message.GetStringParam());
     return true;
   case GUI_MSG_MEDIA_WINDOW_ADVANCED_FILTER_READY:

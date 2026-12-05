@@ -14,7 +14,9 @@
 #include "settings/lib/SettingType.h"
 #include "utils/DatabaseUtils.h"
 
+#include <array>
 #include <atomic>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -83,6 +85,7 @@ protected:
   bool SetPath(const std::string &path);
   void UpdateControls();
   // Owner-only admission state; the worker accesses only its private request.
+  using IntegerRanges = std::map<Field, std::array<int, 3>>;
   struct FacetCountRequest
   {
     std::shared_ptr<CGUIListItem> token;
@@ -96,6 +99,10 @@ protected:
     int pickerControl{0};
     int focusControl{0};
     std::map<std::string, std::vector<std::string>> options;
+    // Range preparation is an initial-open transaction, not a live control update.
+    std::weak_ptr<CGUIWindow> filterOwner;
+    std::shared_ptr<CGUIListItem> editToken;
+    IntegerRanges ranges;
     std::atomic_bool cancelled{false};
   };
   class FacetCountPreparation
@@ -140,19 +147,35 @@ protected:
   static bool AcceptFacetPickerOptions(Filter& filter,
                                        const FacetCountRequest& request,
                                        const std::string& settingId);
+  FacetCountPreparation m_rangePreparation;
+  IntegerRanges m_preparedRanges;
+  void PrepareInitialRanges();
+  void StartRangePreparation();
+  void CompleteRangePreparation(const CGUIMessage& message);
+  void OpenPreparedRanges(const FacetCountRequest& request);
+  bool IsCurrentRangeOpen(const FacetCountRequest& request) const;
+  static bool IsDynamicRange(Field field);
+  using RangeQuery = std::function<bool(const std::string&, const std::string&, int&, int&,
+                                        const CDatabase::Filter&)>;
+  static bool ResolveIntegerRange(const std::string& mediaType, Field field,
+                                  int& min, int& interval, int& max, const RangeQuery& query);
+  static bool ReadPreparedIntegerRange(const std::string& mediaType, Field field,
+                                       const IntegerRanges& ranges, int& min, int& interval,
+                                       int& max);
   void TriggerFilter() const;
   void Reset(bool filtersOnly = false);
 
   int GetItems(const Filter &filter, std::vector<std::string> &items, bool countOnly = false);
   virtual bool QueryFacetItems(const Filter& filter, CFileItemList& items, bool countOnly);
   void GetFacetOptions(Filter& filter, std::vector<std::string>& items);
-  bool GetRange(const Filter& filter, int& min, int& interval, int& max);
   bool GetRange(const Filter& filter, float& min, float& interval, float& max);
-  virtual bool GetMinMax(const std::string& table,
-                         const std::string& field,
-                         int& min,
-                         int& max,
-                         const CDatabase::Filter& filter = CDatabase::Filter());
+  static bool QueryRangeSnapshot(const std::string& path,
+                                 const std::string& mediaType,
+                                 const std::string& table,
+                                 const std::string& field,
+                                 int& min,
+                                 int& max,
+                                 const CDatabase::Filter& filter);
 
   KODI::PLAYLIST::CSmartPlaylistRule* AddRule(
       Field field,

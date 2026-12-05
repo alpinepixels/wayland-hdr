@@ -10276,21 +10276,27 @@ class RangeQueryDialog : public CGUIDialogMediaFilter
 {
 public:
   using CGUIDialogMediaFilter::GetRange;
+  using CGUIDialogMediaFilter::ReadPreparedIntegerRange;
+  using CGUIDialogMediaFilter::IntegerRanges;
+  using CGUIDialogMediaFilter::IsDynamicRange;
+  bool GetRange(const Filter& filter, int& min, int& interval, int& max)
+  {
+    return ResolveIntegerRange(m_mediaType, filter.field, min, interval, max,
+      [this](const std::string&, const std::string&, int& low, int& high,
+             const CDatabase::Filter&)
+      {
+        ++queries;
+        low = lower;
+        high = upper;
+        return success;
+      });
+  }
   void SetMediaType(const std::string& type) { m_mediaType = type; }
   bool success{true};
   int lower{1};
   int upper{12};
   int queries{0};
 
-protected:
-  bool GetMinMax(const std::string&, const std::string&, int& min, int& max,
-                 const CDatabase::Filter&) override
-  {
-    ++queries;
-    min = lower;
-    max = upper;
-    return success;
-  }
 };
 } // namespace
 
@@ -10649,4 +10655,99 @@ TEST(TestGUIMediaWindow, FacetPickerPreparationRetirementPreservesNewDialogReque
   EXPECT_FALSE(state.Complete(oldRequest->token));
   ASSERT_EQ(newRequest, state.Start());
   EXPECT_EQ(newRequest, state.Complete(newRequest->token));
+}
+
+TEST(TestGUIMediaWindow, RangePreparationMissingResultCannotFabricateBounds)
+{
+  int low = 11, step = 12, high = 13;
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::TIME, {},
+                                                          low, step, high));
+  EXPECT_EQ(11, low);
+  EXPECT_EQ(12, step);
+  EXPECT_EQ(13, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationReadsOnlyAcceptedField)
+{
+  const RangeQueryDialog::IntegerRanges ranges{{Field::TIME, {10, 10, 100}}};
+  int low = 0, step = 0, high = 0;
+  ASSERT_TRUE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::TIME, ranges,
+                                                         low, step, high));
+  EXPECT_EQ(10, low);
+  EXPECT_EQ(10, step);
+  EXPECT_EQ(100, high);
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::PLAYCOUNT, ranges,
+                                                          low, step, high));
+  EXPECT_EQ(100, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationRejectsInvalidPreparedBounds)
+{
+  const RangeQueryDialog::IntegerRanges ranges{{Field::TIME, {100, 10, 10}},
+                                               {Field::YEAR, {1980, 0, 2026}}};
+  int low = 11, step = 12, high = 13;
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::TIME, ranges,
+                                                          low, step, high));
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::YEAR, ranges,
+                                                          low, step, high));
+  EXPECT_EQ(11, low);
+  EXPECT_EQ(12, step);
+  EXPECT_EQ(13, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationStaticRatingNeedsNoPreparedResult)
+{
+  int low = 0, step = 0, high = 0;
+  EXPECT_FALSE(RangeQueryDialog::IsDynamicRange(Field::USER_RATING));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::YEAR));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::AIR_DATE));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::TIME));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::PLAYCOUNT));
+  ASSERT_TRUE(RangeQueryDialog::ReadPreparedIntegerRange("movies", Field::USER_RATING, {},
+                                                         low, step, high));
+  EXPECT_EQ(0, low);
+  EXPECT_EQ(1, step);
+  EXPECT_EQ(10, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationSuccessfulEmptyIsNotFailure)
+{
+  const RangeQueryDialog::IntegerRanges ranges{{Field::YEAR, {0, 1, 0}}};
+  int low = 11, step = 12, high = 13;
+  ASSERT_TRUE(RangeQueryDialog::ReadPreparedIntegerRange("movies", Field::YEAR, ranges,
+                                                         low, step, high));
+  EXPECT_EQ(0, low);
+  EXPECT_EQ(1, step);
+  EXPECT_EQ(0, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationSupersededOpenCannotPublish)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto old = FacetCountPreparationDialog::Request("old");
+  auto latest = FacetCountPreparationDialog::Request("latest");
+  state.Submit(old);
+  ASSERT_EQ(old, state.Start());
+  state.Submit(latest);
+  EXPECT_TRUE(old->cancelled.load());
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(old->token));
+  EXPECT_EQ(latest, state.Start());
+  EXPECT_EQ(latest, state.Complete(latest->token));
+}
+
+TEST(TestGUIMediaWindow, RangePreparationRevocationRetainsWorkerSlotUntilCompletion)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto old = FacetCountPreparationDialog::Request("old");
+  auto latest = FacetCountPreparationDialog::Request("new");
+  state.Submit(old);
+  ASSERT_EQ(old, state.Start());
+  state.Invalidate();
+  state.Submit(latest);
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(latest->token));
+  EXPECT_FALSE(state.Complete(old->token));
+  EXPECT_EQ(latest, state.Start());
+  EXPECT_EQ(latest, state.Complete(latest->token));
 }

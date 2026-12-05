@@ -170,3 +170,6 @@ constexpr const int GUI_MSG_MEDIA_FILTER_FACET_COUNTS_READY = GUI_MSG_USER + 56;
 
 // Private completion of an explicit media-filter option picker request.
 constexpr const int GUI_MSG_MEDIA_FILTER_FACET_PICKER_READY = GUI_MSG_USER + 57;
+
+// Initial media-filter range preparation completion, before opening the dialog.
+constexpr const int GUI_MSG_MEDIA_FILTER_RANGES_READY = GUI_MSG_USER + 58;

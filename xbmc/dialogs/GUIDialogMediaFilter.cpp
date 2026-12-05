@@ -34,6 +34,7 @@
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
 #include "video/VideoDbUrl.h"
+#include "windows/GUIMediaWindow.h"
 
 #include <algorithm>
 #include <limits>
@@ -193,6 +194,10 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
       return handled;
     }
 
+    case GUI_MSG_MEDIA_FILTER_RANGES_READY:
+      CompleteRangePreparation(message);
+      return true;
+
     case GUI_MSG_MEDIA_FILTER_FACET_PICKER_READY:
       CompleteFacetPickerPreparation(message);
       return true;
@@ -221,7 +226,7 @@ void CGUIDialogMediaFilter::ShowAndEditMediaFilter(
     std::shared_ptr<CGUIListItem> token)
 {
   CGUIDialogMediaFilter *dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogMediaFilter>(WINDOW_DIALOG_MEDIA_FILTER);
-  if (dialog == NULL)
+  if (dialog == NULL || dialog->IsDialogRunning() || dialog->IsWindowClosing())
     return;
 
   // Serialize the rule graph rather than sharing mutable rule pointers with
@@ -232,6 +237,7 @@ void CGUIDialogMediaFilter::ShowAndEditMediaFilter(
     return;
   // initialize and show the dialog
   dialog->Initialize();
+  dialog->Reset();
   dialog->m_filter = std::move(draft);
   dialog->m_filterOwnerId = ownerId;
   dialog->m_filterEditToken = token;
@@ -243,7 +249,118 @@ void CGUIDialogMediaFilter::ShowAndEditMediaFilter(
     return;
   }
 
-  dialog->Open();
+  dialog->PrepareInitialRanges();
+}
+
+void CGUIDialogMediaFilter::PrepareInitialRanges()
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto request = std::make_shared<FacetCountRequest>();
+  request->window = manager.GetWindowShared(GetID());
+  request->filterOwner = manager.GetWindowShared(m_filterOwnerId);
+  request->token = std::make_shared<CFileItem>();
+  request->editToken = m_filterEditToken;
+  request->path = m_dbUrl->ToString();
+  request->mediaType = m_mediaType;
+  if (!m_filter->SaveAsJson(request->draft))
+    return;
+  for (const auto& filter : filterList)
+  {
+    if (filter.mediaType == m_mediaType && filter.controlType == "range" &&
+        filter.settingType == SettingType::Integer && IsDynamicRange(filter.field))
+      request->fields.emplace(std::to_string(static_cast<int>(filter.field)), filter.field);
+  }
+  if (!IsCurrentRangeOpen(*request))
+    return;
+  if (request->fields.empty())
+  {
+    OpenPreparedRanges(*request);
+    return;
+  }
+  m_rangePreparation.Submit(std::move(request));
+  StartRangePreparation();
+}
+
+bool CGUIDialogMediaFilter::IsCurrentRangeOpen(const FacetCountRequest& request) const
+{
+  if (request.cancelled.load() || g_application.IsStopping() || IsDialogRunning() ||
+      IsWindowClosing() || !m_filter || !m_dbUrl || !request.editToken ||
+      m_filterEditToken != request.editToken || m_mediaType != request.mediaType ||
+      m_dbUrl->ToString() != request.path)
+    return false;
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto window = request.window.lock();
+  auto owner = std::dynamic_pointer_cast<CGUIMediaWindow>(request.filterOwner.lock());
+  std::string draft;
+  return window.get() == this && manager.IsWindowRegistered(window) && owner &&
+         manager.IsWindowRegistered(owner) && owner->GetID() == m_filterOwnerId &&
+         manager.GetActiveWindow() == m_filterOwnerId &&
+         manager.GetActiveWindowOrDialog() == (m_filterOwnerId & WINDOW_ID_MASK) &&
+         owner->OwnsAdvancedFilterEdit(request.editToken) &&
+         m_filter->SaveAsJson(draft) && draft == request.draft;
+}
+
+void CGUIDialogMediaFilter::StartRangePreparation()
+{
+  auto request = m_rangePreparation.Start();
+  if (!request)
+    return;
+  if (!IsCurrentRangeOpen(*request))
+  {
+    m_rangePreparation.Complete(request->token);
+    return;
+  }
+  auto jobs = CServiceBroker::GetJobManager();
+  auto* manager = &CServiceBroker::GetGUI()->GetWindowManager();
+  const int id = GetID();
+  if (!jobs || !jobs->AddJob(new CLambdaJob([request, manager, id]
+      {
+        for (const auto& entry : request->fields)
+        {
+          if (request->cancelled.load())
+            break;
+          const auto field = entry.second;
+          try
+          {
+            std::array<int, 3> range{};
+            const auto query = [&request](const std::string& table, const std::string& column,
+                                         int& low, int& high, const CDatabase::Filter& filter)
+            {
+              return QueryRangeSnapshot(request->path, request->mediaType, table, column,
+                                        low, high, filter);
+            };
+            if (ResolveIntegerRange(request->mediaType, field, range[0], range[1], range[2], query))
+              request->ranges.emplace(field, range);
+          }
+          catch (...)
+          {
+            CLog::Log(LOGERROR, "Media filter range preparation failed");
+          }
+        }
+        CGUIMessage ready(GUI_MSG_MEDIA_FILTER_RANGES_READY, id, 0, 0, 0, request->token);
+        manager->SendThreadMessage(ready, id);
+      }), nullptr, CJob::PRIORITY_DEDICATED))
+  {
+    // No synchronous fallback: open with static controls and preserve rules for
+    // unavailable dynamic ranges, if the original open is still authoritative.
+    if (auto failed = m_rangePreparation.Complete(request->token))
+      OpenPreparedRanges(*failed);
+  }
+}
+
+void CGUIDialogMediaFilter::CompleteRangePreparation(const CGUIMessage& message)
+{
+  if (auto request = m_rangePreparation.Complete(message.GetItem()))
+    OpenPreparedRanges(*request);
+  StartRangePreparation();
+}
+
+void CGUIDialogMediaFilter::OpenPreparedRanges(const FacetCountRequest& request)
+{
+  if (!IsCurrentRangeOpen(request))
+    return;
+  m_preparedRanges = request.ranges;
+  Open();
 }
 
 void CGUIDialogMediaFilter::OnWindowLoaded()
@@ -539,7 +656,8 @@ void CGUIDialogMediaFilter::InitializeSettings()
         int min = 0;
         int interval = 0;
         int max = 0;
-        if (!GetRange(filter, min, interval, max))
+        if (!ReadPreparedIntegerRange(m_mediaType, filter.field, m_preparedRanges,
+                                      min, interval, max))
         {
           CLog::Log(LOGWARNING, "Media filter range unavailable for field {}",
                     static_cast<int>(filter.field));
@@ -1003,6 +1121,8 @@ void CGUIDialogMediaFilter::Reset(bool filtersOnly /* = false */)
   m_facetPicker.Invalidate();
   if (!filtersOnly)
   {
+    m_rangePreparation.Invalidate();
+    m_preparedRanges.clear();
     delete m_dbUrl;
     m_dbUrl = NULL;
   }
@@ -1214,31 +1334,57 @@ void CGUIDialogMediaFilter::GetStringListOptions(const SettingConstPtr& setting,
     list.emplace_back(item, item);
 }
 
-bool CGUIDialogMediaFilter::GetRange(const Filter& filter, int& min, int& interval, int& max)
+bool CGUIDialogMediaFilter::IsDynamicRange(Field field)
 {
+  return field == Field::YEAR || field == Field::AIR_DATE || field == Field::TIME ||
+         field == Field::PLAYCOUNT;
+}
+
+bool CGUIDialogMediaFilter::ReadPreparedIntegerRange(const std::string& mediaType,
+                                                      Field field,
+                                                      const IntegerRanges& ranges,
+                                                      int& min, int& interval, int& max)
+{
+  if (!IsDynamicRange(field))
+    return ResolveIntegerRange(mediaType, field, min, interval, max, {});
+  const auto it = ranges.find(field);
+  if (it == ranges.end() || it->second[0] > it->second[2] || it->second[1] <= 0)
+    return false;
+  min = it->second[0];
+  interval = it->second[1];
+  max = it->second[2];
+  return true;
+}
+
+bool CGUIDialogMediaFilter::ResolveIntegerRange(const std::string& mediaType, Field field,
+                                                 int& min, int& interval, int& max,
+                                                 const RangeQuery& query)
+{
+  if (IsDynamicRange(field) && !query)
+    return false;
   int lower = 0;
   int upper = 0;
   int step = 1;
   bool success = false;
-  if (filter.field == Field::USER_RATING &&
-      (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "episodes" ||
-       m_mediaType == "musicvideos" || m_mediaType == "albums" || m_mediaType == "songs"))
+  if (field == Field::USER_RATING &&
+      (mediaType == "movies" || mediaType == "tvshows" || mediaType == "episodes" ||
+       mediaType == "musicvideos" || mediaType == "albums" || mediaType == "songs"))
   {
     upper = 10;
     success = true;
   }
-  else if (filter.field == Field::YEAR)
+  else if (field == Field::YEAR)
   {
-    if (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "musicvideos")
+    if (mediaType == "movies" || mediaType == "tvshows" || mediaType == "musicvideos")
     {
       std::string table;
       std::string year;
-      if (m_mediaType == "movies")
+      if (mediaType == "movies")
       {
         table = "movie_view";
         year = DatabaseUtils::GetField(Field::YEAR, MediaTypeMovie, DatabaseQueryPart::WHERE);
       }
-      else if (m_mediaType == "tvshows")
+      else if (mediaType == "tvshows")
       {
         table = "tvshow_view";
         year = StringUtils::Format(
@@ -1253,35 +1399,35 @@ bool CGUIDialogMediaFilter::GetRange(const Filter& filter, int& min, int& interv
 
       CDatabase::Filter minMaxFilter;
       minMaxFilter.where = year + " > 0";
-      success = GetMinMax(table, year, lower, upper, minMaxFilter);
+      success = query(table, year, lower, upper, minMaxFilter);
     }
-    else if (m_mediaType == "albums" || m_mediaType == "songs")
+    else if (mediaType == "albums" || mediaType == "songs")
     {
-      const std::string table = m_mediaType == "albums" ? "albumview" : "songview";
+      const std::string table = mediaType == "albums" ? "albumview" : "songview";
       CDatabase::Filter minMaxFilter;
-      minMaxFilter.where = DatabaseUtils::GetField(Field::YEAR, CMediaTypes::FromString(m_mediaType),
+      minMaxFilter.where = DatabaseUtils::GetField(Field::YEAR, CMediaTypes::FromString(mediaType),
                                                   DatabaseQueryPart::WHERE) + " > 0";
-      success = GetMinMax(table,
-                          DatabaseUtils::GetField(Field::YEAR, CMediaTypes::FromString(m_mediaType),
+      success = query(table,
+                          DatabaseUtils::GetField(Field::YEAR, CMediaTypes::FromString(mediaType),
                                                   DatabaseQueryPart::SELECT),
                           lower, upper, minMaxFilter);
     }
   }
-  else if (filter.field == Field::AIR_DATE && m_mediaType == "episodes")
+  else if (field == Field::AIR_DATE && mediaType == "episodes")
   {
     const std::string name = DatabaseUtils::GetField(
-        Field::AIR_DATE, CMediaTypes::FromString(m_mediaType), DatabaseQueryPart::SELECT);
-    const std::string field = StringUtils::Format("CAST(strftime(\"%%s\", {}) AS INTEGER)", name);
-    success = GetMinMax("episode_view", field, lower, upper);
+        Field::AIR_DATE, CMediaTypes::FromString(mediaType), DatabaseQueryPart::SELECT);
+    const std::string expression = StringUtils::Format("CAST(strftime(\"%%s\", {}) AS INTEGER)", name);
+    success = query("episode_view", expression, lower, upper, {});
     step = 60 * 60 * 24 * 7; // 1 week
   }
-  else if (filter.field == Field::TIME && m_mediaType == "songs")
+  else if (field == Field::TIME && mediaType == "songs")
   {
-    success = GetMinMax("songview", "iDuration", lower, upper);
+    success = query("songview", "iDuration", lower, upper, {});
     step = 10;
   }
-  else if (filter.field == Field::PLAYCOUNT && m_mediaType == "songs")
-    success = GetMinMax("songview", "iTimesPlayed", lower, upper);
+  else if (field == Field::PLAYCOUNT && mediaType == "songs")
+    success = query("songview", "iTimesPlayed", lower, upper, {});
 
   if (!success || lower > upper)
     return false;
@@ -1304,19 +1450,21 @@ bool CGUIDialogMediaFilter::GetRange(const Filter& filter, float& min, float& in
   return true;
 }
 
-bool CGUIDialogMediaFilter::GetMinMax(const std::string& table,
+bool CGUIDialogMediaFilter::QueryRangeSnapshot(const std::string& path,
+                                     const std::string& mediaType,
+                                     const std::string& table,
                                      const std::string& field,
                                      int& min,
                                      int& max,
                                      const CDatabase::Filter& filter)
 {
-  if (!m_dbUrl || table.empty() || field.empty())
+  if (path.empty() || table.empty() || field.empty())
     return false;
 
   std::unique_ptr<CDatabase> db;
   std::unique_ptr<CDbUrl> dbUrl;
-  if (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "episodes" ||
-      m_mediaType == "musicvideos")
+  if (mediaType == "movies" || mediaType == "tvshows" || mediaType == "episodes" ||
+      mediaType == "musicvideos")
   {
     auto videoDb = std::make_unique<CVideoDatabase>();
     if (!videoDb->Open())
@@ -1324,7 +1472,7 @@ bool CGUIDialogMediaFilter::GetMinMax(const std::string& table,
     db = std::move(videoDb);
     dbUrl = std::make_unique<CVideoDbUrl>();
   }
-  else if (m_mediaType == "artists" || m_mediaType == "albums" || m_mediaType == "songs")
+  else if (mediaType == "artists" || mediaType == "albums" || mediaType == "songs")
   {
     auto musicDb = std::make_unique<CMusicDatabase>();
     if (!musicDb->Open())
@@ -1338,7 +1486,7 @@ bool CGUIDialogMediaFilter::GetMinMax(const std::string& table,
 
   CDatabase::Filter extFilter = filter;
   std::string suffix;
-  if (!db->BuildSQL(m_dbUrl->ToString(), "", extFilter, suffix, *dbUrl))
+  if (!db->BuildSQL(path, "", extFilter, suffix, *dbUrl))
     return false;
 
   return db->GetIntegerRange(table, db->PrepareSQL(field), suffix, min, max);
