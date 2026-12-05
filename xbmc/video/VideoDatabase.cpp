@@ -71,6 +71,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cstdint>
 #include <cmath>
 #include <limits>
@@ -6377,71 +6378,137 @@ std::vector<std::string> CVideoDatabase::GetAvailableArtTypesForItem(int mediaId
 bool CVideoDatabase::GetStackTimes(const std::string& filePath,
                                    std::vector<std::chrono::milliseconds>& times)
 {
+  if (!m_pDB || !m_pDS)
+    return false;
+
   try
   {
-    // obtain the FileID (if it exists)
-    int idFile = GetFileId(filePath);
-    if (idFile < 0) return false;
-    if (nullptr == m_pDB)
+    const int idFile = GetFileId(filePath);
+    if (idFile < 0)
       return false;
-    if (nullptr == m_pDS)
-      return false;
-    // ok, now obtain the settings for this file
-    std::string strSQL=PrepareSQL("select times from stacktimes where idFile=%i\n", idFile);
-    m_pDS->query( strSQL );
-    if (m_pDS->num_rows() > 0)
-    { // get the video settings info
-      std::chrono::milliseconds timeTotal{0ms};
-      std::vector<std::string> timeString = StringUtils::Split(m_pDS->fv("times").get_asString(), ",");
-      times.clear();
-      for (const auto &i : timeString)
-      {
-        const std::chrono::milliseconds partTime{static_cast<int64_t>(
-            std::stod(i) * 1000.0)}; // Convert from seconds to milliseconds keeping fractional part
-        times.emplace_back(partTime);
-        timeTotal += partTime;
-      }
+    if (!m_pDS->query(PrepareSQL("SELECT times FROM stacktimes WHERE idFile=%i", idFile)) ||
+        m_pDS->num_rows() != 1)
+    {
       m_pDS->close();
-      return (timeTotal > 0ms);
+      return false;
     }
+    const std::string encoded = m_pDS->fv(0).get_asString();
     m_pDS->close();
+
+    // A failed or partial acquisition must not replace the accepted timeline.
+    std::vector<std::chrono::milliseconds> parsed;
+    for (const auto& token : StringUtils::Split(encoded, ","))
+    {
+      // Legacy rows contain whole seconds; current rows contain three decimal digits.
+      // Decode the decimal representation exactly, independent of the process locale.
+      const auto dot = token.find('.');
+      const std::string_view whole = std::string_view(token).substr(0, dot);
+      uint64_t seconds{0};
+      const auto [end, error] = std::from_chars(whole.data(), whole.data() + whole.size(), seconds);
+      if (whole.empty() || error != std::errc{} || end != whole.data() + whole.size())
+        return false;
+      uint64_t fraction{0};
+      if (dot != std::string::npos)
+      {
+        const std::string_view digits = std::string_view(token).substr(dot + 1);
+        if (digits.empty() || digits.size() > 3)
+          return false;
+        const auto [fractionEnd, fractionError] =
+            std::from_chars(digits.data(), digits.data() + digits.size(), fraction);
+        if (fractionError != std::errc{} || fractionEnd != digits.data() + digits.size())
+          return false;
+        for (size_t i = digits.size(); i < 3; ++i)
+          fraction *= 10;
+      }
+      constexpr uint64_t MAX_TIME{std::numeric_limits<int64_t>::max()};
+      if (seconds > (MAX_TIME - fraction) / 1000)
+        return false;
+      const std::chrono::milliseconds part{static_cast<int64_t>(seconds * 1000 + fraction)};
+      if (part <= 0ms)
+        return false;
+      if (!parsed.empty() && part <= parsed.back())
+        return false;
+      parsed.emplace_back(part);
+    }
+    if (parsed.empty())
+      return false;
+    times = std::move(parsed);
+    return true;
   }
   catch (...)
   {
-    CLog::LogF(LOGERROR, "failed");
+    m_pDS->close();
+    CLog::LogF(LOGERROR, "Unable to acquire stack times");
   }
   return false;
 }
 
-/// \brief Sets the stack times for a particular video file
-void CVideoDatabase::SetStackTimes(const std::string& filePath,
+/// \brief Persist an entire cumulative timeline under independent write authority.
+bool CVideoDatabase::SetStackTimes(const std::string& filePath,
                                    const std::vector<std::chrono::milliseconds>& times)
 {
+  if (!m_pDB || !m_pDS || InTransaction() || filePath.empty() || times.empty())
+    return false;
+
+  std::string encoded;
+  std::chrono::milliseconds previous{0ms};
+  for (const auto time : times)
+  {
+    if (time <= previous)
+      return false;
+    previous = time;
+    if (!encoded.empty())
+      encoded += ',';
+    // Preserve integer milliseconds without rounding through a float.
+    encoded += StringUtils::Format("{}.{:03}", time.count() / 1000, time.count() % 1000);
+  }
+
+  const auto prepared = PreparePlaybackFile(filePath);
+  if (!prepared)
+    return false;
+  BeginTransaction();
+  if (!InTransaction())
+    return false;
+
+  const auto write = [&]() -> bool
+  {
+    const int idFile = AddFile(filePath, "", CDateTime(), 0, CDateTime(), &*prepared);
+    if (idFile <= 0)
+      return false;
+    if (!m_pDS->query(PrepareSQL("SELECT times FROM stacktimes WHERE idFile=%i", idFile)))
+    {
+      m_pDS->close();
+      return false;
+    }
+    const auto rows = m_pDS->num_rows();
+    const bool unchanged = rows == 1 && m_pDS->fv(0).get_asString() == encoded;
+    m_pDS->close();
+    if (rows > 1)
+      return false; // Do not silently choose between competing persisted timelines.
+    if (unchanged)
+      return true;
+    if (rows == 1)
+      m_pDS->exec(PrepareSQL("UPDATE stacktimes SET times='%s' WHERE idFile=%i",
+                            encoded.c_str(), idFile));
+    else
+      m_pDS->exec(PrepareSQL("INSERT INTO stacktimes (idFile,times) VALUES (%i,'%s')",
+                            idFile, encoded.c_str()));
+    return true;
+  };
+
   try
   {
-    if (nullptr == m_pDB)
-      return;
-    if (nullptr == m_pDS)
-      return;
-    int idFile = AddFile(filePath);
-    if (idFile < 0)
-      return;
-
-    // delete any existing items
-    m_pDS->exec( PrepareSQL("delete from stacktimes where idFile=%i", idFile) );
-
-    // add the items
-    std::string timeString;
-    for (auto time : times)
-      timeString += StringUtils::Format("{:.3f},", static_cast<float>(time.count()) / 1000.0f);
-    timeString.pop_back(); // remove trailing comma
-
-    m_pDS->exec( PrepareSQL("insert into stacktimes (idFile,times) values (%i,'%s')\n", idFile, timeString.c_str()) );
+    if (write() && CommitPlaybackStateTransaction())
+      return true;
   }
   catch (...)
   {
-    CLog::LogF(LOGERROR, "({}) failed", filePath);
+    m_pDS->close();
+    CLog::LogF(LOGERROR, "Unable to persist stack times");
   }
+  if (InTransaction())
+    RollbackTransaction();
+  return false;
 }
 
 void CVideoDatabase::RemoveContentForPath(const std::string& strPath,
@@ -12360,8 +12427,9 @@ void CVideoDatabase::ImportFromXML(const std::string &path)
             times.emplace_back(time);
           }
           // Playback indexes the parts by these times
-          if (!times.empty() && times.size() == paths.size())
-            SetStackTimes(info.m_strFileNameAndPath, times);
+          if (!times.empty() && times.size() == paths.size() &&
+              !SetStackTimes(info.m_strFileNameAndPath, times))
+            CLog::LogF(LOGERROR, "Unable to import stack times");
         }
         if (item.HasVideoVersions())
         {

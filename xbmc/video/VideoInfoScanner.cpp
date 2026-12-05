@@ -1230,10 +1230,8 @@ CVideoInfoScanner::~CVideoInfoScanner()
 
       // Record where each part ends, so that playback does not have to derive the durations again
       // (a resolved bluray:// playlist cannot be demuxed for its duration)
-      if (CVideoDatabase db; db.Open())
-        db.SetStackTimes(stackPath, times);
-      else
-        CLog::LogF(LOGERROR, "Unable to open the video database to store the stack times for {}",
+      if (CVideoDatabase db; !db.Open() || !db.SetStackTimes(stackPath, times))
+        CLog::LogF(LOGERROR, "Unable to persist the stack times for {}",
                    CURL::GetRedacted(stackPath));
     }
     else

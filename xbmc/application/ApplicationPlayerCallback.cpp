@@ -313,7 +313,8 @@ void UpdateStackAndItem(const CFileItem& file,
 
   if (stackHelper->WasPlayingDiscStack())
   {
-    stackHelper->UpdateDiscStackAndTimes(file);
+    if (!stackHelper->UpdateDiscStackAndTimes(file))
+      CLog::LogF(LOGERROR, "Unable to persist disc stack timeline");
 
     if (file.GetProperty("update_stream_details").asBoolean(false))
     {

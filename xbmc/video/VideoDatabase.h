@@ -555,7 +555,8 @@ public:
   bool EraseAllForFile(const std::string& fileNameAndPath);
 
   bool GetStackTimes(const std::string& filePath, std::vector<std::chrono::milliseconds>& times);
-  void SetStackTimes(const std::string& filePath,
+  // Returns true only after the independent transaction commits.
+  bool SetStackTimes(const std::string& filePath,
                      const std::vector<std::chrono::milliseconds>& times);
 
   void GetBookMarksForFile(const std::string& strFilenameAndPath, VECBOOKMARKS& bookmarks, CBookmark::EType type = CBookmark::STANDARD, bool bAppend=false, long partNumber=0);

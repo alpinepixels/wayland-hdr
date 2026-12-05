@@ -603,3 +603,149 @@ TEST_F(TestVideoDatabaseDownstreamSchema, PlaybackProgressRejectsExistingTransac
   m_database.RollbackTransaction();
   EXPECT_EQ(0, m_database.GetSingleValueInt("SELECT COUNT(*) FROM files"));
 }
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesRoundTripPreservesExactMilliseconds)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-timeline.mkv"};
+  using namespace std::chrono_literals;
+  const std::vector<std::chrono::milliseconds> expected{1001ms, 16777217ms, 16777219ms};
+  ASSERT_TRUE(m_database.SetStackTimes(path, expected));
+  std::vector<std::chrono::milliseconds> actual;
+  ASSERT_TRUE(m_database.GetStackTimes(path, actual));
+  EXPECT_EQ(expected, actual);
+  EXPECT_FALSE(m_database.preparedWhileWriting);
+  EXPECT_FALSE(m_database.InTransaction());
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesRejectsInvalidInputWithoutMutation)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-invalid.mkv"};
+  using namespace std::chrono_literals;
+  const std::vector<std::chrono::milliseconds> expected{1000ms, 2000ms};
+  ASSERT_TRUE(m_database.SetStackTimes(path, expected));
+  EXPECT_FALSE(m_database.SetStackTimes(path, {}));
+  EXPECT_FALSE(m_database.SetStackTimes(path, {0ms, 1000ms}));
+  EXPECT_FALSE(m_database.SetStackTimes(path, {-1ms}));
+  EXPECT_FALSE(m_database.SetStackTimes(path, {1000ms, 1000ms}));
+  EXPECT_FALSE(m_database.SetStackTimes(path, {2000ms, 1000ms}));
+  std::vector<std::chrono::milliseconds> actual;
+  ASSERT_TRUE(m_database.GetStackTimes(path, actual));
+  EXPECT_EQ(expected, actual);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesFailedUpdateRetainsPreviousTimeline)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-update.mkv"};
+  using namespace std::chrono_literals;
+  const std::vector<std::chrono::milliseconds> expected{1000ms, 2000ms};
+  ASSERT_TRUE(m_database.SetStackTimes(path, expected));
+  ASSERT_TRUE(m_database.ExecuteQuery("CREATE TRIGGER reject_stack_update BEFORE UPDATE ON stacktimes "
+                                     "BEGIN SELECT RAISE(ABORT, 'stack failure'); END"));
+  EXPECT_FALSE(m_database.SetStackTimes(path, {1000ms, 3000ms}));
+  EXPECT_FALSE(m_database.InTransaction());
+  std::vector<std::chrono::milliseconds> actual;
+  ASSERT_TRUE(m_database.GetStackTimes(path, actual));
+  EXPECT_EQ(expected, actual);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesFailedFirstWriteRollsBackFile)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-insert.mkv"};
+  using namespace std::chrono_literals;
+  ASSERT_TRUE(m_database.ExecuteQuery("CREATE TRIGGER reject_stack_insert BEFORE INSERT ON stacktimes "
+                                     "BEGIN SELECT RAISE(ABORT, 'stack failure'); END"));
+  EXPECT_FALSE(m_database.SetStackTimes(path, {1000ms}));
+  EXPECT_FALSE(m_database.InTransaction());
+  EXPECT_EQ(0, m_database.GetSingleValueInt("SELECT COUNT(*) FROM files"));
+  EXPECT_EQ(0, m_database.GetSingleValueInt("SELECT COUNT(*) FROM stacktimes"));
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesFailedCommitRetainsPreviousTimeline)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-commit.mkv"};
+  using namespace std::chrono_literals;
+  const std::vector<std::chrono::milliseconds> expected{1000ms, 2000ms};
+  ASSERT_TRUE(m_database.SetStackTimes(path, expected));
+  const auto denyCommit = [](void*, int action, const char* argument, const char*, const char*,
+                             const char*) {
+    return action == SQLITE_TRANSACTION && argument && std::string_view(argument) == "COMMIT"
+               ? SQLITE_DENY
+               : SQLITE_OK;
+  };
+  auto* handle = m_database.SqliteHandle();
+  ASSERT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, denyCommit, nullptr));
+  const bool persisted = m_database.SetStackTimes(path, {1000ms, 3000ms});
+  ASSERT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, nullptr, nullptr));
+  EXPECT_FALSE(persisted);
+  EXPECT_FALSE(m_database.InTransaction());
+  std::vector<std::chrono::milliseconds> actual;
+  ASSERT_TRUE(m_database.GetStackTimes(path, actual));
+  EXPECT_EQ(expected, actual);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesRejectsExistingTransaction)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-transaction.mkv"};
+  using namespace std::chrono_literals;
+  m_database.BeginTransaction();
+  ASSERT_TRUE(m_database.InTransaction());
+  EXPECT_FALSE(m_database.SetStackTimes(path, {1000ms}));
+  EXPECT_TRUE(m_database.InTransaction());
+  m_database.RollbackTransaction();
+  EXPECT_EQ(0, m_database.GetSingleValueInt("SELECT COUNT(*) FROM files"));
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesMalformedOrDuplicateReadPreservesOutput)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-read.mkv"};
+  using namespace std::chrono_literals;
+  ASSERT_TRUE(m_database.SetStackTimes(path, {1000ms, 2000ms}));
+  const std::vector<std::chrono::milliseconds> accepted{9000ms};
+  auto actual = accepted;
+  for (const std::string_view malformed : {"1.000,2junk", "1,0", "1,1", "1,nan", "1,-2",
+                                           "9223372036854775.808", "1.000,2.0000", ""})
+  {
+    ASSERT_TRUE(m_database.ExecuteQuery("UPDATE stacktimes SET times='" +
+                                        std::string(malformed) + "'"));
+    EXPECT_FALSE(m_database.GetStackTimes(path, actual)) << malformed;
+    EXPECT_EQ(accepted, actual);
+  }
+  ASSERT_TRUE(m_database.ExecuteQuery("UPDATE stacktimes SET times='1,2.5'"));
+  ASSERT_TRUE(m_database.GetStackTimes(path, actual));
+  EXPECT_EQ((std::vector<std::chrono::milliseconds>{1000ms, 2500ms}), actual);
+  // The production schema prevents duplicates. Verify that constraint before
+  // simulating a damaged or legacy schema in this isolated test database only.
+  EXPECT_FALSE(m_database.ExecuteQuery("INSERT INTO stacktimes SELECT idFile,times FROM stacktimes"));
+  ASSERT_EQ(1, m_database.GetSingleValueInt("SELECT COUNT(*) FROM stacktimes"));
+  ASSERT_TRUE(m_database.ExecuteQuery("DROP INDEX ix_stacktimes"));
+  ASSERT_TRUE(m_database.ExecuteQuery("INSERT INTO stacktimes SELECT idFile,times FROM stacktimes"));
+  EXPECT_FALSE(m_database.GetStackTimes(path, actual));
+  EXPECT_EQ((std::vector<std::chrono::milliseconds>{1000ms, 2500ms}), actual);
+  EXPECT_FALSE(m_database.SetStackTimes(path, {1000ms, 3000ms}));
+  EXPECT_EQ(2, m_database.GetSingleValueInt("SELECT COUNT(*) FROM stacktimes"));
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, StackTimesUnchangedAvoidsWrite)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/stack-unchanged.mkv"};
+  using namespace std::chrono_literals;
+  const std::vector<std::chrono::milliseconds> expected{1001ms, 2002ms};
+  ASSERT_TRUE(m_database.SetStackTimes(path, expected));
+  const auto datePreparations = m_database.datePreparations;
+  ASSERT_TRUE(m_database.ExecuteQuery("CREATE TRIGGER reject_stack_update BEFORE UPDATE ON stacktimes "
+                                     "BEGIN SELECT RAISE(ABORT, 'unnecessary update'); END"));
+  ASSERT_TRUE(m_database.ExecuteQuery("CREATE TRIGGER reject_stack_insert BEFORE INSERT ON stacktimes "
+                                     "BEGIN SELECT RAISE(ABORT, 'unnecessary insert'); END"));
+  ASSERT_TRUE(m_database.ExecuteQuery("CREATE TRIGGER reject_stack_delete BEFORE DELETE ON stacktimes "
+                                     "BEGIN SELECT RAISE(ABORT, 'unnecessary delete'); END"));
+  EXPECT_TRUE(m_database.SetStackTimes(path, expected));
+  EXPECT_EQ(datePreparations, m_database.datePreparations);
+}

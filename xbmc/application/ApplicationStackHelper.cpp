@@ -106,6 +106,15 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
   if (db.Open())
     haveTimes = db.GetStackTimes(item.GetDynPath(), times);
 
+  // Partial timelines are valid only for disc stacks with unresolved parts.
+  if (haveTimes && (times.size() > static_cast<size_t>(m_originalStackItems.Size()) ||
+                    (!IsPlayingDiscStack() &&
+                     times.size() != static_cast<size_t>(m_originalStackItems.Size()))))
+  {
+    times.clear();
+    haveTimes = false;
+  }
+
   // Times from database, otherwise derive below as
   // fallback for a stack scanned before they were recorded
   const bool timesFromDatabase{haveTimes};
@@ -140,8 +149,8 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
       totalTime += partTime;
       times.emplace_back(totalTime);
     }
-    if (db.IsOpen())
-      db.SetStackTimes(item.GetDynPath(), times);
+    if (db.IsOpen() && !db.SetStackTimes(item.GetDynPath(), times))
+      CLog::LogF(LOGERROR, "Unable to persist measured stack times");
     haveTimes = true;
   }
 
@@ -291,14 +300,15 @@ bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFil
 
     // Add this part's time to end of stacktimes
     times.emplace_back(totalTime);
-    db.SetStackTimes(newStackPath, times);
+    const bool persisted = db.SetStackTimes(newStackPath, times);
     db.Close();
 
-    // Update stack times (for bookmark and % played)
+    // Retain measured playback timing even on persistence failure; this is runtime
+    // information, not evidence that the database committed it.
     SetStackPartStartTime(playedFile, startPartTime);
     SetStackTotalTime(totalTime);
 
-    return true;
+    return persisted;
   }
 
   db.Close();
