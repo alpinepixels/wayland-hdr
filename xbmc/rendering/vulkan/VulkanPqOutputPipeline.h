@@ -24,15 +24,4 @@ struct VulkanPqOutputPushConstants
 };
 static_assert(sizeof(VulkanPqOutputPushConstants) == 44);
 
-struct VulkanPqOutputPipelineResult
-{
-  std::unique_ptr<VulkanGraphicsPipeline> pipeline;
-  VkDescriptorSetLayout descriptorLayout{};
-};
-
-[[nodiscard]] VulkanPqOutputPipelineResult CreateVulkanPqOutputPipeline(
-    const VulkanDevice& device,
-    VkFormat outputFormat,
-    const VulkanGraphicsPipelineNativeApi& api = {},
-    const VulkanDescriptorNativeApi& descriptorApi = {});
 } // namespace KODI::RENDERING::VULKAN

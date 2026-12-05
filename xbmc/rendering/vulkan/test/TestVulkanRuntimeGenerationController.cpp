@@ -665,6 +665,7 @@ public:
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandImageDescriptionPhysicalCompletionRecord>
       lastCandidateImageDescriptionCompletion;
   bool enableSwapchainMaintenance1ForBuild{};
+  bool preservePredecessorPresentFenceStatusForTest{};
   std::vector<std::unique_ptr<TEST::NativeGraphState>> states;
   struct RuntimeNativeGraphState
   {
@@ -775,6 +776,20 @@ public:
     builtTransitionCorrelations.push_back(candidateRecipe.outputTransitionCorrelation);
     states.emplace_back(std::make_unique<TEST::NativeGraphState>());
     auto& candidateState = *states.back();
+    if (preservePredecessorPresentFenceStatusForTest)
+    {
+      // The mock Vulkan entry points are process-global and the controller can advance more
+      // than one runtime during a single pass. Carry exact fence answers into the callback
+      // context that may be active while a retained predecessor is observed.
+      for (std::size_t prior = 0; prior + 1 < states.size(); ++prior)
+      {
+        candidateState.presentFences.insert(candidateState.presentFences.end(),
+                                            states[prior]->presentFences.begin(),
+                                            states[prior]->presentFences.end());
+        for (const auto& [fence, status] : states[prior]->presentFenceStatusByFence)
+          candidateState.presentFenceStatusByFence.emplace_back(fence, status);
+      }
+    }
     // Enable present-release fences only for tests that explicitly request the
     // exact WSI release contract before the device is constructed.
     candidateState.enableSwapchainMaintenance1 =
@@ -1124,6 +1139,12 @@ public:
                    presentation.active->identity == activePresentationOwnerIdentity
                ? activePresentationOwner
                : nullptr;
+  }
+
+  KODI::VIDEO::PresentationTargetCoordinatorSnapshot ObservePresentationTargets() const override
+  {
+    return presentationAuthority ? presentationAuthority->Snapshot()
+                                 : KODI::VIDEO::PresentationTargetCoordinatorSnapshot{};
   }
 
   bool ProgressRetiredRuntimeResources(VulkanRuntimeBundle& runtime) noexcept override
@@ -2215,9 +2236,13 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       << " signal=" << host.states.back()->lastTimelineSignalValue
       << " completed=" << host.states.back()->completedValue
       << " coordinator=" << static_cast<int>(candidate->FrameCoordinator()->State());
+  // Candidate execution readiness does not admit a source-less output transaction.
   EXPECT_FALSE(candidate->PqOutputGraph()->Targets().HasOutstandingOwnership());
-  EXPECT_EQ(candidate->PqOutputGraph()->Executor().State(),
-            VulkanPqOutputExecutorStatus::COMPLETE);
+  ASSERT_NE(candidate->PqOutputGraph()->FusedExecutor(), nullptr);
+  EXPECT_EQ(candidate->PqOutputGraph()->FusedExecutor()->State(),
+            VulkanFusedOutputExecutorStatus::IDLE);
+  EXPECT_FALSE(candidate->PqOutputGraph()->Publication().HasCurrent());
+  EXPECT_FALSE(candidate->HasCompletedPqOutputForPresentation());
 
   const auto staged = controller.StagedPreparationObservation();
   ASSERT_TRUE(staged);
@@ -2277,10 +2302,24 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
       candidate->OutputEnvironment()->guiReferenceWhiteNits;
   candidateFrame.outputTransform = candidate->OutputTransform();
   candidateFrame.outputTransformGeneration = candidate->OutputTransformGeneration();
-  candidateFrame.realizationGeneration = candidate->SwapchainGeneration();
+  // This candidate is execution-ready but deliberately held before WSI activation.
+  // Its output uses the reserved pre-presentation identity, not a physical swapchain.
+  ASSERT_EQ(candidate->SwapchainGeneration(), 0U);
+  ASSERT_EQ(candidate->RealizationGeneration(), 0U);
+  ASSERT_TRUE(candidate->HasQualifiedPrePresentationPqVideoOutput());
+  candidateFrame.realizationGeneration = candidate->OutputRealizationGenerationForExecution();
+  ASSERT_EQ(candidateFrame.realizationGeneration,
+            VulkanRuntimeBundle::PRE_PRESENTATION_OUTPUT_REALIZATION_GENERATION);
   candidateFrame.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  const bool guiDefinedBeforeAdvance = candidate->GuiGraph()->Frame().HasDefinedContent();
+  const bool guiPublishedBeforeAdvance =
+      candidate->GuiGraph()->Frame().ObserveCurrentContent().has_value();
   ASSERT_EQ(candidate->FrameCoordinator()->Advance(candidateFrame),
-            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+            VulkanRuntimeFrameCoordinatorStatus::PENDING)
+      << "guiDefinedBeforeAdvance=" << guiDefinedBeforeAdvance
+      << " guiPublishedBeforeAdvance=" << guiPublishedBeforeAdvance
+      << " guiState=" << static_cast<int>(candidate->GuiGraph()->Frame().State())
+      << " fusedFailure=" << candidate->FrameCoordinator()->LastFusedOutputFailureForDiagnostics();
   auto* const timeline = TEST::NativeGraphStateForDevice(candidate->Foundation()->Device().Get());
   ASSERT_NE(timeline, nullptr);
   for (unsigned pass = 0; pass < 8 &&
@@ -3178,8 +3217,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(representation.signal.primaries, KODI::VIDEO::OutputColorPrimaries::BT2020);
   EXPECT_EQ(successor->FoundationDomain().get(), predecessorFoundation);
   EXPECT_EQ(successor->WaylandTarget()->SurfaceDomain().get(), predecessorSurface);
-  EXPECT_NE(&successor->CompositionGraph()->Targets(),
-            &predecessor->CompositionGraph()->Targets());
+  EXPECT_NE(successor->CompositionGraph(), predecessor->CompositionGraph());
+  ASSERT_TRUE(successor->CompositionGraph()->ObserveLogicalPreparation());
+  ASSERT_TRUE(predecessor->CompositionGraph()->ObserveLogicalPreparation());
   EXPECT_NE(&successor->PqOutputGraph()->Targets(), &predecessor->OutputGraph()->Targets());
   ASSERT_EQ(host.states.size(), 2U);
   EXPECT_EQ(host.states.back()->pqOutputDrawCalls, 0U);
@@ -5724,6 +5764,359 @@ struct VulkanNativeGraphGenerationControllerPresentReleaseTest
   }
 };
 
+TEST(VulkanRetiringRuntimeWsiOwner,
+     OwnerObserverServicesExactReleaseForRetiringRuntimeAfterExecutionReplacement)
+{
+  using namespace KODI::VIDEO;
+  using KODI::RENDERING::VULKAN::TEST::NativeGraphState;
+  using KODI::RENDERING::VULKAN::TEST::ScopedNativeGraphStateBinding;
+  using WaylandTestAccess =
+      KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+
+  // Use the actual window-system owner callback and a normally progressed runtime controller.
+  // The fake host supplies deterministic Vulkan entry points, but every WSI ownership record
+  // below is created by Acquire -> accepted queue marker -> MarkSubmitted -> native Present.
+  NativeGraphRuntimeHost host;
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+  auto& authority = system.GetPresentationTargetAuthority();
+  host.presentationAuthority = &authority;
+  host.enableSwapchainMaintenance1ForBuild = true;
+  host.preservePredecessorPresentFenceStatusForTest = true;
+  ASSERT_TRUE(WaylandTestAccess::EstablishOwnerThread(system));
+
+  auto controller = std::make_unique<VulkanRuntimeGenerationController>(host);
+  host.controller = controller.get();
+  auto* const controllerRaw = controller.get();
+  ASSERT_TRUE(controller->SetRecipe(host.recipe));
+  ASSERT_EQ(controller->Progress(), VulkanRuntimeGenerationProgress::CURRENT);
+  ASSERT_TRUE(controller->IsActive());
+  auto* const runtime1 = controller->CurrentExecutionRuntime();
+  ASSERT_NE(runtime1, nullptr);
+  ASSERT_TRUE(host.IsNativeGraphStateBoundTo(*runtime1));
+  const auto target1 = TEST::PresentationIdentity({1}, {1});
+  ASSERT_EQ(runtime1->OutputPresentationTargetIdentity(), target1);
+  ASSERT_EQ(runtime1->OutputPresentationTargetGeneration(), 1U);
+
+  // Publish the first target through the shared authority, then prepare the exact drawable-2
+  // successor. The successor's identity is the same projection used by the native runtime builder.
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, target1}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  auto targets = authority.Snapshot();
+  ASSERT_TRUE(targets.preparing);
+  ASSERT_EQ(targets.preparing->identity, target1);
+  const auto target1Ticket = authority.PrepareActivation(
+      {targets.preparing->generation, target1, PresentationTargetReadiness::READY,
+       PresentationTargetReadiness::READY, PresentationTargetReadiness::READY},
+      std::nullopt);
+  ASSERT_TRUE(target1Ticket);
+  ASSERT_EQ(authority.CommitActivation(*target1Ticket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+
+  const auto target2 = TEST::PresentationIdentity({1}, {2});
+  ASSERT_EQ(authority.ReconcileCandidate(
+                {PresentationTargetCandidateAvailability::AVAILABLE, target2}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  targets = authority.Snapshot();
+  ASSERT_TRUE(targets.active);
+  ASSERT_TRUE(targets.preparing);
+  ASSERT_EQ(targets.active->identity, target1);
+  ASSERT_EQ(targets.preparing->identity, target2);
+  ASSERT_EQ(targets.preparing->generation.value, 2U);
+
+  // Queue two genuine present operations on the current physical owner. Both release fences
+  // start unsignalled so this exact native ownership can legally survive successor quiescence.
+  auto* const predecessorState = host.NativeGraphStateFor(*runtime1);
+  ASSERT_NE(predecessorState, nullptr);
+  const auto queuePresent = [](VulkanRuntimeBundle& runtime, NativeGraphState& state,
+                               VkResult releaseStatus)
+      -> std::optional<std::pair<VulkanWaylandAcquiredImage, VulkanWaylandPresentOperation>> {
+    ScopedNativeGraphStateBinding binding{state};
+    auto* const wayland = runtime.WaylandTarget();
+    auto* const foundation = runtime.Foundation();
+    if (!wayland || !foundation || !wayland->Target().IsReady() ||
+        !wayland->Target().Lifecycle() || !wayland->Target().Swapchain())
+      return std::nullopt;
+    auto& target = wayland->Target();
+    auto& lifecycle = *target.Lifecycle();
+    auto& swapchain = *target.Swapchain();
+    VulkanWaylandAcquiredImage acquired{};
+    if (lifecycle.Acquire(swapchain, 0, 0, acquired) != VulkanWaylandFrameStatus::SUCCESS)
+      return std::nullopt;
+    VulkanCompletionToken copy{};
+    if (foundation->Completion().IssueMarker(copy) != VulkanCompletionIssueStatus::SUCCESS)
+      return std::nullopt;
+    copy.presentationGeneration = swapchain.Generation();
+    if (lifecycle.MarkSubmitted(acquired, copy) != VulkanWaylandFrameStatus::SUCCESS)
+      return std::nullopt;
+    state.nextPresentFenceStatus = releaseStatus;
+    VulkanWaylandPresentOperation present{};
+    if (lifecycle.Present(swapchain, foundation->Device().QueueAuthority(),
+                          {foundation->Device().PresentFamily(), 0}, acquired, present) !=
+        VulkanWaylandFrameStatus::SUCCESS)
+      return std::nullopt;
+    state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+    if (lifecycle.CompleteSubmission(swapchain, acquired) != VulkanWaylandFrameStatus::SUCCESS)
+      return std::nullopt;
+    return std::pair{acquired, present};
+  };
+
+  ASSERT_TRUE(runtime1->Foundation()->Device().Capabilities().SwapchainPresentFenceEnabled());
+  const auto firstPresent = queuePresent(*runtime1, *predecessorState, VK_NOT_READY);
+  ASSERT_TRUE(firstPresent);
+  const auto unrelatedPresent = queuePresent(*runtime1, *predecessorState, VK_NOT_READY);
+  ASSERT_TRUE(unrelatedPresent);
+  const auto firstFence = predecessorState->presentFences.front().fence;
+  const auto unrelatedFence = predecessorState->presentFences.back().fence;
+  const auto queuedFenceStatus = [predecessorState](VkFence fence) -> std::optional<VkResult> {
+    const auto found = std::find_if(
+        predecessorState->presentFenceStatusByFence.rbegin(),
+        predecessorState->presentFenceStatusByFence.rend(),
+        [fence](const auto& entry) { return entry.first == fence; });
+    return found == predecessorState->presentFenceStatusByFence.rend()
+               ? std::nullopt
+               : std::optional<VkResult>{found->second};
+  };
+  ASSERT_EQ(queuedFenceStatus(firstFence), VK_NOT_READY);
+  ASSERT_EQ(queuedFenceStatus(unrelatedFence), VK_NOT_READY);
+  ASSERT_NE(firstPresent->second.identity, unrelatedPresent->second.identity);
+  ASSERT_TRUE(firstPresent->second.releaseFenceRequired);
+  ASSERT_TRUE(unrelatedPresent->second.releaseFenceRequired);
+  auto* const predecessorWayland = runtime1->WaylandTarget();
+  ASSERT_NE(predecessorWayland, nullptr);
+  auto& predecessorTarget = predecessorWayland->Target();
+  ASSERT_TRUE(predecessorTarget.Lifecycle()->HasOnlyKnownQueuedPresentReleases());
+  ASSERT_TRUE(predecessorTarget.Lifecycle()->HasOutstandingPresentationOwnership());
+  ASSERT_EQ(predecessorTarget.Lifecycle()->State(firstPresent->first.index),
+            VulkanWaylandImageState::PRESENT_QUEUED);
+  ASSERT_EQ(predecessorTarget.Lifecycle()->State(unrelatedPresent->first.index),
+            VulkanWaylandImageState::PRESENT_QUEUED);
+  EXPECT_EQ(predecessorTarget.Swapchain()->PollPresentRelease(firstPresent->second.identity),
+            VulkanWaylandPresentReleaseStatus::PENDING);
+  EXPECT_EQ(predecessorTarget.Swapchain()->PollPresentRelease(unrelatedPresent->second.identity),
+            VulkanWaylandPresentReleaseStatus::PENDING);
+  const auto predecessorOwner = runtime1->OwnerInstanceIdentity();
+  const auto predecessorRuntimeGeneration = runtime1->Generation();
+  const auto predecessorPtaGeneration = targets.active->generation;
+  const auto predecessorPtaIdentity = targets.active->identity;
+  ASSERT_EQ(predecessorPtaGeneration.value,
+            runtime1->OutputPresentationTargetGeneration())
+      << "PTA ACTIVE generation must be the exact predecessor runtime target generation";
+  ASSERT_EQ(predecessorPtaIdentity, runtime1->OutputPresentationTargetIdentity());
+  ASSERT_EQ(predecessorWayland->Target().Identity().presentationGeneration,
+            predecessorPtaGeneration.value);
+  ASSERT_EQ(predecessorWayland->Target().Identity().surface, predecessorPtaIdentity.surface);
+  ASSERT_EQ(predecessorWayland->Target().Identity().drawable, predecessorPtaIdentity.drawable);
+  host.activePresentationOwner = runtime1;
+  host.activePresentationOwnerGeneration = predecessorPtaGeneration.value;
+  host.activePresentationOwnerIdentity = predecessorPtaIdentity;
+
+  host.drawableGeneration = 2;
+  EXPECT_FALSE(controller->BeginRender());
+  ASSERT_EQ(runtime1->State(), VulkanRuntimeState::QUIESCENT);
+  const auto successorHandoff = runtime1->LocalQuiescenceCertificate();
+  ASSERT_TRUE(successorHandoff);
+  EXPECT_TRUE(successorHandoff->deferredNativePresentRelease)
+      << "runtime=" << predecessorOwner.value << ':' << predecessorRuntimeGeneration
+      << " target=" << predecessorPtaGeneration.value << '/' << predecessorPtaIdentity.drawable.value
+      << " nativeGeneration=" << predecessorWayland->Target().Identity().presentationGeneration
+      << " nativeDrawable=" << predecessorWayland->Target().Identity().drawable.value
+      << " swapchain=" << predecessorWayland->Target().Swapchain()->Generation()
+      << " presentationOwnership=" << successorHandoff->graphOwnership.presentation
+      << " runtimeIdentity=" << runtime1->OutputPresentationTargetGeneration() << '/'
+      << runtime1->OutputPresentationTargetIdentity().drawable.value;
+  EXPECT_TRUE(successorHandoff->IsCompleteForSuccessorHandoff())
+      << "deferredRelease=" << successorHandoff->deferredNativePresentRelease
+      << " certificateComplete=" << successorHandoff->IsComplete();
+  EXPECT_FALSE(successorHandoff->IsComplete())
+      << "queued WSI release remains ownership even though GPU work is complete";
+
+  bool runtime2Admitted = false;
+  for (unsigned int i = 0; i < 96 && !runtime2Admitted; ++i)
+  {
+    predecessorState->completedValue =
+        std::max(predecessorState->completedValue, predecessorState->lastTimelineSignalValue);
+    runtime2Admitted = controller->BeginRender();
+  }
+  ASSERT_TRUE(runtime2Admitted);
+  auto* const currentRuntime = controller->CurrentExecutionRuntime();
+  ASSERT_NE(currentRuntime, nullptr);
+  ASSERT_NE(currentRuntime, runtime1);
+  ASSERT_EQ(controller->AdmittedGeneration(), 2U);
+  ASSERT_TRUE(controller->IsActive());
+  ASSERT_TRUE(host.IsNativeGraphStateBoundTo(*currentRuntime));
+  auto* const currentState = host.NativeGraphStateFor(*currentRuntime);
+  ASSERT_NE(currentState, nullptr);
+  const auto currentContextFenceStatus = [currentState](VkFence fence) -> std::optional<VkResult> {
+    const auto found = std::find_if(
+        currentState->presentFenceStatusByFence.rbegin(),
+        currentState->presentFenceStatusByFence.rend(),
+        [fence](const auto& entry) { return entry.first == fence; });
+    return found == currentState->presentFenceStatusByFence.rend()
+               ? std::nullopt
+               : std::optional<VkResult>{found->second};
+  };
+  EXPECT_EQ(currentContextFenceStatus(firstFence), VK_NOT_READY);
+  for (const auto& [fence, status] : currentState->presentFenceStatusQueries)
+  {
+    if (fence == firstFence)
+    {
+      EXPECT_EQ(status, VK_NOT_READY) << "successor callback context queried exact predecessor fence";
+    }
+  }
+  for (const auto& [fence, status] : predecessorState->presentFenceStatusQueries)
+  {
+    if (fence == firstFence)
+    {
+      EXPECT_EQ(status, VK_NOT_READY) << "predecessor callback context queried exact fence";
+    }
+  }
+  EXPECT_EQ(runtime1->State(), VulkanRuntimeState::QUIESCENT);
+  EXPECT_TRUE(predecessorTarget.Lifecycle()->HasOutstandingPresentationOwnership());
+  EXPECT_TRUE(predecessorTarget.Lifecycle()->HasOwnerWsiObservationWork());
+  EXPECT_EQ(predecessorTarget.Lifecycle()->State(firstPresent->first.index),
+            VulkanWaylandImageState::PRESENT_QUEUED);
+  ASSERT_EQ(currentRuntime->OutputPresentationTargetIdentity(), target2);
+  ASSERT_EQ(currentRuntime->OutputPresentationTargetGeneration(),
+            targets.preparing->generation.value);
+
+  const auto target2Ticket = authority.PrepareActivation(
+      {targets.preparing->generation, target2, PresentationTargetReadiness::READY,
+       PresentationTargetReadiness::READY, PresentationTargetReadiness::READY},
+      targets.active->generation);
+  ASSERT_TRUE(target2Ticket);
+  ASSERT_EQ(authority.CommitActivation(*target2Ticket),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto promotedTargets = authority.Snapshot();
+  ASSERT_TRUE(promotedTargets.active);
+  ASSERT_TRUE(promotedTargets.retiring);
+  EXPECT_EQ(promotedTargets.active->identity, target2);
+  EXPECT_EQ(promotedTargets.retiring->identity, predecessorPtaIdentity);
+  EXPECT_EQ(promotedTargets.retiring->generation, predecessorPtaGeneration);
+  ASSERT_TRUE(WaylandTestAccess::
+                  AdoptRuntimeControllerForOwnerWsiTest(system, std::move(controller)));
+  ASSERT_EQ(WaylandTestAccess::ResolveCommittedPresentationOwner(
+                system, promotedTargets.retiring->generation,
+                promotedTargets.retiring->identity),
+            runtime1);
+  ASSERT_EQ(WaylandTestAccess::ResolveCommittedPresentationOwner(
+                system, promotedTargets.active->generation, promotedTargets.active->identity),
+            currentRuntime);
+  const auto executionAuthority =
+      TEST::VulkanRuntimeGenerationControllerTestAccess::ExecutionAuthority(*controllerRaw);
+  ASSERT_NE(executionAuthority, nullptr);
+  {
+    const auto execution = executionAuthority->AcquireActive();
+    ASSERT_TRUE(static_cast<bool>(execution));
+    ASSERT_EQ(execution.Runtime(), currentRuntime);
+  }
+  ASSERT_NE(predecessorOwner, currentRuntime->OwnerInstanceIdentity());
+  EXPECT_EQ(predecessorRuntimeGeneration, runtime1->Generation());
+
+  const auto oldAcquiresBefore = predecessorState->acquisitions;
+  const auto oldPresentsBefore = predecessorState->presents;
+  const auto oldReleasesBefore = predecessorState->releasedSwapchainImages;
+  const auto oldFenceResetsBefore = predecessorState->presentFenceResets;
+
+  // One different image's release becomes ready. The exact first release remains pending and
+  // must continue to own its image after the application-owner observer visits both records.
+  predecessorState->presentFenceStatusByFence.emplace_back(unrelatedFence, VK_SUCCESS);
+  {
+    ScopedNativeGraphStateBinding retiringOwnerBinding{*predecessorState};
+    WaylandTestAccess::ObserveOwnerWsiFenceReadinessForTesting(system);
+  }
+  EXPECT_TRUE(predecessorTarget.Lifecycle()->HasOwnerWsiObservationWork());
+  EXPECT_TRUE(predecessorTarget.Lifecycle()->HasOutstandingPresentationOwnership());
+  EXPECT_EQ(predecessorTarget.Lifecycle()->State(firstPresent->first.index),
+            VulkanWaylandImageState::PRESENT_QUEUED);
+  EXPECT_EQ(predecessorTarget.Lifecycle()->State(unrelatedPresent->first.index),
+            VulkanWaylandImageState::PRESENT_QUEUED)
+      << "the observer records readiness but does not recycle a queued native image";
+  EXPECT_EQ(predecessorTarget.Swapchain()->PollPresentRelease(unrelatedPresent->second.identity),
+            VulkanWaylandPresentReleaseStatus::RELEASED);
+  EXPECT_EQ(predecessorTarget.Swapchain()->PollPresentRelease(firstPresent->second.identity),
+            VulkanWaylandPresentReleaseStatus::PENDING);
+  const auto afterUnrelatedRelease = authority.Snapshot();
+  ASSERT_TRUE(afterUnrelatedRelease.retiring);
+  EXPECT_EQ(afterUnrelatedRelease.retiring->generation, predecessorPtaGeneration);
+  EXPECT_EQ(afterUnrelatedRelease.retiring->identity, predecessorPtaIdentity);
+  ASSERT_TRUE(afterUnrelatedRelease.active);
+  EXPECT_EQ(afterUnrelatedRelease.active->identity, target2);
+  EXPECT_EQ(predecessorState->acquisitions, oldAcquiresBefore);
+  EXPECT_EQ(predecessorState->presents, oldPresentsBefore);
+  EXPECT_EQ(predecessorState->releasedSwapchainImages, oldReleasesBefore);
+  EXPECT_EQ(predecessorState->presentFenceResets, oldFenceResetsBefore);
+  EXPECT_FALSE(controller);
+  EXPECT_EQ(system.RuntimeBundle(), currentRuntime);
+  {
+    const auto execution = executionAuthority->AcquireActive();
+    ASSERT_TRUE(static_cast<bool>(execution));
+    EXPECT_EQ(execution.Runtime(), currentRuntime);
+  }
+
+  // Now settle only the exact remaining fence. The owner observer clears its accepted-work
+  // record; the runtime's normal quiesce path then consumes that release without reacquiring or
+  // presenting on the retired drawable.
+  predecessorState->presentFenceStatusByFence.emplace_back(firstFence, VK_SUCCESS);
+  {
+    ScopedNativeGraphStateBinding retiringOwnerBinding{*predecessorState};
+    WaylandTestAccess::ObserveOwnerWsiFenceReadinessForTesting(system);
+    EXPECT_FALSE(predecessorTarget.Lifecycle()->HasOwnerWsiObservationWork());
+    EXPECT_TRUE(predecessorTarget.Lifecycle()->HasOutstandingPresentationOwnership());
+    EXPECT_TRUE(runtime1->ProgressQuiesce());
+  }
+  EXPECT_FALSE(predecessorTarget.Lifecycle()->HasOutstandingPresentationOwnership());
+  EXPECT_EQ(predecessorTarget.Lifecycle()->State(firstPresent->first.index),
+            VulkanWaylandImageState::PRESENT_RELEASED);
+  EXPECT_EQ(predecessorTarget.Lifecycle()->State(unrelatedPresent->first.index),
+            VulkanWaylandImageState::PRESENT_RELEASED);
+  EXPECT_EQ(predecessorState->acquisitions, oldAcquiresBefore);
+  EXPECT_EQ(predecessorState->presents, oldPresentsBefore);
+  EXPECT_EQ(predecessorState->releasedSwapchainImages, oldReleasesBefore);
+  EXPECT_EQ(predecessorState->presentFenceResets, oldFenceResetsBefore);
+  const auto afterExactRelease = authority.Snapshot();
+  ASSERT_TRUE(afterExactRelease.retiring);
+  EXPECT_EQ(afterExactRelease.retiring->generation, predecessorPtaGeneration);
+  EXPECT_EQ(afterExactRelease.retiring->identity, predecessorPtaIdentity)
+      << "native release resolves WSI ownership; PTA retirement remains separately qualified";
+
+  // The PTA still retains the exact old physical target until its owner evidence is complete.
+  // Once the WSI records are terminal and all other fixture owners are absent, the existing
+  // controller reaper can retire that predecessor while keeping execution runtime 2 current.
+  ASSERT_EQ(authority.CompleteRetirement(
+                {promotedTargets.retiring->generation, promotedTargets.retiring->identity,
+                 PresentationTargetRetirementEvidenceState::COMPLETE,
+                 PresentationTargetRetirementEvidenceState::COMPLETE,
+                 PresentationTargetRetirementEvidenceState::COMPLETE,
+                 PresentationTargetRetirementEvidenceState::COMPLETE}),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  ASSERT_TRUE(host.IsNativeGraphStateBoundTo(*currentRuntime));
+  const auto retirementProgress = controllerRaw->Progress();
+  EXPECT_EQ(retirementProgress, VulkanRuntimeGenerationProgress::CURRENT);
+  EXPECT_EQ(controllerRaw->CurrentExecutionRuntime(), currentRuntime);
+  EXPECT_EQ(TEST::VulkanRuntimeGenerationControllerTestAccess::RetainedPredecessorRuntime(
+                *controllerRaw),
+            nullptr);
+  EXPECT_NE(std::find(host.retired.begin(), host.retired.end(), runtime1), host.retired.end());
+  EXPECT_NE(std::find(host.detached.begin(), host.detached.end(), runtime1), host.detached.end());
+
+  const auto oldAcquiresAfterRetirement = predecessorState->acquisitions;
+  const auto oldPresentsAfterRetirement = predecessorState->presents;
+  const auto oldReleasesAfterRetirement = predecessorState->releasedSwapchainImages;
+  const auto oldResetsAfterRetirement = predecessorState->presentFenceResets;
+  {
+    ScopedNativeGraphStateBinding retiringOwnerBinding{*predecessorState};
+    WaylandTestAccess::ObserveOwnerWsiFenceReadinessForTesting(system);
+  }
+  EXPECT_EQ(predecessorState->acquisitions, oldAcquiresAfterRetirement);
+  EXPECT_EQ(predecessorState->presents, oldPresentsAfterRetirement);
+  EXPECT_EQ(predecessorState->releasedSwapchainImages, oldReleasesAfterRetirement);
+  EXPECT_EQ(predecessorState->presentFenceResets, oldResetsAfterRetirement);
+  EXPECT_EQ(controllerRaw->CurrentExecutionRuntime(), currentRuntime);
+  EXPECT_TRUE(system.GetPresentationTargetAuthority().Snapshot().active);
+  EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->identity, target2);
+}
+
 TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
        TwoCompleteNativeReplacementCyclesDrainGuiAndReconstructOnBackTarget)
 {
@@ -5851,7 +6244,7 @@ TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
           replacementState.presentFenceStatusByFence.emplace_back(present.fence, VK_SUCCESS);
       }
       EXPECT_FALSE(replacement->ObserveOutstandingOwnership().gui);
-      EXPECT_FALSE(replacement->CompositionGraph()->Targets().HasOutstandingOwnership());
+      EXPECT_FALSE(replacement->CompositionGraph()->HasOutstandingOwnership());
       EXPECT_FALSE(replacement->OutputGraph()->Targets().HasOutstandingOwnership());
       EXPECT_TRUE(replacement->Foundation()->Commands().IsQuiescent());
     }
@@ -6229,32 +6622,55 @@ TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
     value.realizationGeneration = oldRuntime->SwapchainGeneration();
     return value;
   };
-  const auto submitGuiAndStartComposition = [&]() {
+  const auto submitGuiAndStartComposition = [&]()
+      -> std::optional<VulkanRuntimeFrameCoordinatorStatus> {
     auto& frame = oldRuntime->GuiGraph()->Frame();
-    if (frame.BeginFrame() != VulkanGuiFrameStatus::SUCCESS ||
-        frame.EndFrame() != VulkanGuiFrameStatus::SUCCESS)
-      return false;
+    const auto begin = frame.BeginFrame();
+    if (begin != VulkanGuiFrameStatus::SUCCESS)
+    {
+      ADD_FAILURE() << "BeginFrame failed: " << static_cast<int>(begin);
+      return std::nullopt;
+    }
+    const auto end = frame.EndFrame();
+    if (end != VulkanGuiFrameStatus::SUCCESS)
+    {
+      ADD_FAILURE() << "EndFrame failed: " << static_cast<int>(end);
+      return std::nullopt;
+    }
     state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
-    if (frame.Poll() != VulkanGuiConsumerStatus::RECORDED)
-      return false;
-    return oldRuntime->FrameCoordinator()->Advance(input()) ==
-           VulkanRuntimeFrameCoordinatorStatus::PENDING;
+    const auto poll = frame.Poll();
+    if (poll != VulkanGuiConsumerStatus::RECORDED)
+    {
+      ADD_FAILURE() << "GUI consumer did not record: " << static_cast<int>(poll)
+                    << " guiLease=" << frame.HasUnconsumedCompletedLease()
+                    << " coordinator=" << static_cast<int>(oldRuntime->FrameCoordinator()->State());
+      return std::nullopt;
+    }
+    return oldRuntime->FrameCoordinator()->Advance(input());
   };
   const auto completeComposition = [&]() {
     state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
     return oldRuntime->FrameCoordinator()->Reconcile();
   };
 
-  ASSERT_TRUE(submitGuiAndStartComposition());
+  const auto firstSubmission = submitGuiAndStartComposition();
+  ASSERT_TRUE(firstSubmission);
+  EXPECT_EQ(*firstSubmission, VulkanRuntimeFrameCoordinatorStatus::PENDING);
   EXPECT_EQ(completeComposition(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
   EXPECT_EQ(oldRuntime->FrameCoordinator()->Reconcile(),
             VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
   ASSERT_TRUE(oldRuntime->OutputGraph()->Publication().Current());
-  ASSERT_TRUE(submitGuiAndStartComposition());
-  EXPECT_EQ(completeComposition(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
-  ASSERT_TRUE(oldRuntime->OutputGraph()->HasOutstandingOwnership());
-  EXPECT_FALSE(oldRuntime->FrameCoordinator()->HasRetainedComposition());
+  const auto& outputExecutor = oldRuntime->OutputGraph()->FusedExecutor();
+  const auto submissionsBeforeBackpressure = outputExecutor.SubmissionCount();
+  const auto blockedSubmission = submitGuiAndStartComposition();
+  ASSERT_TRUE(blockedSubmission);
+  EXPECT_EQ(*blockedSubmission, VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY)
+      << "the fused output cannot consume another target while A remains published";
+  EXPECT_EQ(outputExecutor.SubmissionCount(), submissionsBeforeBackpressure);
+  EXPECT_EQ(outputExecutor.State(), VulkanFusedOutputExecutorStatus::IDLE);
+  EXPECT_FALSE(outputExecutor.HasOutputLease());
+  EXPECT_FALSE(oldRuntime->CompositionGraph()->HasOutstandingOwnership());
 
   const auto& native = oldRuntime->WaylandTarget()->Target().Identity();
   VulkanSdrWaylandPresentationRequest request;
@@ -6284,13 +6700,25 @@ TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
   {
     ASSERT_TRUE(oldRuntime->OutputGraph()->Publication().Retire());
   }
+  EXPECT_FALSE(oldRuntime->OutputGraph()->Targets().HasOutstandingOwnership())
+      << "A's matching feedback and publication retirement release the fused target";
+  const auto retrySubmission = submitGuiAndStartComposition();
+  ASSERT_TRUE(retrySubmission);
+  EXPECT_EQ(*retrySubmission, VulkanRuntimeFrameCoordinatorStatus::PENDING)
+      << "the same owner can submit advancing work after the exact target is released";
+  ASSERT_TRUE(oldRuntime->OutputGraph()->HasOutstandingOwnership());
+  EXPECT_FALSE(oldRuntime->CompositionGraph()->HasOutstandingOwnership());
+
   // The controller must initiate replacement: manually quiescing the bundle first
   // bypasses the authoritative drawable/physical-target transition.
   host.drawableGeneration = 2;
   EXPECT_EQ(controller.Progress(), VulkanRuntimeGenerationProgress::WAITING);
   ASSERT_EQ(host.attached.size(), 1u);
   EXPECT_EQ(host.attached.front(), oldRuntime);
-  EXPECT_EQ(state.outputDrawCalls, 1u);
+  EXPECT_EQ(state.outputDrawCalls, 0u)
+      << "the retired split output pass is absent after fusion";
+  EXPECT_EQ(state.fusedOutputDrawCalls, 2u)
+      << "A and the advancing output each use one fused submission";
   const bool replaced = DrainUntilGeneration(2);
   if (!replaced)
   {
@@ -6299,10 +6727,10 @@ TEST_F(VulkanNativeGraphGenerationControllerPresentReleaseTest,
                   << " outputPoolOutstanding="
                   << oldRuntime->OutputGraph()->Targets().HasOutstandingOwnership()
                   << " outputExecutor="
-                  << static_cast<int>(oldRuntime->OutputGraph()->Executor().State());
+                  << static_cast<int>(oldRuntime->OutputGraph()->FusedExecutor().State());
   }
-  EXPECT_EQ(state.outputDrawCalls, 2u);
-  // DRAIN consumes B's original output lease; it cannot invent an unaccepted second
+  EXPECT_EQ(state.fusedOutputDrawCalls, 2u);
+  // DRAIN consumes B's original fused output lease; it cannot invent an unaccepted second
   // Wayland submission after quiescence has revoked fresh presentation authority.
   EXPECT_EQ(state.presents, 1u);
   EXPECT_EQ(host.retired.size(), 1u);
@@ -6339,13 +6767,15 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   input.realizationGeneration = runtime->SwapchainGeneration();
   ASSERT_EQ(runtime->FrameCoordinator()->Advance(input),
             VulkanRuntimeFrameCoordinatorStatus::PENDING);
-  ASSERT_TRUE(runtime->CompositionGraph()->Executor().HasPendingCompletionToken());
+  ASSERT_EQ(runtime->CompositionGraph()->LegacyExecutor(), nullptr);
+  ASSERT_NE(runtime->OutputGraph(), nullptr);
+  ASSERT_TRUE(runtime->OutputGraph()->FusedExecutor().HasPendingCompletionToken());
   ASSERT_FALSE(runtime->ObserveOutstandingOwnership().Empty());
 
   const auto commandObservation = foundation->ObserveShutdown();
   ASSERT_FALSE(commandObservation.obligations.empty());
   const auto compositionCompletion =
-      runtime->CompositionGraph()->Executor().PendingCompletionValue();
+      runtime->OutputGraph()->FusedExecutor().PendingCompletionValue();
   ASSERT_GT(compositionCompletion, 0U);
   ASSERT_TRUE(std::any_of(commandObservation.obligations.begin(),
                           commandObservation.obligations.end(),
@@ -6359,8 +6789,8 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   // carry the exact immutable runtime origin, not UNKNOWN provenance that lets
   // generic foundation shutdown consume the slot ahead of its graph executor.
   ASSERT_NE(runtime->OutputGraph(), nullptr);
-  const auto& outputExecutor = runtime->OutputGraph()->Executor();
-  ASSERT_EQ(outputExecutor.State(), VulkanSdrOutputExecutorStatus::PENDING);
+  const auto& outputExecutor = runtime->OutputGraph()->FusedExecutor();
+  ASSERT_EQ(outputExecutor.State(), VulkanFusedOutputExecutorStatus::PENDING);
   const uint64_t outputCompletion = outputExecutor.CompletionToken().timelineValue;
   ASSERT_GT(outputCompletion, 0U);
   const auto outputCommand = std::find_if(
@@ -6374,10 +6804,10 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_TRUE(outputCommand->origin.runtimeLocalDependenciesQualified);
   EXPECT_EQ(outputCommand->origin, runtime->CommandOrigin());
 
-  // Make the composition token complete immediately before the final shutdown progression.
-  // The dependent SDR output remains pending; its first exact wait times out and a later wait
-  // observes completion. Each executor must consume its own exact command before retirement.
-  state.completedValue = std::max(state.completedValue, compositionCompletion);
+  // One fused accepted command remains pending. Its first exact wait times out and a later
+  // wait observes completion; shutdown must retain the same command and origin.
+  ASSERT_EQ(compositionCompletion, outputCompletion);
+  ASSERT_LT(state.completedValue, outputCompletion);
   state.completeOnExactShutdownWait = true;
   state.exactShutdownWaitTimeouts = 1;
   EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
@@ -6452,7 +6882,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   selected.source = {9, 42, 3};
   selected.rendererExecutionGeneration = 12;
   selected.runtimeGeneration = candidate->Generation();
-  const auto extent = candidate->CompositionGraph()->Targets().Extent();
+  const auto extent = candidate->CompositionGraph()->Extent();
   selected.geometry = KODI::VIDEO::ResolvedPresentationGeometry{
       selected.source, {1}, candidate->OutputPresentationTargetIdentity(),
       {candidate->OutputPresentationTargetGeneration()}, {1, 1},
@@ -6558,9 +6988,9 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
                << static_cast<int>(candidate->GuiGraph()->Frame().State())
                << " guiContent=" << candidate->GuiGraph()->Frame().HasDefinedContent()
                << " compositionState="
-               << static_cast<int>(candidate->CompositionGraph()->Executor().State())
+               << static_cast<int>(candidate->CompositionGraph()->LegacyStateForDiagnostics())
                << " compositionToken="
-               << candidate->CompositionGraph()->Executor().PendingCompletionValue()
+               << candidate->CompositionGraph()->LegacyPendingCompletionValue()
                << " allNativeStates=" << nativeStates.str()
                << " lastMode="
                << static_cast<int>(candidate->FrameCoordinator()->LastAcceptedCompositionMode()));
@@ -6571,7 +7001,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   selected.source = {9, 42, 3};
   selected.rendererExecutionGeneration = 12;
   selected.runtimeGeneration = candidate->Generation();
-  const auto extent = candidate->CompositionGraph()->Targets().Extent();
+  const auto extent = candidate->CompositionGraph()->Extent();
   selected.geometry = KODI::VIDEO::ResolvedPresentationGeometry{
       selected.source, {1}, target, {generation}, {1, 1},
       {extent.width, extent.height}, {extent.width, extent.height},

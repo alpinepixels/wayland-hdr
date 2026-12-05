@@ -90,7 +90,8 @@ public:
   {
     return m_executor &&
            (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
-            m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING);
+            m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
+            m_executor->IsWaitingForPresentRelease());
   }
   [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
   {

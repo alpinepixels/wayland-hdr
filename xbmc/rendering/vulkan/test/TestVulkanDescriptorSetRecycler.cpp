@@ -181,6 +181,25 @@ protected:
 };
 } // namespace
 
+TEST_F(VulkanDescriptorSetRecyclerTest, TerminalAbandonDisarmsSharedNativeOwner)
+{
+  auto recycler = Make();
+  auto first = recycler->Acquire();
+  auto second = recycler->Acquire();
+  ASSERT_TRUE(first.IsValid());
+  ASSERT_TRUE(second.IsValid());
+  ASSERT_NE(recycler->Sampler(VulkanDescriptorSamplerKind::LINEAR_CLAMP), VK_NULL_HANDLE);
+  first.AbandonForDeviceTeardown();
+  EXPECT_FALSE(first.IsValid());
+  EXPECT_FALSE(recycler->IsValid());
+  EXPECT_FALSE(recycler->Acquire().IsValid());
+  EXPECT_EQ(recycler->Sampler(VulkanDescriptorSamplerKind::LINEAR_CLAMP), VK_NULL_HANDLE);
+  second.Release();
+  recycler.reset();
+  EXPECT_EQ(state.poolDestroys, 0);
+  EXPECT_EQ(state.samplerDestroys, 0);
+}
+
 TEST_F(VulkanDescriptorSetRecyclerTest, ChunkIsSizedForTheLayout)
 {
   auto recycler = Make({2, 8, 8});

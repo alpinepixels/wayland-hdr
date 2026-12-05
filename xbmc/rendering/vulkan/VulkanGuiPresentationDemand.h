@@ -4,8 +4,8 @@
  */
 #pragma once
 
-#include "VulkanCompositionTargetPool.h"
 #include "VulkanGuiTargetPool.h"
+#include "VulkanOutputTransformContract.h"
 #include "VulkanOutputTargetPool.h"
 #include "VulkanWaylandPresentationTarget.h"
 
@@ -77,7 +77,7 @@ public:
   }
 
   [[nodiscard]] bool Accept(const VulkanGuiPresentationDemandIdentity& demand,
-                            const VulkanCompositionTargetIdentity& composition) noexcept
+                            const VulkanLogicalCompositionContract& composition) noexcept
   {
     if (!demand.IsValid() || !composition.IsValid() ||
         composition.executionContext != demand.target.executionContext || Covers(demand))
@@ -87,14 +87,14 @@ public:
   }
 
   [[nodiscard]] bool MatchesClaim(const VulkanGuiPresentationDemandIdentity& demand,
-                                  const VulkanCompositionTargetIdentity& composition) const noexcept
+                                  const VulkanLogicalCompositionContract& composition) const noexcept
   {
     return m_claim && m_claim->state == State::CLAIMED && Covers(demand) &&
            m_claim->demand.content == demand.content && m_claim->composition == composition;
   }
 
   [[nodiscard]] bool BeginIssue(const VulkanGuiPresentationDemandIdentity& demand,
-                                const VulkanCompositionTargetIdentity& composition,
+                                const VulkanLogicalCompositionContract& composition,
                                 const VulkanOutputTargetHandle& output,
                                 uint64_t publicationGeneration,
                                 uint64_t feedbackId,
@@ -112,7 +112,7 @@ public:
   }
 
   [[nodiscard]] bool FinishIssue(const VulkanGuiPresentationDemandIdentity& demand,
-                                 const VulkanCompositionTargetIdentity& composition,
+                                 const VulkanLogicalCompositionContract& composition,
                                  const VulkanOutputTargetHandle& output,
                                  uint64_t publicationGeneration,
                                  const VulkanWaylandPresentOperationIdentity& attempted,
@@ -177,7 +177,7 @@ private:
   struct Claim
   {
     VulkanGuiPresentationDemandIdentity demand;
-    VulkanCompositionTargetIdentity composition;
+    VulkanLogicalCompositionContract composition;
     State state{State::CLAIMED};
     std::optional<Attempt> attempt{};
   };

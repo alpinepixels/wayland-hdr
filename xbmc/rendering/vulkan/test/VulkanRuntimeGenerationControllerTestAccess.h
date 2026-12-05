@@ -28,6 +28,8 @@ public:
     uint64_t sourceSequence{};
     uint64_t sourceTimeline{};
     uint64_t intentGeneration{};
+    uint64_t preparationTargetGeneration{};
+    bool preparationTargetTerminalized{};
     int desiredEncoding{-1};
     uint64_t activeRuntimeGeneration{};
     int activeOutputEncoding{-1};
@@ -72,6 +74,8 @@ public:
       identity.sourceSequence = intent.sourceIdentity.sequence;
       identity.sourceTimeline = intent.sourceIdentity.timelineGeneration;
       identity.intentGeneration = intent.intentGeneration;
+      identity.preparationTargetGeneration = intent.presentationTargetGeneration.value;
+      identity.preparationTargetTerminalized = controller.DesiredPreparationTargetWasTerminalized();
       identity.desiredEncoding = static_cast<int>(intent.desiredEncoding);
     }
     if (controller.m_currentRuntime)

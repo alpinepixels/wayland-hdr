@@ -387,7 +387,8 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
       m_foundation->Device().QueueAuthority().IsClosedForTerminalTeardown())
     return VulkanRuntimeWaylandTargetStatus::TERMINAL_TEARDOWN_STARTED;
   if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
-      m_presentationGeneration == 0 || swapchainGeneration == 0)
+      m_presentationGeneration == 0 || swapchainGeneration == 0 ||
+      swapchainGeneration == std::numeric_limits<uint64_t>::max())
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
   // The Gamescope route requires its *explicit* policy and live owner reader.
   // A null HDR metadata payload is never permission to omit it.

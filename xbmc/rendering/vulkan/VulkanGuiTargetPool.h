@@ -137,6 +137,10 @@ public:
 
   [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] const VulkanGuiTargetSlotIdentity& Identity() const noexcept { return m_identity; }
+  [[nodiscard]] uint64_t ConsumerLeaseIdentity() const noexcept
+  {
+    return m_consumerLeaseIdentity;
+  }
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
   [[nodiscard]] VkFormat Format() const noexcept { return m_format; }
   [[nodiscard]] VkImageLayout Layout() const noexcept { return m_layout; }
@@ -274,8 +278,17 @@ public:
   [[nodiscard]] bool HasPendingConsumerUse(
       const VulkanGuiCompletedTargetLease& lease,
       const VulkanCompletionToken& token) const noexcept;
+  //! The command may already reference this exact reader even if its normal marker failed.
+  [[nodiscard]] VulkanGuiTargetPoolStatus ContainConsumerAfterIssue(
+      VulkanGuiCompletedTargetLease& lease,
+      const VulkanGpuCompletionDependency& completion) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus Poll() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
+  //! True only while this exact GUI target reader is owned by the supplied submitted command.
+  [[nodiscard]] bool HasPendingConsumerUse(
+      const VulkanGuiTargetSlotIdentity& target,
+      uint64_t consumerLeaseIdentity,
+      const VulkanCompletionToken& completion) const noexcept;
   //! Emit a bounded read-only snapshot of the existing nonterminal slot and reader owners.
   void RecordOwnershipFlightEvents(uint64_t runtimeOwner,
                                   uint64_t runtimeGeneration,
@@ -366,7 +379,7 @@ private:
   [[nodiscard]] const ConsumerUse* FindConsumer(const VulkanGuiCompletedTargetLease&) const noexcept;
   [[nodiscard]] ConsumerUse* FindConsumer(const VulkanGuiCompletedTargetLease&) noexcept;
   void UpdateConsumerState(Slot&) noexcept;
-  void Contain(Slot&) noexcept;
+  void Contain(Slot&, const VulkanGpuCompletionDependency* issued = nullptr) noexcept;
   void AbandonLease(VulkanGuiCompletedTargetLease&) noexcept;
 
   VulkanCompletionAuthority* m_completion{};

@@ -55,6 +55,7 @@ public:
   [[nodiscard]] VulkanGuiFrameBridge& Frame() noexcept { return m_frame; }
   [[nodiscard]] const VulkanGuiFrameBridge& Frame() const noexcept { return m_frame; }
   [[nodiscard]] VulkanGuiTargetPool& Targets() noexcept { return *m_targets; }
+  [[nodiscard]] const VulkanGuiTargetPool& Targets() const noexcept { return *m_targets; }
   //! Move all GUI-owned asynchronous work to Foundation retirement while descriptors and
   //! target-pool owners are still alive. Called only under terminal device authority.
   void PrepareForTerminalTeardown(

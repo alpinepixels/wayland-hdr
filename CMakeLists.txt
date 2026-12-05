@@ -636,6 +636,23 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
 
   copy_files_from_filelist_to_buildtree(${CMAKE_SOURCE_DIR}/cmake/installdata/test-reference-data.txt NO_INSTALL)
   add_executable(${APP_NAME_LC}-test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/xbmc/test/xbmc-test.cpp ${test_sources})
+  if(CORE_SYSTEM_NAME STREQUAL "linux" AND TARGET rendering_vulkan)
+    # Split composition and SDR encoding are retained only as regression and pixel
+    # qualification references. Native runtimes execute the fused renderer.
+    target_sources(${APP_NAME_LC}-test PRIVATE
+      ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompositionFrameExecutor.cpp
+      ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanCompositionTargetPool.cpp
+      ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanRuntimeSdrOutputDescriptor.cpp
+      ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanSdrOutputExecutor.cpp
+      ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanSdrOutputPipeline.cpp)
+    get_target_property(_vulkan_binary_dir rendering_vulkan BINARY_DIR)
+    set_property(SOURCE
+      ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanSdrOutputPipeline.cpp
+      APPEND PROPERTY INCLUDE_DIRECTORIES
+      "${_vulkan_binary_dir}/generated-vulkan-sdr-output-shaders")
+    add_dependencies(${APP_NAME_LC}-test vulkan_sdr_output_shader_assets)
+    unset(_vulkan_binary_dir)
+  endif()
   if(CORE_SYSTEM_NAME STREQUAL "linux")
     # Test-only NVML ABI shims exercise the real production dlopen/dlsym path without hardware.
     add_library(kodi-test-nvml-mock SHARED xbmc/utils/test/NvmlMockLibrary.cpp)

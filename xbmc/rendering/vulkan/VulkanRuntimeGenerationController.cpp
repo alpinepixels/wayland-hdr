@@ -163,7 +163,7 @@ QualifyGuiOnlyOutputCandidate(
   const auto* const wayland = candidate.WaylandTarget();
   const auto& imageDescriptionOwner = candidate.CandidateImageDescription();
   const auto* const composition = candidate.CompositionGraph();
-  const auto preparation = composition ? composition->ObserveTargetPreparation() : std::nullopt;
+  const auto preparation = composition ? composition->ObserveLogicalPreparation() : std::nullopt;
   const auto& targetIdentity = candidate.OutputPresentationTargetIdentity();
   const auto targetGeneration = candidate.OutputPresentationTargetGeneration();
   if (!wayland || !composition || !preparation || !preparation->IsValid() ||
@@ -245,8 +245,8 @@ QualifyGuiOnlyOutputCandidate(
     return std::nullopt;
 
   const bool guiQualified =
-      preparation->mode == expectedWorkingMode &&
-      preparation->poolGeneration != 0 &&
+      preparation->workingDomain.mode == expectedWorkingMode &&
+      preparation->generation != 0 &&
       preparation->executionContext == composition->ExecutionContext() &&
       composition->WorkingDomain().IsValid() &&
       composition->WorkingDomain().mode == expectedWorkingMode &&
@@ -260,7 +260,8 @@ QualifyGuiOnlyOutputCandidate(
   result.presentationGeneration = PresentationTargetGeneration{targetGeneration};
   result.presentationIdentity = targetIdentity;
   result.imageDescriptionResourceGeneration = imageDescriptionResourceGeneration;
-  result.guiTargetPoolGeneration = preparation->poolGeneration;
+  const auto* gui = candidate.GuiGraph();
+  result.guiTargetPoolGeneration = gui ? gui->Targets().PoolGeneration() : 0;
   result.executionContextGeneration =
       preparation->executionContext.contextGeneration;
   result.surfaceQualified = surfaceQualified;
@@ -294,7 +295,7 @@ bool IsExactArmedGuiOnlyOutputCandidate(
   const auto* wayland = candidate.WaylandTarget();
   const auto* surfaceOwner = wayland ? wayland->SurfaceOwner() : nullptr;
   const auto* composition = candidate.CompositionGraph();
-  const auto preparation = composition ? composition->ObserveTargetPreparation() : std::nullopt;
+  const auto preparation = composition ? composition->ObserveLogicalPreparation() : std::nullopt;
   return qualification && qualification->IsValidFor(request) &&
          qualification->presentationGeneration == scope.presentationGeneration &&
          qualification->presentationIdentity == scope.presentationIdentity &&
@@ -3881,10 +3882,10 @@ void VulkanRuntimeGenerationController::ReportStagedSuccessorRetirement(
                                       ? &*pqOutput->Publication().Current()
                                       : nullptr;
   const auto pqOutputExecutorState = pqOutput
-                                        ? static_cast<uint64_t>(pqOutput->Executor().State())
+                                        ? static_cast<uint64_t>(pqOutput->FusedExecutor()->State())
                                         : 0;
-  const bool pqOutputExecutorLease = pqOutput && pqOutput->Executor().HasOutputLease();
-  const bool pqOutputExecutorResult = pqOutput && pqOutput->Executor().HasCompletedResult();
+  const bool pqOutputExecutorLease = pqOutput && pqOutput->FusedExecutor()->HasOutputLease();
+  const bool pqOutputExecutorResult = pqOutput && pqOutput->FusedExecutor()->HasCompletedResult();
   const bool pqOutputPoolOwned = pqOutput && pqOutput->Targets().HasOutstandingOwnership();
   const uint64_t pqOutputCompletion = completedPq ? completedPq->completion.timelineValue : 0;
   const uint64_t pqOutputSlot = completedPq ? completedPq->view.handle.slot : 0;
@@ -6963,7 +6964,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
       const auto realization = candidate->RealizationKey();
       const auto* wayland = candidate->WaylandTarget();
       const auto* composition = candidate->CompositionGraph();
-      const auto compositionPreparation = composition ? composition->ObserveTargetPreparation()
+      const auto compositionPreparation = composition ? composition->ObserveLogicalPreparation()
                                                      : std::nullopt;
       const auto* surfaceOwner = wayland ? wayland->SurfaceOwner() : nullptr;
       const auto executionContext = candidate->Foundation()
@@ -7029,7 +7030,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         authority.candidateTarget = *targets.preparing;
         authority.initialRealization = *realization;
         authority.initialNativeTarget = wayland->Target().Identity();
-        authority.initialCompositionTarget = compositionPreparation->target;
+        authority.initialCompositionPreparation = *compositionPreparation;
         if (authority.IsValid())
         {
           m_firstPresentationAuthorityClaimed = false;
@@ -7046,7 +7047,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
               m_pendingFirstPresentationAuthority->feedbackProvenanceIdentity,
               candidate->OwnerInstanceIdentity().value, candidate->Generation(),
               targets.preparing->generation.value, targets.preparing->identity.drawable.value,
-              compositionPreparation->poolGeneration);
+              compositionPreparation->generation);
         }
       }
       // GUI_ONLY SDR after a stopped video is not a new display startup. PTA::active still
@@ -7132,7 +7133,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
             targets.active->identity.surface, true};
         authority.initialRealization = *realization;
         authority.initialNativeTarget = successorNative;
-        authority.initialCompositionTarget = compositionPreparation->target;
+        authority.initialCompositionPreparation = *compositionPreparation;
         if (authority.IsValid())
         {
           ++m_nextFeedbackProvenanceIdentity;
@@ -7222,8 +7223,15 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
               targets.active->identity.surface && exactRuntimeIdentity && exactRealization &&
           exactNativeOwner && exactExecutionAndComposition && executionReady &&
           feedbackAuthorityAvailable && compositionPreparation &&
-          compositionPreparation->mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
-          compositionPreparation->target == candidate->OutputTransform().inputTarget &&
+          compositionPreparation->workingDomain.mode ==
+              VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+          candidate->OutputTransform().logicalComposition &&
+          *candidate->OutputTransform().logicalComposition ==
+              VulkanLogicalCompositionContract{
+                  compositionPreparation->executionContext, compositionPreparation->extent,
+                  VulkanGuiWorkingTargetContract::FORMAT,
+                  VulkanCompositionWorkingMode::SDR_LINEAR_BT709, true, true} &&
+          !candidate->OutputTransform().inputTarget.IsValid() &&
           compositionPreparation->executionContext ==
               candidate->OutputTransform().inputExecutionContext &&
           composition->WorkingDomain().IsValid() &&
@@ -7270,7 +7278,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
               targets.active->identity.surface, true};
           authority.initialRealization = *realization;
           authority.initialNativeTarget = successorNative;
-          authority.initialCompositionTarget = compositionPreparation->target;
+          authority.initialCompositionPreparation = *compositionPreparation;
           if (authority.IsValid())
           {
             ++m_nextFeedbackProvenanceIdentity;
@@ -7404,7 +7412,7 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
         pendingAuthority.candidateTarget.generation != authority.candidateTarget.generation ||
         pendingAuthority.initialRealization != authority.initialRealization ||
         pendingAuthority.initialNativeTarget != authority.initialNativeTarget ||
-        pendingAuthority.initialCompositionTarget != authority.initialCompositionTarget ||
+        pendingAuthority.initialCompositionPreparation != authority.initialCompositionPreparation ||
         !m_currentRuntime || !m_activeExecutionRecord || m_activationTransaction ||
         m_stagedSuccessor || m_currentRuntime->OwnerInstanceIdentity() != authority.candidateRuntime.owner ||
         m_currentRuntime->Generation() != authority.candidateRuntime.runtimeGeneration ||
@@ -7418,9 +7426,9 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
         m_currentRuntime->WaylandTarget()->Target().Identity() != *authority.initialNativeTarget ||
         !m_currentRuntime->CompositionGraph())
       return false;
-    const auto composition = m_currentRuntime->CompositionGraph()->ObserveTargetPreparation();
+    const auto composition = m_currentRuntime->CompositionGraph()->ObserveLogicalPreparation();
     if (!composition || !composition->IsValid() ||
-        composition->target != *authority.initialCompositionTarget)
+        *composition != *authority.initialCompositionPreparation)
       return false;
     const auto targetState = m_host.ObservePresentationTargets();
     if (targetState.active || targetState.retiring || !targetState.preparing ||
@@ -7456,7 +7464,7 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
         pendingAuthority.preservedPredecessorBacking != authority.preservedPredecessorBacking ||
         pendingAuthority.initialRealization != authority.initialRealization ||
         pendingAuthority.initialNativeTarget != authority.initialNativeTarget ||
-        pendingAuthority.initialCompositionTarget != authority.initialCompositionTarget ||
+        pendingAuthority.initialCompositionPreparation != authority.initialCompositionPreparation ||
         !m_currentRuntime || !m_activeExecutionRecord || !m_retainedPredecessor ||
         m_activationTransaction || m_stagedSuccessor ||
         m_currentRuntime->OwnerInstanceIdentity() != authority.candidateRuntime.owner ||
@@ -7490,11 +7498,11 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
             m_currentRuntime->WaylandTarget()->SurfaceDomain() ||
         !m_currentRuntime->CompositionGraph())
       return false;
-    const auto composition = m_currentRuntime->CompositionGraph()->ObserveTargetPreparation();
+    const auto composition = m_currentRuntime->CompositionGraph()->ObserveLogicalPreparation();
     const auto targets = m_host.ObservePresentationTargets();
     const auto controllerState = m_state.CurrentState();
     return composition && composition->IsValid() &&
-           composition->target == *authority.initialCompositionTarget &&
+           *composition == *authority.initialCompositionPreparation &&
            targets.active && sameTarget(*targets.active, *authority.predecessorTarget) &&
            targets.preparing && sameTarget(*targets.preparing, authority.candidateTarget) &&
            !targets.retiring &&
@@ -7523,7 +7531,7 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
         pendingAuthority.preservedPredecessorBacking != authority.preservedPredecessorBacking ||
         pendingAuthority.initialRealization != authority.initialRealization ||
         pendingAuthority.initialNativeTarget != authority.initialNativeTarget ||
-        pendingAuthority.initialCompositionTarget != authority.initialCompositionTarget ||
+        pendingAuthority.initialCompositionPreparation != authority.initialCompositionPreparation ||
         !m_currentRuntime || !m_activeExecutionRecord || !m_retainedPredecessor ||
         m_activationTransaction || m_stagedSuccessor || m_host.HasPendingOutputTransition() ||
         !authority.predecessorTarget || !authority.preservedPredecessorBacking ||
@@ -7562,14 +7570,14 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
     const auto& candidatePolicy = m_currentRuntime->OutputPolicy();
     const auto& predecessorPolicy = m_retainedPredecessor->OutputPolicy();
     const auto* compositionGraph = m_currentRuntime->CompositionGraph();
-    const auto composition = compositionGraph->ObserveTargetPreparation();
+    const auto composition = compositionGraph->ObserveLogicalPreparation();
     const auto targets = m_host.ObservePresentationTargets();
     const auto controllerState = m_state.CurrentState();
     auto sameContractWithSuccessorDrawable = authority.predecessorTarget->identity;
     sameContractWithSuccessorDrawable.drawable = authority.candidateTarget.identity.drawable;
-    return composition && composition->IsValid() && composition->target ==
-               *authority.initialCompositionTarget &&
-           composition->mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+    return composition && composition->IsValid() && *composition ==
+               *authority.initialCompositionPreparation &&
+           composition->workingDomain.mode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
            transform.IsValid() && request && request->IsValid() &&
            request->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
            request->participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
@@ -7580,7 +7588,12 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
            transform.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
            transform.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
            !transform.videoProvenance && !transform.nativeSdrVideoPreparation &&
-           transform.inputTarget == composition->target &&
+           transform.logicalComposition &&
+           *transform.logicalComposition == VulkanLogicalCompositionContract{
+               composition->executionContext, composition->extent,
+               VulkanGuiWorkingTargetContract::FORMAT,
+               VulkanCompositionWorkingMode::SDR_LINEAR_BT709, true, true} &&
+           !transform.inputTarget.IsValid() &&
            transform.inputExecutionContext == composition->executionContext &&
            compositionGraph->WorkingDomain().IsValid() &&
            compositionGraph->WorkingDomain().mode ==
@@ -7899,32 +7912,32 @@ VulkanRuntimeGenerationController::CommitPresentedFirstPresentation() noexcept
   if (authority.provenance == FirstPresentationProvenance::INITIAL_NO_PREDECESSOR)
   {
     committed = authority.initialRealization && authority.initialNativeTarget &&
-                authority.initialCompositionTarget &&
+                authority.initialCompositionPreparation &&
                 m_host.CommitPresentedInitialOutputActivation(
                     *m_currentRuntime, authority.hostTicket, *authority.initialRealization,
-                    *authority.initialNativeTarget, *authority.initialCompositionTarget);
+                    *authority.initialNativeTarget, *authority.initialCompositionPreparation);
   }
   else if (authority.provenance == FirstPresentationProvenance::GUI_ONLY_SDR_REPLACEMENT)
   {
     committed = m_retainedPredecessor && authority.predecessorTarget &&
                 authority.initialRealization && authority.initialNativeTarget &&
-                authority.initialCompositionTarget && authority.preservedPredecessorBacking &&
+                authority.initialCompositionPreparation && authority.preservedPredecessorBacking &&
                 m_host.CommitPresentedGuiOnlySdrReplacement(
                     *m_currentRuntime, *m_retainedPredecessor, authority.hostTicket,
                     *authority.predecessorTarget, *authority.initialRealization,
                     authority.preservedPredecessorBacking->predecessorNativeTarget,
-                    *authority.initialNativeTarget, *authority.initialCompositionTarget);
+                    *authority.initialNativeTarget, *authority.initialCompositionPreparation);
   }
   else if (authority.provenance == FirstPresentationProvenance::GUI_ONLY_GEOMETRY_REPLACEMENT)
   {
     committed = m_retainedPredecessor && authority.predecessorTarget &&
                 authority.initialRealization && authority.initialNativeTarget &&
-                authority.initialCompositionTarget && authority.preservedPredecessorBacking &&
+                authority.initialCompositionPreparation && authority.preservedPredecessorBacking &&
                 m_host.CommitPresentedGuiOnlyGeometryReplacement(
                     *m_currentRuntime, *m_retainedPredecessor, authority.hostTicket,
                     *authority.predecessorTarget, *authority.initialRealization,
                     authority.preservedPredecessorBacking->predecessorNativeTarget,
-                    *authority.initialNativeTarget, *authority.initialCompositionTarget);
+                    *authority.initialNativeTarget, *authority.initialCompositionPreparation);
   }
   else
   {

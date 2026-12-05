@@ -1,7 +1,7 @@
 #pragma once
 
 #include "VulkanPqOutputExecutor.h"
-#include "VulkanRuntimePqOutputDescriptor.h"
+#include "VulkanFusedOutputExecutor.h"
 #include "VulkanCompositionFrameExecutor.h"
 
 #include <cstddef>
@@ -9,6 +9,7 @@
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanRuntimeBundle;
+class VulkanRuntimeCompositionGraph;
 
 enum class VulkanRuntimePqOutputGraphStatus
 {
@@ -16,19 +17,6 @@ enum class VulkanRuntimePqOutputGraphStatus
   INVALID_INPUT,
   PIPELINE_FAILED,
   TARGET_FAILED,
-};
-
-enum class VulkanRuntimePqOutputProgressStatus
-{
-  SUBMITTED,
-  PENDING,
-  COMPLETE,
-  NO_TARGET,
-  PUBLICATION_OCCUPIED,
-  INVALID_INPUT,
-  DESCRIPTOR_UNAVAILABLE,
-  SOURCE_READ_LEASE_UNAVAILABLE,
-  EXECUTION_FAILED,
 };
 
 enum class VulkanPqExecutionCapacityBlocker : uint8_t
@@ -47,7 +35,7 @@ struct VulkanRuntimePqOutputGraphInput
   VulkanDevice& device;
   VulkanCommandPool& commands;
   VulkanCompletionAuthority& completion;
-  VulkanCompositionTargetPool& sourceTargets;
+  VulkanRuntimeCompositionGraph& composition;
   KODI::VIDEO::OutputOwnerInstanceIdentity candidate;
   uint64_t runtimeGeneration{};
   VkExtent2D extent{};
@@ -58,8 +46,11 @@ struct VulkanRuntimePqOutputGraphInput
   VulkanOffscreenNativeApi offscreenApi{};
   VulkanPqOutputNativeApi outputApi{};
   VulkanDescriptorNativeApi descriptorApi{};
-  //! Production uses one. VIDEO_ONLY qualification may request the bounded two-target probe.
+  //! Runtime realization defaults to three encoded targets; VIDEO_ONLY uses a bounded
+  //! two-target probe. Tests may request a smaller explicit pool for backpressure cases.
   std::size_t targetCount{1};
+  VulkanGuiTargetPool* guiPool{};
+  VulkanFusedOutputNativeApi fusedOutputApi{};
 };
 
 class VulkanRuntimePqOutputGraph final
@@ -73,12 +64,45 @@ public:
                                  std::unique_ptr<VulkanRuntimePqOutputGraph>>
   Create(const VulkanRuntimePqOutputGraphInput& input);
 
-  [[nodiscard]] VulkanPqOutputExecutor& Executor() noexcept { return *m_executor; }
-  [[nodiscard]] const VulkanPqOutputExecutor& Executor() const noexcept { return *m_executor; }
+  [[nodiscard]] VulkanFusedOutputExecutor* FusedExecutor() noexcept { return m_fusedExecutor.get(); }
+  [[nodiscard]] const VulkanFusedOutputExecutor* FusedExecutor() const noexcept
+  {
+    return m_fusedExecutor.get();
+  }
+  [[nodiscard]] VulkanFusedOutputExecutor* FusedPreparationExecutor() noexcept
+  {
+    return m_fusedPreparationExecutor.get();
+  }
+  [[nodiscard]] const VulkanFusedOutputExecutor* FusedPreparationExecutor() const noexcept
+  {
+    return m_fusedPreparationExecutor.get();
+  }
+  [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
+  {
+    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
+        !m_fusedExecutor->BindVideoProvider(provider))
+      return false;
+    if (m_fusedPreparationExecutor->BindVideoProvider(provider))
+      return true;
+    static_cast<void>(m_fusedExecutor->UnbindVideoProvider(provider));
+    return false;
+  }
+  [[nodiscard]] bool UnbindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
+  {
+    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
+        !m_fusedPreparationExecutor->UnbindVideoProvider(provider))
+      return false;
+    if (m_fusedExecutor->UnbindVideoProvider(provider))
+      return true;
+    static_cast<void>(m_fusedPreparationExecutor->BindVideoProvider(provider));
+    return false;
+  }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
-    if (m_executor)
-      m_executor->SetCommandOrigin(origin);
+    if (m_fusedExecutor)
+      m_fusedExecutor->SetCommandOrigin(origin);
+    if (m_fusedPreparationExecutor)
+      m_fusedPreparationExecutor->SetCommandOrigin(origin);
     if (m_targets)
       m_targets->SetCommandOrigin(origin);
   }
@@ -88,6 +112,15 @@ public:
   {
     return m_publication;
   }
+  [[nodiscard]] std::optional<VulkanCompletedPqOutput> WrapFusedOutput(
+      VulkanCompletedFusedOutput&& output) const noexcept;
+  [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
+      VulkanFusedOutputRequest request) noexcept
+  {
+    return m_fusedExecutor ? m_fusedExecutor->Execute(std::move(request))
+                           : VulkanFusedOutputExecutorStatus::INVALID_INPUT;
+  }
+  [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFused() noexcept;
   [[nodiscard]] VulkanCompletedPqOutputPublication& Publication() noexcept
   {
     return m_publication;
@@ -101,16 +134,6 @@ public:
     return m_candidate;
   }
   [[nodiscard]] uint64_t RuntimeGeneration() const noexcept { return m_runtimeGeneration; }
-  //! Last failed pending-input predicate; bounded diagnostic state only.
-  [[nodiscard]] const char* LastPendingCompositionRejection() const noexcept
-  {
-    return m_lastPendingCompositionRejection;
-  }
-  //! Retains the exact inner executor result from the latest pending composition attempt.
-  [[nodiscard]] std::optional<VulkanPqOutputExecutorStatus> LastPendingExecutorStatus() const noexcept
-  {
-    return m_lastPendingExecutorStatus;
-  }
   [[nodiscard]] VkFormat Format() const noexcept { return m_targets ? m_targets->Format()
                                                                     : VK_FORMAT_UNDEFINED; }
   [[nodiscard]] VkExtent2D Extent() const noexcept
@@ -118,10 +141,9 @@ public:
     return m_targets ? m_targets->Extent() : VkExtent2D{};
   }
   [[nodiscard]] bool CanAcceptComposition() const noexcept;
-  //! Execution capacity and mailbox publication are independent gates. With the
-  //! current single target they may both be occupied by the same output; keeping
-  //! them separately observable prevents future capacity changes from weakening
-  //! either lifetime contract.
+  //! Execution capacity and mailbox publication are independent gates. The
+  //! normal lane may execute source-bearing video while an earlier exact output
+  //! remains published, provided a distinct encoded target is available.
   [[nodiscard]] bool HasExecutionCapacity() const noexcept;
   //! Read-only explanation of HasExecutionCapacity(); diagnostic only.
   [[nodiscard]] VulkanPqExecutionCapacityBlocker
@@ -130,22 +152,6 @@ public:
   {
     return !m_publication.HasCurrent();
   }
-  [[nodiscard]] VulkanRuntimePqOutputProgressStatus ExecuteComposition(
-      VulkanCompletedCompositionTarget source,
-      const VulkanOutputTransformContract& transform,
-      uint64_t outputTransformGeneration) noexcept;
-  [[nodiscard]] VulkanRuntimePqOutputProgressStatus ExecutePendingComposition(
-      VulkanPendingCompositionTarget& source,
-      const VulkanOutputTransformContract& transform,
-      uint64_t outputTransformGeneration) noexcept;
-  //! GUI_ONLY HDR/PQ path: consume an exact pending composition target without introducing
-  //! video identity or ticket semantics. Host completion remains required for retirement.
-  [[nodiscard]] VulkanRuntimePqOutputProgressStatus ExecutePendingGuiOnlyComposition(
-      VulkanPendingCompositionTarget& source,
-      const VulkanOutputTransformContract& transform,
-      uint64_t outputTransformGeneration,
-      uint64_t diagnosticOpportunityIdentity = 0) noexcept;
-  [[nodiscard]] VulkanRuntimePqOutputProgressStatus Reconcile() noexcept;
   //! Retire only an exact, completed GUI-only PQ output that is blocking a retained VIDEO_GUI
   //! composition. The caller proves the retained frame identity before invoking this method.
   [[nodiscard]] bool RetireCompletedGuiOnlyOutputForVideoComposition() noexcept;
@@ -156,14 +162,9 @@ public:
       const VideoPictureIdentity& currentVideoSource) noexcept;
   [[nodiscard]] bool RetireCompletedVideoOutputForDisposition(
       const KODI::VIDEO::VideoPresentationOutputDisposition& disposition) noexcept;
-  [[nodiscard]] std::unique_ptr<VulkanRuntimePqOutputDescriptor> CreateDescriptor(
-      const VulkanCompositionTargetView& source) const noexcept;
-  [[nodiscard]] bool HasOutstandingOwnership() const noexcept
-  {
-    return (m_targets && m_targets->HasOutstandingOwnership()) ||
-           m_executor->HasOutputLease() || m_executor->HasCompletedResult() ||
-           m_publication.HasCurrent();
-  }
+  //! Normal admission must not depend on a dormant split executor or the preparation lane.
+  [[nodiscard]] bool NormalExecutionIdle() const noexcept;
+  [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
 
 private:
   friend class VulkanRuntimeBundle;
@@ -172,40 +173,24 @@ private:
   //! VulkanRuntimeBundle invokes this only while QUIESCING with no presentation executor owner;
   //! the target lease enforces exact GPU/consumer completion.
   [[nodiscard]] bool RetireUnpresentedCompletedOutputForQuiesce() noexcept;
-  //! Samples only this graph's owner-local state; it never polls or acquires resources.
-  void RecordAdmissionObservation(
-      const std::optional<VideoPictureIdentity>& source,
-      const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
-      uint16_t path,
-      uint16_t decision,
-      uint16_t firstFailureCode) const noexcept;
-
   VulkanRuntimePqOutputGraph(VulkanDevice& device,
                              VulkanCommandPool& commands,
                              VulkanCompletionAuthority& completion,
-                             VulkanCompositionTargetPool& sourceTargets,
                              std::unique_ptr<VulkanOutputTargetPool> targets,
-                             std::unique_ptr<VulkanGraphicsPipeline> pipeline,
-                             VkDescriptorSetLayout descriptorLayout,
-                             VulkanPqOutputNativeApi outputApi,
+                             VulkanGuiTargetPool& guiPool,
+                             VulkanFusedOutputPipelineSet fusedPipelines,
                              VulkanDescriptorNativeApi descriptorApi,
+                             VulkanFusedOutputNativeApi fusedOutputApi,
                              GraphicsExecutionContextIdentity identity,
                              KODI::VIDEO::OutputOwnerInstanceIdentity candidate,
                              uint64_t runtimeGeneration) noexcept;
 
   VulkanDevice* m_device{};
-  VulkanCommandPool* m_commands{};
-  VulkanCompletionAuthority* m_completion{};
-  VulkanCompositionTargetPool* m_sourceTargets{};
   std::unique_ptr<VulkanOutputTargetPool> m_targets;
-  std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
-  VkDescriptorSetLayout m_descriptorLayout{};
-  VulkanPqOutputNativeApi m_outputApi;
+  VulkanFusedOutputPipelineSet m_fusedPipelines;
+  std::unique_ptr<VulkanFusedOutputExecutor> m_fusedExecutor;
+  std::unique_ptr<VulkanFusedOutputExecutor> m_fusedPreparationExecutor;
   VulkanDescriptorNativeApi m_descriptorApi;
-  //! Graph-lifetime source descriptors; reuse is gated by m_completion.
-  std::unique_ptr<VulkanDescriptorSetRecycler> m_descriptorRecycler;
-  std::unique_ptr<VulkanPqOutputExecutor> m_executor;
-  std::unique_ptr<VulkanRuntimePqOutputDescriptor> m_sourceDescriptor;
   VulkanCompletedPqOutputPublication m_publication;
   struct AdmissionDiagnosticState
   {
@@ -219,30 +204,6 @@ private:
     uint64_t targetGeneration{};
     uint64_t completionTimeline{};
     bool operator==(const AdmissionDiagnosticState&) const = default;
-  };
-  struct BlockedInputDiagnosticState
-  {
-    uint64_t epoch{};
-    uint64_t sequence{};
-    uint64_t timeline{};
-    uint64_t blockedSourceSequence{};
-    uint16_t reason{};
-    bool operator==(const BlockedInputDiagnosticState&) const = default;
-  };
-  struct ReconcileDiagnosticState
-  {
-    uint64_t candidate{};
-    uint64_t runtimeGeneration{};
-    uint64_t publicationEpoch{};
-    uint64_t publicationSequence{};
-    uint64_t publicationTimeline{};
-    uint64_t poolGeneration{};
-    uint64_t slot{};
-    uint64_t slotGeneration{};
-    uint64_t targetGeneration{};
-    uint64_t executorStatus{};
-    bool publicationPresent{};
-    bool operator==(const ReconcileDiagnosticState&) const = default;
   };
   struct SupersessionDiagnosticState
   {
@@ -262,22 +223,8 @@ private:
     uint64_t result{};
     bool operator==(const SupersessionDiagnosticState&) const = default;
   };
-  struct ExecutorFailureDiagnosticState
-  {
-    VulkanPqOutputExecutorStatus status{VulkanPqOutputExecutorStatus::SUCCESS};
-    uint64_t epoch{};
-    uint64_t timeline{};
-    uint64_t sourceTargetGeneration{};
-    uint64_t executionContextGeneration{};
-    bool operator==(const ExecutorFailureDiagnosticState&) const = default;
-  };
   mutable AdmissionDiagnosticState m_lastAdmissionDiagnostic;
-  mutable BlockedInputDiagnosticState m_lastBlockedInputDiagnostic;
-  mutable ReconcileDiagnosticState m_lastReconcileDiagnostic;
   mutable SupersessionDiagnosticState m_lastSupersessionDiagnostic;
-  mutable std::optional<ExecutorFailureDiagnosticState> m_lastExecutorFailureDiagnostic;
-  std::optional<VulkanPqOutputExecutorStatus> m_lastPendingExecutorStatus;
-  const char* m_lastPendingCompositionRejection{"NONE"};
   GraphicsExecutionContextIdentity m_identity;
   KODI::VIDEO::OutputOwnerInstanceIdentity m_candidate;
   uint64_t m_runtimeGeneration{};

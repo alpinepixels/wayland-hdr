@@ -280,6 +280,7 @@ public:
   }
   [[nodiscard]] VulkanCompositionWorkingMode Mode() const noexcept { return m_mode; }
   [[nodiscard]] VkExtent2D Extent() const noexcept { return m_extent; }
+  [[nodiscard]] uint64_t PoolGeneration() const noexcept { return m_poolGeneration; }
   //! Observe the immutable physical pool contract without acquiring a slot.
   [[nodiscard]] std::optional<VulkanCompositionTargetPreparation>
   ObservePreparation() const noexcept;
@@ -316,6 +317,13 @@ private:
   };
 
   [[nodiscard]] Slot* Find(const VulkanCompositionTargetIdentity&) noexcept;
+  void TraceTargetTransition(const Slot& slot,
+                             KODI::UTILS::FlightVulkanResourceReason reason,
+                             KODI::UTILS::FlightEvent event,
+                             VulkanCompositionTargetPoolStatus status,
+                             VulkanCompositionTargetSlotState before,
+                             VulkanCompositionTargetSlotState after,
+                             const VulkanCompletionToken* token = nullptr) const noexcept;
   void Contain(Slot&) noexcept;
   void AbandonLease(VulkanCompositionTargetLease&) noexcept;
 

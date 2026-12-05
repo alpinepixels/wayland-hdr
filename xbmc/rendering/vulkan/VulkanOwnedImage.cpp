@@ -1,8 +1,11 @@
 #include "VulkanOwnedImage.h"
 
+#include "utils/FlightRecorder.h"
+
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -15,6 +18,38 @@ uint64_t NextGeneration()
 {
   auto value = g_nextGeneration.fetch_add(1, std::memory_order_relaxed);
   return value == 0 ? g_nextGeneration.fetch_add(1, std::memory_order_relaxed) : value;
+}
+
+template<typename Handle>
+uint64_t HandleValue(Handle handle) noexcept
+{
+  if constexpr (std::is_pointer_v<Handle>)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+  else
+    return static_cast<uint64_t>(handle);
+}
+
+void TraceImage(KODI::UTILS::FlightVulkanResourceReason reason,
+                KODI::UTILS::FlightEvent event,
+                uint64_t generation,
+                const GraphicsExecutionContextIdentity& context,
+                VkFormat format,
+                VkExtent2D extent,
+                VkImageUsageFlags usage,
+                VkDeviceSize allocationSize,
+                uint32_t memoryTypeBits,
+                uint32_t memoryTypeIndex,
+                VkImage image,
+                VkDeviceMemory memory) noexcept
+{
+  if (!KODI::UTILS::FlightRecorderProfileIsEnabled(KODI::UTILS::FlightRecorderProfile::FULL))
+    return;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_RESOURCE, event, 0,
+      static_cast<uint16_t>(reason),
+      {generation, context.contextGeneration, context.physicalDevice.value, extent.width,
+       extent.height, static_cast<uint64_t>(format), usage, allocationSize, memoryTypeBits,
+       memoryTypeIndex, HandleValue(image), HandleValue(memory)});
 }
 
 bool ValidIdentity(const GraphicsExecutionContextIdentity& identity)
@@ -120,6 +155,11 @@ VulkanOwnedImage& VulkanOwnedImage::operator=(VulkanOwnedImage&& other) noexcept
 
 void VulkanOwnedImage::Reset() noexcept
 {
+  if (m_generation != 0)
+    TraceImage(KODI::UTILS::FlightVulkanResourceReason::IMAGE_RELEASED,
+               KODI::UTILS::FlightEvent::FREE, m_generation, m_executionContext, m_format,
+               m_extent, m_usage, 0, 0, UINT32_MAX,
+               m_image, m_memory);
   if (m_view != VK_NULL_HANDLE && m_api.destroyImageView != nullptr)
     m_api.destroyImageView(m_device, m_view, nullptr);
   if (m_image != VK_NULL_HANDLE && m_api.destroyImage != nullptr)
@@ -141,6 +181,11 @@ void VulkanOwnedImage::CommitCompletedLayout(VkImageLayout expectedOld,
 
 void VulkanOwnedImage::AbandonForDeviceTeardown() noexcept
 {
+  if (m_generation != 0)
+    TraceImage(KODI::UTILS::FlightVulkanResourceReason::IMAGE_ABANDONED,
+               KODI::UTILS::FlightEvent::RETIRE, m_generation, m_executionContext, m_format,
+               m_extent, m_usage, 0, 0, UINT32_MAX,
+               m_image, m_memory);
   m_image = VK_NULL_HANDLE;
   m_memory = VK_NULL_HANDLE;
   m_view = VK_NULL_HANDLE;
@@ -280,9 +325,14 @@ VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& a
     return result;
   }
   result.status = VulkanOwnedImageCreateStatus::SUCCESS;
+  const uint64_t generation = NextGeneration();
   result.image = std::unique_ptr<VulkanOwnedImage>(new VulkanOwnedImage(
-      physicalDevice, device, request.executionContext, NextGeneration(), request.format,
+      physicalDevice, device, request.executionContext, generation, request.format,
       request.extent, request.usage, image, memory, view, api));
+  TraceImage(KODI::UTILS::FlightVulkanResourceReason::IMAGE_ALLOCATED,
+             KODI::UTILS::FlightEvent::ADMIT, generation, request.executionContext, request.format,
+             request.extent, request.usage, requirements.size, requirements.memoryTypeBits,
+             memoryType, image, memory);
   return result;
 }
 

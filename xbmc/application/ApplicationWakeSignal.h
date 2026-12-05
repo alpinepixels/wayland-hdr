@@ -114,6 +114,8 @@ public:
   {
     Generation generation{};
     bool closed{};
+    uint64_t relatedIdentity{};
+    uint64_t dependencyTrace{};
   };
 
   //! Observe a notification domain without the unknown-work fallback used by waits.
@@ -123,7 +125,9 @@ public:
   {
     std::lock_guard lock(m_mutex);
     const auto index = static_cast<std::size_t>(reason);
-    return {index < REASON_COUNT ? m_reasonGenerations[index] : Generation{}, m_closed};
+    return {index < REASON_COUNT ? m_reasonGenerations[index] : Generation{}, m_closed,
+            index < REASON_COUNT ? m_reasonRelatedIdentities[index] : 0,
+            index < REASON_COUNT ? m_reasonDependencyTraces[index] : 0};
   }
 
   //! A selective wait may consume only the exact reason returned by that wait,
@@ -192,6 +196,7 @@ public:
   void Notify(ApplicationWakeReason reason = ApplicationWakeReason::UNSPECIFIED,
               std::uint64_t relatedIdentity = 0, std::uint64_t dependencyTrace = 0)
   {
+    const bool recorderEnabled = KODI::UTILS::FlightRecorderIsEnabled();
     Generation before;
     Generation after;
     {
@@ -201,6 +206,12 @@ public:
       before = m_generation;
       ++m_generation;
       after = m_generation;
+      const auto reasonIndex = ReasonIndex(reason);
+      if (recorderEnabled)
+      {
+        m_reasonRelatedIdentities[reasonIndex] = relatedIdentity;
+        m_reasonDependencyTraces[reasonIndex] = dependencyTrace;
+      }
       if (reason == ApplicationWakeReason::FRAME_CALLBACK)
       {
         m_previousFrameCallbackGeneration = m_reasonGenerations[ReasonIndex(reason)];
@@ -220,9 +231,7 @@ public:
         m_previousVideoAdmissionGeneration = m_reasonGenerations[ReasonIndex(reason)];
       m_reasonGenerations[ReasonIndex(reason)] = after;
     }
-    const auto issuedNs = KODI::UTILS::FlightRecorderIsEnabled()
-                              ? KODI::UTILS::FlightRecorderMonotonicNowNs()
-                              : 0;
+    const auto issuedNs = recorderEnabled ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
     m_changed.notify_all();
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
@@ -541,6 +550,8 @@ private:
   Generation m_generation{0};
   // Latest global sequence per reason, not a consumed event or another owner.
   std::array<Generation, REASON_COUNT> m_reasonGenerations{};
+  std::array<uint64_t, REASON_COUNT> m_reasonRelatedIdentities{};
+  std::array<uint64_t, REASON_COUNT> m_reasonDependencyTraces{};
   Generation m_previousFrameCallbackGeneration{};
   uint64_t m_frameCallbackNotificationIdentity{};
   Generation m_previousFeedbackGeneration{};

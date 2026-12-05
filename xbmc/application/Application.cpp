@@ -3175,9 +3175,14 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
           {
             const bool accepted = winSystem->ProgressOwnerVideoComposition(true);
             nativeProgressed = nativeProgressed || accepted;
+            // A fused selected output may already be complete. Establish its
+            // future latch hold now, before observing the wait, without a second
+            // selection, GPU submission or native presentation opportunity.
+            const bool releaseHeld = accepted && !m_bStop && !work.IsClosed() &&
+                observed == work.Snapshot() && winSystem->ProgressOwnerSelectedVideoReleaseHold();
             KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-                "VULKAN-FRAME-DISPATCH OWNER_SELECTED_COMPOSITION_CONTINUATION iteration={} accepted={}",
-                KODI::UTILS::CurrentFlightApplicationIteration(), accepted);
+                "VULKAN-FRAME-DISPATCH OWNER_SELECTED_COMPOSITION_CONTINUATION iteration={} accepted={} releaseHeld={}",
+                KODI::UTILS::CurrentFlightApplicationIteration(), accepted, releaseHeld);
           }
           const auto videoWait = winSystem->ObserveOwnerVideoWait();
           if (ownerGuiConsidered)
@@ -6268,12 +6273,87 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
   if (work.IsClosed())
     return false;
   const auto start = KODI::UTILS::CAUSAL::Enabled() ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  CApplicationWakeSignal::ReasonMask observedReasons{};
+  uint64_t* lastObserved{};
+  if (start)
+  {
+    switch (operation)
+    {
+      case OwnerNativeWork::EXECUTION:
+        observedReasons = CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
+        lastObserved = &m_lastOwnerExecutionNotification;
+        break;
+      case OwnerNativeWork::RENDERER_RETIREMENT:
+        observedReasons = CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::GPU_COMPLETION) |
+                          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT) |
+                          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::PRESENTATION_CANDIDATE) |
+                          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK) |
+                          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
+                          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT) |
+                          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::RENDER_MANAGER_MAINTENANCE);
+        lastObserved = &m_lastOwnerRendererRetirementNotification;
+        break;
+      case OwnerNativeWork::PRESENTATION_FEEDBACK:
+        observedReasons = CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK);
+        lastObserved = &m_lastOwnerFeedbackNotification;
+        break;
+      case OwnerNativeWork::VIDEO_PREPARATION:
+        observedReasons = CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION) |
+                          CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
+        lastObserved = &m_lastOwnerVideoPreparationNotification;
+        break;
+      default:
+        break;
+    }
+  }
+  const uint64_t lastObservedBefore = lastObserved ? *lastObserved : 0;
+  const uint64_t wakeGenerationBefore = start ? work.Snapshot() : 0;
+  const auto deadlines = start ? winSystem->GetOwnerPresentationDeadlines()
+                               : OwnerPresentationDeadlines{};
+  const uint64_t selectionDeadlineNs = deadlines.videoSelection
+                                           ? KODI::UTILS::CAUSAL::Ns(*deadlines.videoSelection)
+                                           : 0;
+  const uint64_t presentationDeadlineNs = deadlines.presentationRelease
+                                              ? KODI::UTILS::CAUSAL::Ns(*deadlines.presentationRelease)
+                                              : 0;
+  const uint64_t operationIdentity = start ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+  const uint64_t cpuStart = start ? KODI::UTILS::CAUSAL::CpuNs() : 0;
+  if (start)
+    KODI::UTILS::CAUSAL::Record(
+        KODI::UTILS::CAUSAL::OWNER_OPERATION, KODI::UTILS::FlightEvent::SPAN_BEGIN, 0,
+        {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(operation),
+         start, cpuStart, operationIdentity, observedReasons, lastObservedBefore,
+         wakeGenerationBefore, selectionDeadlineNs, presentationDeadlineNs, 0, 0});
   const auto finish = [&](bool result) {
     if (start)
-      KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::OWNER_OPERATION,
-          KODI::UTILS::FlightEvent::COMPLETE, result,
+    {
+      const uint64_t finishNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+      const uint64_t cpuFinish = KODI::UTILS::CAUSAL::CpuNs();
+      const uint64_t lastObservedAfter = lastObserved ? *lastObserved : lastObservedBefore;
+      const uint64_t wakeGenerationAfter = work.Snapshot();
+      KODI::UTILS::CAUSAL::Record(
+          KODI::UTILS::CAUSAL::OWNER_OPERATION, KODI::UTILS::FlightEvent::SPAN_END, result,
           {KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(operation),
-           start, KODI::UTILS::FlightRecorderMonotonicNowNs()});
+           finishNs, cpuFinish, operationIdentity, lastObservedAfter, wakeGenerationAfter,
+           0, 0, 0, 0, 0});
+      for (std::size_t index = 1; index < static_cast<std::size_t>(ApplicationWakeReason::COUNT);
+           ++index)
+      {
+        const auto reason = static_cast<ApplicationWakeReason>(index);
+        if (!(observedReasons & CApplicationWakeSignal::ReasonBit(reason)))
+          continue;
+        const auto observation = work.ObserveExactReason(reason);
+        if (!lastObserved || observation.generation <= lastObservedBefore ||
+            observation.generation > lastObservedAfter)
+          continue;
+        KODI::UTILS::CAUSAL::Record(
+            KODI::UTILS::CAUSAL::OWNER_OPERATION, KODI::UTILS::FlightEvent::STATE, result,
+            {operationIdentity, KODI::UTILS::CurrentFlightApplicationIteration(),
+             static_cast<uint64_t>(operation), static_cast<uint64_t>(reason),
+             observation.generation, observation.relatedIdentity, observation.dependencyTrace,
+             lastObservedBefore, lastObservedAfter, wakeGenerationBefore, wakeGenerationAfter});
+      }
+    }
     return result;
   };
   switch (operation)

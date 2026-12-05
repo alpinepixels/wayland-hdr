@@ -757,7 +757,7 @@ public:
       const HostActivationTicket&,
       const VulkanRuntimeRealizationKey&,
       const VulkanWaylandPresentationTargetIdentity&,
-      const VulkanCompositionTargetIdentity&) noexcept
+      const VulkanLogicalCompositionPreparation&) noexcept
   {
     return false;
   }
@@ -772,7 +772,7 @@ public:
       const VulkanRuntimeRealizationKey&,
       const VulkanWaylandPresentationTargetIdentity&,
       const VulkanWaylandPresentationTargetIdentity&,
-      const VulkanCompositionTargetIdentity&) noexcept
+      const VulkanLogicalCompositionPreparation&) noexcept
   {
     return false;
   }
@@ -787,7 +787,7 @@ public:
       const VulkanRuntimeRealizationKey&,
       const VulkanWaylandPresentationTargetIdentity&,
       const VulkanWaylandPresentationTargetIdentity&,
-      const VulkanCompositionTargetIdentity&) noexcept
+      const VulkanLogicalCompositionPreparation&) noexcept
   {
     return false;
   }
@@ -985,7 +985,7 @@ public:
     std::optional<VulkanVideoOutputActivationAuthority> videoOutputActivationAuthority;
     std::optional<VulkanRuntimeRealizationKey> initialRealization;
     std::optional<VulkanWaylandPresentationTargetIdentity> initialNativeTarget;
-    std::optional<VulkanCompositionTargetIdentity> initialCompositionTarget;
+    std::optional<VulkanLogicalCompositionPreparation> initialCompositionPreparation;
     PredecessorBackingDisposition predecessorBacking{PredecessorBackingDisposition::NO_PREDECESSOR};
     std::optional<VulkanWaylandPresentationTargetIdentity> predecessorRetiredTarget;
     std::optional<PreservedPredecessorBackingEvidence> preservedPredecessorBacking;
@@ -1020,8 +1020,8 @@ public:
                initialNativeTarget->presentationGeneration == candidateTarget.generation.value &&
                initialNativeTarget->surface == candidateTarget.identity.surface &&
                initialNativeTarget->drawable == candidateTarget.identity.drawable &&
-               initialCompositionTarget && initialCompositionTarget->IsValid() &&
-               initialCompositionTarget->executionContext ==
+               initialCompositionPreparation && initialCompositionPreparation->IsValid() &&
+               initialCompositionPreparation->executionContext ==
                    initialNativeTarget->executionContext;
       }
 
@@ -1090,8 +1090,8 @@ public:
                *initialNativeTarget == preservedPredecessorBacking->successorNativeTarget &&
                initialRealization->physicalDevice ==
                    initialNativeTarget->executionContext.physicalDevice &&
-               initialCompositionTarget && initialCompositionTarget->IsValid() &&
-               initialCompositionTarget->executionContext ==
+               initialCompositionPreparation && initialCompositionPreparation->IsValid() &&
+               initialCompositionPreparation->executionContext ==
                    initialNativeTarget->executionContext;
       }
 
@@ -1150,8 +1150,8 @@ public:
             *initialNativeTarget != preservedPredecessorBacking->successorNativeTarget ||
             initialRealization->physicalDevice !=
                 initialNativeTarget->executionContext.physicalDevice ||
-            !initialCompositionTarget || !initialCompositionTarget->IsValid() ||
-            initialCompositionTarget->executionContext !=
+            !initialCompositionPreparation || !initialCompositionPreparation->IsValid() ||
+            initialCompositionPreparation->executionContext !=
                 initialNativeTarget->executionContext)
           return false;
 

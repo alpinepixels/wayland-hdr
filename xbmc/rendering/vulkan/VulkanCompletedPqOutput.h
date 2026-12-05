@@ -55,6 +55,10 @@ struct VulkanCompletedPqOutput
 
   std::optional<KODI::VIDEO::VideoPresentationOutputRetentionLease>
       presentationOutputRetentionLease{};
+  //! Present for fused output. The physical composition target is intentionally absent.
+  std::optional<VulkanLogicalCompositionContract> logicalComposition;
+  //! Fused output realization identity; legacy PQ output remains tied to its source target.
+  uint64_t realizationGeneration{};
 
   [[nodiscard]] bool AttachPresentationRetentionLease(
       const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept
@@ -109,7 +113,14 @@ struct VulkanCompletedPqOutput
            (view.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
             view.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
            executionContext.IsValid() && view.handle.executionContext == executionContext &&
-           source.IsValid() && source.executionContext == executionContext &&
+           (source.IsValid() || logicalComposition.has_value()) &&
+           (!source.IsValid() || source.executionContext == executionContext) &&
+           (!logicalComposition ||
+            (logicalComposition->IsValid() &&
+             logicalComposition->executionContext == executionContext &&
+             logicalComposition->extent.width == view.extent.width &&
+             logicalComposition->extent.height == view.extent.height &&
+             realizationGeneration != 0)) &&
            candidate.IsValid() && runtimeGeneration != 0 &&
            transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
            primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
@@ -146,14 +157,31 @@ struct VulkanCompletedPqOutput
 class VulkanCompletedPqOutputPublication final
 {
 public:
+  enum class PublishResult
+  {
+    PUBLISHED,
+    OCCUPIED,
+    INVALID_OUTPUT,
+    GENERATION_EXHAUSTED,
+  };
+
   [[nodiscard]] bool Publish(VulkanCompletedPqOutput output) noexcept
   {
-    if (m_current || !output.IsValid() ||
-        m_nextPublicationGeneration == std::numeric_limits<uint64_t>::max())
-      return false;
+    return TryPublish(output) == PublishResult::PUBLISHED;
+  }
+
+  //! A rejected attempt leaves the exact completed output and its lease with the caller.
+  [[nodiscard]] PublishResult TryPublish(VulkanCompletedPqOutput& output) noexcept
+  {
+    if (m_current)
+      return PublishResult::OCCUPIED;
+    if (!output.IsValid())
+      return PublishResult::INVALID_OUTPUT;
+    if (m_nextPublicationGeneration == std::numeric_limits<uint64_t>::max())
+      return PublishResult::GENERATION_EXHAUSTED;
     output.publicationGeneration = ++m_nextPublicationGeneration;
     m_current.emplace(std::move(output));
-    return true;
+    return PublishResult::PUBLISHED;
   }
 
   [[nodiscard]] std::optional<VulkanCompletedPqOutput> Take() noexcept

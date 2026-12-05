@@ -461,7 +461,8 @@ void VulkanRuntimePqPresentationGraph::CaptureFirstCandidatePresentOperation() n
 
 bool VulkanRuntimePqPresentationGraph::RetireUnsubmittedFirstCandidateVideoOutput() noexcept
 {
-  return CancelPendingAcquire() == VulkanRuntimePqPresentationGraphStatus::CANCELLED;
+  return CanRetireUnsubmittedFirstCandidateVideoOutput() &&
+         CancelPendingAcquire() == VulkanRuntimePqPresentationGraphStatus::CANCELLED;
 }
 
 bool VulkanRuntimePqPresentationGraph::CanRetireUnsubmittedFirstCandidateVideoOutput() const noexcept
@@ -1069,9 +1070,31 @@ void VulkanRuntimePqPresentationGraph::RecordShutdownOwnership(
 VulkanRuntimePqPresentationGraphStatus
 VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
 {
-  if (!CanRetireUnsubmittedFirstCandidateVideoOutput())
-    return VulkanRuntimePqPresentationGraphStatus::FAILED;
-  m_firstCandidateVideoCancellationStarted = true;
+  const bool hasFirstCandidateSeal =
+      m_firstCandidateVideoOutput || m_firstCandidateVideoOutputIdentity ||
+      m_firstCandidateVideoWorkTicket || m_firstCandidateVideoRetentionLeaseIdentity ||
+      m_firstCandidateVideoPresentOperation || m_firstCandidateVideoOutputPromoted ||
+      m_firstCandidateVideoCancellationStarted;
+  if (hasFirstCandidateSeal)
+  {
+    // First-candidate cancellation still requires the exact immutable seal and lease.
+    if (!CanRetireUnsubmittedFirstCandidateVideoOutput())
+      return VulkanRuntimePqPresentationGraphStatus::FAILED;
+    m_firstCandidateVideoCancellationStarted = true;
+  }
+  else if (m_executor)
+  {
+    // Ordinary output has no first-candidate seal. Its own exact completed source and
+    // executor/lifecycle authority establish whether it can be cancelled before submission.
+    // Never borrow a first-candidate retention lease or retire accepted native work here.
+    const auto* output = m_executor->CompletedSource();
+    if (!m_output || !output || !output->IsValid() ||
+        output->candidate != m_output->CandidateIdentity() ||
+        output->runtimeGeneration != m_output->RuntimeGeneration() ||
+        output->executionContext != m_identity || output->presentationOutputRetentionLease ||
+        !m_executor->CanCancelBeforeNativeSubmission())
+      return VulkanRuntimePqPresentationGraphStatus::FAILED;
+  }
 
   if (m_executor)
   {

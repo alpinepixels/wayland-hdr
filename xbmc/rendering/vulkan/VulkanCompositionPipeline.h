@@ -3,6 +3,7 @@
 #include "VulkanCompositionPrimitive.h"
 #include "VulkanDescriptorNativeApi.h"
 #include "VulkanDescriptorSetRecycler.h"
+#include "VulkanDeferredRetirement.h"
 #include "VulkanGraphicsPipeline.h"
 
 #include <memory>
@@ -32,10 +33,11 @@ struct VulkanCompositionDescriptorSetResult;
   return mode == VulkanCompositionMode::VIDEO_GUI ? 2U : 1U;
 }
 
-class VulkanCompositionDescriptorSet final
+class VulkanCompositionDescriptorSet final : public VulkanDeferredRetirementItem
 {
 public:
-  ~VulkanCompositionDescriptorSet();
+  ~VulkanCompositionDescriptorSet() override;
+  void AbandonForDeviceTeardown() noexcept override { m_lease.AbandonForDeviceTeardown(); }
   VulkanCompositionDescriptorSet(const VulkanCompositionDescriptorSet&) = delete;
   VulkanCompositionDescriptorSet& operator=(const VulkanCompositionDescriptorSet&) = delete;
 
@@ -82,6 +84,11 @@ struct VulkanCompositionDescriptorSetResult
     const VulkanDevice& device, VulkanDescriptorSetRecycler& recycler,
     const VulkanCompositionDescriptorImages& images,
     const VulkanDescriptorNativeApi& descriptorApi) noexcept;
+
+//! Creates the mode-specific descriptor contract independently of a graphics pipeline.
+[[nodiscard]] VkDescriptorSetLayout CreateVulkanCompositionDescriptorLayout(
+    const VulkanDevice& device, VulkanCompositionMode mode,
+    const VulkanDescriptorNativeApi& descriptorApi = {});
 
 struct VulkanCompositionPipelineResult
 {

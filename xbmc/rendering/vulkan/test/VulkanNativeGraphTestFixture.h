@@ -49,6 +49,7 @@ struct NativeGraphState
   bool completeOnExactShutdownWait{false};
   unsigned int exactShutdownWaitTimeouts{};
   VkResult counterResult{VK_SUCCESS};
+  std::optional<VkResult> nextTimelineMarkerSubmitResult;
   unsigned int counterQueries{};
   VkResult waitResult{VK_SUCCESS};
   VkResult acquireResult{VK_SUCCESS};
@@ -59,6 +60,7 @@ struct NativeGraphState
   std::vector<NativeGraphPresentFence> presentFences;
   std::vector<std::pair<VkFence, VkResult>> presentFenceStatusByFence;
   std::vector<std::pair<VkSwapchainKHR, VkResult>> presentFenceStatusBySwapchain;
+  std::vector<std::pair<VkFence, VkResult>> presentFenceStatusQueries;
   VkResult presentFenceWaitResult{VK_SUCCESS};
   bool enableSwapchainMaintenance1{};
   unsigned int presentFenceCreates{};
@@ -80,7 +82,8 @@ struct NativeGraphState
   unsigned int descriptorWrites{};
   unsigned int outputDrawCalls{};
   unsigned int pqOutputDrawCalls{};
-  std::function<void()> beforeCompositionDraw;
+  unsigned int fusedOutputDrawCalls{};
+  std::function<void()> beforeFusedOutputDraw;
   unsigned int copyImageCalls{};
   unsigned int deviceWaitIdleCalls{};
   VkExtent2D surfaceExtent{64, 36};
@@ -387,6 +390,14 @@ inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
     return VK_ERROR_DEVICE_LOST;
   if (submits)
   {
+    if (submits->commandBufferCount == 0 && submits->signalSemaphoreCount != 0 &&
+        submits->pNext && state->nextTimelineMarkerSubmitResult)
+    {
+      const auto result = *state->nextTimelineMarkerSubmitResult;
+      state->nextTimelineMarkerSubmitResult.reset();
+      if (result != VK_SUCCESS)
+        return result;
+    }
     NativeGraphSubmission submission;
     submission.commandBufferCount = submits->commandBufferCount;
     const auto* timeline = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(submits->pNext);
@@ -721,29 +732,37 @@ inline VKAPI_ATTR VkResult VKAPI_CALL ResetPresentFences(VkDevice, uint32_t coun
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL QueryPresentFence(VkDevice, VkFence fence)
 {
+  VkResult result = g_nativeGraphState->presentFenceStatus;
   if (std::find(g_nativeGraphState->acquireFences.begin(),
                 g_nativeGraphState->acquireFences.end(), fence) !=
       g_nativeGraphState->acquireFences.end())
-    return g_nativeGraphState->acquireFenceStatus;
-  const auto present = std::find_if(
-      g_nativeGraphState->presentFences.rbegin(), g_nativeGraphState->presentFences.rend(),
-      [fence](const auto& item) { return item.fence == fence; });
-  if (present != g_nativeGraphState->presentFences.rend())
+    result = g_nativeGraphState->acquireFenceStatus;
+  else
   {
-    const auto exactStatus = std::find_if(
-        g_nativeGraphState->presentFenceStatusByFence.rbegin(),
-        g_nativeGraphState->presentFenceStatusByFence.rend(),
-        [fence](const auto& item) { return item.first == fence; });
-    if (exactStatus != g_nativeGraphState->presentFenceStatusByFence.rend())
-      return exactStatus->second;
-    const auto status = std::find_if(
-        g_nativeGraphState->presentFenceStatusBySwapchain.rbegin(),
-        g_nativeGraphState->presentFenceStatusBySwapchain.rend(),
-        [&present](const auto& item) { return item.first == present->swapchain; });
-    if (status != g_nativeGraphState->presentFenceStatusBySwapchain.rend())
-      return status->second;
+    const auto present = std::find_if(
+        g_nativeGraphState->presentFences.rbegin(), g_nativeGraphState->presentFences.rend(),
+        [fence](const auto& item) { return item.fence == fence; });
+    if (present != g_nativeGraphState->presentFences.rend())
+    {
+      const auto exactStatus = std::find_if(
+          g_nativeGraphState->presentFenceStatusByFence.rbegin(),
+          g_nativeGraphState->presentFenceStatusByFence.rend(),
+          [fence](const auto& item) { return item.first == fence; });
+      if (exactStatus != g_nativeGraphState->presentFenceStatusByFence.rend())
+        result = exactStatus->second;
+      else
+      {
+        const auto status = std::find_if(
+            g_nativeGraphState->presentFenceStatusBySwapchain.rbegin(),
+            g_nativeGraphState->presentFenceStatusBySwapchain.rend(),
+            [&present](const auto& item) { return item.first == present->swapchain; });
+        if (status != g_nativeGraphState->presentFenceStatusBySwapchain.rend())
+          result = status->second;
+      }
+    }
   }
-  return g_nativeGraphState->presentFenceStatus;
+  g_nativeGraphState->presentFenceStatusQueries.emplace_back(fence, result);
+  return result;
 }
 inline VKAPI_ATTR VkResult VKAPI_CALL WaitPresentFence(VkDevice, uint32_t count,
                                                        const VkFence*, VkBool32,
@@ -781,6 +800,17 @@ inline VKAPI_ATTR void VKAPI_CALL PqOutputDraw(VkCommandBuffer commandBuffer,
   ++g_nativeGraphState->pqOutputDrawCalls;
   Draw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
 }
+inline VKAPI_ATTR void VKAPI_CALL FusedOutputDraw(VkCommandBuffer commandBuffer,
+                                                  uint32_t vertexCount,
+                                                  uint32_t instanceCount,
+                                                  uint32_t firstVertex,
+                                                  uint32_t firstInstance)
+{
+  if (g_nativeGraphState->beforeFusedOutputDraw)
+    g_nativeGraphState->beforeFusedOutputDraw();
+  ++g_nativeGraphState->fusedOutputDrawCalls;
+  Draw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+}
 inline VulkanPqOutputNativeApi PqOutputApi()
 {
   return {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
@@ -803,6 +833,8 @@ inline VulkanNativeRuntimeApis NativeApis()
   apis.presentation = {PipelineBarrier, CopyImage};
   apis.output = {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
                  BindDescriptorSets, PushConstants, OutputDraw};
+  apis.fusedOutput = {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
+                      BindDescriptorSets, PushConstants, FusedOutputDraw};
   return apis;
 }
 
@@ -821,12 +853,7 @@ inline VulkanCompositionNativeApi CompositionApi()
 {
   return {BeginRendering, EndRendering, BindPipeline, SetViewport, SetScissor,
           BindDescriptorSets, PushConstants,
-          [](VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
-             uint32_t firstVertex, uint32_t firstInstance) {
-            if (g_nativeGraphState->beforeCompositionDraw)
-              g_nativeGraphState->beforeCompositionDraw();
-            Draw(commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
-          }};
+          Draw};
 }
 
 inline KODI::VIDEO::VideoOutputContractGenerations OutputGenerations(uint64_t executionGeneration)

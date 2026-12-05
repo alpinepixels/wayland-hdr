@@ -83,6 +83,12 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkSubmitted(
                 : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
 }
 
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::ContainAfterIssue() noexcept
+{
+  return m_pool ? m_pool->ContainAfterIssue(*this)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetLease::ReleaseAcquired() noexcept
 {
   return m_pool ? m_pool->ReleaseAcquired(*this) : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
@@ -247,6 +253,19 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkSubmitted(
   RecordSlotTransition(*target, before, target->state,
                        VulkanOutputTargetPoolStatus::PENDING, 3);
   return VulkanOutputTargetPoolStatus::PENDING;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::ContainAfterIssue(
+    VulkanOutputTargetLease& lease) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || !lease.m_active ||
+      (target->state != VulkanOutputTargetState::ACQUIRED &&
+       target->state != VulkanOutputTargetState::PENDING))
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  Contain(*target);
+  InvalidateLease(lease);
+  return VulkanOutputTargetPoolStatus::CONTAINED;
 }
 
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::ReleaseAcquired(
@@ -510,6 +529,20 @@ void VulkanOutputTargetPool::RecordSlotTransition(
        static_cast<uint64_t>(before), static_cast<uint64_t>(after),
        token.timelineValue, token.presentationGeneration,
        (static_cast<uint64_t>(token.queue.family) << 32) | token.queue.index});
+  if (KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::FULL))
+  {
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::VULKAN_RESOURCE, event,
+        static_cast<uint16_t>(status),
+        static_cast<uint16_t>(KODI::UTILS::FlightVulkanResourceReason::OUTPUT_TARGET),
+        {target.handle.poolGeneration, target.handle.slot, target.handle.slotGeneration,
+         target.handle.targetGeneration, target.handle.imageGeneration,
+         m_commandOrigin.ownerIdentity, m_commandOrigin.runtimeGeneration,
+         m_executionContext.contextGeneration, static_cast<uint64_t>(before),
+         static_cast<uint64_t>(after), token.timelineValue,
+         (static_cast<uint64_t>(token.queue.family) << 32) | token.queue.index});
+  }
 }
 
 void VulkanOutputTargetPool::AdvanceGeneration(Target& target) noexcept

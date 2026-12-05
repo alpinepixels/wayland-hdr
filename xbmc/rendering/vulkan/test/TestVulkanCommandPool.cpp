@@ -56,6 +56,7 @@ struct CommandState
   int submitCalls{};
   int queryCreates{}, queryDestroys{}, queryResets{}, timestampWrites{}, queryReads{};
   VkResult queryCreateResult{VK_SUCCESS}, queryReadResult{VK_SUCCESS};
+  uint64_t queryStartAvailable{1}, queryEndAvailable{1};
   VkQueryResultFlags queryReadFlags{};
   std::vector<uint32_t> queryIndices;
   std::vector<VkPipelineStageFlagBits> timestampStages;
@@ -193,13 +194,15 @@ VKAPI_ATTR VkResult VKAPI_CALL ReadQueries(VkDevice device, VkQueryPool, uint32_
 {
   EXPECT_EQ(device, Device);
   EXPECT_EQ(count, 2U);
-  EXPECT_EQ(size, 2 * sizeof(uint64_t));
-  EXPECT_EQ(stride, sizeof(uint64_t));
+  EXPECT_EQ(size, 4 * sizeof(uint64_t));
+  EXPECT_EQ(stride, 2 * sizeof(uint64_t));
   EXPECT_EQ(flags & VK_QUERY_RESULT_WAIT_BIT, 0U);
+  EXPECT_NE(flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT, 0U);
   g_command->queryReadFlags = flags;
   ++g_command->queryReads;
   auto* ticks = static_cast<uint64_t*>(data);
-  ticks[0] = 100; ticks[1] = 200;
+  ticks[0] = 100; ticks[1] = g_command->queryStartAvailable;
+  ticks[2] = 200; ticks[3] = g_command->queryEndAvailable;
   return g_command->queryReadResult;
 }
 
@@ -962,6 +965,28 @@ TEST_F(VulkanCommandPoolTest, TimestampUnavailableReadDoesNotDelayAuthoritativeC
   EXPECT_EQ(completionState.waitCalls, 0);
   pool.reset();
   EXPECT_EQ(command.queryDestroys, 1);
+}
+
+TEST_F(VulkanCommandPoolTest, UnavailableTimestampSampleDoesNotDelayExactCommandCompletion)
+{
+  TimestampQueue();
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  ASSERT_TRUE(pool->EnableGpuTimestampsForDiagnostics());
+  command.queryStartAvailable = 0;
+  command.queryEndAvailable = 0;
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
+
+  completionState.counter = 1;
+  EXPECT_EQ(pool->Poll(recording, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_TRUE(pool->IsQuiescent());
+  EXPECT_EQ(command.queryReads, 1);
+  EXPECT_NE(command.queryReadFlags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT, 0U);
+  EXPECT_EQ(command.queryReadFlags & VK_QUERY_RESULT_WAIT_BIT, 0U);
+  EXPECT_EQ(completionState.waitCalls, 0);
 }
 
 TEST_F(VulkanCommandPoolTest, UnsupportedTimestampsLeaveNormalCommandLifecycleAvailable)

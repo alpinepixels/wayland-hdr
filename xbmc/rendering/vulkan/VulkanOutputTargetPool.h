@@ -145,6 +145,9 @@ public:
 
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
       const VulkanCompletionToken& token) noexcept;
+  //! Permanently contain this exact target after queue work may have been issued but its
+  //! completion/ownership marker could not be committed. The image is never returned to FREE.
+  [[nodiscard]] VulkanOutputTargetPoolStatus ContainAfterIssue() noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired() noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete() noexcept;
   //! Bind a later read/copy submission to a producer-complete target lease.
@@ -197,6 +200,8 @@ public:
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
       VulkanOutputTargetLease& lease, const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus ContainAfterIssue(
+      VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired(
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus Poll() noexcept;

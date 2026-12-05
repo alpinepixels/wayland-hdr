@@ -3,9 +3,7 @@ set(SOURCES VulkanLifetime.cpp
             VulkanCompletionAuthority.cpp
             VulkanDeferredRetirement.cpp
             VulkanCommandPool.cpp
-            VulkanCompositionTargetPool.cpp
             VulkanCompositionPrimitive.cpp
-            VulkanCompositionFrameExecutor.cpp
             VulkanOwnedImage.cpp
             VulkanImageLayout.cpp
             VulkanOffscreenTarget.cpp
@@ -53,15 +51,12 @@ list(APPEND SOURCES VulkanVideoRenderer.cpp)
 list(APPEND SOURCES VulkanColorOperations.cpp)
 list(APPEND SOURCES VulkanRuntimeSdrOutputGraph.cpp)
 list(APPEND SOURCES VulkanRuntimePresentationGraph.cpp)
-list(APPEND SOURCES VulkanSdrOutputPipeline.cpp)
-list(APPEND SOURCES VulkanPqOutputPipeline.cpp)
-list(APPEND SOURCES VulkanRuntimeSdrOutputDescriptor.cpp)
 list(APPEND SOURCES VulkanDescriptorSetRecycler.cpp)
 list(APPEND SOURCES VulkanCompletedSdrOutput.cpp)
-list(APPEND SOURCES VulkanSdrOutputExecutor.cpp)
-list(APPEND SOURCES VulkanPqOutputExecutor.cpp)
-list(APPEND SOURCES VulkanRuntimePqOutputDescriptor.cpp VulkanRuntimePqOutputGraph.cpp)
+list(APPEND SOURCES VulkanRuntimePqOutputGraph.cpp)
 list(APPEND SOURCES VulkanRuntimePqPresentationGraph.cpp)
+list(APPEND SOURCES VulkanFusedOutputPipeline.cpp VulkanFusedOutputPrimitive.cpp
+                    VulkanFusedOutputExecutor.cpp)
 
 set(HEADERS VulkanDevice.h
             VulkanNativeOutputPolicy.h
@@ -139,7 +134,7 @@ list(APPEND HEADERS VulkanSdrOutputPipeline.h)
 list(APPEND HEADERS VulkanPqOutputPipeline.h)
 list(APPEND HEADERS VulkanColorOperations.h)
 list(APPEND HEADERS VulkanPqOutputExecutor.h VulkanCompletedPqOutput.h VulkanPqOutputSourceBinding.h)
-list(APPEND HEADERS VulkanRuntimePqOutputDescriptor.h VulkanRuntimePqOutputGraph.h
+list(APPEND HEADERS VulkanRuntimePqOutputGraph.h
                     VulkanRuntimePqOutputContract.h VulkanRuntimePqPresentationGraph.h)
 list(APPEND HEADERS VulkanRuntimeSdrOutputDescriptor.h)
 list(APPEND HEADERS decode/VulkanDecodeBackend.h decode/VulkanDecodeCapability.h
@@ -147,6 +142,8 @@ list(APPEND HEADERS decode/VulkanDecodeBackend.h decode/VulkanDecodeCapability.h
                     decode/VulkanDecodedPicture.h)
 list(APPEND HEADERS VulkanCompletedSdrOutput.h)
 list(APPEND HEADERS VulkanSdrOutputExecutor.h)
+list(APPEND HEADERS VulkanFusedOutputPipeline.h VulkanFusedOutputPrimitive.h
+                    VulkanFusedOutputExecutor.h)
 
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)
 list(APPEND SOURCES VulkanOutputTransformContract.cpp)
@@ -294,8 +291,42 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
             ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
     VERBATIM)
   add_custom_target(vulkan_pq_output_shader_assets DEPENDS ${VULKAN_PQ_OUTPUT_SHADER_HEADER})
-  add_dependencies(rendering_vulkan vulkan_pq_output_shader_assets)
   target_include_directories(${CORE_LIBRARY} PRIVATE ${VULKAN_PQ_OUTPUT_SHADER_DIR})
+  set(VULKAN_FUSED_OUTPUT_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/generated-vulkan-fused-output-shaders)
+  set(VULKAN_FUSED_OUTPUT_SHADER_SOURCE
+      ${CMAKE_SOURCE_DIR}/system/shaders/Vulkan/vulkan_fused_composition_output.frag)
+  set(VULKAN_FUSED_OUTPUT_SHADER_HEADERS)
+  function(add_fused_output_shader_set name mode output)
+    set(fragment_spv ${VULKAN_FUSED_OUTPUT_SHADER_DIR}/${name}.frag.spv)
+    set(header ${VULKAN_FUSED_OUTPUT_SHADER_DIR}/${name}.h)
+    add_custom_command(
+      OUTPUT ${header}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${VULKAN_FUSED_OUTPUT_SHADER_DIR}
+      COMMAND ${GLSLANG_VALIDATOR} -V --target-env vulkan1.3
+              -DFUSED_MODE=${mode} -DFUSED_OUTPUT=${output}
+              -o ${fragment_spv} ${VULKAN_FUSED_OUTPUT_SHADER_SOURCE}
+      COMMAND ${CMAKE_COMMAND}
+              -DINPUT_VERTEX=${VULKAN_SDR_OUTPUT_SHADER_DIR}/vulkan_sdr_output.vert.spv
+              -DINPUT_FRAGMENT=${fragment_spv}
+              -DOUTPUT=${header}
+              -DNAME=${name}
+              -P ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
+      DEPENDS ${VULKAN_FUSED_OUTPUT_SHADER_SOURCE}
+              ${VULKAN_SDR_OUTPUT_SHADER_HEADER}
+              ${CMAKE_SOURCE_DIR}/cmake/scripts/GenerateVulkanShaderHeader.cmake
+      VERBATIM)
+    set(VULKAN_FUSED_OUTPUT_SHADER_HEADERS
+        ${VULKAN_FUSED_OUTPUT_SHADER_HEADERS} ${header} PARENT_SCOPE)
+  endfunction()
+  add_fused_output_shader_set(VulkanFusedGuiOnlySdrShaderSet 0 0)
+  add_fused_output_shader_set(VulkanFusedVideoOnlySdrShaderSet 1 0)
+  add_fused_output_shader_set(VulkanFusedVideoGuiSdrShaderSet 2 0)
+  add_fused_output_shader_set(VulkanFusedGuiOnlyPqShaderSet 0 1)
+  add_fused_output_shader_set(VulkanFusedVideoOnlyPqShaderSet 1 1)
+  add_fused_output_shader_set(VulkanFusedVideoGuiPqShaderSet 2 1)
+  add_custom_target(vulkan_fused_output_shader_assets DEPENDS ${VULKAN_FUSED_OUTPUT_SHADER_HEADERS})
+  add_dependencies(rendering_vulkan vulkan_fused_output_shader_assets)
+  target_include_directories(${CORE_LIBRARY} PRIVATE ${VULKAN_FUSED_OUTPUT_SHADER_DIR})
   set(VULKAN_GUI_SHADER_CHECK_OUTPUTS
       ${VULKAN_GUI_SHADER_CHECK_DIR}/vulkan_gui_textured.vert.spv
       ${VULKAN_GUI_SHADER_CHECK_DIR}/vulkan_gui_textured.frag.spv)

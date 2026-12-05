@@ -28,6 +28,7 @@ struct VulkanNativeRuntimeApis
   VulkanDescriptorNativeApi descriptors{};
   VulkanWaylandPresentationNativeApi presentation{};
   VulkanSdrOutputNativeApi output{};
+  VulkanFusedOutputNativeApi fusedOutput{};
 };
 
 //! Immutable, pre-submission identity for preparing a video execution route. This is deliberately

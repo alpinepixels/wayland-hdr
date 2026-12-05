@@ -1,5 +1,7 @@
 #include "VulkanCompositionTargetPool.h"
 
+#include "utils/FlightRecorder.h"
+
 #include <algorithm>
 #include <atomic>
 #include <utility>
@@ -216,7 +218,7 @@ VulkanCompositionTargetPool::VulkanCompositionTargetPool(
 {
   if (m_completion == nullptr || !m_executionContext.IsValid() || m_poolGeneration == 0 ||
       m_extent.width == 0 || m_extent.height == 0 ||
-      m_completion->ExecutionContext() != m_executionContext || targets.empty())
+      m_completion->ExecutionContext() != m_executionContext)
     return;
 
   m_slots.reserve(targets.size());
@@ -255,9 +257,13 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Acquire(
   {
     if (slot.state != VulkanCompositionTargetSlotState::FREE || !slot.target)
       continue;
+    const auto before = slot.state;
     slot.state = VulkanCompositionTargetSlotState::ACQUIRED;
     slot.view.layout = slot.target->Image()->Layout();
     lease = VulkanCompositionTargetLease{this, slot.identity, slot.view};
+    TraceTargetTransition(slot, KODI::UTILS::FlightVulkanResourceReason::COMPOSITION_TARGET,
+                          KODI::UTILS::FlightEvent::ADMIT,
+                          VulkanCompositionTargetPoolStatus::ACQUIRED, before, slot.state);
     return VulkanCompositionTargetPoolStatus::ACQUIRED;
   }
   return VulkanCompositionTargetPoolStatus::NO_SLOT_AVAILABLE;
@@ -302,7 +308,11 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::MarkPending(
   slot->dependentQueuedLayout = slot->hasRecordedLayoutTransition
                                     ? slot->recordedNewLayout
                                     : slot->view.layout;
+  const auto before = slot->state;
   slot->state = VulkanCompositionTargetSlotState::PENDING;
+  TraceTargetTransition(*slot, KODI::UTILS::FlightVulkanResourceReason::COMPOSITION_TARGET,
+                        KODI::UTILS::FlightEvent::SUBMIT,
+                        VulkanCompositionTargetPoolStatus::PENDING, before, slot->state, &token);
   return VulkanCompositionTargetPoolStatus::PENDING;
 }
 
@@ -312,6 +322,7 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseUnconsumed
   auto* slot = Find(lease.m_identity);
   if (!slot || !lease.m_active || slot->state != VulkanCompositionTargetSlotState::ACQUIRED)
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
+  const auto before = slot->state;
   slot->state = VulkanCompositionTargetSlotState::FREE;
   slot->token = {};
   slot->acceptedSubmission = {};
@@ -326,6 +337,9 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseUnconsumed
   slot->recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   lease.m_active = false;
   lease.m_pool = nullptr;
+  TraceTargetTransition(*slot, KODI::UTILS::FlightVulkanResourceReason::COMPOSITION_TARGET,
+                        KODI::UTILS::FlightEvent::FREE,
+                        VulkanCompositionTargetPoolStatus::ACQUIRED, before, slot->state);
   return VulkanCompositionTargetPoolStatus::ACQUIRED;
 }
 
@@ -390,12 +404,18 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::Poll() noexcept
     else if (consumerStatus != VulkanCompletionPollStatus::COMPLETE)
       Contain(slot);
 
+    const auto beforeFinalize = slot.state;
     if (slot.producerComplete &&
         (!slot.dependentReadReserved || slot.dependentComplete) &&
         !slot.dependentReadSubmitted)
       slot.state = VulkanCompositionTargetSlotState::COMPLETE;
     else
       pending = true;
+    if (slot.state != beforeFinalize)
+      TraceTargetTransition(slot, KODI::UTILS::FlightVulkanResourceReason::COMPOSITION_TARGET,
+                            KODI::UTILS::FlightEvent::COMPLETE,
+                            VulkanCompositionTargetPoolStatus::COMPLETE, beforeFinalize,
+                            slot.state, slot.token.IsValid() ? &slot.token : nullptr);
   }
   return std::any_of(m_slots.cbegin(), m_slots.cend(),
                      [](const Slot& slot)
@@ -441,6 +461,7 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseCompleted(
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
   if (slot->dependentReadReserved || slot->dependentReadSubmitted)
     return VulkanCompositionTargetPoolStatus::INVALID_LEASE;
+  const auto before = slot->state;
   slot->state = VulkanCompositionTargetSlotState::FREE;
   slot->token = {};
   slot->acceptedSubmission = {};
@@ -452,6 +473,9 @@ VulkanCompositionTargetPoolStatus VulkanCompositionTargetPool::ReleaseCompleted(
   slot->recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   lease.m_active = false;
   lease.m_pool = nullptr;
+  TraceTargetTransition(*slot, KODI::UTILS::FlightVulkanResourceReason::COMPOSITION_TARGET,
+                        KODI::UTILS::FlightEvent::FREE,
+                        VulkanCompositionTargetPoolStatus::ACQUIRED, before, slot->state);
   return VulkanCompositionTargetPoolStatus::ACQUIRED;
 }
 
@@ -474,7 +498,13 @@ bool VulkanCompositionTargetPool::ReserveDependentRead(
   slot->dependentQueuedLayout = slot->state == VulkanCompositionTargetSlotState::COMPLETE
                                     ? slot->view.layout
                                     : slot->dependentQueuedLayout;
+  const auto before = slot->state;
   slot->state = VulkanCompositionTargetSlotState::PENDING;
+  TraceTargetTransition(*slot,
+                        KODI::UTILS::FlightVulkanResourceReason::COMPOSITION_DEPENDENT_READ,
+                        KODI::UTILS::FlightEvent::ADMIT,
+                        VulkanCompositionTargetPoolStatus::PENDING, before, slot->state,
+                        &dependency.Token());
   readLease = VulkanCompositionTargetReadLease{this, lease.m_identity, dependency};
   return true;
 }
@@ -640,8 +670,34 @@ VulkanCompositionTargetPool::Slot* VulkanCompositionTargetPool::Find(
   return slot.identity == identity ? &slot : nullptr;
 }
 
+void VulkanCompositionTargetPool::TraceTargetTransition(
+    const Slot& slot,
+    KODI::UTILS::FlightVulkanResourceReason reason,
+    KODI::UTILS::FlightEvent event,
+    VulkanCompositionTargetPoolStatus status,
+    VulkanCompositionTargetSlotState before,
+    VulkanCompositionTargetSlotState after,
+    const VulkanCompletionToken* completion) const noexcept
+{
+  if (!KODI::UTILS::FlightRecorderProfileIsEnabled(
+          KODI::UTILS::FlightRecorderProfile::FULL))
+    return;
+  const auto token = completion ? *completion : VulkanCompletionToken{};
+  const auto origin = slot.target ? slot.target->CommandOrigin() : VulkanCommandOrigin{};
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VULKAN_RESOURCE, event,
+      static_cast<uint16_t>(status), static_cast<uint16_t>(reason),
+      {slot.identity.poolGeneration, slot.identity.slot, slot.identity.slotGeneration,
+       slot.identity.targetGeneration, slot.identity.imageGeneration, origin.ownerIdentity,
+       origin.runtimeGeneration, m_executionContext.contextGeneration,
+       static_cast<uint64_t>(before), static_cast<uint64_t>(after), token.timelineValue,
+       (static_cast<uint64_t>(token.queue.family) << 32) | token.queue.index});
+}
+
 void VulkanCompositionTargetPool::Contain(Slot& slot) noexcept
 {
+  const auto before = slot.state;
+  const auto completion = slot.token;
   if (slot.target && slot.target->Image())
     slot.target->Image()->AbandonForDeviceTeardown();
   slot.state = VulkanCompositionTargetSlotState::CONTAINED;
@@ -649,6 +705,10 @@ void VulkanCompositionTargetPool::Contain(Slot& slot) noexcept
   slot.hasRecordedLayoutTransition = false;
   slot.recordedOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   slot.recordedNewLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  TraceTargetTransition(slot, KODI::UTILS::FlightVulkanResourceReason::COMPOSITION_TARGET,
+                        KODI::UTILS::FlightEvent::RETIRE,
+                        VulkanCompositionTargetPoolStatus::CONTAINED, before, slot.state,
+                        completion.IsValid() ? &completion : nullptr);
 }
 
 void VulkanCompositionTargetPool::AbandonLease(VulkanCompositionTargetLease& lease) noexcept

@@ -217,6 +217,16 @@ TEST(TestFlightRecorder, FullAndGuiNavigationProfilesRetainNavigationAndCommandS
   EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::OWNER_PROGRESS,
                                            FlightComponent::VULKAN_SUBMISSION,
                                            FlightEvent::SUBMIT, stageReason));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
+                                          FlightComponent::VULKAN_RESOURCE,
+                                          FlightEvent::STATE,
+                                          static_cast<uint16_t>(
+                                              FlightVulkanResourceReason::LAYOUT_BARRIER)));
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::OWNER_PROGRESS,
+                                           FlightComponent::VULKAN_RESOURCE,
+                                           FlightEvent::STATE,
+                                           static_cast<uint16_t>(
+                                               FlightVulkanResourceReason::LAYOUT_BARRIER)));
 }
 
 TEST(TestFlightRecorder, GuiCausalityProfileKeepsOnlyAssignedInstrumentation)

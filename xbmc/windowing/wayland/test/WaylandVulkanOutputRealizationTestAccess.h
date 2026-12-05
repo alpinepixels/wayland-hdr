@@ -7,6 +7,7 @@
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 
 #include <algorithm>
+#include <ctime>
 #include <array>
 #include <functional>
 #include <mutex>
@@ -225,6 +226,109 @@ public:
                          *system.m_runtimeController)
                : KODI::RENDERING::VULKAN::TEST::VulkanRuntimeGenerationControllerTestAccess::
                      RecipeIdentity{};
+  }
+
+  // Isolate a synthetic future (or already due) selection latch from the remainder
+  // of the joined runtime regression. The real output, ticket, producer and target
+  // are untouched. Use a generous synthetic refresh period to avoid wall-clock
+  // jitter between assertions in the headless fixture.
+  static bool WithSelectedReleaseLatchForTesting(CWinSystemWaylandVulkan& system,
+                                                const ::VideoPictureIdentity& source,
+                                                bool future,
+                                                const std::function<void()>& check)
+  {
+    if (system.m_ownerPresentationRelease || system.m_ownerPendingOutputRelease)
+      return false;
+    const auto oldTiming = system.ReadPresentationTiming();
+    timespec now{};
+    if (clock_gettime(static_cast<clockid_t>(oldTiming.clockId), &now) != 0)
+      return false;
+    const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+    constexpr int64_t refreshNs = 100'000'000;
+    auto timing = oldTiming;
+    timing.sample = {nowNs, refreshNs};
+    const auto oldLatch = system.m_latchWindowTarget;
+    const auto oldDeadline = system.m_latchWindowReleaseDeadline;
+    const auto oldDefer = system.m_idlePresentReleaseMayDeferQueueReplenishment;
+    const auto oldPreparationNs = system.m_selectionPreparationNs.load();
+    {
+      std::lock_guard lock(system.m_presentationTimingMutex);
+      system.m_presentationTiming = timing;
+    }
+    system.m_latchWindowTarget = CWinSystemWaylandVulkan::LatchWindowTarget{
+        source, nowNs + (future ? 2 * refreshNs : 0), false, 0, nowNs};
+    check();
+    system.m_ownerPresentationRelease.reset();
+    system.m_latchWindowTarget = oldLatch;
+    system.m_latchWindowReleaseDeadline = oldDeadline;
+    system.m_idlePresentReleaseMayDeferQueueReplenishment = oldDefer;
+    system.m_selectionPreparationNs.store(oldPreparationNs);
+    {
+      std::lock_guard lock(system.m_presentationTimingMutex);
+      system.m_presentationTiming = oldTiming;
+    }
+    return true;
+  }
+
+  // Diagnostic only: sample existing owner predicates without progressing execution.
+  static std::string SelectedPqContinuationBlockers(CWinSystemWaylandVulkan& system,
+                                                    const ::VideoPictureIdentity& source)
+  {
+    using namespace KODI::RENDERING::VULKAN;
+    std::string result;
+    const auto note = [&result](const auto& blocked, const char* name) {
+      if (blocked)
+      {
+        if (!result.empty())
+          result += ",";
+        result += name;
+      }
+    };
+    const char* steadyBlocker = "unspecified";
+    const bool steady = system.CanUseSteadyStateGuiRuntime(&steadyBlocker);
+    note(!steady, steadyBlocker);
+    note(system.IsFrameOpen(), "frame_open");
+    note(!system.m_renderManager, "manager_missing");
+    note(GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL, "diagnostic_mode");
+    note(system.m_pendingVideoGraphDetach, "detach");
+    note(system.m_runtimeRecipeUpdatePending, "recipe_update");
+    note(system.m_pendingArmedCandidateOwnerWake, "candidate_wake");
+    note(system.HasPendingOutputTransition(), "output_transition");
+    note(system.HasPendingOwnerRuntimeRequests(), "owner_requests");
+    note(system.HasFrameCallbackTraceRequest(), "callback_trace");
+    if (system.m_runtimeController)
+    {
+      note(system.m_runtimeController->NeedsTerminalVideoActivationProgress(), "terminal_activation");
+      note(system.m_runtimeController->HasRetainedPredecessorAwaitingRetirement(), "predecessor");
+      note(system.m_runtimeController->HasPendingPqVideoGuiGeometrySupersession(), "geometry_supersession");
+    }
+    note(system.IsOwnerPresentationReleaseCurrent(), "presentation_release");
+    note(system.IsOwnerPendingOutputReleaseCurrent(), "pending_output_release");
+    note(system.OutstandingNativePresentationFeedbackCount() != 0, "feedback");
+    note(!system.CheckRuntimeOwnerThread(), "owner_thread");
+    note(!system.GetGfxContext().IsFullScreenVideo(), "not_fullscreen");
+    note(!system.CanServiceSteadyStateOwnerRuntime(), "steady_runtime");
+    note(system.m_latchWindowTarget && !system.m_latchWindowTarget->submitted &&
+             system.m_latchWindowTarget->source != source, "latch_source");
+    auto* runtime = system.RuntimeBundle();
+    const auto surface = system.GetPresentationSurfaceIdentity();
+    note(!surface, "surface_missing");
+    note(surface && system.HasOpenVulkanSdrReservation(*surface), "sdr_reservation");
+    note(!runtime, "runtime_missing");
+    if (runtime)
+    {
+      note(!system.CanContinueQueuedVideoPreparationOnPq(*runtime), "pq_chain");
+      note(!runtime->WaylandTarget() || !runtime->WaylandTarget()->Target().IsReady(), "native_target");
+      if (const auto* graph = runtime->PqPresentationGraph())
+      {
+        note(static_cast<bool>(graph->ReadyOutput()), "presenter_ready_output");
+        note(static_cast<bool>(graph->ActivePermit()), "presenter_permit");
+        note(graph->IsWaitingForPresentRelease(), "presenter_release");
+        note(graph->IsPending(), "presenter_pending");
+        note(graph->HasPendingAcquire(), "presenter_acquire");
+      }
+    }
+    return result.empty() ? "none" : result;
   }
 
   static bool RuntimeCandidateCanStageBesideActive(const CWinSystemWaylandVulkan& system)
@@ -1282,6 +1386,21 @@ public:
   static bool EstablishOwnerThread(CWinSystemWaylandVulkan& system)
   {
     return system.CheckRuntimeOwnerThread();
+  }
+
+  static bool AdoptRuntimeControllerForOwnerWsiTest(
+      CWinSystemWaylandVulkan& system,
+      std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> controller)
+  {
+    if (system.m_runtimeController || !controller)
+      return false;
+    system.m_runtimeController = std::move(controller);
+    return true;
+  }
+
+  static void ObserveOwnerWsiFenceReadinessForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.ObserveOwnerWsiFenceReadiness();
   }
 
   static std::vector<uint64_t> RuntimeControllerLastBeginRenderDiagnostic(

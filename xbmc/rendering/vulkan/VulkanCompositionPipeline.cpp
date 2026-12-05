@@ -79,7 +79,8 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
   const bool guiMode = images.mode != VulkanCompositionMode::VIDEO_ONLY;
   const bool videoMode = images.mode != VulkanCompositionMode::GUI_ONLY;
   const VkDescriptorSetLayout layout = recycler.Layout();
-  if (device.Get() == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ||
+  if ((!IsVideoCompositionMode(images.mode) && !HasGuiCompositionInput(images.mode)) ||
+      device.Get() == VK_NULL_HANDLE || layout == VK_NULL_HANDLE ||
       recycler.Device() != device.Get() ||
       (guiMode && (images.guiImageView == VK_NULL_HANDLE ||
                    images.guiLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) ||
@@ -147,12 +148,13 @@ VulkanCompositionDescriptorSetResult CreateVulkanCompositionDescriptorSet(
   return result;
 }
 
-VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
+VkDescriptorSetLayout CreateVulkanCompositionDescriptorLayout(
     const VulkanDevice& device, VulkanCompositionMode mode,
-    const VulkanGraphicsPipelineNativeApi& api,
     const VulkanDescriptorNativeApi& descriptorApi)
 {
-  VulkanCompositionPipelineResult result;
+  if (device.Get() == VK_NULL_HANDLE || !device.ExecutionContext().IsValid() ||
+      (!IsVideoCompositionMode(mode) && !HasGuiCompositionInput(mode)))
+    return VK_NULL_HANDLE;
   const auto* bindings = DescriptorBindings.data();
   uint32_t bindingCount = DescriptorBindings.size();
   VkDescriptorSetLayoutBinding guiOnlyBinding{VULKAN_COMPOSITION_GUI_BINDING,
@@ -173,9 +175,22 @@ VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
   }
   VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                                              nullptr, 0, bindingCount, bindings};
+  VkDescriptorSetLayout layout{};
   if (!descriptorApi.createDescriptorSetLayout || !descriptorApi.destroyDescriptorSetLayout ||
-      descriptorApi.createDescriptorSetLayout(device.Get(), &layoutInfo, nullptr, &result.descriptorLayout) !=
-      VK_SUCCESS)
+      descriptorApi.createDescriptorSetLayout(device.Get(), &layoutInfo, nullptr, &layout) !=
+          VK_SUCCESS)
+    return VK_NULL_HANDLE;
+  return layout;
+}
+
+VulkanCompositionPipelineResult CreateVulkanCompositionPipeline(
+    const VulkanDevice& device, VulkanCompositionMode mode,
+    const VulkanGraphicsPipelineNativeApi& api,
+    const VulkanDescriptorNativeApi& descriptorApi)
+{
+  VulkanCompositionPipelineResult result;
+  result.descriptorLayout = CreateVulkanCompositionDescriptorLayout(device, mode, descriptorApi);
+  if (result.descriptorLayout == VK_NULL_HANDLE)
     return {};
   const VkDescriptorSetLayout layout = result.descriptorLayout;
   const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,

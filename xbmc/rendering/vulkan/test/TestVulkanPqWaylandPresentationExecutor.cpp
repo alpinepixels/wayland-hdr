@@ -21,6 +21,7 @@ const VkSemaphore AcquireSemaphore = reinterpret_cast<VkSemaphore>(0x116);
 const VkSemaphore RenderSemaphore = reinterpret_cast<VkSemaphore>(0x117);
 const VkQueue Queue = reinterpret_cast<VkQueue>(0x118);
 const VkFence AcquireFence = reinterpret_cast<VkFence>(0x119);
+const VkFence PresentFence = reinterpret_cast<VkFence>(0x120);
 
 struct BarrierCall
 {
@@ -37,7 +38,10 @@ VkImageLayout g_copyDestinationLayout{VK_IMAGE_LAYOUT_UNDEFINED};
 VkImageCopy g_copyRegion{};
 uint32_t g_copyCount{};
 uint32_t g_acquireCalls{};
+uint32_t g_presentCalls{};
+uint32_t g_fenceCreateCalls{};
 VkResult g_acquireFenceStatus{VK_SUCCESS};
+VkResult g_presentFenceStatus{VK_SUCCESS};
 uint32_t g_acquireFenceStatusCalls{};
 uint64_t g_lastAcquireTimeout{};
 VkSemaphore g_lastAcquireSemaphore{};
@@ -169,12 +173,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CaptureQueueSubmit(VkQueue queue,
 }
 VKAPI_ATTR VkResult VKAPI_CALL PresentImage(VkQueue, const VkPresentInfoKHR*)
 {
+  ++g_presentCalls;
   return VK_SUCCESS;
 }
 VKAPI_ATTR VkResult VKAPI_CALL CreateFence(VkDevice, const VkFenceCreateInfo*,
                                             const VkAllocationCallbacks*, VkFence* out)
 {
-  *out = AcquireFence;
+  *out = (g_fenceCreateCalls++ % 2) == 0 ? AcquireFence : PresentFence;
   return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL DestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
@@ -182,8 +187,10 @@ VKAPI_ATTR VkResult VKAPI_CALL ResetFence(VkDevice, uint32_t, const VkFence*)
 {
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice, VkFence)
+VKAPI_ATTR VkResult VKAPI_CALL GetFenceStatus(VkDevice, VkFence fence)
 {
+  if (fence == PresentFence)
+    return g_presentFenceStatus;
   ++g_acquireFenceStatusCalls;
   return g_acquireFenceStatus;
 }
@@ -231,8 +238,10 @@ VulkanWaylandOutputRealization PqRealization()
   return realization;
 }
 
-VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false)
+VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false,
+                                    bool presentFenceEnabled = false)
 {
+  g_fenceCreateCalls = 0;
   VulkanWaylandSwapchain swapchain;
   VulkanWaylandSwapchainRequest request;
   request.device = TEST::Device;
@@ -254,6 +263,7 @@ VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false)
   request.presentationRepresentation = PqRepresentation(request.extent);
   request.acquiredImageReleaseEnabled = hostObservableAcquire;
   request.hostObservableAcquire = hostObservableAcquire;
+  request.presentFenceEnabled = presentFenceEnabled;
   VulkanWaylandSwapchainNativeApi api{CreateSwapchain, DestroySwapchain, GetImages,
                                       CreateSemaphore, DestroySemaphore, AcquireImage,
                                       PresentImage};
@@ -724,6 +734,148 @@ TEST(VulkanPqWaylandPresentationExecutorTest,
   EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED);
   EXPECT_EQ(g_releaseAcquiredImageCalls, 1U)
       << "duplicate owner reconciliation cannot release the acquired image twice";
+  EXPECT_FALSE(outputPool.HasOutstandingOwnership());
+}
+
+TEST(VulkanPqWaylandPresentationExecutorTest,
+     SupersededPreSubmitAcquireRetainsExactImageUntilPriorPresentRelease)
+{
+  TEST::DrawFixtureState state;
+  TEST::g_state = &state;
+  struct StateReset
+  {
+    ~StateReset() { TEST::g_state = nullptr; }
+  } resetState;
+  g_acquireCalls = 0;
+  g_presentCalls = 0;
+  g_fenceCreateCalls = 0;
+  g_acquireFenceStatusCalls = 0;
+  g_releaseAcquiredImageCalls = 0;
+  g_submitWaitCounts.clear();
+  g_copyCount = 0;
+  g_acquireFenceStatus = VK_SUCCESS;
+  g_presentFenceStatus = VK_NOT_READY;
+
+  VulkanQueueAuthority queues(TEST::Identity(), {{{2, 0}, TEST::Queue}});
+  VulkanCompletionAuthority completion(TEST::Device, queues, TEST::Identity(), {2, 0},
+                                       UINT64_MAX, TEST::CompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  auto commandApi = TEST::CommandApi();
+  commandApi.queueSubmit = CaptureQueueSubmit;
+  VulkanCommandPool commands(TEST::Device, queues, TEST::Identity(), {2, 0}, 2, commandApi);
+  ASSERT_EQ(commands.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+
+  // Establish a real accepted native present on the single swapchain image. The subsequent
+  // executor acquire is therefore the same image and must wait on this operation's release.
+  auto swapchain = MakeSwapchain(true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage priorAcquire;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, priorAcquire),
+            VulkanWaylandFrameStatus::SUCCESS);
+  state.counter = 0;
+  VulkanCompletionToken priorCompletion;
+  ASSERT_EQ(completion.IssueMarker(priorCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  priorCompletion.presentationGeneration = swapchain.Generation();
+  ASSERT_EQ(lifecycle.MarkSubmitted(priorAcquire, priorCompletion),
+            VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandPresentOperation priorPresent;
+  ASSERT_EQ(lifecycle.Present(swapchain, queues, {2, 0}, priorAcquire, priorPresent),
+            VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_TRUE(priorPresent.identity.IsValid());
+  ASSERT_TRUE(priorPresent.releaseFenceRequired);
+  EXPECT_EQ(priorPresent.enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+  ASSERT_EQ(swapchain.PollPresentRelease(priorPresent.identity),
+            VulkanWaylandPresentReleaseStatus::PENDING);
+  ASSERT_EQ(g_presentCalls, 1U);
+
+  auto image = CreateVulkanOwnedImage(TEST::ImageApi(), Physical, TEST::Device,
+                                      {TEST::Identity(), PqFormat, {640, 360},
+                                       VULKAN_OUTPUT_TARGET_REQUIRED_USAGE});
+  ASSERT_NE(image.image, nullptr);
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+      std::move(image.image), commands, completion, TEST::Identity(),
+      VulkanOffscreenNativeApi{CaptureBarriers}));
+  VulkanOutputTargetPool outputPool(std::move(targets), completion, TEST::Identity(), {640, 360},
+                                    PqFormat, 12);
+  ASSERT_TRUE(outputPool.IsValid());
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(outputPool.Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  state.counter = priorCompletion.timelineValue;
+  VulkanCompletionToken sourceCompletion;
+  ASSERT_EQ(completion.IssueMarker(sourceCompletion), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(lease.MarkSubmitted(sourceCompletion), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = sourceCompletion.timelineValue;
+  ASSERT_EQ(outputPool.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  ASSERT_TRUE(lease.CommitCompletedReadLayout(VK_IMAGE_LAYOUT_UNDEFINED,
+                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+
+  VulkanCompletedPqOutput completed;
+  completed.view = lease.View();
+  completed.lease = std::move(lease);
+  completed.source = {2, 0, 1, 3, 4, TEST::Identity()};
+  completed.executionContext = TEST::Identity();
+  const auto candidate = KODI::VIDEO::AllocateOutputOwnerInstanceIdentity();
+  ASSERT_TRUE(candidate);
+  completed.candidate = *candidate;
+  completed.runtimeGeneration = 1;
+  completed.transfer = KODI::VIDEO::OutputColorTransfer::PQ;
+  completed.primaries = KODI::VIDEO::OutputColorPrimaries::BT2020;
+  completed.range = KODI::VIDEO::OutputColorRange::FULL;
+  completed.alpha = VulkanPqOutputAlphaContract::OPAQUE;
+  completed.signalEnvelope = {0.0F, 1.0F, 0.0F, 10000.0F,
+                              completed.view.handle.targetGeneration};
+  completed.outputTransformGeneration = 15;
+  completed.completion = sourceCompletion;
+  auto [permit, ticket] = MakePermitFor(completed);
+  ASSERT_TRUE(ticket.IsValid());
+  ASSERT_TRUE(permit.IsValid());
+  ASSERT_TRUE(completed.IsValid());
+
+  PermitProbe permitProbe;
+  const KODI::VIDEO::VideoPresentationPermitCallbacks callbacks{
+      &permitProbe, BeginPermitIssue, FinishPermitIssue, ValidatePermit, CancelPermit};
+  VulkanPqWaylandPresentationExecutor executor(
+      std::move(completed), PqRealization(), swapchain, lifecycle, commands, completion, queues,
+      {2, 0}, TEST::Identity(), *candidate, 1, {CaptureBarriers, CaptureCopy}, permit, callbacks);
+
+  EXPECT_EQ(executor.Execute(0, 0),
+            VulkanWaylandPresentationStatus::ACQUIRE_PRESENT_RELEASE_PENDING);
+  ASSERT_TRUE(executor.IsWaitingForPresentRelease());
+  ASSERT_TRUE(executor.AcquiredImage().IsValid());
+  EXPECT_EQ(executor.AcquiredImage().index, priorAcquire.index);
+  EXPECT_EQ(lifecycle.State(priorAcquire.index), VulkanWaylandImageState::ACQUIRED);
+  EXPECT_TRUE(executor.HasCompletedSource());
+  EXPECT_TRUE(outputPool.HasOutstandingOwnership());
+  EXPECT_EQ(g_presentCalls, 1U) << "waiting for the prior release does not submit a new present";
+  EXPECT_EQ(g_copyCount, 0U) << "no presentation copy is issued before the acquire is usable";
+
+  // Supersession revokes the exact presentation intent. The acquired image and output remain
+  // owned while their previous native presentation is still in use.
+  EXPECT_EQ(executor.CancelAcquireRequest(),
+            VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING);
+  EXPECT_EQ(permitProbe.cancellations, 1U);
+  EXPECT_TRUE(executor.HasCompletedSource());
+  EXPECT_TRUE(outputPool.HasOutstandingOwnership());
+  EXPECT_EQ(lifecycle.State(priorAcquire.index), VulkanWaylandImageState::ACQUIRED);
+  EXPECT_EQ(g_releaseAcquiredImageCalls, 0U);
+  EXPECT_EQ(g_presentCalls, 1U);
+
+  // The exact prior-present fence is the release event. Owner observation first records that
+  // release in the lifecycle; the retained cancellation then abandons only this acquired image.
+  g_presentFenceStatus = VK_SUCCESS;
+  lifecycle.ProgressAcceptedWsi(swapchain);
+  EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED);
+  EXPECT_FALSE(executor.IsWaitingForPresentRelease()) << "TERMINAL_RELEASE_FLAG";
+  EXPECT_FALSE(executor.IsPending()) << "TERMINAL_RELEASE_FLAG";
+  EXPECT_FALSE(executor.AcquiredImage().IsValid());
+  EXPECT_FALSE(executor.HasCompletedSource());
+  EXPECT_EQ(executor.Reconcile(), VulkanWaylandPresentationStatus::ACQUIRE_CANCELLED);
+  EXPECT_EQ(permitProbe.cancellations, 1U);
+  EXPECT_EQ(g_releaseAcquiredImageCalls, 1U);
+  EXPECT_EQ(g_presentCalls, 1U) << "cancellation never submits a second native present";
+  EXPECT_EQ(g_copyCount, 0U);
+  EXPECT_EQ(lifecycle.State(priorAcquire.index), VulkanWaylandImageState::FREE);
   EXPECT_FALSE(outputPool.HasOutstandingOwnership());
 }
 

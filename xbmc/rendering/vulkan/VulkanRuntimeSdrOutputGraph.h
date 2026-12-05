@@ -2,6 +2,7 @@
 
 #include "VulkanRuntimeCompositionGraph.h"
 #include "VulkanSdrOutputExecutor.h"
+#include "VulkanFusedOutputExecutor.h"
 #include "VulkanRuntimeSdrOutputDescriptor.h"
 #include "VulkanDescriptorNativeApi.h"
 #include "VulkanWaylandOutputRealization.h"
@@ -22,6 +23,7 @@ struct VulkanRuntimeSdrOutputGraphInput
   VulkanSdrOutputNativeApi outputApi{};
   VulkanDescriptorNativeApi descriptorApi{};
   std::size_t targetCount{1};
+  VulkanFusedOutputNativeApi fusedOutputApi{};
 };
 class VulkanRuntimeSdrOutputGraph final
 {
@@ -32,12 +34,49 @@ public:
   [[nodiscard]] static std::pair<VulkanRuntimeSdrOutputGraphStatus,
                                  std::unique_ptr<VulkanRuntimeSdrOutputGraph>>
   Create(const VulkanRuntimeSdrOutputGraphInput& input);
-  [[nodiscard]] VulkanSdrOutputExecutor& Executor() noexcept { return *m_executor; }
-  [[nodiscard]] const VulkanSdrOutputExecutor& Executor() const noexcept { return *m_executor; }
+  [[nodiscard]] VulkanFusedOutputExecutor& FusedExecutor() noexcept { return *m_fusedExecutor; }
+  [[nodiscard]] const VulkanFusedOutputExecutor& FusedExecutor() const noexcept
+  {
+    return *m_fusedExecutor;
+  }
+  //! Normal admission is independent of the preparation lane and published image ownership.
+  [[nodiscard]] bool NormalExecutionIdle() const noexcept
+  {
+    return m_fusedExecutor && m_fusedExecutor->State() == VulkanFusedOutputExecutorStatus::IDLE &&
+           !m_fusedExecutor->HasPendingCompletionToken() && !m_fusedExecutor->HasOutputLease() &&
+           !m_fusedExecutor->HasCompletedResult() && !m_fusedExecutor->HasGuiLease() &&
+           !m_fusedExecutor->HasVideoLease();
+  }
+  [[nodiscard]] VulkanFusedOutputExecutor& FusedPreparationExecutor() noexcept
+  {
+    return *m_fusedPreparationExecutor;
+  }
+  [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
+  {
+    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
+        !m_fusedExecutor->BindVideoProvider(provider))
+      return false;
+    if (m_fusedPreparationExecutor->BindVideoProvider(provider))
+      return true;
+    static_cast<void>(m_fusedExecutor->UnbindVideoProvider(provider));
+    return false;
+  }
+  [[nodiscard]] bool UnbindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
+  {
+    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
+        !m_fusedPreparationExecutor->UnbindVideoProvider(provider))
+      return false;
+    if (m_fusedExecutor->UnbindVideoProvider(provider))
+      return true;
+    static_cast<void>(m_fusedPreparationExecutor->BindVideoProvider(provider));
+    return false;
+  }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
-    if (m_executor)
-      m_executor->SetCommandOrigin(origin);
+    if (m_fusedExecutor)
+      m_fusedExecutor->SetCommandOrigin(origin);
+    if (m_fusedPreparationExecutor)
+      m_fusedPreparationExecutor->SetCommandOrigin(origin);
     if (m_targets)
       m_targets->SetCommandOrigin(origin);
   }
@@ -48,50 +87,60 @@ public:
   {
     return m_publication;
   }
+  [[nodiscard]] std::optional<VulkanCompletedSdrOutput> WrapFusedOutput(
+      VulkanCompletedFusedOutput&& output) const noexcept;
+  [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
+      VulkanFusedOutputRequest request) noexcept
+  {
+    return m_fusedExecutor ? m_fusedExecutor->Execute(std::move(request))
+                           : VulkanFusedOutputExecutorStatus::INVALID_INPUT;
+  }
+  [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFused() noexcept;
+  [[nodiscard]] const char* LastFusedReconcileFailureForDiagnostics() const noexcept
+  {
+    return m_lastFusedReconcileFailureForDiagnostics;
+  }
   [[nodiscard]] const VulkanWaylandOutputRealization& Realization() const noexcept { return m_realization; }
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
-    return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value();
+    return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value() ||
+           (m_fusedExecutor && (m_fusedExecutor->HasOutputLease() ||
+                                m_fusedExecutor->HasCompletedResult())) ||
+           (m_fusedPreparationExecutor && (m_fusedPreparationExecutor->HasOutputLease() ||
+                                           m_fusedPreparationExecutor->HasCompletedResult()));
   }
-  [[nodiscard]] std::unique_ptr<VulkanRuntimeSdrOutputDescriptor> CreateDescriptorSet(
-      VkImageView imageView, VkImageLayout imageLayout, uint64_t sourceGeneration) const noexcept;
 private:
   VulkanRuntimeSdrOutputGraph(VulkanRuntimeFoundation& foundation,
                               VulkanRuntimeCompositionGraph& composition,
                               std::unique_ptr<VulkanOutputTargetPool> targets,
-                              std::unique_ptr<VulkanGraphicsPipeline> pipeline,
-                              VkDescriptorSetLayout descriptorLayout,
                               VulkanWaylandOutputRealization realization,
-                              VulkanSdrOutputNativeApi outputApi,
                               VulkanDescriptorNativeApi descriptorApi,
+                              VulkanFusedOutputPipelineSet fusedPipelines,
+                              VulkanFusedOutputNativeApi fusedOutputApi,
                               GraphicsExecutionContextIdentity identity) noexcept
-    : m_foundation(&foundation), m_composition(&composition), m_targets(std::move(targets)),
-      m_pipeline(std::move(pipeline)),
-      m_descriptorLayout(descriptorLayout),
+    : m_foundation(&foundation), m_targets(std::move(targets)),
+      m_fusedPipelines(std::move(fusedPipelines)),
       m_descriptorApi(descriptorApi),
       m_realization(std::move(realization)),
       m_identity(identity)
   {
-    m_executor = std::make_unique<VulkanSdrOutputExecutor>(
-        composition.Targets(), *m_targets, foundation.Commands(), foundation.Completion(),
-        *m_pipeline, identity, outputApi);
-    m_descriptorRecycler = std::make_unique<VulkanDescriptorSetRecycler>(
-        foundation.Device().Get(), descriptorLayout, &foundation.Completion(),
-        VulkanDescriptorSetRecyclerConfig{1, 4, 4}, descriptorApi);
+    m_fusedExecutor = std::make_unique<VulkanFusedOutputExecutor>(
+        nullptr, composition.GuiPool(), *m_targets, foundation.Commands(), foundation.Completion(),
+        m_fusedPipelines, VulkanFusedOutputEncoding::SDR_BT1886, identity, fusedOutputApi);
+    m_fusedPreparationExecutor = std::make_unique<VulkanFusedOutputExecutor>(
+        nullptr, composition.GuiPool(), *m_targets, foundation.Commands(), foundation.Completion(),
+        m_fusedPipelines, VulkanFusedOutputEncoding::SDR_BT1886, identity, fusedOutputApi);
   }
   VulkanRuntimeFoundation* m_foundation{};
-  VulkanRuntimeCompositionGraph* m_composition{};
   std::unique_ptr<VulkanOutputTargetPool> m_targets;
-  std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
-  VkDescriptorSetLayout m_descriptorLayout{};
-  VulkanSdrOutputNativeApi m_api;
+  VulkanFusedOutputPipelineSet m_fusedPipelines;
+  std::unique_ptr<VulkanFusedOutputExecutor> m_fusedExecutor;
+  std::unique_ptr<VulkanFusedOutputExecutor> m_fusedPreparationExecutor;
   VulkanDescriptorNativeApi m_descriptorApi;
-  //! Graph-lifetime output descriptors; reuse is gated by the foundation completion authority.
-  std::unique_ptr<VulkanDescriptorSetRecycler> m_descriptorRecycler;
   VulkanWaylandOutputRealization m_realization;
   VulkanCompletedSdrOutputPublication m_publication;
-  std::unique_ptr<VulkanSdrOutputExecutor> m_executor;
   GraphicsExecutionContextIdentity m_identity;
+  const char* m_lastFusedReconcileFailureForDiagnostics{"NOT_EVALUATED"};
 };
 } // namespace KODI::RENDERING::VULKAN

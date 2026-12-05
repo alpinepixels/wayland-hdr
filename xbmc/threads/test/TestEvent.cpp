@@ -1106,6 +1106,19 @@ TEST(TestApplicationWakeSignal, ExactCallbackSharesFeedbackWithoutAcknowledgemen
   EXPECT_GT(feedbackCursor, callbackCursor);
 }
 
+TEST(TestApplicationWakeSignal, ExactReasonObservationRetainsProducerCorrelation)
+{
+  const bool recorderEnabled = KODI::UTILS::FlightRecorderIsEnabled();
+  CApplicationWakeSignal signal;
+  signal.Notify(ApplicationWakeReason::GPU_COMPLETION, 0x1234, 0x5678);
+
+  const auto observation = signal.ObserveExactReason(ApplicationWakeReason::GPU_COMPLETION);
+  EXPECT_NE(observation.generation, 0u);
+  EXPECT_EQ(observation.relatedIdentity, recorderEnabled ? 0x1234u : 0u);
+  EXPECT_EQ(observation.dependencyTrace, recorderEnabled ? 0x5678u : 0u);
+  EXPECT_FALSE(observation.closed);
+}
+
 TEST(TestApplicationWakeSignal, CallbackContinuationRequiresExactSoleActionableNotification)
 {
   using Reason = ApplicationWakeReason;

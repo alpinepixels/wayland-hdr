@@ -133,12 +133,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateCore(
 
   VulkanRuntimeCompositionGraphInput compositionInput{
       *foundation, gui.get(), facts.guiExtent, facts.compositionPoolGeneration,
-      facts.compositionPipelineApi, facts.compositionImageApi, facts.compositionOffscreenApi,
-      facts.compositionApi, apis.descriptors, workingDomain.domain};
-  // The runtime has one current and one bounded preparation executor. Their
-  // completed composition targets can overlap while the current frame's PQ
-  // consumer still owns its source, so give this graph the minimum two slots.
-  compositionInput.targetCount = 2;
+      apis.descriptors, workingDomain.domain};
   auto compositionResult = VulkanRuntimeCompositionGraph::Create(compositionInput);
   if (compositionResult.first != VulkanRuntimeCompositionGraphStatus::SUCCESS ||
       !compositionResult.second)
@@ -451,6 +446,7 @@ VulkanNativeRuntimeBuilderResult VulkanNativeRuntimeBuilder::CreateFromRecipe(
   output->outputImageApi = recipe.outputImageApi;
   output->outputOffscreenApi = recipe.outputOffscreenApi;
   output->outputApi = apis.output;
+  output->fusedOutputApi = apis.fusedOutput;
   output->descriptorApi = apis.descriptors;
   output->presentationApi = apis.presentation;
   CLog::Log(LOGINFO,

@@ -44,6 +44,47 @@ enum class FlightComponent : uint16_t
   GUI_ONLY_PQ_HANDOFF = 25,
   RESOURCE_ADMISSION = 26,
   PYTHON_LIFECYCLE = 27,
+  VULKAN_RESOURCE = 28,
+};
+
+// Exact Vulkan image and command-resource observations. These records describe resources and
+// commands already owned by Vulkan execution; they do not grant acquisition or retirement.
+// All layouts use the recorder's fixed twelve uint64 facts:
+// - IMAGE_ALLOCATED: generation, context, physical-device identity, width, height, VkFormat,
+//   usage, VkMemoryRequirements::size, memoryTypeBits, selected memoryTypeIndex, VkImage, memory.
+// - IMAGE_RELEASED/ABANDONED: the same resource identity and immutable image facts; allocation
+//   size and memory-type facts are zero/UINT32_MAX because they are not retained in production.
+//   Join to IMAGE_ALLOCATED only by context and image generation.
+// - COMPOSITION_TARGET/OUTPUT_TARGET/COMPOSITION_DEPENDENT_READ: pool generation, slot,
+//   slot generation, target generation, image generation, runtime owner, runtime generation,
+//   context generation, state before, state after, timeline value, packed queue family/index
+//   (family in high 32 bits, index in low 32 bits).
+// - LAYOUT_BARRIER: raw VkCommandBuffer, image generation, old/new layout, width, height,
+//   VkFormat, usage, runtime owner, runtime generation, context generation, packed source/dest
+//   VkPipelineStageFlags (source in high 32 bits).
+// - SWAPCHAIN_COPY: recording instance, target generation, source image generation,
+//   swapchain generation, acquired image index, source/destination VkFormat, copy width/height,
+//   runtime owner, runtime generation, context generation.
+// - COMMAND_RECORDING: recording instance, raw VkCommandBuffer, command stage, runtime owner,
+//   runtime generation, context generation, command slot, queue family/index, and whether
+//   runtime-local dependencies are qualified.
+// - PRESENTATION_BARRIERS: recording instance, swapchain generation, acquired image index,
+//   source target/image generations, source old/new layout (only when result=2; PQ records its
+//   source barrier separately as LAYOUT_BARRIER), destination old/new layout, source/destination
+//   VkFormat, packed copy extent (width high 32 bits, height low 32 bits). Result is the number
+//   of barriers in this event (1 for PQ destination-only, 2 for the native SDR copy pair).
+enum class FlightVulkanResourceReason : uint16_t
+{
+  IMAGE_ALLOCATED = 1,
+  IMAGE_RELEASED = 2,
+  IMAGE_ABANDONED = 3,
+  COMPOSITION_TARGET = 4,
+  OUTPUT_TARGET = 5,
+  COMPOSITION_DEPENDENT_READ = 6,
+  LAYOUT_BARRIER = 7,
+  SWAPCHAIN_COPY = 8,
+  COMMAND_RECORDING = 9,
+  PRESENTATION_BARRIERS = 10,
 };
 
 // Owner-local resource admission observations. These records describe one exact attempt and
@@ -446,7 +487,8 @@ enum class FlightVulkanSubmitReason : uint16_t
   SOURCE_BINDING = 7,
   // SOURCE_BINDING result: 0 legacy/unknown, 1 PQ output command, 2 native copy command.
   // GPU_TIMESTAMPS brackets the whole command (including barriers/dependency stalls),
-  // uses the queue's raw timestamp domain, and is emitted only after exact completion.
+  // uses the queue's raw timestamp domain, and is emitted only after exact completion. facts
+  // 10 and 11 are availability values for the start/end queries (VK_QUERY_RESULT_WITH_AVAILABILITY_BIT).
   GPU_TIMESTAMPS = 8,
   GPU_TIMESTAMP_CAPABILITY = 9,
   COMMAND_MARKER_BINDING = 10,
@@ -476,6 +518,7 @@ enum class FlightVulkanCommandStage : uint8_t
   NATIVE_PRESENTATION = 8,
   OFFSCREEN_TARGET = 9,
   OFFSCREEN_DRAW = 10,
+  FUSED_COMPOSITION_OUTPUT = 11,
 };
 // GUI_ONLY composition -> SDR output dependent-read lifecycle. These are observations of
 // existing command/lease ownership; they grant no scheduling or release authority.

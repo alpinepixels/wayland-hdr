@@ -235,6 +235,27 @@ void VulkanDescriptorSetLease::Release() noexcept
   m_state.reset();
 }
 
+void VulkanDescriptorSetLease::AbandonForDeviceTeardown() noexcept
+{
+  if (m_state)
+  {
+    std::lock_guard lock(m_state->mutex);
+    // Sets and cached samplers share the native pool owner. Do not destroy a pool
+    // while a contained command might still reference any of its sets.
+    m_state->device = VK_NULL_HANDLE;
+    m_state->completion = nullptr;
+    m_state->pools.clear();
+    m_state->samplers.fill(VK_NULL_HANDLE);
+    m_state->free.clear();
+    m_state->retiring.clear();
+    m_state->remainingInChunk = 0;
+    if (m_set != VK_NULL_HANDLE && m_state->outstanding > 0)
+      --m_state->outstanding;
+  }
+  m_set = VK_NULL_HANDLE;
+  m_state.reset();
+}
+
 VkSampler VulkanDescriptorSetLease::Sampler(VulkanDescriptorSamplerKind kind) const noexcept
 {
   if (!m_state)
@@ -290,9 +311,11 @@ bool VulkanDescriptorSetRecycler::IsValid() const noexcept
 
 VulkanDescriptorSetLease VulkanDescriptorSetRecycler::Acquire() noexcept
 {
-  if (!IsValid())
+  if (!m_state)
     return {};
   std::lock_guard lock(m_state->mutex);
+  if (!m_state->IsValid())
+    return {};
   const VkDescriptorSet set = m_state->AcquireLocked();
   if (set == VK_NULL_HANDLE)
     return {};
@@ -302,10 +325,12 @@ VulkanDescriptorSetLease VulkanDescriptorSetRecycler::Acquire() noexcept
 
 VkSampler VulkanDescriptorSetRecycler::Sampler(VulkanDescriptorSamplerKind kind) noexcept
 {
-  if (!m_state || m_state->device == VK_NULL_HANDLE || !m_state->api.createSampler ||
-      !m_state->api.destroySampler)
+  if (!m_state)
     return VK_NULL_HANDLE;
   std::lock_guard lock(m_state->mutex);
+  if (m_state->device == VK_NULL_HANDLE || !m_state->api.createSampler ||
+      !m_state->api.destroySampler)
+    return VK_NULL_HANDLE;
   auto& sampler = m_state->samplers[static_cast<std::size_t>(kind)];
   if (sampler != VK_NULL_HANDLE)
     return sampler;

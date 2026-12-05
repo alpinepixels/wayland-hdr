@@ -68,7 +68,7 @@ TEST(VulkanRuntimeCompositionGraphTest, SelectionRetainsTheIntentPolicyGeneratio
 TEST(VulkanRuntimeCompositionGraphTest, RejectsInvalidExtentBeforeNativeCreation)
 {
   VulkanRuntimeFoundation foundation;
-  VulkanRuntimeCompositionGraphInput input{foundation, nullptr, {}, 1, {}, {}, {}, {}, {}, {}};
+  VulkanRuntimeCompositionGraphInput input{foundation, nullptr, {}, 1, {}, {}};
   input.poolGeneration = 1;
 
   const auto [status, graph] = VulkanRuntimeCompositionGraph::Create(input);

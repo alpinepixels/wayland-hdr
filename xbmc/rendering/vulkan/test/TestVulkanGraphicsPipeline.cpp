@@ -1,4 +1,6 @@
 #include "rendering/vulkan/VulkanGraphicsPipeline.h"
+#include "rendering/vulkan/VulkanFusedOutputPipeline.h"
+#include "rendering/vulkan/VulkanCompositionPipeline.h"
 
 #include <algorithm>
 #include <memory>
@@ -18,6 +20,7 @@ const VkShaderModule Vertex = reinterpret_cast<VkShaderModule>(0x41);
 const VkShaderModule Fragment = reinterpret_cast<VkShaderModule>(0x42);
 const VkPipelineLayout Layout = reinterpret_cast<VkPipelineLayout>(0x51);
 const VkPipeline Pipeline = reinterpret_cast<VkPipeline>(0x61);
+const VkDescriptorSetLayout DescriptorLayout = reinterpret_cast<VkDescriptorSetLayout>(0x71);
 
 GraphicsExecutionContextIdentity Identity(uint64_t generation = 19)
 {
@@ -28,6 +31,8 @@ struct State
 {
   VkShaderModuleCreateInfo shaderInfo[2]{};
   VkPipelineLayoutCreateInfo layoutInfo{};
+  VkDescriptorSetLayoutCreateInfo descriptorLayoutInfo{};
+  std::vector<VkDescriptorSetLayoutBinding> descriptorBindings;
   VkGraphicsPipelineCreateInfo pipelineInfo{};
   VkPipelineRenderingCreateInfo renderingInfo{};
   VkFormat renderingColorFormat{VK_FORMAT_UNDEFINED};
@@ -50,6 +55,8 @@ struct State
   int layoutDestroyCalls{};
   int pipelineCreateCalls{};
   int pipelineDestroyCalls{};
+  int descriptorLayoutCreateCalls{};
+  int descriptorLayoutDestroyCalls{};
 };
 
 State* g_state{};
@@ -108,9 +115,34 @@ VKAPI_ATTR void VKAPI_CALL DestroyPipeline(VkDevice, VkPipeline, const VkAllocat
   ++g_state->pipelineDestroyCalls;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL CreateDescriptorLayout(
+    VkDevice, const VkDescriptorSetLayoutCreateInfo* info, const VkAllocationCallbacks*,
+    VkDescriptorSetLayout* layout)
+{
+  ++g_state->descriptorLayoutCreateCalls;
+  g_state->descriptorLayoutInfo = *info;
+  g_state->descriptorBindings.assign(info->pBindings, info->pBindings + info->bindingCount);
+  *layout = DescriptorLayout;
+  return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL DestroyDescriptorLayout(
+    VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*)
+{
+  ++g_state->descriptorLayoutDestroyCalls;
+}
+
 VulkanGraphicsPipelineNativeApi Api()
 {
   return {CreateShader, DestroyShader, CreateLayout, DestroyLayout, CreatePipeline, DestroyPipeline};
+}
+
+VulkanDescriptorNativeApi DescriptorApi()
+{
+  VulkanDescriptorNativeApi api;
+  api.createDescriptorSetLayout = CreateDescriptorLayout;
+  api.destroyDescriptorSetLayout = DestroyDescriptorLayout;
+  return api;
 }
 
 VKAPI_ATTR void VKAPI_CALL BeginRendering(VkCommandBuffer, const VkRenderingInfoKHR*) {}
@@ -266,6 +298,66 @@ TEST_F(VulkanGraphicsPipelineTest, MoveAndDestructionAreSingleOwner)
   }
   EXPECT_EQ(state.pipelineDestroyCalls, 1);
   EXPECT_EQ(state.layoutDestroyCalls, 1);
+}
+
+TEST_F(VulkanGraphicsPipelineTest, FusedPipelineVariantsUseExactInputsAndStayWithinGuaranteedPushSize)
+{
+  auto device = MakeDevice();
+  constexpr std::array<VulkanCompositionMode, 3> modes{
+      VulkanCompositionMode::GUI_ONLY, VulkanCompositionMode::VIDEO_ONLY,
+      VulkanCompositionMode::VIDEO_GUI};
+  constexpr std::array encodings{VulkanFusedOutputEncoding::SDR_BT1886,
+                                VulkanFusedOutputEncoding::PQ_ST2084};
+  for (const auto encoding : encodings)
+  {
+    for (const auto mode : modes)
+    {
+      state = {};
+      const VkFormat outputFormat = encoding == VulkanFusedOutputEncoding::SDR_BT1886
+                                        ? VK_FORMAT_B8G8R8A8_UNORM
+                                        : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+      auto result = CreateVulkanFusedOutputPipeline(device, outputFormat, mode, encoding,
+                                                    Api(), DescriptorApi());
+      ASSERT_NE(result.descriptorLayout, VK_NULL_HANDLE);
+      ASSERT_NE(result.pipeline, nullptr);
+      EXPECT_EQ(result.pipeline->ColorFormat(), outputFormat);
+      ASSERT_EQ(state.layoutInfo.pushConstantRangeCount, 1U);
+      EXPECT_EQ(state.layoutInfo.pPushConstantRanges[0].size, 128U);
+      EXPECT_LE(state.layoutInfo.pPushConstantRanges[0].size, 128U);
+      ASSERT_EQ(state.descriptorBindings.size(), mode == VulkanCompositionMode::VIDEO_GUI ? 2U
+                                                                                          : 1U);
+      if (mode == VulkanCompositionMode::GUI_ONLY)
+        EXPECT_EQ(state.descriptorBindings[0].binding, VULKAN_COMPOSITION_GUI_BINDING);
+      else if (mode == VulkanCompositionMode::VIDEO_ONLY)
+        EXPECT_EQ(state.descriptorBindings[0].binding, VULKAN_COMPOSITION_VIDEO_BINDING);
+      else
+      {
+        EXPECT_EQ(state.descriptorBindings[0].binding, VULKAN_COMPOSITION_VIDEO_BINDING);
+        EXPECT_EQ(state.descriptorBindings[1].binding, VULKAN_COMPOSITION_GUI_BINDING);
+      }
+      result.pipeline.reset();
+      DescriptorApi().destroyDescriptorSetLayout(Device, result.descriptorLayout, nullptr);
+      result.descriptorLayout = VK_NULL_HANDLE;
+    }
+  }
+  EXPECT_EQ(state.descriptorLayoutCreateCalls, 1);
+}
+
+TEST_F(VulkanGraphicsPipelineTest, FusedPipelineRejectsMismatchedPhysicalEncoding)
+{
+  auto device = MakeDevice();
+  const auto sdrFormat = CreateVulkanFusedOutputPipeline(
+      device, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VulkanCompositionMode::VIDEO_GUI,
+      VulkanFusedOutputEncoding::SDR_BT1886, Api(), DescriptorApi());
+  EXPECT_EQ(sdrFormat.pipeline, nullptr);
+  EXPECT_EQ(sdrFormat.descriptorLayout, VK_NULL_HANDLE);
+  const auto pqFormat = CreateVulkanFusedOutputPipeline(
+      device, VK_FORMAT_B8G8R8A8_UNORM, VulkanCompositionMode::GUI_ONLY,
+      VulkanFusedOutputEncoding::PQ_ST2084, Api(), DescriptorApi());
+  EXPECT_EQ(pqFormat.pipeline, nullptr);
+  EXPECT_EQ(pqFormat.descriptorLayout, VK_NULL_HANDLE);
+  EXPECT_EQ(state.descriptorLayoutCreateCalls, 0);
+  EXPECT_EQ(state.shaderCreateCalls, 0);
 }
 
 TEST_F(VulkanGraphicsPipelineTest, ShaderModulesAreDestroyedAfterPipelineCreation)

@@ -209,6 +209,7 @@ public:
   bool ProgressOwnerVideoPreparation() noexcept override;
   bool ProgressOwnerSelectedVideoPublication() noexcept override;
   bool ProgressOwnerVideoComposition(bool selectedContinuationOnly = false) noexcept override;
+  [[nodiscard]] bool ProgressOwnerSelectedVideoReleaseHold() override;
   [[nodiscard]] bool ProgressOwnerVideoSelection() override;
   [[nodiscard]] bool ProgressOwnerPresentationFlip() override;
   [[nodiscard]] bool ProgressOwnerPresentationRelease(bool* submittedStepAdvanced = nullptr) override;
@@ -426,7 +427,7 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& nativeTarget,
-      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      const KODI::RENDERING::VULKAN::VulkanLogicalCompositionPreparation& compositionPreparation)
       noexcept override;
   [[nodiscard]] bool CommitPresentedGuiOnlySdrReplacement(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
@@ -436,7 +437,7 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
-      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      const KODI::RENDERING::VULKAN::VulkanLogicalCompositionPreparation& compositionPreparation)
       noexcept override;
   [[nodiscard]] bool CommitPresentedGuiOnlyGeometryReplacement(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
@@ -446,7 +447,7 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
-      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      const KODI::RENDERING::VULKAN::VulkanLogicalCompositionPreparation& compositionPreparation)
       noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult
   AbandonPostExecutionPhysicalActivation(
@@ -581,7 +582,8 @@ private:
   // Owner-thread preparation only; grants no render or WSI authority.
   void ReconcileCompletedCandidateOutput();
   [[nodiscard]] bool ProgressOwnerPresentationRelease(bool acceptedAcquireOnly,
-                                                       bool* submittedStepAdvanced);
+                                                       bool* submittedStepAdvanced,
+                                                       bool selectedHoldOnly = false);
   [[nodiscard]] bool HasPendingOwnerRuntimeRequests(const char** blocker = nullptr,
                                                     bool includeVideoPublications = true,
                                                     bool* videoPreparationFirst = nullptr) const;

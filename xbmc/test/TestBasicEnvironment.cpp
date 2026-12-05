@@ -46,6 +46,10 @@ void TestBasicEnvironment::SetUp()
   const auto params = std::make_shared<CAppParams>();
   params->SetUserDirectoriesLocation(UserDirectoriesLocation::TEST);
 
+  // Opt-in console logging for focused lifecycle diagnostics.
+  if (std::getenv("KODI_TEST_CONSOLE_LOG"))
+    params->SetLogTarget("console");
+
   CAppEnvironment::SetUp(params);
 
   CServiceBroker::RegisterAppMessenger(std::make_shared<KODI::MESSAGING::CApplicationMessenger>());

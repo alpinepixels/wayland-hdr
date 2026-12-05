@@ -16,6 +16,7 @@ struct OutputEnvironmentSnapshot;
 namespace KODI::RENDERING::VULKAN
 {
 struct VulkanRuntimePqOutputContract;
+struct VulkanLogicalCompositionPreparation;
 
 //! Exact source-preparation identity for an SDR VIDEO_GUI candidate. It grants no execution or
 //! presentation authority; it binds candidate-owned output facts to their validated source intent.
@@ -49,8 +50,27 @@ struct VulkanOutputTransformInput
   bool premultipliedAlpha{false};
 };
 
+//! Colour-input semantics for a fused composition/output pass. This deliberately carries no
+//! Vulkan image, target generation, layout, or lease identity. The video and GUI inputs each
+//! retain their own exact resource identities and read leases in the frame transaction.
+struct VulkanLogicalCompositionContract
+{
+  GraphicsExecutionContextIdentity executionContext;
+  VkExtent2D extent{};
+  VkFormat inputFormat{VK_FORMAT_UNDEFINED};
+  VulkanCompositionWorkingMode workingMode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
+  bool referenceWhiteIsSdr{false};
+  bool premultipliedAlpha{false};
+
+  [[nodiscard]] bool IsValid() const noexcept;
+  friend bool operator==(const VulkanLogicalCompositionContract&,
+                         const VulkanLogicalCompositionContract&) noexcept;
+};
+
 struct VulkanOutputTransformContract
 {
+  //! Present only for the legacy sampled-composition output path. Fused execution leaves this
+  //! invalid and supplies logicalComposition instead; it must never synthesize an image identity.
   VulkanCompositionTargetIdentity inputTarget;
   GraphicsExecutionContextIdentity inputExecutionContext;
   VkExtent2D inputExtent{};
@@ -59,6 +79,7 @@ struct VulkanOutputTransformContract
   VulkanCompositionWorkingMode inputMode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
   bool inputReferenceWhiteIsSdr{false};
   bool inputPremultipliedAlpha{false};
+  std::optional<VulkanLogicalCompositionContract> logicalComposition;
   KODI::VIDEO::OutputSurfaceEncoding surfaceEncoding{KODI::VIDEO::OutputSurfaceEncoding::SDR};
   KODI::VIDEO::OutputColorPrimaries primaries{KODI::VIDEO::OutputColorPrimaries::BT709};
   KODI::VIDEO::OutputColorTransfer transfer{KODI::VIDEO::OutputColorTransfer::SDR};
@@ -116,6 +137,12 @@ struct VulkanOutputTransformResolveResult
     const VulkanOutputTransformInput& input,
     const KODI::VIDEO::VideoOutputContractBuildResult& output) noexcept;
 
+//! Builds the common video output contract from exact logical composition facts for fused
+//! execution. No physical composition target or intermediate image is required.
+[[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanOutputTransformContract(
+    const VulkanLogicalCompositionPreparation& input,
+    const KODI::VIDEO::VideoOutputContractBuildResult& output) noexcept;
+
 //! Builds the pixel/execution contract for the candidate-owned GUI-only PQ path.
 //! Video provenance is intentionally absent; candidate, composition, PQ target,
 //! and immutable output-environment facts remain independently authoritative.
@@ -132,6 +159,13 @@ struct VulkanOutputTransformResolveResult
     const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
     const KODI::WINDOWING::RuntimeOutputRequest& request) noexcept;
 
+[[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanGuiOnlySdrOutputTransformContract(
+    const VulkanLogicalCompositionPreparation& input,
+    const KODI::VIDEO::OutputRealizationIntent& intent,
+    KODI::VIDEO::OutputColorRange range,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
+    const KODI::WINDOWING::RuntimeOutputRequest& request) noexcept;
+
 //! Builds an SDR output transform from immutable candidate facts for a native VIDEO_GUI
 //! successor. Source preparation, output policy and nominated PTA target remain exactly bound.
 [[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanNativeSdrVideoOutputTransformContract(
@@ -141,4 +175,19 @@ struct VulkanOutputTransformResolveResult
     const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
     const KODI::WINDOWING::RuntimeOutputRequest& request,
     const VulkanNativeSdrVideoPreparationIdentity& preparation) noexcept;
+
+[[nodiscard]] VulkanOutputTransformResolveResult ResolveVulkanNativeSdrVideoOutputTransformContract(
+    const VulkanLogicalCompositionPreparation& input,
+    const KODI::VIDEO::OutputRealizationIntent& intent,
+    KODI::VIDEO::OutputColorRange range,
+    const KODI::VIDEO::OutputEnvironmentSnapshot& environment,
+    const KODI::WINDOWING::RuntimeOutputRequest& request,
+    const VulkanNativeSdrVideoPreparationIdentity& preparation) noexcept;
+
+//! Removes only the physical intermediate binding from an already-qualified output contract.
+//! The output colour policy and all output generations/metadata remain unchanged.
+[[nodiscard]] std::optional<VulkanOutputTransformContract>
+BindOutputTransformToLogicalComposition(
+    const VulkanOutputTransformContract& output,
+    const VulkanLogicalCompositionContract& composition) noexcept;
 } // namespace KODI::RENDERING::VULKAN

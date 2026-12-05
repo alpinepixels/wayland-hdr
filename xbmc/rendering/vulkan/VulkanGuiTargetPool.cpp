@@ -1576,6 +1576,19 @@ bool VulkanGuiTargetPool::HasPendingConsumerUse(
          consumer->completionRecorded && consumer->completion == token;
 }
 
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ContainConsumerAfterIssue(
+    VulkanGuiCompletedTargetLease& lease,
+    const VulkanGpuCompletionDependency& completion) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !FindConsumer(lease))
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  Contain(*slot, &completion);
+  lease.m_active = false;
+  lease.m_pool = nullptr;
+  return VulkanGuiTargetPoolStatus::CONTAINED;
+}
+
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
 {
   for (auto& slot : m_slots)
@@ -1647,6 +1660,25 @@ bool VulkanGuiTargetPool::HasOutstandingOwnership() const noexcept
       return true;
   }
   return false;
+}
+
+bool VulkanGuiTargetPool::HasPendingConsumerUse(
+    const VulkanGuiTargetSlotIdentity& target,
+    uint64_t consumerLeaseIdentity,
+    const VulkanCompletionToken& completion) const noexcept
+{
+  if (!target.IsValid() || consumerLeaseIdentity == 0 || !completion.IsValid())
+    return false;
+  const auto* const slot = Find(target);
+  if (!slot)
+    return false;
+  const auto use = std::find_if(slot->consumers.begin(), slot->consumers.end(),
+                                [&](const ConsumerUse& candidate) {
+                                  return candidate.identity == consumerLeaseIdentity &&
+                                         candidate.pending &&
+                                         candidate.completion == completion;
+                                });
+  return use != slot->consumers.end();
 }
 
 void VulkanGuiTargetPool::RecordSlotLifecycle(
@@ -1859,7 +1891,8 @@ void VulkanGuiTargetPool::UpdateConsumerState(Slot& slot) noexcept
     slot.state = VulkanGuiTargetSlotState::CONSUMER_PENDING;
 }
 
-void VulkanGuiTargetPool::Contain(Slot& slot) noexcept
+void VulkanGuiTargetPool::Contain(Slot& slot,
+                                  const VulkanGpuCompletionDependency* issued) noexcept
 {
   const auto previous = slot.state;
   const auto consumersBefore = slot.consumers.size();
@@ -1869,11 +1902,11 @@ void VulkanGuiTargetPool::Contain(Slot& slot) noexcept
   if (m_currentContentSlot && *m_currentContentSlot < m_slots.size() &&
       &m_slots[*m_currentContentSlot] == &slot)
     m_currentContentSlot.reset();
-  const bool noSubmission =
-      slot.state == VulkanGuiTargetSlotState::FREE ||
-      slot.state == VulkanGuiTargetSlotState::GUI_OWNED ||
-      std::none_of(slot.consumers.begin(), slot.consumers.end(),
-                   [](const ConsumerUse& use) { return use.completionRecorded; });
+  const bool noSubmission = !issued &&
+      (slot.state == VulkanGuiTargetSlotState::FREE ||
+       slot.state == VulkanGuiTargetSlotState::GUI_OWNED ||
+       std::none_of(slot.consumers.begin(), slot.consumers.end(),
+                    [](const ConsumerUse& use) { return use.completionRecorded; }));
   auto target = std::move(slot.target);
   VulkanCompletionToken token = slot.guiToken;
   for (const auto& consumer : slot.consumers)
@@ -1881,6 +1914,20 @@ void VulkanGuiTargetPool::Contain(Slot& slot) noexcept
     if (consumer.completionRecorded && consumer.completion.IsValid() &&
         (!token.IsValid() || consumer.completion.timelineValue > token.timelineValue))
       token = consumer.completion;
+  }
+  // An older GUI or reader marker cannot certify a newly issued unmarked read.
+  // Only an accepted dependency in this exact queue domain can bound that read.
+  if (issued)
+  {
+    const auto& witness = issued->Token();
+    if (!issued->IsValid() || !m_completion ||
+        witness.executionContext != m_executionContext ||
+        witness.executionContext != m_completion->ExecutionContext() ||
+        witness.queue != m_completion->QueueCoordinate() ||
+        witness.semaphore != m_completion->Semaphore())
+      token = {};
+    else if (!token.IsValid() || witness.timelineValue > token.timelineValue)
+      token = witness;
   }
   auto pixelProbe = std::move(slot.pixelProbe);
   for (const auto& consumer : slot.consumers)

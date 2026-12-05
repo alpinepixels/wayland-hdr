@@ -89,7 +89,7 @@ enum class VulkanOwnerFrameProgress
 {
   REJECTED,
   RECONCILIATION_ATTEMPTED,
-  DOWNSTREAM_PENDING,
+  // Value 2 was the retired downstream-pending flight diagnostic.
 };
 
 struct VulkanRuntimeRealizationKey
@@ -317,13 +317,15 @@ public:
     VulkanOwnedImageNativeApi outputImageApi{};
     VulkanOffscreenNativeApi outputOffscreenApi{};
     VulkanSdrOutputNativeApi outputApi{};
+    VulkanFusedOutputNativeApi fusedOutputApi{};
     VulkanPqOutputNativeApi pqOutputApi{};
     // Zero selects the runtime's mode-specific default. A nonzero value is an explicit,
     // bounded PQ-target capacity request (the graph independently validates its range).
     std::size_t pqOutputTargetCount{};
-    // SDR GUI output targets; bounded to two independently owned targets.
-    // This is an allocation count only and grants no presentation or retirement authority.
-    std::size_t sdrOutputTargetCount{2};
+    // Bounded output targets cover a published output, one queued prepared VIDEO_GUI output,
+    // and one output transferred to presentation while the next frame is rendered. This is
+    // allocation capacity only and grants no presentation or retirement authority.
+    std::size_t sdrOutputTargetCount{3};
     VulkanDescriptorNativeApi descriptorApi{};
     VulkanWaylandPresentationNativeApi presentationApi{};
     VkSwapchainKHR oldSwapchain{VK_NULL_HANDLE};
@@ -530,10 +532,10 @@ public:
   //! shared wait. Neither observation settles the copy or releases WSI ownership.
   [[nodiscard]] std::optional<VulkanCompletionToken>
   ObserveCompletedSubmittedSdrCopyForDeferredSettlement() const noexcept;
-  //! Observe an accepted chained ordinary SDR output, without claiming publication or completion.
+  //! Observe an accepted ordinary fused SDR output, without claiming publication or completion.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveOwnerPendingSdrOutput(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
-  //! Observe an isolated, accepted source-bearing PQ output for its selected release.
+  //! Observe an isolated, accepted source-bearing fused PQ output for its selected release.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveOwnerPendingPqOutput(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   //! Settle only an accepted native presentation copy after exact GPU completion.
@@ -1074,18 +1076,65 @@ public:
   {
     return PrePresentationSdrVideoOutputBlocker().empty();
   }
-  // A native SDR successor composes its first exact output into its own output pool before the
-  // irreversible presentation commit. No swapchain exists yet, so that output carries a reserved
-  // pre-presentation realization identity which can never equal a realized swapchain generation
-  // (realized generations fail closed before reaching the maximum).
-  static constexpr uint64_t PRE_PRESENTATION_SDR_REALIZATION_GENERATION =
+  //! A prepared PQ candidate may execute its exact first VIDEO_GUI frame before physical
+  //! activation. Its packed output is independent of the later WSI swapchain, but still needs a
+  //! nonzero, reserved realization identity for publication and exact retention.
+  [[nodiscard]] bool HasQualifiedPrePresentationPqVideoOutput() const noexcept
+  {
+    if (!IsPreparedWithoutPresentation() || !m_native.video || !m_native.composition ||
+        !m_native.pqOutput || !m_native.pqPresentation || !m_outputPolicy ||
+        !m_pqOutputContract || !m_realizationKey || !m_realizationKey->IsValid() ||
+        !m_outputTransform.IsValid() || m_outputTransformGeneration == 0 ||
+        m_pendingPresentationGeneration == 0 || !m_presentationTargetIdentity.IsValid())
+      return false;
+
+    const auto expectedIntent = m_outputPolicy->MakeRealizationIntent();
+    const auto& contract = *m_pqOutputContract;
+    const auto& target = m_presentationTargetIdentity;
+    const auto extent = m_native.pqOutput->Extent();
+    const auto compositionContext = m_native.composition->ExecutionContext();
+    return expectedIntent && contract.IsValid() && contract.intent == *expectedIntent &&
+           m_outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+           m_outputPolicy->outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+           contract.candidate == m_ownerInstanceIdentity &&
+           contract.outputPoolGeneration == m_outputTransformGeneration &&
+           contract.input.executionContext == compositionContext &&
+           contract.input.workingDomain.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+           contract.input.extent.width == extent.width &&
+           contract.input.extent.height == extent.height &&
+           m_native.pqOutput->CandidateIdentity() == m_ownerInstanceIdentity &&
+           m_native.pqOutput->RuntimeGeneration() == m_generation &&
+           m_native.pqOutput->ExecutionContext() == compositionContext &&
+           m_native.pqOutput->Format() == contract.outputFormat && extent.width != 0 &&
+           extent.height != 0 && m_outputTransform.surfaceEncoding ==
+                                     KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+           m_outputTransform.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+           m_outputTransform.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+           m_outputTransform.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+           m_outputTransform.channelDepth == contract.channelDepth &&
+           m_outputTransform.outputWidth == extent.width &&
+           m_outputTransform.outputHeight == extent.height &&
+           target.output.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+           target.output.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+           target.output.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+           target.output.targetEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+           m_realizationKey->surface == target.surface &&
+           m_realizationKey->drawable == target.drawable;
+  }
+  // Before WSI activation, a candidate's exact output carries a reserved identity that cannot
+  // alias a physical swapchain generation. Native swapchain creation rejects this value.
+  static constexpr uint64_t PRE_PRESENTATION_OUTPUT_REALIZATION_GENERATION =
       std::numeric_limits<uint64_t>::max();
+  // Keep the route-specific name for existing SDR consumers and regressions.
+  static constexpr uint64_t PRE_PRESENTATION_SDR_REALIZATION_GENERATION =
+      PRE_PRESENTATION_OUTPUT_REALIZATION_GENERATION;
   [[nodiscard]] uint64_t OutputRealizationGenerationForExecution() const noexcept
   {
     if (m_realizationGeneration != 0)
       return m_realizationGeneration;
-    return HasQualifiedPrePresentationSdrVideoOutput()
-               ? PRE_PRESENTATION_SDR_REALIZATION_GENERATION
+    return HasQualifiedPrePresentationSdrVideoOutput() ||
+                   HasQualifiedPrePresentationPqVideoOutput()
+               ? PRE_PRESENTATION_OUTPUT_REALIZATION_GENERATION
                : 0;
   }
   void LogPrePresentationSdrVideoOutputBlocker(uint64_t recipeRevision,
@@ -1198,15 +1247,19 @@ public:
   //! admitting a replacement composition or invoking native presentation.
   [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
   ReconcilePendingGuiOnlyPqForPresentRender(uint64_t diagnosticOpportunityIdentity) noexcept;
-  //! Candidate-only completion observation/finalization. The caller must supply the exact
+  //! Candidate-only completion observation/adoption. The caller must supply the exact
   //! currently claimed FPA binding; these methods never create that authority.
   [[nodiscard]] std::optional<VulkanRuntimeFrameCoordinatorStatus>
   ObserveFirstCandidateGuiOnlySdr(
       const VulkanFirstCandidateSdrBinding& binding,
       uint64_t diagnosticOpportunityIdentity) noexcept;
-  [[nodiscard]] bool FinalizeFirstCandidateGuiOnlySdr(
-      const VulkanFirstCandidateSdrBinding& binding,
-      uint64_t diagnosticOpportunityIdentity) noexcept;
+  //! Read-only exact qualification for transferring this runtime's completed ordinary SDR
+  //! output into the first-candidate publication.
+  [[nodiscard]] bool CanAdoptPublishedFirstCandidateGuiOnlySdr(
+      const VulkanFirstCandidateSdrBinding& binding) const noexcept;
+  //! Read-only presentation readiness after exact candidate ownership has been established.
+  [[nodiscard]] bool IsFirstCandidateGuiOnlySdrOutputReady(
+      const VulkanFirstCandidateSdrBinding& binding) const noexcept;
   [[nodiscard]] bool AdoptPublishedFirstCandidateGuiOnlySdr(
       const VulkanFirstCandidateSdrBinding& binding) noexcept;
   [[nodiscard]] bool CancelFirstCandidateGuiOnlySdr(
