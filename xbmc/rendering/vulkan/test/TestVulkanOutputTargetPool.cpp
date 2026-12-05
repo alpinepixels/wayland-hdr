@@ -194,7 +194,7 @@ TEST_F(VulkanOutputTargetPoolTest, PackedTenBitTargetCannotBePublishedAsComplete
   VulkanCompositionTargetIdentity source{1, 2, 3, 4, 5, TEST::Identity()};
   VulkanCompletedSdrOutput output{std::move(lease), view, source, std::nullopt,
                                   TEST::Identity(), 1, 1, Marker(), std::nullopt,
-                                  std::nullopt, std::nullopt};
+                                  std::nullopt, std::nullopt, std::nullopt};
   EXPECT_FALSE(output.IsValid());
   VulkanCompletedSdrOutputPublication publication;
   EXPECT_FALSE(publication.Publish(std::move(output)));
@@ -290,6 +290,28 @@ TEST_F(VulkanOutputTargetPoolTest, PendingMarkerCannotBeReplaced)
   ASSERT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::PENDING);
   EXPECT_EQ(lease.MarkSubmitted(token), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
   EXPECT_EQ(pool->State(0), VulkanOutputTargetState::PENDING);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, UncertainPostIssueMarkerFailureContainsExactTarget)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto identity = lease.Handle();
+
+  // The lease owner has evidence that queue work may have been issued, but cannot commit a
+  // usable completion token. It must quarantine this exact image instead of freeing/reusing it.
+  EXPECT_EQ(lease.ContainAfterIssue(), VulkanOutputTargetPoolStatus::CONTAINED);
+  EXPECT_FALSE(lease.IsValid());
+  EXPECT_EQ(pool->State(identity.slot), VulkanOutputTargetState::RETIRING);
+  const auto observation = pool->ObserveSlot(identity.slot);
+  ASSERT_TRUE(observation);
+  EXPECT_EQ(observation->handle, identity);
+  EXPECT_FALSE(observation->targetValid);
+
+  VulkanOutputTargetLease replacement;
+  EXPECT_EQ(pool->Acquire(replacement), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
+  EXPECT_FALSE(replacement.IsValid());
 }
 
 TEST_F(VulkanOutputTargetPoolTest, PendingRemainsPendingUntilCanonicalCompletion)

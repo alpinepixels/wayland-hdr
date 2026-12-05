@@ -237,6 +237,75 @@ TEST(VulkanOutputTransformContractTest, PreservesOutputFactsAndGenerations)
   EXPECT_EQ(result.contract->videoProvenance->metadataPreparedResourceGeneration, 6U);
 }
 
+TEST(VulkanOutputTransformContractTest, FusedInputCarriesSemanticContractWithoutImageIdentity)
+{
+  const auto physical = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709),
+      Output(OutputSurfaceEncoding::SDR));
+  ASSERT_TRUE(physical.IsValid());
+  const VulkanLogicalCompositionContract logical{
+      Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VulkanCompositionWorkingMode::SDR_LINEAR_BT709, true, true};
+
+  const auto fused = BindOutputTransformToLogicalComposition(*physical.contract, logical);
+  ASSERT_TRUE(fused);
+  EXPECT_TRUE(fused->IsValid());
+  EXPECT_FALSE(fused->inputTarget.IsValid());
+  EXPECT_EQ(fused->inputTarget, VulkanCompositionTargetIdentity{});
+  EXPECT_EQ(fused->inputLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(fused->logicalComposition, logical);
+  EXPECT_EQ(fused->inputExecutionContext, logical.executionContext);
+  EXPECT_EQ(fused->inputExtent.width, logical.extent.width);
+  EXPECT_EQ(fused->inputExtent.height, logical.extent.height);
+
+  auto mismatchedPhysicalSource = *fused;
+  mismatchedPhysicalSource.inputTarget = Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709).target;
+  EXPECT_FALSE(mismatchedPhysicalSource.IsValid());
+
+  auto mismatchedExtent = logical;
+  mismatchedExtent.extent.width++;
+  EXPECT_FALSE(BindOutputTransformToLogicalComposition(*physical.contract, mismatchedExtent));
+  auto mismatchedContext = logical;
+  mismatchedContext.executionContext.contextGeneration++;
+  EXPECT_FALSE(BindOutputTransformToLogicalComposition(*physical.contract, mismatchedContext));
+  auto wrongFormat = logical;
+  wrongFormat.inputFormat = VK_FORMAT_R8G8B8A8_UNORM;
+  EXPECT_FALSE(wrongFormat.IsValid());
+}
+
+TEST(VulkanOutputTransformContractTest, FusedPqContractPreservesOutputPolicyAndRejectsDomainMismatch)
+{
+  const auto physical = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020),
+      Output(OutputSurfaceEncoding::PQ));
+  ASSERT_TRUE(physical.IsValid());
+  const VulkanLogicalCompositionContract logical{
+      Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, true, true};
+  const auto fused = BindOutputTransformToLogicalComposition(*physical.contract, logical);
+  ASSERT_TRUE(fused);
+  EXPECT_EQ(fused->encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(fused->surfaceEncoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(fused->transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(fused->primaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(fused->range, OutputColorRange::LIMITED);
+  EXPECT_EQ(fused->channelDepth, 10);
+  EXPECT_FLOAT_EQ(*fused->peakLuminanceNits, 1000.0F);
+  ASSERT_TRUE(fused->HasValidVideoProvenance());
+
+  auto wrongDomain = logical;
+  wrongDomain.workingMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  EXPECT_FALSE(BindOutputTransformToLogicalComposition(*physical.contract, wrongDomain));
+  auto incoherentFusedContract = *fused;
+  incoherentFusedContract.inputMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  incoherentFusedContract.logicalComposition->workingMode =
+      VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  EXPECT_FALSE(incoherentFusedContract.IsValid());
+  auto missingAlpha = logical;
+  missingAlpha.premultipliedAlpha = false;
+  EXPECT_FALSE(missingAlpha.IsValid());
+}
+
 TEST(VulkanOutputTransformContractTest, RejectsInvalidInputAndOutputFacts)
 {
   auto input = Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709);

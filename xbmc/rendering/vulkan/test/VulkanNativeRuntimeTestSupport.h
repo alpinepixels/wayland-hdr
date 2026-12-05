@@ -302,7 +302,7 @@ VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrameFromPublishedResource
   if (!published || !composition || !published->IsStructurallyValid())
     return frame;
 
-  const auto outputExtent = composition->Targets().Extent();
+  const auto outputExtent = composition->Extent();
   const auto& resourceExtent = published->extent;
   const auto& targetIdentity = bundle.OutputPresentationTargetIdentity();
   const auto targetGeneration = bundle.OutputPresentationTargetGeneration();
@@ -412,6 +412,11 @@ public:
     bool retirementNotificationPending{};
     bool retiring{};
     bool free{};
+    bool current{};
+    bool previous{};
+    std::optional<KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseIdentity>
+        candidateInputRetentionLease;
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> candidateInputRetentionTicket;
   };
 
   static std::vector<SlotSnapshot> SlotSnapshots(CRenderManager& manager)
@@ -427,8 +432,15 @@ public:
       snapshot.backendHandle = manager.m_backendHandles[index];
       snapshot.retiring = slot.state == CRenderManager::RenderSlotState::RETIRING;
       snapshot.free = slot.state == CRenderManager::RenderSlotState::FREE;
+      snapshot.current = slot.state == CRenderManager::RenderSlotState::PRESENT_CURRENT;
+      snapshot.previous = slot.state == CRenderManager::RenderSlotState::PRESENT_PAST;
       snapshot.physicallyCompletedGeneration = slot.physicallyCompletedGeneration;
       snapshot.retirementNotificationPending = slot.retirementNotificationPending;
+      if (const auto candidateInputRetention = slot.candidateInputRetentionLease.lock())
+      {
+        snapshot.candidateInputRetentionLease = candidateInputRetention->identity;
+        snapshot.candidateInputRetentionTicket = candidateInputRetention->workTicket;
+      }
       if (slot.presentation)
       {
         snapshot.handle = slot.presentation->handle;
@@ -767,6 +779,12 @@ public:
     return KODI::VIDEO::QualifyPresentationTargetUse(
         target, frame.targetUse, participant,
         manager.m_rendererExecutionGeneration);
+  }
+
+  static CRenderManager::PresentationFrame CurrentPresentationForTesting(
+      const CRenderManager& manager)
+  {
+    return manager.GetCurrentPresentation();
   }
 
   //! The next ordinary render of the same current frame collects producer facts again.
@@ -1129,6 +1147,14 @@ public:
 class VulkanRuntimeBundleTestAccess final
 {
 public:
+  static bool BeginQuiesceForPhysicalReplacement(
+      VulkanRuntimeBundle& bundle,
+      const KODI::VIDEO::PhysicalActivationRuntimeIdentity& predecessorRuntime,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& predecessorTarget) noexcept
+  {
+    return bundle.BeginQuiesceForPhysicalReplacement(predecessorRuntime, predecessorTarget);
+  }
+
   static int GuiInitialContentLastWait(const VulkanRuntimeBundle& bundle) noexcept
   {
     return bundle.m_guiInitialContentLastWait;
@@ -2228,11 +2254,13 @@ VulkanRuntimeFrameInput GuiOnlyFrameInput()
 VulkanRuntimeFrameInput GuiOnlyFrameInput(const VulkanRuntimeBundle& bundle)
 {
   auto input = GuiOnlyFrameInput();
-  input.outputTransform = TEST::OutputContract(bundle.CompositionGraph()->ExecutionContext());
+  // Use this runtime's qualified output contract and generations. A static 64x36 test contract
+  // is valid for small graph fixtures but mismatches native-size output pools and is not the
+  // authority for a joined runtime transition.
+  input.outputTransform = bundle.OutputTransform();
   input.guiReferenceWhiteNits = bundle.OutputEnvironment()->guiReferenceWhiteNits;
-  input.outputTransformGeneration =
-      input.outputTransform.videoProvenance->renderTargetAdapterGeneration;
-  input.realizationGeneration = bundle.SwapchainGeneration();
+  input.outputTransformGeneration = bundle.OutputTransformGeneration();
+  input.realizationGeneration = bundle.RealizationGeneration();
   return input;
 }
 
@@ -2323,6 +2351,13 @@ TEST::ScopedNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
   };
   auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(recipe, snapshot, resolver, apis);
   return {std::move(binding), std::move(result)};
+}
+
+bool CommitAndActivatePreparedPqRuntime(VulkanRuntimeBundle& bundle)
+{
+  const auto committed = bundle.CommitPresentation(nullptr);
+  return committed.Succeeded() && bundle.RealizationGeneration() != 0 && bundle.Activate() &&
+         bundle.IsActive();
 }
 
 bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,

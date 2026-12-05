@@ -13,6 +13,9 @@ namespace
 {
 struct DescriptorState
 {
+  int layoutCreates{};
+  int layoutDestroys{};
+  std::vector<VkDescriptorSetLayoutBinding> bindings;
   int poolCreates{};
   int poolDestroys{};
   int setAllocations{};
@@ -26,6 +29,20 @@ struct DescriptorState
 };
 
 DescriptorState* g_descriptorState{};
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateLayout(VkDevice, const VkDescriptorSetLayoutCreateInfo* info,
+                                            const VkAllocationCallbacks*, VkDescriptorSetLayout* out)
+{
+  ++g_descriptorState->layoutCreates;
+  g_descriptorState->bindings.assign(info->pBindings, info->pBindings + info->bindingCount);
+  *out = reinterpret_cast<VkDescriptorSetLayout>(0x200);
+  return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyLayout(VkDevice, VkDescriptorSetLayout,
+                                         const VkAllocationCallbacks*)
+{
+  ++g_descriptorState->layoutDestroys;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo*,
                                           const VkAllocationCallbacks*, VkDescriptorPool* pool)
@@ -77,6 +94,8 @@ VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice, uint32_t count, const VkWriteDes
 VulkanDescriptorNativeApi FakeDescriptorApi()
 {
   VulkanDescriptorNativeApi api;
+  api.createDescriptorSetLayout = CreateLayout;
+  api.destroyDescriptorSetLayout = DestroyLayout;
   api.createDescriptorPool = CreatePool;
   api.destroyDescriptorPool = DestroyPool;
   api.allocateDescriptorSets = AllocateSet;
@@ -158,5 +177,54 @@ TEST(VulkanNativeRuntimeApisTest, CompositionAndOutputDescriptorsUseInjectedOper
   EXPECT_EQ(state.samplerCreates, 4);
   EXPECT_EQ(state.samplerDestroys, 4);
   EXPECT_EQ(state.updateCalls, 3);
+  g_descriptorState = nullptr;
+}
+
+TEST(VulkanNativeRuntimeApisTest, CompositionDescriptorLayoutDoesNotRequireGraphicsPipeline)
+{
+  DescriptorState state;
+  g_descriptorState = &state;
+  auto device = FakeDevice();
+  const auto api = FakeDescriptorApi();
+  for (const auto mode : {VulkanCompositionMode::GUI_ONLY, VulkanCompositionMode::VIDEO_ONLY,
+                          VulkanCompositionMode::VIDEO_GUI})
+  {
+    const auto layout = CreateVulkanCompositionDescriptorLayout(device, mode, api);
+    ASSERT_NE(layout, VK_NULL_HANDLE);
+    ASSERT_EQ(state.bindings.size(), VulkanCompositionDescriptorSamplersPerSet(mode));
+    EXPECT_EQ(state.bindings.front().binding,
+              mode == VulkanCompositionMode::GUI_ONLY ? VULKAN_COMPOSITION_GUI_BINDING
+                                                     : VULKAN_COMPOSITION_VIDEO_BINDING);
+    if (mode == VulkanCompositionMode::VIDEO_GUI)
+      EXPECT_EQ(state.bindings.back().binding, VULKAN_COMPOSITION_GUI_BINDING);
+    for (const auto& binding : state.bindings)
+    {
+      EXPECT_EQ(binding.descriptorType, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+      EXPECT_EQ(binding.descriptorCount, 1U);
+      EXPECT_EQ(binding.stageFlags, VK_SHADER_STAGE_FRAGMENT_BIT);
+    }
+    VulkanCompositionDescriptorImages images{};
+    images.mode = mode;
+    if (IsVideoCompositionMode(mode))
+    {
+      images.videoImageView = reinterpret_cast<VkImageView>(0x203);
+      images.videoLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    if (HasGuiCompositionInput(mode))
+    {
+      images.guiImageView = reinterpret_cast<VkImageView>(0x204);
+      images.guiLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    auto result = CreateVulkanCompositionDescriptorSet(device, layout, images, api);
+    ASSERT_TRUE(result.descriptorSet);
+    EXPECT_EQ(result.descriptorSet->Layout(), layout);
+    EXPECT_EQ(result.descriptorSet->Binding().mode, mode);
+    result.descriptorSet.reset();
+    api.destroyDescriptorSetLayout(device.Get(), layout, nullptr);
+  }
+  EXPECT_EQ(CreateVulkanCompositionDescriptorLayout(
+                device, static_cast<VulkanCompositionMode>(-1), api), VK_NULL_HANDLE);
+  EXPECT_EQ(state.layoutCreates, 3);
+  EXPECT_EQ(state.layoutDestroys, 3);
   g_descriptorState = nullptr;
 }

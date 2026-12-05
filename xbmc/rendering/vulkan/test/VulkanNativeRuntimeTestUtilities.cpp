@@ -4,6 +4,7 @@
 #include "VulkanNativeGraphTestFixture.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -68,7 +69,32 @@ bool ProgressPqUntilPublished(VulkanRuntimeBundle& bundle)
 {
   for (unsigned int i = 0; i < 16 && !bundle.PqOutputGraph()->Publication().HasCurrent(); ++i)
     bundle.ProgressNativeFrameWork();
-  return bundle.PqOutputGraph()->Publication().HasCurrent();
+  const bool published = bundle.PqOutputGraph()->Publication().HasCurrent();
+  if (!published)
+  {
+    const auto* const coordinator = bundle.FrameCoordinator();
+    const auto* const fused = bundle.PqOutputGraph()->FusedExecutor();
+    std::fprintf(stderr,
+                 "PQ publication not reached: runtime=%d/%llu coordinator=%d lastMode=%d "
+                 "gui=%d/content=%d fused=%d/failure=%s/completion=%llu/outputLease=%d/"
+                 "completed=%d pqExecutor=%d/publication=%d transformValid=%d "
+                 "transformGeneration=%llu realizationGeneration=%llu\n",
+                 static_cast<int>(bundle.State()),
+                 static_cast<unsigned long long>(bundle.Generation()),
+                 coordinator ? static_cast<int>(coordinator->State()) : -1,
+                 coordinator ? static_cast<int>(coordinator->LastAcceptedCompositionMode()) : -1,
+                 bundle.GuiGraph() ? static_cast<int>(bundle.GuiGraph()->Frame().State()) : -1,
+                 bundle.GuiGraph() && bundle.GuiGraph()->Frame().HasDefinedContent(),
+                 fused ? static_cast<int>(fused->State()) : -1,
+                 fused ? fused->LastFailureForDiagnostics() : "absent",
+                 static_cast<unsigned long long>(fused ? fused->CompletionToken().timelineValue : 0),
+                 fused && fused->HasOutputLease(), fused && fused->HasCompletedResult(),
+                 static_cast<int>(bundle.PqOutputGraph()->FusedExecutor()->State()),
+                 bundle.PqOutputGraph()->Publication().HasCurrent(), bundle.OutputTransform().IsValid(),
+                 static_cast<unsigned long long>(bundle.OutputTransformGeneration()),
+                 static_cast<unsigned long long>(bundle.RealizationGeneration()));
+  }
+  return published;
 }
 
 bool CompleteCompositionAndAdvance(VulkanRuntimeBundle& bundle, TEST::NativeGraphState& state)

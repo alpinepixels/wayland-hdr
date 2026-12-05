@@ -2472,7 +2472,7 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertTrue(report["trace_complete"])
             self.assertEqual(report["gpu_exact_attribution"]["c2a_unresolved_timestamp_intervals"], 0)
             self.assertEqual(len(list((root / "out").glob("*.csv"))), 126)
-            self.assertTrue((root / "out" / "gpu_exact_attribution_coverage.csv").exists())
+            self.assertIn("applicability", (root / "out" / "gpu_exact_attribution_coverage.csv").read_text().splitlines()[0])
             self.assertTrue((root / "out" / "gpu_unresolved_command_instances.csv").exists())
             self.assertTrue((root / "out" / "gpu_execution_stage_summary.csv").exists())
             self.assertTrue((root / "out" / "gpu_execution_overlap.csv").exists())
@@ -2907,6 +2907,34 @@ class FlightAnalyzerTest(unittest.TestCase):
         missing_stage = next(item for item in coverage if item['stage'] == 'NO_STAGE_EVIDENCE')
         self.assertEqual(missing_stage['missing_evidence_commands'], 1)
         self.assertEqual(build_typed_stage_timing_summary(rows, []), [])
+
+    def test_fused_command_is_exact_and_fp16_intermediate_is_not_required(self):
+        fused = self.association_event(
+            1, 17, 3, 14,
+            [73, 11, 5, 9, 7, 31, 2, 0, 0, 0xA0, 81, 12], result=0)
+        associations = build_exact_command_associations([fused])
+        self.assertEqual(associations[73][0]['stage'], 'FUSED_COMPOSITION_OUTPUT_COMMAND')
+        self.assertEqual(associations[73][0]['status'], 'EXACT')
+        coverage = build_gpu_exact_attribution_coverage([fused], [])
+        fused_row = next(row for row in coverage
+                         if row['stage'] == 'FUSED_COMPOSITION_OUTPUT_COMMAND')
+        fp16_row = next(row for row in coverage
+                        if row['stage'] == 'FP16_COMPOSITION_COMMAND')
+        self.assertEqual(fused_row['exact_association_commands'], 1)
+        self.assertEqual(fused_row['associated_commands_without_timestamp_row'], 1)
+        self.assertEqual(fp16_row['applicability'], 'NOT_REQUIRED_FUSED_PATH')
+        self.assertEqual(fp16_row['exact_association_commands'], 0)
+
+    def test_mixed_fused_and_split_capture_preserves_split_applicability(self):
+        fused = self.association_event(
+            1, 17, 3, 14,
+            [73, 11, 5, 9, 7, 31, 2, 0, 0, 0xA0, 81, 12], result=0)
+        split = self.association_event(2, 13, 12, 3,
+                                       [1, 2, 3, 4, 5, 6, 74, 8, 9, 10, 11, 12])
+        coverage = build_gpu_exact_attribution_coverage([fused, split], [])
+        fp16 = next(row for row in coverage if row['stage'] == 'FP16_COMPOSITION_COMMAND')
+        self.assertEqual(fp16['exact_association_commands'], 1)
+        self.assertEqual(fp16['applicability'], 'APPLICABLE')
 
     def test_reused_command_identity_with_conflicting_gui_evidence_is_ambiguous(self):
         first = self.association_event(1, 21, 3, 27, [1, 2, 3, 4, 5, 6, 7, 8, 9, 42], result=1)

@@ -1206,6 +1206,21 @@ public:
     return system.CheckRuntimeOwnerThread();
   }
 
+  static bool AdoptRuntimeControllerForOwnerWsiTest(
+      CWinSystemWaylandVulkan& system,
+      std::unique_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController> controller)
+  {
+    if (system.m_runtimeController || !controller)
+      return false;
+    system.m_runtimeController = std::move(controller);
+    return true;
+  }
+
+  static void ObserveOwnerWsiFenceReadinessForTesting(CWinSystemWaylandVulkan& system)
+  {
+    system.ObserveOwnerWsiFenceReadiness();
+  }
+
   static std::vector<uint64_t> RuntimeControllerLastBeginRenderDiagnostic(
       const CWinSystemWaylandVulkan& system)
   {

@@ -1028,6 +1028,15 @@ def build_exact_command_associations(events):
             # Existing FP16 qualified composition association.
             add(f[6], 'FP16_COMPOSITION_COMMAND', 'FP16_COMPOSITION_SUBMITTED',
                 (f[0], f[1], f[2], f[3], f[4], f[6], f[7], f[8], f[9], f[10], f[11]))
+        if c == 17 and r == 14 and len(f) >= 12 and f[1] == 11:
+            # Fused composition/output is one exact command stage. The stage record carries
+            # the command, execution context, queue, slot, completion token and marker sequence.
+            stage = 'FUSED_COMPOSITION_OUTPUT_COMMAND'
+            identity = tuple(f[:12])
+            if v == 3 and result == 0:
+                add(f[0], stage, 'FUSED_COMPOSITION_OUTPUT_SUBMITTED', identity)
+            elif v == 5:
+                add(f[0], stage, 'FUSED_COMPOSITION_OUTPUT_REJECTED', identity, 'REJECTED')
         if c == 13 and v == 3 and r in (1, 2, 3) and result == 0 and len(f) >= 11:
             # Composition submit key uses owner/runtime/context/exact timeline value.
             key = (f[7], f[8], f[9], f[10])
@@ -1111,6 +1120,7 @@ VULKAN_COMMAND_STAGE_NAMES = {
     8: 'NATIVE_PRESENTATION',
     9: 'OFFSCREEN_TARGET',
     10: 'OFFSCREEN_DRAW',
+    11: 'FUSED_COMPOSITION_OUTPUT',
 }
 
 
@@ -1342,7 +1352,11 @@ def build_gpu_exact_attribution_coverage(events, gpu_timestamp_rows):
     associations = build_exact_command_associations(events)
     timestamp_by_command = {int(row['command_instance']): row for row in gpu_timestamp_rows}
     stages = ('GUI_TARGET_COMMAND', 'SDR_OUTPUT_COMMAND', 'FP16_COMPOSITION_COMMAND',
-              'VULKAN_COMPOSITION_COMMAND', 'GUI_TEXTURE_UPLOAD_COMMAND')
+              'FUSED_COMPOSITION_OUTPUT_COMMAND', 'VULKAN_COMPOSITION_COMMAND',
+              'GUI_TEXTURE_UPLOAD_COMMAND')
+    has_fused = any(item['stage'] == 'FUSED_COMPOSITION_OUTPUT_COMMAND' and
+                    item['status'] == 'EXACT'
+                    for items in associations.values() for item in items)
     output = []
     for stage in stages:
         commands = {command for command, items in associations.items()
@@ -1361,6 +1375,10 @@ def build_gpu_exact_attribution_coverage(events, gpu_timestamp_rows):
             'associated_commands_without_timestamp_row': len(commands - set(timestamp_by_command)),
             'capture_completeness': 'COMPLETE' if len(commands) == len(matched) and not ambiguous and not missing
                                     else 'INCOMPLETE_OR_AMBIGUOUS',
+            'applicability': 'NOT_REQUIRED_FUSED_PATH' if
+                             stage == 'FP16_COMPOSITION_COMMAND' and has_fused and
+                             not (commands or ambiguous or missing) else
+                             'APPLICABLE',
         })
     return output
 
@@ -10699,7 +10717,8 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
                "start_media_clock_units", "end_media_clock_units", "playback_speed",
                "boundary"])
     gpu_associations = build_exact_command_associations(events)
-    c2a_stages = ('GUI_TARGET_COMMAND', 'SDR_OUTPUT_COMMAND', 'FP16_COMPOSITION_COMMAND')
+    c2a_stages = ('GUI_TARGET_COMMAND', 'SDR_OUTPUT_COMMAND', 'FP16_COMPOSITION_COMMAND',
+                  'FUSED_COMPOSITION_OUTPUT_COMMAND')
     supplemental_stages = ('VULKAN_COMPOSITION_COMMAND', 'GUI_TEXTURE_UPLOAD_COMMAND')
     association_coverage = build_gpu_exact_attribution_coverage(events, gpu_timestamp_rows)
     c2a_union = set()
@@ -10715,7 +10734,8 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
               ['stage', 'exact_association_commands', 'ambiguous_commands',
                'missing_evidence_commands',
                'commands_with_gpu_timestamp_row', 'valid_gpu_local_intervals',
-               'associated_commands_without_timestamp_row', 'capture_completeness'])
+               'associated_commands_without_timestamp_row', 'capture_completeness',
+               'applicability'])
     unresolved_rows = [{
         'command_instance': row['command_instance'],
         'c2a_status': 'EXACT' if int(row['command_instance']) in c2a_union else 'UNRESOLVED',

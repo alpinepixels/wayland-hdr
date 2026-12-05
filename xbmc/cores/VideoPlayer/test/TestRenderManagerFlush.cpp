@@ -90,12 +90,17 @@ class CRecordingOutputCommandWinSystem final : public CWinSystemBase
 public:
   CRenderSystemBase* GetRenderSystem() override { return renderSystem; }
   const std::string GetName() override { return windowSystemName; }
+  bool UsesNativeOwnerMediaExecution() const noexcept override
+  {
+    return nativeOwnerMediaExecution;
+  }
   bool IsFrameLatencyAdjustmentRefreshAnchored() const override { return selectionAnchored; }
   float GetDisplayLatency() override
   {
     return selectionAnchored ? 0.0f : CWinSystemBase::GetDisplayLatency();
   }
   bool selectionAnchored{false};
+  bool nativeOwnerMediaExecution{false};
   bool CreateNewWindow(const std::string&, bool, RESOLUTION_INFO&) override { return true; }
   bool ResizeWindow(int, int, int, int) override { return true; }
   bool SetFullScreen(bool, RESOLUTION_INFO&, bool) override { return true; }
@@ -5682,7 +5687,10 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   }
   ASSERT_EQ(firstState.presents, 1U);
   EXPECT_GT(firstState.acquisitions, 0U);
-  EXPECT_GT(firstState.outputDrawCalls, 0U);
+  EXPECT_EQ(firstState.outputDrawCalls, 0U)
+      << "the retired split output executor is not used by fused composition";
+  EXPECT_GT(firstState.fusedOutputDrawCalls, 0U)
+      << "the fused executor produced the submitted native output image";
 
   firstState.autoComplete = false;
   ASSERT_EQ(firstGui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
@@ -13949,6 +13957,7 @@ TEST(TestRenderManagerQueueAdmission, G5A5BPlayerGuiReuseRequiresCurrentSubtitle
   CRecordingOutputCommandWinSystem winSystem;
   winSystem.windowSystemName = "wayland-vulkan";
   winSystem.renderSystem = &renderSystem;
+  winSystem.nativeOwnerMediaExecution = true;
   CScopedWinSystemRegistration winRegistration{&winSystem};
   CScopedProcessThreadMessenger processThreadMessenger;
   using Access = CTestRenderManagerFlushAccess;
