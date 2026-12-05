@@ -526,19 +526,6 @@ bool CGUIWindowVideoNav::FinalizeRetrievedDirectory(const std::string& strDirect
       }
     }
 
-    m_persistWatchedMode = true;
-    if (const CVariant prop = items.GetProperty(PROPERTY_WATCHED_MODE); prop.isInteger())
-    {
-      if (const auto wm = CMediaSettings::ToWatchedMode(prop.asInteger()); wm.has_value())
-      {
-        m_watchedMode = wm.value();
-        m_persistWatchedMode = false;
-      }
-    }
-
-    if (m_persistWatchedMode)
-      m_watchedMode = CMediaSettings::GetInstance().GetWatchedMode(items.GetContent());
-
     if (isVideoDb)
     {
       XFILE::CVideoDatabaseDirectory dir;
@@ -640,6 +627,23 @@ bool CGUIWindowVideoNav::FinalizeRetrievedDirectory(const std::string& strDirect
     return true;
   }
   return false;
+}
+
+void CGUIWindowVideoNav::ApplyAcceptedDirectoryState(const CFileItemList& items)
+{
+  // Finalization can precede an independent inherited-filter query. Keep the
+  // previous watched policy until the destination itself has been accepted.
+  m_persistWatchedMode = true;
+  if (const CVariant prop = items.GetProperty(PROPERTY_WATCHED_MODE); prop.isInteger())
+  {
+    if (const auto wm = CMediaSettings::ToWatchedMode(prop.asInteger()); wm.has_value())
+    {
+      m_watchedMode = wm.value();
+      m_persistWatchedMode = false;
+    }
+  }
+  if (m_persistWatchedMode)
+    m_watchedMode = CMediaSettings::GetInstance().GetWatchedMode(items.GetContent());
 }
 
 void CGUIWindowVideoNav::UpdateButtons()

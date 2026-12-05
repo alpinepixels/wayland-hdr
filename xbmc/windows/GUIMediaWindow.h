@@ -162,6 +162,8 @@ protected:
   virtual void EndForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>& token);
   virtual void BeforeIndependentDirectoryPublication() {}
   virtual void AfterIndependentDirectoryPublication() {}
+  // Derived live state must follow acceptance, not private directory finalization.
+  virtual void ApplyAcceptedDirectoryState(const CFileItemList&) {}
   /*! \brief Retrieves the items from the given path and updates the list
    \param strDirectory The path to the directory to get the items from
    \param updateFilterPath Whether to update the filter path in m_strFilterPath or not
@@ -339,6 +341,13 @@ private:
     bool enabled{false};
     std::unique_ptr<CFileItemList> result;
   };
+  bool ResolveDirectoryFilter(const std::string& path,
+                              const CFileItemList& items,
+                              bool updateFilterPath,
+                              const ParentNavigation* parent,
+                              DirectoryFilterState& state);
+  static bool NeedsDirectoryFilterQuery(const DirectoryFilterState& state);
+  static bool QueryDirectoryFilter(DirectoryFilterState& state, const AdvancedFilterQuery& query);
   bool PrepareDirectoryFilter(const std::string& path,
                               const CFileItemList& items,
                               bool updateFilterPath,
@@ -350,7 +359,8 @@ private:
                         bool updateFilterPath,
                         const ParentNavigation* parent = nullptr,
                         const CDirectoryHistory* resetHistory = nullptr,
-                        bool preserveTextFilter = false);
+                        bool preserveTextFilter = false,
+                        DirectoryFilterState* acceptedFilter = nullptr);
 
   struct PlaybackListing
   {
@@ -365,6 +375,9 @@ private:
   bool HasForegroundDirectoryCapacity();
   bool QueueForegroundDirectoryAttempt(const std::shared_ptr<ForegroundDirectoryRequest>& request);
   void CompleteForegroundNavigation(const CGUIMessage& message);
+  bool QueueForegroundFilterPreparation(
+      const std::shared_ptr<ForegroundDirectoryRequest>& request, AdvancedFilterQuery query);
+  void PublishForegroundNavigation(const std::shared_ptr<ForegroundDirectoryRequest>& request);
   void HandleDirectoryUpdateFailure(const DirectoryUpdate& update);
 
   struct IndependentPluginRefresh;

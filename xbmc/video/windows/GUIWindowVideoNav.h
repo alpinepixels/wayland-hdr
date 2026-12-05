@@ -64,6 +64,7 @@ protected:
       const CURL& url) override;
   void BeforeIndependentDirectoryPublication() override;
   void AfterIndependentDirectoryPublication() override;
+  void ApplyAcceptedDirectoryState(const CFileItemList& items) override;
   void UpdateButtons() override;
   void DoSearch(const std::string& strSearch, CFileItemList& items) override;
   void OnDeleteItem(const CFileItemPtr& pItem) override;

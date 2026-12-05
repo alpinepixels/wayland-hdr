@@ -98,7 +98,6 @@ CGUIWindowVideoBase::CGUIWindowVideoBase(int id, const std::string &xmlFile)
     : CGUIMediaWindow(id, xmlFile.c_str())
 {
   m_thumbLoader.SetObserver(this);
-  m_stackingAvailable = true;
   m_dlgProgress = NULL;
 }
 
@@ -1222,19 +1221,19 @@ bool CGUIWindowVideoBase::FinalizeRetrievedDirectory(const std::string& strDirec
     items.Add(newPlaylist);
   }
 
-  m_stackingAvailable = StackingAvailable(items);
+  bool stackingAvailable = StackingAvailable(items);
   // we may also be in a tvshow files listing
   // (ideally this should be removed, and our stack regexps tidied up if necessary
   // No "normal" episodes should stack, and multi-parts should be supported)
   ADDON::ScraperPtr info = m_database.GetScraperForPath(strDirectory);
   if (info && info->Content() == ContentType::TVSHOWS)
-    m_stackingAvailable = false;
+    stackingAvailable = false;
 
   // Do not stack episodes that are in a multi-episode file
   if (strDirectory.starts_with("episodes://"))
-    m_stackingAvailable = false;
+    stackingAvailable = false;
 
-  if (m_stackingAvailable && !items.IsStack() && CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_MYVIDEOS_STACKVIDEOS))
+  if (stackingAvailable && !items.IsStack() && CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_MYVIDEOS_STACKVIDEOS))
     items.Stack();
 
   return true;

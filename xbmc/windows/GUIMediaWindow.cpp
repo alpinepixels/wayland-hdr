@@ -119,12 +119,24 @@ struct CGUIMediaWindow::ForegroundDirectoryRequest
     completed.Set();
   }
 
+  struct PreparedPublication
+  {
+    CFileItemList items;
+    DirectoryFilterState filter;
+    std::optional<CDirectoryHistory> history;
+    std::unique_ptr<XFILE::CDirectoryCache::PendingWrite> cacheWrite;
+    std::unique_ptr<CFileItemList> diskWrite;
+    std::chrono::steady_clock::duration finalizeDuration{};
+    bool filterSuccess{false};
+  };
+
   struct Navigation
   {
     std::shared_ptr<CGUIListItem> token{std::make_shared<CFileItem>()};
     std::weak_ptr<CGUIWindow> window;
     std::string path;
     std::string previousPath;
+    std::string acquisitionPath;
     uint64_t identity{0};
     uint64_t generation{0};
     uint64_t filterGeneration{0};
@@ -133,6 +145,7 @@ struct CGUIMediaWindow::ForegroundDirectoryRequest
     bool restoreControls{false};
     ForegroundRefresh refresh{ForegroundRefresh::NONE};
     bool recoverRoot{false};
+    bool recordFilteredOrigin{false};
     std::optional<ParentNavigation> parent;
     // Root discovery and target acquisition share one admission and cancellation.
     std::unique_ptr<XFILE::CGetDirectoryItems> rootRequest;
@@ -144,6 +157,8 @@ struct CGUIMediaWindow::ForegroundDirectoryRequest
     std::string continuationPath;
     unsigned int attempt{0};
     unsigned int phaseAttempt{0};
+    // After retrieval/finalization, only this private candidate can reach publication.
+    std::unique_ptr<PreparedPublication> publication;
     // The job produces these fields privately, before sending completion.
     std::unique_ptr<CFileItemList> diskItems;
     bool slow{false};
@@ -1167,7 +1182,8 @@ bool CGUIMediaWindow::PublishDirectory(const DirectoryUpdate& update,
                                       bool updateFilterPath,
                                       const ParentNavigation* parent,
                                       const CDirectoryHistory* resetHistory,
-                                      bool preserveTextFilter)
+                                      bool preserveTextFilter,
+                                      DirectoryFilterState* acceptedFilter)
 {
   // The result owns no publication authority. The exact registered window and
   // request/filter/history generations authorize all owner-side publication.
@@ -1181,7 +1197,9 @@ bool CGUIMediaWindow::PublishDirectory(const DirectoryUpdate& update,
     return false;
 
   DirectoryFilterState preparedFilter;
-  if (!PrepareDirectoryFilter(path, preparedItems, updateFilterPath, parent, preparedFilter))
+  if (acceptedFilter)
+    preparedFilter = std::move(*acceptedFilter);
+  else if (!PrepareDirectoryFilter(path, preparedItems, updateFilterPath, parent, preparedFilter))
   {
     CLog::Log(LOGDEBUG, "OWNERSHIP inherited_directory_filter rejected generation={}",
               requestGeneration);
@@ -1214,6 +1232,7 @@ bool CGUIMediaWindow::PublishDirectory(const DirectoryUpdate& update,
   for (const auto& item : preparedItems)
     item->SetProperty("ParentPath", previousPath);
   m_vecItems->Assign(preparedItems);
+  ApplyAcceptedDirectoryState(*m_vecItems);
   m_guiState.reset(CGUIViewState::GetViewState(GetID(), *m_vecItems));
   if (replaceListing)
     m_history.RemoveParentPath();
@@ -1460,14 +1479,13 @@ bool CGUIMediaWindow::BeginForegroundSearchResult(const std::string& path,
                                                  const CFileItem& result,
                                                  bool resetHistory)
 {
-  // Only explicitly selected video database or plugin results are admitted.
-  // Advanced-filter capability is not an active filter. Basic text filters
-  // remain with the old listing until accepted publication, which clears them
-  // before selecting the result. Active database filters still require the
-  // legacy smart-playlist query contract.
-  if ((!URIUtils::IsVideoDb(path) && !URIUtils::IsPlugin(path)) || !m_filter.IsEmpty() ||
-      CURL(m_vecItems->GetPath()).HasOption("filter") ||
-      CURL(m_strFilterPath).HasOption("filter") || CURL(path).HasOption("filter"))
+  // Video database results can carry an inherited smart-playlist filter. The
+  // admitted request acquires the unfiltered destination, then its private filter.
+  // Plugin results retain their existing unfiltered database-context contract.
+  if (!URIUtils::IsVideoDb(path) &&
+      (!URIUtils::IsPlugin(path) || !m_filter.IsEmpty() ||
+       CURL(m_vecItems->GetPath()).HasOption("filter") ||
+       CURL(m_strFilterPath).HasOption("filter") || CURL(path).HasOption("filter")))
     return false;
   return BeginForegroundNavigation(path, true, false, nullptr, nullptr,
                                    ForegroundRefresh::NONE, resetHistory, false, &result);
@@ -1492,11 +1510,16 @@ bool CGUIMediaWindow::BeginForegroundNavigation(const std::string& path,
   const bool seasonNavigation = directory && CanPrepareSeasonNavigation(path) &&
                                 m_filter.IsEmpty() && !CURL(m_strFilterPath).HasOption("filter") &&
                                 !CURL(m_vecItems->GetPath()).HasOption("filter");
+  const bool filteredVideoNavigation = URIUtils::IsVideoDb(path) && CanContainFilter(path) &&
+                                       ((directory && CURL(path).HasOption("filter")) ||
+                                        (parent && CURL(parent->filterPath).HasOption("filter")));
+  const bool stripFilter = CanContainFilter(path) && CURL(path).HasOption("filter");
+  const auto acquisitionPath = stripFilter ? RemoveParameterFromPath(path, "filter") : path;
   if (!gui || (!m_backgroundLoad && !contextMenuAdmission) || !IsActive() ||
       (recoverRoot ? path != GetRootPath()
                    : !URIUtils::IsPlugin(path) && !(searchResult && URIUtils::IsVideoDb(path)) &&
-                         !seasonNavigation) ||
-      CURL(path).HasOption("filter") || g_application.IsStopping())
+                         !seasonNavigation && !filteredVideoNavigation) ||
+      (CURL(path).HasOption("filter") && !stripFilter) || g_application.IsStopping())
     return false;
   auto& manager = gui->GetWindowManager();
   const auto window = manager.GetWindowShared(GetID());
@@ -1507,7 +1530,7 @@ bool CGUIMediaWindow::BeginForegroundNavigation(const std::string& path,
   const auto priorHistoryGeneration = m_history.GetGeneration();
   if (resetHistory || (recoverRoot && path.empty()))
     SetupShares(); // Snapshot configuration on the owner, not in the worker.
-  auto source = CreateForegroundNavigationRequest(CURL(path));
+  auto source = CreateForegroundNavigationRequest(CURL(acquisitionPath));
   if (!source)
     return false;
 
@@ -1533,12 +1556,15 @@ bool CGUIMediaWindow::BeginForegroundNavigation(const std::string& path,
     return true; // Do not fall back to a blocking request behind obsolete work.
   }
   auto request = std::make_shared<ForegroundDirectoryRequest>(
-      std::move(source), CURL(path), UseFileDirectories(), true, GetID());
+      std::move(source), CURL(acquisitionPath), UseFileDirectories(), true, GetID());
   request->navigation = std::make_unique<ForegroundDirectoryRequest::Navigation>();
   auto& navigation = *request->navigation;
   navigation.window = window;
   navigation.path = path;
   navigation.previousPath = m_vecItems->GetPath();
+  navigation.acquisitionPath = acquisitionPath;
+  navigation.recordFilteredOrigin = directory && m_canFilterAdvanced && !m_filter.IsEmpty() &&
+                                    !URIUtils::PathEquals(m_strFilterPath, navigation.previousPath);
   // Monotonic diagnostic identity is distinct from the per-window generation.
   static uint64_t nextIdentity{0};
   navigation.identity = ++nextIdentity;
@@ -1664,7 +1690,7 @@ bool CGUIMediaWindow::QueueForegroundDirectoryAttempt(
                 navigation->phaseAttempt == 1 && !navigation->recoverRoot)
             {
               auto cached = std::make_unique<CFileItemList>(
-                  navigation->continuation ? navigation->continuationPath : navigation->path);
+                  navigation->continuation ? navigation->continuationPath : navigation->acquisitionPath);
               if (cached->Load(id))
                 navigation->diskItems = std::move(cached);
             }
@@ -1734,6 +1760,19 @@ void CGUIMediaWindow::CompleteForegroundNavigation(const CGUIMessage& message)
       static_cast<unsigned int>(message.GetParam1()) != navigation.attempt)
     return; // Only a retired attempt may transfer a result or process requirements.
 
+  if (navigation.publication)
+  {
+    if (!navigation.publication->filterSuccess)
+    {
+      CLog::Log(LOGDEBUG, "OWNERSHIP inherited_directory_filter rejected generation={}",
+                navigation.generation);
+      CancelForegroundDirectoryRequest();
+      return;
+    }
+    PublishForegroundNavigation(request);
+    return;
+  }
+
   // Preserve foreground interactive requirements and at most one retry, using
   // the same private backend, not a fresh directory request.
   if (!navigation.recoverRoot && (!navigation.rootRequest || navigation.rootItems) &&
@@ -1767,7 +1806,8 @@ void CGUIMediaWindow::CompleteForegroundNavigation(const CGUIMessage& message)
     {
       // A season continuation stays under the original admission, progress
       // token and generations. Never publish the intermediate listing/cache.
-      if (navigation.continuation || continuation->empty() || *continuation == navigation.path)
+      if (navigation.continuation || continuation->empty() ||
+          *continuation == navigation.acquisitionPath)
       {
         CancelForegroundDirectoryRequest();
         return;
@@ -1791,12 +1831,14 @@ void CGUIMediaWindow::CompleteForegroundNavigation(const CGUIMessage& message)
     }
   }
 
-  // From here the owner holds the only publication continuation. In particular
-  // PublishDirectory's normal filtering must not cancel its own accepted request.
-  m_foregroundDirectoryRequest.reset();
-  EndForegroundNavigationProgress(navigation.token);
-  if (!current())
-    return;
+  const auto endRequest = [&]
+  {
+    if (m_foregroundDirectoryRequest == request)
+    {
+      m_foregroundDirectoryRequest.reset();
+      EndForegroundNavigationProgress(navigation.token);
+    }
+  };
   // The original OnClick guard has unwound. Keep the same publication-time
   // reentrancy protection without clearing an enclosing owner's guard.
   std::optional<CUpdateGuard> updateGuard;
@@ -1826,6 +1868,9 @@ void CGUIMediaWindow::CompleteForegroundNavigation(const CGUIMessage& message)
   };
   if (!items)
   {
+    endRequest();
+    if (!current())
+      return;
     if (navigation.parent)
     {
       CLog::Log(LOGWARNING, "Foreground parent navigation {} failed; retaining current listing",
@@ -1846,36 +1891,58 @@ void CGUIMediaWindow::CompleteForegroundNavigation(const CGUIMessage& message)
     return;
   }
 
+  const auto stillCurrent = [&]
+  {
+    if (m_foregroundDirectoryRequest != request)
+      return false;
+    if (current())
+      return true;
+    CancelForegroundDirectoryRequest();
+    return false;
+  };
   const auto start = std::chrono::steady_clock::now();
-  BeforeIndependentDirectoryPublication();
-  if (!current())
+  if (!stillCurrent())
     return;
-  std::unique_ptr<CFileItemList> diskWrite;
+  auto publication = std::make_unique<ForegroundDirectoryRequest::PreparedPublication>();
   if (cacheWrite && navigation.slow && items->CacheToDiscIfSlow())
   {
-    diskWrite = std::make_unique<CFileItemList>();
-    diskWrite->Copy(*items);
+    publication->diskWrite = std::make_unique<CFileItemList>();
+    publication->diskWrite->Copy(*items);
   }
-  CFileItemList prepared;
+  publication->cacheWrite = std::move(cacheWrite);
+  auto& prepared = publication->items;
   prepared.Assign(*items);
-  if (!current())
+  if (!stillCurrent())
     return;
   const auto* parent = navigation.parent ? &*navigation.parent : nullptr;
-  std::optional<CDirectoryHistory> resetHistory;
   std::string resetParentPath;
   if (navigation.rootRequest)
   {
     if (!navigation.rootItems)
+    {
+      endRequest();
       return;
-    resetHistory.emplace(m_history);
-    BuildHistoryForPath(*resetHistory, update.path, navigation.rootItems.get());
-    resetParentPath = resetHistory->GetParentPath(update.path);
+    }
+    publication->history.emplace(m_history);
+    BuildHistoryForPath(*publication->history, update.path, navigation.rootItems.get());
+    resetParentPath = publication->history->GetParentPath(update.path);
+  }
+  else if (navigation.recordFilteredOrigin)
+  {
+    // Record the filtered origin privately; failed/cancelled navigation must
+    // not replace the live path history just to prepare a destination.
+    publication->history.emplace(m_history);
+    publication->history->RemoveParentPath();
+    publication->history->AddPath(navigation.previousPath, m_strFilterPath);
+    resetParentPath = publication->history->GetParentPath(navigation.acquisitionPath);
   }
   const auto* parentItemPath = parent ? &parent->parentItemPath
-                                     : resetHistory ? &resetParentPath : nullptr;
-  const auto& finalPath = navigation.continuation ? navigation.continuationPath : update.path;
+                                     : publication->history ? &resetParentPath : nullptr;
+  const auto& finalPath = navigation.continuation ? navigation.continuationPath
+                                                  : navigation.acquisitionPath;
   if (!FinalizeRetrievedDirectory(finalPath, prepared, parentItemPath))
   {
+    endRequest();
     if (current())
     {
       if (parent)
@@ -1889,27 +1956,137 @@ void CGUIMediaWindow::CompleteForegroundNavigation(const CGUIMessage& message)
     }
     return;
   }
+  if (!stillCurrent())
+    return;
+  if (!ResolveDirectoryFilter(update.path, prepared, navigation.updateFilterPath, parent,
+                              publication->filter))
+  {
+    endRequest();
+    return;
+  }
+  if (!stillCurrent())
+    return;
+  publication->finalizeDuration = std::chrono::steady_clock::now() - start;
+  const bool needsQuery = NeedsDirectoryFilterQuery(publication->filter);
+  publication->filterSuccess = !needsQuery;
+  if (needsQuery)
+  {
+    // Snapshot the query on the owner. The worker retains only the exact
+    // request, its private state and its value-owned query callable.
+    AdvancedFilterQuery query;
+    try
+    {
+      query = CreateAdvancedFilterQuery();
+    }
+    catch (...)
+    {
+      CLog::Log(LOGERROR, "Inherited directory filter query factory failed");
+    }
+    if (!stillCurrent())
+      return;
+    navigation.publication = std::move(publication);
+    if (!query || !QueueForegroundFilterPreparation(request, std::move(query)))
+    {
+      if (m_foregroundDirectoryRequest == request)
+        CancelForegroundDirectoryRequest();
+    }
+    return;
+  }
+  navigation.publication = std::move(publication);
+  updateGuard.reset();
+  PublishForegroundNavigation(request);
+}
+
+bool CGUIMediaWindow::QueueForegroundFilterPreparation(
+    const std::shared_ptr<ForegroundDirectoryRequest>& request, AdvancedFilterQuery query)
+{
+  auto& navigation = *request->navigation;
+  const auto attempt = ++navigation.attempt;
+  auto* manager = &CServiceBroker::GetGUI()->GetWindowManager();
+  const int id = GetID();
+  const auto token = navigation.token;
+  request->completed.Reset();
+  request->workerRetired.store(false);
+  if (QueueDirectoryPreparation([request, query = std::move(query), manager, id, attempt, token]
+      {
+        auto& candidate = *request->navigation->publication;
+        if (!request->WasCancelled())
+          candidate.filterSuccess = QueryDirectoryFilter(candidate.filter, query);
+        CLog::Log(LOGDEBUG,
+                  "OWNERSHIP inherited_directory_filter prepared generation={} result={} cancelled={}",
+                  request->navigation->generation, candidate.filterSuccess, request->WasCancelled());
+        request->workerRetired.store(true);
+        request->completed.Set();
+        CGUIMessage ready(GUI_MSG_MEDIA_WINDOW_NAVIGATION_READY, id, 0, attempt, 0, token);
+        manager->SendThreadMessage(ready, id);
+      }))
+    return true;
+  request->workerRetired.store(true);
+  return false;
+}
+
+void CGUIMediaWindow::PublishForegroundNavigation(
+    const std::shared_ptr<ForegroundDirectoryRequest>& request)
+{
+  auto& navigation = *request->navigation;
+  auto* gui = CServiceBroker::GetGUI();
+  const auto window = navigation.window.lock();
+  DirectoryUpdate update{navigation.path, navigation.previousPath, window,
+                         navigation.generation, navigation.filterGeneration,
+                         navigation.historyGeneration};
+  const auto current = [&]
+  {
+    return gui && gui == CServiceBroker::GetGUI() && !g_application.IsStopping() && IsActive() &&
+           window.get() == this && IsCurrentDirectoryUpdate(update) &&
+           update.filterGeneration == m_filterGeneration &&
+           update.historyGeneration == m_history.GetGeneration() &&
+           update.previousPath == m_vecItems->GetPath() && !request->WasCancelled();
+  };
+  if (m_foregroundDirectoryRequest != request)
+    return;
+  if (!current())
+  {
+    CancelForegroundDirectoryRequest();
+    return;
+  }
+  if (!request->workerRetired.load() || !navigation.publication ||
+      !navigation.publication->filterSuccess)
+    return;
+  auto publication = std::move(navigation.publication);
+  // Detach only after every private preparation completed. Closing the busy
+  // dialog can dispatch nested work; revalidate all authority afterwards.
+  m_foregroundDirectoryRequest.reset();
+  EndForegroundNavigationProgress(navigation.token);
   if (!current())
     return;
+  std::optional<CUpdateGuard> updateGuard;
+  if (!m_vecItemsUpdating)
+    updateGuard.emplace(m_vecItemsUpdating);
+  // Keep the published listing and its thumbnail loader active until every
+  // private query has succeeded. Only accepted publication interrupts loading.
+  BeforeIndependentDirectoryPublication();
+  if (!current())
+    return;
+  const auto* parent = navigation.parent ? &*navigation.parent : nullptr;
   if (navigation.refresh != ForegroundRefresh::NONE || navigation.searchResult)
   {
-    // The live listing remains selectable until acceptance. Preserve the
-    // latest selection, not the one present when the refresh was admitted.
-    if (resetHistory)
-      SaveSelectedItemInHistory(*resetHistory);
+    if (publication->history)
+      SaveSelectedItemInHistory(*publication->history);
     else
     {
       SaveSelectedItemInHistory();
       update.historyGeneration = m_history.GetGeneration();
     }
   }
-  const auto finalized = std::chrono::steady_clock::now();
-  if (!PublishDirectory(update, prepared, navigation.updateFilterPath, parent,
-                        resetHistory ? &*resetHistory : nullptr) ||
+  const auto publicationStart = std::chrono::steady_clock::now();
+  if (!PublishDirectory(update, publication->items, navigation.updateFilterPath, parent,
+                        publication->history ? &*publication->history : nullptr, false,
+                        &publication->filter) ||
       !IsCurrentDirectoryUpdate(update) || !IsActive() || g_application.IsStopping())
     return;
-  if (cacheWrite && g_directoryCache.PublishWrite(*cacheWrite) && diskWrite)
-    diskWrite->Save(GetID());
+  if (publication->cacheWrite && g_directoryCache.PublishWrite(*publication->cacheWrite) &&
+      publication->diskWrite)
+    publication->diskWrite->Save(GetID());
   const auto publishedHistoryGeneration = m_history.GetGeneration();
   const auto publishedFilterGeneration = m_filterGeneration;
   AfterIndependentDirectoryPublication();
@@ -1932,9 +2109,9 @@ void CGUIMediaWindow::CompleteForegroundNavigation(const CGUIMessage& message)
     CLog::Log(LOGDEBUG,
               "Foreground navigation {} generation {} published: finalize {} us, publication {} us",
               navigation.identity, navigation.generation,
-              std::chrono::duration_cast<std::chrono::microseconds>(finalized - start).count(),
+              std::chrono::duration_cast<std::chrono::microseconds>(publication->finalizeDuration).count(),
               std::chrono::duration_cast<std::chrono::microseconds>(
-                  std::chrono::steady_clock::now() - finalized).count());
+                  std::chrono::steady_clock::now() - publicationStart).count());
   }
 
   // Preserve the original empty-parent traversal rule. Each plugin parent is
@@ -2245,16 +2422,6 @@ bool CGUIMediaWindow::OnClick(int iItem, const std::string &player)
     if (!items.AlwaysCache())
       items.RemoveDiscCache(GetID());
 
-    // if we have a filtered list, we need to add the filtered
-    // path to be able to come back to the filtered view
-    std::string strCurrentDirectory = m_vecItems->GetPath();
-    if (m_canFilterAdvanced && !m_filter.IsEmpty() &&
-        !URIUtils::PathEquals(m_strFilterPath, strCurrentDirectory))
-    {
-      m_history.RemoveParentPath();
-      m_history.AddPath(strCurrentDirectory, m_strFilterPath);
-    }
-
     if (m_vecItemsUpdating)
     {
       CLog::Log(LOGWARNING, "CGUIMediaWindow::OnClick - updating in progress");
@@ -2265,6 +2432,16 @@ bool CGUIMediaWindow::OnClick(int iItem, const std::string &player)
     CFileItem directory(*pItem);
     if (BeginForegroundNavigation(directory.GetPath(), true, false, &directory))
       return true;
+    // if we have a filtered list, we need to add the filtered
+    // path to be able to come back to the filtered view
+    std::string strCurrentDirectory = m_vecItems->GetPath();
+    if (m_canFilterAdvanced && !m_filter.IsEmpty() &&
+        !URIUtils::PathEquals(m_strFilterPath, strCurrentDirectory))
+    {
+      m_history.RemoveParentPath();
+      m_history.AddPath(strCurrentDirectory, m_strFilterPath);
+    }
+
     if (!Update(directory.GetPath()))
       ShowShareErrorMessage(&directory);
 
@@ -2442,11 +2619,16 @@ bool CGUIMediaWindow::GoParentFolder()
 
     // Project history and the filter context before admitting a plugin parent.
     // Duplicate/current/XML entries and the target are consumed together only
-    // when the owner accepts the listing. Filtered and non-plugin paths retain
-    // the existing synchronous contract.
+    // when the owner accepts the listing. A filtered video database parent
+    // can prepare its inherited query under the same projected history.
     const ParentNavigation parent{skip + 1, m_history.GetParentPathAfter(skip, "", true),
                                   m_history.GetParentPathAfter(skip + 1, parentPath)};
-    if (!filterUrl.HasOption("filter") && !CURL(parent.filterPath).HasOption("filter") &&
+    const bool unfiltered = !filterUrl.HasOption("filter") &&
+                            !CURL(parent.filterPath).HasOption("filter");
+    const bool filteredVideoParent = URIUtils::IsVideoDb(parentPath) &&
+                                     CanContainFilter(parentPath) &&
+                                     CURL(parent.filterPath).HasOption("filter");
+    if ((unfiltered || filteredVideoParent) &&
         BeginForegroundNavigation(parentPath, false, false, nullptr, &parent))
       return true;
 
@@ -3152,7 +3334,7 @@ bool CGUIMediaWindow::WaitForNetwork() const
   return true;
 }
 
-bool CGUIMediaWindow::PrepareDirectoryFilter(const std::string& directory,
+bool CGUIMediaWindow::ResolveDirectoryFilter(const std::string& directory,
                                             const CFileItemList& items,
                                             bool updateFilterPath,
                                             const ParentNavigation* parent,
@@ -3188,14 +3370,19 @@ bool CGUIMediaWindow::PrepareDirectoryFilter(const std::string& directory,
   state.enabled = CheckFilterAdvanced(items, state.path);
   if (state.enabled)
     state.filter.SetType(items.GetContent());
-  if (!state.enabled || (state.filter.IsEmpty() && !CURL(state.path).HasOption("filter")))
-    return true;
+  return true;
+}
 
-  // Legacy directory callers still require a synchronous completion result.
-  // Query private state before any replacement listing/history is accepted.
+bool CGUIMediaWindow::NeedsDirectoryFilterQuery(const DirectoryFilterState& state)
+{
+  return state.enabled && (!state.filter.IsEmpty() || CURL(state.path).HasOption("filter"));
+}
+
+bool CGUIMediaWindow::QueryDirectoryFilter(DirectoryFilterState& state,
+                                           const AdvancedFilterQuery& query)
+{
   try
   {
-    auto query = CreateAdvancedFilterQuery();
     auto result = std::make_unique<CFileItemList>();
     if (!query || !query(state.filter, *result, state.path))
       return false;
@@ -3205,6 +3392,28 @@ bool CGUIMediaWindow::PrepareDirectoryFilter(const std::string& directory,
   catch (...)
   {
     CLog::Log(LOGERROR, "Inherited directory filter preparation failed");
+    return false;
+  }
+}
+
+bool CGUIMediaWindow::PrepareDirectoryFilter(const std::string& directory,
+                                            const CFileItemList& items,
+                                            bool updateFilterPath,
+                                            const ParentNavigation* parent,
+                                            DirectoryFilterState& state)
+{
+  // Legacy callers still require a synchronous successful-publication result.
+  if (!ResolveDirectoryFilter(directory, items, updateFilterPath, parent, state))
+    return false;
+  if (!NeedsDirectoryFilterQuery(state))
+    return true;
+  try
+  {
+    return QueryDirectoryFilter(state, CreateAdvancedFilterQuery());
+  }
+  catch (...)
+  {
+    CLog::Log(LOGERROR, "Inherited directory filter query factory failed");
     return false;
   }
 }

@@ -1104,6 +1104,55 @@ protected:
   }
 };
 
+// The actual foreground lifecycle, with a deterministic directory backend and
+// query. Worker execution is explicitly separated from owner message dispatch.
+class CInheritedFilterContinuationTestWindow : public CAdvancedFilterTestMediaWindow
+{
+public:
+  CInheritedFilterContinuationTestWindow() : CAdvancedFilterTestMediaWindow(5161) {}
+  std::string metadataFilter;
+  std::string finalizedPath;
+  std::vector<std::string> selections;
+  std::vector<std::string> acceptedPaths;
+  bool AdmitFolder(const std::string& path)
+  {
+    CFileItem folder(path, true);
+    return BeginForegroundNavigation(path, true, false, &folder);
+  }
+  bool AdmitSearch(const std::string& path, const CFileItem& result)
+  {
+    return BeginForegroundSearchResult(path, result, false);
+  }
+  std::string HistoryFilterAt(std::size_t skip = 0) const
+  {
+    return m_history.GetParentPathAfter(skip, "", true);
+  }
+
+protected:
+  bool FinalizeRetrievedDirectory(const std::string& path,
+                                  CFileItemList& items,
+                                  const std::string* parentItemPath) override
+  {
+    finalizedPath = path;
+    if (!CAsyncForegroundTestMediaWindow::FinalizeRetrievedDirectory(path, items, parentItemPath))
+      return false;
+    items.ClearItems();
+    if (!fetch(path, items))
+      return false;
+    if (!metadataFilter.empty())
+      items.SetProperty("path.db", metadataFilter);
+    return true;
+  }
+  void ApplyAcceptedDirectoryState(const CFileItemList& items) override
+  {
+    acceptedPaths.emplace_back(items.GetPath());
+  }
+  void SelectPublishedSearchResult(const CFileItem& result) override
+  {
+    selections.emplace_back(result.GetPath());
+  }
+};
+
 class CHistoryResetTestMediaWindow : public CAsyncForegroundTestMediaWindow
 {
 public:
@@ -4248,6 +4297,605 @@ TEST(TestGUIMediaWindow, SeasonContinuationPolicyPreservesSettingsAndSpecials)
   add(2, 1);
   add(-1, 2);
   EXPECT_FALSE(flatten(1, WatchedMode::UNWATCHED));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationPublishesOnlyAfterPrivateQuery)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(targetPath), before, true));
+  filterWork();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  CFileItemList after;
+  EXPECT_TRUE(g_directoryCache.GetDirectory(CURL(targetPath), after, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFailureRetainsListingHistoryAndCache)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->success = false;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(targetPath), before, true));
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationCancelBeforeQuerySkipsExecution)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationCancelDuringQueryRejectsLateSuccess)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->duringQuery = [&] { window->CancelProgress(); };
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationEmptySuccessIsAccepted)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->empty = true;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  const auto published = window->PublishedLabels();
+  EXPECT_EQ(published.end(), std::find(published.begin(), published.end(), "original"));
+  EXPECT_EQ(published.end(), std::find(published.begin(), published.end(), "second"));
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationQueueFailureDoesNotFallBackToOwnerQuery)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  window->queueSuccess = false;
+  manager.DispatchThreadMessages();
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationDestinationMetadataUsesSameContinuation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  const std::string pluginPath = "plugin://test.inherited-filter.metadata/";
+  g_directoryCache.ClearDirectory(CURL(pluginPath));
+  window->metadataFilter = inherited;
+  ASSERT_TRUE(window->Admit(pluginPath));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->success = false;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  g_directoryCache.ClearDirectory(CURL(pluginPath));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFilteredSearchOwnsSelectionUntilAcceptance)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  CFileItem selection(targetPath + "second", false);
+  ASSERT_TRUE(window->AdmitSearch(inherited, selection));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_TRUE(window->queries->calls.empty());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  filterWork();
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ((std::vector<std::string>{selection.GetPath()}), window->selections);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFilteredParentRetainsHistoryUntilAcceptance)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  const auto grandparent = std::string("videodb://movies/genres/");
+  window->SetParentHistory(grandparent, targetPath, inherited, originalPath);
+  // Model the active filter URL without a synchronous query on the child.
+  window->SetFilterPathForTest(window->InheritedPath(originalPath, 2));
+  const auto childHistory = window->HistoryAt();
+  ASSERT_TRUE(window->NavigateParent());
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(childHistory, window->HistoryAt());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ(targetPath, window->HistoryAt());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFilterEditRevokesPreparedResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->FilterForTest("original");
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"original"}), window->PublishedLabels());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationMalformedFilterRejectsBeforeQuery)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  CURL invalid(targetPath);
+  invalid.SetOption("filter", "not-json");
+  ASSERT_TRUE(window->AdmitFolder(invalid.Get()));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFailedChildPreservesFilteredOrigin)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  const auto filteredOrigin = window->InheritedPath(originalPath, 1);
+  ASSERT_TRUE(window->UpdatePath(filteredOrigin));
+  // The test query writes a simplified URL. Restore a real encoded filter so
+  // the forward admission exercises the production inherited-origin contract.
+  window->SetFilterPathForTest(filteredOrigin);
+  const auto filteredLabels = window->PublishedLabels();
+  const auto originHistory = window->HistoryFilterAt();
+  const auto originPathHistory = window->HistoryAt();
+  window->queries->calls.clear();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(originHistory, window->HistoryFilterAt());
+  EXPECT_EQ(originPathHistory, window->HistoryAt());
+  EXPECT_EQ(filteredLabels, window->PublishedLabels());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->success = false;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(filteredLabels, window->PublishedLabels());
+  EXPECT_EQ(filteredOrigin, window->FilterPath());
+  EXPECT_EQ(originHistory, window->HistoryFilterAt());
+  EXPECT_EQ(originPathHistory, window->HistoryAt());
+  EXPECT_EQ(1u, window->PublishedFilter());
+  EXPECT_EQ(0, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
 }
 
 TEST(TestGUIMediaWindow, InheritedDirectoryFilterFailureRetainsPublication)
