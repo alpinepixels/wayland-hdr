@@ -4217,7 +4217,8 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
     KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
     KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedQueued,
-    bool* freshSelectionEvaluated)
+    bool* freshSelectionEvaluated,
+    bool existingSelectionOnly)
 {
   // This is a timing certificate, not a quiescence certificate. The exact queued
   // successor may use it only through a complete active SDR or PQ video chain.
@@ -4329,9 +4330,19 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
     const auto existing = GetOwnerPresentationDeadlines();
     if (!existing.videoSelection || *existing.videoSelection <= std::chrono::steady_clock::now())
       return refuse("existing_deadline");
-    m_ownerVideoSelectionDeadline->pendingProducerHead = pendingHead;
+    if (existingSelectionOnly)
+    {
+      // This observation cannot change the preparation obligation carried by
+      // the committed selection. A changed producer belongs to ordinary dispatch.
+      if (m_ownerVideoSelectionDeadline->pendingProducerHead != pendingHead)
+        return refuse("existing_producer_changed");
+    }
+    else
+      m_ownerVideoSelectionDeadline->pendingProducerHead = pendingHead;
     selectionQualification = SelectionQualification::QUALIFIED;
   }
+  else if (existingSelectionOnly)
+    return refuse("existing_selection_changed");
   else if (!CommitOwnerEarlyVideoSelection(runtime, *timing, selectionQualification,
                                             selectionDeadlineFailure, pendingHead))
   {
@@ -4374,6 +4385,14 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
 
 OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* freshSelectionEvaluated)
 {
+  return ObserveOwnerVideoWaitInternal(freshSelectionEvaluated, false);
+}
+
+OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal(
+    bool* freshSelectionEvaluated, bool existingSelectionOnly)
+{
+  if (existingSelectionOnly)
+    freshSelectionEvaluated = nullptr;
   if (freshSelectionEvaluated)
     *freshSelectionEvaluated = false;
   const char* blocker = nullptr;
@@ -4420,7 +4439,7 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
   const bool hasVideoFrame = runtime->HasPresentedVideoFrame();
   // The accepted chained output has a separate, exact future scheduling witness.
   // Do not route it through the completed-publication readiness checks below.
-  if (hasVideoFrame && AdmitOwnerPendingOutputRelease())
+  if (!existingSelectionOnly && hasVideoFrame && AdmitOwnerPendingOutputRelease())
   {
     const auto deadlines = GetOwnerPresentationDeadlines();
     if (deadlines.presentationRelease)
@@ -4498,6 +4517,9 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
   }
   const auto deadlines = GetOwnerPresentationDeadlines();
   const auto now = std::chrono::steady_clock::now();
+  if (existingSelectionOnly &&
+      (!deadlines.videoSelection || deadlines.presentationRelease || *deadlines.videoSelection <= now))
+    return compatibility(OwnerCompatibilityWork::VIDEO_SCHEDULER);
   // Held releases take priority. Keep their immutable publication and original
   // deadline; do not enter PrepareRenderFrame just to discard and recreate it.
   if (deadlines.presentationRelease)
@@ -4607,7 +4629,7 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
     if ((timing || freshSelectionEvaluated) &&
         AdmitOwnerSelectionWithPendingProducer(*runtime, timing, qualification, failure,
                                                 retainedComposition,
-                                                freshSelectionEvaluated))
+                                                freshSelectionEvaluated, existingSelectionOnly))
     {
       const auto committed = GetOwnerPresentationDeadlines();
       if (committed.videoSelection)
@@ -4723,6 +4745,8 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* f
     return *deadlines.videoSelection > now ? OwnerVideoWaitObservation{deadlines, false}
                                           : selectionUnavailable("selection_deadline_due");
   }
+  if (existingSelectionOnly)
+    return selectionUnavailable("existing_selection_changed");
   const auto source = runtime->PresentedVideoSourceIdentity();
   const auto timing = source ? m_renderManager->ObserveEarlyVideoSelectionWindow(*source)
                              : std::nullopt;
@@ -5129,6 +5153,46 @@ bool CWinSystemWaylandVulkan::CanDeferVideoQueueReplenishmentForSelection(
         "VULKAN-FRAME-DISPATCH OWNER_SELECTION_QUEUE_TAIL_BACKEND iteration={} blocker=deadline",
         KODI::UTILS::CurrentFlightApplicationIteration());
     return false;
+  }
+
+  // PQ has an independent output and producer chain. Do not extend the SDR
+  // classification below: reuse the full existing video-wait qualification in
+  // observation-only mode, with the exact already committed selection witness.
+  // Only the certified queue-tail notification is deferred; all independent
+  // execution, preparation, release and lifecycle reasons remain actionable.
+  if (auto* const runtime = RuntimeBundle(); runtime && runtime->PqOutputContract())
+  {
+    const auto refuse = [](const char* reason) {
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_PQ_SELECTION_QUEUE_TAIL iteration={} qualified=false blocker={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(), reason);
+      return false;
+    };
+    const auto selection = ObserveOwnerPqSelectionWaitIdentity();
+    if (!deadline || !selection || selection->deadline != *deadline ||
+        !GetGfxContext().IsFullScreenVideo() || !CanServiceSteadyStateOwnerRuntime() ||
+        !CanContinueQueuedVideoPreparationOnPq(*runtime) ||
+        HasPendingOwnerRuntimeRequests() || HasFrameCallbackTraceRequest() ||
+        OutstandingNativePresentationFeedbackCount() != 0)
+      return refuse("scope_or_publication");
+    const auto current = m_renderManager->ObserveCurrentPresentationTransport();
+    if (!current.IsCurrent() || !current.workTicket ||
+        runtime->PresentedVideoWorkTicket() != current.workTicket || current.presentationPermit ||
+        !m_renderManager->HasPhysicallyPresentedVideoWorkTicket(*current.workTicket) ||
+        current.fieldRequirement.sourceScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
+        current.fieldRequirement.executionScan.scan != KODI::VIDEO::VideoSourceScanType::PROGRESSIVE ||
+        current.fieldRequirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::NONE)
+      return refuse("current_ticket");
+    const auto observed = ObserveOwnerVideoWaitInternal(nullptr, true);
+    const bool qualified = !HasPendingOwnerRuntimeRequests() &&
+        CanShareOwnerPqSelectionQueueTail(selection, ObserveOwnerPqSelectionWaitIdentity(),
+                                         observed, deadline, std::chrono::steady_clock::now()) &&
+        deadlineCurrent();
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_PQ_SELECTION_QUEUE_TAIL iteration={} qualified={} blocker={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), qualified,
+        qualified ? "none" : "reobservation");
+    return qualified;
   }
 
   // A routine preparation publication can arrive after lifecycle servicing or

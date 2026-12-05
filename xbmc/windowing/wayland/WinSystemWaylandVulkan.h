@@ -902,7 +902,10 @@ private:
       KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
       KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
       std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedQueued = std::nullopt,
-      bool* freshSelectionEvaluated = nullptr);
+      bool* freshSelectionEvaluated = nullptr,
+      bool existingSelectionOnly = false);
+  OwnerVideoWaitObservation ObserveOwnerVideoWaitInternal(bool* freshSelectionEvaluated,
+                                                         bool existingSelectionOnly);
   void ResetOwnerVideoSelectionDeadline() noexcept;
   [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};

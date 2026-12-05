@@ -184,6 +184,23 @@ struct OwnerVideoWaitObservation
   OwnerCompatibilityWork compatibilityWork{OwnerCompatibilityWork::NONE};
 };
 
+//! PQ tail deferral shares only an already committed selection deadline. The
+//! normal video-wait observer must positively qualify that exact frontier again;
+//! a retry, release, replacement witness or compatibility obligation cannot share it.
+inline bool CanShareOwnerPqSelectionQueueTail(
+    const std::optional<OwnerVideoSelectionWaitIdentity>& expected,
+    const std::optional<OwnerVideoSelectionWaitIdentity>& current,
+    const OwnerVideoWaitObservation& observed,
+    std::optional<std::chrono::steady_clock::time_point> deadline,
+    std::chrono::steady_clock::time_point now) noexcept
+{
+  return expected && current == expected && deadline && expected->deadline == *deadline &&
+         *deadline > now && observed.deadlines.videoSelection == deadline &&
+         !observed.deadlines.presentationRelease && !observed.producerIdle &&
+         observed.retry == OwnerVideoRetry::NONE &&
+         observed.compatibilityWork == OwnerCompatibilityWork::NONE;
+}
+
 //! Independent observations from one backend pass. They describe scheduling facts, not
 //! authorization to admit, publish, present or retire resources. A feedback request ID
 //! does not establish physical presentation or even a committed native submission.

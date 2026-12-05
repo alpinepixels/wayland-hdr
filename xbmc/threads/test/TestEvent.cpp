@@ -2475,3 +2475,55 @@ TEST(TestApplicationWakeSignal, PqSelectionAdmissionPublicationReconciliationRej
       EXPECT_GT(work.Snapshot(), returned);
   }
 }
+
+TEST(TestApplicationWakeSignal, PqSelectionQueueTailRequiresExactRequalifiedDeadline)
+{
+  using Reason = ApplicationWakeReason;
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::time_point{};
+  const auto due = now + 30ms;
+  const std::optional<OwnerVideoSelectionWaitIdentity> exact{
+      OwnerVideoSelectionWaitIdentity{nullptr, 1, 2, 3, due}};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = due;
+  const OwnerVideoWaitObservation observed{deadlines};
+  const auto qualified = CanShareOwnerPqSelectionQueueTail(exact, exact, observed, due, now);
+  ASSERT_TRUE(qualified) << "PQ_QUEUE_TAIL_REQUIRES_EXACT_REQUALIFICATION";
+  auto replacement = exact;
+  ++replacement->observationGeneration;
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, replacement, observed, due, now));
+  replacement = exact;
+  ++replacement->runtimeGeneration;
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, replacement, observed, due, now));
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, std::nullopt, observed, due, now));
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, observed, std::nullopt, now));
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, observed, due + 1ms, now));
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, observed, due, due));
+  auto blocked = observed;
+  blocked.deadlines.presentationRelease = due;
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, blocked, due, now));
+  blocked = observed;
+  blocked.retry = OwnerVideoRetry::SELECTION;
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, blocked, due, now));
+  blocked = observed;
+  blocked.producerIdle = true;
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, blocked, due, now));
+  blocked = observed;
+  blocked.compatibilityWork = OwnerCompatibilityWork::RUNTIME_LIFECYCLE;
+  EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, blocked, due, now));
+  for (const auto reason : {Reason::VIDEO_ADMISSION, Reason::GPU_COMPLETION,
+                            Reason::OUTPUT_SHADOW_MAILBOX, Reason::RENDER_MANAGER_RETIREMENT,
+                            Reason::PRESENTATION_FEEDBACK, Reason::APP_INPUT,
+                            Reason::OUTPUT_ENVIRONMENT})
+  {
+    CApplicationWakeSignal work;
+    const auto pass = work.Snapshot();
+    const auto deadline = Clock::now();
+    work.Notify(Reason::VIDEO_QUEUE_REPLENISHMENT);
+    EXPECT_FALSE(work.WaitForNativeMediaUntil(pass, deadline, qualified, {}).notified);
+    work.Notify(reason);
+    EXPECT_TRUE(work.WaitForNativeMediaUntil(pass, deadline, qualified, {}).notified);
+    CApplicationWakeSignal::Generation tail{};
+    EXPECT_TRUE(work.DispatchExactReasonSince(Reason::VIDEO_QUEUE_REPLENISHMENT, tail, [] {}));
+  }
+}
