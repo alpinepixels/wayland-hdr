@@ -31,6 +31,8 @@
 #include "video/VideoLibraryQueue.h"
 
 #include <atomic>
+#include <cmath>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -421,41 +423,35 @@ bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
       }
       else
       {
-        bool updated{false};
-        if (updatePlayCount)
+        std::optional<int> bookmarkMs;
+        if (MUSIC::IsAudioBook(item) && item.GetEndOffset() > 0)
         {
-          // consider this item as played
-          CLog::LogF(LOGDEBUG, "Marking audio item {} as listened", redactPath);
-          musicdatabase.IncrementPlayCount(item);
-          updated = true;
+          // Validate before converting seconds or adding the chapter offset.
+          const double time = bookmark.timeInSeconds;
+          const auto offset = item.GetStartOffset();
+          if (!std::isfinite(time) || offset < 0 ||
+              (time > 0 && (offset > std::numeric_limits<int>::max() ||
+                            time * 1000.0 > std::numeric_limits<int>::max() - offset)))
+            return false;
+          bookmarkMs = time > 0 ? static_cast<int>(offset + CUtil::ConvertSecsToMilliSecs(time)) : 0;
         }
 
-        if (MUSIC::IsAudioBook(item) && item.GetEndOffset() > 0) // Audio file with chapters
-        {
-          int bookmarkMs;
-          if (bookmark.timeInSeconds > 0.0)
-            bookmarkMs = static_cast<int>(item.GetStartOffset() +
-                                          CUtil::ConvertSecsToMilliSecs(bookmark.timeInSeconds));
-          else
-            bookmarkMs = 0; // bookmarkMs of <= 0 clears the bookmark
-
-          CLog::LogF(LOGDEBUG, "Setting resume point at {} for audio item {}", bookmarkMs,
-                     redactPath);
-          musicdatabase.SetResumeBookmarkForAudioBook(item, bookmarkMs);
-          updated = true;
-        }
-
+        const auto progress = musicdatabase.SavePlaybackProgress(item, updatePlayCount, bookmarkMs);
         musicdatabase.Close();
+        if (!progress)
+        {
+          CLog::LogF(LOGERROR, "Unable to commit audio playback progress");
+          return false;
+        }
 
-        // UPnP announce resume point changes to clients
-        // however not if playcount is modified as that already announces
-        if (updated && MUSIC::IsMusicDb(item))
+        if ((progress->playCountChanged || progress->resumeChanged) && MUSIC::IsMusicDb(item) &&
+            item.HasMusicInfoTag())
         {
           CVariant data;
           data["id"] = item.GetMusicInfoTag()->GetDatabaseId();
           data["type"] = item.GetMusicInfoTag()->GetType();
-          CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::AudioLibrary, "OnUpdate",
-                                                             data);
+          if (auto manager = CServiceBroker::GetAnnouncementManager(); manager)
+            manager->Announce(ANNOUNCEMENT::AudioLibrary, "OnUpdate", data);
         }
       }
     }

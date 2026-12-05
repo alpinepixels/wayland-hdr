@@ -8,17 +8,30 @@
 
 #include "FileItem.h"
 #include "FileItemList.h"
+#include "dbwrappers/sqlitedataset.h"
 #include "filesystem/File.h"
 #include "filesystem/SpecialProtocol.h"
 #include "music/MusicDatabase.h"
+#include "music/tags/MusicInfoTag.h"
 #include "settings/AdvancedSettings.h"
 #include "utils/SortUtils.h"
+
+#include <sqlite3.h>
 
 #include <gtest/gtest.h>
 
 namespace
 {
 constexpr const char* DB_NAME = "TestMusicDatabase";
+
+class PlaybackTestMusicDatabase : public CMusicDatabase
+{
+public:
+  sqlite3* SqliteHandle()
+  {
+    return static_cast<dbiplus::SqliteDatabase*>(m_pDB.get())->getHandle();
+  }
+};
 
 class TestMusicDatabase : public testing::Test
 {
@@ -43,7 +56,7 @@ protected:
   }
 
   DatabaseSettings m_settings;
-  CMusicDatabase m_db;
+  PlaybackTestMusicDatabase m_db;
 };
 } // namespace
 
@@ -190,4 +203,122 @@ TEST_F(TestMusicDatabase, RangeQueryPreservesPreparedDateExpression)
   ASSERT_TRUE(m_db.GetIntegerRange("range_test", field, "", lower, upper));
   EXPECT_EQ(-86400, lower);
   EXPECT_EQ(86400, upper);
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressCommitsCountAndBookmark)
+{
+  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO song (idSong,iTimesPlayed) VALUES (42,3)"));
+  CFileItem item("musicdb://songs/42.mp3", false);
+  item.SetDynPath("/books/story.m4b");
+  item.GetMusicInfoTag()->SetAlbum("Story");
+  const auto result = m_db.SavePlaybackProgress(item, true, 12000);
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->playCountChanged);
+  EXPECT_TRUE(result->resumeChanged);
+  EXPECT_EQ("4", m_db.GetSingleValue("SELECT iTimesPlayed FROM song WHERE idSong=42"));
+  EXPECT_EQ("12000", m_db.GetSingleValue("SELECT bookmark FROM audiobook"));
+  EXPECT_FALSE(m_db.InTransaction());
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressSkipsUnchangedAndAbsentBookmarks)
+{
+  CFileItem item("/books/story.m4b", false);
+  auto result = m_db.SavePlaybackProgress(item, false, 0);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->resumeChanged);
+  EXPECT_EQ("0", m_db.GetSingleValue("SELECT COUNT(*) FROM audiobook"));
+  item.GetMusicInfoTag()->SetAlbum("Story");
+  ASSERT_TRUE(m_db.SavePlaybackProgress(item, false, 1234));
+  ASSERT_TRUE(m_db.ExecuteQuery("CREATE TRIGGER reject_rewrite BEFORE UPDATE ON audiobook "
+                                "BEGIN SELECT RAISE(ABORT,'unnecessary write'); END"));
+  result = m_db.SavePlaybackProgress(item, false, 1234);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->resumeChanged);
+  ASSERT_TRUE(m_db.ExecuteQuery("DROP TRIGGER reject_rewrite"));
+  result = m_db.SavePlaybackProgress(item, false, 0);
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->resumeChanged);
+  EXPECT_EQ("0", m_db.GetSingleValue("SELECT bookmark FROM audiobook"));
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressBookmarkFailureRollsBackCount)
+{
+  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO song (idSong,iTimesPlayed) VALUES (42,3)"));
+  CFileItem item("musicdb://songs/42.mp3", false);
+  item.SetDynPath("/books/story.m4b");
+  item.GetMusicInfoTag()->SetAlbum("Story");
+  ASSERT_TRUE(m_db.SavePlaybackProgress(item, false, 100));
+  ASSERT_TRUE(m_db.ExecuteQuery("CREATE TRIGGER reject_bookmark BEFORE UPDATE ON audiobook "
+                                "BEGIN SELECT RAISE(ABORT,'write failure'); END"));
+  EXPECT_FALSE(m_db.SavePlaybackProgress(item, true, 200));
+  EXPECT_FALSE(m_db.InTransaction());
+  EXPECT_EQ("3", m_db.GetSingleValue("SELECT iTimesPlayed FROM song WHERE idSong=42"));
+  EXPECT_EQ("100", m_db.GetSingleValue("SELECT bookmark FROM audiobook"));
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressCommitFailureRollsBackBothWrites)
+{
+  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO song (idSong,iTimesPlayed) VALUES (42,3)"));
+  CFileItem item("musicdb://songs/42.mp3", false);
+  item.SetDynPath("/books/story.m4b");
+  item.GetMusicInfoTag()->SetAlbum("Story");
+  ASSERT_TRUE(m_db.SavePlaybackProgress(item, false, 100));
+  const auto denyCommit = [](void*, int action, const char* argument, const char*, const char*,
+                             const char*) {
+    return action == SQLITE_TRANSACTION && argument && std::string_view(argument) == "COMMIT"
+               ? SQLITE_DENY : SQLITE_OK;
+  };
+  auto* handle = m_db.SqliteHandle();
+  ASSERT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, denyCommit, nullptr));
+  const auto result = m_db.SavePlaybackProgress(item, true, 200);
+  ASSERT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, nullptr, nullptr));
+  EXPECT_FALSE(result);
+  EXPECT_FALSE(m_db.InTransaction());
+  EXPECT_EQ("3", m_db.GetSingleValue("SELECT iTimesPlayed FROM song WHERE idSong=42"));
+  EXPECT_EQ("100", m_db.GetSingleValue("SELECT bookmark FROM audiobook"));
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressRejectsExistingTransaction)
+{
+  CFileItem item("/books/story.m4b", false);
+  m_db.BeginTransaction();
+  ASSERT_TRUE(m_db.InTransaction());
+  EXPECT_FALSE(m_db.SavePlaybackProgress(item, false, 0));
+  EXPECT_TRUE(m_db.InTransaction());
+  m_db.RollbackTransaction();
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressDistinguishesUnindexedFileFromMissingLibrarySong)
+{
+  CFileItem ordinary("/music/unindexed.mp3", false);
+  auto result = m_db.SavePlaybackProgress(ordinary, true, std::nullopt);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->playCountChanged);
+  CFileItem library("musicdb://songs/42.mp3", false);
+  EXPECT_FALSE(m_db.SavePlaybackProgress(library, true, std::nullopt));
+  EXPECT_FALSE(m_db.InTransaction());
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressSelectsExactChapter)
+{
+  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO path (idPath,strPath) VALUES (42,'/books/')"));
+  ASSERT_TRUE(m_db.ExecuteQuery("INSERT INTO song (idSong,idPath,strFileName,iStartOffset,iTimesPlayed) "
+                                "VALUES (42,42,'story.m4b',0,3),(43,42,'story.m4b',1000,7)"));
+  CFileItem item("/books/story.m4b", false);
+  item.SetStartOffset(1000);
+  const auto result = m_db.SavePlaybackProgress(item, true, std::nullopt);
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->playCountChanged);
+  EXPECT_EQ("3", m_db.GetSingleValue("SELECT iTimesPlayed FROM song WHERE idSong=42"));
+  EXPECT_EQ("8", m_db.GetSingleValue("SELECT iTimesPlayed FROM song WHERE idSong=43"));
+}
+
+TEST_F(TestMusicDatabase, PlaybackProgressLookupFailureDoesNotCreateBookmark)
+{
+  CFileItem item("/books/story.m4b", false);
+  item.GetMusicInfoTag()->SetAlbum("Story");
+  ASSERT_TRUE(m_db.ExecuteQuery("ALTER TABLE audiobook RENAME TO old_audiobook"));
+  EXPECT_FALSE(m_db.SavePlaybackProgress(item, false, 1234));
+  EXPECT_FALSE(m_db.InTransaction());
+  EXPECT_EQ("0", m_db.GetSingleValue("SELECT COUNT(*) FROM old_audiobook"));
 }

@@ -22,6 +22,7 @@
 
 #include <cctype>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -341,7 +342,6 @@ public:
   // Audiobook
   /////////////////////////////////////////////////
   bool AddAudioBook(const CFileItem& item);
-  bool SetResumeBookmarkForAudioBook(const CFileItem& item, int bookmark);
   bool GetResumeBookmarkForAudioBook(const CFileItem& item, int& bookmark);
 
   /*! \brief Checks if the given path is inside a folder that has already been scanned into the library
@@ -547,7 +547,16 @@ public:
    Increments the playcount and updates the last played date
    \param item CFileItem to increment the playcount for
    */
-  void IncrementPlayCount(const CFileItem& item);
+  struct PlaybackProgressResult
+  {
+    bool playCountChanged{false};
+    bool resumeChanged{false};
+  };
+
+  //! Persist accepted audio progress without scan-oriented GUI side effects.
+  //! An unindexed ordinary file may legitimately have no song row.
+  std::optional<PlaybackProgressResult> SavePlaybackProgress(
+      const CFileItem& item, bool updatePlayCount, std::optional<int> bookmark);
   bool CleanupOrphanedItems();
 
   /////////////////////////////////////////////////
