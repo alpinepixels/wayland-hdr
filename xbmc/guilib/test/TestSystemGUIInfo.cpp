@@ -7,10 +7,14 @@
  */
 
 #include "GUIInfoManager.h"
+#include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "guilib/guiinfo/SystemGUIInfo.h"
 
 #include <gtest/gtest.h>
 
+#include <cctype>
+#include <string>
 #include <utility>
 
 using namespace KODI::GUILIB::GUIINFO;
@@ -21,6 +25,43 @@ TEST(TestSystemGUIInfo, TranslatesHDRGUICompositeCondition)
 
   EXPECT_EQ(infoManager.TranslateString("System.IsHDRGUIComposite"),
             SYSTEM_IS_HDR_GUI_COMPOSITE);
+}
+
+TEST(TestSystemGUIInfo, InvariantPlatformLiteralsMatchProviderWithoutGuiOwnership)
+{
+  const std::pair<const char*, int> conditions[] = {
+      {"System.Platform.Linux", SYSTEM_PLATFORM_LINUX},
+      {"System.Platform.Windows", SYSTEM_PLATFORM_WINDOWS},
+      {"System.Platform.UWP", SYSTEM_PLATFORM_UWP},
+      {"System.Platform.Darwin", SYSTEM_PLATFORM_DARWIN},
+      {"System.Platform.OSX", SYSTEM_PLATFORM_DARWIN_OSX},
+      {"System.Platform.IOS", SYSTEM_PLATFORM_DARWIN_IOS},
+      {"System.Platform.TVOS", SYSTEM_PLATFORM_DARWIN_TVOS},
+      {"System.Platform.Android", SYSTEM_PLATFORM_ANDROID},
+      {"System.Platform.WebOS", SYSTEM_PLATFORM_WEBOS},
+  };
+
+  CSystemGUIInfo provider;
+  for (const auto& [literal, infoId] : conditions)
+  {
+    const auto observed = CSystemGUIInfo::EvaluateInvariantPlatformCondition(literal);
+    ASSERT_TRUE(observed.has_value()) << literal;
+    std::string lowerCaseLiteral{literal};
+    for (char& character : lowerCaseLiteral)
+      character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+    EXPECT_EQ(observed,
+              CSystemGUIInfo::EvaluateInvariantPlatformCondition(lowerCaseLiteral));
+
+    bool providerValue{};
+    const CGUIInfo info{infoId};
+    ASSERT_TRUE(provider.GetBool(providerValue, nullptr, 0, info)) << literal;
+    EXPECT_EQ(*observed, providerValue) << literal;
+  }
+  EXPECT_FALSE(CSystemGUIInfo::EvaluateInvariantPlatformCondition(
+                   "System.Platform.Linux | System.Platform.Windows")
+                   .has_value());
+  EXPECT_FALSE(CSystemGUIInfo::EvaluateInvariantPlatformCondition("System.Platform.Unknown")
+                   .has_value());
 }
 
 TEST(TestSystemGUIInfo, RegistersGpuTelemetryLabelsAndAvailability)

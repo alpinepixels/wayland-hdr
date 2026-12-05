@@ -63,10 +63,12 @@ void CGUIInfoProviders::RegisterProvider(IGUIInfoProvider* provider, bool bAppen
   auto it = std::ranges::find(m_providers, provider);
   if (it == m_providers.end())
   {
+    RevokeWindowConditionRoute();
     if (bAppend)
       m_providers.emplace_back(provider);
     else
       m_providers.insert(m_providers.begin(), provider);
+    PublishWindowConditionRoute();
   }
 }
 
@@ -74,7 +76,11 @@ void CGUIInfoProviders::UnregisterProvider(IGUIInfoProvider* provider)
 {
   auto it = std::ranges::find(m_providers, provider);
   if (it != m_providers.end())
+  {
+    RevokeWindowConditionRoute();
     m_providers.erase(it);
+    PublishWindowConditionRoute();
+  }
 }
 
 bool CGUIInfoProviders::InitCurrentItem(CFileItem* item) const
@@ -86,6 +92,18 @@ bool CGUIInfoProviders::InitCurrentItem(CFileItem* item) const
     bReturn = provider->InitCurrentItem(item);
   }
   return bReturn;
+}
+
+void CGUIInfoProviders::RevokeWindowConditionRoute()
+{
+  const auto token = m_windowConditionRoute.load(std::memory_order_relaxed);
+  m_windowConditionRoute.store((token & ~uint64_t{1}) + 2, std::memory_order_release);
+}
+
+void CGUIInfoProviders::PublishWindowConditionRoute()
+{
+  if (HasBoundedWindowConditionRoute())
+    m_windowConditionRoute.fetch_or(uint64_t{1}, std::memory_order_release);
 }
 
 bool CGUIInfoProviders::HasBoundedWindowConditionRoute() const

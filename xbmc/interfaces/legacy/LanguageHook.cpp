@@ -15,6 +15,12 @@ namespace XBMCAddon
   // just need a place for the vtab
   LanguageHook::~LanguageHook() = default;
 
+  CEvent& LanguageHook::ModalShutdownEvent()
+  {
+    static CEvent shutdown{true};
+    return shutdown;
+  }
+
   static thread_local LanguageHook* addonLanguageHookTls;
   static bool threadLocalInitialized = false;
   static xbmcutil::InitFlag initer(threadLocalInitialized);

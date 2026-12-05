@@ -157,6 +157,11 @@ bool CJobQueue::WaitForCompletion(std::chrono::milliseconds timeout)
   return m_idleEvent.Wait(timeout);
 }
 
+void CJobQueue::WaitForCompletion()
+{
+  m_idleEvent.Wait();
+}
+
 bool CJobQueue::QueueEmpty() const
 {
   std::unique_lock lock(m_section);

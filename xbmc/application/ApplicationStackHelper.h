@@ -178,6 +178,7 @@ public:
   \param fileId the file id
   */
   void SetStackFileIds(int fileId);
+  void SetStackFileIds(const std::shared_ptr<const CFileItem>& stackItem, int fileId);
 
   /*!
   \brief Sets the stream details of the VideoInfoTag of the given part of the stack.

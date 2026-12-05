@@ -8,6 +8,8 @@
 
 #include "DllLibCurl.h"
 
+#include <algorithm>
+
 #include "threads/SystemClock.h"
 #include "utils/log.h"
 
@@ -287,6 +289,28 @@ void DllLibCurlGlobal::easy_release(CURL_HANDLE** easy_handle, CURLM** multi_han
       return;
     }
   }
+}
+
+// An unconfirmed detach must never return a potentially attached handle to the pool.
+void DllLibCurlGlobal::easy_discard(CURL_HANDLE** easy_handle, CURLM** multi_handle)
+{
+  std::unique_lock lock(m_critSection);
+  const auto it = std::find_if(m_sessions.begin(), m_sessions.end(),
+                               [&](const SSession& session)
+                               { return session.m_easy == *easy_handle &&
+                                        session.m_multi == *multi_handle; });
+  if (it != m_sessions.end())
+  {
+    if (it->m_multi && it->m_easy)
+      multi_remove_handle(it->m_multi, it->m_easy);
+    if (it->m_multi)
+      multi_cleanup(it->m_multi);
+    if (it->m_easy)
+      easy_cleanup(it->m_easy);
+    m_sessions.erase(it);
+  }
+  *easy_handle = nullptr;
+  *multi_handle = nullptr;
 }
 
 CURL_HANDLE* DllLibCurlGlobal::easy_duphandle(CURL_HANDLE* easy_handle)

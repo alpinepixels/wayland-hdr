@@ -77,6 +77,7 @@ public:
                     CURL_HANDLE** easy_handle,
                     CURLM** multi_handle);
   void easy_release(CURL_HANDLE** easy_handle, CURLM** multi_handle);
+  void easy_discard(CURL_HANDLE** easy_handle, CURLM** multi_handle);
   void easy_duplicate(CURL_HANDLE* easy,
                       const CURLM* multi,
                       CURL_HANDLE** easy_out,

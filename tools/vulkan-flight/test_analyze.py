@@ -3293,6 +3293,20 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertEqual(header["write_failures"], 1)
             self.assertEqual(header["dropped"], 1)
 
+    def test_v4_decodes_application_latency_profile_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            trace = Path(temp) / "events.jsonl"
+            binary = Path(str(trace) + ".flightbin")
+            header = struct.pack("<8sIIQQQQQQQII", b"KODIFLT1", 4, 136, 1, 93,
+                                 1, 0, 0, 0, 1, 11, 1)
+            row = struct.pack("<QQQHHHH12QQ", 0, 123, 4, 21, 1, 0, 1,
+                              *([0] * 12), 2)
+            binary.write_bytes(header + row)
+            parsed, events = read_trace(trace)
+            self.assertEqual(parsed["profile"], "APPLICATION_LATENCY")
+            self.assertTrue(parsed["profile_valid"])
+            self.assertEqual(len(events), 1)
+
     def test_nonterminal_output_slot_reports_exact_owner_frame_and_dependency(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

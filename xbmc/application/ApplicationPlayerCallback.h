@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/IPlayerCallback.h"
+#include "application/PlaybackStatePersistence.h"
 #include "threads/Event.h"
 
 #include <memory>
@@ -20,6 +21,8 @@ class CApplicationPlayerCallback : public IPlayerCallback
 {
 public:
   CApplicationPlayerCallback() = default;
+  ~CApplicationPlayerCallback() override;
+  void DrainPlaybackStatePersistence();
 
   void OnPlayBackEnded() override;
   void OnPlayBackStarted(const CFileItem& file) override;
@@ -41,4 +44,7 @@ public:
       KODI::WINDOWING::PlaybackVideoContentEvidence evidence,
       bool itemBoundary,
       bool stopped) override;
+
+private:
+  CPlaybackStatePersistence m_playbackStatePersistence;
 };

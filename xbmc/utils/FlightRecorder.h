@@ -642,6 +642,7 @@ enum class FlightRecorderProfile : uint32_t
   VIDEO_QUALIFICATION = 8,
   AV_STARTUP_QUALIFICATION = 9,
   GUI_CAUSALITY = 10,
+  APPLICATION_LATENCY = 11,
 };
 
 [[nodiscard]] constexpr bool FlightRecorderProfileIncludesGuiNavigation(

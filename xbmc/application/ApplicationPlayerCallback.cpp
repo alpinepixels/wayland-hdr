@@ -47,6 +47,11 @@
 using namespace KODI;
 using namespace std::chrono_literals;
 
+CApplicationPlayerCallback::~CApplicationPlayerCallback()
+{
+  DrainPlaybackStatePersistence();
+}
+
 void CApplicationPlayerCallback::OnPlayBackEnded()
 {
   CLog::LogF(LOGDEBUG, "call");
@@ -417,11 +422,42 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
           ->GetCurrentProfile()
           .canWriteDatabases())
   {
-    CSaveFileState::DoWork(fileItem, bookmark, UpdatePlayCount(fileItem, bookmark));
+    const bool isVideo{VIDEO::IsVideo(fileItem)};
+    const auto stackItem{isVideo ? stackHelper->GetStack(file) : nullptr};
+    uint64_t pendingGeneration{0};
+    const bool hasPendingResume{
+        isVideo && CSaveFileState::PublishPendingResume(fileItem, bookmark, pendingGeneration)};
+    if (isVideo && !hasPendingResume)
+    {
+      // The bounded pending-state table is full. Retain the established synchronous path rather
+      // than publish a final state that an immediate reopen cannot observe.
+      const bool persisted{CSaveFileState::DoWork(fileItem, bookmark, UpdatePlayCount(fileItem, bookmark))};
+      if (persisted && fileItem.HasVideoInfoTag())
+        stackHelper->SetStackFileIds(stackItem, fileItem.GetVideoInfoTag()->m_iFileId);
+      return;
+    }
 
-    if (VIDEO::IsVideo(fileItem))
-      stackHelper->SetStackFileIds(fileItem.GetVideoInfoTag()->m_iFileId);
+    const std::string trackingPath{CSaveFileState::GetProgressTrackingFile(fileItem)};
+    const bool updatePlayCount{UpdatePlayCount(fileItem, bookmark)};
+    m_playbackStatePersistence.Submit(
+        trackingPath,
+        [fileItem = std::move(fileItem), bookmark = std::move(bookmark), updatePlayCount,
+         trackingPath, pendingGeneration, hasPendingResume, isVideo, stackHelper,
+         stackItem]() mutable -> bool {
+          const bool persisted{CSaveFileState::DoWork(fileItem, bookmark, updatePlayCount)};
+          if (hasPendingResume)
+            CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, persisted);
+
+          if (persisted && isVideo && fileItem.HasVideoInfoTag())
+            stackHelper->SetStackFileIds(stackItem, fileItem.GetVideoInfoTag()->m_iFileId);
+          return persisted;
+        });
   }
+}
+
+void CApplicationPlayerCallback::DrainPlaybackStatePersistence()
+{
+  m_playbackStatePersistence.Drain();
 }
 
 void CApplicationPlayerCallback::OnPlayBackPaused()

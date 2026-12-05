@@ -8,27 +8,19 @@
 
 #pragma once
 
-#include "threads/Event.h"
-#include "threads/IRunnable.h"
-#include "threads/Thread.h"
+class CEvent;
 
-#include <atomic>
-
-class CRunningScriptObserver : public IRunnable
+// A scoped registration, not a polling thread. The manager serializes event
+// notification with unregistering, so the event may be destroyed on return.
+class CRunningScriptObserver
 {
 public:
   CRunningScriptObserver(int scriptId, CEvent& evt);
   ~CRunningScriptObserver();
+  CRunningScriptObserver(const CRunningScriptObserver&) = delete;
+  CRunningScriptObserver& operator=(const CRunningScriptObserver&) = delete;
 
-  void Abort();
-
-protected:
-  // implementation of IRunnable
-  void Run() override;
-
-  int m_scriptId;
+private:
+  const int m_scriptId;
   CEvent& m_event;
-
-  CEvent m_stopEvent;
-  CThread m_thread;
 };

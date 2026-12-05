@@ -151,3 +151,16 @@ constexpr const int GUI_MSG_PLAYBACK_PAUSED = GUI_MSG_USER + 47;
 constexpr const int GUI_MSG_PLAYBACK_RESUMED = GUI_MSG_USER + 48;
 constexpr const int GUI_MSG_PLAYBACK_SEEKED = GUI_MSG_USER + 49;
 constexpr const int GUI_MSG_PLAYBACK_SPEED_CHANGED = GUI_MSG_USER + 50;
+
+// Owner-thread continuation of a particular video plugin window activation.
+constexpr const int GUI_MSG_MEDIA_WINDOW_REFRESH = GUI_MSG_USER + 51;
+
+// Completion of an independently prepared retained plugin listing.
+constexpr const int GUI_MSG_MEDIA_WINDOW_REFRESH_READY = GUI_MSG_USER + 52;
+
+// Completion of a particular foreground video-plugin navigation attempt.
+constexpr const int GUI_MSG_MEDIA_WINDOW_NAVIGATION_READY = GUI_MSG_USER + 53;
+
+// Private draft edits and completion of independent advanced filter queries.
+constexpr const int GUI_MSG_MEDIA_WINDOW_ADVANCED_FILTER_EDIT = GUI_MSG_USER + 54;
+constexpr const int GUI_MSG_MEDIA_WINDOW_ADVANCED_FILTER_READY = GUI_MSG_USER + 55;

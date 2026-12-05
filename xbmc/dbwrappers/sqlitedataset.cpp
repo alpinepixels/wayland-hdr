@@ -12,6 +12,7 @@
 
 #include "sqlitedataset.h"
 
+#include "utils/FlightOwnerCausality.h"
 #include "utils/Map.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
@@ -203,8 +204,10 @@ int callback(void* res_ptr, int ncol, char** result, char** cols)
   return 0;
 }
 
-int busy_callback(void*, int /*busyCount*/)
+int busy_callback(void*, int busyCount)
 {
+  const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
+      KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_BUSY_HANDLER_WAIT, static_cast<uint64_t>(busyCount));
   KODI::TIME::Sleep(100ms);
   return 1;
 }
@@ -594,18 +597,26 @@ long SqliteDatabase::nextid(const char* sname)
 
 // methods for transactions
 // ---------------------------------------------
+bool SqliteDatabase::in_transaction()
+{
+  // SQLite is authoritative, including automatic rollback on error.
+  return active && conn && sqlite3_get_autocommit(conn) == 0;
+}
+
 void SqliteDatabase::start_transaction()
 {
   if (active)
   {
-    assert(!_in_transaction);
-    sqlite3_exec(conn, "begin IMMEDIATE", nullptr, nullptr, nullptr);
+    const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
+        KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_TRANSACTION_BEGIN);
+    constexpr const char* sql = "begin IMMEDIATE";
+    const int result = sqlite3_exec(conn, sql, nullptr, nullptr, nullptr);
+    if (result != SQLITE_OK)
+    {
+      setErr(result, sql);
+      throw DbErrors("%s", getErrorMsg());
+    }
     CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite start transaction");
-
-    if (_in_transaction)
-      CLog::LogF(LOGERROR, "error: nested transactions are not supported.");
-    else
-      _in_transaction = true;
   }
 }
 
@@ -613,10 +624,16 @@ void SqliteDatabase::commit_transaction()
 {
   if (active)
   {
-    assert(_in_transaction);
-    sqlite3_exec(conn, "commit", nullptr, nullptr, nullptr);
+    const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
+        KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_TRANSACTION_COMMIT);
+    constexpr const char* sql = "commit";
+    const int result = sqlite3_exec(conn, sql, nullptr, nullptr, nullptr);
+    if (result != SQLITE_OK)
+    {
+      setErr(result, sql);
+      throw DbErrors("%s", getErrorMsg());
+    }
     CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite commit transaction");
-    _in_transaction = false;
   }
 }
 
@@ -624,10 +641,16 @@ void SqliteDatabase::rollback_transaction()
 {
   if (active)
   {
-    assert(_in_transaction);
-    sqlite3_exec(conn, "rollback", nullptr, nullptr, nullptr);
+    const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
+        KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_TRANSACTION_ROLLBACK);
+    constexpr const char* sql = "rollback";
+    const int result = sqlite3_exec(conn, sql, nullptr, nullptr, nullptr);
+    if (result != SQLITE_OK)
+    {
+      setErr(result, sql);
+      throw DbErrors("%s", getErrorMsg());
+    }
     CLog::LogFC(LOGDEBUG, LOGDATABASE, "Sqlite rollback transaction");
-    _in_transaction = false;
   }
 }
 

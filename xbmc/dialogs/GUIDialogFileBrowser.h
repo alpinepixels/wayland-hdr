@@ -14,6 +14,7 @@
 #include "pictures/PictureThumbLoader.h"
 #include "view/GUIViewControl.h"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,10 @@ public:
   void FrameMove() override;
   void OnWindowLoaded() override;
   void OnWindowUnload() override;
+  void OnDeinitWindow(int nextWindowID) override;
+  void OnWindowCloseRequested(int nextWindowID) override { ++m_directoryRequestGeneration; }
+  virtual std::unique_ptr<CFileItemList> GetDirectoryItems(const std::string& path,
+                                                            bool& cancelled);
   bool IsConfirmed() { return m_bConfirmed; }
   void SetHeading(const std::string &heading);
 
@@ -110,4 +115,5 @@ protected:
 
   CPictureThumbLoader m_thumbLoader;
   CGUIViewControl m_viewControl;
+  uint64_t m_directoryRequestGeneration{0};
 };

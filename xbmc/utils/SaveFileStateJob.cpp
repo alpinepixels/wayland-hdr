@@ -23,17 +23,35 @@
 #include "music/MusicFileItemClassify.h"
 #include "music/tags/MusicInfoTag.h"
 #include "network/upnp/UPnP.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/Variant.h"
 #include "video/Bookmark.h"
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
 
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+
 using namespace KODI;
 using namespace KODI::VIDEO;
 
-void CSaveFileState::DoWork(CFileItem& item,
-                            CBookmark& bookmark,
-                            bool updatePlayCount)
+namespace
+{
+struct PendingResume
+{
+  uint64_t generation;
+  CBookmark bookmark;
+};
+
+std::mutex g_pendingResumeMutex;
+std::unordered_map<std::string, PendingResume> g_pendingResume;
+std::atomic_uint64_t g_nextPendingResumeGeneration{1};
+constexpr size_t MAX_PENDING_RESUME_ENTRIES{256};
+} // namespace
+
+std::string CSaveFileState::GetProgressTrackingFile(const CFileItem& item)
 {
   std::string progressTrackingFile = item.GetPath();
   if (CUtil::UseDynPathForAddOrUpdate(item))
@@ -54,6 +72,54 @@ void CSaveFileState::DoWork(CFileItem& item,
         URIUtils::IsBlurayPath(item.GetPath()))
       progressTrackingFile = original;
   }
+  return progressTrackingFile;
+}
+
+bool CSaveFileState::PublishPendingResume(const CFileItem& item,
+                                          const CBookmark& bookmark,
+                                          uint64_t& generation)
+{
+  const std::string path{GetProgressTrackingFile(item)};
+  if (path.empty())
+    return false;
+
+  std::unique_lock lock(g_pendingResumeMutex);
+  auto it{g_pendingResume.find(path)};
+  if (it == g_pendingResume.end() && g_pendingResume.size() >= MAX_PENDING_RESUME_ENTRIES)
+    return false;
+
+  generation = g_nextPendingResumeGeneration.fetch_add(1, std::memory_order_relaxed);
+  g_pendingResume.insert_or_assign(path, PendingResume{generation, bookmark});
+  return true;
+}
+
+bool CSaveFileState::GetPendingResume(const std::string& path, CBookmark& bookmark)
+{
+  std::unique_lock lock(g_pendingResumeMutex);
+  const auto it{g_pendingResume.find(path)};
+  if (it == g_pendingResume.end())
+    return false;
+  bookmark = it->second.bookmark;
+  return true;
+}
+
+void CSaveFileState::CompletePendingResume(const std::string& path,
+                                          uint64_t generation,
+                                          bool persisted)
+{
+  if (!persisted)
+    return;
+
+  std::unique_lock lock(g_pendingResumeMutex);
+  const auto it{g_pendingResume.find(path)};
+  if (it != g_pendingResume.end() && it->second.generation == generation)
+    g_pendingResume.erase(it);
+}
+
+bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount)
+{
+  const std::string progressTrackingFile{GetProgressTrackingFile(item)};
+  bool resumePersisted{true};
 
   if (!progressTrackingFile.empty())
   {
@@ -77,7 +143,7 @@ void CSaveFileState::DoWork(CFileItem& item,
                             std::make_shared<CFileItem>(updatedItem));
         gui->GetWindowManager().SendThreadMessage(message);
       }
-      return;
+      return true;
     }
 #endif
     if (IsVideo(item))
@@ -88,6 +154,7 @@ void CSaveFileState::DoWork(CFileItem& item,
       CVideoDatabase videodatabase;
       if (!videodatabase.Open())
       {
+        resumePersisted = false;
         CLog::Log(LOGWARNING, "{} - Unable to open video database. Can not save file state!",
                   __FUNCTION__);
       }
@@ -106,6 +173,21 @@ void CSaveFileState::DoWork(CFileItem& item,
           }
         }
 
+        const auto beginFileState = [&videodatabase] {
+          // If a preceding transaction could not be retired, do not reuse its authority.
+          if (videodatabase.InTransaction())
+            return false;
+          videodatabase.BeginTransaction();
+          return videodatabase.InTransaction();
+        };
+        const auto finishFileState = [&videodatabase](bool prepared) {
+          if (prepared)
+            return videodatabase.CommitPlaybackStateTransaction();
+          if (videodatabase.InTransaction())
+            videodatabase.RollbackTransaction();
+          return false;
+        };
+
         bool updateListing = false;
         // No resume & watched status for livetv
         if (!item.IsLiveTV())
@@ -119,66 +201,82 @@ void CSaveFileState::DoWork(CFileItem& item,
                         redactPath);
 
               // consider this item as played
-              videodatabase.BeginTransaction();
-              const CDateTime newLastPlayed = videodatabase.IncrementPlayCount(item);
-              if (newLastPlayed.IsValid())
-                videodatabase.CommitTransaction();
-              else
-                videodatabase.RollbackTransaction();
-
-              item.SetOverlayImage(CGUIListItem::ICON_OVERLAY_WATCHED);
-              updateListing = true;
-
-              if (item.HasVideoInfoTag())
+              const auto preparedFile = videodatabase.PreparePlayCountFile(item);
+              const bool admitted = preparedFile && beginFileState();
+              CDateTime newLastPlayed;
+              if (admitted)
+                newLastPlayed = videodatabase.IncrementPlayCount(item, &*preparedFile);
+              const bool committed = admitted && finishFileState(newLastPlayed.IsValid());
+              if (!committed)
               {
-                if (item.GetVideoInfoTag()->IncrementPlayCount())
-                  item.SetProperty("playcount_incremented", CVariant{true});
+                CLog::LogF(LOGERROR, "Unable to commit watched state");
+              }
+              else
+              {
+                item.SetOverlayImage(CGUIListItem::ICON_OVERLAY_WATCHED);
+                updateListing = true;
 
-                if (newLastPlayed.IsValid())
+                if (item.HasVideoInfoTag())
+                {
+                  if (item.GetVideoInfoTag()->IncrementPlayCount())
+                    item.SetProperty("playcount_incremented", CVariant{true});
+
                   item.GetVideoInfoTag()->m_lastPlayed = newLastPlayed;
 
-                CVariant data;
-                data["id"] = item.GetVideoInfoTag()->m_iDbId;
-                data["type"] = item.GetVideoInfoTag()->m_type;
-                CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                                   "OnUpdate", data);
+                  CVariant data;
+                  data["id"] = item.GetVideoInfoTag()->m_iDbId;
+                  data["type"] = item.GetVideoInfoTag()->m_type;
+                  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
+                                                                     "OnUpdate", data);
+                }
               }
             }
           }
           else
           {
-            videodatabase.BeginTransaction();
-            const CDateTime newLastPlayed = videodatabase.UpdateLastPlayed(item);
-            if (newLastPlayed.IsValid())
-              videodatabase.CommitTransaction();
-            else
-              videodatabase.RollbackTransaction();
-
-            if (item.HasVideoInfoTag() && newLastPlayed.IsValid())
+            const auto preparedFile = videodatabase.PreparePlayCountFile(item);
+            const bool admitted = preparedFile && beginFileState();
+            CDateTime newLastPlayed;
+            if (admitted)
+              newLastPlayed = videodatabase.UpdateLastPlayed(item, &*preparedFile);
+            const bool committed = admitted && finishFileState(newLastPlayed.IsValid());
+            if (!committed)
+            {
+              CLog::LogF(LOGERROR, "Unable to commit last-played state");
+            }
+            else if (item.HasVideoInfoTag())
               item.GetVideoInfoTag()->m_lastPlayed = newLastPlayed;
           }
 
           if (!item.HasVideoInfoTag() ||
               item.GetVideoInfoTag()->GetResumePoint().timeInSeconds != bookmark.timeInSeconds)
           {
-            videodatabase.BeginTransaction();
-            bool success{true};
-            if (bookmark.timeInSeconds <= 0.0)
-              success = videodatabase.ClearBookMarksOfFile(progressTrackingFile, CBookmark::RESUME);
-            else
-              success = videodatabase.AddBookMarkToFile(progressTrackingFile, bookmark,
-                                                        CBookmark::RESUME);
-            if (success)
-              videodatabase.CommitTransaction();
-            else
-              videodatabase.RollbackTransaction();
+            const bool clearResume = bookmark.timeInSeconds <= 0.0;
+            const auto preparedFile = clearResume
+                                          ? std::nullopt
+                                          : videodatabase.PreparePlaybackFile(progressTrackingFile);
+            const bool admitted = (clearResume || preparedFile) &&
+                                  beginFileState();
+            bool success{false};
+            if (admitted)
+            {
+              if (bookmark.timeInSeconds <= 0.0)
+                success = videodatabase.ClearBookMarksOfFile(progressTrackingFile, CBookmark::RESUME);
+              else
+                success = videodatabase.AddBookMarkToFile(progressTrackingFile, bookmark,
+                                                          CBookmark::RESUME, &*preparedFile);
+            }
+            success = admitted && finishFileState(success);
+            resumePersisted = success;
+            if (!success)
+              CLog::LogF(LOGERROR, "Unable to commit resume state");
 
             if (item.HasVideoInfoTag() && success)
               item.GetVideoInfoTag()->SetResumePoint(bookmark);
 
             // UPnP announce resume point changes to clients
             // however not if playcount is modified as that already announces
-            if (item.HasVideoInfoTag() && !updatePlayCount)
+            if (success && item.HasVideoInfoTag() && !updatePlayCount)
             {
               CVariant data;
               data["id"] = item.GetVideoInfoTag()->m_iDbId;
@@ -187,7 +285,7 @@ void CSaveFileState::DoWork(CFileItem& item,
                                                                  "OnUpdate", data);
             }
 
-            updateListing = true;
+            updateListing |= success;
           }
         }
 
@@ -203,17 +301,18 @@ void CSaveFileState::DoWork(CFileItem& item,
                dbItem.GetVideoInfoTag()->m_streamDetails.ShouldUpdateWithNewDetails(
                    item.GetVideoInfoTag()->m_streamDetails)))
           {
-            videodatabase.BeginTransaction();
-
-            if (videodatabase.SetStreamDetailsForFile(item.GetVideoInfoTag()->m_streamDetails,
-                                                      progressTrackingFile))
+            const auto preparedFile = videodatabase.PreparePlaybackFile(progressTrackingFile);
+            const bool admitted = preparedFile && beginFileState();
+            const bool prepared = admitted &&
+                videodatabase.SetStreamDetailsForFile(item.GetVideoInfoTag()->m_streamDetails,
+                                                     progressTrackingFile, &*preparedFile);
+            if (admitted && finishFileState(prepared))
             {
-              videodatabase.CommitTransaction();
               updateListing = true;
             }
             else
             {
-              videodatabase.RollbackTransaction();
+              CLog::LogF(LOGERROR, "Unable to commit stream details");
             }
           }
         }
@@ -242,19 +341,22 @@ void CSaveFileState::DoWork(CFileItem& item,
         int replacedFileId{-1};
         if (updateNeeded)
         {
-          videodatabase.BeginTransaction();
+          const bool admitted = beginFileState();
           // tag->m_iFileId contains the idFile originally played and may be different to the idFile
           // in the movie table entry if it's a non-default video version
           const int oldFileId{tag->m_iFileId};
-          const int newFileId{videodatabase.SetFileForMedia(
-              progressTrackingFile, item.GetVideoContentType(), tag->m_iDbId,
-              CVideoDatabase::FileRecord{.m_idFile = oldFileId,
-                                         .m_playCount = tag->GetPlayCount(),
-                                         .m_lastPlayed = tag->m_lastPlayed,
-                                         .m_dateAdded = tag->m_dateAdded})};
-          if (newFileId > 0)
+          int newFileId{-1};
+          if (admitted)
           {
-            videodatabase.CommitTransaction();
+            newFileId = videodatabase.SetFileForMedia(
+                progressTrackingFile, item.GetVideoContentType(), tag->m_iDbId,
+                CVideoDatabase::FileRecord{.m_idFile = oldFileId,
+                                           .m_playCount = tag->GetPlayCount(),
+                                           .m_lastPlayed = tag->m_lastPlayed,
+                                           .m_dateAdded = tag->m_dateAdded});
+          }
+          if (admitted && finishFileState(newFileId > 0))
+          {
             item.GetVideoInfoTag()->m_iFileId = newFileId;
             if (newFileId != oldFileId)
             {
@@ -265,20 +367,31 @@ void CSaveFileState::DoWork(CFileItem& item,
             }
           }
           else
-            videodatabase.RollbackTransaction();
+          {
+            CLog::LogF(LOGERROR, "Unable to commit replacement file identity");
+          }
         }
 
         if (updateListing)
         {
-          CUtil::DeleteVideoDatabaseDirectoryCache();
+          {
+            const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
+                KODI::UTILS::CAUSAL::DatabaseOperation::VIDEO_CACHE_INVALIDATION);
+            CUtil::DeleteVideoDatabaseDirectoryCache();
+          }
           CFileItemPtr msgItem(new CFileItem(item));
           if (item.HasProperty("original_listitem_url"))
             msgItem->SetPath(item.GetProperty("original_listitem_url").asString());
           if (replacedFileId > 0)
             msgItem->SetProperty("replaced_file_id", replacedFileId);
 
-          CGUIMessage message(GUI_MSG_NOTIFY_ALL, CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow(), 0, GUI_MSG_UPDATE_ITEM, 0, msgItem);
-          CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(message);
+          // This is a broadcast, not a message from the active window. In particular, the
+          // persistence worker must not read the application-owned window history deque.
+          if (auto* gui = CServiceBroker::GetGUI())
+          {
+            CGUIMessage message(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_ITEM, 0, msgItem);
+            gui->GetWindowManager().SendThreadMessage(message);
+          }
 
           // Widgets reload on the announcement, which must follow the file change
           if (replacedFileId > 0)
@@ -300,6 +413,7 @@ void CSaveFileState::DoWork(CFileItem& item,
       CMusicDatabase musicdatabase;
       if (!musicdatabase.Open())
       {
+        resumePersisted = false;
         CLog::LogF(LOGWARNING, "Unable to open music database. Can not save file state!");
       }
       else
@@ -343,4 +457,5 @@ void CSaveFileState::DoWork(CFileItem& item,
       }
     }
   }
+  return resumePersisted;
 }

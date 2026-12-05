@@ -2427,6 +2427,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndS
   ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
   using State = VulkanGuiPresentationDemand::State;
   ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::CLAIMED);
+  ASSERT_TRUE(bundle.GuiGraph()->Frame().ObserveCurrentContent());
+  EXPECT_EQ(coordinator->GuiPresentationDemand().ClaimedContentGenerationForDiagnostics(),
+            bundle.GuiGraph()->Frame().ObserveCurrentContent()->contentGeneration);
+  EXPECT_EQ(coordinator->GuiPresentationDemand().FeedbackIdentityForDiagnostics(), 0u);
   EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
   const auto submissions = bundle.CompositionGraph()->Executor().SubmissionCount();
   VulkanWaylandNativeFeedbackOwner owner;
@@ -2439,6 +2443,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndS
       bundle.OutputPresentationTargetIdentity(), 701, {}, {}, 0, nullptr, {}, {}, owner, true);
   ASSERT_EQ(receipt.presentation, VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
   ASSERT_EQ(coordinator->GuiPresentationDemand().CurrentState(), State::AWAITING_FEEDBACK);
+  EXPECT_EQ(coordinator->GuiPresentationDemand().FeedbackIdentityForDiagnostics(), 701u);
   EXPECT_FALSE(bundle.IsCurrentOrdinaryGuiDemandSettled());
   CompleteTimeline(state);
   static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));

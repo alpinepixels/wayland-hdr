@@ -27,6 +27,7 @@
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/DiscsUtils.h"
+#include "utils/SaveFileStateJob.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "video/Bookmark.h"
@@ -148,8 +149,16 @@ void CApplicationPlay::GetOptionsAndUpdateItem()
     {
       m_options.starttime = 0.0;
 
+      CBookmark pendingResume;
+      const bool hasPendingResume{CSaveFileState::GetPendingResume(path, pendingResume)};
+      if (hasPendingResume)
+      {
+        // The prior session's final state is authoritative while its database transaction runs.
+        m_options.starttime = pendingResume.timeInSeconds > 0.0 ? pendingResume.timeInSeconds : 0.0;
+        m_options.state = pendingResume.playerState;
+      }
       // See if resume point is set in the item
-      if (m_item.IsResumePointSet())
+      else if (m_item.IsResumePointSet())
       {
         m_options.starttime = m_item.GetCurrentResumeTime();
         if (m_item.HasVideoInfoTag())

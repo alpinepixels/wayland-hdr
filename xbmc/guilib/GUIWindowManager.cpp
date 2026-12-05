@@ -76,8 +76,10 @@
 #include "windows/GUIWindowSystemInfo.h"
 
 #include <cstdlib>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <typeinfo>
 #include <utility>
 
@@ -208,7 +210,80 @@ bool PreValidateMessage(CGUIMessage& message, CGUIWindow& window)
   }
   return true;
 }
+
+template<typename Mutex>
+struct CRestoreUniqueLock
+{
+  explicit CRestoreUniqueLock(std::unique_lock<Mutex>& value) : lock(value) {}
+  ~CRestoreUniqueLock()
+  {
+    if (!lock.owns_lock())
+      lock.lock();
+  }
+  std::unique_lock<Mutex>& lock;
+};
 } // namespace
+
+struct CGUIWindowManager::MsgTargetRegistration
+{
+  explicit MsgTargetRegistration(IMsgTargetCallback* callback) : target(callback) {}
+
+  bool TryEnter()
+  {
+    std::lock_guard lock(mutex);
+    if (!registered || !target)
+      return false;
+    ++active;
+    ++activeByThread[std::this_thread::get_id()];
+    ++threadLocalActive[this];
+    return true;
+  }
+
+  void Leave()
+  {
+    std::lock_guard lock(mutex);
+    const auto thread = std::this_thread::get_id();
+    auto threadIt = activeByThread.find(thread);
+    if (threadIt != activeByThread.end() && --threadIt->second == 0)
+      activeByThread.erase(threadIt);
+    --active;
+    auto localIt = threadLocalActive.find(this);
+    if (localIt != threadLocalActive.end() && --localIt->second == 0)
+      threadLocalActive.erase(localIt);
+    condition.notify_all();
+  }
+
+  void Revoke()
+  {
+    std::lock_guard lock(mutex);
+    registered = false;
+  }
+
+  void WaitForQuiescence()
+  {
+    std::unique_lock lock(mutex);
+    const auto threadIt = activeByThread.find(std::this_thread::get_id());
+    const size_t onCallingThread = threadIt == activeByThread.end() ? 0 : threadIt->second;
+    condition.wait(lock, [&] { return active <= onCallingThread; });
+  }
+
+  void RetireAndWait()
+  {
+    Revoke();
+    WaitForQuiescence();
+  }
+
+  IMsgTargetCallback* const target;
+
+private:
+  std::mutex mutex;
+  std::condition_variable condition;
+  bool registered{true};
+  size_t active{0};
+  std::unordered_map<std::thread::id, size_t> activeByThread;
+  inline static thread_local std::unordered_map<const MsgTargetRegistration*, size_t>
+      threadLocalActive;
+};
 
 CGUIWindowManager::CGUIWindowManager()
 {
@@ -217,7 +292,10 @@ CGUIWindowManager::CGUIWindowManager()
   m_initialized = false;
 }
 
-CGUIWindowManager::~CGUIWindowManager() = default;
+CGUIWindowManager::~CGUIWindowManager()
+{
+  RetireAllMsgTargets();
+}
 
 void CGUIWindowManager::Initialize()
 {
@@ -579,94 +657,121 @@ bool CGUIWindowManager::SendMessage(int message, int senderID, int destID, int p
 
 bool CGUIWindowManager::SendMessage(CGUIMessage& message)
 {
-  bool handled = false;
-  //  CLog::Log(LOGDEBUG,"SendMessage: mess={} send={} control={} param1={}", message.GetMessage(), message.GetSenderId(), message.GetControlId(), message.GetParam1());
-  // Send the message to all none window targets
-  for (int i = 0; i < int(m_vecMsgTargets.size()); i++)
+  struct CDialogRecipient
   {
-    IMsgTargetCallback* pMsgTarget = m_vecMsgTargets[i];
+    std::shared_ptr<CGUIWindow> window;
+    std::shared_ptr<const std::uint8_t> identity;
+  };
+  struct CWindowRecipient
+  {
+    int id;
+    std::shared_ptr<CGUIWindow> window;
+  };
 
-    if (pMsgTarget)
-    {
-      if (pMsgTarget->OnMessage( message )) handled = true;
-    }
-  }
-
-  //  A GUI_MSG_NOTIFY_ALL is send to any active modal dialog
-  //  and all windows whether they are active or not
-  if (message.GetMessage()==GUI_MSG_NOTIFY_ALL)
+  bool handled = false;
+  std::vector<std::shared_ptr<MsgTargetRegistration>> msgTargets;
+  std::vector<CDialogRecipient> activeDialogs;
+  std::vector<CWindowRecipient> windows;
+  int activeWindowID = WINDOW_INVALID;
+  std::shared_ptr<CGUIWindow> activeWindow;
   {
     std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+    activeWindowID = GetActiveWindow();
+    std::lock_guard targetLock(m_msgTargetMutex);
+    msgTargets = m_vecMsgTargets;
+    activeDialogs.reserve(m_activeDialogs.size());
+    for (const auto& dialog : m_activeDialogs)
+      activeDialogs.push_back({dialog, dialog->m_dialogRegistrationIdentity});
+    windows.reserve(m_mapWindows.size());
+    for (const auto& [id, window] : m_mapWindows)
+      windows.push_back({id, window});
+    const auto it = m_mapWindows.find(activeWindowID);
+    if (it != m_mapWindows.end())
+      activeWindow = it->second;
+  }
 
-    // make copy of vector as OnMessage may modify m_activeDialogs (e.g., via DeInit)
-    auto activeDialogs = m_activeDialogs;
+  // Preserve registration order and duplicates from dispatch entry. Each
+  // recipient is pinned immediately before its callback so retirement can
+  // revoke entries already present in this snapshot.
+  for (const auto& registration : msgTargets)
+  {
+    if (!registration->TryEnter())
+      continue;
+
+    struct CDispatchLease
+    {
+      std::shared_ptr<MsgTargetRegistration> registration;
+      ~CDispatchLease() { registration->Leave(); }
+    } lease{registration};
+
+    if (registration->target->OnMessage(message))
+      handled = true;
+  }
+
+  if (message.GetMessage() == GUI_MSG_NOTIFY_ALL)
+  {
+    std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
     for (auto it = activeDialogs.rbegin(); it != activeDialogs.rend(); ++it)
     {
-      (*it)->OnMessage(message);
+      if (!IsDialogRegistrationCurrent(it->window, it->identity))
+        continue;
+      CGUIWindow::ScopedDispatch dispatch(*it->window);
+      it->window->OnMessage(message);
     }
 
-    for (const auto& entry : m_mapWindows)
+    // The traversal was fixed at entry. A replacement registration remains
+    // eligible for nested dispatch, but cannot be spliced into this broadcast.
+    for (const auto& recipient : windows)
     {
-      entry.second->OnMessage(message);
+      const auto it = m_mapWindows.find(recipient.id);
+      if (it == m_mapWindows.end() || it->second != recipient.window)
+        continue;
+      CGUIWindow::ScopedDispatch dispatch(*recipient.window);
+      recipient.window->OnMessage(message);
     }
-
     return true;
   }
 
-  // Normal messages are sent to:
-  // 1. All active modeless dialogs
-  // 2. The topmost dialog that accepts the message
-  // 3. The underlying window (only if it is the sender or receiver if a modal dialog is active)
-
   bool hasModalDialog(false);
   bool modalAcceptedMessage(false);
-  // don't use an iterator for this loop, as some messages mean that m_activeDialogs is altered,
-  // which will invalidate any iterator
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-  size_t topWindow = m_activeDialogs.size();
+  size_t topWindow = activeDialogs.size();
   while (topWindow)
   {
-    auto dialog = m_activeDialogs[--topWindow];
-
-    if (!PreValidateMessage(message, *dialog))
+    const auto& recipient = activeDialogs[--topWindow];
+    const auto& dialog = recipient.window;
+    if (!IsDialogRegistrationCurrent(dialog, recipient.identity) ||
+        !PreValidateMessage(message, *dialog))
       continue;
 
     if (!modalAcceptedMessage && dialog->IsModalDialog())
-    { // modal window
+    {
       hasModalDialog = true;
-      if (!modalAcceptedMessage && dialog->OnMessage( message ))
-      {
+      CGUIWindow::ScopedDispatch dispatch(*dialog);
+      if (dialog->OnMessage(message))
         modalAcceptedMessage = handled = true;
-      }
     }
     else if (!dialog->IsModalDialog())
-    { // modeless
-      if (dialog->OnMessage( message ))
+    {
+      CGUIWindow::ScopedDispatch dispatch(*dialog);
+      if (dialog->OnMessage(message))
         handled = true;
     }
-
-    if (topWindow > m_activeDialogs.size())
-      topWindow = m_activeDialogs.size();
   }
 
-  // now send to the underlying window
-  CGUIWindow* window = GetWindow(GetActiveWindow());
-  if (window && PreValidateMessage(message, *window))
+  if (activeWindow && GetActiveWindow() == activeWindowID)
   {
-    if (hasModalDialog)
+    const auto it = m_mapWindows.find(activeWindowID);
+    if (it != m_mapWindows.end() && it->second == activeWindow &&
+        PreValidateMessage(message, *activeWindow))
     {
-      // only send the message to the underlying window if it's the recipient
-      // or sender (or we have no sender)
-      if (message.GetSenderId() == window->GetID() ||
-          message.GetControlId() == window->GetID() ||
-          message.GetSenderId() == 0 )
+      if (!hasModalDialog || message.GetSenderId() == activeWindow->GetID() ||
+          message.GetControlId() == activeWindow->GetID() || message.GetSenderId() == 0)
       {
-        if (window->OnMessage(message)) handled = true;
+        CGUIWindow::ScopedDispatch dispatch(*activeWindow);
+        if (activeWindow->OnMessage(message))
+          handled = true;
       }
-    }
-    else
-    {
-      if (window->OnMessage(message)) handled = true;
     }
   }
   return handled;
@@ -675,13 +780,19 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message)
 bool CGUIWindowManager::SendMessage(CGUIMessage& message, int window)
 {
   if (window == 0)
-    // send to no specified windows.
     return SendMessage(message);
-  CGUIWindow* pWindow = GetWindow(window);
-  if(pWindow)
-    return pWindow->OnMessage(message);
-  else
+
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  const auto it = m_mapWindows.find(window);
+  if (it == m_mapWindows.end())
     return false;
+  auto pWindow = it->second;
+  CGUIWindow::ScopedDispatch dispatch(*pWindow);
+  CRestoreUniqueLock restoreLock{lock};
+  lock.unlock();
+  const bool handled = pWindow->OnMessage(message);
+  lock.lock();
+  return handled;
 }
 
 void CGUIWindowManager::AddUniqueInstance(CGUIWindow *window)
@@ -755,7 +866,10 @@ void CGUIWindowManager::RegisterDialog(CGUIWindow* dialog)
   auto it = m_mapWindows.find(dialog->GetID());
   if (it != m_mapWindows.end())
   {
+    it->second->m_dialogRegistrationIdentity =
+        std::make_shared<const std::uint8_t>(0);
     m_activeDialogs.emplace_back(it->second);
+    PublishWindowConditionState();
     NotifyWindowInformationChanged();
     const bool wasUnrendered = m_unrenderedGuiChanges.exchange(true, std::memory_order_acq_rel);
     if (!wasUnrendered && KODI::UTILS::FlightRecorderIsEnabled())
@@ -789,10 +903,15 @@ void CGUIWindowManager::Remove(int id)
                                          m_windowHistory.end(),
                                          [id](int winId){ return winId == id; }),
                           m_windowHistory.end());
+    const auto wasActiveDialog = std::any_of(
+        m_activeDialogs.begin(), m_activeDialogs.end(),
+        [window](const std::shared_ptr<CGUIWindow>& w) { return w.get() == window; });
     m_activeDialogs.erase(std::remove_if(m_activeDialogs.begin(), m_activeDialogs.end(),
                                          [window](const std::shared_ptr<CGUIWindow>& w)
                                          { return w.get() == window; }),
                           m_activeDialogs.end());
+    if (wasActiveDialog)
+      it->second->m_dialogRegistrationIdentity.reset();
     // Release the cached snapshot before dropping map ownership.
     // An in-progress Process call independently retains its snapshot.
     m_processWindowSnapshot.reset();
@@ -802,6 +921,7 @@ void CGUIWindowManager::Remove(int id)
       retired = std::move(it->second);
       m_mapWindows.erase(it);
     }
+    PublishWindowConditionState();
     // Release registry ownership outside the narrow lock, on the original owner.
     retired.reset();
     NotifyWindowInformationChanged();
@@ -855,7 +975,7 @@ void CGUIWindowManager::PreviousWindow_Internal()
   // deactivate any window
   CLog::Log(LOGDEBUG,"CGUIWindowManager::PreviousWindow: Deactivate");
   int currentWindow = GetActiveWindow();
-  CGUIWindow *pCurrentWindow = GetWindow(currentWindow);
+  auto pCurrentWindow = GetWindowShared(currentWindow);
   if (!pCurrentWindow)
     return;     // no windows or window history yet
 
@@ -876,9 +996,15 @@ void CGUIWindowManager::PreviousWindow_Internal()
     // no previous window history yet - check if we should just activate home
     if (GetActiveWindow() != WINDOW_INVALID && GetActiveWindow() != WINDOW_HOME)
     {
-      if (!BeginWindowClose(pCurrentWindow))
+      auto homeWindow = GetWindowShared(WINDOW_HOME);
+      if (!BeginWindowClose(pCurrentWindow.get()))
       {
-        DeferPreviousWindow(currentWindow);
+        DeferPreviousWindow(currentWindow, WINDOW_INVALID, homeWindow);
+        return;
+      }
+      if (GetActiveWindow() != currentWindow || !IsWindowRegistered(homeWindow))
+      {
+        CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(WINDOW_INVALID);
         return;
       }
       ClearWindowHistory();
@@ -888,13 +1014,20 @@ void CGUIWindowManager::PreviousWindow_Internal()
   }
   const int previousWindow = m_windowHistory[m_windowHistory.size() - 2];
 
-  CGUIWindow *pNewWindow = GetWindow(previousWindow);
+  auto pNewWindow = GetWindowShared(previousWindow);
   if (!pNewWindow)
   {
     CLog::Log(LOGERROR, "Unable to activate the previous window");
-    if (!BeginWindowClose(pCurrentWindow))
+    auto homeWindow = GetWindowShared(WINDOW_HOME);
+    if (!BeginWindowClose(pCurrentWindow.get()))
     {
-      DeferPreviousWindow(currentWindow);
+      DeferPreviousWindow(currentWindow, previousWindow, homeWindow);
+      return;
+    }
+    if (GetActiveWindow() != currentWindow || !IsWindowRegistered(homeWindow) ||
+        m_windowHistory.size() < 2 || m_windowHistory[m_windowHistory.size() - 2] != previousWindow)
+    {
+      CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(WINDOW_INVALID);
       return;
     }
     ClearWindowHistory();
@@ -908,9 +1041,17 @@ void CGUIWindowManager::PreviousWindow_Internal()
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(previousWindow);
 
   // deinitialize our window
-  if (!BeginWindowClose(pCurrentWindow, previousWindow))
+  if (!BeginWindowClose(pCurrentWindow.get(), previousWindow))
   {
-    DeferPreviousWindow(currentWindow);
+    DeferPreviousWindow(currentWindow, previousWindow, pNewWindow);
+    return;
+  }
+
+  if (GetActiveWindow() != currentWindow || m_windowHistory.size() < 2 ||
+      m_windowHistory[m_windowHistory.size() - 2] != previousWindow ||
+      !IsWindowRegistered(pNewWindow))
+  {
+    CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(WINDOW_INVALID);
     return;
   }
 
@@ -919,11 +1060,13 @@ void CGUIWindowManager::PreviousWindow_Internal()
 
   // remove the current window off our window stack
   m_windowHistory.pop_back();
+  PublishWindowConditionState();
   NotifyWindowInformationChanged();
 
   // ok, initialize the new window
   CLog::Log(LOGDEBUG,"CGUIWindowManager::PreviousWindow: Activate new");
   CGUIMessage msg2(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_INVALID, GetActiveWindow());
+  CGUIWindow::ScopedDispatch dispatch(*pNewWindow);
   pNewWindow->OnMessage(msg2);
 
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetPreviousWindow(WINDOW_INVALID);
@@ -1015,7 +1158,7 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
   }
 
   // first check existence of the window we wish to activate.
-  CGUIWindow *pNewWindow = GetWindow(iWindowID);
+  auto pNewWindow = GetWindowShared(iWindowID);
   if (!pNewWindow)
   { // nothing to see here - move along
     CLog::Log(LOGERROR, "Unable to locate window with id {}.  Check skin files",
@@ -1035,7 +1178,7 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
     if (!pNewWindow->IsDialogRunning())
     {
       CSingleExit exitit(CServiceBroker::GetWinSystem()->GetGfxContext());
-      static_cast<CGUIDialog*>(pNewWindow)->Open(!params.empty() ? params[0] : "");
+      static_cast<CGUIDialog*>(pNewWindow.get())->Open(!params.empty() ? params[0] : "");
       // Invalidate underlying windows after closing a modal dialog
       MarkDirty();
     }
@@ -1055,14 +1198,21 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
 
   // deactivate any window
   int currentWindow = GetActiveWindow();
-  CGUIWindow *pWindow = GetWindow(currentWindow);
+  auto pWindow = GetWindowShared(currentWindow);
   if (pWindow)
   {
-    if (!BeginWindowClose(pWindow, iWindowID))
+    if (!BeginWindowClose(pWindow.get(), iWindowID))
     {
-      DeferActivation(iWindowID, params, swappingWindows, force, currentWindow);
+      DeferActivation(iWindowID, params, swappingWindows, force, currentWindow, pNewWindow);
       return;
     }
+  }
+  if (GetActiveWindow() != currentWindow ||
+      (!m_windowHistory.empty() && m_windowHistory.back() != currentWindow) ||
+      !IsWindowRegistered(pNewWindow))
+  {
+    CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(WINDOW_INVALID);
+    return;
   }
   CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider().SetNextWindow(WINDOW_INVALID);
 
@@ -1073,6 +1223,7 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
   if (swappingWindows && !m_windowHistory.empty())
   {
     m_windowHistory.pop_back();
+    PublishWindowConditionState();
     NotifyWindowInformationChanged();
   }
   AddToWindowHistory(iWindowID);
@@ -1081,6 +1232,7 @@ void CGUIWindowManager::ActivateWindow_Internal(int iWindowID, const std::vector
   // Send the init message
   CGUIMessage msg(GUI_MSG_WINDOW_INIT, 0, 0, currentWindow, iWindowID);
   msg.SetStringParams(params);
+  CGUIWindow::ScopedDispatch dispatch(*pNewWindow);
   pNewWindow->OnMessage(msg);
   // The new window may draw nothing over what the previous one drew (fullscreen video), so its
   // own dirty regions cannot be relied on to replace it. Invalidate, as closing a modal does.
@@ -1247,9 +1399,12 @@ void CGUIWindowManager::OnApplicationMessage(ThreadMessage* pMsg)
         g_application.OnAction(*action);
       else
       {
-        CGUIWindow *pWindow = GetWindow(pMsg->param1);
+        auto pWindow = GetWindowShared(pMsg->param1);
         if (pWindow)
+        {
+          CGUIWindow::ScopedDispatch dispatch(*pWindow);
           pWindow->OnAction(*action);
+        }
         else
           CLog::Log(LOGWARNING, "Failed to get window with ID {} to send an action to",
                     pMsg->param1);
@@ -1357,42 +1512,58 @@ bool CGUIWindowManager::OnAction(const CAction &action) const
 
 bool CGUIWindowManager::HandleAction(CAction const& action) const
 {
-  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-  size_t topmost = m_activeDialogs.size();
-  while (topmost)
+  struct CDialogRecipient
   {
-    auto dialog = m_activeDialogs[--topmost];
+    std::shared_ptr<CGUIWindow> window;
+    std::shared_ptr<const std::uint8_t> identity;
+  };
+
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  const int activeWindowID = GetActiveWindow();
+  const auto activeWindowIt = m_mapWindows.find(activeWindowID);
+  const std::shared_ptr<CGUIWindow> activeWindow =
+      activeWindowIt == m_mapWindows.end() ? nullptr : activeWindowIt->second;
+  std::vector<CDialogRecipient> activeDialogs;
+  activeDialogs.reserve(m_activeDialogs.size());
+  for (const auto& dialog : m_activeDialogs)
+    activeDialogs.push_back({dialog, dialog->m_dialogRegistrationIdentity});
+
+  const auto dispatchAction = [&lock](const std::shared_ptr<CGUIWindow>& window,
+                                      const CAction& dispatchedAction)
+  {
+    CGUIWindow::ScopedDispatch dispatch(*window);
+    CRestoreUniqueLock restoreLock{lock};
     lock.unlock();
-    if (dialog->IsModalDialog())
-    { // we have the topmost modal dialog
-      if (!dialog->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
-      {
-        bool fallThrough = (dialog->GetID() == WINDOW_DIALOG_FULLSCREEN_INFO);
-        if (dialog->OnAction(action))
-          return true;
-        // dialog didn't want the action - we'd normally return false
-        // but for some dialogs we want to drop the actions through
-        if (fallThrough)
-        {
-          lock.lock();
-          break;
-        }
-        return false;
-      }
-      CLog::Log(LOGWARNING,
-                "CGUIWindowManager - {} - ignoring action {}, because topmost modal dialog closing "
-                "animation is running",
-                __FUNCTION__, action.GetID());
-      return true; // do nothing with the action until the anim is finished
-    }
+    const bool handled = window->OnAction(dispatchedAction);
     lock.lock();
-    if (topmost > m_activeDialogs.size())
-      topmost = m_activeDialogs.size();
+    return handled;
+  };
+
+  for (auto it = activeDialogs.rbegin(); it != activeDialogs.rend(); ++it)
+  {
+    const auto& dialog = it->window;
+    if (!IsDialogRegistrationCurrent(dialog, it->identity) || !dialog->IsModalDialog())
+      continue;
+
+    if (!dialog->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+    {
+      const bool fallThrough = dialog->GetID() == WINDOW_DIALOG_FULLSCREEN_INFO;
+      if (dispatchAction(dialog, action))
+        return true;
+      if (fallThrough)
+        break;
+      return false;
+    }
+    CLog::Log(LOGWARNING,
+              "CGUIWindowManager - {} - ignoring action {}, because topmost modal dialog closing "
+              "animation is running",
+              __FUNCTION__, action.GetID());
+    return true;
   }
-  lock.unlock();
-  CGUIWindow* window = GetWindow(GetActiveWindow());
-  if (window)
-    return window->OnAction(action);
+
+  if (activeWindow && GetActiveWindow() == activeWindowID &&
+      IsWindowRegistered(activeWindow))
+    return dispatchAction(activeWindow, action);
   return false;
 }
 
@@ -2456,6 +2627,40 @@ CGUIWindow* CGUIWindowManager::GetWindow(int id) const
   return nullptr;
 }
 
+std::shared_ptr<CGUIWindow> CGUIWindowManager::GetWindowShared(int id) const
+{
+  if (id == 0 || id == WINDOW_INVALID)
+    return {};
+
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  const auto it = m_mapWindows.find(id);
+  return it != m_mapWindows.end() ? it->second : std::shared_ptr<CGUIWindow>{};
+}
+
+bool CGUIWindowManager::IsWindowRegistered(const std::shared_ptr<CGUIWindow>& window) const
+{
+  if (!window)
+    return false;
+
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  const auto it = m_mapWindows.find(window->GetID());
+  return it != m_mapWindows.end() && !it->second.owner_before(window) &&
+         !window.owner_before(it->second);
+}
+
+bool CGUIWindowManager::IsDialogRegistrationCurrent(
+    const std::shared_ptr<CGUIWindow>& dialog,
+    const std::shared_ptr<const std::uint8_t>& identity) const
+{
+  if (!dialog || !identity || !IsWindowRegistered(dialog) ||
+      dialog->m_dialogRegistrationIdentity != identity)
+    return false;
+
+  return std::any_of(m_activeDialogs.begin(), m_activeDialogs.end(),
+                     [&dialog](const std::shared_ptr<CGUIWindow>& active)
+                     { return active == dialog; });
+}
+
 std::weak_ptr<CGUIWindow> CGUIWindowManager::GetWindowIdentity(int id) const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
@@ -2561,6 +2766,7 @@ void CGUIWindowManager::SetCallback(IWindowManagerCallback& callback)
 
 void CGUIWindowManager::DeInitialize()
 {
+  RetireAllMsgTargets();
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   // Need a copy because addon-dialogs removes itself on Close()
@@ -2582,8 +2788,6 @@ void CGUIWindowManager::DeInitialize()
   }
   UnloadNotOnDemandWindows();
 
-  m_vecMsgTargets.erase( m_vecMsgTargets.begin(), m_vecMsgTargets.end() );
-
   // destroy our custom windows...
   for (const auto& pWindow : m_vecCustomWindows)
   {
@@ -2595,7 +2799,10 @@ void CGUIWindowManager::DeInitialize()
   m_vecCustomWindows.clear();
   if (!m_activeDialogs.empty())
   {
+    for (const auto& dialog : m_activeDialogs)
+      dialog->m_dialogRegistrationIdentity.reset();
     m_activeDialogs.clear();
+    PublishWindowConditionState();
     NotifyWindowInformationChanged();
   }
 
@@ -2617,6 +2824,11 @@ void CGUIWindowManager::DeInitialize()
 void CGUIWindowManager::RemoveDialog(int id)
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (dialog->GetID() == id)
+      dialog->m_dialogRegistrationIdentity.reset();
+  }
   const auto removed =
       std::remove_if(m_activeDialogs.begin(), m_activeDialogs.end(),
                      [id](const std::shared_ptr<CGUIWindow>& dialog)
@@ -2624,6 +2836,7 @@ void CGUIWindowManager::RemoveDialog(int id)
   if (removed == m_activeDialogs.end())
     return;
   m_activeDialogs.erase(removed, m_activeDialogs.end());
+  PublishWindowConditionState();
   NotifyWindowInformationChanged();
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
@@ -2638,6 +2851,43 @@ void CGUIWindowManager::RemoveDialog(int id)
   // last drew. Invalidate here, on every close path (the ActivateWindow modal path also does this
   // after Open returns).
   MarkDirty();
+}
+
+void CGUIWindowManager::PublishWindowConditionState()
+{
+  auto state = std::make_shared<WindowConditionState>();
+  state->activeWindow = GetActiveWindow();
+  state->visibleDialogs.reserve(m_activeDialogs.size());
+  bool unknownModal = false;
+  bool activeModal = false;
+  for (const auto& window : m_activeDialogs)
+  {
+    state->visibleDialogs.push_back(window->GetID() & WINDOW_ID_MASK);
+    // Native dialogs use the close/animation/modality producers. Other
+    // implementations may have independent modal semantics: do not certify
+    // absence of an active modal when such an implementation is registered.
+    if (!dynamic_cast<const CGUIDialog*>(window.get()))
+      unknownModal = true;
+    else if (window->IsDialog() && window->IsModalDialog() &&
+             !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+      activeModal = true;
+  }
+  state->activeModal = activeModal ? std::optional<bool>{true}
+                                 : unknownModal ? std::nullopt : std::optional<bool>{false};
+  m_windowConditionState.store(std::move(state), std::memory_order_release);
+}
+
+bool CGUIWindowManager::ObserveWindowVisible(int id) const
+{
+  const auto state = m_windowConditionState.load(std::memory_order_acquire);
+  id &= WINDOW_ID_MASK;
+  return (state->activeWindow & WINDOW_ID_MASK) == id ||
+         std::ranges::find(state->visibleDialogs, id) != state->visibleDialogs.end();
+}
+
+std::optional<bool> CGUIWindowManager::ObserveActiveModalDialog() const
+{
+  return m_windowConditionState.load(std::memory_order_acquire)->activeModal;
 }
 
 bool CGUIWindowManager::HasModalDialog(bool ignoreClosing) const
@@ -2765,13 +3015,44 @@ int CGUIWindowManager::RemoveThreadMessageByMessageIds(const int* pMessageIDList
 
 void CGUIWindowManager::AddMsgTarget(IMsgTargetCallback* pMsgTarget)
 {
-  m_vecMsgTargets.emplace_back(pMsgTarget);
+  if (!pMsgTarget)
+    return;
+  auto registration = std::make_shared<MsgTargetRegistration>(pMsgTarget);
+  std::lock_guard lock(m_msgTargetMutex);
+  m_vecMsgTargets.emplace_back(std::move(registration));
 }
 
 void CGUIWindowManager::RemoveMsgTarget(IMsgTargetCallback* pMsgTarget)
 {
-  m_vecMsgTargets.erase(std::remove(m_vecMsgTargets.begin(), m_vecMsgTargets.end(), pMsgTarget),
-                        m_vecMsgTargets.end());
+  std::vector<std::shared_ptr<MsgTargetRegistration>> retired;
+  {
+    std::lock_guard lock(m_msgTargetMutex);
+    auto it = std::remove_if(m_vecMsgTargets.begin(), m_vecMsgTargets.end(),
+                             [pMsgTarget, &retired](const auto& registration)
+                             {
+                               if (registration->target != pMsgTarget)
+                                 return false;
+                               registration->Revoke();
+                               retired.emplace_back(registration);
+                               return true;
+                             });
+    m_vecMsgTargets.erase(it, m_vecMsgTargets.end());
+  }
+  for (const auto& registration : retired)
+    registration->RetireAndWait();
+}
+
+void CGUIWindowManager::RetireAllMsgTargets()
+{
+  std::vector<std::shared_ptr<MsgTargetRegistration>> retired;
+  {
+    std::lock_guard lock(m_msgTargetMutex);
+    retired.swap(m_vecMsgTargets);
+    for (const auto& registration : retired)
+      registration->Revoke();
+  }
+  for (const auto& registration : retired)
+    registration->WaitForQuiescence();
 }
 
 int CGUIWindowManager::GetActiveWindow() const
@@ -2900,7 +3181,10 @@ void CGUIWindowManager::AddToWindowHistory(int newWindowID)
     m_windowHistory.emplace_back(newWindowID);
   }
   if (previous != GetActiveWindow())
+  {
+    PublishWindowConditionState();
     NotifyWindowInformationChanged();
+  }
 }
 
 void CGUIWindowManager::RemoveFromWindowHistory(int windowID)
@@ -2920,6 +3204,7 @@ void CGUIWindowManager::RemoveFromWindowHistory(int windowID)
   {
     history.pop_back(); // remove window from stack
     m_windowHistory.swap(history);
+    PublishWindowConditionState();
     NotifyWindowInformationChanged();
   }
 }
@@ -2968,6 +3253,7 @@ void CGUIWindowManager::ClearWindowHistory()
   if (!m_windowHistory.empty())
   {
     m_windowHistory.clear();
+    PublishWindowConditionState();
     NotifyWindowInformationChanged();
   }
 }
@@ -2976,6 +3262,8 @@ bool CGUIWindowManager::BeginWindowClose(CGUIWindow* window, int nextWindowID)
 {
   if (!window)
     return true;
+
+  CGUIWindow::ScopedDispatch dispatch(*window);
 
   // Abort touch action if active
   if (m_touchGestureActive && !m_inhibitTouchGestureEvents)
@@ -2995,7 +3283,8 @@ void CGUIWindowManager::DeferActivation(int windowID,
                                        const std::vector<std::string>& params,
                                        bool swappingWindows,
                                        bool force,
-                                       int closingWindowID)
+                                       int closingWindowID,
+                                       const std::shared_ptr<CGUIWindow>& destination)
 {
   PendingWindowTransition transition;
   transition.kind = PendingWindowTransition::Kind::ACTIVATE;
@@ -3004,15 +3293,21 @@ void CGUIWindowManager::DeferActivation(int windowID,
   transition.swappingWindows = swappingWindows;
   transition.force = force;
   transition.closingWindowID = closingWindowID;
+  transition.destinationIdentity = destination;
   m_pendingWindowTransitions.emplace_front(std::move(transition));
   m_waitingForWindowClose = true;
 }
 
-void CGUIWindowManager::DeferPreviousWindow(int closingWindowID)
+void CGUIWindowManager::DeferPreviousWindow(
+    int closingWindowID, int expectedHistoryWindowID,
+    const std::shared_ptr<CGUIWindow>& destination)
 {
   PendingWindowTransition transition;
   transition.kind = PendingWindowTransition::Kind::PREVIOUS;
   transition.closingWindowID = closingWindowID;
+  transition.expectedHistoryWindowID = expectedHistoryWindowID;
+  transition.windowID = destination ? destination->GetID() : WINDOW_INVALID;
+  transition.destinationIdentity = destination;
   m_pendingWindowTransitions.emplace_front(std::move(transition));
   m_waitingForWindowClose = true;
 }
@@ -3060,10 +3355,33 @@ void CGUIWindowManager::AdvancePendingWindowTransitions()
 
   m_dispatchingWindowTransition = true;
   if (transition.kind == PendingWindowTransition::Kind::ACTIVATE)
-    ActivateWindow_Internal(transition.windowID, transition.params,
-                            transition.swappingWindows, transition.force);
+  {
+    const auto destination = transition.destinationIdentity.lock();
+    if (destination && IsWindowRegistered(destination))
+      ActivateWindow_Internal(transition.windowID, transition.params,
+                              transition.swappingWindows, transition.force);
+    else
+      CServiceBroker::GetGUI()
+          ->GetInfoManager()
+          .GetInfoProviders()
+          .GetGUIControlsInfoProvider()
+          .SetNextWindow(WINDOW_INVALID);
+  }
   else
-    PreviousWindow_Internal();
+  {
+    const int currentHistoryWindowID =
+        m_windowHistory.size() >= 2 ? m_windowHistory[m_windowHistory.size() - 2] : WINDOW_INVALID;
+    const auto destination = transition.destinationIdentity.lock();
+    if (currentHistoryWindowID == transition.expectedHistoryWindowID && destination &&
+        destination->GetID() == transition.windowID && IsWindowRegistered(destination))
+      PreviousWindow_Internal();
+    else
+      CServiceBroker::GetGUI()
+          ->GetInfoManager()
+          .GetInfoProviders()
+          .GetGUIControlsInfoProvider()
+          .SetNextWindow(WINDOW_INVALID);
+  }
   m_dispatchingWindowTransition = false;
 }
 

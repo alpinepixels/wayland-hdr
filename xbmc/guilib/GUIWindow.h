@@ -21,6 +21,7 @@
 class CFileItem; typedef std::shared_ptr<CFileItem> CFileItemPtr;
 
 #include <limits.h>
+#include <cstdint>
 #include <map>
 #include <vector>
 
@@ -57,6 +58,18 @@ public:
 class CGUIWindow : public CGUIControlGroup, protected CCriticalSection
 {
 public:
+  class ScopedDispatch
+  {
+  public:
+    explicit ScopedDispatch(CGUIWindow& window) : m_window(window) { ++m_window.m_dispatchDepth; }
+    ~ScopedDispatch();
+    ScopedDispatch(const ScopedDispatch&) = delete;
+    ScopedDispatch& operator=(const ScopedDispatch&) = delete;
+
+  private:
+    CGUIWindow& m_window;
+  };
+
   enum LOAD_TYPE { LOAD_EVERY_TIME, LOAD_ON_GUI_INIT, KEEP_IN_MEMORY };
 
   CGUIWindow(int id, const std::string &xmlFile);
@@ -155,7 +168,7 @@ public:
                                                    // the window manager's active list.
   virtual bool HasVisibleControls() { return true; }; //Assume that window always has visible controls
 
-  bool IsAnimating(ANIMATION_TYPE animType) override;
+  bool IsAnimating(ANIMATION_TYPE animType) final;
 
   /*!
    \brief Return if the window is a custom window
@@ -244,9 +257,14 @@ protected:
   virtual void OnWindowUnload() {}
   virtual void OnWindowLoaded();
   virtual void OnInitWindow();
+  // Called when the authoritative window owner begins closing this window,
+  // before a close animation or deinitialisation can suspend the transition.
+  virtual void OnWindowCloseRequested(int nextWindowID) {}
   void Close_Internal(bool forceClose = false, int nextWindowID = 0, bool enableSound = true);
   void SetWindowClosing(bool closing);
+  bool IsWindowClosing() const { return m_closing; }
   void SetWindowAnimationsEnabled(bool enabled);
+  void PublishRegisteredDialogCondition();
   EVENT_RESULT OnMouseAction(const CAction &action);
   bool Animate(unsigned int currentTime) override;
   bool CheckAnimation(ANIMATION_TYPE animType) override;
@@ -270,7 +288,6 @@ protected:
   uint32_t m_controlsGeneration{0};
   LOAD_TYPE m_loadType;
   bool m_dynamicResourceAlloc;
-  bool m_closing;
   bool m_active;        // true if window is active or dialog is running
   KODI::GUILIB::GUIINFO::CGUIInfoColor m_clearBackground; // colour to clear the window
 
@@ -288,8 +305,10 @@ protected:
   int m_lastControlID;
   std::vector<CControlState> m_controlStates;
   int m_previousWindow;
+  unsigned int m_dispatchDepth{0};
+  bool m_deferredResourceFree{false};
+  bool m_deferredForceUnload{false};
 
-  bool m_animationsEnabled;
   struct icompare
   {
     bool operator()(const std::string &s1, const std::string &s2) const;
@@ -313,6 +332,11 @@ protected:
 
 private:
   friend class CGUIWindowManager;
+  bool m_closing;
+  bool m_animationsEnabled;
+  // Exact active-dialog registration identity. Retaining this window does
+  // not retain authority after removal and later re-registration.
+  std::shared_ptr<const std::uint8_t> m_dialogRegistrationIdentity;
   // Caller owns the window critical section. True means the property map changed.
   bool SetPropertyLocked(const std::string& key, const CVariant& value);
   bool ClearPropertiesLocked();

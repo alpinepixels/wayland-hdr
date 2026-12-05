@@ -28,6 +28,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -271,6 +272,57 @@ std::string CDatabase::PrepareSQL(std::string_view sqlFormat, ...) const
   }
 
   return strResult;
+}
+
+bool CDatabase::GetIntegerRange(const std::string& table,
+                                const std::string& field,
+                                const std::string& suffix,
+                                int& minimum,
+                                int& maximum) const
+{
+  if (!m_pDB || !m_pDS || table.empty() || field.empty())
+    return false;
+
+  // Text bounds preserve their full precision through both database adapters.
+  // The separate empty marker avoids relying on adapter-specific SQL NULL conversion.
+  const std::string query =
+      PrepareSQL("SELECT CAST(MIN(%s) AS CHAR), CAST(MAX(%s) AS CHAR), "
+                 "CASE WHEN COUNT(%s) = 0 THEN 1 ELSE 0 END FROM %s ",
+                 field.c_str(), field.c_str(), field.c_str(), table.c_str()) + suffix;
+  int lower = 0;
+  int upper = 0;
+  bool valid = false;
+  const auto parse = [](const std::string& value, int& output)
+  {
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), output);
+    return result.ec == std::errc{} && result.ptr == value.data() + value.size();
+  };
+
+  try
+  {
+    if (m_pDS->query(query) && m_pDS->num_rows() == 1 && m_pDS->field_count() == 3)
+    {
+      const auto empty = m_pDS->fv(2).get_asString();
+      if (empty == "1")
+        valid = true;
+      else if (empty == "0" && !m_pDS->fv(0).get_isNull() && !m_pDS->fv(1).get_isNull())
+        valid = parse(m_pDS->fv(0).get_asString(), lower) &&
+                parse(m_pDS->fv(1).get_asString(), upper) && lower <= upper;
+    }
+    m_pDS->close();
+  }
+  catch (...)
+  {
+    m_pDS->close();
+    CLog::LogF(LOGERROR, "Failed to acquire integer range for '{}.{}'", table, field);
+    return false;
+  }
+
+  if (!valid)
+    return false;
+  minimum = lower;
+  maximum = upper;
+  return true;
 }
 
 std::string CDatabase::GetSingleValue(const std::string& query, Dataset& ds) const

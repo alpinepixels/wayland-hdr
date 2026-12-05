@@ -43,7 +43,8 @@ protected:
   std::string GetRootPath() override;
   std::string GetDirectoryPath() override;
   void OnPrepareFileItems(CFileItemList& items) override;
-  bool GetFilteredItems(const std::string& filter, CFileItemList& items) override;
+  bool GetFilteredItems(const std::string& filter, CFileItemList& items,
+                        CFileItemList* advancedResult = nullptr) override;
 
 private:
   bool OnContextButtonDeleteAll(CONTEXT_BUTTON button) const;

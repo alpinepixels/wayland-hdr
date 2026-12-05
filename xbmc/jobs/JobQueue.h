@@ -107,6 +107,9 @@ public:
    */
   bool WaitForCompletion(std::chrono::milliseconds timeout);
 
+  //! Wait until all queued and running jobs have completed.
+  void WaitForCompletion();
+
   /*!
    \brief The callback used when a job completes.
 

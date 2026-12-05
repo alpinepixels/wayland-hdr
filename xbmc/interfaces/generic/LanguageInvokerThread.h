@@ -30,7 +30,7 @@ public:
   std::shared_ptr<ILanguageInvoker> GetInvoker() const { return m_invoker; }
   enum class ReuseDecision : unsigned int
   {
-    Eligible, Stopping, Disabled, MissingInvoker, InvokerIneligible, DifferentScript
+    Eligible, Stopping, Disabled, MissingInvoker, InvokerIneligible, DifferentScript, ExecutionInProgress
   };
   bool Reuseable(const std::string& script, ReuseDecision* reason = nullptr) const
   {
@@ -45,6 +45,17 @@ public:
     return decision == ReuseDecision::Eligible;
   };
   virtual void Release();
+  // The stop operation has already completed. Join the exact native lifetime
+  // without invoking language-specific termination a second time.
+  bool JoinRetired() { return CThread::Join(); }
+  void StartExecution(int executionId,
+                      const std::string& script,
+                      const std::vector<std::string>& arguments,
+                      bool backgroundRefresh = false);
+  // Thread-local observation of the execution actually running here, not
+  // the stable interpreter ID or the lifetime of a completed request.
+  static bool CurrentExecutionIsBackgroundRefresh();
+  static int CurrentExecutionIdForDiagnostics();
 
 protected:
   bool execute(const std::string &script, const std::vector<std::string> &arguments) override;
@@ -65,5 +76,7 @@ private:
   std::mutex m_mutex;
   std::condition_variable m_condition;
   bool m_restart = false;
+  int m_executionId = -1;
+  bool m_backgroundRefresh = false;
   bool m_reusable = false;
 };

@@ -95,6 +95,54 @@ bool CDirectoryCache::GetDirectory(const CURL& url, CFileItemList& items, bool r
   return false;
 }
 
+void CDirectoryCache::BeginWrite(const CURL& url, PendingWrite& write)
+{
+  write.m_ready = false;
+  write.m_directory.reset();
+  write.m_key = getKey(url);
+  std::unique_lock lock(m_cs);
+  write.m_owner = this;
+  write.m_revision = m_revision;
+}
+
+void CDirectoryCache::PrepareWrite(PendingWrite& write,
+                                   const CFileItemList& items,
+                                   CacheType cacheType)
+{
+  // Copy before filtering or rewriting paths, just like SetDirectory, but
+  // without holding shared cache authority while preparing the private result.
+  write.m_directory.reset();
+  if (cacheType != CacheType::NEVER)
+  {
+    write.m_directory = std::make_unique<CDir>(cacheType);
+    write.m_directory->m_Items->Copy(items);
+  }
+  write.m_ready = write.m_owner == this;
+}
+
+bool CDirectoryCache::PublishWrite(PendingWrite& write)
+{
+  if (!write.m_ready || write.m_owner != this)
+    return false;
+
+  write.m_ready = false;
+  write.m_owner = nullptr;
+  auto directory = std::move(write.m_directory);
+  std::unique_lock lock(m_cs);
+  if (write.m_revision != m_revision)
+    return false;
+
+  ++m_revision;
+  m_cache.erase(write.m_key);
+  if (directory)
+  {
+    CheckIfFull();
+    directory->SetLastAccess(m_accessCounter);
+    m_cache.emplace(write.m_key, std::move(*directory));
+  }
+  return true;
+}
+
 void CDirectoryCache::SetDirectory(const CURL& url, const CFileItemList& items, CacheType cacheType)
 {
   if (cacheType == CacheType::NEVER)
@@ -113,6 +161,7 @@ void CDirectoryCache::SetDirectory(const CURL& url, const CFileItemList& items, 
   // this is the best solution for now.
   std::unique_lock lock(m_cs);
 
+  ++m_revision;
   const std::string storedPath = getKey(url);
   m_cache.erase(storedPath);
 
@@ -126,6 +175,8 @@ void CDirectoryCache::SetDirectory(const CURL& url, const CFileItemList& items, 
 
 void CDirectoryCache::ClearFile(const CURL& url)
 {
+  std::unique_lock lock(m_cs);
+  ++m_revision;
   const std::string dirPath = getDirKey(url);
   m_cache.erase(dirPath);
 }
@@ -133,6 +184,7 @@ void CDirectoryCache::ClearFile(const CURL& url)
 void CDirectoryCache::ClearDirectory(const CURL& url)
 {
   std::unique_lock lock(m_cs);
+  ++m_revision;
 
   const std::string storedPath = getKey(url);
   m_cache.erase(storedPath);
@@ -141,6 +193,7 @@ void CDirectoryCache::ClearDirectory(const CURL& url)
 void CDirectoryCache::ClearSubPaths(const CURL& url)
 {
   std::unique_lock lock(m_cs);
+  ++m_revision;
 
   const std::string storedPath = getKey(url);
   std::erase_if(m_cache, [&storedPath](const auto& i)
@@ -150,6 +203,7 @@ void CDirectoryCache::ClearSubPaths(const CURL& url)
 void CDirectoryCache::AddFile(const CURL& url)
 {
   std::unique_lock lock(m_cs);
+  ++m_revision;
 
   const std::string dirPath = getDirKey(url);
 
@@ -191,6 +245,7 @@ void CDirectoryCache::Clear()
 {
   // this routine clears everything
   std::unique_lock lock(m_cs);
+  ++m_revision;
   m_cache.clear();
 }
 
@@ -206,6 +261,8 @@ void CDirectoryCache::InitCache(const std::set<std::string>& dirs)
 
 void CDirectoryCache::ClearCache(std::set<std::string>& dirs)
 {
+  std::unique_lock lock(m_cs);
+  ++m_revision;
   std::erase_if(m_cache, [&dirs](const auto& i) { return dirs.contains(i.first); });
 }
 

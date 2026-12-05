@@ -78,7 +78,8 @@ private:
 bool AsyncRecordingAction::Execute(const CFileItem& item)
 {
   m_item = std::make_shared<CFileItem>(item);
-  CGUIDialogBusy::Wait(this, 100, false);
+  CGUIDialogBusy::Wait(this, 100, false,
+                       CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS);
   return m_bSuccess;
 }
 

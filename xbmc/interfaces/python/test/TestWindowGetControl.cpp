@@ -13,6 +13,7 @@
 #include "guilib/GUIButtonControl.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIDialog.h"
+#include "dialogs/GUIDialogSlider.h"
 #include "guilib/GUILabel.h"
 #include "guilib/GUIListContainer.h"
 #include "guilib/listproviders/DirectoryProvider.h"
@@ -64,8 +65,28 @@ public:
   void UnregisterPlayerCallback(IPlayerCallback*) override {}
   void RegisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
   void UnregisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
-  bool WaitForEvent(CEvent&, unsigned int) override { return false; }
+  bool WaitForEvent(CEvent&, unsigned int) override
+  {
+    ++waits;
+    return waitResult;
+  }
+  void MakePendingCalls() override
+  {
+    if (onPending)
+      onPending();
+  }
 
+  bool WaitForModal(CEvent& action,
+                    CEvent& shutdown,
+                    const std::function<bool()>& active) override
+  {
+    return onModal ? onModal(action, shutdown, active) : false;
+  }
+
+  std::function<bool(CEvent&, CEvent&, const std::function<bool()>&)> onModal;
+  std::function<void()> onPending;
+  unsigned int waits{0};
+  bool waitResult{false};
   std::function<void()> onOpen;
   unsigned int opens{0};
   unsigned int closes{0};
@@ -1248,10 +1269,9 @@ TEST_F(TestWindowGetControl, WindowConditionPreservesClosingDialogAndRefresh)
   info.ResetCache();
   EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
   dialog->SetClosing(true);
-  // Preserve the same refresh semantics as the registered evaluator, including
-  // the original topmost-dialog context while a closing dialog remains visible.
-  EXPECT_EQ(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"),
-            info.EvaluateBool("System.HasActiveModalDialog", id));
+  // The direct observation follows the producer, even within a skin refresh epoch.
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_TRUE(manager.IsWindowVisible(id));
   info.ResetCache();
   EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
   dialog->SetClosing(false);
@@ -1304,6 +1324,17 @@ TEST_F(TestWindowGetControl, WindowConditionPreservesExternalProviderPrecedence)
 TEST_F(TestWindowGetControl, ContendedWindowConditionRetainsLanguageBoundary)
 {
   auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  class ExternalDialog : public CGUIWindow
+  {
+  public:
+    ExternalDialog() : CGUIWindow(WINDOW_ID + 56, "") {}
+    bool IsDialog() const override { return true; }
+    bool IsModalDialog() const override { return true; }
+  };
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new ExternalDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
   XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
   XBMCAddon::SetLanguageHookGuard language(hook.get());
   for (const bool frameContention : {false, true})
@@ -1335,19 +1366,182 @@ TEST_F(TestWindowGetControl, ContendedWindowConditionRetainsLanguageBoundary)
       release.set_value();
       signalled = true;
     };
-    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
     hook->onOpen = {};
     if (!signalled)
       release.set_value();
     holder.join();
     EXPECT_EQ(hook->opens, 1u);
     EXPECT_EQ(hook->closes, 1u);
-    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
     EXPECT_EQ(hook->opens, 1u);
     EXPECT_EQ(hook->closes, 1u);
   }
+  manager.RemoveDialog(WINDOW_ID + 56);
+  manager.Remove(WINDOW_ID + 56);
 }
 
+
+TEST_F(TestWindowGetControl, PublishedWindowConditionsDoNotAcquireOwnerGuards)
+{
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new CGUIDialog(WINDOW_DIALOG_OK, "");
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (const bool frameContention : {false, true})
+  {
+    std::promise<void> ready;
+    std::promise<void> release;
+    auto released = release.get_future();
+    bool watchdogExpired = false;
+    std::thread holder([&]
+    {
+      if (frameContention)
+      {
+        g_application.LockFrameMoveGuard(true);
+        ready.set_value();
+        watchdogExpired = released.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
+        g_application.UnlockFrameMoveGuard();
+      }
+      else
+      {
+        std::unique_lock lock(gfx);
+        ready.set_value();
+        watchdogExpired = released.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
+      }
+    });
+    ready.get_future().wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      if (!signalled)
+        release.set_value();
+      signalled = true;
+    };
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_FALSE(watchdogExpired);
+    EXPECT_EQ(hook->opens, 0u);
+    EXPECT_EQ(hook->closes, 0u);
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    EXPECT_EQ(hook->opens, 0u);
+    EXPECT_EQ(hook->closes, 0u);
+  }
+  manager.RemoveDialog(WINDOW_DIALOG_OK);
+  manager.Remove(WINDOW_DIALOG_OK);
+}
+
+
+TEST_F(TestWindowGetControl, PublishedWindowVisibilityPreservesClosingAndReplacement)
+{
+  class ClosingDialog : public CGUIDialog
+  {
+  public:
+    ClosingDialog() : CGUIDialog(WINDOW_DIALOG_OK, "") {}
+    using CGUIWindow::SetWindowClosing;
+  };
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new ClosingDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  manager.RegisterDialog(dialog);
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  dialog->SetWindowClosing(true);
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.Remove(WINDOW_DIALOG_OK);
+  auto* replacement = new ClosingDialog;
+  ASSERT_TRUE(manager.Add(replacement));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  manager.RegisterDialog(replacement);
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.RemoveDialog(WINDOW_DIALOG_OK);
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  manager.Remove(WINDOW_DIALOG_OK);
+}
+
+TEST_F(TestWindowGetControl, PublishedModalStateTracksModalityAndAnimationEnablement)
+{
+  class Slider : public CGUIDialogSlider
+  {
+  public:
+    using CGUIWindow::SetWindowClosing;
+    using CGUIWindow::SetWindowAnimationsEnabled;
+  };
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new Slider;
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  const auto check = [&](bool expected)
+  {
+    EXPECT_EQ(manager.HasModalDialog(true), expected);
+    EXPECT_EQ(manager.ObserveActiveModalDialog(), std::optional<bool>{expected});
+    EXPECT_EQ(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"), expected);
+  };
+  check(true);
+  dialog->SetWindowClosing(true);
+  check(false);
+  dialog->SetWindowAnimationsEnabled(false);
+  check(true);
+  dialog->SetModalityType(DialogModalityType::MODELESS);
+  check(false);
+  dialog->SetModalityType(DialogModalityType::MODAL);
+  check(true);
+  dialog->SetWindowAnimationsEnabled(true);
+  check(false);
+  dialog->SetWindowClosing(false);
+  check(true);
+  manager.RemoveDialog(WINDOW_DIALOG_SLIDER);
+  check(false);
+  manager.Remove(WINDOW_DIALOG_SLIDER);
+}
+
+TEST_F(TestWindowGetControl, PublishedModalStateDeclinesUnqualifiedDialog)
+{
+  class ExternalDialog : public CGUIWindow
+  {
+  public:
+    ExternalDialog() : CGUIWindow(WINDOW_ID + 55, "") {}
+    bool IsDialog() const override { return true; }
+    bool IsModalDialog() const override { return true; }
+  };
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto* dialog = new ExternalDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  EXPECT_FALSE(manager.ObserveActiveModalDialog().has_value());
+  EXPECT_FALSE(CServiceBroker::TryObserveGUIWindowCondition(
+      "System.HasActiveModalDialog").has_value());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.RemoveDialog(WINDOW_ID + 55);
+  manager.Remove(WINDOW_ID + 55);
+  EXPECT_EQ(manager.ObserveActiveModalDialog(), std::optional<bool>{false});
+}
+
+TEST_F(TestWindowGetControl, PublishedWindowConditionRevokedOnGUIUnregistration)
+{
+  auto* gui = CServiceBroker::GetGUI();
+  ASSERT_TRUE(gui);
+  EXPECT_EQ(CServiceBroker::TryObserveGUIWindowCondition("System.HasActiveModalDialog"),
+            std::optional<bool>{false});
+  CServiceBroker::UnregisterGUI();
+  EXPECT_FALSE(CServiceBroker::TryObserveGUIWindowCondition(
+      "Window.IsVisible(okdialog)").has_value());
+  CServiceBroker::RegisterGUI(gui);
+  EXPECT_EQ(CServiceBroker::TryObserveGUIWindowCondition("Window.IsVisible(okdialog)"),
+            std::optional<bool>{false});
+}
 
 TEST_F(TestWindowGetControl, UncontendedContainerConditionAvoidsLanguageTransitions)
 {
@@ -1564,4 +1758,177 @@ TEST_F(TestWindowGetControl, ContainerProviderObservationPreservesStaticAndCompo
   // remains idle; the composite must report the pending directory update.
   auto cloned = mixed.Clone();
   EXPECT_EQ(cloned->TryIsUpdating(), std::optional<bool>{true});
+}
+
+namespace
+{
+using XBMCAddon::xbmcgui::ModalWindowLifetime;
+
+// Exercise the production modal loop without opening a native window or
+// sending synchronous GUI messages from the headless fixture.
+class ModalLoopProbe : public XBMCAddon::xbmcgui::Window
+{
+public:
+  ModalLoopProbe() : Window(WINDOW_ID) { existingWindow = false; }
+  ~ModalLoopProbe() override { existingWindow = true; }
+  void show() override { ++shows; }
+  void close() override
+  {
+    ++closes;
+    m_modalLifetime.Close();
+  }
+  unsigned int shows{0};
+  unsigned int closes{0};
+};
+} // namespace
+
+TEST_F(TestWindowGetControl, ModalLifetimeCloseBeforeWaitIsLatched)
+{
+  ModalWindowLifetime lifetime;
+  ModalWindowLifetime::Session session(lifetime);
+  ASSERT_TRUE(static_cast<bool>(session));
+  ASSERT_TRUE(lifetime.IsActive());
+  lifetime.Close();
+  EXPECT_FALSE(lifetime.IsActive());
+  EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  EXPECT_FALSE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeActionNotificationRearmsWithoutManualReset)
+{
+  ModalWindowLifetime lifetime;
+  ModalWindowLifetime::Session session(lifetime);
+  ASSERT_TRUE(static_cast<bool>(session));
+  lifetime.Notify();
+  EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  // A second publication after consuming the first notification must survive.
+  lifetime.Notify();
+  EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  EXPECT_FALSE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  EXPECT_TRUE(lifetime.IsActive());
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeExternalCloseWakesBlockedWait)
+{
+  ModalWindowLifetime lifetime;
+  ModalWindowLifetime::Session session(lifetime);
+  ASSERT_TRUE(static_cast<bool>(session));
+  auto result = std::async(std::launch::async, [&]
+  {
+    return lifetime.GetEvent().Wait(std::chrono::seconds(2));
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (lifetime.GetEvent().getNumWaits() == 0 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  EXPECT_GT(lifetime.GetEvent().getNumWaits(), 0);
+  lifetime.Close();
+  EXPECT_TRUE(result.get());
+  EXPECT_FALSE(lifetime.IsActive());
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeCannotReopenUntilPriorSessionUnwinds)
+{
+  ModalWindowLifetime lifetime;
+  {
+    ModalWindowLifetime::Session session(lifetime);
+    ASSERT_TRUE(static_cast<bool>(session));
+    ModalWindowLifetime::Session nested(lifetime);
+    EXPECT_FALSE(static_cast<bool>(nested));
+    lifetime.Close();
+    ModalWindowLifetime::Session closing(lifetime);
+    EXPECT_FALSE(static_cast<bool>(closing));
+    EXPECT_FALSE(lifetime.IsActive());
+  }
+  lifetime.Notify();
+  ModalWindowLifetime::Session next(lifetime);
+  EXPECT_TRUE(static_cast<bool>(next));
+  EXPECT_TRUE(lifetime.IsActive());
+  EXPECT_FALSE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeRetirementRevokesAndPreventsReadmission)
+{
+  ModalWindowLifetime lifetime;
+  {
+    ModalWindowLifetime::Session session(lifetime);
+    ASSERT_TRUE(static_cast<bool>(session));
+    lifetime.Retire();
+    EXPECT_FALSE(lifetime.IsActive());
+    EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  }
+  ModalWindowLifetime::Session rejected(lifetime);
+  EXPECT_FALSE(static_cast<bool>(rejected));
+  EXPECT_FALSE(lifetime.IsActive());
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeCallbackCloseSkipsAnotherLanguageWait)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  hook->waitResult = true;
+  unsigned int callbacks = 0;
+  hook->onPending = [&]
+  {
+    ++callbacks;
+    window.close();
+  };
+  window.doModal();
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onPending = {};
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeNestedModalCallCannotStealOwner)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  hook->waitResult = true;
+  unsigned int callbacks = 0;
+  hook->onPending = [&]
+  {
+    if (++callbacks == 1)
+      window.doModal();
+    window.close();
+  };
+  window.doModal();
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onPending = {};
+}
+
+TEST_F(TestWindowGetControl, ModalEventWindowUsesSupportedHookWithoutPolling)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  unsigned int handled = 0;
+  hook->onModal = [&](CEvent&, CEvent&, const std::function<bool()>& active) {
+    ++handled;
+    EXPECT_TRUE(active());
+    window.close();
+    EXPECT_FALSE(active());
+    return true;
+  };
+  window.doModal();
+  EXPECT_EQ(handled, 1u);
+  EXPECT_EQ(window.closes, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onModal = {};
+}
+
+TEST_F(TestWindowGetControl, ModalEventWindowClosesOnTerminalNotification)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  hook->onModal = [](CEvent&, CEvent&, const std::function<bool()>& active) {
+    EXPECT_TRUE(active());
+    return true;
+  };
+  window.doModal();
+  EXPECT_EQ(window.closes, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onModal = {};
 }

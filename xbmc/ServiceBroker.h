@@ -12,6 +12,8 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string_view>
 
 namespace ADDON
 {
@@ -199,6 +201,7 @@ public:
   static const CGUIComponent* GetGUIConst();
   static void RegisterGUI(CGUIComponent* gui);
   static void UnregisterGUI();
+  static std::optional<bool> TryObserveGUIWindowCondition(std::string_view expression);
 
   static CResourcesComponent& GetResourcesComponent();
   static void RegisterResourcesComponent(std::unique_ptr<CResourcesComponent> resources);
@@ -279,6 +282,7 @@ private:
   std::unique_ptr<CLog> m_logging;
   std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_pAnnouncementManager;
   CGUIComponent* m_pGUI = nullptr;
+  mutable std::mutex m_guiConditionObservationMutex;
   std::unique_ptr<CResourcesComponent> m_pResourcesComponent;
   CWinSystemBase* m_pWinSystem = nullptr;
   mutable std::mutex m_graphicsSessionAuthorityMutex;

@@ -11,6 +11,7 @@
 #include "threads/CriticalSection.h"
 
 #include <atomic>
+#include <functional>
 #include <map>
 #include <string>
 #include <string_view>
@@ -93,7 +94,9 @@ private:
   };
   void UpdateStatus(const std::string& basename, DBStatus status);
   void UpdateDetails(const std::string& basename, const std::string& type, const std::string& name);
-  bool UpdateDatabase(CDatabase& db, DatabaseSettings* settings = nullptr);
+  bool UpdateDatabase(CDatabase& db,
+                      DatabaseSettings* settings = nullptr,
+                      const std::function<bool()>& prepareSchema = {});
   bool Update(CDatabase &db, const DatabaseSettings &settings);
   bool UpdateVersion(CDatabase &db, const std::string &dbName);
   bool InitializeInternal();

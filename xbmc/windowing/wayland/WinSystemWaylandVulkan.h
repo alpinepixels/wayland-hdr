@@ -502,6 +502,7 @@ private:
   bool CanUseSteadyStateGuiRuntime(const char** blocker = nullptr);
   bool IsOrdinaryGuiPresentationSettled(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime);
+  void TraceGuiOwnershipSnapshot(const char* path, const char* admission);
   bool TryBeginRetainedGuiCompositeForMode(bool videoExpected);
 
   enum class PqFrameReadiness
@@ -897,6 +898,10 @@ private:
   //! Owner thread: deadline from the latest latch-window clock observation.
   std::chrono::steady_clock::time_point m_latchWindowReleaseDeadline{};
   std::deque<CWinSystemWayland::NativePresentationFeedback> m_pendingNativePresentationFeedback;
+  // Latest arrival/dequeue identities only; not presentation or retirement authority.
+  std::atomic<uint64_t> m_diagnosticLastFeedback{0};
+  std::atomic<uint64_t> m_diagnosticLastPresentedFeedback{0};
+  std::atomic<uint64_t> m_diagnosticLastDequeuedFeedback{0};
   // Owner-thread-only evidence; not a second output or presentation owner.
   // The owner writes on its presentation thread; Media Info may read on another.
   mutable std::mutex m_pqRpuObservationMutex;

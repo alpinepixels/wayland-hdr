@@ -13,6 +13,7 @@
 #include "threads/Event.h"
 
 #include <chrono>
+#include <functional>
 #include <optional>
 
 /**
@@ -72,6 +73,17 @@ namespace XBMCAddon
     {
       return std::nullopt;
     }
+
+    // A supported hook owns the complete modal wait, including callback
+    // dispatch with the language lock held. False leaves the legacy path in
+    // control (e.g. an interpreter not managed by Kodi).
+    virtual bool WaitForModal(CEvent&, CEvent&, const std::function<bool()>&)
+    {
+      return false;
+    }
+
+    // Application shutdown is a latched notification, not an action pulse.
+    static CEvent& ModalShutdownEvent();
 
     /**
      * For scripting languages that need a global callback handler, this

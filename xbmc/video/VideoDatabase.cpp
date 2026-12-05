@@ -53,10 +53,12 @@
 #include "utils/FileUtils.h"
 #include "utils/GroupUtils.h"
 #include "utils/LabelFormatter.h"
+#include "utils/SaveFileStateJob.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/Variant.h"
 #include "utils/XMLUtils.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/log.h"
 #include "video/VideoDatabaseColumns.h"
 #include "video/VideoDatabaseDDL.h"
@@ -155,15 +157,12 @@ CVideoDatabase::~CVideoDatabase() = default;
 //********************************************************************************************************************************
 bool CVideoDatabase::Open()
 {
-  if (!CDatabase::Open(
-          CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_databaseVideo))
-    return false;
-
-  if (EnsureDownstreamVideoSettingsSchema())
-    return true;
-
-  Close();
-  return false;
+  const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
+      KODI::UTILS::CAUSAL::DatabaseOperation::VIDEO_OPEN);
+  // The database manager prepares the downstream schema before publishing readiness.
+  // Opening a connection (including a nested open) must not acquire writer authority.
+  return CDatabase::Open(
+      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_databaseVideo);
 }
 
 bool CVideoDatabase::EnsureDownstreamVideoSettingsSchema()
@@ -184,9 +183,12 @@ bool CVideoDatabase::EnsureDownstreamVideoSettingsSchema()
         "peakDetection INTEGER NOT NULL DEFAULT 1, deband INTEGER NOT NULL DEFAULT 0)",
         DOWNSTREAM_VIDEO_SETTINGS_TABLE));
 
-    const int schemaVersion{GetSingleValueInt(
-        PrepareSQL("SELECT schemaVersion FROM %s WHERE component='%s'",
-                   DOWNSTREAM_SCHEMA_TABLE.data(), DOWNSTREAM_SCHEMA_COMPONENT.data()))};
+    if (!m_pDS->query(PrepareSQL("SELECT schemaVersion FROM %s WHERE component='%s'",
+                                DOWNSTREAM_SCHEMA_TABLE.data(),
+                                DOWNSTREAM_SCHEMA_COMPONENT.data())))
+      return false;
+    const int schemaVersion{m_pDS->num_rows() > 0 ? m_pDS->fv(0).get_asInt() : 0};
+    m_pDS->close();
     if (schemaVersion > DOWNSTREAM_VIDEO_SETTINGS_SCHEMA_VERSION)
     {
       CLog::LogF(LOGERROR,
@@ -196,6 +198,8 @@ bool CVideoDatabase::EnsureDownstreamVideoSettingsSchema()
     }
 
     BeginTransaction();
+    if (!InTransaction())
+      return false;
     if (schemaVersion < 1)
     {
       // Builds preceding the official MyVideos147 migration used the same version number for an
@@ -682,11 +686,81 @@ bool CVideoDatabase::GetSourcePath(const std::string &path, std::string &sourceP
   return false;
 }
 
+int CVideoDatabase::FindExactFileForInsertion(const std::string& path, const std::string& filename)
+{
+  const int pathId{GetArchiveOrAliasPathId(path)};
+  if (pathId < 0)
+    return -1;
+  m_pDS->query(PrepareSQL("SELECT idFile FROM files WHERE strFileName = '%s' AND idPath=%i",
+                          filename.c_str(), pathId));
+  const int fileId = m_pDS->eof() ? -1 : m_pDS->fv("idFile").get_asInt();
+  m_pDS->close();
+  return fileId;
+}
+
+std::optional<CVideoDatabase::PreparedPlaybackFile> CVideoDatabase::PreparePlaybackFile(
+    const std::string& path, const CDateTime& date)
+{
+  if (!m_pDB || !m_pDS || InTransaction())
+    return std::nullopt;
+  try
+  {
+    PreparedPlaybackFile prepared;
+    prepared.m_path = path;
+    std::string directory;
+    std::string filename;
+    SplitPath(path, directory, filename);
+    if (FindExactFileForInsertion(directory, filename) < 0)
+      prepared.m_date = GetDateAdded(path, date);
+    return prepared;
+  }
+  catch (...)
+  {
+    CLog::LogF(LOGERROR, "Unable to prepare playback file metadata");
+    return std::nullopt;
+  }
+}
+
+std::optional<CVideoDatabase::PreparedPlaybackFile> CVideoDatabase::PreparePlayCountFile(
+    const CFileItem& item)
+{
+  // Match SetPlayCount/AddFile selection without altering the item or its
+  // properties, which can participate in dynamic-path selection.
+  const auto prepare = [this](const CFileItem& file) -> std::optional<PreparedPlaybackFile>
+  {
+    if (CUtil::UseDynPathForAddOrUpdate(file))
+      return PreparePlaybackFile(file.GetDynPath());
+    if (IsVideoDb(file) && file.HasVideoInfoTag())
+    {
+      const auto tag = file.GetVideoInfoTag();
+      if (tag->m_iFileId != -1)
+      {
+        if (!m_pDB || !m_pDS || InTransaction())
+          return std::nullopt;
+        PreparedPlaybackFile prepared;
+        prepared.m_fileId = tag->m_iFileId;
+        return prepared;
+      }
+      return PreparePlaybackFile(tag->GetPath(), tag->m_dateAdded);
+    }
+    return PreparePlaybackFile(file.GetPath());
+  };
+  if (item.HasProperty("original_listitem_url") &&
+      URIUtils::IsPlugin(item.GetProperty("original_listitem_url").asString()))
+  {
+    CFileItem original(item);
+    original.SetPath(item.GetProperty("original_listitem_url").asString());
+    return prepare(original);
+  }
+  return prepare(item);
+}
+
 int CVideoDatabase::AddFile(const std::string& strFileNameAndPath,
                             const std::string& parentPath /* = "" */,
                             const CDateTime& dateAdded /* = CDateTime() */,
                             int playCount /* = 0 */,
-                            const CDateTime& lastPlayed /* = CDateTime() */)
+                            const CDateTime& lastPlayed /* = CDateTime() */,
+                            const PreparedPlaybackFile* prepared)
 {
   return AddOrUpdateFile(strFileNameAndPath, parentPath,
                          FileRecord{
@@ -694,7 +768,7 @@ int CVideoDatabase::AddFile(const std::string& strFileNameAndPath,
                              .m_lastPlayed = lastPlayed,
                              .m_dateAdded = dateAdded,
                          },
-                         FileExistsAction::ACTION_NONE);
+                         FileExistsAction::ACTION_NONE, prepared);
 }
 
 //********************************************************************************************************************************
@@ -702,7 +776,8 @@ int CVideoDatabase::AddFile(const std::string& strFileNameAndPath,
 int CVideoDatabase::AddOrUpdateFile(const std::string& fileAndPath,
                                     const std::string& parentPath,
                                     const FileRecord& fileInfo,
-                                    FileExistsAction existsAction)
+                                    FileExistsAction existsAction,
+                                    const PreparedPlaybackFile* prepared)
 {
   if (nullptr == m_pDB || nullptr == m_pDS)
     return -1;
@@ -710,12 +785,30 @@ int CVideoDatabase::AddOrUpdateFile(const std::string& fileAndPath,
   std::string sql;
   try
   {
-    const CDateTime finalDateAdded{GetDateAdded(fileAndPath, fileInfo.m_dateAdded)};
-
     std::string strFileName;
     std::string strPath;
     SplitPath(fileAndPath, strPath, strFileName);
 
+    // AddFile is an ensure-exists operation. Resolve the exact same path/filename
+    // identity as AddPath (including archive aliases), before preparing metadata.
+    // GetFileId is not equivalent here: it can also match a different disc stack.
+    // A known file does not need a filesystem or remote modification-date probe.
+    if (prepared && (prepared->m_path != fileAndPath ||
+                     existsAction != FileExistsAction::ACTION_NONE))
+      return -1;
+    if (existsAction == FileExistsAction::ACTION_NONE)
+    {
+      const int existingFile = FindExactFileForInsertion(strPath, strFileName);
+      if (existingFile >= 0)
+        return existingFile;
+    }
+
+    // A prepared playback operation must never fall back to filesystem I/O
+    // under write authority, including if its previously existing row vanished.
+    if (prepared && !prepared->m_date.IsValid())
+      return -1;
+    const CDateTime finalDateAdded = prepared ? prepared->m_date
+                                              : GetDateAdded(fileAndPath, fileInfo.m_dateAdded);
     const int idPath{AddPath(strPath, parentPath, finalDateAdded)};
     if (idPath < 0)
       return -1;
@@ -773,24 +866,26 @@ int CVideoDatabase::AddOrUpdateFile(const std::string& fileAndPath,
   return -1;
 }
 
-int CVideoDatabase::AddFile(const CFileItem& item)
+int CVideoDatabase::AddFile(const CFileItem& item, const PreparedPlaybackFile* prepared)
 {
   if (CUtil::UseDynPathForAddOrUpdate(item))
-    return AddFile(item.GetDynPath());
+    return AddFile(item.GetDynPath(), "", CDateTime(), 0, CDateTime(), prepared);
   if (IsVideoDb(item) && item.HasVideoInfoTag())
   {
     const auto videoInfoTag = item.GetVideoInfoTag();
     if (videoInfoTag->m_iFileId != -1)
-      return videoInfoTag->m_iFileId;
-    return AddFile(*videoInfoTag);
+      return !prepared || prepared->m_fileId == videoInfoTag->m_iFileId
+                 ? videoInfoTag->m_iFileId : -1;
+    return AddFile(*videoInfoTag, "", prepared);
   }
-  return AddFile(item.GetPath());
+  return AddFile(item.GetPath(), "", CDateTime(), 0, CDateTime(), prepared);
 }
 
-int CVideoDatabase::AddFile(const CVideoInfoTag& details, const std::string& parentPath /* = "" */)
+int CVideoDatabase::AddFile(const CVideoInfoTag& details, const std::string& parentPath,
+                            const PreparedPlaybackFile* prepared)
 {
   return AddFile(details.GetPath(), parentPath, details.m_dateAdded, details.GetPlayCount(),
-                 details.m_lastPlayed);
+                 details.m_lastPlayed, prepared);
 }
 
 void CVideoDatabase::UpdateFileDateAdded(CVideoInfoTag& details)
@@ -3409,10 +3504,11 @@ int CVideoDatabase::SetDetailsForMusicVideo(CVideoInfoTag& details,
 }
 
 bool CVideoDatabase::SetStreamDetailsForFile(const CStreamDetails& details,
-                                             const std::string& strFileNameAndPath)
+                                             const std::string& strFileNameAndPath,
+                                             const PreparedPlaybackFile* prepared)
 {
   // AddFile checks to make sure the file isn't already in the DB first
-  int idFile = AddFile(strFileNameAndPath);
+  int idFile = AddFile(strFileNameAndPath, "", CDateTime(), 0, CDateTime(), prepared);
   if (idFile < 0)
     return false;
   return SetStreamDetailsForFileId(details, idFile);
@@ -3666,6 +3762,9 @@ void CVideoDatabase::GetBookMarksForFile(const std::string& strFilenameAndPath, 
 
 bool CVideoDatabase::GetResumeBookMark(const std::string& strFilenameAndPath, CBookmark &bookmark)
 {
+  if (CSaveFileState::GetPendingResume(strFilenameAndPath, bookmark))
+    return bookmark.timeInSeconds > 0.0;
+
   VECBOOKMARKS bookmarks;
   GetBookMarksForFile(strFilenameAndPath, bookmarks, CBookmark::RESUME);
   if (!bookmarks.empty())
@@ -3957,11 +4056,12 @@ bool CVideoDatabase::GetEpisodeMap(int idShow,
 //********************************************************************************************************************************
 bool CVideoDatabase::AddBookMarkToFile(const std::string& strFilenameAndPath,
                                        const CBookmark& bookmark,
-                                       CBookmark::EType type /*= CBookmark::STANDARD*/)
+                                       CBookmark::EType type,
+                                       const PreparedPlaybackFile* prepared)
 {
   try
   {
-    int idFile = AddFile(strFilenameAndPath);
+    int idFile = AddFile(strFilenameAndPath, "", CDateTime(), 0, CDateTime(), prepared);
     if (idFile < 0)
       return false;
     if (nullptr == m_pDB)
@@ -5009,6 +5109,13 @@ bool CVideoDatabase::GetFileMetadataForPath(const std::string& strPath,
 
 bool CVideoDatabase::GetResumePoint(CVideoInfoTag& tag)
 {
+  CBookmark pendingResume;
+  if (CSaveFileState::GetPendingResume(tag.m_strFileNameAndPath, pendingResume))
+  {
+    tag.SetResumePoint(pendingResume);
+    return pendingResume.timeInSeconds > 0.0;
+  }
+
   if (tag.m_iFileId < 0)
     return false;
 
@@ -6798,7 +6905,8 @@ void CVideoDatabase::UpdateFanart(const CFileItem& item, VideoDbContentType type
   }
 }
 
-CDateTime CVideoDatabase::SetPlayCount(const CFileItem& item, int count, const CDateTime& date)
+CDateTime CVideoDatabase::SetPlayCount(const CFileItem& item, int count, const CDateTime& date,
+                                      const PreparedPlaybackFile* prepared)
 {
   int id{-1};
   if (item.HasProperty("original_listitem_url") &&
@@ -6806,10 +6914,10 @@ CDateTime CVideoDatabase::SetPlayCount(const CFileItem& item, int count, const C
   {
     CFileItem item2(item);
     item2.SetPath(item.GetProperty("original_listitem_url").asString());
-    id = AddFile(item2);
+    id = AddFile(item2, prepared);
   }
   else
-    id = AddFile(item);
+    id = AddFile(item, prepared);
   if (id < 0)
     return {};
 
@@ -6863,14 +6971,16 @@ CDateTime CVideoDatabase::SetPlayCount(const CFileItem& item, int count, const C
   return {};
 }
 
-CDateTime CVideoDatabase::IncrementPlayCount(const CFileItem& item)
+CDateTime CVideoDatabase::IncrementPlayCount(const CFileItem& item,
+                                            const PreparedPlaybackFile* prepared)
 {
-  return SetPlayCount(item, GetPlayCount(item) + 1);
+  return SetPlayCount(item, GetPlayCount(item) + 1, CDateTime(), prepared);
 }
 
-CDateTime CVideoDatabase::UpdateLastPlayed(const CFileItem& item)
+CDateTime CVideoDatabase::UpdateLastPlayed(const CFileItem& item,
+                                          const PreparedPlaybackFile* prepared)
 {
-  return SetPlayCount(item, GetPlayCount(item), CDateTime::GetCurrentDateTime());
+  return SetPlayCount(item, GetPlayCount(item), CDateTime::GetCurrentDateTime(), prepared);
 }
 
 void CVideoDatabase::UpdateMovieTitle(int idMovie,
@@ -12350,6 +12460,19 @@ void CVideoDatabase::InvalidatePathHash(const std::string& strPath)
   }
 }
 
+bool CVideoDatabase::CommitPlaybackStateTransaction()
+{
+  if (!InTransaction())
+    return false;
+
+  if (CDatabase::CommitTransaction())
+    return true;
+
+  if (InTransaction())
+    RollbackTransaction();
+  return false;
+}
+
 bool CVideoDatabase::CommitTransaction()
 {
   if (!CDatabase::CommitTransaction())
@@ -12901,6 +13024,8 @@ bool CVideoDatabase::SetVideoUserRating(int dbId, int rating, const MediaType& m
 CDateTime CVideoDatabase::GetDateAdded(const std::string& filename,
                                        CDateTime dateAdded /* = CDateTime() */)
 {
+  const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
+      KODI::UTILS::CAUSAL::DatabaseOperation::VIDEO_DATE_ADDED);
   if (!dateAdded.IsValid())
   {
     // suppress warnings if we have plugin source

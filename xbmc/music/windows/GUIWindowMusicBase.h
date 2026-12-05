@@ -77,7 +77,7 @@ protected:
 
   virtual void OnScan(int iItem, bool bPromptRescan = false);
 
-  bool CheckFilterAdvanced(CFileItemList &items) const override;
+  bool CheckFilterAdvanced(const CFileItemList& items, const std::string& filterPath) const override;
   bool CanContainFilter(const std::string &strDirectory) const override;
 
   bool OnSelect(int iItem) override;

@@ -485,6 +485,20 @@ void CApplicationStackHelper::SetStackFileIds(int fileId)
     stackMapItem->stackItem->GetVideoInfoTag()->m_iFileId = fileId;
 }
 
+void CApplicationStackHelper::SetStackFileIds(
+    const std::shared_ptr<const CFileItem>& stackItem, int fileId)
+{
+  if (!stackItem)
+    return;
+
+  std::unique_lock stackLock(m_critSection);
+  for (const auto& info : m_stackMap | std::views::values)
+  {
+    if (info->stackItem == stackItem)
+      info->stackItem->GetVideoInfoTag()->m_iFileId = fileId;
+  }
+}
+
 void CApplicationStackHelper::SetStackPartStreamDetails(const CFileItem& item)
 {
   std::unique_lock stackLock(m_critSection);

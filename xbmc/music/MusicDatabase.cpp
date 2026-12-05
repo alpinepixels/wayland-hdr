@@ -68,6 +68,7 @@
 #include "utils/log.h"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <inttypes.h>
 #include <map>
@@ -5484,7 +5485,7 @@ bool CMusicDatabase::GetCommonNav(const std::string& strBaseDir,
     if (iRowsFound <= 0)
     {
       m_pDS->close();
-      return false;
+      return iRowsFound == 0;
     }
 
     if (countOnly)
@@ -5641,6 +5642,7 @@ bool CMusicDatabase::GetArtistsByWhere(const std::string& strBaseDir,
     // Count done in full query fetch when unlimited
     if (countOnly || limitedInSQL)
     {
+      std::string countQuery;
       if (extended)
       {
         // Count distinct without group by
@@ -5649,11 +5651,21 @@ bool CMusicDatabase::GetArtistsByWhere(const std::string& strBaseDir,
         std::string strSQLWhere;
         if (!BuildSQL(strSQLWhere, countFilter, strSQLWhere))
           return false;
-        total = GetSingleValueInt(
-            "SELECT COUNT(DISTINCT artistview.idArtist) FROM artistview " + strSQLWhere, *m_pDS);
+        countQuery = "SELECT COUNT(DISTINCT artistview.idArtist) FROM artistview " + strSQLWhere;
       }
       else
-        total = GetSingleValueInt("SELECT COUNT(1) FROM artistview " + strSQLExtra, *m_pDS);
+        countQuery = "SELECT COUNT(1) FROM artistview " + strSQLExtra;
+
+      if (countOnly)
+      {
+        // The integer convenience API collapses query failure into a valid zero count.
+        const std::string value = GetSingleValue(countQuery, *m_pDS);
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), total);
+        if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || total < 0)
+          return false;
+      }
+      else
+        total = GetSingleValueInt(countQuery, *m_pDS);
     }
     if (countOnly)
     {
@@ -5868,6 +5880,7 @@ bool CMusicDatabase::GetAlbumsByWhere(const std::string& baseDir,
     // Count done in full query fetch when unlimited
     if (countOnly || limitedInSQL)
     {
+      std::string countQuery;
       if (extended)
       {
         // Count distinct without group by
@@ -5876,11 +5889,21 @@ bool CMusicDatabase::GetAlbumsByWhere(const std::string& baseDir,
         std::string strSQLWhere;
         if (!BuildSQL(strSQLWhere, countFilter, strSQLWhere))
           return false;
-        total = GetSingleValueInt(
-            "SELECT COUNT(DISTINCT albumview.idAlbum) FROM albumview " + strSQLWhere, *m_pDS);
+        countQuery = "SELECT COUNT(DISTINCT albumview.idAlbum) FROM albumview " + strSQLWhere;
       }
       else
-        total = GetSingleValueInt("SELECT COUNT(1) FROM albumview " + strSQLExtra, *m_pDS);
+        countQuery = "SELECT COUNT(1) FROM albumview " + strSQLExtra;
+
+      if (countOnly)
+      {
+        // The integer convenience API collapses query failure into a valid zero count.
+        const std::string value = GetSingleValue(countQuery, *m_pDS);
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), total);
+        if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || total < 0)
+          return false;
+      }
+      else
+        total = GetSingleValueInt(countQuery, *m_pDS);
     }
     if (countOnly)
     {

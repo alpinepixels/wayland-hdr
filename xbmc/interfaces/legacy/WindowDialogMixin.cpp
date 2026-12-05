@@ -30,8 +30,7 @@ namespace XBMCAddon
     void WindowDialogMixin::close()
     {
       XBMC_TRACE;
-      w->bModal = false;
-      w->PulseActionEvent();
+      w->m_modalLifetime.Close();
 
       CServiceBroker::GetAppMessenger()->SendMsg(TMSG_GUI_PYTHON_DIALOG, HACK_CUSTOM_ACTION_CLOSING,
                                                  0, static_cast<void*>(w->window->get()));

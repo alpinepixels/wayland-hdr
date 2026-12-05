@@ -18,6 +18,7 @@
 #include "cores/DataCacheCore.h"
 #include "filesystem/File.h"
 #include "games/tags/GameInfoTag.h"
+#include "guilib/GUIWindowManager.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoHelper.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
@@ -12167,7 +12168,35 @@ bool CGUIInfoManager::IsBoundedWindowCondition(std::string_view expression)
   // other provider expressions retain the original boundary.
   return StringUtils::EqualsNoCase(expression, "System.HasActiveModalDialog") ||
          StringUtils::EqualsNoCase(expression, "Window.IsVisible(fullscreenvideo)") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(okdialog)") ||
          IsLiteralContainerUpdating(expression);
+}
+
+bool CGUIInfoManager::IsPublishedWindowCondition(std::string_view expression)
+{
+  return StringUtils::EqualsNoCase(expression, "System.HasActiveModalDialog") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(okdialog)") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(fullscreenvideo)");
+}
+
+std::optional<bool> CGUIInfoManager::TryObservePublishedWindowCondition(
+    std::string_view expression, const CGUIWindowManager& windows) const
+{
+  const auto route = m_infoProviders.WindowConditionRouteToken();
+  if (!(route & 1) ||
+      KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate())
+    return std::nullopt;
+  std::optional<bool> value;
+  if (StringUtils::EqualsNoCase(expression, "System.HasActiveModalDialog"))
+    value = windows.ObserveActiveModalDialog();
+  else if (StringUtils::EqualsNoCase(expression, "Window.IsVisible(okdialog)"))
+    value = windows.ObserveWindowVisible(WINDOW_DIALOG_OK);
+  else if (StringUtils::EqualsNoCase(expression, "Window.IsVisible(fullscreenvideo)"))
+    value = windows.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO);
+  // A different provider prefix may have become authoritative during the read.
+  if (route != m_infoProviders.WindowConditionRouteToken())
+    return std::nullopt;
+  return value;
 }
 
 std::optional<bool> CGUIInfoManager::TryEvaluateWindowCondition(const std::string& expression,

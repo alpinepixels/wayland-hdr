@@ -84,6 +84,60 @@ namespace XBMCAddon
       }
     }
 
+    bool PythonLanguageHook::WaitForModal(CEvent& action,
+                                          CEvent& shutdown,
+                                          const std::function<bool()>& active)
+    {
+      auto* state = PyThreadState_Get();
+      const auto owner = GetIfExists(state->interp);
+      // External interpreters share the compatibility hook. They do not
+      // have Kodi's exact interpreter termination contract.
+      if (owner->m_interp != state->interp)
+        return false;
+
+      const auto live = [&] {
+        return active() && !shutdown.Signaled() &&
+               owner->IsCallbackAdmissionOpen() && !owner->m_modalTermination.Signaled();
+      };
+      if (!live())
+        return true;
+
+      // Dispatch already available callbacks before releasing the GIL.
+      MakePendingCalls();
+      if (!live())
+        return true;
+
+      // Keep registration across all dispatches: an undeliverable queued
+      // callback can cause one initial wake, never continuous re-registration.
+      RetardedAsyncCallbackHandler::CallbackWait wake(owner.get(), state);
+      XbmcThreads::CEventGroup events{
+          &action, &wake.GetEvent(), &shutdown, &owner->m_modalTermination};
+      while (live())
+      {
+        {
+          DelayedCallGuard guard(this);
+          events.wait();
+        }
+        if (live())
+          MakePendingCalls();
+      }
+      return true;
+    }
+
+    bool PythonLanguageHook::NotifyModalTermination(PyInterpreterState* interp)
+    {
+      AddonClass::Ref<PythonLanguageHook> owner;
+      {
+        std::unique_lock lock(hooksMutex);
+        const auto it = hooks.find(interp);
+        if (it == hooks.end())
+          return false;
+        owner = it->second;
+      }
+      owner->m_modalTermination.Set();
+      return true;
+    }
+
     void PythonLanguageHook::DelayedCallOpen()
     {
       XBMC_TRACE;
@@ -118,6 +172,7 @@ namespace XBMCAddon
       // detach every pending message belonging to this hook.
       // No registered-object lock is held during queue cleanup.
       m_callbackAdmissionOpen.store(false);
+      m_modalTermination.Set();
       RetardedAsyncCallbackHandler::ClearPendingCallsForOwner(this);
     }
 

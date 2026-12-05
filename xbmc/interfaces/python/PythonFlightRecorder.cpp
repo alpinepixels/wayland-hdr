@@ -562,7 +562,11 @@ void Mark(Event event, uint64_t a, uint64_t b, uint64_t size, uint64_t aux,
 #endif
     Detail(event, a, b, size, aux, label);
   using namespace KODI::UTILS;
-  if (FlightRecorderIsEnabled())
+  if (FlightRecorderIsEnabled() &&
+      (!FlightRecorderProfileIsEnabled(FlightRecorderProfile::APPLICATION_LATENCY) ||
+       FlightRecorderProfileAllows(FlightRecorderProfile::APPLICATION_LATENCY,
+                                   FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE,
+                                   static_cast<uint16_t>(event))))
     RecordFlightEvent(FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE, 0,
                       static_cast<uint16_t>(event), {owner, phase, a, b, size, aux});
 }

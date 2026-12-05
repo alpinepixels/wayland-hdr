@@ -65,11 +65,13 @@ public:
 protected:
   void OnScan(const std::string& strPath, bool scanAll = false);
   bool Update(const std::string &strDirectory, bool updateFilterPath = true) override;
-  bool GetDirectory(const std::string &strDirectory, CFileItemList &items) override;
+  bool FinalizeRetrievedDirectory(const std::string& strDirectory,
+                                  CFileItemList& items,
+                                  const std::string* parentItemPath = nullptr) override;
   void OnItemLoaded(CFileItem* pItem) override {};
   void GetGroupedItems(CFileItemList &items) override;
 
-  bool CheckFilterAdvanced(CFileItemList &items) const override;
+  bool CheckFilterAdvanced(const CFileItemList& items, const std::string& filterPath) const override;
   bool CanContainFilter(const std::string &strDirectory) const override;
 
   void GetContextButtons(int itemNumber, CContextButtons &buttons) override;
@@ -106,6 +108,7 @@ protected:
 
   void OnSearch();
   void OnSearchItemFound(const CFileItem* pSelItem);
+  void SelectPublishedSearchResult(const CFileItem& result) override;
   int GetScraperForItem(CFileItem* item,
                         ADDON::ScraperPtr& info,
                         KODI::VIDEO::SScanSettings& settings);

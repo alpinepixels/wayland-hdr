@@ -30,6 +30,94 @@ namespace XBMCAddon
     // file needs to include the Window class because of the template
     class InterceptorBase;
 
+#ifndef SWIG
+    // Exactly one doModal invocation owns the wait until it unwinds. Closing
+    // is distinct from releasing that ownership; a nested call must not
+    // reopen a closing session. Notifications are consumed by the waiter,
+    // never explicitly reset after a wait.
+    class ModalWindowLifetime
+    {
+    public:
+      class Session
+      {
+      public:
+        explicit Session(ModalWindowLifetime& lifetime) : m_lifetime(lifetime)
+        {
+          std::unique_lock lock(m_lifetime.m_mutex);
+          if (!m_lifetime.m_owned && !m_lifetime.m_retired)
+          {
+            m_lifetime.m_event.Reset();
+            m_lifetime.m_owned = true;
+            m_lifetime.m_active = true;
+            m_admitted = true;
+          }
+        }
+
+        ~Session()
+        {
+          if (m_admitted)
+          {
+            std::unique_lock lock(m_lifetime.m_mutex);
+            m_lifetime.m_active = false;
+            m_lifetime.m_owned = false;
+          }
+        }
+
+        Session(const Session&) = delete;
+        Session& operator=(const Session&) = delete;
+        explicit operator bool() const { return m_admitted; }
+
+      private:
+        ModalWindowLifetime& m_lifetime;
+        bool m_admitted{false};
+      };
+
+      bool IsActive() const
+      {
+        std::unique_lock lock(m_mutex);
+        return m_active;
+      }
+
+      void Notify()
+      {
+        std::unique_lock lock(m_mutex);
+        if (m_active)
+          m_event.Set();
+      }
+
+      void Close()
+      {
+        std::unique_lock lock(m_mutex);
+        CloseLocked();
+      }
+
+      void Retire()
+      {
+        std::unique_lock lock(m_mutex);
+        m_retired = true;
+        CloseLocked();
+      }
+
+      CEvent& GetEvent() { return m_event; }
+
+    private:
+      void CloseLocked()
+      {
+        if (m_active)
+        {
+          m_active = false;
+          m_event.Set();
+        }
+      }
+
+      mutable std::mutex m_mutex;
+      bool m_owned{false};
+      bool m_active{false};
+      bool m_retired{false};
+      CEvent m_event; // auto-reset, one admitted waiter
+    };
+#endif
+
     //
     /// \defgroup python_xbmcgui_action Action
     /// \ingroup python_xbmcgui
@@ -217,8 +305,7 @@ namespace XBMCAddon
       std::vector<AddonClass::Ref<Control> > vecControls;
       int iOldWindowId = 0;
       int iCurrentControlId = 3000;
-      bool bModal = false;
-      CEvent m_actionEvent;
+      ModalWindowLifetime m_modalLifetime;
 
       bool canPulse = false;
 
@@ -305,6 +392,7 @@ namespace XBMCAddon
       inline void interceptorClear()
       {
         std::unique_lock lock(*this);
+        m_modalLifetime.Retire();
         window = NULL;
       }
 #endif

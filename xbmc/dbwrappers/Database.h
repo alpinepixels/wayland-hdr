@@ -132,6 +132,16 @@ public:
                              const std::string& strOrderBy = std::string()) const;
   std::string GetSingleValue(const std::string& query) const;
 
+  /*! Acquire both integer bounds from one aggregate query. SQL expressions and the
+   *  suffix must be trusted, prepared database query components. A successful empty
+   *  range returns zero for both bounds; failure leaves both outputs unchanged.
+   */
+  bool GetIntegerRange(const std::string& table,
+                       const std::string& field,
+                       const std::string& suffix,
+                       int& minimum,
+                       int& maximum) const;
+
   /*! \brief Get a single value from a query on a dataset.
    \param query the query in question.
    \param ds the dataset to use for the query.

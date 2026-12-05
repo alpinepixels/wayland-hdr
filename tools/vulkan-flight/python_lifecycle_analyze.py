@@ -30,7 +30,7 @@ PAIRS = dict(zip('RuntimeBegin RuntimeFinalizeBegin ExecuteBegin InterpreterBegi
                  'RuntimeReady RuntimeFinalizeEnd ExecuteEnd InterpreterReady RetireEnd GilAcquired ThreadJoinEnd GCAfter InterpreterEndEnd ModuleInitEnd StopActionEnd StopAdmissionSettled PreambleEnd'.split()))
 END = {v:k for k,v in PAIRS.items()}
 PHASES = 'unknown runtime-init runtime-finalize execute interpreter-create script stop retire gc clear-modules interpreter-end thread-join'.split()
-REASONS = ['eligible', 'stopping', 'reuse-disabled', 'missing-invoker', 'invoker-ineligible', 'different-script']
+REASONS = ['eligible', 'stopping', 'reuse-disabled', 'missing-invoker', 'invoker-ineligible', 'different-script', 'execution-in-progress']
 
 def analyze(path, out, trim=False):
     out.mkdir(parents=True, exist_ok=True)

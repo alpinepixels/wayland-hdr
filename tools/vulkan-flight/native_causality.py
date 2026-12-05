@@ -19,6 +19,9 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
     gui_feedback = defaultdict(list)
     reasons, used = Counter(), Counter()
     gui_information, gui_maintenance, expression_chunks = [], [], {}
+    application_latency_conditions = {}
+    playback_persistence = {}
+    database_operations = []
 
     def owner(i):
         return owners.setdefault(i, {"iteration": i, "progress": [], "operations": [],
@@ -144,6 +147,39 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
             owner(i)["native_wait_base_is_final_bound"] = bool(e["result"] & 0x8000) if code else None
             owner(i)["deadline_operands_ns"] = dict(zip(("selection", "release", "maintenance",
                 "gui", "display_poll", "gui_refresh", "animation"), f[3:10]))
+        elif r == 107 and op == 12:
+            application_latency_conditions[f[0]] = {
+                "identity": f[0], "iteration": f[1], "fallback_reason": f[2],
+                "expression_length": f[3], "start_ns": f[4], "end_ns": f[5],
+                "cpu_ns": f[6], "result": bool(f[7]), "chunks": {}, "invalid": False}
+        elif r == 109 and op == 12:
+            row = application_latency_conditions.setdefault(
+                f[1], {"identity": f[1], "iteration": f[0], "context": f[2],
+                       "expression_length": f[3], "chunks": {}, "invalid": False})
+            offset, length = f[4], min(f[3], 256)
+            payload = b"".join(v.to_bytes(8, "little") for v in f[5:11])[:min(48, length-offset)]
+            if (row.get("iteration") != f[0] or row.get("expression_length") != f[3] or
+                    not length or offset >= length or offset % 48 or offset in row["chunks"]):
+                row["invalid"] = True
+            else:
+                row["chunks"][offset] = payload
+                row["truncated"] = bool(f[11])
+        elif r == 114 and op == 12:
+            database_operations.append({"operation": f[0], "thread": thread, "sequence": seq,
+                                        "start_ns": f[1], "end_ns": f[2],
+                                        "wall_ns": max(0, f[2] - f[1]),
+                                        "thread_cpu_ns": f[3], "detail": f[4]})
+        elif r == 113:
+            identity, phase = f[0], f[1]
+            row = playback_persistence.setdefault(identity, {
+                "identity": identity, "events": [], "invalid": False})
+            if not identity:
+                row["invalid"] = True
+            row["events"].append({"phase": phase, "event": op, "result": e["result"],
+                                  "sequence": seq, "thread": thread,
+                                  "mono_ns": f[2], "thread_cpu_ns": f[3],
+                                  "operation_start_ns": f[4],
+                                  "operation_start_cpu_ns": f[5]})
         elif r == 105 and op == 12:
             kind = e["result"]
             if kind == 1:
@@ -484,6 +520,40 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
             "lock_acquisition_ns": percentiles([l["acquisition_ns"] for l in locks if start<=l["request_ns"]<end]),
             "deadline_service_offset_ns": percentiles([d["service_offset_ns"] for d in deadlines
                 if "service_offset_ns" in d and start<=d["time_ns"]<end])}
+    for row in playback_persistence.values():
+        by_key = {(item["phase"], item["event"]): item for item in row["events"]}
+        key_counts = Counter((item["phase"], item["event"]) for item in row["events"])
+        # FlightEvent::ADMIT=1, SPAN_BEGIN=13, SPAN_END=14, COMPLETE=4.
+        submit = by_key.get((1, 1))
+        begin = by_key.get((2, 13))
+        end = by_key.get((2, 14))
+        complete = by_key.get((3, 4))
+        required = ((1, 1), (2, 13), (2, 14), (3, 4))
+        if any(key_counts[key] > 1 for key in required):
+            row["invalid"] = True
+        if all(key_counts[key] == 1 for key in required):
+            if not (submit["mono_ns"] <= begin["mono_ns"] <= end["mono_ns"] <= complete["mono_ns"]):
+                row["invalid"] = True
+            if begin["thread"] != end["thread"] or begin["thread"] != complete["thread"]:
+                row["invalid"] = True
+            if end["result"] != complete["result"]:
+                row["invalid"] = True
+        row["complete"] = not row["invalid"] and all(key_counts[key] == 1 for key in required)
+        if row["complete"]:
+            row["queue_residence_ns"] = max(0, begin["mono_ns"] - submit["mono_ns"])
+            row["execution_wall_ns"] = max(0, end["mono_ns"] - begin["mono_ns"])
+            row["execution_thread_cpu_ns"] = max(
+                0, end["thread_cpu_ns"] - begin["thread_cpu_ns"])
+            row["persisted"] = bool(complete["result"])
+    for row in application_latency_conditions.values():
+        captured_length = min(row.get("expression_length", 0), 256)
+        expected_offsets = range(0, captured_length, 48)
+        row["expression_complete"] = (not row["invalid"] and captured_length > 0 and
+                                       all(offset in row["chunks"] for offset in expected_offsets))
+        if row["expression_complete"]:
+            row["expression"] = b"".join(row["chunks"][offset] for offset in expected_offsets).decode(
+                "utf-8", errors="replace")
+        row.pop("chunks", None)
     loss = {k: header.get(k) for k in ("selected","recorded","overwritten","uncommitted","write_failures")}
     return {"session": header.get("session"), "retention": loss, "events_read": len(events),
         "complete_retention": all(loss[k]==0 for k in ("overwritten","uncommitted","write_failures"))
@@ -502,6 +572,9 @@ def reconstruct(header, events, pipeline, percentiles, intervals=()):
         "slot_lifecycles": [{"identity": key, "transitions": rows} for key, rows in slots.items()],
         "gui_publications":gui_publications,
         "gui_information_dependencies": gui_information, "gui_maintenance_arms": gui_maintenance,
+        "application_latency_conditions": list(application_latency_conditions.values()),
+        "playback_persistence": list(playback_persistence.values()),
+        "database_operations": database_operations,
         "subtitle_publications": [p for rows in subtitle_publications.values() for p in rows],
         "subtitle_composition_admissions": subtitle_compositions,
         "subtitle_native_receipts": gui_native_attempts,

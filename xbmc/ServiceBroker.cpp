@@ -11,6 +11,9 @@
 #include "ServiceManager.h"
 #include "application/Application.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
+#include "GUIInfoManager.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/GUIWindowManager.h"
 #include "profiles/ProfileManager.h"
 #include "rendering/GraphicsSessionAuthority.h"
 #include "resources/ResourcesComponent.h"
@@ -341,12 +344,27 @@ const CGUIComponent* CServiceBroker::GetGUIConst()
 
 void CServiceBroker::RegisterGUI(CGUIComponent* gui)
 {
+  std::lock_guard lock(g_serviceBroker.m_guiConditionObservationMutex);
   g_serviceBroker.m_pGUI = gui;
 }
 
 void CServiceBroker::UnregisterGUI()
 {
+  std::lock_guard lock(g_serviceBroker.m_guiConditionObservationMutex);
   g_serviceBroker.m_pGUI = nullptr;
+}
+
+std::optional<bool> CServiceBroker::TryObserveGUIWindowCondition(std::string_view expression)
+{
+  if (!CGUIInfoManager::IsPublishedWindowCondition(expression))
+    return std::nullopt;
+  // GUIComponent unregisters before destroying its managers. This short
+  // lifetime guard covers only value reads, never callbacks or GUI work.
+  std::lock_guard lock(g_serviceBroker.m_guiConditionObservationMutex);
+  auto* gui = g_serviceBroker.m_pGUI;
+  return gui ? gui->GetInfoManager().TryObservePublishedWindowCondition(
+                   expression, gui->GetWindowManager())
+             : std::nullopt;
 }
 
 CResourcesComponent& CServiceBroker::GetResourcesComponent()

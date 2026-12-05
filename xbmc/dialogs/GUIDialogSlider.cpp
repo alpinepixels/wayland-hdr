@@ -94,7 +94,7 @@ void CGUIDialogSlider::OnWindowLoaded()
 
 void CGUIDialogSlider::SetModalityType(DialogModalityType type)
 {
-  m_modalityType = type;
+  SetDialogModality(type);
 }
 
 void CGUIDialogSlider::ShowAndGetInput(const std::string &label, float value, float min, float delta, float max, ISliderCallback *callback, void *callbackData)

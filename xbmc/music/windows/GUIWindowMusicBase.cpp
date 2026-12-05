@@ -890,10 +890,11 @@ bool CGUIWindowMusicBase::GetDirectory(const std::string &strDirectory, CFileIte
   return bResult;
 }
 
-bool CGUIWindowMusicBase::CheckFilterAdvanced(CFileItemList &items) const
+bool CGUIWindowMusicBase::CheckFilterAdvanced(const CFileItemList& items,
+                                             const std::string& filterPath) const
 {
   const std::string& content = items.GetContent();
-  if ((MUSIC::IsMusicDb(items) || CanContainFilter(m_strFilterPath)) &&
+  if ((MUSIC::IsMusicDb(items) || CanContainFilter(filterPath)) &&
       (StringUtils::EqualsNoCase(content, "artists") ||
        StringUtils::EqualsNoCase(content, "albums") || StringUtils::EqualsNoCase(content, "songs")))
     return true;

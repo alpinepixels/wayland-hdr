@@ -15,11 +15,14 @@
 #include "utils/DatabaseUtils.h"
 
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 class CDbUrl;
+class CFileItemList;
+class CGUIListItem;
 class CSetting;
 namespace KODI::PLAYLIST
 {
@@ -38,7 +41,9 @@ public:
   bool OnMessage(CGUIMessage &message) override;
 
   static void ShowAndEditMediaFilter(const std::string& path,
-                                     KODI::PLAYLIST::CSmartPlaylist& filter);
+                                     const KODI::PLAYLIST::CSmartPlaylist& filter,
+                                     int ownerId,
+                                     std::shared_ptr<CGUIListItem> token);
 
   struct Filter
   {
@@ -52,6 +57,7 @@ public:
     std::shared_ptr<CSetting> setting = nullptr;
     KODI::PLAYLIST::CSmartPlaylistRule* rule = nullptr;
     void* data = nullptr;
+    std::vector<std::string> facetOptions{};
   };
 
 protected:
@@ -77,9 +83,15 @@ protected:
   void Reset(bool filtersOnly = false);
 
   int GetItems(const Filter &filter, std::vector<std::string> &items, bool countOnly = false);
-  void GetRange(const Filter &filter, int &min, int &interval, int &max);
-  void GetRange(const Filter &filter, float &min, float &interval, float &max);
-  bool GetMinMax(const std::string &table, const std::string &field, int &min, int &max, const CDatabase::Filter &filter = CDatabase::Filter());
+  virtual bool QueryFacetItems(const Filter& filter, CFileItemList& items, bool countOnly);
+  void GetFacetOptions(Filter& filter, std::vector<std::string>& items);
+  bool GetRange(const Filter& filter, int& min, int& interval, int& max);
+  bool GetRange(const Filter& filter, float& min, float& interval, float& max);
+  virtual bool GetMinMax(const std::string& table,
+                         const std::string& field,
+                         int& min,
+                         int& max,
+                         const CDatabase::Filter& filter = CDatabase::Filter());
 
   KODI::PLAYLIST::CSmartPlaylistRule* AddRule(
       Field field,
@@ -93,6 +105,8 @@ protected:
 
   CDbUrl* m_dbUrl;
   std::string m_mediaType;
-  KODI::PLAYLIST::CSmartPlaylist* m_filter;
+  std::unique_ptr<KODI::PLAYLIST::CSmartPlaylist> m_filter;
+  int m_filterOwnerId{0};
+  std::shared_ptr<CGUIListItem> m_filterEditToken;
   std::map<std::string, Filter> m_filters;
 };

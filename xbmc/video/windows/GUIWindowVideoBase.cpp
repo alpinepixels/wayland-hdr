@@ -1190,9 +1190,12 @@ bool CGUIWindowVideoBase::Update(const std::string &strDirectory, bool updateFil
   return true;
 }
 
-bool CGUIWindowVideoBase::GetDirectory(const std::string &strDirectory, CFileItemList &items)
+bool CGUIWindowVideoBase::FinalizeRetrievedDirectory(const std::string& strDirectory,
+                                                    CFileItemList& items,
+                                                    const std::string* parentItemPath)
 {
-  bool bResult = CGUIMediaWindow::GetDirectory(strDirectory, items);
+  if (!CGUIMediaWindow::FinalizeRetrievedDirectory(strDirectory, items, parentItemPath))
+    return false;
 
   // add in the "New Playlist" item if we're in the playlists folder
   if ((items.GetPath() == "special://videoplaylists/") && !items.Contains("newplaylist://"))
@@ -1234,7 +1237,7 @@ bool CGUIWindowVideoBase::GetDirectory(const std::string &strDirectory, CFileIte
   if (m_stackingAvailable && !items.IsStack() && CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_MYVIDEOS_STACKVIDEOS))
     items.Stack();
 
-  return bResult;
+  return true;
 }
 
 bool CGUIWindowVideoBase::StackingAvailable(const CFileItemList &items)
@@ -1286,10 +1289,11 @@ void CGUIWindowVideoBase::GetGroupedItems(CFileItemList &items)
   m_thumbLoader.Load(items);
 }
 
-bool CGUIWindowVideoBase::CheckFilterAdvanced(CFileItemList &items) const
+bool CGUIWindowVideoBase::CheckFilterAdvanced(const CFileItemList& items,
+                                             const std::string& filterPath) const
 {
   const std::string& content = items.GetContent();
-  if ((VIDEO::IsVideoDb(items) || CanContainFilter(m_strFilterPath)) &&
+  if ((VIDEO::IsVideoDb(items) || CanContainFilter(filterPath)) &&
       (StringUtils::EqualsNoCase(content, "movies") ||
        StringUtils::EqualsNoCase(content, "tvshows") ||
        StringUtils::EqualsNoCase(content, "episodes") ||
@@ -1359,30 +1363,42 @@ void CGUIWindowVideoBase::OnSearch()
 /// \param pItem Search result item
 void CGUIWindowVideoBase::OnSearchItemFound(const CFileItem* pSelItem)
 {
-  if (pSelItem->IsFolder())
+  CGUIWindow::ScopedDispatch dispatch(*this);
+  const CFileItem result(*pSelItem);
+  std::string parentPath;
+  if (result.IsFolder())
+    URIUtils::GetParentPath(result.GetPath(), parentPath);
+  else
+    parentPath = URIUtils::GetDirectory(result.GetPath());
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool resetHistory =
+      !VIDEO::IsVideoDb(result) || !settings->GetBool(CSettings::SETTING_MYVIDEOS_FLATTEN);
+  if (BeginForegroundSearchResult(parentPath, result, resetHistory))
+    return;
+
+  // Legacy backends still require successful synchronous publication. A failed
+  // or superseded update must never reset history or select in the old listing.
+  const auto expectedGeneration = m_directoryRequestGeneration + 1;
+  if (!Update(parentPath) || expectedGeneration != m_directoryRequestGeneration || !IsActive() ||
+      g_application.IsStopping())
+    return;
+  if (!SetHistoryForPath(resetHistory ? parentPath : "") || !IsActive() ||
+      g_application.IsStopping())
+    return;
+  SelectPublishedSearchResult(result);
+}
+
+void CGUIWindowVideoBase::SelectPublishedSearchResult(const CFileItem& result)
+{
+  std::string selPath = result.GetPath();
+  if (result.IsFolder())
   {
-    std::string strPath = pSelItem->GetPath();
-    std::string strParentPath;
-    URIUtils::GetParentPath(strPath, strParentPath);
-
-    Update(strParentPath);
-
-    if (VIDEO::IsVideoDb(*pSelItem) &&
-        CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-            CSettings::SETTING_MYVIDEOS_FLATTEN))
-      SetHistoryForPath("");
-    else
-      SetHistoryForPath(strParentPath);
-
-    strPath = pSelItem->GetPath();
-    CURL url(strPath);
-    if (pSelItem->IsSmb() && !URIUtils::HasSlashAtEnd(strPath))
-      strPath += "/";
-
-    for (int i = 0; i < m_vecItems->Size(); i++)
+    if (result.IsSmb() && !URIUtils::HasSlashAtEnd(selPath))
+      selPath += "/";
+    for (int i = 0; i < m_vecItems->Size(); ++i)
     {
-      CFileItemPtr pItem = m_vecItems->Get(i);
-      if (pItem->GetPath() == strPath)
+      if (m_vecItems->Get(i)->GetPath() == selPath)
       {
         m_viewControl.SetSelectedItem(i);
         break;
@@ -1391,36 +1407,18 @@ void CGUIWindowVideoBase::OnSearchItemFound(const CFileItem* pSelItem)
   }
   else
   {
-    const std::string selPath = pSelItem->GetPath();
     std::string selPathWithSlash = selPath;
     URIUtils::AddSlashAtEnd(selPathWithSlash);
     const bool isMovieUrl = selPath.starts_with("videodb://movies/titles/") ||
                             selPath.starts_with("videodb://movies/sets/");
-    const bool isVideoDb = VIDEO::IsVideoDb(*pSelItem);
-    const std::string parentPath = URIUtils::GetDirectory(selPath);
-
-    Update(parentPath);
-
-    if (VIDEO::IsVideoDb(*pSelItem) &&
-        CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-            CSettings::SETTING_MYVIDEOS_FLATTEN))
-      SetHistoryForPath("");
-    else
-      SetHistoryForPath(parentPath);
-
-    for (int i = 0; i < m_vecItems->Size(); i++)
+    const bool isVideoDb = VIDEO::IsVideoDb(result);
+    for (int i = 0; i < m_vecItems->Size(); ++i)
     {
-      CFileItemPtr pItem = m_vecItems->Get(i);
-      const std::string itemPath = pItem->GetPath();
-      CURL url(itemPath);
+      CURL url(m_vecItems->Get(i)->GetPath());
       if (isVideoDb)
         url.SetOptions("");
       const std::string urlPath = url.Get();
-      // Relax match condition for movie with versions / extras
-      // The selected item looks like videodb://movies/titles/1234 but the list items look
-      // like videodb://movies/titles/1234/-2/
-      // Allow a match on the beginning of the string instead of an exact match.
-      // Same for movies in sets (url starts with videodb://movies/sets/)
+      // Preserve movie-version/extras and movie-set prefix matching.
       if (urlPath == selPath || (isMovieUrl && urlPath.starts_with(selPathWithSlash)))
       {
         m_viewControl.SetSelectedItem(i);

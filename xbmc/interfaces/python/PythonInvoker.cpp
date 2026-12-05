@@ -894,8 +894,11 @@ bool CPythonInvoker::stop(bool abort)
           state = PyThreadState_Next(state);
         }
 
-        // Wake Python dialogs to observe their exception.
-        pulseGlobalEvent();
+        // Deliver the termination wake only to this interpreter, after
+        // publishing the exceptions under its GIL. An unregistered legacy
+        // interpreter retains the old compatibility broadcast.
+        if (!XBMCAddon::Python::PythonLanguageHook::NotifyModalTermination(temporary->interp))
+          pulseGlobalEvent();
 
         setState(InvokerStateFailed);
       });

@@ -8,7 +8,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <map>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -56,6 +58,11 @@ public:
   void AddPath(const std::string& strPath, const std::string &m_strFilterPath = "");
   void AddPathFront(const std::string& strPath, const std::string &m_strFilterPath = "");
   std::string GetParentPath(const std::string& currentPath = "", bool filter = false);
+  // Inspect the stack as it would look after removing the specified number of entries.
+  // A private navigation plan must not mutate the live history before publication.
+  std::string GetParentPathAfter(std::size_t skip,
+                                 const std::string& currentPath = "",
+                                 bool filter = false) const;
   std::string RemoveParentPath(bool filter = false);
   void ClearPathHistory();
   void ClearSearchHistory();
@@ -66,6 +73,7 @@ public:
    \return true if the path is in the history, false otherwise.
    */
   bool IsInHistory(const std::string &path) const;
+  uint64_t GetGeneration() const { return m_generation; }
 
 private:
   static std::string preparePath(const std::string &strDirectory, bool tolower = true);
@@ -73,5 +81,6 @@ private:
   typedef std::map<std::string, CHistoryItem> HistoryMap;
   HistoryMap m_vecHistory;
   std::vector<CPathHistoryItem> m_vecPathHistory; ///< History of traversed directories
+  uint64_t m_generation{0};
   static bool IsMusicSearchUrl(CPathHistoryItem &i);
 };

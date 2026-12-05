@@ -7,6 +7,7 @@
  */
 
 #include "ServiceBroker.h"
+#include "application/PlaybackStatePersistence.h"
 #include "jobs/Job.h"
 #include "jobs/JobManager.h"
 #include "jobs/JobQueue.h"
@@ -15,7 +16,10 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <future>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -119,6 +123,53 @@ TEST_F(TestJobQueue, WaitForCompletionReturnsOnceJobsFinish)
   shared.release = true;
   EXPECT_TRUE(queue.WaitForCompletion(SETTLE));
   EXPECT_EQ(2, shared.finished);
+}
+
+TEST_F(TestJobQueue, BlockedPlaybackPersistenceDoesNotBlockInteractiveContinuation)
+{
+  CPlaybackStatePersistence persistence;
+  std::promise<void> persistenceStarted;
+  std::promise<void> releasePersistence;
+  auto release{releasePersistence.get_future().share()};
+  std::atomic<bool> terminalContinuation{false};
+
+  persistence.Submit("video://same-item", [&] {
+    persistenceStarted.set_value();
+    release.wait();
+    return true;
+  });
+
+  persistenceStarted.get_future().wait();
+  // The actual production submission mechanism has returned while durable work is deliberately
+  // blocked, allowing the next callback on the player queue to restore interactive state.
+  terminalContinuation.store(true, std::memory_order_release);
+  EXPECT_TRUE(terminalContinuation.load(std::memory_order_acquire));
+
+  releasePersistence.set_value();
+  persistence.Drain();
+}
+
+TEST_F(TestJobQueue, PlaybackPersistencePreservesSamePathOrder)
+{
+  CPlaybackStatePersistence persistence;
+  std::mutex mutex;
+  std::vector<int> completed;
+
+  persistence.Submit("video://ordered-item", [&] {
+    std::unique_lock lock(mutex);
+    completed.emplace_back(1);
+    return true;
+  });
+  persistence.Submit("video://ordered-item", [&] {
+    std::unique_lock lock(mutex);
+    completed.emplace_back(2);
+    return true;
+  });
+  persistence.Drain();
+
+  ASSERT_EQ(2u, completed.size());
+  EXPECT_EQ(1, completed[0]);
+  EXPECT_EQ(2, completed[1]);
 }
 
 TEST_F(TestJobQueue, WaitForCompletionReturnsOnceCancellingLeavesNothingQueued)

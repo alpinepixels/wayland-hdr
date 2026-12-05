@@ -171,6 +171,11 @@ bool CDirectory::GetDirectory(const CURL& url,
     if (!pDirectory)
       return false;
 
+    // Capture the revision before reading the cache, so invalidations and other
+    // publications during the fetch cannot be overwritten by its late result.
+    if (hints.cacheWrite)
+      g_directoryCache.BeginWrite(realURL, *hints.cacheWrite);
+
     // check our cache for this path
     if (g_directoryCache.GetDirectory(realURL, items,
                                       (hints.flags & DIR_FLAG_READ_CACHE) == DIR_FLAG_READ_CACHE))
@@ -179,7 +184,7 @@ bool CDirectory::GetDirectory(const CURL& url,
     {
       // need to clear the cache (in case the directory fetch fails)
       // and (re)fetch the folder
-      if (!(hints.flags & DIR_FLAG_BYPASS_CACHE))
+      if (!(hints.flags & DIR_FLAG_BYPASS_CACHE) && !hints.cacheWrite)
         g_directoryCache.ClearDirectory(realURL);
 
       pDirectory->SetFlags(hints.flags);
@@ -251,7 +256,12 @@ bool CDirectory::GetDirectory(const CURL& url,
 
       // cache the directory, if necessary
       if (!(hints.flags & DIR_FLAG_BYPASS_CACHE))
-        g_directoryCache.SetDirectory(realURL, items, pDirectory->GetCacheType(url));
+      {
+        if (hints.cacheWrite)
+          g_directoryCache.PrepareWrite(*hints.cacheWrite, items, pDirectory->GetCacheType(url));
+        else
+          g_directoryCache.SetDirectory(realURL, items, pDirectory->GetCacheType(url));
+      }
     }
 
     // now filter for allowed files

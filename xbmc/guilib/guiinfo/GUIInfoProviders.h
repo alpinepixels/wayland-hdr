@@ -22,6 +22,8 @@
 #include "guilib/guiinfo/WeatherGUIInfo.h"
 
 #include <string>
+#include <atomic>
+#include <cstdint>
 #include <vector>
 
 class CFileItem;
@@ -147,6 +149,12 @@ public:
   // True only when the dispatch prefix for window conditions is bounded.
   // The caller owns the graphics guard protecting provider registration.
   bool HasBoundedWindowConditionRoute() const;
+  // Low bit grants the controls route; the remaining bits identify the
+  // publication. Readers must revalidate the token after observing state.
+  uint64_t WindowConditionRouteToken() const
+  {
+    return m_windowConditionRoute.load(std::memory_order_acquire);
+  }
 
 private:
   bool HasOnlyKnownProviders() const;
@@ -154,6 +162,9 @@ private:
   bool IsObservableCurrentItem(const CFileItem* item) const;
 
   std::vector<IGUIInfoProvider*> m_providers;
+  std::atomic<uint64_t> m_windowConditionRoute{0};
+  void RevokeWindowConditionRoute();
+  void PublishWindowConditionRoute();
 
   CAddonsGUIInfo m_addonsGUIInfo;
   CGamesGUIInfo m_gamesGUIInfo;

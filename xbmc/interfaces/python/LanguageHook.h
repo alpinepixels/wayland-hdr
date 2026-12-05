@@ -38,6 +38,7 @@ namespace XBMCAddon
       // records outstanding registrations, not references.
       std::map<AddonClass*, std::size_t> currentObjects;
       std::atomic<bool> m_callbackAdmissionOpen{true};
+      CEvent m_modalTermination{true}; // latched for this interpreter lifetime
 
       // This constructor is only used to instantiate the global LanguageHook
       inline PythonLanguageHook() : m_interp(NULL)  {  }
@@ -52,6 +53,13 @@ namespace XBMCAddon
       void MakePendingCalls() override;
       std::optional<bool> WaitForMonitorAbort(CEvent& event,
                                               std::chrono::milliseconds timeout) override;
+      bool WaitForModal(CEvent& action,
+                        CEvent& shutdown,
+                        const std::function<bool()>& active) override;
+
+      // Never route an unknown interpreter's termination to the shared
+      // compatibility hook. True means the exact registered owner was found.
+      static bool NotifyModalTermination(PyInterpreterState* interp);
 
       /**
        * PythonCallbackHandler expects to be instantiated PER AddonClass instance

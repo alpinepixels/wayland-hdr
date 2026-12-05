@@ -14,6 +14,7 @@
 #include "DatabaseManager.h"
 #include "FileItem.h"
 #include "GUIInfoManager.h"
+#include "guilib/guiinfo/SystemGUIInfo.h"
 #include "LangInfo.h"
 #include "LanguageHook.h"
 #include "ServiceBroker.h"
@@ -28,6 +29,8 @@
 #include "guilib/GUIWindowManager.h"
 #include "guilib/TextureManager.h"
 #include "input/WindowTranslator.h"
+#include "interfaces/generic/LanguageInvokerThread.h"
+#include "interfaces/generic/ScriptRunner.h"
 #include "messaging/ApplicationMessenger.h"
 #include "network/Network.h"
 #include "network/NetworkServices.h"
@@ -42,6 +45,7 @@
 #include "threads/SystemClock.h"
 #include "utils/Crc32.h"
 #include "utils/ExecString.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/FileExtensionProvider.h"
 #include "utils/FileUtils.h"
 #include "utils/LangCodeExpander.h"
@@ -71,7 +75,27 @@ namespace XBMCAddon
       // check for a valid loglevel
       if (level < LOGDEBUG || level > LOGNONE)
         level = LOGDEBUG;
+      const bool trace = KODI::UTILS::CAUSAL::ApplicationLatencyEnabled();
+      const auto wallStart = trace ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+      const auto cpuStart = trace ? KODI::UTILS::CAUSAL::CpuNs() : 0;
+      // msg is borrowed from the active Python call and remains alive for this stack frame;
+      // CLog consumes it synchronously and does not call back into Python.
+      DelayedCallGuard guard;
       CLog::Log(level, "{}", msg);
+      if (trace)
+      {
+        const auto wallEnd = KODI::UTILS::FlightRecorderMonotonicNowNs();
+        if (wallEnd >= wallStart && wallEnd - wallStart >= 5000000)
+        {
+          const auto cpuEnd = KODI::UTILS::CAUSAL::CpuNs();
+          KODI::UTILS::CAUSAL::Record(
+              KODI::UTILS::CAUSAL::LOGGING_OPERATION,
+              KODI::UTILS::FlightEvent::STATE, 1,
+              {KODI::UTILS::NextFlightDiagnosticIdentity(), 1, static_cast<uint64_t>(level),
+               wallStart, wallEnd, cpuStart, cpuEnd,
+               cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0, wallEnd - wallStart, 0, 0, 0});
+        }
+      }
     }
 
     void shutdown()
@@ -111,15 +135,32 @@ namespace XBMCAddon
       const std::string& execute = exec.GetFunction();
       const std::vector<std::string>& params = exec.GetParams();
 
-      if (StringUtils::EqualsNoCase(execute, "activatewindow") ||
-          StringUtils::EqualsNoCase(execute, "closedialog"))
+      if (CScriptRunner::SuppressBusyDialogBuiltin(execute, params))
       {
-        int win = CWindowTranslator::TranslateWindow(params[0]);
-        if (win == WINDOW_DIALOG_BUSY)
-        {
-          CLog::Log(LOGWARNING, "addons must not activate DialogBusy");
-          return;
-        }
+        CLog::Log(LOGDEBUG, "Background plugin refresh suppressed non-cancellable busy builtin {}",
+                  execute);
+        return;
+      }
+
+      if (CScriptRunner::IsProtectedBusyDialogBuiltin(execute, params))
+      {
+        CLog::Log(LOGWARNING, "OWNERSHIP busy_builtin_blocked execution={}",
+                  CLanguageInvokerThread::CurrentExecutionIdForDiagnostics());
+        return;
+      }
+
+      // Fixed command classifications only; never log builtin parameters.
+      if (!params.empty() && (StringUtils::EqualsNoCase(execute, "activatewindow") ||
+                             StringUtils::EqualsNoCase(execute, "dialog.close") ||
+                             StringUtils::EqualsNoCase(execute, "closedialog")))
+      {
+        const bool all = StringUtils::EqualsNoCase(params.front(), "all");
+        const int target = all ? 0 : CWindowTranslator::TranslateWindow(params.front());
+        if (all || target == WINDOW_DIALOG_BUSY_NOCANCEL)
+          CLog::Log(LOGDEBUG,
+                    "OWNERSHIP python_busy_builtin execution={} open={} all={} target={} wait={}",
+                    CLanguageInvokerThread::CurrentExecutionIdForDiagnostics(),
+                    StringUtils::EqualsNoCase(execute, "activatewindow"), all, target, wait);
       }
 
       if (wait)
@@ -350,31 +391,69 @@ namespace XBMCAddon
       if (!condition)
         return false;
 
-      if (CGUIInfoManager::IsBoundedWindowCondition(condition) &&
-          g_application.TryLockFrameMoveGuardForRead())
-      {
-        struct ReadGuard
-        {
-          ~ReadGuard() { g_application.UnlockFrameMoveGuard(); }
-        } guard;
+      if (const auto platformCondition =
+              KODI::GUILIB::GUIINFO::CSystemGUIInfo::EvaluateInvariantPlatformCondition(condition))
+        return *platformCondition;
 
-        auto* gui = CServiceBroker::GetGUI();
-        auto& windows = gui->GetWindowManager();
-        int id = windows.GetTopmostModalDialog();
-        if (id == WINDOW_INVALID)
-          id = windows.GetActiveWindow();
-        if (auto value = gui->GetInfoManager().TryEvaluateWindowCondition(condition, id))
-          return *value;
+      if (const auto value = CServiceBroker::TryObserveGUIWindowCondition(condition))
+        return *value;
+
+      uint16_t fallbackReason = 1; // Expression is outside the bounded read-only condition set.
+      if (CGUIInfoManager::IsBoundedWindowCondition(condition))
+      {
+        if (g_application.TryLockFrameMoveGuardForRead())
+        {
+          fallbackReason = 3; // Bounded evaluation could not certify a value.
+          struct ReadGuard
+          {
+            ~ReadGuard() { g_application.UnlockFrameMoveGuard(); }
+          } guard;
+
+          auto* gui = CServiceBroker::GetGUI();
+          auto& windows = gui->GetWindowManager();
+          int id = windows.GetTopmostModalDialog();
+          if (id == WINDOW_INVALID)
+            id = windows.GetActiveWindow();
+          if (auto value = gui->GetInfoManager().TryEvaluateWindowCondition(condition, id))
+            return *value;
+        }
+        else
+          fallbackReason = 2; // The bounded path could not acquire application read ownership.
       }
 
+      const bool trace = KODI::UTILS::CAUSAL::ApplicationLatencyEnabled();
+      const auto wallStart = trace ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+      const auto cpuStart = trace ? KODI::UTILS::CAUSAL::CpuNs() : 0;
       bool ret;
+      int observedActiveWindow = WINDOW_INVALID;
       {
         XBMCAddonUtils::GuiLock lock(nullptr, false, XBMCAddonUtils::GuiLockAccess::READ_ONLY);
 
+        observedActiveWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
         int id = CServiceBroker::GetGUI()->GetWindowManager().GetTopmostModalDialog();
         if (id == WINDOW_INVALID)
-          id = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+          id = observedActiveWindow;
         ret = CServiceBroker::GetGUI()->GetInfoManager().EvaluateBool(condition,id);
+      }
+
+      if (trace)
+      {
+        const auto wallEnd = KODI::UTILS::FlightRecorderMonotonicNowNs();
+        if (wallEnd >= wallStart && wallEnd - wallStart >= 5000000)
+        {
+          const auto cpuEnd = KODI::UTILS::CAUSAL::CpuNs();
+          const auto spanIdentity = KODI::UTILS::NextFlightDiagnosticIdentity();
+          KODI::UTILS::CAUSAL::Record(
+              KODI::UTILS::CAUSAL::CONDITION_VISIBILITY_FALLBACK,
+              KODI::UTILS::FlightEvent::STATE, 1,
+              {spanIdentity,
+               KODI::UTILS::CurrentFlightApplicationIteration(),
+               static_cast<uint64_t>(fallbackReason), static_cast<uint64_t>(strlen(condition)),
+               wallStart, wallEnd, cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0,
+               static_cast<uint64_t>(ret), 0, cpuStart, cpuEnd, wallEnd - wallStart});
+          KODI::UTILS::CAUSAL::RecordConditionExpression(
+              spanIdentity, observedActiveWindow, condition);
+        }
       }
 
       return ret;

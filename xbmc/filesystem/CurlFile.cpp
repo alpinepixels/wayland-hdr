@@ -323,6 +323,7 @@ void CCurlFile::CReadState::SetTransportCancellation(
 
 void CCurlFile::CReadState::BeginOperation()
 {
+  RetireCancelledTransfer();
   m_operationCancellation->Reset();
   m_bLastError = false;
   m_bFirstLoop = true;
@@ -339,9 +340,66 @@ bool CCurlFile::CReadState::IsTransportCancellationRequested() const noexcept
          m_operationCancellation->IsCancelled();
 }
 
+void CCurlFile::CReadState::AcquireHandles(const char* protocol, const char* hostname)
+{
+  std::lock_guard lock(m_handleMutex);
+  g_curlInterface.easy_acquire(protocol, hostname, &m_easyHandle, &m_multiHandle);
+}
+
+bool CCurlFile::CReadState::AttachTransfer(FileOperationStatus& status)
+{
+  std::lock_guard lock(m_handleMutex);
+  if (m_attached || !m_multiHandle || !m_easyHandle)
+  {
+    status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, CURLM_BAD_HANDLE, 0};
+    return false;
+  }
+  const auto result = g_curlInterface.multi_add_handle(m_multiHandle, m_easyHandle);
+  if (result != CURLM_OK)
+  {
+    status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, result, 0};
+    return false;
+  }
+  m_attached = true;
+  return true;
+}
+
+bool CCurlFile::CReadState::DetachTransfer()
+{
+  std::lock_guard lock(m_handleMutex);
+  m_stillRunning = 0;
+  if (!m_attached)
+    return true;
+
+  const auto result = g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
+  m_attached = false;
+  if (result == CURLM_OK)
+    return true;
+
+  CLog::Log(LOGERROR, "Curl transfer detach failed with code {}; discarding session", result);
+  g_curlInterface.easy_discard(&m_easyHandle, &m_multiHandle);
+  return false;
+}
+
+bool CCurlFile::CReadState::RetireCancelledTransfer()
+{
+  if (!IsTransportCancellationRequested())
+    return false;
+
+  // Keep revocation sticky even when the outer source generation resets its wake signal.
+  CancelOperation();
+  DetachTransfer();
+  m_buffer.Clear();
+  free(m_overflowBuffer);
+  m_overflowBuffer = nullptr;
+  m_overflowSize = 0;
+  return true;
+}
+
 void CCurlFile::CReadState::Wake()
 {
 #if LIBCURL_VERSION_NUM >= 0x074400 // CURL_AT_LEAST_VERSION(7, 68, 0)
+  std::lock_guard lock(m_handleMutex);
   if (m_multiHandle)
     g_curlInterface.multi_wakeup(m_multiHandle);
 #endif
@@ -351,6 +409,7 @@ CCurlFile::CReadState::~CReadState()
 {
   Disconnect();
 
+  std::lock_guard lock(m_handleMutex);
   if(m_easyHandle)
     g_curlInterface.easy_release(&m_easyHandle, &m_multiHandle);
 }
@@ -364,11 +423,14 @@ bool CCurlFile::CReadState::Seek(int64_t pos)
 bool CCurlFile::CReadState::Seek(int64_t pos, FileOperationStatus& status)
 {
   status = {};
-  if (IsTransportCancellationRequested())
+  if (RetireCancelledTransfer())
   {
     status.code = FileOperationStatusCode::CANCELLED;
     return false;
   }
+
+  if (!m_attached)
+    return false;
 
   // A failed transfer may have stopped at the requested byte position. That
   // position is not a usable seek result: the next source operation must
@@ -389,6 +451,8 @@ bool CCurlFile::CReadState::Seek(int64_t pos, FileOperationStatus& status)
     m_buffer.SkipBytes(len);
     if (FillBuffer(m_bufferSize, status) != FILLBUFFER_OK)
     {
+      if (status.code == FileOperationStatusCode::CANCELLED)
+        return false;
       if(!m_buffer.SkipBytes(-len))
         CLog::Log(LOGERROR,
                   "CCurlFile::CReadState::{} - ({}) Failed to restore position after failed fill",
@@ -451,8 +515,19 @@ long CCurlFile::CReadState::Connect(unsigned int size,
     CLog::Log(LOGDEBUG, "CurlFile::CReadState::{} - ({}) Resume from position {}", __FUNCTION__,
               fmt::ptr(this), m_filePos);
 
+  if (RetireCancelledTransfer())
+  {
+    status.code = FileOperationStatusCode::CANCELLED;
+    return -1;
+  }
+  if (!m_easyHandle || !m_multiHandle)
+  {
+    status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, CURLM_BAD_HANDLE, 0};
+    return -1;
+  }
   SetResume();
-  g_curlInterface.multi_add_handle(m_multiHandle, m_easyHandle);
+  if (!AttachTransfer(status))
+    return -1;
 
   m_bufferSize = size;
   m_buffer.Destroy();
@@ -466,14 +541,13 @@ long CCurlFile::CReadState::Connect(unsigned int size,
   // (Try to) fill buffer
   if (FillBuffer(1, status) != FILLBUFFER_OK)
   {
-    if (m_operationCancellation->IsCancelled() ||
+    if (status.code == FileOperationStatusCode::CANCELLED ||
+        m_operationCancellation->IsCancelled() ||
         status.code == FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE ||
         status.code == FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE ||
         (requireData && status.code != FileOperationStatusCode::SUCCESS))
     {
-      if (m_multiHandle && m_easyHandle)
-        g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
-      m_stillRunning = 0;
+      DetachTransfer();
       return -1;
     }
 
@@ -520,9 +594,7 @@ long CCurlFile::CReadState::Connect(unsigned int size,
 
 void CCurlFile::CReadState::Disconnect()
 {
-  if(m_multiHandle && m_easyHandle)
-    g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
-  m_stillRunning = 0;
+  DetachTransfer();
 
   m_buffer.Clear();
   free(m_overflowBuffer);
@@ -584,11 +656,31 @@ void CCurlFile::SetBufferSize(unsigned int size)
 void CCurlFile::SetTransportCancellation(
     const std::shared_ptr<CTransportCancellation>& cancellation)
 {
+  std::lock_guard lock(m_stateMutex);
   m_transportCancellation =
       cancellation ? cancellation : std::make_shared<CTransportCancellation>();
   m_state->SetTransportCancellation(m_transportCancellation);
   if (m_oldState)
     m_oldState->SetTransportCancellation(m_transportCancellation);
+}
+
+void CCurlFile::RetireCancelledStandby()
+{
+  if (m_oldState && m_oldState->RetireCancelledTransfer())
+  {
+    std::lock_guard lock(m_stateMutex);
+    delete m_oldState;
+    m_oldState = nullptr;
+  }
+}
+
+void CCurlFile::RetireRevokedTransfers()
+{
+  m_state->CancelOperation();
+  m_state->RetireCancelledTransfer();
+  if (m_oldState)
+    m_oldState->CancelOperation();
+  RetireCancelledStandby();
 }
 
 void CCurlFile::Close()
@@ -597,8 +689,11 @@ void CCurlFile::Close()
       Write(NULL, 0);
 
   m_state->Disconnect();
-  delete m_oldState;
-  m_oldState = NULL;
+  {
+    std::lock_guard lock(m_stateMutex);
+    delete m_oldState;
+    m_oldState = nullptr;
+  }
 
   m_url.clear();
   m_referer.clear();
@@ -1192,11 +1287,15 @@ bool CCurlFile::IsInternet()
 
 void CCurlFile::RequestCancel()
 {
+  std::lock_guard lock(m_stateMutex);
   m_transportCancellation->Cancel();
   m_state->CancelOperation();
   m_state->Wake();
   if (m_oldState)
+  {
+    m_oldState->CancelOperation();
     m_oldState->Wake();
+  }
 }
 
 void CCurlFile::Cancel()
@@ -1208,6 +1307,7 @@ void CCurlFile::Cancel()
 
 void CCurlFile::Reset()
 {
+  std::lock_guard lock(m_stateMutex);
   m_transportCancellation->Reset();
 }
 
@@ -1260,14 +1360,15 @@ bool CCurlFile::OpenInternal(const CURL& url,
   std::string redactPath = CURL::GetRedacted(m_url);
   CLog::Log(LOGDEBUG, "CurlFile::{} - <{}>", __FUNCTION__, redactPath);
 
-  assert(!(!m_state->m_easyHandle ^ !m_state->m_multiHandle));
-  if( m_state->m_easyHandle == NULL )
-    g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
-                                url2.GetHostName().c_str(),
-                                &m_state->m_easyHandle,
-                                &m_state->m_multiHandle);
-
+  const bool legacyCancelledFile = !operation && url2.IsProtocol("file") &&
+                                   m_transportCancellation->IsCancelled();
   m_state->BeginOperation();
+  assert(!(!m_state->m_easyHandle ^ !m_state->m_multiHandle));
+  if (!m_state->m_easyHandle)
+    m_state->AcquireHandles(url2.GetProtocol().c_str(), url2.GetHostName().c_str());
+
+  if (!m_state->m_easyHandle || !m_state->m_multiHandle)
+    return false;
 
   // setup common curl options
   SetCommonOptions(m_state,
@@ -1277,6 +1378,22 @@ bool CCurlFile::OpenInternal(const CURL& url,
 
   FileOperationStatus status;
   m_httpresponse = m_state->Connect(m_bufferSize, status);
+  if ((operation && !operation->generation.IsCurrent()) ||
+      m_state->IsTransportCancellationRequested())
+  {
+    RetireRevokedTransfers();
+    if (operation && result)
+    {
+      SetOperationResult(*result, *operation,
+                         {operation->generation.IsCurrent() ? FileOperationStatusCode::CANCELLED
+                                                            : FileOperationStatusCode::STALE,
+                          0, 0});
+      return false;
+    }
+    // Preserve the legacy file:// open contract: subsequent reads observe cancellation.
+    // No transport is left attached, and identity-bearing opens cannot succeed here.
+    return legacyCancelledFile;
+  }
 
   long hte = 0;
 
@@ -1365,6 +1482,15 @@ bool CCurlFile::OpenInternal(const CURL& url,
 
   if (operation && result)
   {
+    if (!operation->generation.IsCurrent() || m_state->IsTransportCancellationRequested())
+    {
+      RetireRevokedTransfers();
+      SetOperationResult(*result, *operation,
+                         {operation->generation.IsCurrent() ? FileOperationStatusCode::CANCELLED
+                                                            : FileOperationStatusCode::STALE,
+                          0, 0});
+      return false;
+    }
     status.code = FileOperationStatusCode::SUCCESS;
     status.httpResponse = m_httpresponse;
     SetOperationResult(*result, *operation, status);
@@ -1382,7 +1508,13 @@ bool CCurlFile::Open(const CURL& url, const CSourceGeneration::Token& generation
   if (!generation.IsCurrent())
     return false;
 
-  return Open(url);
+  const bool opened = Open(url);
+  if (!generation.IsCurrent())
+  {
+    RetireRevokedTransfers();
+    return false;
+  }
+  return opened;
 }
 
 bool CCurlFile::Open(const CURL& url,
@@ -1406,12 +1538,8 @@ bool CCurlFile::OpenForWrite(const CURL& url, bool bOverWrite)
   CLog::Log(LOGDEBUG, "CCurlFile::{} - Opening {}", __FUNCTION__, CURL::GetRedacted(m_url));
 
   assert(m_state->m_easyHandle == NULL);
-  g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
-                              url2.GetHostName().c_str(),
-                              &m_state->m_easyHandle,
-                              &m_state->m_multiHandle);
-
   m_state->BeginOperation();
+  m_state->AcquireHandles(url2.GetProtocol().c_str(), url2.GetHostName().c_str());
 
   // setup common curl options
   SetCommonOptions(m_state);
@@ -1430,7 +1558,13 @@ bool CCurlFile::OpenForWrite(const CURL& url, bool bOverWrite)
 
   g_curlInterface.easy_setopt(m_state->m_easyHandle, CURLOPT_UPLOAD, 1);
 
-  g_curlInterface.multi_add_handle(m_state->m_multiHandle, m_state->m_easyHandle);
+  FileOperationStatus status;
+  if (!m_state->AttachTransfer(status))
+  {
+    m_inError = true;
+    Close();
+    return false;
+  }
 
   m_state->SetReadBuffer(NULL, 0);
 
@@ -1475,13 +1609,16 @@ ssize_t CCurlFile::Write(const void* lpBuf, size_t uiBufSize)
 
 CCurlFile::ReadLineResult CCurlFile::CReadState::ReadLine(char* buffer, std::size_t bufferSize)
 {
-  if (IsTransportCancellationRequested())
+  if (RetireCancelledTransfer())
     return {ReadLineResult::FAILURE, 0};
 
   unsigned int want = (unsigned int)bufferSize - 1; // leave one byte for '\0'
 
   FileOperationStatus status;
   if((m_fileSize == 0 || m_filePos < m_fileSize) && FillBuffer(want, status) != FILLBUFFER_OK)
+    return {ReadLineResult::FAILURE, 0};
+
+  if (RetireCancelledTransfer())
     return {ReadLineResult::FAILURE, 0};
 
   // ensure only available data is considered
@@ -1637,6 +1774,16 @@ int64_t CCurlFile::SeekInternal(int64_t iFilePosition,
       return -1;
   }
 
+  const bool retired = m_state->RetireCancelledTransfer();
+  RetireCancelledStandby();
+  if (m_transportCancellation->IsCancelled())
+  {
+    RetireRevokedTransfers();
+    if (operation && result)
+      SetOperationResult(*result, *operation, {FileOperationStatusCode::CANCELLED, 0, 0});
+    return -1;
+  }
+
   int64_t nextPos = m_state->m_filePos;
 
   if(!m_seekable)
@@ -1663,52 +1810,104 @@ int64_t CCurlFile::SeekInternal(int64_t iFilePosition,
   // We can't seek beyond EOF
   if (m_state->m_fileSize && nextPos > m_state->m_fileSize) return -1;
 
-  if(m_state->Seek(nextPos, status))
+  const auto completeBufferedSeek = [&]() -> int64_t
   {
+    const bool stale = operation && !operation->generation.IsCurrent();
+    if (stale || m_state->IsTransportCancellationRequested())
+    {
+      RetireRevokedTransfers();
+      if (operation && result)
+        SetOperationResult(*result, *operation,
+                           {stale ? FileOperationStatusCode::STALE
+                                  : FileOperationStatusCode::CANCELLED, 0, 0});
+      return -1;
+    }
     if (operation && result)
     {
       status.code = FileOperationStatusCode::SUCCESS;
       SetOperationResult(*result, *operation, status);
     }
     return nextPos;
+  };
+
+  if (!retired && m_state->Seek(nextPos, status))
+    return completeBufferedSeek();
+
+  // Cancellation can arrive during an in-buffer seek. Never retain that transfer.
+  if (m_transportCancellation->IsCancelled() ||
+      (operation && !operation->generation.IsCurrent()))
+  {
+    RetireRevokedTransfers();
+    if (operation && result)
+      SetOperationResult(*result, *operation,
+                         {operation->generation.IsCurrent() ? FileOperationStatusCode::CANCELLED
+                                                            : FileOperationStatusCode::STALE,
+                          0, 0});
+    return -1;
   }
 
-  if (m_multisession)
+  const int64_t previousSize = m_state->m_fileSize;
+  const bool useMultisession = m_multisession && !retired && m_state->HasAttachedTransfer() &&
+                               !m_state->IsTransportCancellationRequested();
+  if (useMultisession)
   {
     if (!m_oldState)
     {
       CURL url(m_url);
-      m_oldState          = m_state;
-      m_state             = new CReadState();
-      m_state->SetTransportCancellation(m_transportCancellation);
-      m_state->m_fileSize = m_oldState->m_fileSize;
-      g_curlInterface.easy_acquire(url.GetProtocol().c_str(),
-                                  url.GetHostName().c_str(),
-                                  &m_state->m_easyHandle,
-                                  &m_state->m_multiHandle );
+      auto* replacement = new CReadState();
+      replacement->SetTransportCancellation(m_transportCancellation);
+      replacement->m_fileSize = m_state->m_fileSize;
+      replacement->AcquireHandles(url.GetProtocol().c_str(), url.GetHostName().c_str());
+      {
+        std::lock_guard lock(m_stateMutex);
+        m_oldState = m_state;
+        m_state = replacement;
+      }
     }
     else
     {
-      CReadState *tmp;
-      tmp         = m_state;
-      m_state     = m_oldState;
-      m_oldState  = tmp;
+      {
+        std::lock_guard lock(m_stateMutex);
+        std::swap(m_state, m_oldState);
+      }
 
       if (m_state->Seek(nextPos, status))
-      {
-        if (operation && result)
-        {
-          status.code = FileOperationStatusCode::SUCCESS;
-          SetOperationResult(*result, *operation, status);
-        }
-        return nextPos;
-      }
+        return completeBufferedSeek();
 
       m_state->Disconnect();
     }
   }
   else
     m_state->Disconnect();
+
+  if (m_transportCancellation->IsCancelled() ||
+      (operation && !operation->generation.IsCurrent()))
+  {
+    RetireRevokedTransfers();
+    if (operation && result)
+      SetOperationResult(*result, *operation,
+                         {operation->generation.IsCurrent() ? FileOperationStatusCode::CANCELLED
+                                                            : FileOperationStatusCode::STALE,
+                          0, 0});
+    return -1;
+  }
+
+  // Reset only after retiring the old attachment. A source-owner retry or seek
+  // gets a new transport; resetting the shared signal cannot revive old bytes.
+  m_state->BeginOperation();
+  if (!m_state->m_easyHandle)
+  {
+    const CURL url(m_url);
+    m_state->AcquireHandles(url.GetProtocol().c_str(), url.GetHostName().c_str());
+  }
+  if (!m_state->m_easyHandle || !m_state->m_multiHandle)
+  {
+    if (operation && result)
+      SetOperationResult(*result, *operation,
+                         {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, CURLM_BAD_HANDLE, 0});
+    return -1;
+  }
+  m_state->m_fileSize = previousSize;
 
   // re-setup common curl options
   SetCommonOptions(m_state);
@@ -1719,31 +1918,64 @@ int64_t CCurlFile::SeekInternal(int64_t iFilePosition,
 
   m_state->m_filePos = nextPos;
   m_state->m_sendRange = true;
-  m_state->BeginOperation();
 
   long response = m_state->Connect(m_bufferSize, status, true);
-  if(response < 0 && (m_state->m_fileSize == 0 || m_state->m_fileSize != m_state->m_filePos))
+  if (m_state->IsTransportCancellationRequested() ||
+      (operation && !operation->generation.IsCurrent()))
   {
-    if(m_multisession)
+    RetireRevokedTransfers();
+    if (operation && result)
+      SetOperationResult(*result, *operation,
+                         {operation->generation.IsCurrent() ? FileOperationStatusCode::CANCELLED
+                                                            : FileOperationStatusCode::STALE,
+                          0, 0});
+    return -1;
+  }
+  if (response < 0 && status.code == FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE)
+  {
+    if (operation && result)
+      SetOperationResult(*result, *operation, status);
+    return -1;
+  }
+  const bool knownEof = m_state->m_easyHandle && previousSize > 0 && nextPos == previousSize &&
+                        (status.httpResponse == 416 ||
+                         status.code == FileOperationStatusCode::END_OF_INPUT);
+  if (response < 0 && !knownEof)
+  {
+    if(useMultisession)
     {
       if (m_oldState)
       {
+        std::lock_guard lock(m_stateMutex);
         delete m_state;
-        m_state     = m_oldState;
-        m_oldState  = NULL;
+        m_state = m_oldState;
+        m_oldState = nullptr;
       }
       // Retry without multisession
       m_multisession = false;
-      return SeekInternal(iFilePosition, iWhence, operation, result);
+      return SeekInternal(nextPos, SEEK_SET, operation, result);
     }
     else
     {
       m_seekable = false;
+      if (operation && result)
+        SetOperationResult(*result, *operation, status);
       return -1;
     }
   }
 
   SetCorrectHeaders(m_state);
+  if (m_state->IsTransportCancellationRequested() ||
+      (operation && !operation->generation.IsCurrent()))
+  {
+    RetireRevokedTransfers();
+    if (operation && result)
+      SetOperationResult(*result, *operation,
+                         {operation->generation.IsCurrent() ? FileOperationStatusCode::CANCELLED
+                                                            : FileOperationStatusCode::STALE,
+                          0, 0});
+    return -1;
+  }
 
   if (operation && result)
   {
@@ -1767,7 +1999,12 @@ int64_t CCurlFile::Seek(int64_t iFilePosition,
     return -1;
 
   const int64_t result = Seek(iFilePosition, iWhence);
-  return generation.IsCurrent() ? result : -1;
+  if (!generation.IsCurrent())
+  {
+    RetireRevokedTransfers();
+    return -1;
+  }
+  return result;
 }
 
 int64_t CCurlFile::Seek(int64_t iFilePosition,
@@ -1775,13 +2012,33 @@ int64_t CCurlFile::Seek(int64_t iFilePosition,
                         const SourceOperationIdentity& operation,
                         FileOperationResult& result)
 {
-  const int64_t position = SeekInternal(iFilePosition, iWhence, &operation, &result);
   if (!operation.generation.IsCurrent())
   {
     SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
     return -1;
   }
+  const int64_t position = SeekInternal(iFilePosition, iWhence, &operation, &result);
+  if (!operation.generation.IsCurrent())
+  {
+    RetireRevokedTransfers();
+    SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
+    return -1;
+  }
   return position;
+}
+
+CCurlFile::ReadLineResult CCurlFile::ReadLine(char* buffer, std::size_t bufferSize)
+{
+  const auto result = m_state->ReadLine(buffer, bufferSize);
+  RetireCancelledStandby();
+  return result;
+}
+
+ssize_t CCurlFile::Read(void* lpBuf, size_t uiBufSize)
+{
+  const ssize_t bytes = m_state->Read(lpBuf, uiBufSize);
+  RetireCancelledStandby();
+  return bytes;
 }
 
 ssize_t CCurlFile::Read(void* lpBuf, size_t uiBufSize, const CSourceGeneration::Token& generation)
@@ -1789,8 +2046,13 @@ ssize_t CCurlFile::Read(void* lpBuf, size_t uiBufSize, const CSourceGeneration::
   if (!generation.IsCurrent())
     return -1;
 
-  const ssize_t result = m_state->Read(lpBuf, uiBufSize);
-  return generation.IsCurrent() ? result : -1;
+  const ssize_t result = Read(lpBuf, uiBufSize);
+  if (!generation.IsCurrent())
+  {
+    RetireRevokedTransfers();
+    return -1;
+  }
+  return result;
 }
 
 ssize_t CCurlFile::Read(void* lpBuf,
@@ -1806,8 +2068,10 @@ ssize_t CCurlFile::Read(void* lpBuf,
 
   FileOperationStatus status;
   const ssize_t bytes = m_state->Read(lpBuf, uiBufSize, status);
+  RetireCancelledStandby();
   if (!operation.generation.IsCurrent())
   {
+    RetireRevokedTransfers();
     SetOperationResult(result, operation, {FileOperationStatusCode::STALE, 0, 0});
     return -1;
   }
@@ -1978,7 +2242,7 @@ ssize_t CCurlFile::CReadState::Read(void* lpBuf,
                                     FileOperationStatus& status)
 {
   status = {};
-  if (IsTransportCancellationRequested())
+  if (RetireCancelledTransfer())
   {
     status.code = FileOperationStatusCode::CANCELLED;
     return 0;
@@ -1993,6 +2257,12 @@ ssize_t CCurlFile::CReadState::Read(void* lpBuf,
 
     if (result == FILLBUFFER_NO_DATA)
       return 0;
+  }
+
+  if (RetireCancelledTransfer())
+  {
+    status.code = FileOperationStatusCode::CANCELLED;
+    return 0;
   }
 
   /* ensure only available data is considered */
@@ -2029,11 +2299,8 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus&
   // doesn't exceed required size already
   while (m_buffer.getMaxReadSize() < want && m_buffer.getMaxWriteSize() > 0 )
   {
-    if (IsTransportCancellationRequested())
+    if (RetireCancelledTransfer())
     {
-      if (m_multiHandle && m_easyHandle && m_stillRunning)
-        g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
-      m_stillRunning = 0;
       status.code = FileOperationStatusCode::CANCELLED;
       return FILLBUFFER_NO_DATA;
     }
@@ -2053,7 +2320,17 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus&
       continue;
     }
 
+    if (!m_multiHandle || !m_attached)
+    {
+      status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, CURLM_BAD_HANDLE, 0};
+      return FILLBUFFER_FAIL;
+    }
     CURLMcode result = g_curlInterface.multi_perform(m_multiHandle, &m_stillRunning);
+    if (RetireCancelledTransfer())
+    {
+      status.code = FileOperationStatusCode::CANCELLED;
+      return FILLBUFFER_NO_DATA;
+    }
     if (!m_stillRunning)
     {
       if (result == CURLM_OK)
@@ -2122,6 +2399,7 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus&
               // For all other errors, abort the operation
               status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
                         msg->data.result, httpCode};
+              DetachTransfer();
               return FILLBUFFER_FAIL;
             }
           }
@@ -2135,8 +2413,11 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus&
         }
 
         // Close handle
-        if (m_multiHandle && m_easyHandle)
-          g_curlInterface.multi_remove_handle(m_multiHandle, m_easyHandle);
+        if (!DetachTransfer())
+        {
+          status = {FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, CURLM_BAD_HANDLE, 0};
+          return FILLBUFFER_FAIL;
+        }
 
         // Reset all the stuff like we would in Disconnect()
         m_buffer.Clear();
@@ -2151,7 +2432,9 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus&
         {
           // Connect + seek to current position (again)
           SetResume();
-          g_curlInterface.multi_add_handle(m_multiHandle, m_easyHandle);
+          if (!AttachTransfer(status))
+            return FILLBUFFER_FAIL;
+          m_stillRunning = 1;
 
           CLog::Log(LOGWARNING,
                     "CCurlFile::CReadState::{} - ({}) range fallback reconnect",
@@ -2177,6 +2460,14 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus&
     {
       case CURLM_OK:
       {
+        // multi_perform may have satisfied the consumer without completing the
+        // transfer. Return those bytes now; only wait when more progress is needed.
+        if (m_buffer.getMaxReadSize() >= want || m_buffer.getMaxWriteSize() == 0)
+        {
+          status.code = FileOperationStatusCode::SUCCESS;
+          return FILLBUFFER_OK;
+        }
+
         long timeout = 0;
         if (CURLM_OK != g_curlInterface.multi_timeout(m_multiHandle, &timeout) || timeout == -1 ||
             timeout < 200)
@@ -2210,6 +2501,11 @@ int8_t CCurlFile::CReadState::FillBuffer(unsigned int want, FileOperationStatus&
       }
       break;
     }
+  }
+  if (RetireCancelledTransfer())
+  {
+    status.code = FileOperationStatusCode::CANCELLED;
+    return FILLBUFFER_NO_DATA;
   }
   return FILLBUFFER_OK;
 }

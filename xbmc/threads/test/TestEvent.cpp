@@ -10,6 +10,10 @@
 #include "application/Application.h"
 #include "application/ApplicationEventWait.h"
 #include "application/ApplicationWakeSignal.h"
+#include "dialogs/BusyDialogWait.h"
+#include "filesystem/VirtualDirectory.h"
+#include "filesystem/PluginDirectory.h"
+#include "FileItemList.h"
 #include "ServiceBroker.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "guilib/GUIMessage.h"
@@ -20,6 +24,10 @@
 #include "input/cec/ICecInputProvider.h"
 #include "input/keyboard/Key.h"
 #include "interfaces/generic/ILanguageInvocationHandler.h"
+#include "interfaces/generic/ILanguageInvoker.h"
+#include "interfaces/generic/LanguageInvokerThread.h"
+#include "interfaces/generic/ScriptRunner.h"
+#include "interfaces/generic/RunningScriptsHandler.h"
 #include "interfaces/generic/ScriptInvocationManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "threads/Event.h"
@@ -32,6 +40,7 @@
 #include <memory>
 #include <mutex>
 #include <stdio.h>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -1685,6 +1694,103 @@ public:
 };
 } // namespace
 
+namespace
+{
+class ControlledReusableInvoker : public ILanguageInvoker
+{
+public:
+  ControlledReusableInvoker() : ILanguageInvoker(nullptr) {}
+  CEvent entered, proceed, retired;
+  std::atomic_int executions{0};
+  std::atomic_int stops{0};
+
+protected:
+  bool execute(const std::string&, const std::vector<std::string>&) override
+  {
+    setState(InvokerStateRunning);
+    ++executions;
+    entered.Set();
+    if (!proceed.Wait(5s))
+    {
+      setState(InvokerStateFailed);
+      return false;
+    }
+    setState(InvokerStateScriptDone);
+    return true;
+  }
+  bool stop(bool) override
+  {
+    ++stops;
+    proceed.Set();
+    return true;
+  }
+  void requestStop() override { stop(false); }
+  void onExecutionDone() override { retired.Set(); }
+};
+
+class ControlledPresentationInvoker : public ControlledReusableInvoker
+{
+public:
+  std::atomic_uint observed{0};
+  std::atomic_int observedExecution{-1};
+
+protected:
+  bool execute(const std::string& script, const std::vector<std::string>& arguments) override
+  {
+    unsigned mask = 0;
+    if (CLanguageInvokerThread::CurrentExecutionIsBackgroundRefresh())
+      mask |= 1;
+    if (CScriptRunner::SuppressBusyDialogBuiltin("ActivateWindow", {"busydialognocancel"}))
+      mask |= 2;
+    if (CScriptRunner::SuppressBusyDialogBuiltin("Dialog.Close", {"10160", "force"}))
+      mask |= 4;
+    if (CScriptRunner::SuppressBusyDialogBuiltin("ActivateWindow", {"okdialog"}) ||
+        CScriptRunner::SuppressBusyDialogBuiltin("Dialog.Close", {"all"}) ||
+        CScriptRunner::SuppressBusyDialogBuiltin("ActivateWindow", {}) ||
+        CScriptRunner::SuppressBusyDialogBuiltin("RunPlugin", {"busydialognocancel"}))
+      mask |= 8;
+    observed.store(mask);
+    observedExecution.store(CLanguageInvokerThread::CurrentExecutionIdForDiagnostics());
+    return ControlledReusableInvoker::execute(script, arguments);
+  }
+};
+
+class ControlledRetirementInvoker : public ControlledReusableInvoker
+{
+public:
+  CEvent stopEntered{true}, allowStop{true};
+  bool releaseExecutionOnStop{true};
+
+protected:
+  bool stop(bool) override
+  {
+    ++stops;
+    stopEntered.Set();
+    if (!allowStop.Wait(5s))
+      return false;
+    if (releaseExecutionOnStop)
+      proceed.Set();
+    return true;
+  }
+};
+
+class TestPluginHandleClaim : public CRunningScriptsHandler<int>
+{
+public:
+  static void Qualify()
+  {
+    int oldRequest = 0, newRequest = 0;
+    const auto handle = GetNewScriptHandle(&oldRequest);
+    EXPECT_FALSE(TryReuseScriptHandle(handle, &newRequest));
+    EXPECT_EQ(GetScriptFromHandle(handle), &oldRequest);
+    RemoveScriptHandle(handle);
+    EXPECT_TRUE(TryReuseScriptHandle(handle, &newRequest));
+    EXPECT_EQ(GetScriptFromHandle(handle), &newRequest);
+    RemoveScriptHandle(handle);
+  }
+};
+} // namespace
+
 // Use a separate manager, not the process-global Python handler registry. The
 // completion record models manager bookkeeping only, not a running thread.
 class CTestScriptInvocationManagerAccess
@@ -1719,13 +1825,302 @@ public:
     EXPECT_FALSE(manager.HasPendingOwnerWork());
   }
 
+  static void QualifyCompletionObservers()
+  {
+    CScriptInvocationManager manager;
+    manager.m_scripts.emplace(42, CScriptInvocationManager::LanguageInvokerThread{
+                                     nullptr, "observed-script", false});
+    CEvent first(true), second(true), removed(true), unrelated(true);
+    manager.ObserveCompletion(42, first);
+    manager.ObserveCompletion(42, second);
+    manager.ObserveCompletion(42, removed);
+    manager.RemoveCompletionObserver(42, removed);
+    manager.m_scripts.emplace(43, CScriptInvocationManager::LanguageInvokerThread{
+                                     nullptr, "other-script", false});
+    manager.ObserveCompletion(43, unrelated);
+    EXPECT_FALSE(first.Signaled());
+    EXPECT_FALSE(second.Signaled());
+    manager.OnExecutionDone(42);
+    EXPECT_TRUE(first.Signaled());
+    EXPECT_TRUE(second.Signaled());
+    EXPECT_FALSE(removed.Signaled());
+    EXPECT_FALSE(unrelated.Signaled());
+    first.Reset();
+    manager.OnExecutionDone(42);
+    EXPECT_FALSE(first.Signaled());
+    CEvent late(true), missing(true);
+    manager.ObserveCompletion(42, late);
+    manager.ObserveCompletion(99, missing);
+    EXPECT_TRUE(late.Signaled());
+    EXPECT_TRUE(missing.Signaled());
+    manager.RemoveCompletionObserver(43, unrelated);
+    manager.OnExecutionDone(43);
+    EXPECT_FALSE(unrelated.Signaled());
+    manager.Process();
+  }
+
+  static void QualifyReusableExecution()
+  {
+    auto invoker = std::make_shared<ControlledReusableInvoker>();
+    CEvent firstDone(true), secondDone(true);
+    CScriptInvocationManager manager;
+    auto admit = [&] {
+      std::unique_lock lock(manager.m_critSection);
+      return manager.AdmitExecutionLocked("reusable-script", invoker, {}, {}, true, 17);
+    };
+    const int first = admit();
+    ASSERT_GE(first, 0);
+    manager.ObserveCompletion(first, firstDone);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    invoker->proceed.Set();
+    ASSERT_TRUE(firstDone.Wait(5s));
+    EXPECT_FALSE(manager.IsRunning(first));
+    EXPECT_FALSE(manager.IsRunning("reusable-script"));
+    EXPECT_EQ(manager.GetReusablePluginHandle("reusable-script"), 17);
+    EXPECT_FALSE(invoker->retired.Signaled());
+    const int second = admit();
+    ASSERT_GT(second, first);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    EXPECT_EQ(invoker->GetId(), first);
+    EXPECT_EQ(invoker->executions.load(), 2);
+    manager.ObserveCompletion(second, secondDone);
+    manager.OnExecutionDone(first);
+    EXPECT_FALSE(manager.Stop(first));
+    manager.RequestStop(first);
+    EXPECT_EQ(invoker->stops.load(), 0);
+    EXPECT_FALSE(secondDone.Signaled());
+    EXPECT_TRUE(manager.IsRunning(second));
+    EXPECT_TRUE(manager.IsRunning("reusable-script"));
+    manager.RemoveCompletionObserver(first, firstDone);
+    ASSERT_TRUE(manager.Stop(second, true));
+    EXPECT_TRUE(secondDone.Signaled());
+    manager.RemoveCompletionObserver(second, secondDone);
+    EXPECT_TRUE(invoker->retired.Signaled());
+    manager.Process();
+    EXPECT_FALSE(manager.IsRunning(second));
+    EXPECT_FALSE(manager.IsRunning("reusable-script"));
+  }
+
+  static void QualifyBackgroundRefreshPresentation()
+  {
+    auto invoker = std::make_shared<ControlledPresentationInvoker>();
+    CEvent firstDone(true), secondDone(true), thirdDone(true);
+    CScriptInvocationManager manager;
+    auto admit = [&](bool backgroundRefresh) {
+      std::unique_lock lock(manager.m_critSection);
+      return manager.AdmitExecutionLocked("presentation-script", invoker, {}, {}, true, 37,
+                                          backgroundRefresh);
+    };
+    const int first = admit(true);
+    ASSERT_GE(first, 0);
+    manager.ObserveCompletion(first, firstDone);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    EXPECT_EQ(invoker->observed.load(), 7u);
+    EXPECT_EQ(invoker->observedExecution.load(), first);
+    EXPECT_EQ(CLanguageInvokerThread::CurrentExecutionIdForDiagnostics(), -1);
+    EXPECT_FALSE(CScriptRunner::SuppressBusyDialogBuiltin("ActivateWindow", {"10160"}));
+    invoker->proceed.Set();
+    ASSERT_TRUE(firstDone.Wait(5s));
+    manager.RemoveCompletionObserver(first, firstDone);
+
+    const int second = admit(false);
+    ASSERT_GT(second, first);
+    manager.ObserveCompletion(second, secondDone);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    EXPECT_EQ(invoker->GetId(), first);
+    EXPECT_EQ(invoker->observed.load(), 0u);
+    EXPECT_EQ(invoker->observedExecution.load(), second);
+    invoker->proceed.Set();
+    ASSERT_TRUE(secondDone.Wait(5s));
+    manager.RemoveCompletionObserver(second, secondDone);
+
+    const int third = admit(true);
+    ASSERT_GT(third, second);
+    manager.ObserveCompletion(third, thirdDone);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    EXPECT_EQ(invoker->GetId(), first);
+    EXPECT_EQ(invoker->observed.load(), 7u);
+    EXPECT_EQ(invoker->observedExecution.load(), third);
+    ASSERT_TRUE(manager.Stop(third, true));
+    EXPECT_TRUE(thirdDone.Signaled());
+    manager.RemoveCompletionObserver(third, thirdDone);
+    manager.Process();
+  }
+
+  static void QualifyIdleInterpreterRetirement()
+  {
+    auto invoker = std::make_shared<ControlledReusableInvoker>();
+    CEvent done(true);
+    CScriptInvocationManager manager;
+    int id;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      id = manager.AdmitExecutionLocked("idle-script", invoker, {}, {}, true, 23);
+    }
+    manager.ObserveCompletion(id, done);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    invoker->proceed.Set();
+    ASSERT_TRUE(done.Wait(5s));
+    manager.RemoveCompletionObserver(id, done);
+    manager.Process();
+    EXPECT_FALSE(invoker->retired.Signaled());
+    manager.Uninitialize();
+    EXPECT_TRUE(invoker->retired.Signaled());
+    EXPECT_FALSE(manager.IsRunning(id));
+  }
+
+  static void QualifyIndependentRetirement()
+  {
+    auto invoker = std::make_shared<ControlledRetirementInvoker>();
+    CEvent executionDone(true);
+    CScriptInvocationManager manager;
+    int id;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      id = manager.AdmitExecutionLocked("retiring-script", invoker, {}, {}, true, 31);
+    }
+    ASSERT_GE(id, 0);
+    manager.ObserveCompletion(id, executionDone);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    ASSERT_TRUE(manager.RetireAsync(id));
+    ASSERT_TRUE(invoker->stopEntered.Wait(5s));
+    std::shared_ptr<CScriptInvocationManager::StopOperation> stop;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      stop = manager.m_scripts.at(id).stop;
+    }
+    ASSERT_NE(stop, nullptr);
+    EXPECT_FALSE(stop->completed.Signaled());
+    EXPECT_EQ(manager.GetReusablePluginHandle("retiring-script"), -1);
+    EXPECT_TRUE(manager.RetireAsync(id));
+    EXPECT_EQ(invoker->stops.load(), 1);
+
+    // Let the interpreter publish retirement while the stop operation is
+    // deliberately held. Owner reconciliation must not join that operation.
+    invoker->proceed.Set();
+    ASSERT_TRUE(executionDone.Wait(5s));
+    EXPECT_TRUE(invoker->retired.Signaled());
+    manager.Process();
+    {
+      std::unique_lock lock(manager.m_critSection);
+      EXPECT_TRUE(manager.m_scripts.contains(id));
+    }
+    EXPECT_FALSE(stop->completed.Signaled());
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    invoker->allowStop.Set();
+    ASSERT_TRUE(stop->completed.Wait(5s));
+    EXPECT_TRUE(stop->result);
+    EXPECT_TRUE(manager.HasPendingOwnerWork());
+    manager.RemoveCompletionObserver(id, executionDone);
+    manager.Process();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+    EXPECT_FALSE(manager.RetireAsync(id));
+    EXPECT_EQ(invoker->stops.load(), 1);
+  }
+
+  static void QualifyStopCompletesBeforeExecution()
+  {
+    auto invoker = std::make_shared<ControlledRetirementInvoker>();
+    invoker->releaseExecutionOnStop = false;
+    CEvent executionDone(true), synchronousStarted(true);
+    CScriptInvocationManager manager;
+    int id;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      id = manager.AdmitExecutionLocked("stop-first-script", invoker, {}, {}, true, 35);
+    }
+    ASSERT_GE(id, 0);
+    manager.ObserveCompletion(id, executionDone);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    ASSERT_TRUE(manager.RetireAsync(id));
+    ASSERT_TRUE(invoker->stopEntered.Wait(5s));
+    std::shared_ptr<CScriptInvocationManager::StopOperation> stop;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      stop = manager.m_scripts.at(id).stop;
+    }
+    ASSERT_NE(stop, nullptr);
+    invoker->allowStop.Set();
+    ASSERT_TRUE(stop->completed.Wait(5s));
+    EXPECT_TRUE(stop->result);
+    EXPECT_FALSE(executionDone.Signaled());
+    manager.Process();
+    EXPECT_TRUE(manager.IsRunning(id));
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+
+    // A synchronous caller joins the existing retirement rather than
+    // issuing a second language-specific stop to the interpreter.
+    auto synchronous = std::async(std::launch::async, [&] {
+      synchronousStarted.Set();
+      return manager.Stop(id, true);
+    });
+    ASSERT_TRUE(synchronousStarted.Wait(5s));
+    EXPECT_EQ(synchronous.wait_for(0ms), std::future_status::timeout);
+    invoker->proceed.Set();
+    ASSERT_EQ(synchronous.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(synchronous.get());
+    EXPECT_TRUE(executionDone.Signaled());
+    EXPECT_TRUE(invoker->retired.Signaled());
+    EXPECT_EQ(invoker->stops.load(), 1);
+    manager.RemoveCompletionObserver(id, executionDone);
+    manager.Process();
+    EXPECT_FALSE(manager.HasPendingOwnerWork());
+  }
+
+  static void QualifyRetirementAtShutdown()
+  {
+    auto invoker = std::make_shared<ControlledRetirementInvoker>();
+    CEvent shutdownRevoked(true);
+    CScriptInvocationManager manager;
+    int id;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      id = manager.AdmitExecutionLocked("shutdown-retiring-script", invoker, {}, {}, true, 41);
+    }
+    ASSERT_GE(id, 0);
+    ASSERT_TRUE(invoker->entered.Wait(5s));
+    ASSERT_TRUE(manager.RetireAsync(id));
+    ASSERT_TRUE(invoker->stopEntered.Wait(5s));
+    std::shared_ptr<CScriptInvocationManager::StopOperation> stop;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      stop = manager.m_scripts.at(id).stop;
+    }
+    ASSERT_NE(stop, nullptr);
+    EXPECT_FALSE(stop->completed.Signaled());
+    manager.ObserveCompletion(id, shutdownRevoked);
+    auto shutdown = std::async(std::launch::async, [&] { manager.Uninitialize(); });
+    // Registry retirement wakes this observer before waiting for the physical
+    // stop operation; hold the backend until that exact boundary is reached.
+    ASSERT_TRUE(shutdownRevoked.Wait(5s));
+    EXPECT_FALSE(stop->completed.Signaled());
+    EXPECT_EQ(shutdown.wait_for(0ms), std::future_status::timeout);
+    {
+      std::unique_lock lock(manager.m_critSection);
+      EXPECT_TRUE(manager.m_admissionClosed);
+      EXPECT_EQ(manager.AdmitExecutionLocked("late-script", invoker, {}, {}, false, -1), -1);
+    }
+    invoker->allowStop.Set();
+    ASSERT_EQ(shutdown.wait_for(5s), std::future_status::ready);
+    shutdown.get();
+    EXPECT_TRUE(stop->completed.Signaled());
+    EXPECT_TRUE(invoker->retired.Signaled());
+    EXPECT_EQ(invoker->stops.load(), 1);
+    EXPECT_FALSE(manager.IsRunning(id));
+    EXPECT_FALSE(manager.RetireAsync(id));
+    {
+      std::unique_lock lock(manager.m_critSection);
+      EXPECT_TRUE(manager.m_scripts.empty());
+      EXPECT_EQ(manager.AdmitExecutionLocked("late-script", invoker, {}, {}, false, -1), -1);
+    }
+  }
+
   static void QualifyExactCompletion()
   {
     ScopedMessengerWakePort port;
     CScriptInvocationManager manager;
     manager.m_scripts.emplace(42, CScriptInvocationManager::LanguageInvokerThread{
                                      nullptr, "owner-test-script", false});
-    manager.m_scriptPaths.emplace("owner-test-script", 42);
     auto& signal = port.current->WorkAvailable();
     const auto before = signal.Snapshot();
     constexpr auto script = CApplicationWakeSignal::ReasonBit(ApplicationWakeReason::SCRIPT_WORK);
@@ -1740,15 +2135,97 @@ public:
     EXPECT_EQ(signal.Snapshot(), completed);
     manager.Process();
     EXPECT_FALSE(manager.HasPendingOwnerWork());
-    EXPECT_TRUE(manager.m_scriptPaths.empty());
+    EXPECT_TRUE(manager.m_scripts.empty());
     manager.OnExecutionDone(42);
     EXPECT_EQ(signal.Snapshot(), completed);
   }
 };
 
+TEST(TestApplicationScriptWork, IndependentRetirementWaitsForBothCompletions)
+{
+  CTestScriptInvocationManagerAccess::QualifyIndependentRetirement();
+}
+
+TEST(TestApplicationScriptWork, StopCompletionDoesNotRetireLiveExecution)
+{
+  CTestScriptInvocationManagerAccess::QualifyStopCompletesBeforeExecution();
+}
+
+TEST(TestApplicationScriptWork, ShutdownDrainsAdmittedRetirementAndClosesAdmission)
+{
+  CTestScriptInvocationManagerAccess::QualifyRetirementAtShutdown();
+}
+
+TEST(TestApplicationScriptWork, PythonBusyBuiltinProtectsCancellableDialog)
+{
+  EXPECT_TRUE(CScriptRunner::IsProtectedBusyDialogBuiltin("ActivateWindow", {"busydialog"}));
+  EXPECT_TRUE(CScriptRunner::IsProtectedBusyDialogBuiltin("CloseDialog", {"10138"}));
+  EXPECT_TRUE(CScriptRunner::IsProtectedBusyDialogBuiltin("Dialog.Close", {"10138", "true"}));
+  EXPECT_TRUE(CScriptRunner::IsProtectedBusyDialogBuiltin("DIALOG.CLOSE", {"busydialog"}));
+  EXPECT_FALSE(CScriptRunner::IsProtectedBusyDialogBuiltin("Dialog.Close", {"10160"}));
+  EXPECT_FALSE(CScriptRunner::IsProtectedBusyDialogBuiltin("Dialog.Close", {"all"}));
+  EXPECT_FALSE(CScriptRunner::IsProtectedBusyDialogBuiltin("Dialog.Close", {"okdialog"}));
+  EXPECT_FALSE(CScriptRunner::IsProtectedBusyDialogBuiltin("RunPlugin", {"10138"}));
+  EXPECT_FALSE(CScriptRunner::IsProtectedBusyDialogBuiltin("Dialog.Close", {}));
+}
+
+TEST(TestApplicationScriptWork, BackgroundRefreshBusyPolicyFollowsExactExecution)
+{
+  CTestScriptInvocationManagerAccess::QualifyBackgroundRefreshPresentation();
+}
+
+TEST(TestApplicationScriptWork, ReusedInterpreterHasExactExecutionAuthority)
+{
+  CTestScriptInvocationManagerAccess::QualifyReusableExecution();
+}
+
+TEST(TestApplicationScriptWork, CompletedReusableInterpreterRetiresOnShutdown)
+{
+  CTestScriptInvocationManagerAccess::QualifyIdleInterpreterRetirement();
+}
+
+TEST(TestApplicationScriptWork, ReusedPluginHandleCannotReplaceLiveRequest)
+{
+  TestPluginHandleClaim::Qualify();
+}
+
 TEST(TestApplicationScriptWork, UnknownHandlersKeepCompatibilityAndObservedHandlersQuiesce)
 {
   CTestScriptInvocationManagerAccess::QualifyHandlerDemand();
+}
+
+TEST(TestApplicationScriptWork, CompletionObserversWakeExactlyAndDetach)
+{
+  CTestScriptInvocationManagerAccess::QualifyCompletionObservers();
+}
+
+class CTestScriptRunnerAccess
+{
+public:
+  static void QualifyCancellationWake()
+  {
+    class TestPluginDirectory : public XFILE::CPluginDirectory
+    {
+    public:
+      CScriptRunner& Runner() { return *this; }
+    } directory;
+    auto& event = directory.Runner().m_scriptDone;
+    EXPECT_FALSE(event.Signaled());
+    std::promise<bool> result;
+    auto completion = result.get_future();
+    std::thread waiter([&] { result.set_value(event.Wait(5s)); });
+    directory.CancelDirectory();
+    waiter.join();
+    EXPECT_TRUE(completion.get());
+    event.Reset();
+    directory.CancelDirectory();
+    EXPECT_FALSE(event.Signaled());
+  }
+};
+
+TEST(TestApplicationScriptWork, PluginCancellationWakesResultWaitOnce)
+{
+  CTestScriptRunnerAccess::QualifyCancellationWake();
 }
 
 TEST(TestApplicationScriptWork, ExactCompletionPublishesOnceUntilReconciled)
@@ -2026,4 +2503,447 @@ TEST(TestApplicationEventWait, SignalledAutoResetEventIsConsumedOnce)
       done, 0ms, frameMove, graphics));
   EXPECT_EQ(graphics.exit(), 0u);
   EXPECT_EQ(frameMove.exit(), 1u);
+}
+
+TEST(TestApplicationEventWait, VoidOwnerWaitAdmitsExternalCaller)
+{
+  CCriticalSection frameMove;
+  CCriticalSection graphics;
+  frameMove.lock();
+  graphics.lock();
+  bool admitted = false;
+  KODI::APPLICATION::WaitWithExternalCalls(frameMove, graphics, [&]
+  {
+    std::thread external([&]
+    {
+      std::unique_lock frame(frameMove, std::try_to_lock);
+      if (!frame.owns_lock())
+        return;
+      std::unique_lock gfx(graphics, std::try_to_lock);
+      admitted = gfx.owns_lock();
+    });
+    external.join();
+  });
+  EXPECT_TRUE(admitted);
+  EXPECT_EQ(graphics.exit(), 1u);
+  EXPECT_EQ(frameMove.exit(), 1u);
+}
+
+TEST(TestApplicationEventWait, ThrowingOwnerWaitRestoresRecursiveOwnership)
+{
+  CCriticalSection frameMove;
+  CCriticalSection graphics;
+  frameMove.lock();
+  frameMove.lock();
+  graphics.lock();
+  EXPECT_THROW(KODI::APPLICATION::WaitWithExternalCalls(frameMove, graphics, []
+               { throw std::runtime_error("wait failed"); }), std::runtime_error);
+  EXPECT_EQ(graphics.exit(), 1u);
+  EXPECT_EQ(frameMove.exit(), 2u);
+}
+
+
+TEST(TestApplicationEventWait, BusyDialogRepeatedWaitsAdmitExternalCalls)
+{
+  CCriticalSection frameMove;
+  CCriticalSection graphics;
+  CEvent event;
+  frameMove.lock();
+  frameMove.lock();
+  graphics.lock();
+  unsigned int waits = 0;
+  unsigned int serviced = 0;
+  unsigned int admissions = 0;
+  EXPECT_TRUE(KODI::GUI::WaitForBusyDialogEvent(
+      [&]
+      {
+        return KODI::APPLICATION::WaitWithExternalCalls(frameMove, graphics, [&]
+        {
+          ++waits;
+          std::thread external([&]
+          {
+            std::unique_lock frame(frameMove, std::try_to_lock);
+            if (!frame.owns_lock())
+              return;
+            std::unique_lock gfx(graphics, std::try_to_lock);
+            if (gfx.owns_lock())
+              ++admissions;
+          });
+          external.join();
+          if (waits == 3)
+            event.Set();
+          return event.Wait(std::chrono::milliseconds(0));
+        });
+      },
+      [&]
+      {
+        ++serviced;
+        const auto gfxDepth = graphics.exit();
+        const auto frameDepth = frameMove.exit();
+        EXPECT_EQ(gfxDepth, 1u);
+        EXPECT_EQ(frameDepth, 2u);
+        frameMove.restore(frameDepth);
+        graphics.restore(gfxDepth);
+        return true;
+      }));
+  EXPECT_EQ(waits, 3u);
+  EXPECT_EQ(serviced, 2u);
+  EXPECT_EQ(admissions, 3u);
+  EXPECT_FALSE(event.Wait(std::chrono::milliseconds(0)));
+  EXPECT_EQ(graphics.exit(), 1u);
+  EXPECT_EQ(frameMove.exit(), 2u);
+}
+
+TEST(TestApplicationEventWait, BusyDialogCancellationDoesNotConsumeLaterEvent)
+{
+  CEvent event;
+  unsigned int waits = 0;
+  EXPECT_FALSE(KODI::GUI::WaitForBusyDialogEvent(
+      [&]
+      {
+        ++waits;
+        return event.Wait(std::chrono::milliseconds(0));
+      },
+      [&]
+      {
+        event.Set();
+        return false;
+      }));
+  EXPECT_EQ(waits, 1u);
+  EXPECT_TRUE(event.Wait(std::chrono::milliseconds(0)));
+}
+
+TEST(TestApplicationEventWait, BusyDialogRegistrationRejectsRetirementAndReplacement)
+{
+  auto original = std::make_shared<int>(1);
+  const std::weak_ptr<int> identity = original;
+  std::weak_ptr<int> current = original;
+  EXPECT_EQ(KODI::GUI::PinBusyDialogRegistration(identity, current), original);
+  // The original may still be alive due to a render snapshot, but its old
+  // registration cannot authorize access to another instance.
+  auto replacement = std::make_shared<int>(2);
+  current = replacement;
+  EXPECT_FALSE(KODI::GUI::PinBusyDialogRegistration(identity, current));
+  current.reset();
+  EXPECT_FALSE(KODI::GUI::PinBusyDialogRegistration(identity, current));
+  original.reset();
+  EXPECT_TRUE(identity.expired());
+  EXPECT_FALSE(KODI::GUI::PinBusyDialogRegistration(identity, identity));
+}
+
+namespace
+{
+class DirectoryRequestTestSource : public XFILE::CVirtualDirectory
+{
+public:
+  bool SetBackend(std::shared_ptr<XFILE::IDirectory> backend)
+  {
+    return PublishDirImpl(backend);
+  }
+};
+
+class DirectoryRequestTestBackend : public XFILE::IDirectory
+{
+public:
+  DirectoryRequestTestBackend(CEvent& entered, CEvent& finish)
+    : m_entered(entered), m_finish(finish)
+  {
+  }
+
+  bool GetDirectory(const CURL&, CFileItemList&) override { return false; }
+  void CancelDirectory() override
+  {
+    m_entered.Set();
+    m_finish.Wait(5s);
+  }
+
+private:
+  CEvent& m_entered;
+  CEvent& m_finish;
+};
+} // namespace
+
+TEST(TestDirectoryRequest, ConfigurationIsIndependentOfWindowChanges)
+{
+  XFILE::CVirtualDirectory source;
+  source.AllowNonLocalSources(false);
+  source.SetMask(".mkv|");
+  CMediaSource share;
+  share.strName = "Original";
+  share.strPath = "/original/";
+  source.SetSources({share});
+  auto request = source.CreateRequest();
+  share.strPath = "/replacement/";
+  source.SetSources({share});
+  source.SetMask(".mp3|");
+  EXPECT_EQ(request->GetNumberOfSources(), 1u);
+  EXPECT_EQ((*request)[0].strPath, "/original/");
+  EXPECT_TRUE(request->IsAllowed(CURL("/test/movie.mkv")));
+  EXPECT_FALSE(request->IsAllowed(CURL("/test/song.mp3")));
+  std::vector<CMediaSource> sources;
+  request->GetSources(sources);
+  ASSERT_EQ(sources.size(), 1u);
+  EXPECT_EQ(sources.front().strPath, "/original/");
+}
+
+TEST(TestDirectoryRequest, NewRequestDoesNotInheritBackend)
+{
+  DirectoryRequestTestSource source;
+  CEvent entered;
+  CEvent finish;
+  auto backend = std::make_shared<DirectoryRequestTestBackend>(entered, finish);
+  ASSERT_TRUE(source.SetBackend(backend));
+  auto first = source.CreateRequest();
+  auto second = source.CreateRequest();
+  EXPECT_EQ(source.GetDirImpl(), backend);
+  EXPECT_FALSE(first->GetDirImpl());
+  EXPECT_FALSE(second->GetDirImpl());
+  first->ReleaseDirImpl();
+  EXPECT_EQ(source.GetDirImpl(), backend);
+}
+
+TEST(TestDirectoryRequest, CancellationPinsBackendAcrossRetirement)
+{
+  DirectoryRequestTestSource source;
+  CEvent entered;
+  CEvent finish;
+  auto backend = std::make_shared<DirectoryRequestTestBackend>(entered, finish);
+  const std::weak_ptr<XFILE::IDirectory> identity = backend;
+  ASSERT_TRUE(source.SetBackend(std::move(backend)));
+  std::thread cancel([&] { source.CancelDirectory(); });
+  const bool started = entered.Wait(5s);
+  EXPECT_TRUE(started);
+  source.ReleaseDirImpl();
+  EXPECT_FALSE(source.GetDirImpl());
+  if (started)
+  {
+    EXPECT_FALSE(identity.expired());
+  }
+  finish.Set();
+  cancel.join();
+  EXPECT_TRUE(identity.expired());
+}
+
+TEST(TestDirectoryRequest, CancellationBeforeBackendPublicationRejectsLateBackend)
+{
+  DirectoryRequestTestSource source;
+  CEvent entered;
+  CEvent finish;
+  auto backend = std::make_shared<DirectoryRequestTestBackend>(entered, finish);
+  source.CancelDirectory();
+
+  EXPECT_FALSE(source.SetBackend(backend));
+  EXPECT_FALSE(source.GetDirImpl());
+}
+
+TEST(TestDirectoryRequest, CancellationBeforeWorkerStartPreventsDirectoryWork)
+{
+  XFILE::CVirtualDirectory source;
+  source.AllowNonLocalSources(false);
+  XFILE::CGetDirectoryItems request(source, CURL("smb://example.invalid/share"), false, false);
+  request.Cancel();
+  request.Run();
+
+  EXPECT_TRUE(request.WasCancelled());
+  EXPECT_FALSE(request.GetResult());
+  EXPECT_FALSE(request.TakeResult());
+  EXPECT_FALSE(request.GetDirImpl());
+}
+
+TEST(TestDirectoryRequest, SuccessfulEmptyListingTransfersExactlyOnce)
+{
+  XFILE::CVirtualDirectory source;
+  source.AllowNonLocalSources(false);
+  XFILE::CGetDirectoryItems request(source, CURL(""), false, false);
+  EXPECT_FALSE(request.GetResult());
+  EXPECT_FALSE(request.TakeResult());
+
+  std::thread worker([&] { request.Run(); });
+  worker.join();
+
+  ASSERT_TRUE(request.GetResult());
+  auto result = request.TakeResult();
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->IsEmpty());
+  EXPECT_TRUE(result->GetPath().empty());
+  EXPECT_FALSE(request.GetResult());
+  EXPECT_FALSE(request.TakeResult());
+  request.Run();
+  EXPECT_FALSE(request.TakeResult());
+}
+
+TEST(TestDirectoryRequest, CompletedListingsRemainIndependentAcrossRequests)
+{
+  XFILE::CVirtualDirectory source;
+  source.AllowNonLocalSources(false);
+  XFILE::CGetDirectoryItems first(source, CURL(""), false, false);
+  const CURL secondUrl("files://");
+  XFILE::CGetDirectoryItems second(source, secondUrl, false, false);
+
+  std::thread firstWorker([&] { first.Run(); });
+  std::thread secondWorker([&] { second.Run(); });
+  firstWorker.join();
+  secondWorker.join();
+
+  auto firstResult = first.TakeResult();
+  auto secondResult = second.TakeResult();
+  ASSERT_TRUE(firstResult);
+  ASSERT_TRUE(secondResult);
+  EXPECT_NE(firstResult.get(), secondResult.get());
+  EXPECT_TRUE(firstResult->GetPath().empty());
+  EXPECT_EQ(secondResult->GetPath(), secondUrl.Get());
+  firstResult->Add(std::make_shared<CFileItem>("private item"));
+  EXPECT_EQ(firstResult->Size(), 1);
+  EXPECT_TRUE(secondResult->IsEmpty());
+}
+
+
+namespace
+{
+class ControlledDirectoryRequestBackend : public XFILE::IDirectory
+{
+public:
+  explicit ControlledDirectoryRequestBackend(bool failFirst = false,
+                                             XFILE::CacheType cacheType = XFILE::CacheType::NEVER)
+    : m_failFirst(failFirst), m_cacheType(cacheType)
+  {
+  }
+
+  bool GetDirectory(const CURL&, CFileItemList& items) override
+  {
+    const int attempt = ++calls;
+    entered.Set();
+    if (!finish.Wait(5s))
+      return false;
+    if (m_failFirst && attempt == 1)
+      return false;
+    items.Add(std::make_shared<CFileItem>("private result"));
+    return true; // deliberately ignores cancellation to exercise late success
+  }
+  bool AllowAll() const override { return true; }
+  XFILE::CacheType GetCacheType(const CURL&) const override { return m_cacheType; }
+  void CancelDirectory() override { ++cancellations; }
+
+  CEvent entered;
+  CEvent finish{true};
+  std::atomic_int calls{0};
+  std::atomic_int cancellations{0};
+
+private:
+  const bool m_failFirst;
+  const XFILE::CacheType m_cacheType;
+};
+
+std::unique_ptr<DirectoryRequestTestSource> MakeControlledDirectoryRequest(
+    const std::shared_ptr<ControlledDirectoryRequestBackend>& backend)
+{
+  auto source = std::make_unique<DirectoryRequestTestSource>();
+  source->AllowNonLocalSources(false);
+  source->SetFlags(XFILE::DIR_FLAG_BYPASS_CACHE);
+  EXPECT_TRUE(source->SetBackend(backend));
+  return source;
+}
+} // namespace
+
+TEST(TestDirectoryRequest, CancelledCompletionCannotTransferLateSuccess)
+{
+  auto backend = std::make_shared<ControlledDirectoryRequestBackend>();
+  XFILE::CGetDirectoryItems request(MakeControlledDirectoryRequest(backend),
+                                   CURL("/kodi-test-directory-request-cancel/"), false, true);
+  std::thread worker([&] { request.Run(); });
+  EXPECT_TRUE(backend->entered.Wait(5s));
+  EXPECT_FALSE(request.GetResult());
+  EXPECT_FALSE(request.TakeResult());
+  request.Run(); // concurrent admission must decline, not touch the listing
+  request.Cancel();
+  request.Cancel();
+  EXPECT_TRUE(request.WasCancelled());
+  backend->finish.Set();
+  worker.join();
+  EXPECT_EQ(backend->calls.load(), 1);
+  EXPECT_EQ(backend->cancellations.load(), 1);
+  EXPECT_FALSE(request.GetResult());
+  EXPECT_FALSE(request.GetDirImpl());
+  EXPECT_FALSE(request.TakeResult());
+  request.Run();
+  EXPECT_EQ(backend->calls.load(), 1);
+}
+
+TEST(TestDirectoryRequest, CancellationRevokesUnclaimedSuccessButNotTransferredResult)
+{
+  XFILE::CVirtualDirectory source;
+  source.AllowNonLocalSources(false);
+  XFILE::CGetDirectoryItems first(source, CURL(""), false, false);
+  first.Run();
+  ASSERT_TRUE(first.GetResult());
+  first.Cancel();
+  EXPECT_TRUE(first.WasCancelled());
+  EXPECT_FALSE(first.GetResult());
+  EXPECT_FALSE(first.TakeResult());
+  first.Run();
+  EXPECT_FALSE(first.TakeResult());
+
+  XFILE::CGetDirectoryItems second(source, CURL(""), false, false);
+  second.Run();
+  auto result = second.TakeResult();
+  ASSERT_TRUE(result);
+  second.Cancel();
+  EXPECT_FALSE(second.WasCancelled());
+  EXPECT_TRUE(result->IsEmpty());
+  EXPECT_FALSE(second.TakeResult());
+}
+
+TEST(TestDirectoryRequest, FailedAttemptMayRetryButCompletedRequestCannotRunAgain)
+{
+  auto backend = std::make_shared<ControlledDirectoryRequestBackend>(true);
+  backend->finish.Set();
+  XFILE::CGetDirectoryItems request(MakeControlledDirectoryRequest(backend),
+                                   CURL("/kodi-test-directory-request-retry/"), false, true);
+  std::thread first([&] { request.Run(); });
+  first.join();
+  EXPECT_FALSE(request.GetResult());
+  EXPECT_EQ(request.GetDirImpl(), backend);
+  EXPECT_FALSE(request.TakeResult());
+  std::thread retry([&] { request.Run(); });
+  retry.join();
+  ASSERT_TRUE(request.GetResult());
+  EXPECT_FALSE(request.GetDirImpl());
+  request.Run();
+  EXPECT_EQ(backend->calls.load(), 2);
+  auto result = request.TakeResult();
+  ASSERT_TRUE(result);
+  EXPECT_EQ(result->Size(), 1);
+  EXPECT_FALSE(request.TakeResult());
+}
+
+TEST(TestDirectoryRequest, RepeatedCancellationNotifiesBackendOnlyOnce)
+{
+  DirectoryRequestTestSource source;
+  auto backend = std::make_shared<ControlledDirectoryRequestBackend>();
+  ASSERT_TRUE(source.SetBackend(backend));
+  source.CancelDirectory();
+  source.CancelDirectory();
+  EXPECT_TRUE(source.IsCancelled());
+  EXPECT_EQ(backend->cancellations.load(), 1);
+}
+
+TEST(TestDirectoryRequest, CancelledCacheableResultCannotPublish)
+{
+  const CURL url("test://private-cache-cancelled/");
+  g_directoryCache.ClearDirectory(url);
+  auto backend = std::make_shared<ControlledDirectoryRequestBackend>(false, XFILE::CacheType::ALWAYS);
+  auto source = MakeControlledDirectoryRequest(backend);
+  source->SetFlags(XFILE::DIR_FLAG_DEFAULTS);
+  XFILE::CGetDirectoryItems request(std::move(source), url, false, true, true);
+  backend->finish.Set();
+  request.Run();
+  ASSERT_TRUE(request.GetResult());
+  CFileItemList observed;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(url, observed, true));
+  request.Cancel();
+  std::unique_ptr<XFILE::CDirectoryCache::PendingWrite> write;
+  EXPECT_FALSE(request.TakeResult(&write));
+  EXPECT_FALSE(write);
+  EXPECT_FALSE(g_directoryCache.GetDirectory(url, observed, true));
+  g_directoryCache.ClearDirectory(url);
 }

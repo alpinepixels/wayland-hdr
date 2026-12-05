@@ -8,14 +8,24 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 class CBookmark;
 class CFileItem;
 
 class CSaveFileState
 {
 public:
-  static void DoWork(CFileItem& item,
-                     CBookmark& bookmark,
-                     bool updatePlayCount);
+  static bool DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount);
+
+  static std::string GetProgressTrackingFile(const CFileItem& item);
+  static bool PublishPendingResume(const CFileItem& item,
+                                   const CBookmark& bookmark,
+                                   uint64_t& generation);
+  static bool GetPendingResume(const std::string& path, CBookmark& bookmark);
+  static void CompletePendingResume(const std::string& path,
+                                   uint64_t generation,
+                                   bool persisted);
 };
 

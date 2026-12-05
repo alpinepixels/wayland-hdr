@@ -26,6 +26,7 @@ class CFileItem;
 class CVideoInfoTag;
 
 class CGUIListItem;
+class CGUIWindowManager;
 
 namespace KODI::GAME
 {
@@ -100,6 +101,10 @@ public:
   // result means the ordinary evaluator must run after releasing those guards.
   static bool IsBoundedWindowCondition(std::string_view expression);
   std::optional<bool> TryEvaluateWindowCondition(const std::string& expression, int context);
+  // Context-independent literal observations; no application or graphics guard.
+  static bool IsPublishedWindowCondition(std::string_view expression);
+  std::optional<bool> TryObservePublishedWindowCondition(
+      std::string_view expression, const CGUIWindowManager& windows) const;
   // Internal single-condition dispatch; requires the same guards as above.
   std::optional<bool> TryGetContainerUpdating(int condition, int context);
 

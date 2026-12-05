@@ -64,6 +64,16 @@ public:
     return m_claim ? m_claim->state : State::NONE;
   }
 
+  [[nodiscard]] uint64_t ClaimedContentGenerationForDiagnostics() const noexcept
+  {
+    return m_claim ? m_claim->demand.content.contentGeneration : 0;
+  }
+
+  [[nodiscard]] uint64_t FeedbackIdentityForDiagnostics() const noexcept
+  {
+    return m_claim && m_claim->attempt ? m_claim->attempt->feedbackId : 0;
+  }
+
   [[nodiscard]] bool Covers(const VulkanGuiPresentationDemandIdentity& demand) const noexcept
   {
     return demand.IsValid() && m_claim && m_claim->demand.SameDemand(demand);

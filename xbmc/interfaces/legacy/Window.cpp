@@ -80,7 +80,6 @@ namespace XBMCAddon
 
     Window::Window(bool discrim):
       window(NULL),
-      m_actionEvent(true),
       canPulse(true), existingWindow(false)
     {
       XBMC_TRACE;
@@ -90,8 +89,7 @@ namespace XBMCAddon
      * This just creates a default window.
      */
     Window::Window(int existingWindowId) :
-      window(NULL),
-      m_actionEvent(true)
+      window(NULL)
     {
       XBMC_TRACE;
       auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
@@ -158,6 +156,8 @@ namespace XBMCAddon
     void Window::dispose()
     {
       XBMC_TRACE;
+      if (!existingWindow)
+        m_modalLifetime.Retire();
 
       // An existing-window proxy owns no GUI window. If it has no control
       // wrappers left to invalidate, disposal is entirely local, including
@@ -418,18 +418,16 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
       if (canPulse)
-        m_actionEvent.Set();
+        m_modalLifetime.Notify();
     }
 
     bool Window::WaitForActionEvent(unsigned int milliseconds)
     {
       XBMC_TRACE;
       // DO NOT MAKE THIS A DELAYED CALL!!!!
-      bool ret = languageHook == NULL ? m_actionEvent.Wait(std::chrono::milliseconds(milliseconds))
-                                      : languageHook->WaitForEvent(m_actionEvent, milliseconds);
-      if (ret)
-        m_actionEvent.Reset();
-      return ret;
+      auto& event = m_modalLifetime.GetEvent();
+      return languageHook == nullptr ? event.Wait(std::chrono::milliseconds(milliseconds))
+                                     : languageHook->WaitForEvent(event, milliseconds);
     }
 
     bool Window::OnAction(const CAction &action)
@@ -463,6 +461,11 @@ namespace XBMCAddon
       // the OnDeinitWindow from CGUIMediaWindow while non-XML classes will
       // call the OnDeinitWindow on CGUIWindow
       ref(window)->OnDeinitWindow(nextWindowID);
+      // A dialog deinit is terminal. Ordinary windows can be deactivated
+      // temporarily when another window is opened, so preserve their modal
+      // lifetime until explicit close or disposal.
+      if (IsDialog() || destroyAfterDeInit)
+        m_modalLifetime.Close();
       if (destroyAfterDeInit)
         CServiceBroker::GetGUI()->GetWindowManager().Delete(window->get()->GetID());
     }
@@ -739,10 +742,7 @@ namespace XBMCAddon
     void Window::close()
     {
       XBMC_TRACE;
-      bModal = false;
-
-      if (!existingWindow)
-        PulseActionEvent();
+      m_modalLifetime.Close();
 
       {
         DelayedCallGuard dcguard(languageHook);
@@ -755,35 +755,49 @@ namespace XBMCAddon
     void Window::doModal()
     {
       XBMC_TRACE;
-      if (!existingWindow)
+      if (existingWindow)
+        return;
+
+      ModalWindowLifetime::Session session(m_modalLifetime);
+      auto& shutdown = LanguageHook::ModalShutdownEvent();
+      if (!session || shutdown.Signaled())
+        return;
+
+      if (iWindowId != ACTIVE_WINDOW)
+        show();
+
+      if (languageHook &&
+          languageHook->WaitForModal(m_modalLifetime.GetEvent(), shutdown,
+                                     [this] { return m_modalLifetime.IsActive(); }))
       {
-        bModal = true;
+        // A terminal notification can retire an otherwise still-active
+        // session. Close using the ordinary window transition contract.
+        if (m_modalLifetime.IsActive())
+          close();
+        return;
+      }
 
-        if(iWindowId != ACTIVE_WINDOW)
-          show();
-
-        while (bModal && !g_application.m_bStop)
+      // Hooks outside Kodi's interpreter registry retain the legacy contract.
+      while (m_modalLifetime.IsActive())
+      {
+        if (shutdown.Signaled())
         {
-          languageHook->MakePendingCalls(); // MakePendingCalls
-
-          bool stillWaiting;
-          do
-          {
-            {
-              DelayedCallGuard dcguard(languageHook);
-              stillWaiting = WaitForActionEvent(100) ? false : true;
-            }
-
-            // If application has quit, close the window
-            if (bModal && g_application.m_bStop)
-            {
-              CLog::Log(LOGDEBUG, "PYTHON: Application quit inside doModal(), closing window");
-              close();
-            }
-
-            languageHook->MakePendingCalls();
-          } while (stillWaiting);
+          CLog::Log(LOGDEBUG, "PYTHON: Application quit inside doModal(), closing window");
+          close();
+          break;
         }
+
+        if (languageHook)
+          languageHook->MakePendingCalls();
+
+        // A callback can close the modal window without publishing another
+        // action. Recheck its lifetime before releasing the interpreter lock.
+        if (!m_modalLifetime.IsActive() || shutdown.Signaled())
+          continue;
+
+        // Compatibility fallback for hooks without exact notification support.
+        DelayedCallGuard dcguard(languageHook);
+        WaitForActionEvent(100);
       }
     }
 

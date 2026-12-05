@@ -88,6 +88,17 @@ CGUIWindow::~CGUIWindow()
 {
 }
 
+CGUIWindow::ScopedDispatch::~ScopedDispatch()
+{
+  if (--m_window.m_dispatchDepth == 0 && m_window.m_deferredResourceFree)
+  {
+    const bool forceUnload = m_window.m_deferredForceUnload;
+    m_window.m_deferredResourceFree = false;
+    m_window.m_deferredForceUnload = false;
+    m_window.FreeResources(forceUnload);
+  }
+}
+
 bool CGUIWindow::Load(const std::string& strFileName, bool bContainsPath)
 {
   auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
@@ -417,6 +428,9 @@ void CGUIWindow::Close_Internal(bool forceClose /*= false*/, int nextWindowID /*
 
   forceClose |= (nextWindowID == WINDOW_FULLSCREEN_VIDEO ||
                  nextWindowID == WINDOW_FULLSCREEN_GAME);
+
+  if (!m_closing)
+    OnWindowCloseRequested(nextWindowID);
 
   if (!forceClose && HasAnimation(ANIM_TYPE_WINDOW_CLOSE))
   {
@@ -926,6 +940,13 @@ void CGUIWindow::AllocResources(bool forceLoad /*= false */)
 
 void CGUIWindow::FreeResources(bool forceUnload /*= false */)
 {
+  if (m_dispatchDepth != 0)
+  {
+    m_deferredResourceFree = true;
+    m_deferredForceUnload |= forceUnload;
+    return;
+  }
+
   m_bAllocated = false;
   CGUIControlGroup::FreeResources();
   //CServiceBroker::GetGUI()->GetTextureManager().Dump();
@@ -1025,11 +1046,26 @@ bool CGUIWindow::Animate(unsigned int currentTime)
   }
 }
 
+void CGUIWindow::PublishRegisteredDialogCondition()
+{
+  // Registration identity is managed under the same graphics lock. An
+  // unregistered or retired window cannot publish through this producer.
+  if (m_dialogRegistrationIdentity)
+  {
+    if (auto* gui = CServiceBroker::GetGUI())
+      gui->GetWindowManager().PublishWindowConditionState();
+  }
+}
+
 void CGUIWindow::SetWindowClosing(bool closing)
 {
+  std::unique_lock<CCriticalSection> lock;
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+    lock = std::unique_lock<CCriticalSection>(winSystem->GetGfxContext());
   if (m_closing == closing)
     return;
   m_closing = closing;
+  PublishRegisteredDialogCondition();
   // IsAnimating(WINDOW_CLOSE) observes this state, not animation progress.
   // Registration alone cannot publish the start or cancellation of a close.
   if (m_animationsEnabled && IsDialog())
@@ -1041,9 +1077,13 @@ void CGUIWindow::SetWindowClosing(bool closing)
 
 void CGUIWindow::SetWindowAnimationsEnabled(bool enabled)
 {
+  std::unique_lock<CCriticalSection> lock;
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+    lock = std::unique_lock<CCriticalSection>(winSystem->GetGfxContext());
   if (m_animationsEnabled == enabled)
     return;
   m_animationsEnabled = enabled;
+  PublishRegisteredDialogCondition();
   if (m_closing && IsDialog())
   {
     if (auto port = CServiceBroker::GetAppPort())
@@ -1313,11 +1353,18 @@ void CGUIWindow::ClearBackground()
 void CGUIWindow::SetID(int id)
 {
   const bool changed = GetID() != 0 && GetID() != id;
+  std::unique_lock<CCriticalSection> lock;
+  if (changed)
+  {
+    if (auto* winSystem = CServiceBroker::GetWinSystem())
+      lock = std::unique_lock<CCriticalSection>(winSystem->GetGfxContext());
+  }
   CGUIControlGroup::SetID(id);
   m_idRange.clear();
   m_idRange.push_back(id);
   if (changed)
   {
+    PublishRegisteredDialogCondition();
     if (auto port = CServiceBroker::GetAppPort())
       port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }

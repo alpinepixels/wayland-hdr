@@ -30,7 +30,6 @@ class SqliteDatabase : public Database
 protected:
   /* connect descriptor */
   sqlite3* conn{nullptr};
-  bool _in_transaction{false};
 
 public:
   /* default constructor */
@@ -80,7 +79,7 @@ public:
   /* virtual methods for formatting */
   std::string vprepare(std::string_view format, va_list args) override;
 
-  bool in_transaction() override { return _in_transaction; }
+  bool in_transaction() override;
 };
 
 /***************** Class SqliteDataset definition *******************
