@@ -164,3 +164,6 @@ constexpr const int GUI_MSG_MEDIA_WINDOW_NAVIGATION_READY = GUI_MSG_USER + 53;
 // Private draft edits and completion of independent advanced filter queries.
 constexpr const int GUI_MSG_MEDIA_WINDOW_ADVANCED_FILTER_EDIT = GUI_MSG_USER + 54;
 constexpr const int GUI_MSG_MEDIA_WINDOW_ADVANCED_FILTER_READY = GUI_MSG_USER + 55;
+
+// Private completion of a media-filter facet count batch.
+constexpr const int GUI_MSG_MEDIA_FILTER_FACET_COUNTS_READY = GUI_MSG_USER + 56;

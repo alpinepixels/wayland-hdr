@@ -10368,3 +10368,142 @@ TEST(TestGUIMediaWindow, RangeQueryRejectsInvertedBounds)
   EXPECT_EQ(102, step);
   EXPECT_EQ(103, upper);
 }
+
+namespace
+{
+class FacetCountPreparationDialog : public CGUIDialogMediaFilter
+{
+public:
+  using CGUIDialogMediaFilter::FacetCountPreparation;
+  using CGUIDialogMediaFilter::FacetCountRequest;
+  using CGUIDialogMediaFilter::ReadFacetCount;
+
+  static std::shared_ptr<FacetCountRequest> Request(const std::string& draft)
+  {
+    auto request = std::make_shared<FacetCountRequest>();
+    request->token = std::make_shared<CFileItem>();
+    request->draft = draft;
+    request->path = "videodb://movies/titles/";
+    request->mediaType = "movies";
+    request->fields.emplace("genre", Field::GENRE);
+    return request;
+  }
+};
+} // namespace
+
+TEST(TestGUIMediaWindow, FacetCountPreparationAdmitsOneBatch)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  EXPECT_EQ(first, state.Start());
+  EXPECT_FALSE(state.Start());
+  EXPECT_EQ(first, state.Complete(first->token));
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(first->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationCoalescesToNewestDraft)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  auto middle = FacetCountPreparationDialog::Request("middle");
+  auto latest = FacetCountPreparationDialog::Request("latest");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Submit(middle);
+  state.Submit(latest);
+  EXPECT_TRUE(first->cancelled.load());
+  EXPECT_TRUE(middle->cancelled.load());
+  EXPECT_FALSE(latest->cancelled.load());
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_EQ(latest, state.Start());
+  EXPECT_EQ(latest, state.Complete(latest->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationRejectsUnrelatedCompletion)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  auto unrelated = FacetCountPreparationDialog::Request("other");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  EXPECT_FALSE(state.Complete(unrelated->token));
+  EXPECT_FALSE(state.Complete({}));
+  EXPECT_FALSE(state.Start());
+  EXPECT_EQ(first, state.Complete(first->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationCloseRevokesPublication)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Invalidate();
+  EXPECT_TRUE(first->cancelled.load());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_FALSE(state.Start());
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationReopenWaitsForRetirement)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("same");
+  auto reopened = FacetCountPreparationDialog::Request("same");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Invalidate();
+  EXPECT_FALSE(state.Matches(*reopened));
+  state.Submit(reopened);
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_EQ(reopened, state.Start());
+  EXPECT_EQ(reopened, state.Complete(reopened->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationMatchesOnlyExactSnapshot)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  auto same = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  EXPECT_TRUE(state.Matches(*same));
+  same->path = "videodb://tvshows/titles/";
+  EXPECT_FALSE(state.Matches(*same));
+  same->path = first->path;
+  same->fields.emplace("actor", Field::ACTOR);
+  EXPECT_FALSE(state.Matches(*same));
+  same->fields = first->fields;
+  same->draft = "second";
+  EXPECT_FALSE(state.Matches(*same));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationSubmissionFailureAllowsRetry)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  // The owner retires an unqueued request without publishing any counts.
+  ASSERT_EQ(first, state.Complete(first->token));
+  EXPECT_TRUE(first->counts.empty());
+  EXPECT_FALSE(state.Start());
+  auto retry = FacetCountPreparationDialog::Request("first");
+  state.Submit(retry);
+  EXPECT_EQ(retry, state.Start());
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationUsesSharedCountValidation)
+{
+  CFileItemList items;
+  EXPECT_EQ(0, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+  auto item = std::make_shared<CFileItem>();
+  items.Add(item);
+  EXPECT_EQ(-1, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+  item->SetProperty("total", 13);
+  EXPECT_EQ(13, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+  item->SetProperty("total", -1);
+  EXPECT_EQ(-1, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+}

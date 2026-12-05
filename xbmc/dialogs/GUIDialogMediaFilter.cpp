@@ -14,8 +14,10 @@
 #include "GUIUserMessages.h"
 #include "ServiceBroker.h"
 #include "XBDateTime.h"
+#include "application/Application.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "jobs/JobManager.h"
 #include "music/MusicDatabase.h"
 #include "music/MusicDbUrl.h"
 #include "playlists/SmartPlayList.h"
@@ -156,6 +158,7 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
     {
       if (message.GetSenderId()== CONTROL_CLEAR_BUTTON)
       {
+        m_facetCounts.Invalidate();
         m_filter->Reset();
         m_filter->SetType(m_mediaType);
 
@@ -166,6 +169,7 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
         }
 
         TriggerFilter();
+        UpdateControls();
         return true;
       }
       break;
@@ -177,6 +181,10 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
       UpdateControls();
       break;
     }
+
+    case GUI_MSG_MEDIA_FILTER_FACET_COUNTS_READY:
+      CompleteFacetCountPreparation(message);
+      return true;
 
     case GUI_MSG_WINDOW_DEINIT:
     {
@@ -362,6 +370,7 @@ void CGUIDialogMediaFilter::OnSettingChanged(const std::shared_ptr<const CSettin
     filter.rule = NULL;
   }
 
+  m_facetCounts.Invalidate();
   CGUIMessage msg(GUI_MSG_REFRESH_LIST, GetID(), 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg, WINDOW_DIALOG_MEDIA_FILTER);
 }
@@ -601,6 +610,7 @@ bool CGUIDialogMediaFilter::SetPath(const std::string &path)
     return false;
   }
 
+  m_facetCounts.Invalidate();
   delete m_dbUrl;
   m_dbUrl = nullptr;
   bool video = false;
@@ -641,21 +651,148 @@ bool CGUIDialogMediaFilter::SetPath(const std::string &path)
   return true;
 }
 
+std::shared_ptr<CGUIDialogMediaFilter::FacetCountRequest>
+CGUIDialogMediaFilter::FacetCountPreparation::Start()
+{
+  if (m_running || !m_pending)
+    return {};
+  m_running = m_pending;
+  return m_running;
+}
+
+std::shared_ptr<CGUIDialogMediaFilter::FacetCountRequest>
+CGUIDialogMediaFilter::FacetCountPreparation::Complete(const std::shared_ptr<CGUIListItem>& token)
+{
+  if (!m_running || !token || m_running->token != token)
+    return {};
+  auto finished = std::move(m_running);
+  if (m_pending != finished)
+    return {};
+  m_pending.reset();
+  return finished;
+}
+
+bool CGUIDialogMediaFilter::FacetCountPreparation::Matches(const FacetCountRequest& request) const
+{
+  return m_pending && m_pending->draft == request.draft && m_pending->path == request.path &&
+         m_pending->mediaType == request.mediaType && m_pending->fields == request.fields &&
+         m_pending->window.lock() == request.window.lock();
+}
+
 void CGUIDialogMediaFilter::UpdateControls()
+{
+  if (!m_filter || !m_dbUrl || !IsDialogRunning() || IsWindowClosing() ||
+      g_application.IsStopping())
+  {
+    m_facetCounts.Invalidate();
+    return;
+  }
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto window = manager.GetWindowShared(GetID());
+  if (window.get() != this)
+    return;
+  auto request = std::make_shared<FacetCountRequest>();
+  request->window = window;
+  request->token = std::make_shared<CFileItem>();
+  request->path = m_dbUrl->ToString();
+  request->mediaType = m_mediaType;
+  if (!m_filter->SaveAsJson(request->draft))
+  {
+    m_facetCounts.Invalidate();
+    return;
+  }
+  for (const auto& [id, filter] : m_filters)
+  {
+    if (filter.controlType == "list")
+      request->fields.emplace(id, filter.field);
+  }
+  if (request->fields.empty())
+  {
+    m_facetCounts.Invalidate();
+    return;
+  }
+  if (!m_facetCounts.Matches(*request))
+    m_facetCounts.Submit(std::move(request));
+  StartFacetCountPreparation();
+}
+
+void CGUIDialogMediaFilter::StartFacetCountPreparation()
+{
+  if (g_application.IsStopping() || !IsDialogRunning() || IsWindowClosing())
+  {
+    m_facetCounts.Invalidate();
+    return;
+  }
+  auto request = m_facetCounts.Start();
+  if (!request)
+    return;
+  auto jobs = CServiceBroker::GetJobManager();
+  auto* manager = &CServiceBroker::GetGUI()->GetWindowManager();
+  const int id = GetID();
+  if (!jobs || !jobs->AddJob(new CLambdaJob([request, manager, id]
+      {
+        for (const auto& [key, field] : request->fields)
+        {
+          if (request->cancelled.load())
+            break;
+          try
+          {
+            PLAYLIST::CSmartPlaylist draft;
+            CFileItemList items;
+            if (draft.LoadFromJson(request->draft) &&
+                QueryFacetSnapshot(request->path, request->mediaType, draft, field, items, true))
+              request->counts.emplace(key, ReadFacetCount(items, field));
+          }
+          catch (...)
+          {
+            CLog::Log(LOGERROR, "Media filter facet count preparation failed");
+          }
+        }
+        CGUIMessage ready(GUI_MSG_MEDIA_FILTER_FACET_COUNTS_READY, id, 0, 0, 0, request->token);
+        manager->SendThreadMessage(ready, id);
+      }), nullptr, CJob::PRIORITY_DEDICATED))
+  {
+    // Submission failure cannot replace the accepted counts.
+    m_facetCounts.Complete(request->token);
+  }
+}
+
+void CGUIDialogMediaFilter::CompleteFacetCountPreparation(const CGUIMessage& message)
+{
+  auto request = m_facetCounts.Complete(message.GetItem());
+  if (request && !g_application.IsStopping() && IsDialogRunning() && !IsWindowClosing())
+  {
+    CGUIWindow::ScopedDispatch dispatch(*this);
+    auto window = request->window.lock();
+    auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+    std::string draft;
+    if (window.get() == this && manager.IsWindowRegistered(window) && m_filter && m_dbUrl &&
+        request->mediaType == m_mediaType && request->path == m_dbUrl->ToString() &&
+        m_filter->SaveAsJson(draft) && request->draft == draft)
+      ApplyFacetCounts(request->counts);
+  }
+  StartFacetCountPreparation();
+}
+
+void CGUIDialogMediaFilter::ApplyFacetCounts(const std::map<std::string, int>& counts)
 {
   for (const auto& itFilter : m_filters)
   {
     if (itFilter.second.controlType != "list")
       continue;
 
-    std::vector<std::string> items;
-    const int size = GetItems(itFilter.second, items, true);
+    const auto found = counts.find(itFilter.first);
+    if (found == counts.end())
+      continue;
+    const int size = found->second;
     // A failed query has no authority to replace the previous label or availability.
     if (size < 0)
       continue;
 
     std::string label =
         CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(itFilter.second.label);
+    if (!itFilter.second.setting)
+      continue;
     BaseSettingControlPtr control = GetSettingControl(itFilter.second.setting->GetId());
     if (control == NULL)
       continue;
@@ -689,6 +826,7 @@ void CGUIDialogMediaFilter::TriggerFilter() const
 
 void CGUIDialogMediaFilter::Reset(bool filtersOnly /* = false */)
 {
+  m_facetCounts.Invalidate();
   if (!filtersOnly)
   {
     delete m_dbUrl;
@@ -711,15 +849,26 @@ bool CGUIDialogMediaFilter::QueryFacetItems(const Filter& filter,
   if (!m_filter || !m_dbUrl)
     return false;
 
-  // remove the rule for the field of the filter we want to retrieve items for
-  PLAYLIST::CSmartPlaylist tmpFilter = *m_filter;
+  return QueryFacetSnapshot(m_dbUrl->ToString(), m_mediaType, *m_filter, filter.field,
+                            selectItems, countOnly);
+}
 
-  auto it = std::ranges::find_if(tmpFilter.m_ruleCombination.GetRules(), [&filter](const auto& rule)
-                                 { return static_cast<int>(filter.field) == rule->m_field; });
+bool CGUIDialogMediaFilter::QueryFacetSnapshot(const std::string& path,
+                                              const std::string& mediaType,
+                                              const PLAYLIST::CSmartPlaylist& draft,
+                                              Field field,
+                                              CFileItemList& selectItems,
+                                              bool countOnly)
+{
+  // remove the rule for the field of the filter we want to retrieve items for
+  PLAYLIST::CSmartPlaylist tmpFilter = draft;
+
+  auto it = std::ranges::find_if(tmpFilter.m_ruleCombination.GetRules(), [field](const auto& rule)
+                                 { return static_cast<int>(field) == rule->m_field; });
   if (it != tmpFilter.m_ruleCombination.GetRules().cend())
     tmpFilter.m_ruleCombination.RemoveRule(*it);
 
-  if (m_mediaType == "movies" || m_mediaType == "tvshows" || m_mediaType == "episodes" || m_mediaType == "musicvideos")
+  if (mediaType == "movies" || mediaType == "tvshows" || mediaType == "episodes" || mediaType == "musicvideos")
   {
     CVideoDatabase videodb;
     if (!videodb.Open())
@@ -730,27 +879,27 @@ bool CGUIDialogMediaFilter::QueryFacetItems(const Filter& filter,
     dbfilter.where = tmpFilter.GetWhereClause(videodb, playlists);
 
     VideoDbContentType type = VideoDbContentType::MOVIES;
-    if (m_mediaType == "tvshows")
+    if (mediaType == "tvshows")
       type = VideoDbContentType::TVSHOWS;
-    else if (m_mediaType == "episodes")
+    else if (mediaType == "episodes")
       type = VideoDbContentType::EPISODES;
-    else if (m_mediaType == "musicvideos")
+    else if (mediaType == "musicvideos")
       type = VideoDbContentType::MUSICVIDEOS;
 
-    if (filter.field == Field::GENRE)
-      return videodb.GetGenresNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::ACTOR || filter.field == Field::ARTIST)
-      return videodb.GetActorsNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::DIRECTOR)
-      return videodb.GetDirectorsNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::STUDIO)
-      return videodb.GetStudiosNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
-    else if (filter.field == Field::ALBUM)
-      return videodb.GetMusicVideoAlbumsNav(m_dbUrl->ToString(), selectItems, -1, dbfilter, countOnly);
-    else if (filter.field == Field::TAG)
-      return videodb.GetTagsNav(m_dbUrl->ToString(), selectItems, type, dbfilter, countOnly);
+    if (field == Field::GENRE)
+      return videodb.GetGenresNav(path, selectItems, type, dbfilter, countOnly);
+    else if (field == Field::ACTOR || field == Field::ARTIST)
+      return videodb.GetActorsNav(path, selectItems, type, dbfilter, countOnly);
+    else if (field == Field::DIRECTOR)
+      return videodb.GetDirectorsNav(path, selectItems, type, dbfilter, countOnly);
+    else if (field == Field::STUDIO)
+      return videodb.GetStudiosNav(path, selectItems, type, dbfilter, countOnly);
+    else if (field == Field::ALBUM)
+      return videodb.GetMusicVideoAlbumsNav(path, selectItems, -1, dbfilter, countOnly);
+    else if (field == Field::TAG)
+      return videodb.GetTagsNav(path, selectItems, type, dbfilter, countOnly);
   }
-  else if (m_mediaType == "artists" || m_mediaType == "albums" || m_mediaType == "songs")
+  else if (mediaType == "artists" || mediaType == "albums" || mediaType == "songs")
   {
     CMusicDatabase musicdb;
     if (!musicdb.Open())
@@ -760,23 +909,41 @@ bool CGUIDialogMediaFilter::QueryFacetItems(const Filter& filter,
     CDatabase::Filter dbfilter;
     dbfilter.where = tmpFilter.GetWhereClause(musicdb, playlists);
 
-    if (filter.field == Field::GENRE)
-      return musicdb.GetGenresNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
-    else if (filter.field == Field::ARTIST || filter.field == Field::ALBUM_ARTIST)
-      return musicdb.GetArtistsNav(m_dbUrl->ToString(), selectItems, SortDescription(),
-                                 m_mediaType == "albums", -1, -1, -1, dbfilter, countOnly);
-    else if (filter.field == Field::ALBUM)
-      return musicdb.GetAlbumsNav(m_dbUrl->ToString(), selectItems, SortDescription(), -1, -1,
+    if (field == Field::GENRE)
+      return musicdb.GetGenresNav(path, selectItems, dbfilter, countOnly);
+    else if (field == Field::ARTIST || field == Field::ALBUM_ARTIST)
+      return musicdb.GetArtistsNav(path, selectItems, SortDescription(),
+                                 mediaType == "albums", -1, -1, -1, dbfilter, countOnly);
+    else if (field == Field::ALBUM)
+      return musicdb.GetAlbumsNav(path, selectItems, SortDescription(), -1, -1,
                                  dbfilter, countOnly);
-    else if (filter.field == Field::ALBUM_TYPE)
-      return musicdb.GetAlbumTypesNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
-    else if (filter.field == Field::MUSIC_LABEL)
-      return musicdb.GetMusicLabelsNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
-    else if (filter.field == Field::SOURCE)
-      return musicdb.GetSourcesNav(m_dbUrl->ToString(), selectItems, dbfilter, countOnly);
+    else if (field == Field::ALBUM_TYPE)
+      return musicdb.GetAlbumTypesNav(path, selectItems, dbfilter, countOnly);
+    else if (field == Field::MUSIC_LABEL)
+      return musicdb.GetMusicLabelsNav(path, selectItems, dbfilter, countOnly);
+    else if (field == Field::SOURCE)
+      return musicdb.GetSourcesNav(path, selectItems, dbfilter, countOnly);
   }
 
   return false;
+}
+
+int CGUIDialogMediaFilter::ReadFacetCount(const CFileItemList& items, Field field)
+{
+  const int size = items.Size();
+  if (size == 0)
+    return 0;
+
+  if (size == 1 && items.Get(0)->HasProperty("total"))
+  {
+    const auto& total = items.Get(0)->GetProperty("total");
+    if (total.isInteger() && !(total.isSignedInteger() && total.asInteger() < 0) &&
+        total.asUnsignedInteger() <= static_cast<unsigned int>(std::numeric_limits<int>::max()))
+      return static_cast<int>(total.asUnsignedInteger());
+  }
+  CLog::Log(LOGWARNING, "Invalid media filter facet count for field {}",
+            static_cast<int>(field));
+  return -1;
 }
 
 int CGUIDialogMediaFilter::GetItems(const Filter& filter,
@@ -791,23 +958,9 @@ int CGUIDialogMediaFilter::GetItems(const Filter& filter,
     return -1;
   }
 
-  const int size = selectItems.Size();
   if (countOnly)
-  {
-    if (size == 0)
-      return 0;
-
-    if (size == 1 && selectItems.Get(0)->HasProperty("total"))
-    {
-      const auto& total = selectItems.Get(0)->GetProperty("total");
-      if (total.isInteger() && !(total.isSignedInteger() && total.asInteger() < 0) &&
-          total.asUnsignedInteger() <= static_cast<unsigned int>(std::numeric_limits<int>::max()))
-        return static_cast<int>(total.asUnsignedInteger());
-    }
-    CLog::Log(LOGWARNING, "Invalid media filter facet count for field {}",
-              static_cast<int>(filter.field));
-    return -1;
-  }
+    return ReadFacetCount(selectItems, filter.field);
+  const int size = selectItems.Size();
 
   // Only replace the caller's options after successful acquisition, including empty success.
   if (size > 0)

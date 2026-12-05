@@ -14,6 +14,7 @@
 #include "settings/lib/SettingType.h"
 #include "utils/DatabaseUtils.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -23,6 +24,7 @@
 class CDbUrl;
 class CFileItemList;
 class CGUIListItem;
+class CGUIWindow;
 class CSetting;
 namespace KODI::PLAYLIST
 {
@@ -79,6 +81,51 @@ protected:
 
   bool SetPath(const std::string &path);
   void UpdateControls();
+  // Owner-only admission state; the worker accesses only its private request.
+  struct FacetCountRequest
+  {
+    std::shared_ptr<CGUIListItem> token;
+    std::weak_ptr<CGUIWindow> window;
+    std::string draft;
+    std::string path;
+    std::string mediaType;
+    std::map<std::string, Field> fields;
+    std::map<std::string, int> counts;
+    std::atomic_bool cancelled{false};
+  };
+  class FacetCountPreparation
+  {
+  public:
+    void Submit(std::shared_ptr<FacetCountRequest> request)
+    {
+      Invalidate();
+      m_pending = std::move(request);
+    }
+    void Invalidate()
+    {
+      if (m_pending)
+        m_pending->cancelled.store(true);
+      m_pending.reset();
+    }
+    std::shared_ptr<FacetCountRequest> Start();
+    std::shared_ptr<FacetCountRequest> Complete(const std::shared_ptr<CGUIListItem>& token);
+    bool Matches(const FacetCountRequest& request) const;
+
+  private:
+    std::shared_ptr<FacetCountRequest> m_pending;
+    std::shared_ptr<FacetCountRequest> m_running;
+  };
+  void StartFacetCountPreparation();
+  void CompleteFacetCountPreparation(const CGUIMessage& message);
+  void ApplyFacetCounts(const std::map<std::string, int>& counts);
+  static int ReadFacetCount(const CFileItemList& items, Field field);
+  static bool QueryFacetSnapshot(const std::string& path,
+                                 const std::string& mediaType,
+                                 const KODI::PLAYLIST::CSmartPlaylist& draft,
+                                 Field field,
+                                 CFileItemList& items,
+                                 bool countOnly);
+  FacetCountPreparation m_facetCounts;
   void TriggerFilter() const;
   void Reset(bool filtersOnly = false);
 
