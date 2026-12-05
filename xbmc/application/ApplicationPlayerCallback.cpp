@@ -444,7 +444,19 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
         [fileItem = std::move(fileItem), bookmark = std::move(bookmark), updatePlayCount,
          trackingPath, pendingGeneration, hasPendingResume, isVideo, stackHelper,
          stackItem]() mutable -> bool {
-          const bool persisted{CSaveFileState::DoWork(fileItem, bookmark, updatePlayCount)};
+          bool persisted{false};
+          try
+          {
+            persisted = CSaveFileState::DoWork(fileItem, bookmark, updatePlayCount);
+          }
+          catch (...)
+          {
+            // The lane catches exceptions to preserve execution of subsequent writes. Retire
+            // this exact publication lease before allowing that handler to consume the failure.
+            if (hasPendingResume)
+              CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, false);
+            throw;
+          }
           if (hasPendingResume)
             CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, persisted);
 

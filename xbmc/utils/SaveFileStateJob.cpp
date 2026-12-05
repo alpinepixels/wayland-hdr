@@ -39,10 +39,17 @@ using namespace KODI::VIDEO;
 
 namespace
 {
+enum class ResumeState
+{
+  PENDING,
+  FAILED
+};
+
 struct PendingResume
 {
   uint64_t generation;
   CBookmark bookmark;
+  ResumeState state{ResumeState::PENDING};
 };
 
 std::mutex g_pendingResumeMutex;
@@ -86,7 +93,21 @@ bool CSaveFileState::PublishPendingResume(const CFileItem& item,
   std::unique_lock lock(g_pendingResumeMutex);
   auto it{g_pendingResume.find(path)};
   if (it == g_pendingResume.end() && g_pendingResume.size() >= MAX_PENDING_RESUME_ENTRIES)
-    return false;
+  {
+    // Failed intent is diagnostic, not a live publication lease. Reclaim the oldest failed
+    // entry under pressure, but never evict a write that still owns pending publication.
+    auto oldestFailed = g_pendingResume.end();
+    for (auto entry = g_pendingResume.begin(); entry != g_pendingResume.end(); ++entry)
+    {
+      if (entry->second.state == ResumeState::FAILED &&
+          (oldestFailed == g_pendingResume.end() ||
+           entry->second.generation < oldestFailed->second.generation))
+        oldestFailed = entry;
+    }
+    if (oldestFailed == g_pendingResume.end())
+      return false;
+    g_pendingResume.erase(oldestFailed);
+  }
 
   generation = g_nextPendingResumeGeneration.fetch_add(1, std::memory_order_relaxed);
   g_pendingResume.insert_or_assign(path, PendingResume{generation, bookmark});
@@ -97,7 +118,17 @@ bool CSaveFileState::GetPendingResume(const std::string& path, CBookmark& bookma
 {
   std::unique_lock lock(g_pendingResumeMutex);
   const auto it{g_pendingResume.find(path)};
-  if (it == g_pendingResume.end())
+  if (it == g_pendingResume.end() || it->second.state != ResumeState::PENDING)
+    return false;
+  bookmark = it->second.bookmark;
+  return true;
+}
+
+bool CSaveFileState::GetFailedResume(const std::string& path, CBookmark& bookmark)
+{
+  std::unique_lock lock(g_pendingResumeMutex);
+  const auto it{g_pendingResume.find(path)};
+  if (it == g_pendingResume.end() || it->second.state != ResumeState::FAILED)
     return false;
   bookmark = it->second.bookmark;
   return true;
@@ -107,13 +138,23 @@ void CSaveFileState::CompletePendingResume(const std::string& path,
                                           uint64_t generation,
                                           bool persisted)
 {
-  if (!persisted)
-    return;
+  {
+    std::unique_lock lock(g_pendingResumeMutex);
+    const auto it{g_pendingResume.find(path)};
+    if (it == g_pendingResume.end() || it->second.generation != generation ||
+        it->second.state != ResumeState::PENDING)
+      return;
 
-  std::unique_lock lock(g_pendingResumeMutex);
-  const auto it{g_pendingResume.find(path)};
-  if (it != g_pendingResume.end() && it->second.generation == generation)
-    g_pendingResume.erase(it);
+    if (persisted)
+    {
+      g_pendingResume.erase(it);
+      return;
+    }
+    it->second.state = ResumeState::FAILED;
+  }
+  CLog::Log(LOGWARNING, "Playback resume persistence failed for generation {}; "
+                        "retired pending publication authority for {}",
+            generation, CURL::GetRedacted(path));
 }
 
 bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount)
