@@ -459,7 +459,8 @@ public:
   //! Fresh owner observation of independently serviced video work. A deadline or
   //! exact producer-idle certificate may replace ordinary compatibility rendering.
   //! This is not a rendering, resource-use or presentation permit.
-  [[nodiscard]] virtual OwnerVideoWaitObservation ObserveOwnerVideoWait(bool* freshSelectionEvaluated = nullptr)
+  [[nodiscard]] virtual OwnerVideoWaitObservation ObserveOwnerVideoWait(
+      bool* freshSelectionEvaluated = nullptr, bool /*staleTargetRecoveryOnly*/ = false)
   {
     if (freshSelectionEvaluated)
       *freshSelectionEvaluated = false;
@@ -882,6 +883,7 @@ public:
     float adjustmentMs{0.0f};
     int64_t refreshNs{0};
     bool anchored{false};
+    int64_t targetVblankNs{0}; // Exact backend target used for this adjustment.
   };
   [[nodiscard]] virtual FrameSelectionTiming GetFrameSelectionTiming()
   {

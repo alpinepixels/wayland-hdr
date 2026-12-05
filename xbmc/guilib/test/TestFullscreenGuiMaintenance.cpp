@@ -1161,6 +1161,72 @@ TEST(TestFullscreenGuiMaintenance, FeedbackFallbackProjectsOnlyFreshExactSelecti
   EXPECT_FALSE(project());
 }
 
+TEST(TestFullscreenGuiMaintenance, FeedbackSelectionRecoveryIsBoundedAndStaleOnly)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  const auto run = [&](bool allow, bool stopAfterRecovery, bool finalQualified) {
+    int drains = 0;
+    int observations = 0;
+    const auto result = CompleteFeedbackSelectionEvaluation(
+        [&] { return ++drains != 2 || !stopAfterRecovery; }, [&] { return allow; },
+        [&](bool* recovered, bool staleOnly) {
+          ++observations;
+          OwnerVideoWaitObservation observed;
+          observed.retry = OwnerVideoRetry::SELECTION;
+          if (observations == 1)
+          {
+            EXPECT_TRUE(staleOnly);
+            EXPECT_EQ(recovered != nullptr, allow) << "PQ_FEEDBACK_REQUIRES_STALE_ONLY_RECOVERY";
+            if (recovered)
+              *recovered = true;
+          }
+          else
+          {
+            EXPECT_EQ(observations, 2);
+            EXPECT_FALSE(staleOnly);
+            EXPECT_EQ(recovered, nullptr);
+            if (finalQualified)
+            {
+              observed.retry = OwnerVideoRetry::NONE;
+              observed.deadlines.videoSelection = now + 20ms;
+            }
+          }
+          return observed;
+        });
+    EXPECT_EQ(drains, allow ? 2 : 1);
+    EXPECT_EQ(observations, allow && !stopAfterRecovery ? 2 : 1);
+    EXPECT_EQ(result.has_value(), !(allow && stopAfterRecovery));
+    if (result)
+      EXPECT_EQ(result->deadlines.videoSelection.has_value(), allow && finalQualified);
+  };
+  run(true, false, true);
+  run(true, false, false);
+  run(true, true, false);
+  run(false, false, false);
+  int drains = 0;
+  int observations = 0;
+  const auto refused = CompleteFeedbackSelectionEvaluation(
+      [&] { ++drains; return true; }, [] { return true; },
+      [&](bool* recovered, bool staleOnly) {
+        ++observations;
+        EXPECT_TRUE(staleOnly);
+        EXPECT_NE(recovered, nullptr);
+        OwnerVideoWaitObservation observed;
+        observed.retry = OwnerVideoRetry::SELECTION;
+        return observed;
+      });
+  ASSERT_TRUE(refused);
+  EXPECT_EQ(refused->retry, OwnerVideoRetry::SELECTION);
+  EXPECT_EQ(drains, 1);
+  EXPECT_EQ(observations, 1);
+  const auto stopped = CompleteFeedbackSelectionEvaluation(
+      [] { return false; }, [] { return true; },
+      [&](bool*, bool) { ++observations; return OwnerVideoWaitObservation{}; });
+  EXPECT_FALSE(stopped);
+  EXPECT_EQ(observations, 1);
+}
+
 TEST(TestFullscreenGuiMaintenance, ReleaseAdmissionContinuationRetainsExactAuthority)
 {
   using namespace KODI::APPLICATION;

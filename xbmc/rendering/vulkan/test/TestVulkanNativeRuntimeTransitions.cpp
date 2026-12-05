@@ -25754,19 +25754,21 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 ASSERT_EQ(callbackSelectionTiming->next, queuedB->workTicket->handle);
                 ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
                 const auto originalGeneration = callbackSelectionTiming->observationGeneration;
-                // Inject the same target mismatch as the physical flight, leaving
-                // the scheduler frontier, retained B and accepted C untouched.
-                WaylandVulkanOutputRealizationTestAccess::InvalidateSelectionVblankTargetForTesting(
-                    system);
+                // Simulate an earlier scheduler target on the same feedback grid.
+                // The mutable backend cache is not the scheduler's timing authority.
+                ASSERT_TRUE(CTestVulkanNativeTransportAccess::AgeSelectionTargetForTesting(
+                    renderManager, *callbackSelectionTiming, 16'683'350));
                 static_cast<void>(system.ObserveOwnerVideoWait());
                 ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
                 const auto unchanged = renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
                 ASSERT_TRUE(unchanged);
                 EXPECT_EQ(unchanged->observationGeneration, originalGeneration);
                 EXPECT_EQ(unchanged->next, queuedB->workTicket->handle);
+                EXPECT_EQ(unchanged->targetVblankNs,
+                          callbackSelectionTiming->targetVblankNs - 16'683'350);
 
                 bool callbackSelectionEvaluated = false;
-                static_cast<void>(system.ObserveOwnerVideoWait(&callbackSelectionEvaluated));
+                static_cast<void>(system.ObserveOwnerVideoWait(&callbackSelectionEvaluated, true));
                 ASSERT_TRUE(callbackSelectionEvaluated)
                     << "RETAINED_PQ_PENDING_PRODUCER_MUST_REFRESH_STALE_SELECTION";
                 const auto refreshed = renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
@@ -25789,6 +25791,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 // second evaluation allowance.
                 static_cast<void>(system.ProgressOwnerVideoPreparation());
                 renderManager.ProgressOwnerRendererRetirement();
+                // Clearing the mutable cache must not invalidate the refreshed witness.
+                WaylandVulkanOutputRealizationTestAccess::InvalidateSelectionVblankTargetForTesting(
+                    system);
                 const auto callbackSelectionObservation = system.ObserveOwnerVideoWait();
                 const auto callbackSelectionDeadlines = system.GetOwnerPresentationDeadlines();
                 EXPECT_EQ(callbackSelectionObservation.compatibilityWork,
@@ -25930,7 +25935,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   renderManager, queuedB->workTicket->handle));
 
               // Establish a real EARLY scheduler decision from the delivered
-              // feedback grid. Fault-inject only its cached backend target so
+              // feedback grid. Age only the witnessed target by one refresh so
               // the exact frontier remains valid but deadline commitment fails.
               const auto selectionHead = precedingQueuedHandle.value_or(queuedB->workTicket->handle);
               ASSERT_TRUE(system.GetFrameSelectionTiming().anchored);
@@ -25940,7 +25945,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(oldTiming);
               ASSERT_EQ(oldTiming->next, selectionHead);
               ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
-              WaylandVulkanOutputRealizationTestAccess::InvalidateSelectionVblankTargetForTesting(system);
+              ASSERT_TRUE(CTestVulkanNativeTransportAccess::AgeSelectionTargetForTesting(
+                  renderManager, *oldTiming, 16'683'350));
               // A read-only observation must not gain an evaluation opportunity.
               static_cast<void>(system.ObserveOwnerVideoWait());
               ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
@@ -25948,6 +25954,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(unchangedTiming);
               ASSERT_EQ(unchangedTiming->observationGeneration, oldTiming->observationGeneration);
               ASSERT_EQ(unchangedTiming->next, oldTiming->next);
+              EXPECT_EQ(unchangedTiming->targetVblankNs, oldTiming->targetVblankNs - 16'683'350);
 
               bool refreshed = false;
               static_cast<void>(system.ObserveOwnerVideoWait(&refreshed));
@@ -25962,6 +25969,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               static_cast<void>(system.ProgressOwnerVideoPreparation());
               static_cast<void>(system.ProgressOwnerSelectedVideoPublication());
               renderManager.ProgressOwnerRendererRetirement();
+              WaylandVulkanOutputRealizationTestAccess::InvalidateSelectionVblankTargetForTesting(
+                  system);
               static_cast<void>(system.ObserveOwnerVideoWait());
               EXPECT_TRUE(system.GetOwnerPresentationDeadlines().videoSelection)
                   << "fresh witness must qualify through ordinary deadline commitment";

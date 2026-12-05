@@ -2968,7 +2968,8 @@ public:
   }
 
   static int ObserveEarlySelection(CRenderManager& manager,
-                                   const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot)
+                                   const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+                                   int64_t targetVblankNs = 123456789)
   {
     manager.m_earlyVideoSelection.reset();
     manager.m_ownerVideoSelectionGeneration = 0;
@@ -2977,7 +2978,8 @@ public:
     CRenderManager::CClockSync proposal = manager.m_clockSync;
     proposal.m_enabled = false;
     return static_cast<int>(manager.EvaluateAndApplySchedulerSnapshot(
-        snapshot, &proposal, snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency()));
+        snapshot, &proposal, snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency(),
+        targetVblankNs));
   }
 
   static void ServiceFrameMoveSelection(CRenderManager& manager)
@@ -19322,6 +19324,101 @@ TEST(TestRenderManagerSchedulerBoundary, LateCadenceSelectionWitnessExpiresWithS
   ASSERT_TRUE(ordinary);
   EXPECT_FALSE(ordinary->lateCadenceSide);
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*ordinary));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, Hdr10LateCadenceSelectionWitnessRequiresExactFrontier)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, nullptr);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(Access::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  auto current = Access::MakeFrame(1, 201, now - 10'000.0);
+  auto next = Access::MakeFrame(2, 202, now + 1'000'000.0);
+  const auto qualifyHdr10 = [](auto& frame) {
+    frame.sourceColorState.classification = VideoSourceClassification::HDR10;
+    frame.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+    frame.colorPolicy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+    frame.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+    frame.executionScanState = MakeVideoExecutionScanStateFromSource(frame.sourceScanState);
+    frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+    frame.fieldRequirement = MakeVideoFieldProcessingRequirement(
+        frame.sourceScanState, frame.executionScanState, frame.sourceTemporalState,
+        VideoScanDeinterlaceIntent::NONE, frame.identity, 0.0);
+  };
+  qualifyHdr10(current);
+  qualifyHdr10(next);
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  const auto snapshot = Access::SchedulerSnapshot(manager, 6944.0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_EQ(EvaluatePresentation(*snapshot).reason, PresentationDecisionReason::EARLY);
+  Access::SetCadenceSide(manager, true, -1);
+  ASSERT_EQ(Access::ObserveEarlySelection(manager, *snapshot), Access::NoAction());
+  const auto observation = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(observation);
+  ASSERT_TRUE(observation->lateHdr10CadenceSide) << "HDR10_LATE_CADENCE_REQUIRES_EXACT_CERTIFICATE";
+  EXPECT_FALSE(observation->lateCadenceSide);
+  EXPECT_EQ(observation->targetVblankNs, 123456789);
+  auto changedTarget = *observation;
+  ++changedTarget.targetVblankNs;
+  EXPECT_FALSE(manager.CommitOwnerVideoSelectionWindow(changedTarget));
+  ASSERT_TRUE(manager.CommitOwnerVideoSelectionWindow(*observation));
+  const VideoSelectionDeadline obligation{*observation,
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(20)};
+  EXPECT_EQ(manager.GetCurrentEarlyVideoSelectionDeadline(obligation), obligation.deadline);
+  // A changed output policy must invalidate even the same slot generation.
+  auto incompatible = next.colorPolicy;
+  incompatible.desiredOutput.mode = VideoOutputMode::SDR;
+  Access::SetCurrentColorPolicy(manager, next.handle, incompatible);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  EXPECT_FALSE(manager.CommitOwnerVideoSelectionWindow(*observation));
+  Access::SetCurrentColorPolicy(manager, next.handle, next.colorPolicy);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  Access::SetCadenceSide(manager, true, 1);
+  EXPECT_FALSE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  EXPECT_FALSE(manager.GetCurrentEarlyVideoSelectionDeadline(obligation));
+  ASSERT_EQ(Access::ObserveEarlySelection(manager, *snapshot), Access::NoAction());
+  const auto ordinary = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(ordinary);
+  EXPECT_FALSE(ordinary->lateHdr10CadenceSide);
+  EXPECT_FALSE(ordinary->lateCadenceSide);
+  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*ordinary));
+  // No side certificate without a hold, even for otherwise identical HDR10.
+  Access::SetCadenceSide(manager, false, -1);
+  ASSERT_EQ(Access::ObserveEarlySelection(manager, *snapshot), Access::NoAction());
+  const auto unheld = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(unheld);
+  EXPECT_FALSE(unheld->lateHdr10CadenceSide);
+  // An HDR10 head with incompatible output policy cannot acquire the certificate.
+  Access::SetCadenceSide(manager, true, -1);
+  Access::SetCurrentColorPolicy(manager, next.handle, incompatible);
+  ASSERT_EQ(Access::ObserveEarlySelection(manager, *snapshot), Access::NoAction());
+  const auto mixed = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(mixed);
+  EXPECT_FALSE(mixed->lateHdr10CadenceSide);
+  Access::SetCurrentColorPolicy(manager, next.handle, next.colorPolicy);
+  auto foreign = current;
+  foreign.sourceColorState.classification = VideoSourceClassification::HLG;
+  Access::SetCurrent(manager, foreign);
+  const auto foreignSnapshot = Access::SchedulerSnapshot(manager, 6944.0);
+  ASSERT_TRUE(foreignSnapshot);
+  Access::SetCadenceSide(manager, true, -1);
+  ASSERT_EQ(Access::ObserveEarlySelection(manager, *foreignSnapshot), Access::NoAction());
+  const auto foreignObservation = manager.ObserveEarlyVideoSelectionWindow(current.identity);
+  ASSERT_TRUE(foreignObservation);
+  EXPECT_FALSE(foreignObservation->lateHdr10CadenceSide);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAndSingleUse)

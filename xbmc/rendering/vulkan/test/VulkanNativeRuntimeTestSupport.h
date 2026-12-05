@@ -395,6 +395,21 @@ private:
 class CTestVulkanNativeTransportAccess final
 {
 public:
+  // Simulate an earlier target on the same live feedback grid without changing
+  // the current frame, queue, producer, or scheduler observation identity.
+  static bool AgeSelectionTargetForTesting(
+      CRenderManager& manager, const KODI::VIDEO::EarlyVideoSelectionWindow& expected,
+      int64_t refreshNs)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentationLock(manager.m_presentlock);
+    if (!manager.m_earlyVideoSelection || *manager.m_earlyVideoSelection != expected ||
+        refreshNs <= 0 || expected.targetVblankNs <= refreshNs)
+      return false;
+    manager.m_earlyVideoSelection->targetVblankNs -= refreshNs;
+    return true;
+  }
+
   static std::optional<KODI::VIDEO::OutputImageDescriptionPreparationPublication>
   StoredOutputImageDescriptionPreparation(CRenderManager& manager)
   {

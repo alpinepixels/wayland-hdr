@@ -196,17 +196,19 @@ enum class EarlyVideoSelectionCadenceBound
 
 //! Select the cadence bound only for an admitted fullscreen video execution.
 //! PQ requires the runtime's exact output contract and an expected video frame;
-//! the late-side certificate remains limited to the existing SDR lane.
+//! a separate exact HDR10 certificate is required for its late-side bound.
 inline EarlyVideoSelectionCadenceBound QualifyEarlyVideoSelectionCadenceBound(
     bool fullscreenVideo,
     bool pqOutputContract,
     bool videoFrameExpected,
-    bool lateCadenceSide)
+    bool lateCadenceSide,
+    bool lateHdr10CadenceSide = false)
 {
   if (!fullscreenVideo || (pqOutputContract && !videoFrameExpected))
     return EarlyVideoSelectionCadenceBound::MAXIMUM_OFFSET;
   if (pqOutputContract)
-    return EarlyVideoSelectionCadenceBound::ALIGNED_NEAR_DUE_BOUNDARY;
+    return lateHdr10CadenceSide ? EarlyVideoSelectionCadenceBound::ALIGNED_LATE_CADENCE_SIDE
+                               : EarlyVideoSelectionCadenceBound::ALIGNED_NEAR_DUE_BOUNDARY;
   return lateCadenceSide ? EarlyVideoSelectionCadenceBound::ALIGNED_LATE_CADENCE_SIDE
                           : EarlyVideoSelectionCadenceBound::ALIGNED_NEAR_DUE_BOUNDARY;
 }

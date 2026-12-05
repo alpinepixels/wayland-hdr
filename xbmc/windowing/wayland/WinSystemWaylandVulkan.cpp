@@ -4155,8 +4155,11 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
     const KODI::VIDEO::EarlyVideoSelectionWindow& timing,
     KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
     KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
-    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead)
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead,
+    bool* liveTargetChanged)
 {
+  if (liveTargetChanged)
+    *liveTargetChanged = false;
   using SelectionQualification = KODI::UTILS::FlightVideoSelectionWaitQualification;
   selectionQualification = SelectionQualification::CLOCK_UNQUALIFIED;
   const auto presentationTiming = ReadPresentationTiming();
@@ -4165,29 +4168,52 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
   const auto clockId = static_cast<clockid_t>(presentationTiming.clockId);
   const auto monotonicBeforeSample = std::chrono::steady_clock::now();
   timespec now{};
-  if (!m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) || refreshNs <= 0 ||
+  if (timing.targetVblankNs <= 0 ||
+      !m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) || refreshNs <= 0 ||
       clock_gettime(clockId, &now) != 0)
     return false;
   const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
   selectionQualification = SelectionQualification::DEADLINE_UNQUALIFIED;
   // The selected frame is still evaluated against the live clock and cadence
-  // side at the wake. PQ may use the aligned near-due boundary only while this
-  // exact runtime carries its PQ output contract and expects video execution.
+  // side at the wake. PQ requires its exact output contract and expected video;
+  // the stronger late-side bound also requires the HDR10 scheduler certificate.
   const bool pqOutputContract = runtime.PqOutputContract().has_value();
   const bool lateSdrCadenceSide =
       !pqOutputContract && timing.lateCadenceSide &&
       runtime.OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  const bool lateHdr10CadenceSide =
+      pqOutputContract && timing.lateHdr10CadenceSide &&
+      runtime.OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
   const auto cadenceBound = KODI::WINDOWING::WAYLAND::QualifyEarlyVideoSelectionCadenceBound(
       GetGfxContext().IsFullScreenVideo(), pqOutputContract, runtime.IsVideoFrameExpected(),
-      lateSdrCadenceSide);
+      lateSdrCadenceSide, lateHdr10CadenceSide);
   const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
       {presentedNs, refreshNs}, nowNs,
-      m_selectedTargetVblankNs.load(std::memory_order_relaxed),
+      timing.targetVblankNs,
       SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs), SelectionSubmitMarginNs(refreshNs),
       SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing.distanceToNearDueUs, timing.displayPeriodUs,
       &selectionDeadlineFailure, cadenceBound);
   if (!delay)
+  {
+    if (selectionDeadlineFailure ==
+        KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE)
+    {
+      const auto liveTarget = KODI::WINDOWING::WAYLAND::ComputeLatchTargetedVblankNs(
+          {presentedNs, refreshNs}, nowNs,
+          SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs),
+          SelectionSubmitMarginNs(refreshNs), SELECTION_MAXIMUM_SAMPLE_AGE_NS);
+      const bool changed = liveTarget && *liveTarget != timing.targetVblankNs;
+      if (liveTargetChanged)
+        *liveTargetChanged = changed;
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "VULKAN-FRAME-DISPATCH OWNER_SELECTION_TARGET_REJECT iteration={} observation={} "
+          "observedTarget={} liveTarget={} lastSampledTarget={} nowNs={} presentedNs={} refreshNs={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(), timing.observationGeneration,
+          timing.targetVblankNs, liveTarget.value_or(0),
+          m_selectedTargetVblankNs.load(std::memory_order_relaxed), nowNs, presentedNs, refreshNs);
+    }
     return false;
+  }
   // The scheduler's commitment is the sole authoritative revalidation after
   // calculating the deadline. Do not take a separate pair of scheduler locks
   // to validate the same mutable frontier immediately before this transaction.
@@ -4201,7 +4227,7 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
       "observation={} gapUs={} periodUs={} lateSide={} bound={} delayNs={}",
       KODI::UTILS::CurrentFlightApplicationIteration(), timing.presentedSource.sequence,
       timing.observationGeneration, timing.distanceToNearDueUs, timing.displayPeriodUs,
-      timing.lateCadenceSide, static_cast<unsigned int>(cadenceBound), *delay);
+      lateSdrCadenceSide || lateHdr10CadenceSide, static_cast<unsigned int>(cadenceBound), *delay);
   TraceSelectionDeadline(m_ownerVideoSelectionDeadline, KODI::UTILS::FlightEvent::SUPERSEDE);
   m_ownerVideoSelectionDeadline = OwnerVideoSelectionDeadline{
       m_renderManager, runtime.OwnerInstanceIdentity(), runtime.Generation(),
@@ -4218,7 +4244,8 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
     KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedQueued,
     bool* freshSelectionEvaluated,
-    bool existingSelectionOnly)
+    bool existingSelectionOnly,
+    bool staleTargetRecoveryOnly)
 {
   // This is a timing certificate, not a quiescence certificate. The exact queued
   // successor may use it only through a complete active SDR or PQ video chain.
@@ -4298,6 +4325,8 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
     return refuse("producer_head");
   if (!timing)
   {
+    if (staleTargetRecoveryOnly)
+      return refuse("stale_recovery_missing_witness");
     // Preserve the existing feedback ordering for a fresh selection evaluation. The
     // measured deadline path below first validates the exact producer and scheduler head,
     // so it does not scan every retained native submission for work that cannot be admitted.
@@ -4323,6 +4352,7 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
     return refuse("callback_or_feedback");
   // Preserve the original absolute deadline if the same frontier is already
   // committed. The producer may have changed without changing that frontier.
+  bool liveTargetChanged = false;
   if (IsOwnerVideoSelectionRuntimeCurrent() &&
       m_ownerVideoSelectionDeadline->observation.witness.observationGeneration ==
           timing->observationGeneration)
@@ -4344,7 +4374,7 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
   else if (existingSelectionOnly)
     return refuse("existing_selection_changed");
   else if (!CommitOwnerEarlyVideoSelection(runtime, *timing, selectionQualification,
-                                            selectionDeadlineFailure, pendingHead))
+                                            selectionDeadlineFailure, pendingHead, &liveTargetChanged))
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
         "VULKAN-FRAME-DISPATCH OWNER_SELECTION_TIMING_CAUSE iteration={} qualification={} failure={} pendingProducer=true",
@@ -4352,25 +4382,29 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
         static_cast<int>(selectionDeadlineFailure));
     // Feedback can move the live vblank target while the exact retained head
     // and accepted later producer remain valid. Only the feedback consumer's
-    // explicit one-evaluation allowance can refresh that scheduler witness.
+    // explicit evaluation allowance can refresh that scheduler witness.
     // Revalidate the head, not the later producer's handle, and never commit
     // the stale sample again. The caller drains preparation/retirement and
-    // reobserves with no further evaluation allowance.
+    // reobserves. An extra stale-only recovery requires a newly changed live
+    // target and the exact witness under the scheduler transaction locks.
     if (pqContinuation && retainedQueued && freshSelectionEvaluated &&
         selectionDeadlineFailure ==
             KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE &&
+        (!staleTargetRecoveryOnly || liveTargetChanged) &&
         facts.preparedCandidateTicket == retainedQueued && facts.pendingWorkTicket &&
         facts.pendingWorkTicket != retainedQueued && facts.HasAcceptedQueuedSelectionInput(head) &&
         m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, retainedQueued, false, head) ==
             Step::SELECTION_READY)
     {
-      const bool evaluated = m_renderManager->ProgressOwnerReadyVideoSelection(&*ticket, head);
+      const bool evaluated = m_renderManager->ProgressOwnerReadyVideoSelection(
+          &*ticket, head, staleTargetRecoveryOnly ? &*timing : nullptr);
       const auto currentAfter = m_renderManager->GetVideoPresentationInfo();
       *freshSelectionEvaluated = evaluated && currentAfter.IsCurrent() &&
                                  currentAfter.workTicket == ticket;
       KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "VULKAN-FRAME-DISPATCH OWNER_FEEDBACK_SELECTION_EVALUATION iteration={} evaluated={} retainedCurrent={} pendingProducer=true staleTarget=true",
-          KODI::UTILS::CurrentFlightApplicationIteration(), evaluated, *freshSelectionEvaluated);
+          "VULKAN-FRAME-DISPATCH OWNER_FEEDBACK_SELECTION_EVALUATION iteration={} evaluated={} retainedCurrent={} pendingProducer=true staleTarget=true recoveryOnly={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(), evaluated, *freshSelectionEvaluated,
+          staleTargetRecoveryOnly);
     }
     return refuse("selection_timing_commit");
   }
@@ -4383,13 +4417,14 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
   return true;
 }
 
-OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(bool* freshSelectionEvaluated)
+OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWait(
+    bool* freshSelectionEvaluated, bool staleTargetRecoveryOnly)
 {
-  return ObserveOwnerVideoWaitInternal(freshSelectionEvaluated, false);
+  return ObserveOwnerVideoWaitInternal(freshSelectionEvaluated, false, staleTargetRecoveryOnly);
 }
 
 OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal(
-    bool* freshSelectionEvaluated, bool existingSelectionOnly)
+    bool* freshSelectionEvaluated, bool existingSelectionOnly, bool staleTargetRecoveryOnly)
 {
   if (existingSelectionOnly)
     freshSelectionEvaluated = nullptr;
@@ -4629,7 +4664,8 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
     if ((timing || freshSelectionEvaluated) &&
         AdmitOwnerSelectionWithPendingProducer(*runtime, timing, qualification, failure,
                                                 retainedComposition,
-                                                freshSelectionEvaluated, existingSelectionOnly))
+                                                freshSelectionEvaluated, existingSelectionOnly,
+                                                staleTargetRecoveryOnly))
     {
       const auto committed = GetOwnerPresentationDeadlines();
       if (committed.videoSelection)
@@ -4771,7 +4807,8 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
                        SubmittedStep::SELECTION_READY))
     {
       const bool evaluated = m_renderManager->ProgressOwnerReadyVideoSelection(
-          &*ticket, retainedComposition ? std::optional{retainedSelectionHead} : std::nullopt);
+          &*ticket, retainedComposition ? std::optional{retainedSelectionHead} : std::nullopt,
+          staleTargetRecoveryOnly && timing ? &*timing : nullptr);
       const auto currentAfter = m_renderManager->GetVideoPresentationInfo();
       // A WAIT decision can retire PRESENT_PAST. Its witness cannot qualify
       // until the actual renderer retirement consumer has drained ownership.
@@ -4779,20 +4816,24 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
       *freshSelectionEvaluated = evaluated && currentAfter.IsCurrent() &&
                                  currentAfter.workTicket == ticket;
       KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "VULKAN-FRAME-DISPATCH OWNER_FEEDBACK_SELECTION_EVALUATION iteration={} evaluated={} retainedCurrent={}",
-          KODI::UTILS::CurrentFlightApplicationIteration(), evaluated, *freshSelectionEvaluated);
+          "VULKAN-FRAME-DISPATCH OWNER_FEEDBACK_SELECTION_EVALUATION iteration={} evaluated={} retainedCurrent={} recoveryOnly={}",
+          KODI::UTILS::CurrentFlightApplicationIteration(), evaluated, *freshSelectionEvaluated,
+          staleTargetRecoveryOnly);
     }
   };
   if (!timing)
   {
-    evaluateFreshSelection();
+    if (!staleTargetRecoveryOnly)
+      evaluateFreshSelection();
     return selectionUnavailable("selection_witness_missing");
   }
   if (retainedComposition && timing->next != retainedSelectionHead)
     return selectionUnavailable("retained_composition_frontier_changed");
   auto qualification = KODI::UTILS::FlightVideoSelectionWaitQualification::NOT_ELIGIBLE_PASS;
   auto failure = KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::NONE;
-  if (!CommitOwnerEarlyVideoSelection(*runtime, *timing, qualification, failure))
+  bool liveTargetChanged = false;
+  if (!CommitOwnerEarlyVideoSelection(*runtime, *timing, qualification, failure,
+                                      std::nullopt, &liveTargetChanged))
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
         "VULKAN-FRAME-DISPATCH OWNER_SELECTION_TIMING_CAUSE iteration={} qualification={} failure={}",
@@ -4800,11 +4841,13 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
         static_cast<int>(failure));
     // Physical feedback can advance the vblank grid while a valid scheduler
     // frontier still carries an earlier timing sample. Only the feedback
-    // continuation's explicit one-evaluation allowance may refresh this exact
+    // continuation's explicit evaluation allowance may refresh this exact
     // retained PQ frontier. Never retry commitment using the stale witness or
     // silently rewrite its target. The caller services retirement/preparation
-    // and reobserves without an evaluation allowance.
+    // and reobserves. An extra stale-only recovery requires a changed live
+    // target and the exact witness under the scheduler transaction locks.
     if (pq && retainedComposition && freshSelectionEvaluated &&
+        (!staleTargetRecoveryOnly || liveTargetChanged) &&
         failure == KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE)
       evaluateFreshSelection();
     return selectionUnavailable("selection_commit_failed");
@@ -4932,7 +4975,7 @@ CWinSystemBase::FrameSelectionTiming CWinSystemWaylandVulkan::GetFrameSelectionT
       // Select for the middle of the targeted vblank's display interval, as before.
       const int64_t anchoredNs = *targetVblankNs + refreshNs / 2 - nowNs;
       return {displayLatencyMs - static_cast<float>(anchoredNs) / 1'000'000.0f,
-              refreshNs, true};
+              refreshNs, true, *targetVblankNs};
     }
   }
   m_frameLatencyRefreshAnchored.store(false, std::memory_order_relaxed);

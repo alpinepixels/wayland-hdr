@@ -438,7 +438,8 @@ public:
   //! Evaluate a fresh ready queue frontier without entering FrameMove.
   bool ProgressOwnerReadyVideoSelection(
       const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted = nullptr,
-      std::optional<RenderFrameHandle> expectedHead = std::nullopt);
+      std::optional<RenderFrameHandle> expectedHead = std::nullopt,
+      const EarlyVideoSelectionWindow* expectedTiming = nullptr);
   //! Reconcile only exact renderer-retirement obligations on the application owner.
   // True only when a pending retirement obligation admits a service attempt.
   // A true result does not imply physical release completed.
@@ -1013,7 +1014,8 @@ protected:
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const CClockSync* proposedClockSync = nullptr,
-      std::optional<double> unadjustedRenderPts = std::nullopt);
+      std::optional<double> unadjustedRenderPts = std::nullopt,
+      int64_t targetVblankNs = 0);
   SchedulerCycleDiagnostic BuildSchedulerCycleDiagnostic(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision,
@@ -1843,6 +1845,7 @@ protected:
                                                    size_t reservationSlots,
                                                    RendererSubmissionCapacity backendCapacity);
   static PictureSubmissionResult ClassifySubmissionResult(RendererSubmissionStatus status);
+  static bool IsOrdinaryHdr10CadenceFrame(const PresentationFrame* frame);
   // Borrow only within the existing presentation observation/lock scope.
   // Never retain across slot mutation, unlock, or a backend/owner call.
   const PresentationFrame* FindSlotPresentationLocked(const RenderFrameHandle& handle,

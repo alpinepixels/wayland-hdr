@@ -7862,7 +7862,7 @@ CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
           KODI::UTILS::CurrentFlightApplicationIteration(), observed.has_value(),
           observed && observed->presentedSource == presentedSource,
           observed && observed->observationGeneration == m_earlyVideoSelectionGeneration,
-          observed && (!observed->lateCadenceSide ||
+          observed && (!(observed->lateCadenceSide || observed->lateHdr10CadenceSide) ||
                        (m_clockSync.m_cadenceHoldEligible && m_clockSync.m_cadenceSide == -1)),
           observed && observed->current == m_current,
           observed && !m_queued.empty() && observed->next == m_queued.front(),
@@ -7925,6 +7925,19 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
   return IsEarlyVideoSelectionWindowCurrentLocked(observed);
 }
 
+bool CRenderManager::IsOrdinaryHdr10CadenceFrame(const PresentationFrame* frame)
+{
+  using namespace KODI::VIDEO;
+  return frame && frame->sourceColorState.classification == VideoSourceClassification::HDR10 &&
+         frame->request == PresentationRequestType::NORMAL &&
+         frame->presentMethod == PRESENT_METHOD_SINGLE &&
+         frame->fieldRequirement.sourceScan.scan == VideoSourceScanType::PROGRESSIVE &&
+         frame->fieldRequirement.executionScan.scan == VideoSourceScanType::PROGRESSIVE &&
+         frame->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE &&
+         frame->colorPolicy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+         frame->colorPolicy.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
+}
+
 bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
     const EarlyVideoSelectionWindow& observed, const char** blocker) const
 {
@@ -7935,7 +7948,7 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
   };
   if (observed.observationGeneration == 0 ||
       observed.observationGeneration != m_earlyVideoSelectionGeneration ||
-      (observed.lateCadenceSide &&
+      ((observed.lateCadenceSide || observed.lateHdr10CadenceSide) &&
        (!m_clockSync.m_cadenceHoldEligible || m_clockSync.m_cadenceSide != -1)))
     return reject("witness_generation_or_cadence");
 
@@ -7956,6 +7969,15 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
   if (current.identity != observed.presentedSource || current.handle != observed.current ||
       current.presentMethod != PRESENT_METHOD_SINGLE)
     return reject("current_frame");
+
+  // Output policy can change without a new logical slot. Revalidate the exact
+  // HDR10 certificate at the existing transaction boundary, not in a second observer.
+  if (observed.lateHdr10CadenceSide &&
+      (!IsOrdinaryHdr10CadenceFrame(
+           FindSlotPresentationLocked(observed.current, RenderSlotState::PRESENT_CURRENT)) ||
+       !IsOrdinaryHdr10CadenceFrame(
+           FindSlotPresentationLocked(observed.next, RenderSlotState::QUEUED))))
+    return reject("hdr10_cadence_frontier");
 
   const auto clock = m_dvdClock.GetTimingSnapshot();
   if (clock.timelineGeneration != observed.timelineGeneration ||
@@ -8161,13 +8183,18 @@ bool CRenderManager::ProgressOwnerVideoSelectionAt(
 
 bool CRenderManager::ProgressOwnerReadyVideoSelection(
     const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted,
-    std::optional<RenderFrameHandle> expectedHead)
+    std::optional<RenderFrameHandle> expectedHead,
+    const EarlyVideoSelectionWindow* expectedTiming)
 {
   const auto* const backend = CServiceBroker::GetWinSystem();
   const auto hold = backend ? backend->GetOwnerVideoSelectionHold(this) : std::nullopt;
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
-  const auto ready = [this, expectedSubmitted, expectedHead, &hold] {
+  const auto ready = [this, expectedSubmitted, expectedHead, expectedTiming, &hold] {
+    if (expectedTiming &&
+        (!m_earlyVideoSelection || *m_earlyVideoSelection != *expectedTiming ||
+         !IsEarlyVideoSelectionWindowCurrentLocked(*expectedTiming)))
+      return false;
     if (expectedHead && (!expectedSubmitted || !expectedHead->HasGeneration() ||
                          m_queued.empty() || m_queued.front() != *expectedHead))
       return false;
@@ -17958,7 +17985,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplySchedulerDecisio
 CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySchedulerSnapshot(
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
     const CClockSync* proposedClockSync,
-    std::optional<double> unadjustedRenderPts)
+    std::optional<double> unadjustedRenderPts,
+    int64_t targetVblankNs)
 {
   const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
   if (!snapshot.queue.empty())
@@ -17999,7 +18027,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
   // A deadline may be derived only from an accepted, ordinary EARLY decision.
   // Use the selection time before cadence hold. The near-due threshold is
   // exactly one display period before the same queued PTS used by cadence hold;
-  // the qualified Wayland SDR deadline can therefore use its boundary bound.
+  // a qualified Wayland deadline can therefore use its boundary bound.
   static_assert(KODI::VIDEO::PresentationLatenessPolicy::NEAR_DUE_FRAME_WINDOW == 1.0);
   if (unadjustedRenderPts && proposedClockSync && !proposedClockSync->m_enabled &&
       result == SchedulerApplicationResult::NO_ACTION &&
@@ -18017,9 +18045,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
     const double gap = *decision.nextSelectionAfterPts - *unadjustedRenderPts;
     if (std::isfinite(gap) && gap > 0.0 && std::isfinite(period) && period > 0.0)
     {
-      // The extra phase certificate is meaningful only for ordinary progressive
-      // SDR. Inspect the exact CURRENT and queued head already under the
-      // selection transaction, rather than taking another renderer snapshot.
+      // Qualify the two format lanes independently using the exact CURRENT and
+      // queued head under the selection transaction. No new timing estimate.
       const auto ordinarySdr = [](const PresentationFrame* frame) {
         using namespace KODI::VIDEO;
         return frame && frame->sourceColorState.classification == VideoSourceClassification::SDR &&
@@ -18031,18 +18058,22 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
                frame->colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
                frame->colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709;
       };
-      const bool lateCadenceSide = proposedClockSync->m_cadenceHoldEligible &&
-          proposedClockSync->m_cadenceSide == -1 &&
-          ordinarySdr(FindSlotPresentationLocked(snapshot.current->handle,
-                                                 RenderSlotState::PRESENT_CURRENT)) &&
-          ordinarySdr(FindSlotPresentationLocked(decision.selected->handle,
-                                                 RenderSlotState::QUEUED));
+      const bool establishedLate = proposedClockSync->m_cadenceHoldEligible &&
+                                   proposedClockSync->m_cadenceSide == -1;
+      const auto* current = FindSlotPresentationLocked(snapshot.current->handle,
+                                                        RenderSlotState::PRESENT_CURRENT);
+      const auto* head = FindSlotPresentationLocked(decision.selected->handle,
+                                                     RenderSlotState::QUEUED);
+      const bool lateCadenceSide = establishedLate && ordinarySdr(current) && ordinarySdr(head);
+      const bool lateHdr10CadenceSide = establishedLate && IsOrdinaryHdr10CadenceFrame(current) &&
+                                       IsOrdinaryHdr10CadenceFrame(head);
       m_ownerVideoSelectionGeneration = 0;
       m_earlyVideoSelection = EarlyVideoSelectionWindow{
           gap, period, snapshot.current->identity, snapshot.current->handle,
           decision.selected->handle, snapshot.observedLifecycleGeneration,
           snapshot.timing.TimelineGeneration(), snapshot.timing.PlaybackStateGeneration(),
-          ++m_earlyVideoSelectionGeneration, lateCadenceSide};
+          ++m_earlyVideoSelectionGeneration, lateCadenceSide, lateHdr10CadenceSide,
+          targetVblankNs};
     }
   }
   // Keep the normal frame path free of diagnostic formatting. Failures retain
@@ -18317,7 +18348,8 @@ void CRenderManager::PrepareNextRender()
   const bool captureEarlySelection = selectionTiming.anchored && policyMatches;
   EvaluateAndApplySchedulerSnapshot(
       *snapshot, &proposedClockSync,
-      captureEarlySelection ? std::optional<double>{unadjustedRenderPts} : std::nullopt);
+      captureEarlySelection ? std::optional<double>{unadjustedRenderPts} : std::nullopt,
+      selectionTiming.targetVblankNs);
 }
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {

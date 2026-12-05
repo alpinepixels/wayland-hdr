@@ -693,3 +693,49 @@ TEST(TestPresentationFeedbackTiming, StableLateCadenceSideSkipsOnlyEarlyStatePre
       sample, now, *target, lead, margin, 1'000'100, 16000.0, refresh / 1000.0,
       nullptr, Bound::ALIGNED_LATE_CADENCE_SIDE), 100U);
 }
+
+TEST(TestPresentationFeedbackTiming, Hdr10LateCadenceBoundRequiresItsOwnCertificate)
+{
+  using Bound = EarlyVideoSelectionCadenceBound;
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, true, true, false, true),
+            Bound::ALIGNED_LATE_CADENCE_SIDE);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, true, true, true, false),
+            Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, true, true, false, false),
+            Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, true, false, false, true),
+            Bound::MAXIMUM_OFFSET);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(false, true, true, false, true),
+            Bound::MAXIMUM_OFFSET);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, false, true, false, true),
+            Bound::ALIGNED_NEAR_DUE_BOUNDARY);
+  EXPECT_EQ(QualifyEarlyVideoSelectionCadenceBound(true, false, true, true, false),
+            Bound::ALIGNED_LATE_CADENCE_SIDE);
+
+  constexpr int64_t refresh = 6'944'444;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  const int64_t now = sample.presentedNs + 1'000'000;
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(target);
+  const auto late = QualifyEarlyVideoSelectionCadenceBound(true, true, true, false, true);
+  const auto ordinary = QualifyEarlyVideoSelectionCadenceBound(true, true, true, false, false);
+  const auto delay = [&](double gap, Bound bound) {
+    return ComputeEarlyVideoSelectionDelayNs(sample, now, *target, lead, margin, age,
+                                            2 * refresh / 1000.0 + gap,
+                                            refresh / 1000.0, nullptr, bound);
+  };
+  const auto stable = delay(2100.0, ordinary);
+  const auto extended = delay(2100.0, late);
+  ASSERT_TRUE(stable && extended);
+  EXPECT_EQ(*extended, *stable + refresh);
+  EXPECT_EQ(delay(2600.0, late), delay(2600.0, ordinary)); // phase wrapping
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, now, *target - refresh, lead, margin, age, 16000.0, refresh / 1000.0,
+      nullptr, late));
+  EXPECT_FALSE(ComputeEarlyVideoSelectionDelayNs(
+      sample, sample.presentedNs + age + 1, *target, lead, margin, age, 16000.0,
+      refresh / 1000.0, nullptr, late));
+}

@@ -135,7 +135,9 @@ struct EarlyVideoSelectionWindow
   uint64_t timelineGeneration{};
   uint64_t playbackGeneration{};
   uint64_t observationGeneration{};
-  bool lateCadenceSide{false};
+  bool lateCadenceSide{false}; // Existing SDR certificate.
+  bool lateHdr10CadenceSide{false}; // Exact ordinary progressive HDR10 certificate.
+  int64_t targetVblankNs{0}; // Target from the same scheduler timing sample.
 
   bool operator==(const EarlyVideoSelectionWindow&) const = default;
 };

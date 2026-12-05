@@ -842,6 +842,25 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeFeedbackFallbackSelecti
   return DescribeOwnerDeadlineWait(current, now, true);
 }
 
+//! After an accepted fresh scheduler evaluation, service its real obligations,
+//! then reobserve. An independent feedback continuation may allow ONE extra
+//! exact stale-target recovery. It is not a missing-witness evaluation grant.
+//! A final observation is always observation-only, even on another mismatch.
+template<typename Drain, typename CanRecover, typename Observe>
+inline std::optional<OwnerVideoWaitObservation> CompleteFeedbackSelectionEvaluation(
+    Drain&& drain, CanRecover&& canRecover, Observe&& observe)
+{
+  if (!drain())
+    return std::nullopt;
+  bool recovered = false;
+  auto refreshed = observe(canRecover() ? &recovered : nullptr, true);
+  if (!recovered)
+    return refreshed;
+  if (!drain())
+    return std::nullopt;
+  return observe(nullptr, false);
+}
+
 //! Complete the existing steady publication obligation before observing the
 //! post-admission selection frontier. One attempt; never grant a fresh selection
 //! evaluation or replace the original witness/deadline on a failed observation.

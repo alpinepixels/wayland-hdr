@@ -187,7 +187,8 @@ public:
       const OwnerPresentationWaitDeferrals& deferrals) override;
   [[nodiscard]] bool ReconcileOwnerPresentationWaitAfterFeedback(
       const OwnerPresentationWaitDeferrals& deferrals) override;
-  [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait(bool* freshSelectionEvaluated = nullptr) override;
+  [[nodiscard]] OwnerVideoWaitObservation ObserveOwnerVideoWait(
+      bool* freshSelectionEvaluated = nullptr, bool staleTargetRecoveryOnly = false) override;
   [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
   ObserveOwnerPendingPqReleaseAfterRender() override;
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
@@ -894,7 +895,8 @@ private:
       const KODI::VIDEO::EarlyVideoSelectionWindow& timing,
       KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
       KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
-      std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead = std::nullopt);
+      std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead = std::nullopt,
+      bool* liveTargetChanged = nullptr);
   bool ProgressOwnerVideoSelectionAt(std::chrono::steady_clock::time_point now);
   bool AdmitOwnerSelectionWithPendingProducer(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
@@ -903,9 +905,11 @@ private:
       KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
       std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedQueued = std::nullopt,
       bool* freshSelectionEvaluated = nullptr,
-      bool existingSelectionOnly = false);
+      bool existingSelectionOnly = false,
+      bool staleTargetRecoveryOnly = false);
   OwnerVideoWaitObservation ObserveOwnerVideoWaitInternal(bool* freshSelectionEvaluated,
-                                                         bool existingSelectionOnly);
+                                                         bool existingSelectionOnly,
+                                                         bool staleTargetRecoveryOnly = false);
   void ResetOwnerVideoSelectionDeadline() noexcept;
   [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};

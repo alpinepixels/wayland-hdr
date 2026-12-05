@@ -2382,17 +2382,37 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         auto refreshed = currentWinSystem->ObserveOwnerVideoWait(&freshSelectionEvaluated);
         if (freshSelectionEvaluated)
         {
-          // The ordinary scheduler evaluation can retire the exact past frame.
-          // Reuse the same media consumers, then observe the committed frontier
-          // once more. Never evaluate selection twice in this continuation.
-          static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::VIDEO_PREPARATION));
-          static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::RENDERER_RETIREMENT));
-          if (m_bStop || work.IsClosed())
+          // Drain the ordinary evaluation's real obligations. Only independent
+          // PQ feedback may recover a newly expired timing certificate once;
+          // the backend must revalidate the exact old witness and live target.
+          const auto completed = KODI::APPLICATION::CompleteFeedbackSelectionEvaluation(
+              [&] {
+                static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::VIDEO_PREPARATION));
+                static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::RENDERER_RETIREMENT));
+                return !m_bStop && !work.IsClosed();
+              },
+              [&] {
+                if (!independent || m_bStop || work.IsClosed() || !isQuietNativeMediaWait() ||
+                    (eventServer && eventServer->Running() && eventServer->HasPendingInput()))
+                  return false;
+                auto recoveryHints = CApplicationWakeSignal::NativeMediaWaitHints::FromServicedGenerations(
+                    m_lastOwnerRendererRetirementNotification, m_lastOwnerVideoReplenishmentNotification,
+                    m_lastOwnerVideoPreparationNotification, false, 0, feedbackHints->execution);
+                recoveryHints.servicedCallbackIdentity = feedbackHints->servicedCallbackIdentity;
+                return work.ObserveNativeMediaFeedbackContinuation(
+                           wakeGeneration, feedbackResult.generationAtReturn, false, recoveryHints,
+                           feedbackDeferrals.frameCallbackIdentity, feedbackDeferrals.feedbackIdentity) ==
+                       feedback;
+              },
+              [&](bool* recovered, bool staleOnly) {
+                return currentWinSystem->ObserveOwnerVideoWait(recovered, staleOnly);
+              });
+          if (!completed)
           {
             trace("selection_stopped");
             return;
           }
-          refreshed = currentWinSystem->ObserveOwnerVideoWait();
+          refreshed = *completed;
         }
         const auto latest = currentWinSystem->GetOwnerPresentationDeadlines();
         const auto resumedAt = std::chrono::steady_clock::now();
