@@ -61,6 +61,9 @@
 #include "rendering/RenderSystem.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/MediaSettings.h"
+#include "settings/SettingControl.h"
+#include "settings/lib/Setting.h"
+#include "settings/lib/SettingDefinitions.h"
 #include "settings/dialogs/GUIDialogSettingsBase.h"
 #include "cores/DataCacheCore.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
@@ -10506,4 +10509,144 @@ TEST(TestGUIMediaWindow, FacetCountPreparationUsesSharedCountValidation)
   EXPECT_EQ(13, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
   item->SetProperty("total", -1);
   EXPECT_EQ(-1, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+}
+
+namespace
+{
+class FacetPickerPreparationDialog : public FacetCountPreparationDialog
+{
+public:
+  using CGUIDialogMediaFilter::AcceptFacetPickerOptions;
+  using CGUIDialogMediaFilter::GetStringListOptions;
+  int queries{0};
+
+  void SeedOptions(const std::vector<std::string>& values)
+  {
+    Filter filter{};
+    filter.field = Field::GENRE;
+    filter.facetOptions = values;
+    m_filters["genre"] = std::move(filter);
+  }
+
+protected:
+  bool QueryFacetItems(const Filter&, CFileItemList&, bool) override
+  {
+    ++queries;
+    return false;
+  }
+};
+} // namespace
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationMatchesExactControlAndFocus)
+{
+  FacetPickerPreparationDialog::FacetCountPreparation state;
+  auto first = FacetPickerPreparationDialog::Request("draft");
+  auto next = FacetPickerPreparationDialog::Request("draft");
+  first->pickerControl = next->pickerControl = 50;
+  first->focusControl = next->focusControl = 50;
+  state.Submit(first);
+  EXPECT_TRUE(state.Matches(*next));
+  next->pickerControl = 51;
+  EXPECT_FALSE(state.Matches(*next));
+  next->pickerControl = 50;
+  next->focusControl = 51;
+  EXPECT_FALSE(state.Matches(*next));
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationSupersededResultCannotPublish)
+{
+  FacetPickerPreparationDialog::FacetCountPreparation state;
+  auto first = FacetPickerPreparationDialog::Request("first");
+  auto second = FacetPickerPreparationDialog::Request("second");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Submit(second);
+  first->options.emplace("genre", std::vector<std::string>{"obsolete"});
+  EXPECT_TRUE(first->cancelled.load());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_EQ(second, state.Start());
+  EXPECT_EQ(second, state.Complete(second->token));
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationFailureRetainsAcceptedOptions)
+{
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::GENRE;
+  filter.facetOptions = {"accepted"};
+  auto request = FacetPickerPreparationDialog::Request("draft");
+  EXPECT_FALSE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_EQ((std::vector<std::string>{"accepted"}), filter.facetOptions);
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationEmptySuccessReplacesAcceptedOptions)
+{
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::GENRE;
+  filter.facetOptions = {"accepted"};
+  auto request = FacetPickerPreparationDialog::Request("draft");
+  request->options.emplace("genre", std::vector<std::string>{});
+  EXPECT_TRUE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_TRUE(filter.facetOptions.empty());
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationWrongFieldAndCancelledResultsRejected)
+{
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::ACTOR;
+  filter.facetOptions = {"accepted"};
+  auto request = FacetPickerPreparationDialog::Request("draft");
+  request->options.emplace("genre", std::vector<std::string>{"prepared"});
+  EXPECT_FALSE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  filter.field = Field::GENRE;
+  request->cancelled.store(true);
+  EXPECT_FALSE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_EQ((std::vector<std::string>{"accepted"}), filter.facetOptions);
+  request->cancelled.store(false);
+  EXPECT_TRUE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_EQ((std::vector<std::string>{"prepared"}), filter.facetOptions);
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationOptionFillerDoesNotQueryDatabase)
+{
+  FacetPickerPreparationDialog dialog;
+  auto setting = std::make_shared<CSettingString>("genre");
+  std::vector<StringSettingOption> options;
+  std::string current = "unchanged";
+  dialog.SeedOptions({"accepted", "second"});
+  dialog.GetStringListOptions(setting, options, current);
+  ASSERT_EQ(2u, options.size());
+  EXPECT_EQ("accepted", options[0].value);
+  EXPECT_EQ("second", options[1].label);
+  EXPECT_EQ("unchanged", current);
+  EXPECT_EQ(0, dialog.queries);
+  options.clear();
+  dialog.SeedOptions({});
+  dialog.GetStringListOptions(setting, options, current);
+  EXPECT_TRUE(options.empty());
+  EXPECT_EQ(0, dialog.queries);
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationDeferredOptionsAreExplicitOptIn)
+{
+  CSettingControlList ordinary;
+  CSettingControlList deferred;
+  EXPECT_FALSE(ordinary.HasDeferredOptions());
+  deferred.SetDeferredOptions(true);
+  EXPECT_TRUE(deferred.HasDeferredOptions());
+  EXPECT_FALSE(ordinary.HasDeferredOptions());
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationRetirementPreservesNewDialogRequest)
+{
+  FacetPickerPreparationDialog::FacetCountPreparation state;
+  auto oldRequest = FacetPickerPreparationDialog::Request("same");
+  auto newRequest = FacetPickerPreparationDialog::Request("same");
+  state.Submit(oldRequest);
+  ASSERT_EQ(oldRequest, state.Start());
+  state.Invalidate();
+  state.Submit(newRequest);
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(oldRequest->token));
+  ASSERT_EQ(newRequest, state.Start());
+  EXPECT_EQ(newRequest, state.Complete(newRequest->token));
 }

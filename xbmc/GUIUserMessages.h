@@ -167,3 +167,6 @@ constexpr const int GUI_MSG_MEDIA_WINDOW_ADVANCED_FILTER_READY = GUI_MSG_USER + 
 
 // Private completion of a media-filter facet count batch.
 constexpr const int GUI_MSG_MEDIA_FILTER_FACET_COUNTS_READY = GUI_MSG_USER + 56;
+
+// Private completion of an explicit media-filter option picker request.
+constexpr const int GUI_MSG_MEDIA_FILTER_FACET_PICKER_READY = GUI_MSG_USER + 57;

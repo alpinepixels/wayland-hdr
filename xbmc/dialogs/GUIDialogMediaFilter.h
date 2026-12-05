@@ -69,6 +69,7 @@ protected:
 
   // implementations of ISettingCallback
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+  void OnClick(const BaseSettingControlPtr& control) override;
 
   // specialization of CGUIDialogSettingsBase
   bool AllowResettingSettings() const override { return false; }
@@ -91,6 +92,10 @@ protected:
     std::string mediaType;
     std::map<std::string, Field> fields;
     std::map<std::string, int> counts;
+    // Nonzero only for a deliberate picker request, never for a count batch.
+    int pickerControl{0};
+    int focusControl{0};
+    std::map<std::string, std::vector<std::string>> options;
     std::atomic_bool cancelled{false};
   };
   class FacetCountPreparation
@@ -126,6 +131,15 @@ protected:
                                  CFileItemList& items,
                                  bool countOnly);
   FacetCountPreparation m_facetCounts;
+  // Separate bounded lane: an intentional picker must not wait behind all facet counts.
+  FacetCountPreparation m_facetPicker;
+  void StartFacetPickerPreparation();
+  void CompleteFacetPickerPreparation(const CGUIMessage& message);
+  bool IsCurrentFacetPicker(const FacetCountRequest& request) const;
+  static std::vector<std::string> ReadFacetOptions(CFileItemList& items);
+  static bool AcceptFacetPickerOptions(Filter& filter,
+                                       const FacetCountRequest& request,
+                                       const std::string& settingId);
   void TriggerFilter() const;
   void Reset(bool filtersOnly = false);
 

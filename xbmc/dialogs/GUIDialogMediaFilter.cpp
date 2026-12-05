@@ -23,6 +23,7 @@
 #include "playlists/SmartPlayList.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
+#include "settings/SettingControl.h"
 #include "settings/SettingUtils.h"
 #include "settings/lib/Setting.h"
 #include "settings/lib/SettingDefinitions.h"
@@ -159,6 +160,7 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
       if (message.GetSenderId()== CONTROL_CLEAR_BUTTON)
       {
         m_facetCounts.Invalidate();
+        m_facetPicker.Invalidate();
         m_filter->Reset();
         m_filter->SetType(m_mediaType);
 
@@ -181,6 +183,19 @@ bool CGUIDialogMediaFilter::OnMessage(CGUIMessage& message)
       UpdateControls();
       break;
     }
+
+    case GUI_MSG_FOCUSED:
+    {
+      const int previousFocus = GetFocusedControlID();
+      const bool handled = CGUIDialogSettingsManualBase::OnMessage(message);
+      if (GetFocusedControlID() != previousFocus)
+        m_facetPicker.Invalidate();
+      return handled;
+    }
+
+    case GUI_MSG_MEDIA_FILTER_FACET_PICKER_READY:
+      CompleteFacetPickerPreparation(message);
+      return true;
 
     case GUI_MSG_MEDIA_FILTER_FACET_COUNTS_READY:
       CompleteFacetCountPreparation(message);
@@ -371,6 +386,7 @@ void CGUIDialogMediaFilter::OnSettingChanged(const std::shared_ptr<const CSettin
   }
 
   m_facetCounts.Invalidate();
+  m_facetPicker.Invalidate();
   CGUIMessage msg(GUI_MSG_REFRESH_LIST, GetID(), 0);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg, WINDOW_DIALOG_MEDIA_FILTER);
 }
@@ -494,6 +510,9 @@ void CGUIDialogMediaFilter::InitializeSettings()
                  std::vector<StringSettingOption>& list, std::string& current)
           { GetStringListOptions(setting, list, current); },
           filter.label);
+      if (filter.setting)
+        std::static_pointer_cast<CSettingControlList>(filter.setting->GetControl())
+            ->SetDeferredOptions(true);
     }
     else if (filter.controlType == "range")
     {
@@ -611,6 +630,7 @@ bool CGUIDialogMediaFilter::SetPath(const std::string &path)
   }
 
   m_facetCounts.Invalidate();
+  m_facetPicker.Invalidate();
   delete m_dbUrl;
   m_dbUrl = nullptr;
   bool video = false;
@@ -676,6 +696,8 @@ bool CGUIDialogMediaFilter::FacetCountPreparation::Matches(const FacetCountReque
 {
   return m_pending && m_pending->draft == request.draft && m_pending->path == request.path &&
          m_pending->mediaType == request.mediaType && m_pending->fields == request.fields &&
+         m_pending->pickerControl == request.pickerControl &&
+         m_pending->focusControl == request.focusControl &&
          m_pending->window.lock() == request.window.lock();
 }
 
@@ -774,6 +796,152 @@ void CGUIDialogMediaFilter::CompleteFacetCountPreparation(const CGUIMessage& mes
   StartFacetCountPreparation();
 }
 
+void CGUIDialogMediaFilter::OnClick(const BaseSettingControlPtr& control)
+{
+  if (!control || !control->GetSetting())
+    return;
+  const auto& settingId = control->GetSetting()->GetId();
+  const auto found = m_filters.find(settingId);
+  if (found == m_filters.end() || found->second.controlType != "list")
+  {
+    m_facetPicker.Invalidate();
+    CGUIDialogSettingsManualBase::OnClick(control);
+    return;
+  }
+
+  if (!m_filter || !m_dbUrl || !IsDialogRunning() || IsWindowClosing() ||
+      g_application.IsStopping() || !control->GetControl() ||
+      control->GetControl()->IsDisabled())
+    return;
+
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto window = manager.GetWindowShared(GetID());
+  if (window.get() != this || manager.GetActiveWindowOrDialog() != GetID())
+    return;
+
+  auto request = std::make_shared<FacetCountRequest>();
+  request->window = window;
+  request->token = std::make_shared<CFileItem>();
+  request->path = m_dbUrl->ToString();
+  request->mediaType = m_mediaType;
+  request->fields.emplace(settingId, found->second.field);
+  request->pickerControl = control->GetID();
+  request->focusControl = GetFocusedControlID();
+  if (!m_filter->SaveAsJson(request->draft))
+  {
+    m_facetPicker.Invalidate();
+    return;
+  }
+  if (!m_facetPicker.Matches(*request))
+    m_facetPicker.Submit(std::move(request));
+  StartFacetPickerPreparation();
+}
+
+bool CGUIDialogMediaFilter::IsCurrentFacetPicker(const FacetCountRequest& request) const
+{
+  if (g_application.IsStopping() || !IsDialogRunning() || IsWindowClosing() ||
+      !m_filter || !m_dbUrl || request.fields.size() != 1 ||
+      request.focusControl != GetFocusedControlID())
+    return false;
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto window = request.window.lock();
+  std::string draft;
+  return window.get() == this && manager.IsWindowRegistered(window) &&
+         manager.GetActiveWindowOrDialog() == GetID() && request.mediaType == m_mediaType &&
+         request.path == m_dbUrl->ToString() && m_filter->SaveAsJson(draft) &&
+         request.draft == draft;
+}
+
+void CGUIDialogMediaFilter::StartFacetPickerPreparation()
+{
+  if (g_application.IsStopping() || !IsDialogRunning() || IsWindowClosing())
+  {
+    m_facetPicker.Invalidate();
+    return;
+  }
+  auto request = m_facetPicker.Start();
+  if (!request)
+    return;
+  if (!IsCurrentFacetPicker(*request))
+  {
+    m_facetPicker.Complete(request->token);
+    return;
+  }
+  auto jobs = CServiceBroker::GetJobManager();
+  auto* manager = &CServiceBroker::GetGUI()->GetWindowManager();
+  const int id = GetID();
+  if (!jobs || !jobs->AddJob(new CLambdaJob([request, manager, id]
+      {
+        try
+        {
+          if (!request->cancelled.load())
+          {
+            const auto& [key, field] = *request->fields.begin();
+            PLAYLIST::CSmartPlaylist draft;
+            CFileItemList items;
+            if (draft.LoadFromJson(request->draft) &&
+                QueryFacetSnapshot(request->path, request->mediaType, draft, field, items, false) &&
+                !request->cancelled.load())
+              request->options.emplace(key, ReadFacetOptions(items));
+          }
+        }
+        catch (...)
+        {
+          CLog::Log(LOGERROR, "Media filter facet picker preparation failed");
+        }
+        CGUIMessage ready(GUI_MSG_MEDIA_FILTER_FACET_PICKER_READY, id, 0, 0, 0,
+                          request->token);
+        manager->SendThreadMessage(ready, id);
+      }), nullptr, CJob::PRIORITY_DEDICATED))
+  {
+    m_facetPicker.Complete(request->token);
+    CLog::Log(LOGWARNING, "Unable to queue media filter facet picker preparation");
+  }
+}
+
+bool CGUIDialogMediaFilter::AcceptFacetPickerOptions(Filter& filter,
+                                                    const FacetCountRequest& request,
+                                                    const std::string& settingId)
+{
+  const auto field = request.fields.find(settingId);
+  const auto prepared = request.options.find(settingId);
+  if (request.cancelled.load() || field == request.fields.end() ||
+      field->second != filter.field || prepared == request.options.end())
+    return false;
+  filter.facetOptions = prepared->second;
+  return true;
+}
+
+void CGUIDialogMediaFilter::CompleteFacetPickerPreparation(const CGUIMessage& message)
+{
+  auto request = m_facetPicker.Complete(message.GetItem());
+  if (request && IsCurrentFacetPicker(*request))
+  {
+    CGUIWindow::ScopedDispatch dispatch(*this);
+    const auto& settingId = request->fields.begin()->first;
+    auto found = m_filters.find(settingId);
+    auto control = GetSettingControl(request->pickerControl);
+    if (found != m_filters.end() && found->second.controlType == "list" && control &&
+        control->GetSetting() == found->second.setting && control->GetControl() &&
+        !control->GetControl()->IsDisabled())
+    {
+      if (AcceptFacetPickerOptions(found->second, *request, settingId))
+      {
+        // The options filler is now a cache-only publication of this accepted result.
+        // Refresh the setting's dynamic cache before the existing picker reads it.
+        auto setting = std::static_pointer_cast<CSettingList>(control->GetSetting());
+        auto definition = std::static_pointer_cast<CSettingString>(setting->GetDefinition());
+        definition->UpdateDynamicOptions();
+        if (IsCurrentFacetPicker(*request) && GetSettingControl(request->pickerControl) == control)
+          CGUIDialogSettingsManualBase::OnClick(control);
+      }
+      else
+        CLog::Log(LOGWARNING, "Media filter facet picker query failed for {}", settingId);
+    }
+  }
+  StartFacetPickerPreparation();
+}
+
 void CGUIDialogMediaFilter::ApplyFacetCounts(const std::map<std::string, int>& counts)
 {
   for (const auto& itFilter : m_filters)
@@ -797,8 +965,13 @@ void CGUIDialogMediaFilter::ApplyFacetCounts(const std::map<std::string, int>& c
     if (control == NULL)
       continue;
 
-    if (size <= 0 ||
-        (size == 1 && itFilter.second.field != Field::SET && itFilter.second.field != Field::TAG))
+    // Persist availability in the setting as well as the control, so ordinary
+    // display updates cannot re-enable a count-disabled deferred picker.
+    const bool available = size > 0 &&
+                           (size != 1 || itFilter.second.field == Field::SET ||
+                            itFilter.second.field == Field::TAG);
+    itFilter.second.setting->SetEnabled(available);
+    if (!available)
       CONTROL_DISABLE(control->GetID());
     else
     {
@@ -827,6 +1000,7 @@ void CGUIDialogMediaFilter::TriggerFilter() const
 void CGUIDialogMediaFilter::Reset(bool filtersOnly /* = false */)
 {
   m_facetCounts.Invalidate();
+  m_facetPicker.Invalidate();
   if (!filtersOnly)
   {
     delete m_dbUrl;
@@ -960,17 +1134,21 @@ int CGUIDialogMediaFilter::GetItems(const Filter& filter,
 
   if (countOnly)
     return ReadFacetCount(selectItems, filter.field);
-  const int size = selectItems.Size();
-
   // Only replace the caller's options after successful acquisition, including empty success.
+  items = ReadFacetOptions(selectItems);
+  return static_cast<int>(items.size());
+}
+
+std::vector<std::string> CGUIDialogMediaFilter::ReadFacetOptions(CFileItemList& items)
+{
+  const int size = items.Size();
   if (size > 0)
-    selectItems.Sort(SortBy::LABEL, SortOrder::ASCENDING);
+    items.Sort(SortBy::LABEL, SortOrder::ASCENDING);
   std::vector<std::string> prepared;
   prepared.reserve(size);
   for (int index = 0; index < size; ++index)
-    prepared.push_back(selectItems.Get(index)->GetLabel());
-  items = std::move(prepared);
-  return size;
+    prepared.push_back(items.Get(index)->GetLabel());
+  return prepared;
 }
 
 void CGUIDialogMediaFilter::GetFacetOptions(Filter& filter, std::vector<std::string>& items)
@@ -1030,10 +1208,9 @@ void CGUIDialogMediaFilter::GetStringListOptions(const SettingConstPtr& setting,
   if (itFilter == m_filters.end())
     return;
 
-  std::vector<std::string> items;
-  GetFacetOptions(itFilter->second, items);
-
-  for (const auto& item : items)
+  // Never query here: settings updates can call the filler while drawing controls.
+  // Only the explicit picker completion can replace this accepted option snapshot.
+  for (const auto& item : itFilter->second.facetOptions)
     list.emplace_back(item, item);
 }
 
