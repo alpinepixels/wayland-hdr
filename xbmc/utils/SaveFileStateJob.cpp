@@ -28,6 +28,7 @@
 #include "video/Bookmark.h"
 #include "video/VideoDatabase.h"
 #include "video/VideoFileItemClassify.h"
+#include "video/VideoLibraryQueue.h"
 
 #include <atomic>
 #include <mutex>
@@ -157,10 +158,15 @@ void CSaveFileState::CompletePendingResume(const std::string& path,
             generation, CURL::GetRedacted(path));
 }
 
-bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount)
+bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount,
+                            uint64_t pendingGeneration)
 {
   const std::string progressTrackingFile{GetProgressTrackingFile(item)};
   bool resumePersisted{true};
+  const auto retireResume = [&](bool persisted) {
+    if (pendingGeneration != 0)
+      CompletePendingResume(progressTrackingFile, pendingGeneration, persisted);
+  };
 
   if (!progressTrackingFile.empty())
   {
@@ -169,6 +175,7 @@ bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
     if (URIUtils::IsUPnP(progressTrackingFile)
         && UPNP::CUPnP::SaveFileState(item, bookmark, updatePlayCount))
     {
+      retireResume(true);
       if (auto* gui = CServiceBroker::GetGUI())
       {
         CFileItem updatedItem(item);
@@ -233,100 +240,55 @@ bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
         // No resume & watched status for livetv
         if (!item.IsLiveTV())
         {
-          if (updatePlayCount)
+          const auto progress = videodatabase.SavePlaybackProgress(
+              item, progressTrackingFile, bookmark, updatePlayCount);
+          // Relinquish this exact overlay before clients can observe the committed state.
+          // The caller still retires it on exceptional exits; duplicate completion is harmless.
+          retireResume(progress.has_value());
+          if (!progress)
           {
-            // no watched for not yet finished pvr recordings
-            if (!item.IsInProgressPVRRecording())
-            {
-              CLog::Log(LOGDEBUG, "{} - Marking video item {} as watched", __FUNCTION__,
-                        redactPath);
-
-              // consider this item as played
-              const auto preparedFile = videodatabase.PreparePlayCountFile(item);
-              const bool admitted = preparedFile && beginFileState();
-              CDateTime newLastPlayed;
-              if (admitted)
-                newLastPlayed = videodatabase.IncrementPlayCount(item, &*preparedFile);
-              const bool committed = admitted && finishFileState(newLastPlayed.IsValid());
-              if (!committed)
-              {
-                CLog::LogF(LOGERROR, "Unable to commit watched state");
-              }
-              else
-              {
-                item.SetOverlayImage(CGUIListItem::ICON_OVERLAY_WATCHED);
-                updateListing = true;
-
-                if (item.HasVideoInfoTag())
-                {
-                  if (item.GetVideoInfoTag()->IncrementPlayCount())
-                    item.SetProperty("playcount_incremented", CVariant{true});
-
-                  item.GetVideoInfoTag()->m_lastPlayed = newLastPlayed;
-
-                  CVariant data;
-                  data["id"] = item.GetVideoInfoTag()->m_iDbId;
-                  data["type"] = item.GetVideoInfoTag()->m_type;
-                  CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                                     "OnUpdate", data);
-                }
-              }
-            }
-          }
-          else
-          {
-            const auto preparedFile = videodatabase.PreparePlayCountFile(item);
-            const bool admitted = preparedFile && beginFileState();
-            CDateTime newLastPlayed;
-            if (admitted)
-              newLastPlayed = videodatabase.UpdateLastPlayed(item, &*preparedFile);
-            const bool committed = admitted && finishFileState(newLastPlayed.IsValid());
-            if (!committed)
-            {
-              CLog::LogF(LOGERROR, "Unable to commit last-played state");
-            }
-            else if (item.HasVideoInfoTag())
-              item.GetVideoInfoTag()->m_lastPlayed = newLastPlayed;
+            CLog::LogF(LOGERROR, "Unable to commit playback progress");
+            return false;
           }
 
-          if (!item.HasVideoInfoTag() ||
-              item.GetVideoInfoTag()->GetResumePoint().timeInSeconds != bookmark.timeInSeconds)
+          const bool watched = updatePlayCount && progress->playCount.has_value();
+          if (watched)
+            item.SetOverlayImage(CGUIListItem::ICON_OVERLAY_WATCHED);
+          updateListing = watched || progress->resumeChanged;
+          if (item.HasVideoInfoTag())
           {
-            const bool clearResume = bookmark.timeInSeconds <= 0.0;
-            const auto preparedFile = clearResume
-                                          ? std::nullopt
-                                          : videodatabase.PreparePlaybackFile(progressTrackingFile);
-            const bool admitted = (clearResume || preparedFile) &&
-                                  beginFileState();
-            bool success{false};
-            if (admitted)
+            auto* tag = item.GetVideoInfoTag();
+            CVariant data;
+            if (progress->playCount)
             {
-              if (bookmark.timeInSeconds <= 0.0)
-                success = videodatabase.ClearBookMarksOfFile(progressTrackingFile, CBookmark::RESUME);
-              else
-                success = videodatabase.AddBookMarkToFile(progressTrackingFile, bookmark,
-                                                          CBookmark::RESUME, &*preparedFile);
+              const int oldCount = tag->GetPlayCount();
+              if (watched && oldCount != *progress->playCount)
+                item.SetProperty("playcount_incremented", CVariant{true});
+              tag->SetPlayCount(*progress->playCount);
+              tag->m_lastPlayed = progress->lastPlayed;
+              if (oldCount != *progress->playCount)
+                data["playcount"] = *progress->playCount;
             }
-            success = admitted && finishFileState(success);
-            resumePersisted = success;
-            if (!success)
-              CLog::LogF(LOGERROR, "Unable to commit resume state");
-
-            if (item.HasVideoInfoTag() && success)
-              item.GetVideoInfoTag()->SetResumePoint(bookmark);
-
-            // UPnP announce resume point changes to clients
-            // however not if playcount is modified as that already announces
-            if (success && item.HasVideoInfoTag() && !updatePlayCount)
+            tag->SetResumePoint(bookmark);
+            // Retain both the existing explicit id/type payload and library-item payload.
+            // Neither is emitted until the joined progress transaction is durable.
+            if (watched || progress->resumeChanged)
             {
-              CVariant data;
-              data["id"] = item.GetVideoInfoTag()->m_iDbId;
-              data["type"] = item.GetVideoInfoTag()->m_type;
-              CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::VideoLibrary,
-                                                                 "OnUpdate", data);
+              data["id"] = tag->m_iDbId;
+              data["type"] = tag->m_type;
             }
-
-            updateListing |= success;
+            if (auto manager = CServiceBroker::GetAnnouncementManager(); manager)
+            {
+              if (progress->playCount && tag->m_iDbId > 0)
+              {
+                if (CVideoLibraryQueue::GetInstance().IsScanningLibrary())
+                  data["transaction"] = true;
+                manager->Announce(ANNOUNCEMENT::VideoLibrary, "OnUpdate",
+                                  std::make_shared<CFileItem>(item), data);
+              }
+              else if (watched || progress->resumeChanged)
+                manager->Announce(ANNOUNCEMENT::VideoLibrary, "OnUpdate", data);
+            }
           }
         }
 

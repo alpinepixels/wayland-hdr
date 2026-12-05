@@ -17,6 +17,7 @@
 #include "settings/AdvancedSettings.h"
 #include "video/VideoDatabase.h"
 #include "utils/StreamDetails.h"
+#include "utils/SaveFileStateJob.h"
 
 #include <chrono>
 #include <future>
@@ -465,4 +466,140 @@ TEST_F(TestVideoDatabaseDownstreamSchema,
   EXPECT_FALSE(
       database.GetUseAllExternalAudioForVideo(
           "/unavailable-database-regression/video.mkv"));
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, PlaybackProgressUsesDurableBookmarkNotPendingIntent)
+{
+  const std::string path{"https://example.invalid/progress-state.mkv"};
+  m_database.useControlledDate = true;
+  CFileItem item(path, false);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 25.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  bookmark.playerState = "original";
+  ASSERT_TRUE(m_database.SavePlaybackProgress(item, path, bookmark, false));
+  bookmark.playerState = "replacement";
+  bookmark.player = "VideoPlayer";
+  bookmark.totalTimeInSeconds = 120.0;
+  bookmark.thumbNailImage = "replacement-thumb";
+  item.GetVideoInfoTag()->SetResumePoint(bookmark); // a snapshot already claiming the new state
+  uint64_t generation{0};
+  ASSERT_TRUE(CSaveFileState::PublishPendingResume(item, bookmark, generation));
+  const auto result = m_database.SavePlaybackProgress(item, path, bookmark, false);
+  CSaveFileState::CompletePendingResume(path, generation, true);
+  ASSERT_TRUE(result);
+  EXPECT_TRUE(result->resumeChanged);
+  CBookmark actual;
+  ASSERT_TRUE(m_database.GetResumeBookMark(path, actual));
+  EXPECT_EQ(bookmark.playerState, actual.playerState);
+  EXPECT_EQ(bookmark.player, actual.player);
+  EXPECT_EQ(bookmark.thumbNailImage, actual.thumbNailImage);
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, actual.totalTimeInSeconds);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, actual.timeInSeconds);
+  EXPECT_FALSE(m_database.preparedWhileWriting);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, PlaybackProgressUnchangedBookmarkDoesNotRewrite)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/progress-unchanged.mkv"};
+  CFileItem item(path, false);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  ASSERT_TRUE(m_database.SavePlaybackProgress(item, path, bookmark, false));
+  ASSERT_TRUE(m_database.ExecuteQuery("CREATE TRIGGER reject_resume_update BEFORE UPDATE ON bookmark "
+                                     "BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END"));
+  const auto result = m_database.SavePlaybackProgress(item, path, bookmark, false);
+  ASSERT_TRUE(result);
+  EXPECT_FALSE(result->resumeChanged);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, PlaybackProgressResumeWriteFailureRollsBackWatchedState)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/progress-rollback.mkv"};
+  CFileItem item(path, false);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  ASSERT_TRUE(m_database.SavePlaybackProgress(item, path, bookmark, false));
+  ASSERT_TRUE(m_database.ExecuteQuery("CREATE TRIGGER reject_resume_update BEFORE UPDATE ON bookmark "
+                                     "BEGIN SELECT RAISE(ABORT, 'resume failure'); END"));
+  bookmark.timeInSeconds = 40.0;
+  EXPECT_FALSE(m_database.SavePlaybackProgress(item, path, bookmark, true));
+  EXPECT_FALSE(m_database.InTransaction());
+  EXPECT_EQ(0, m_database.GetPlayCount(path));
+  CBookmark actual;
+  ASSERT_TRUE(m_database.GetResumeBookMark(path, actual));
+  EXPECT_DOUBLE_EQ(20.0, actual.timeInSeconds);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, PlaybackProgressCommitFailureRollsBackBothWrites)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/progress-commit.mkv"};
+  CFileItem item(path, false);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  ASSERT_TRUE(m_database.SavePlaybackProgress(item, path, bookmark, false));
+  const auto denyCommit = [](void*, int action, const char* argument, const char*, const char*,
+                             const char*) {
+    return action == SQLITE_TRANSACTION && argument && std::string_view(argument) == "COMMIT"
+               ? SQLITE_DENY
+               : SQLITE_OK;
+  };
+  auto* handle = m_database.SqliteHandle();
+  ASSERT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, denyCommit, nullptr));
+  bookmark.timeInSeconds = 50.0;
+  const auto result = m_database.SavePlaybackProgress(item, path, bookmark, true);
+  ASSERT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, nullptr, nullptr));
+  EXPECT_FALSE(result);
+  EXPECT_FALSE(m_database.InTransaction());
+  EXPECT_EQ(0, m_database.GetPlayCount(path));
+  CBookmark actual;
+  ASSERT_TRUE(m_database.GetResumeBookMark(path, actual));
+  EXPECT_DOUBLE_EQ(20.0, actual.timeInSeconds);
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, PlaybackProgressUsesDurableCountAndClearsResume)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/progress-clear.mkv"};
+  CFileItem item(path, false);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  ASSERT_TRUE(m_database.SavePlaybackProgress(item, path, bookmark, true));
+  item.GetVideoInfoTag()->SetPlayCount(0);
+  bookmark.timeInSeconds = -1.0;
+  const auto result = m_database.SavePlaybackProgress(item, path, bookmark, true);
+  ASSERT_TRUE(result);
+  ASSERT_TRUE(result->playCount);
+  EXPECT_EQ(2, *result->playCount);
+  EXPECT_EQ(2, m_database.GetPlayCount(path));
+  EXPECT_TRUE(result->resumeChanged);
+  CBookmark actual;
+  EXPECT_FALSE(m_database.GetResumeBookMark(path, actual));
+  const auto noOp = m_database.SavePlaybackProgress(item, path, bookmark, false);
+  ASSERT_TRUE(noOp);
+  EXPECT_FALSE(noOp->resumeChanged);
+  EXPECT_EQ(2, m_database.GetPlayCount(path));
+}
+
+TEST_F(TestVideoDatabaseDownstreamSchema, PlaybackProgressRejectsExistingTransaction)
+{
+  m_database.useControlledDate = true;
+  const std::string path{"https://example.invalid/progress-nested.mkv"};
+  CFileItem item(path, false);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  m_database.BeginTransaction();
+  ASSERT_TRUE(m_database.InTransaction());
+  EXPECT_FALSE(m_database.SavePlaybackProgress(item, path, bookmark, true));
+  EXPECT_TRUE(m_database.InTransaction());
+  m_database.RollbackTransaction();
+  EXPECT_EQ(0, m_database.GetSingleValueInt("SELECT COUNT(*) FROM files"));
 }

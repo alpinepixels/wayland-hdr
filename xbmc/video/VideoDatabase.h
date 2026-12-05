@@ -220,6 +220,19 @@ public:
                                                            const CDateTime& date = CDateTime());
   std::optional<PreparedPlaybackFile> PreparePlayCountFile(const CFileItem& item);
 
+  // A successful result is returned only after the watched/last-played and resume writes
+  // commit together. This operation never announces or reads the pending resume overlay.
+  struct PlaybackProgressResult
+  {
+    std::optional<int> playCount;
+    CDateTime lastPlayed;
+    bool resumeChanged{false};
+  };
+  std::optional<PlaybackProgressResult> SavePlaybackProgress(const CFileItem& item,
+                                                             const std::string& path,
+                                                             const CBookmark& bookmark,
+                                                             bool updatePlayCount);
+
   // editing functions
   /*! \brief Set the playcount of an item, update last played time
    Sets the playcount and last played date to a given value

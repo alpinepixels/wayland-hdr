@@ -17,7 +17,8 @@ class CFileItem;
 class CSaveFileState
 {
 public:
-  static bool DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount);
+  static bool DoWork(CFileItem& item, CBookmark& bookmark, bool updatePlayCount,
+                     uint64_t pendingGeneration = 0);
 
   static std::string GetProgressTrackingFile(const CFileItem& item);
   static bool PublishPendingResume(const CFileItem& item,

@@ -72,6 +72,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <ranges>
@@ -6903,6 +6905,109 @@ void CVideoDatabase::UpdateFanart(const CFileItem& item, VideoDbContentType type
   {
     CLog::LogF(LOGERROR, "error updating fanart for {}", item.GetPath());
   }
+}
+
+std::optional<CVideoDatabase::PlaybackProgressResult> CVideoDatabase::SavePlaybackProgress(
+    const CFileItem& item, const std::string& path, const CBookmark& bookmark, bool updatePlayCount)
+{
+  if (!m_pDB || !m_pDS || InTransaction() || path.empty() ||
+      !std::isfinite(bookmark.timeInSeconds) || !std::isfinite(bookmark.totalTimeInSeconds))
+    return std::nullopt;
+
+  // Keep metadata/date acquisition outside the write transaction, including remote files.
+  const bool writeCount = !updatePlayCount || !item.IsInProgressPVRRecording();
+  const auto countFile = writeCount ? PreparePlayCountFile(item) : std::nullopt;
+  const auto resumeFile = countFile && countFile->m_path == path
+                              ? countFile : PreparePlaybackFile(path);
+  if ((writeCount && !countFile) || !resumeFile)
+    return std::nullopt;
+
+  BeginTransaction();
+  if (!InTransaction())
+    return std::nullopt;
+
+  PlaybackProgressResult result;
+  const auto write = [&]() -> bool
+  {
+    if (writeCount)
+    {
+      // Match the existing SetPlayCount file-selection contract, but do not announce
+      // until the entire progress transaction has committed.
+      CFileItem countItem(item);
+      if (item.HasProperty("original_listitem_url") &&
+          URIUtils::IsPlugin(item.GetProperty("original_listitem_url").asString()))
+        countItem.SetPath(item.GetProperty("original_listitem_url").asString());
+      const int id = AddFile(countItem, &*countFile);
+      if (id <= 0)
+        return false;
+      result.lastPlayed = CDateTime::GetCurrentDateTime();
+      if (!result.lastPlayed.IsValid())
+        return false;
+      // Increment on the database row rather than the possibly stale item snapshot.
+      const std::string date = result.lastPlayed.GetAsDBDateTime();
+      if (updatePlayCount)
+        m_pDS->exec(PrepareSQL("UPDATE files SET playCount=COALESCE(playCount,0)+1, "
+                               "lastPlayed='%s' WHERE idFile=%i", date.c_str(), id));
+      else
+        m_pDS->exec(PrepareSQL("UPDATE files SET lastPlayed='%s' WHERE idFile=%i", date.c_str(), id));
+      if (!m_pDS->query(PrepareSQL("SELECT playCount FROM files WHERE idFile=%i", id)) ||
+          m_pDS->num_rows() != 1)
+      {
+        m_pDS->close();
+        return false;
+      }
+      const auto count = m_pDS->fv(0).get_asInt64();
+      m_pDS->close();
+      if (count < 0 || count > std::numeric_limits<int>::max() || (updatePlayCount && count == 0))
+        return false;
+      result.playCount = static_cast<int>(count);
+    }
+
+    const int id = AddFile(path, "", CDateTime(), 0, CDateTime(), &*resumeFile);
+    if (id <= 0)
+      return false;
+    if (!m_pDS->query(PrepareSQL("SELECT * FROM bookmark WHERE idFile=%i AND type=%i", id,
+                                 static_cast<int>(CBookmark::RESUME))))
+    {
+      m_pDS->close();
+      return false;
+    }
+    const auto rows = m_pDS->num_rows();
+    const bool clear = bookmark.timeInSeconds <= 0.0;
+    CBookmark stored;
+    if (rows == 1)
+      ParseBookmarkFields(*m_pDS, stored, bookmarkFields);
+    m_pDS->close();
+
+    // Compare the persisted columns, not a listing snapshot or the pending overlay.
+    // Clearing an already absent bookmark is a successful no-op. Part/episode numbers
+    // are not columns of a resume bookmark; disc-stack handling remains separate.
+    if (clear)
+    {
+      result.resumeChanged = rows != 0;
+      return !result.resumeChanged || ClearBookMarksOfFile(id, CBookmark::RESUME);
+    }
+    if (rows > 1)
+      return false; // ambiguous durable authority, never choose an arbitrary row
+    result.resumeChanged = rows == 0 || stored.timeInSeconds != bookmark.timeInSeconds ||
+                           stored.totalTimeInSeconds != bookmark.totalTimeInSeconds ||
+                           stored.thumbNailImage != bookmark.thumbNailImage ||
+                           stored.player != bookmark.player || stored.playerState != bookmark.playerState;
+    return !result.resumeChanged || AddBookMarkToFile(path, bookmark, CBookmark::RESUME, &*resumeFile);
+  };
+
+  try
+  {
+    if (write() && CommitPlaybackStateTransaction())
+      return result;
+  }
+  catch (...)
+  {
+    CLog::LogF(LOGERROR, "Unable to persist playback progress");
+  }
+  if (InTransaction())
+    RollbackTransaction();
+  return std::nullopt;
 }
 
 CDateTime CVideoDatabase::SetPlayCount(const CFileItem& item, int count, const CDateTime& date,

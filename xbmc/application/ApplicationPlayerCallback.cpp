@@ -447,7 +447,8 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
           bool persisted{false};
           try
           {
-            persisted = CSaveFileState::DoWork(fileItem, bookmark, updatePlayCount);
+            persisted = CSaveFileState::DoWork(fileItem, bookmark, updatePlayCount,
+                                              hasPendingResume ? pendingGeneration : 0);
           }
           catch (...)
           {
