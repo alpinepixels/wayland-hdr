@@ -1262,6 +1262,70 @@ TEST(TestApplicationWakeSignal, IndependentFeedbackContinuationRejectsCompetingA
   EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(pass, returned, false, {}, 0, 90));
 }
 
+TEST(TestApplicationWakeSignal, ChainedFeedbackRetainsServicedExecutionAcrossSelectionWait)
+{
+  using Reason = ApplicationWakeReason;
+  using Hints = CApplicationWakeSignal::NativeMediaWaitHints;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  const auto deadline = std::chrono::steady_clock::now();
+  signal.Notify(Reason::GPU_COMPLETION, 71);
+  const auto execution = signal.ObserveNativeMediaExecutionContinuation(
+      pass, signal.Snapshot(), false, {});
+  ASSERT_TRUE(execution);
+  uint64_t executionCursor{};
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, executionCursor, [] {}));
+  ASSERT_EQ(executionCursor, execution->generation);
+  auto preparation = Hints::FromServicedGenerations(0, 0, 0);
+  preparation.execution = executionCursor;
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, false, preparation).notified);
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+  const auto returned = signal.WaitForNativeMediaUntil(pass, deadline, false, preparation);
+  ASSERT_TRUE(returned.notified);
+  const auto feedback = signal.ObserveNativeMediaFeedbackContinuation(
+      pass, returned.generationAtReturn, false, preparation, 0, 90);
+  ASSERT_TRUE(feedback);
+  uint64_t feedbackCursor{};
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::PRESENTATION_FEEDBACK, feedbackCursor, [] {}));
+  ASSERT_EQ(feedbackCursor, *feedback);
+  auto selection = Hints::FromServicedGenerations(0, 0, 0, false, 0, preparation.execution);
+  ASSERT_EQ(signal.ObserveNativeMediaFeedbackContinuation(
+                pass, returned.generationAtReturn, false, selection, 0, 90), feedback)
+      << "CHAINED_FEEDBACK_MUST_CARRY_EXACT_SERVICED_EXECUTION";
+  selection.feedback = feedbackCursor;
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, false, selection).notified);
+  signal.Notify(Reason::GPU_COMPLETION, 72);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, selection).notified);
+  EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(
+      pass, returned.generationAtReturn, false, selection, 0, 90));
+}
+
+TEST(TestApplicationWakeSignal, ChainedFeedbackRejectsIndependentWork)
+{
+  using Reason = ApplicationWakeReason;
+  using Hints = CApplicationWakeSignal::NativeMediaWaitHints;
+  for (const auto reason : {Reason::GPU_COMPLETION, Reason::PRESENTATION_FEEDBACK,
+                            Reason::VIDEO_ADMISSION, Reason::VIDEO_QUEUE_REPLENISHMENT,
+                            Reason::PLAYER_CACHE_LEVEL, Reason::APP_INPUT,
+                            Reason::FRAME_CALLBACK, Reason::OUTPUT_ENVIRONMENT,
+                            Reason::CALLBACK_INVALIDATED})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(Reason::GPU_COMPLETION, 71);
+    uint64_t cursor{};
+    ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, [] {}));
+    const auto preparation = Hints::FromServicedGenerations(0, 0, 0, false, 0, cursor);
+    signal.Notify(Reason::PRESENTATION_FEEDBACK, 90);
+    const auto returned = signal.Snapshot();
+    ASSERT_TRUE(signal.ObserveNativeMediaFeedbackContinuation(
+        pass, returned, false, preparation, 0, 90));
+    signal.Notify(reason, 90);
+    EXPECT_FALSE(signal.ObserveNativeMediaFeedbackContinuation(
+        pass, returned, false, preparation, 0, 90));
+  }
+}
+
 TEST(TestApplicationWakeSignal, ExactExecutionContinuationPreservesOtherWakeAuthorities)
 {
   using Reason = ApplicationWakeReason;

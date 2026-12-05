@@ -341,10 +341,10 @@ public:
     static constexpr NativeMediaWaitHints FromServicedGenerations(
         Generation retirement, Generation replenishmentAdmission, Generation preparation,
         bool deferPlayerCacheLevel = false,
-        Generation configuration = 0) noexcept
+        Generation configuration = 0, Generation servicedExecution = 0) noexcept
     {
       return {retirement, std::min({retirement, replenishmentAdmission, preparation}),
-              deferPlayerCacheLevel, 0, 0,
+              deferPlayerCacheLevel, 0, servicedExecution,
               std::min({configuration, retirement, preparation})};
     }
   };
