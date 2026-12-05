@@ -168,7 +168,8 @@ private:
   };
 
   void OnJobNotify(const CJob* job);
-  void QueueNextJob();
+  // Report immediate manager rejection of the exact submitted job, not other queued jobs.
+  bool QueueNextJob(const CJob* submitted = nullptr);
 
   /*! \brief Match the idle event to what the queue holds
 
