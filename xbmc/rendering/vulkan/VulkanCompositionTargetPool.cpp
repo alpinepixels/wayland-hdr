@@ -218,7 +218,7 @@ VulkanCompositionTargetPool::VulkanCompositionTargetPool(
 {
   if (m_completion == nullptr || !m_executionContext.IsValid() || m_poolGeneration == 0 ||
       m_extent.width == 0 || m_extent.height == 0 ||
-      m_completion->ExecutionContext() != m_executionContext || targets.empty())
+      m_completion->ExecutionContext() != m_executionContext)
     return;
 
   m_slots.reserve(targets.size());

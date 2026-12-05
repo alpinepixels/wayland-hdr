@@ -1,6 +1,6 @@
 #pragma once
 
-#include "VulkanCompositionTargetPool.h"
+#include "VulkanRuntimeCompositionGraph.h"
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 
 namespace KODI::RENDERING::VULKAN
@@ -11,7 +11,7 @@ struct VulkanRuntimePqOutputContract
 {
   KODI::VIDEO::OutputRealizationIntent intent;
   KODI::VIDEO::OutputOwnerInstanceIdentity candidate;
-  VulkanCompositionTargetPreparation input;
+  VulkanLogicalCompositionPreparation input;
   VkFormat outputFormat{VK_FORMAT_UNDEFINED};
   KODI::VIDEO::OutputColorRange range{KODI::VIDEO::OutputColorRange::FULL};
   uint8_t channelDepth{};
@@ -23,8 +23,7 @@ struct VulkanRuntimePqOutputContract
     return intent.IsValid() && intent.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
            intent.outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
            candidate.IsValid() && input.IsValid() &&
-           input.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
-           input.format == VulkanGuiWorkingTargetContract::FORMAT &&
+           input.workingDomain.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
            input.executionContext.physicalDevice.IsValid() &&
            outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
            range == KODI::VIDEO::OutputColorRange::FULL && channelDepth == 10 &&

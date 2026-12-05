@@ -407,7 +407,7 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& nativeTarget,
-      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      const KODI::RENDERING::VULKAN::VulkanLogicalCompositionPreparation& compositionPreparation)
       noexcept override;
   [[nodiscard]] bool CommitPresentedGuiOnlySdrReplacement(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
@@ -417,7 +417,7 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
-      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      const KODI::RENDERING::VULKAN::VulkanLogicalCompositionPreparation& compositionPreparation)
       noexcept override;
   [[nodiscard]] bool CommitPresentedGuiOnlyGeometryReplacement(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
@@ -427,7 +427,7 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeRealizationKey& realization,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& predecessorNative,
       const KODI::RENDERING::VULKAN::VulkanWaylandPresentationTargetIdentity& successorNative,
-      const KODI::RENDERING::VULKAN::VulkanCompositionTargetIdentity& compositionTarget)
+      const KODI::RENDERING::VULKAN::VulkanLogicalCompositionPreparation& compositionPreparation)
       noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult
   AbandonPostExecutionPhysicalActivation(
@@ -784,8 +784,6 @@ private:
     //! Presentation-clock time of the selection, and whether its preparation time was sampled.
     int64_t selectedNs{};
     bool preparationSampled{};
-    // A deadline-owned observation is not a preparation-time sample.
-    bool preparationObservationDeferred{};
   };
   std::optional<LatchWindowTarget> m_latchWindowTarget;
   //! Learned time from a frame's selection until its output is presentable (fast rise, slow
@@ -825,19 +823,6 @@ private:
 
   std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
   [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
-  // A prospective scheduling witness, not a completed publication or native permit.
-  struct OwnerPendingSdrRelease
-  {
-    const CRenderManager* manager;
-    KODI::VIDEO::VideoPresentationWorkTicket ticket;
-    KODI::RENDERING::VULKAN::VulkanCompletionToken completion;
-    int64_t targetVblankNs;
-    std::chrono::steady_clock::time_point deadline;
-    bool observationDeferred{};
-  };
-  std::optional<OwnerPendingSdrRelease> m_ownerPendingSdrRelease;
-  [[nodiscard]] bool IsOwnerPendingSdrReleaseCurrent() const noexcept;
-  [[nodiscard]] bool AdmitOwnerPendingSdrRelease();
   struct OwnerVideoSelectionDeadline
   {
     const CRenderManager* manager;

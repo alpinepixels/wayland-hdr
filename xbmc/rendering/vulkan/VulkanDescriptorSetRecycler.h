@@ -70,6 +70,9 @@ public:
   [[nodiscard]] VkSampler Sampler(VulkanDescriptorSamplerKind kind) const noexcept;
 
   void Release() noexcept;
+  //! Terminal containment: disarm the shared native pool/sampler owner, not just this set.
+  //! No future allocation or recycling is permitted from that owner.
+  void AbandonForDeviceTeardown() noexcept;
 
 private:
   friend class VulkanDescriptorSetRecycler;

@@ -30,6 +30,29 @@ struct VulkanCompositionWorkingDomain
                          const VulkanCompositionWorkingDomain&) = default;
 };
 
+//! Immutable composition facts for fused execution. This records the logical working domain and
+//! extent without claiming ownership of an intermediate image or target lease.
+struct VulkanLogicalCompositionPreparation
+{
+  GraphicsExecutionContextIdentity executionContext;
+  VkExtent2D extent{};
+  VulkanCompositionWorkingDomain workingDomain;
+  uint64_t generation{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return executionContext.IsValid() && extent.width != 0 && extent.height != 0 &&
+           workingDomain.IsValid() && generation != 0;
+  }
+  friend bool operator==(const VulkanLogicalCompositionPreparation& lhs,
+                         const VulkanLogicalCompositionPreparation& rhs) noexcept
+  {
+    return lhs.executionContext == rhs.executionContext &&
+           lhs.extent.width == rhs.extent.width && lhs.extent.height == rhs.extent.height &&
+           lhs.workingDomain == rhs.workingDomain && lhs.generation == rhs.generation;
+  }
+};
+
 enum class VulkanCompositionWorkingDomainStatus
 {
   SELECTED,
@@ -58,13 +81,8 @@ struct VulkanRuntimeCompositionGraphInput
   VulkanRuntimeGuiGraph* gui{};
   VkExtent2D extent{};
   uint64_t poolGeneration{};
-  VulkanGraphicsPipelineNativeApi pipelineApi{};
-  VulkanOwnedImageNativeApi imageApi{};
-  VulkanOffscreenNativeApi offscreenApi{};
-  VulkanCompositionNativeApi compositionApi{};
   VulkanDescriptorNativeApi descriptorApi{};
   VulkanCompositionWorkingDomain workingDomain;
-  std::size_t targetCount{1};
 };
 
 class VulkanRuntimeCompositionGraph final
@@ -77,88 +95,95 @@ public:
   [[nodiscard]] static std::pair<VulkanRuntimeCompositionGraphStatus,
                                  std::unique_ptr<VulkanRuntimeCompositionGraph>>
   Create(const VulkanRuntimeCompositionGraphInput& input);
-  [[nodiscard]] VulkanCompositionFrameExecutor& Executor() noexcept { return *m_executor; }
-  [[nodiscard]] const VulkanCompositionFrameExecutor& Executor() const noexcept
+  //! Transitional absence observations for existing tests/recorder schema. No split executor is owned.
+  [[nodiscard]] VulkanCompositionFrameExecutor* LegacyExecutor() noexcept { return nullptr; }
+  [[nodiscard]] const VulkanCompositionFrameExecutor* LegacyExecutor() const noexcept
   {
-    return *m_executor;
+    return nullptr;
   }
-  //! One bounded queued-source composition lane. It shares the same command,
-  //! completion, GUI and target authorities; it does not publish video or PQ output.
-  [[nodiscard]] VulkanCompositionFrameExecutor& PreparationExecutor() noexcept
+  //! Historical recorder fields retain their legacy meaning. Absence is -1 (encoded as zero
+  //! in the existing state+1 fields), never a fabricated SUCCESS state.
+  [[nodiscard]] int LegacyStateForDiagnostics() const noexcept
   {
-    return *m_preparationExecutor;
+    return -1;
   }
-  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
+  [[nodiscard]] uint64_t LegacyPendingCompletionValue() const noexcept
   {
-    if (m_executor)
-      m_executor->SetCommandOrigin(origin);
-    if (m_preparationExecutor)
-      m_preparationExecutor->SetCommandOrigin(origin);
-    if (m_targets)
-      m_targets->SetCommandOrigin(origin);
+    return 0;
   }
-  [[nodiscard]] VulkanCompositionTargetPool& Targets() noexcept { return *m_targets; }
-  [[nodiscard]] const VulkanCompositionTargetPool& Targets() const noexcept { return *m_targets; }
-  [[nodiscard]] std::optional<VulkanCompositionTargetPreparation>
-  ObserveTargetPreparation() const noexcept
+  [[nodiscard]] std::optional<VulkanCompletionToken> LegacyPendingCompletionToken() const noexcept
   {
-    return m_targets ? m_targets->ObservePreparation() : std::nullopt;
+    return std::nullopt;
+  }
+  [[nodiscard]] bool LegacyHasPendingCompletionToken() const noexcept
+  {
+    return LegacyPendingCompletionToken().has_value();
+  }
+  [[nodiscard]] uint32_t LegacySubmissionCount() const noexcept
+  {
+    return 0;
+  }
+  [[nodiscard]] bool LegacyHasOutputLease() const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] bool LegacyHasCompletedResult() const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] bool LegacyHasGuiLease() const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] bool LegacyHasVideoLease() const noexcept
+  {
+    return false;
+  }
+  [[nodiscard]] VulkanGuiTargetPool& GuiPool() noexcept { return *m_guiPool; }
+  [[nodiscard]] const VulkanGuiTargetPool& GuiPool() const noexcept { return *m_guiPool; }
+  [[nodiscard]] std::optional<VulkanLogicalCompositionPreparation>
+  ObserveLogicalPreparation() const noexcept
+  {
+    return m_preparation.IsValid() ? std::optional{m_preparation} : std::nullopt;
   }
   [[nodiscard]] VulkanCompletedVideoTargetPublication& Publication() noexcept { return m_publication; }
   [[nodiscard]] std::unique_ptr<VulkanCompositionDescriptorSet> CreateDescriptorSet(
       const VulkanCompositionDescriptorImages& images) const noexcept;
-  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_identity; }
+  //! Transfer the descriptor owner of uncertain issued work to the existing retirement authority.
+  void ContainDescriptorAfterIssue(
+      std::unique_ptr<VulkanCompositionDescriptorSet> descriptor,
+      const VulkanGpuCompletionDependency& completion) noexcept;
+  [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept { return m_preparation.executionContext; }
   [[nodiscard]] VulkanCompletionAuthority& CompletionAuthority() const noexcept
   {
     return m_foundation->Completion();
   }
+  [[nodiscard]] VkExtent2D Extent() const noexcept { return m_preparation.extent; }
   [[nodiscard]] const VulkanCompositionWorkingDomain& WorkingDomain() const noexcept
   {
-    return m_workingDomain;
+    return m_preparation.workingDomain;
   }
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
-    return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value() ||
-           (m_executor && (m_executor->HasOutputLease() || m_executor->HasCompletedResult())) ||
-           (m_preparationExecutor && (m_preparationExecutor->HasOutputLease() ||
-                                      m_preparationExecutor->HasCompletedResult()));
+    return m_publication.Current().has_value();
   }
 
 private:
   VulkanRuntimeCompositionGraph(VulkanRuntimeFoundation& foundation,
-                                std::unique_ptr<VulkanCompositionTargetPool> targets,
                                 VulkanGuiTargetPool& guiPool,
-                                std::unique_ptr<VulkanGraphicsPipeline> pipeline,
-                                std::unique_ptr<VulkanGraphicsPipeline> guiOnlyPipeline,
-                                std::unique_ptr<VulkanGraphicsPipeline> videoOnlyPipeline,
                                 VkDescriptorSetLayout descriptorLayout,
                                 VkDescriptorSetLayout guiOnlyDescriptorLayout,
                                 VkDescriptorSetLayout videoOnlyDescriptorLayout,
-                                VulkanCompositionNativeApi compositionApi,
                                 VulkanDescriptorNativeApi descriptorApi,
-                                GraphicsExecutionContextIdentity identity,
-                                VulkanCompositionWorkingDomain workingDomain) noexcept
+                                VulkanLogicalCompositionPreparation preparation) noexcept
     : m_foundation(&foundation),
-      m_targets(std::move(targets)),
       m_guiPool(&guiPool),
-      m_pipeline(std::move(pipeline)),
-      m_guiOnlyPipeline(std::move(guiOnlyPipeline)),
-      m_videoOnlyPipeline(std::move(videoOnlyPipeline)),
       m_descriptorLayout(descriptorLayout),
       m_guiOnlyDescriptorLayout(guiOnlyDescriptorLayout),
       m_videoOnlyDescriptorLayout(videoOnlyDescriptorLayout),
       m_descriptorApi(descriptorApi),
-      m_identity(identity),
-      m_workingDomain(workingDomain)
+      m_preparation(preparation)
   {
-    m_executor = std::make_unique<VulkanCompositionFrameExecutor>(
-        *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
-        *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
-    m_preparationExecutor = std::make_unique<VulkanCompositionFrameExecutor>(
-        *m_guiPool, *m_targets, foundation.Commands(), foundation.Completion(),
-        *m_pipeline, m_guiOnlyPipeline.get(), identity, compositionApi);
-    m_executor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());
-    m_preparationExecutor->SetVideoOnlyPipeline(m_videoOnlyPipeline.get());
     // Graph-lifetime descriptor recycling. Reuse is gated only by this graph's completion
     // authority; a replaced graph (device, runtime or renderer generation change) closes its
     // recyclers and outstanding sets drain with their holders.
@@ -179,11 +204,7 @@ private:
   static constexpr uint32_t DESCRIPTOR_SETS_PER_CHUNK = 8;
   static constexpr uint32_t DESCRIPTOR_MAX_CHUNKS = 8;
   VulkanRuntimeFoundation* m_foundation{};
-  std::unique_ptr<VulkanCompositionTargetPool> m_targets;
   VulkanGuiTargetPool* m_guiPool{};
-  std::unique_ptr<VulkanGraphicsPipeline> m_pipeline;
-  std::unique_ptr<VulkanGraphicsPipeline> m_guiOnlyPipeline;
-  std::unique_ptr<VulkanGraphicsPipeline> m_videoOnlyPipeline;
   VkDescriptorSetLayout m_descriptorLayout{};
   VkDescriptorSetLayout m_guiOnlyDescriptorLayout{};
   VkDescriptorSetLayout m_videoOnlyDescriptorLayout{};
@@ -192,9 +213,7 @@ private:
   std::unique_ptr<VulkanDescriptorSetRecycler> m_guiOnlyDescriptorRecycler;
   std::unique_ptr<VulkanDescriptorSetRecycler> m_videoOnlyDescriptorRecycler;
   VulkanCompletedVideoTargetPublication m_publication;
-  std::unique_ptr<VulkanCompositionFrameExecutor> m_executor;
-  std::unique_ptr<VulkanCompositionFrameExecutor> m_preparationExecutor;
-  GraphicsExecutionContextIdentity m_identity;
-  VulkanCompositionWorkingDomain m_workingDomain;
+  //! Authoritative graph incarnation, independent of any physical composition image pool.
+  const VulkanLogicalCompositionPreparation m_preparation;
 };
 } // namespace KODI::RENDERING::VULKAN

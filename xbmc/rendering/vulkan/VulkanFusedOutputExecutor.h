@@ -1,0 +1,194 @@
+#pragma once
+
+#include "VulkanCompositionFrameExecutor.h"
+#include "VulkanFusedOutputPipeline.h"
+#include "VulkanFusedOutputPrimitive.h"
+#include "VulkanOutputTargetPool.h"
+#include "VulkanOutputTransformContract.h"
+
+#include <array>
+#include <optional>
+
+namespace KODI::RENDERING::VULKAN
+{
+enum class VulkanFusedOutputExecutorStatus : uint8_t
+{
+  IDLE,
+  PENDING,
+  COMPLETE,
+  CONTAINED,
+  INVALID_INPUT,
+  SOURCE_READ_UNAVAILABLE,
+  OUTPUT_UNAVAILABLE,
+  COMMAND_BEGIN_FAILED,
+  RECORD_FAILED,
+  COMMAND_END_FAILED,
+  SUBMIT_FAILED,
+  OWNERSHIP_MARKER_FAILED,
+};
+
+enum class VulkanFusedOutputProgressStatus : uint8_t
+{
+  SUBMITTED,
+  PENDING,
+  COMPLETE,
+  PUBLICATION_OCCUPIED,
+  INVALID_INPUT,
+  EXECUTION_FAILED,
+};
+
+struct VulkanFusedOutputRequest
+{
+  VulkanCompositionFrameInput composition;
+  VulkanOutputTransformContract transform;
+  uint64_t outputTransformGeneration{};
+  uint64_t realizationGeneration{};
+  VulkanFusedOutputEncoding encoding{VulkanFusedOutputEncoding::SDR_BT1886};
+};
+
+//! One actual fused GPU result. `logicalComposition` describes the colour input contract and
+//! carries no image identity; `view` is the only physical output image produced by this work.
+struct VulkanCompletedFusedOutput
+{
+  VulkanOutputTargetLease lease;
+  VulkanOutputTargetView view;
+  VulkanLogicalCompositionContract logicalComposition;
+  VulkanCompositionMode compositionMode{VulkanCompositionMode::GUI_ONLY};
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
+  VulkanOutputTransformContract transform;
+  uint64_t outputTransformGeneration{};
+  uint64_t realizationGeneration{};
+  VulkanCompletionToken completion;
+  uint64_t commandRecordingIdentity{};
+  std::optional<VideoPictureIdentity> videoSourceIdentity;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
+  std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
+  std::optional<VulkanCompletedVideoTargetPublicationKey> videoPublicationKey;
+  std::optional<bool> qualifiedRpuRenderInputAttached;
+
+  [[nodiscard]] const char* ValidationFailure() const noexcept;
+  [[nodiscard]] bool IsValid() const noexcept { return ValidationFailure() == nullptr; }
+};
+
+class VulkanFusedOutputExecutor final
+{
+public:
+  VulkanFusedOutputExecutor(VulkanRuntimeVideoGraphProvider* videoProvider,
+                            VulkanGuiTargetPool& guiPool,
+                            VulkanOutputTargetPool& outputPool,
+                            VulkanCommandPool& commands,
+                            VulkanCompletionAuthority& completion,
+                            const std::array<VulkanFusedOutputPipelineResult, 3>& pipelines,
+                            VulkanFusedOutputEncoding encoding,
+                            GraphicsExecutionContextIdentity executionContext,
+                            VulkanFusedOutputNativeApi api = {}) noexcept;
+  ~VulkanFusedOutputExecutor();
+
+  VulkanFusedOutputExecutor(const VulkanFusedOutputExecutor&) = delete;
+  VulkanFusedOutputExecutor& operator=(const VulkanFusedOutputExecutor&) = delete;
+
+  [[nodiscard]] VulkanFusedOutputExecutorStatus Execute(
+      VulkanFusedOutputRequest request) noexcept;
+  [[nodiscard]] VulkanFusedOutputExecutorStatus Reconcile() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletedFusedOutput> TakeCompleted() noexcept;
+  [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept;
+  [[nodiscard]] bool UnbindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept;
+  //! Observe exact provider binding without admitting work or acquiring a read lease.
+  [[nodiscard]] bool VideoProviderMatches(
+      const VulkanRuntimeVideoGraphProvider* provider) const noexcept
+  {
+    return m_videoProvider == provider;
+  }
+  [[nodiscard]] bool HasPendingCompletionToken() const noexcept { return m_token.IsValid(); }
+  [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
+  //! Unlike a reserved timeline value, this witnesses an accepted completion marker.
+  [[nodiscard]] const VulkanGpuCompletionDependency& AcceptedCompletion() const noexcept
+  {
+    return m_completionDependency;
+  }
+  [[nodiscard]] VulkanFusedOutputExecutorStatus State() const noexcept { return m_state; }
+  [[nodiscard]] const char* LastFailureForDiagnostics() const noexcept
+  {
+    return m_lastFailureForDiagnostics;
+  }
+  [[nodiscard]] bool HasOutputLease() const noexcept { return m_outputLease.IsValid(); }
+  [[nodiscard]] bool HasCompletedResult() const noexcept { return m_completed.has_value(); }
+  [[nodiscard]] bool HasVideoLease() const noexcept;
+  [[nodiscard]] bool HasGuiLease() const noexcept
+  {
+    return m_guiLease && m_guiLease->IsValid();
+  }
+  [[nodiscard]] uint64_t PendingCompletionValue() const noexcept
+  {
+    return m_token.IsValid() ? m_token.timelineValue : 0;
+  }
+  [[nodiscard]] uint64_t CommandRecordingIdentity() const noexcept
+  {
+    return m_recording.instance.value;
+  }
+  //! Count of native command submissions issued by this executor, including a submission whose
+  //! completion marker failed and is therefore contained rather than reusable.
+  [[nodiscard]] uint64_t SubmissionCount() const noexcept { return m_submissionCount; }
+  [[nodiscard]] bool HasGuiLeaseFor(
+      const VulkanGuiCurrentContentIdentity& identity) const noexcept
+  {
+    if (m_guiLease && m_guiLease->IsValid())
+    {
+      const auto view = m_guiLease->View();
+      return m_guiLease->Identity() == identity.target &&
+             view.ContentGeneration() == identity.contentGeneration &&
+             view.ImageGeneration() == identity.imageGeneration;
+    }
+    return m_completed && m_completed->guiContentIdentity == std::optional{identity};
+  }
+  //! Exact GUI read ownership after submission moved the lease into the GUI pool's pending
+  //! consumer record. The completion token is ownership evidence, not GPU completion evidence.
+  [[nodiscard]] bool OwnsPendingGuiReadFor(
+      const VulkanGuiCurrentContentIdentity& identity) const noexcept
+  {
+    return m_state == VulkanFusedOutputExecutorStatus::PENDING && m_guiPool && m_guiLease &&
+           m_guiContentIdentity == std::optional{identity} &&
+           m_guiLease->Identity() == identity.target && m_token.IsValid() &&
+           m_guiPool->HasPendingConsumerUse(m_guiLease->Identity(),
+                                            m_guiLease->ConsumerLeaseIdentity(), m_token);
+  }
+  [[nodiscard]] const VulkanOutputTargetHandle& OutputHandle() const noexcept;
+  void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
+
+private:
+  [[nodiscard]] const VulkanFusedOutputPipelineResult* PipelineFor(
+      VulkanCompositionMode mode) const noexcept;
+  [[nodiscard]] bool ValidateRequest(const VulkanFusedOutputRequest& request) const noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetView VideoView() const noexcept;
+  [[nodiscard]] VulkanCompletedVideoTargetReadStatus MarkVideoReadPending() noexcept;
+  void ReleasePreIssue() noexcept;
+  void ContainIssued() noexcept;
+
+  VulkanRuntimeVideoGraphProvider* m_videoProvider{};
+  VulkanGuiTargetPool* m_guiPool{};
+  VulkanOutputTargetPool* m_outputPool{};
+  VulkanCommandPool* m_commands{};
+  VulkanCompletionAuthority* m_completion{};
+  const std::array<VulkanFusedOutputPipelineResult, 3>* m_pipelines{};
+  VulkanFusedOutputEncoding m_encoding{VulkanFusedOutputEncoding::SDR_BT1886};
+  GraphicsExecutionContextIdentity m_executionContext;
+  VulkanFusedOutputNativeApi m_api;
+  VulkanCommandOrigin m_commandOrigin;
+  VulkanFusedOutputExecutorStatus m_state{VulkanFusedOutputExecutorStatus::IDLE};
+  mutable const char* m_lastFailureForDiagnostics{"NONE"};
+  VulkanFusedOutputRequest m_request;
+  std::optional<VulkanCompletedVideoTargetReadLease> m_videoLease;
+  std::optional<VulkanCompletedVideoTargetPreparationReadLease> m_preparationVideoLease;
+  std::optional<VulkanGuiCompletedTargetLease> m_guiLease;
+  std::optional<VulkanGuiCurrentContentIdentity> m_guiContentIdentity;
+  KODI::VIDEO::LinearSignalEnvelope m_signalEnvelope;
+  VulkanOutputTargetLease m_outputLease;
+  VulkanCommandRecording m_recording;
+  VulkanCompletionToken m_token;
+  VulkanGpuCompletionDependency m_completionDependency;
+  std::optional<VulkanCompletedFusedOutput> m_completed;
+  VkImageLayout m_outputInitialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+  uint64_t m_submissionCount{};
+};
+} // namespace KODI::RENDERING::VULKAN

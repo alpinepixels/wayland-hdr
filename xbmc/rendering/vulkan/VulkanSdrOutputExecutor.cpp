@@ -634,7 +634,11 @@ VulkanSdrOutputExecutorStatus VulkanSdrOutputExecutor::Reconcile(
                                   m_token,
                                   m_request.guiContentIdentity,
                                   m_request.workTicket,
-                                  m_request.fieldOutputOperation};
+                                  m_request.fieldOutputOperation, {}};
+  output.logicalComposition = VulkanLogicalCompositionContract{
+      m_executionContext, m_request.transform.inputExtent, m_request.transform.inputFormat,
+      m_request.transform.inputMode, m_request.transform.inputReferenceWhiteIsSdr,
+      m_request.transform.inputPremultipliedAlpha};
   m_completed.emplace(std::move(output));
   m_state = VulkanSdrOutputExecutorStatus::COMPLETE;
   if (KODI::UTILS::FlightGuiNavigationSnapshotTraceEnabled() &&

@@ -83,6 +83,12 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkSubmitted(
                 : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
 }
 
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::ContainAfterIssue() noexcept
+{
+  return m_pool ? m_pool->ContainAfterIssue(*this)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetLease::ReleaseAcquired() noexcept
 {
   return m_pool ? m_pool->ReleaseAcquired(*this) : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
@@ -247,6 +253,19 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkSubmitted(
   RecordSlotTransition(*target, before, target->state,
                        VulkanOutputTargetPoolStatus::PENDING, 3);
   return VulkanOutputTargetPoolStatus::PENDING;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::ContainAfterIssue(
+    VulkanOutputTargetLease& lease) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || !lease.m_active ||
+      (target->state != VulkanOutputTargetState::ACQUIRED &&
+       target->state != VulkanOutputTargetState::PENDING))
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  Contain(*target);
+  InvalidateLease(lease);
+  return VulkanOutputTargetPoolStatus::CONTAINED;
 }
 
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::ReleaseAcquired(

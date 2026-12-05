@@ -3,6 +3,7 @@
 #include "VulkanOutputTargetPool.h"
 #include "VulkanCompositionTargetPool.h"
 #include "VulkanGuiTargetPool.h"
+#include "VulkanOutputTransformContract.h"
 #include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
@@ -24,15 +25,25 @@ struct VulkanCompletedSdrOutput
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation;
+  //! Present when the output was rendered directly from the exact logical composition inputs.
+  //! In that case `source` remains invalid: no physical composition image was produced.
+  std::optional<VulkanLogicalCompositionContract> logicalComposition;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return lease.IsValid() && view.IsValid() && IsVulkanSdrOutputTargetFormat(view.format) &&
            executionContext.IsValid() &&
-           view.handle.executionContext == executionContext && source.IsValid() &&
+           view.handle.executionContext == executionContext &&
+           (source.IsValid() || logicalComposition.has_value()) &&
+           (!logicalComposition ||
+            (logicalComposition->IsValid() &&
+             logicalComposition->executionContext == executionContext &&
+             logicalComposition->extent.width == view.extent.width &&
+             logicalComposition->extent.height == view.extent.height)) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            (!guiContentIdentity || guiContentIdentity->IsValid()) &&
-           source.executionContext == executionContext && outputTransformGeneration != 0 &&
+           (!source.IsValid() || source.executionContext == executionContext) &&
+           outputTransformGeneration != 0 &&
            realizationGeneration != 0 && completion.IsValid() &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
                             workTicket->source == *videoSourceIdentity)) &&

@@ -1,28 +1,35 @@
 #include "VulkanRuntimeSdrOutputGraph.h"
 
+#include "VulkanOutputNumericalPolicy.h"
+
 namespace KODI::RENDERING::VULKAN
 {
 VulkanRuntimeSdrOutputGraph::~VulkanRuntimeSdrOutputGraph()
 {
-  m_executor.reset();
-  m_pipeline.reset();
-  m_descriptorRecycler.reset();
-  if (m_descriptorLayout != VK_NULL_HANDLE && m_foundation && m_foundation->Device().Get())
-    m_descriptorApi.destroyDescriptorSetLayout(m_foundation->Device().Get(), m_descriptorLayout, nullptr);
+  m_fusedPreparationExecutor.reset();
+  m_fusedExecutor.reset();
+  if (m_foundation)
+    DestroyVulkanFusedOutputPipelineSet(m_foundation->Device(), m_fusedPipelines, m_descriptorApi);
 }
 
 std::pair<VulkanRuntimeSdrOutputGraphStatus, std::unique_ptr<VulkanRuntimeSdrOutputGraph>>
 VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& input)
 {
   if (input.extent.width == 0 || input.extent.height == 0 || input.poolGeneration == 0 ||
-      input.targetCount == 0 || input.targetCount > 2 ||
+      input.targetCount == 0 || input.targetCount > 3 ||
       input.realization.format == VK_FORMAT_UNDEFINED ||
       input.realization.executionContext != input.foundation.Device().ExecutionContext())
     return {VulkanRuntimeSdrOutputGraphStatus::INVALID_INPUT, nullptr};
-  auto pipeline = CreateVulkanSdrOutputPipeline(input.foundation.Device(), input.realization.format,
-                                                 input.pipelineApi, input.descriptorApi);
-  if (!pipeline.pipeline)
+  if (!IsVulkanSdrOutputTargetFormat(input.realization.format))
     return {VulkanRuntimeSdrOutputGraphStatus::PIPELINE_FAILED, nullptr};
+  VulkanFusedOutputPipelineSet fusedPipelines;
+  if (!CreateVulkanFusedOutputPipelineSet(input.foundation.Device(), input.realization.format,
+                                          VulkanFusedOutputEncoding::SDR_BT1886,
+                                          fusedPipelines, input.pipelineApi,
+                                          input.descriptorApi))
+  {
+    return {VulkanRuntimeSdrOutputGraphStatus::PIPELINE_FAILED, nullptr};
+  }
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
   targets.reserve(input.targetCount);
   for (std::size_t index = 0; index < input.targetCount; ++index)
@@ -34,8 +41,8 @@ VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& inpu
              VK_IMAGE_USAGE_SAMPLED_BIT});
     if (!image.image)
     {
-      input.descriptorApi.destroyDescriptorSetLayout(input.foundation.Device().Get(),
-                                                      pipeline.descriptorLayout, nullptr);
+      DestroyVulkanFusedOutputPipelineSet(input.foundation.Device(), fusedPipelines,
+                                          input.descriptorApi);
       return {VulkanRuntimeSdrOutputGraphStatus::TARGET_FAILED, nullptr};
     }
     targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
@@ -47,27 +54,82 @@ VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& inpu
       input.extent, input.realization.format, input.poolGeneration);
   if (!targetPool || !targetPool->IsValid())
   {
-    input.descriptorApi.destroyDescriptorSetLayout(input.foundation.Device().Get(), pipeline.descriptorLayout, nullptr);
+    DestroyVulkanFusedOutputPipelineSet(input.foundation.Device(), fusedPipelines,
+                                        input.descriptorApi);
     return {VulkanRuntimeSdrOutputGraphStatus::TARGET_FAILED, nullptr};
   }
   return {VulkanRuntimeSdrOutputGraphStatus::SUCCESS,
           std::unique_ptr<VulkanRuntimeSdrOutputGraph>(new VulkanRuntimeSdrOutputGraph(
-              input.foundation, input.composition, std::move(targetPool), std::move(pipeline.pipeline),
-              pipeline.descriptorLayout, input.realization, input.outputApi,
-              input.descriptorApi,
+              input.foundation, input.composition, std::move(targetPool), input.realization,
+              input.descriptorApi, std::move(fusedPipelines),
+              input.fusedOutputApi,
               input.foundation.Device().ExecutionContext()))};
 }
 
-std::unique_ptr<VulkanRuntimeSdrOutputDescriptor>
-VulkanRuntimeSdrOutputGraph::CreateDescriptorSet(
-    VkImageView imageView, VkImageLayout imageLayout, uint64_t sourceGeneration) const noexcept
+std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOutput(
+    VulkanCompletedFusedOutput&& output) const noexcept
 {
-  if (!m_foundation || !m_pipeline || m_descriptorLayout == VK_NULL_HANDLE ||
-      m_realization.executionContext != m_identity || !m_descriptorRecycler ||
-      !m_descriptorRecycler->IsValid())
-    return nullptr;
-  return VulkanRuntimeSdrOutputDescriptor::Create(
-      m_foundation->Device(), *m_descriptorRecycler, imageView, imageLayout, sourceGeneration,
-      m_descriptorApi);
+  if (!output.IsValid() || output.transform.surfaceEncoding !=
+                               KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      output.view.handle.executionContext != m_identity || !output.logicalComposition.IsValid())
+    return std::nullopt;
+  VulkanCompletedSdrOutput wrapped{std::move(output.lease), output.view, {},
+                                   output.videoSourceIdentity, m_identity,
+                                   output.outputTransformGeneration,
+                                   output.realizationGeneration, output.completion,
+                                   output.guiContentIdentity, output.workTicket,
+                                   output.fieldOutputOperation, output.logicalComposition};
+  wrapped.logicalComposition = output.logicalComposition;
+  return wrapped.IsValid() ? std::optional{std::move(wrapped)} : std::nullopt;
+}
+
+VulkanFusedOutputProgressStatus VulkanRuntimeSdrOutputGraph::ReconcileFused() noexcept
+{
+  m_lastFusedReconcileFailureForDiagnostics = "NONE";
+  if (!m_fusedExecutor)
+  {
+    m_lastFusedReconcileFailureForDiagnostics = "EXECUTOR_UNAVAILABLE";
+    return VulkanFusedOutputProgressStatus::INVALID_INPUT;
+  }
+  const auto status = m_fusedExecutor->Reconcile();
+  if (status == VulkanFusedOutputExecutorStatus::PENDING)
+    return VulkanFusedOutputProgressStatus::PENDING;
+  if (status != VulkanFusedOutputExecutorStatus::COMPLETE)
+  {
+    m_lastFusedReconcileFailureForDiagnostics = "EXECUTOR_NOT_COMPLETE";
+    return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
+  }
+  if (!m_fusedExecutor->HasCompletedResult())
+  {
+    m_lastFusedReconcileFailureForDiagnostics = "COMPLETED_RESULT_ABSENT";
+    return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
+  }
+  if (m_publication.Current() || m_publication.ReaderCount() != 0)
+    return VulkanFusedOutputProgressStatus::PUBLICATION_OCCUPIED;
+  auto completed = m_fusedExecutor->TakeCompleted();
+  if (!completed)
+  {
+    m_lastFusedReconcileFailureForDiagnostics = "COMPLETED_RESULT_TAKE_FAILED";
+    return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
+  }
+  if (const auto* const failure = completed->ValidationFailure())
+  {
+    m_lastFusedReconcileFailureForDiagnostics = failure;
+    return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
+  }
+  auto wrapped = WrapFusedOutput(std::move(*completed));
+  if (!wrapped)
+  {
+    m_lastFusedReconcileFailureForDiagnostics = "SDR_WRAPPED_OUTPUT_INVALID";
+    return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
+  }
+  if (!m_publication.Publish(std::move(*wrapped)))
+  {
+    if (wrapped->lease.IsValid())
+      static_cast<void>(wrapped->lease.RetireComplete());
+    m_lastFusedReconcileFailureForDiagnostics = "SDR_PUBLICATION_REJECTED";
+    return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
+  }
+  return VulkanFusedOutputProgressStatus::COMPLETE;
 }
 } // namespace KODI::RENDERING::VULKAN

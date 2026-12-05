@@ -517,6 +517,7 @@ enum class FlightVulkanCommandStage : uint8_t
   NATIVE_PRESENTATION = 8,
   OFFSCREEN_TARGET = 9,
   OFFSCREEN_DRAW = 10,
+  FUSED_COMPOSITION_OUTPUT = 11,
 };
 // GUI_ONLY composition -> SDR output dependent-read lifecycle. These are observations of
 // existing command/lease ownership; they grant no scheduling or release authority.
