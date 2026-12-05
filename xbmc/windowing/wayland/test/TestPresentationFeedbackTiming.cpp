@@ -739,3 +739,45 @@ TEST(TestPresentationFeedbackTiming, Hdr10LateCadenceBoundRequiresItsOwnCertific
       sample, sample.presentedNs + age + 1, *target, lead, margin, age, 16000.0,
       refresh / 1000.0, nullptr, late));
 }
+
+TEST(TestPresentationFeedbackTiming, SelectionRecoveryUsesExactEvaluatedTarget)
+{
+  constexpr int64_t refresh = 6'944'444;
+  constexpr int64_t lead = 1'500'000;
+  constexpr int64_t margin = 1'000'000;
+  constexpr int64_t age = 250'000'000;
+  const PresentedVblankSample oldSample{1'000'000'000, refresh};
+  // Six refreshes reported with a microsecond-granularity feedback timestamp.
+  const PresentedVblankSample sample{oldSample.presentedNs + 41'667'000, refresh};
+  constexpr int64_t now = 1'042'667'000;
+  const auto oldTarget = ComputeLatchTargetedVblankNs(oldSample, now, lead, margin, age);
+  const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, margin, age);
+  ASSERT_TRUE(oldTarget && target);
+  ASSERT_EQ(*target - *oldTarget, 336);
+  using Bound = EarlyVideoSelectionCadenceBound;
+  using Failure = EarlyVideoSelectionDelayFailure;
+  Failure failure{};
+  std::optional<int64_t> evaluated;
+  const auto evaluate = [&](int64_t observed, int64_t clock, double period) {
+    return ComputeEarlyVideoSelectionDelayNs(sample, clock, observed, lead, margin, age,
+                                            20'000.0, period, &failure,
+                                            Bound::ALIGNED_NEAR_DUE_BOUNDARY, &evaluated);
+  };
+  for (const auto observed : {*oldTarget, *oldTarget - refresh})
+  {
+    EXPECT_FALSE(evaluate(observed, now, refresh / 1000.0));
+    EXPECT_EQ(failure, Failure::TARGET_CHANGED_OR_STALE);
+    EXPECT_EQ(evaluated, target) << "SELECTION_RECOVERY_REQUIRES_EVALUATED_TARGET";
+  }
+  EXPECT_TRUE(evaluate(*target, now, refresh / 1000.0));
+  EXPECT_EQ(failure, Failure::NONE);
+  EXPECT_EQ(evaluated, target);
+  // An expired or incompatible anchor cannot leak a prior target into recovery.
+  EXPECT_FALSE(evaluate(*target, sample.presentedNs + age + 1, refresh / 1000.0));
+  EXPECT_EQ(failure, Failure::TARGET_CHANGED_OR_STALE);
+  EXPECT_FALSE(evaluated);
+  evaluated = target;
+  EXPECT_FALSE(evaluate(*target, now, refresh / 500.0));
+  EXPECT_EQ(failure, Failure::REFRESH_MISMATCH);
+  EXPECT_FALSE(evaluated);
+}

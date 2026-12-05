@@ -227,8 +227,12 @@ inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
     double distanceToNearDueUs,
     double observedPeriodUs,
     EarlyVideoSelectionDelayFailure* failure = nullptr,
-    EarlyVideoSelectionCadenceBound cadenceBound = EarlyVideoSelectionCadenceBound::MAXIMUM_OFFSET)
+    EarlyVideoSelectionCadenceBound cadenceBound = EarlyVideoSelectionCadenceBound::MAXIMUM_OFFSET,
+    std::optional<int64_t>* evaluatedTargetNs = nullptr)
 {
+  // Recovery may consume only the live target from this exact evaluation.
+  if (evaluatedTargetNs)
+    evaluatedTargetNs->reset();
   const auto reject = [failure](EarlyVideoSelectionDelayFailure reason)
       -> std::optional<uint64_t>
   {
@@ -259,6 +263,8 @@ inline std::optional<uint64_t> ComputeEarlyVideoSelectionDelayNs(
     return reject(EarlyVideoSelectionDelayFailure::REFRESH_MISMATCH);
   const auto target = ComputeLatchTargetedVblankNs(sample, nowNs, leadNs, marginNs,
                                                      maximumSampleAgeNs);
+  if (evaluatedTargetNs)
+    *evaluatedTargetNs = target;
   if (!target || *target != observedTargetNs)
     return reject(EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE);
   const auto step = ComputeNextLatchTargetStepNs(sample, nowNs, leadNs, marginNs,

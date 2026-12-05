@@ -4187,30 +4187,29 @@ bool CWinSystemWaylandVulkan::CommitOwnerEarlyVideoSelection(
   const auto cadenceBound = KODI::WINDOWING::WAYLAND::QualifyEarlyVideoSelectionCadenceBound(
       GetGfxContext().IsFullScreenVideo(), pqOutputContract, runtime.IsVideoFrameExpected(),
       lateSdrCadenceSide, lateHdr10CadenceSide);
+  const int64_t leadNs = SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs);
+  const int64_t marginNs = SelectionSubmitMarginNs(refreshNs);
+  std::optional<int64_t> liveTarget;
   const auto delay = KODI::WINDOWING::WAYLAND::ComputeEarlyVideoSelectionDelayNs(
-      {presentedNs, refreshNs}, nowNs,
-      timing.targetVblankNs,
-      SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs), SelectionSubmitMarginNs(refreshNs),
+      {presentedNs, refreshNs}, nowNs, timing.targetVblankNs, leadNs, marginNs,
       SELECTION_MAXIMUM_SAMPLE_AGE_NS, timing.distanceToNearDueUs, timing.displayPeriodUs,
-      &selectionDeadlineFailure, cadenceBound);
+      &selectionDeadlineFailure, cadenceBound, &liveTarget);
   if (!delay)
   {
     if (selectionDeadlineFailure ==
         KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE)
     {
-      const auto liveTarget = KODI::WINDOWING::WAYLAND::ComputeLatchTargetedVblankNs(
-          {presentedNs, refreshNs}, nowNs,
-          SelectionLatchLeadNs(refreshNs, presentationTiming.learnedLeadNs),
-          SelectionSubmitMarginNs(refreshNs), SELECTION_MAXIMUM_SAMPLE_AGE_NS);
       const bool changed = liveTarget && *liveTarget != timing.targetVblankNs;
       if (liveTargetChanged)
         *liveTargetChanged = changed;
       KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
           "VULKAN-FRAME-DISPATCH OWNER_SELECTION_TARGET_REJECT iteration={} observation={} "
-          "observedTarget={} liveTarget={} lastSampledTarget={} nowNs={} presentedNs={} refreshNs={}",
+          "observedTarget={} liveTarget={} lastSampledTarget={} nowNs={} presentedNs={} refreshNs={} "
+          "leadNs={} marginNs={} clockId={} surfaceGeneration={}",
           KODI::UTILS::CurrentFlightApplicationIteration(), timing.observationGeneration,
           timing.targetVblankNs, liveTarget.value_or(0),
-          m_selectedTargetVblankNs.load(std::memory_order_relaxed), nowNs, presentedNs, refreshNs);
+          m_selectedTargetVblankNs.load(std::memory_order_relaxed), nowNs, presentedNs, refreshNs,
+          leadNs, marginNs, presentationTiming.clockId, presentationTiming.surfaceGeneration);
     }
     return false;
   }
