@@ -2441,11 +2441,99 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
         trace("qualified");
         traceNativeWait(resumedUntil, *latest.videoSelection,
                         KODI::APPLICATION::NativeOwnerWaitCause::EXACT_DEADLINE, false, 0);
-        static_cast<void>(waitForWork(
+        const auto selectionIdentity = independent && !displayAdaptationPollDeadline
+            ? currentWinSystem->ObserveOwnerPqSelectionWaitIdentity() : std::nullopt;
+        const auto carriedCallback = resumed.servicedCallbackIdentity
+            ? resumed.servicedCallbackIdentity : feedbackDeferrals.frameCallbackIdentity;
+        const auto selectionResult = waitForWork(
             wakeGeneration, resumedUntil,
             std::chrono::duration<float, std::milli>(resumedUntil - resumedAt).count(),
-            resumeDeferQueueTail, false, resumed, {}, nullptr,
-            feedbackDeferrals.frameCallbackIdentity));
+            resumeDeferQueueTail, false, resumed, {}, nullptr, carriedCallback);
+        // A new admission is real work, not an old callback or GPU wake. Reuse
+        // the existing exact-admission consumer sequence once, then resume only
+        // the same committed selection witness and absolute deadline.
+        if (!selectionIdentity || !selectionResult.notified || selectionResult.closedAtReturn ||
+            m_bStop || std::chrono::steady_clock::now() >= resumedUntil)
+          return;
+        const auto admission = work.ObserveNativeMediaVideoAdmissionContinuation(
+            wakeGeneration, selectionResult.generationAtReturn, resumed);
+        if (!admission || *admission <= m_lastOwnerVideoAdmissionNotification)
+          return;
+        const auto admissionTrace = [&](const char* reason) {
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "VULKAN-FRAME-DISPATCH OWNER_SELECTION_ADMISSION_CONTINUATION iteration={} generation={} witness={} result={} carriedCallback={} carriedExecution={} carriedFeedback={}",
+              appIteration, *admission, selectionIdentity->observationGeneration, reason,
+              resumed.servicedCallbackIdentity, resumed.execution, resumed.feedback);
+        };
+        const auto appPlayer = GetComponent<CApplicationPlayer>();
+        const auto quietSelection = [&]() {
+          guiActiveObservation.reset();
+          return !m_bStop && !work.IsClosed() &&
+                 GetComponent<CApplicationPowerHandling>()->GetRenderGUI() &&
+                 !appPlayer->GetSubtitleVisible() && CanMaintainFullscreenGuiProcessing(*appPlayer) &&
+                 hasQuietNativeMediaGui() &&
+                 !CServiceBroker::GetDataCacheCore().HasPendingAVInfoChanges() &&
+                 !CScriptInvocationManager::GetInstance().HasPendingOwnerWork() &&
+                 !(eventServer && eventServer->Running() && eventServer->HasPendingInput());
+        };
+        const auto sameSelection = [&]() {
+          return KODI::APPLICATION::CanContinueOwnerSelectionAdmissionWait(
+              pass, selectionIdentity, currentWinSystem->ObserveOwnerPqSelectionWaitIdentity(),
+              std::chrono::steady_clock::now(), resumedUntil, quietSelection(),
+              work.Snapshot() != selectionResult.generationAtReturn);
+        };
+        const char* serviceResult = "unqualified";
+        // The existing release-admission helper is parameterized by the exact
+        // witness revalidator; it does not itself consume a release deadline.
+        const auto serviced = KODI::APPLICATION::ServiceOwnerReleaseVideoAdmission(
+            work, wakeGeneration, selectionResult.generationAtReturn, resumed,
+            m_lastOwnerVideoAdmissionNotification, m_lastOwnerRendererRetirementNotification,
+            m_lastOwnerVideoPreparationNotification, sameSelection,
+            [&] { static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::RENDERER_RETIREMENT)); },
+            [&] { appPlayer->ProgressOwnerVideoConfiguration(); },
+            [&] {
+              bool published = false;
+              static_cast<void>(DispatchOwnerNativeWork(OwnerNativeWork::VIDEO_PREPARATION, &published));
+              return published;
+            }, serviceResult);
+        if (!serviced)
+        {
+          admissionTrace(serviceResult);
+          return;
+        }
+        // No new selection evaluation allowance. Reobserve the production
+        // backend and retain the original exact witness, not merely an equal
+        // time point. Newly accepted execution remains separately observable.
+        if (!KODI::APPLICATION::RequalifyOwnerSelectionAfterAdmission(
+                current.videoSelection, sameSelection,
+                [&] { currentWinSystem->ReconcileOwnerPresentationPublications(selectionIdentity); },
+                [&] { return currentWinSystem->ObserveOwnerVideoWait(); },
+                [&] { return currentWinSystem->GetOwnerPresentationDeadlines(); },
+                [] { return std::chrono::steady_clock::now(); }))
+        {
+          admissionTrace("selection_after_service");
+          return;
+        }
+        currentWinSystem->ArmOwnerExecutionCompletion(false, std::nullopt);
+        if (!sameSelection() || work.ObserveNativeMediaVideoAdmissionContinuation(
+                wakeGeneration, selectionResult.generationAtReturn, *serviced) != admission)
+        {
+          admissionTrace("competing_work");
+          return;
+        }
+        const auto admissionResumedAt = std::chrono::steady_clock::now();
+        if (admissionResumedAt >= resumedUntil)
+        {
+          admissionTrace("deadline_due");
+          return;
+        }
+        admissionTrace("qualified");
+        traceNativeWait(resumedUntil, *latest.videoSelection,
+                        KODI::APPLICATION::NativeOwnerWaitCause::EXACT_DEADLINE, false, 0);
+        static_cast<void>(waitForWork(
+            wakeGeneration, resumedUntil,
+            std::chrono::duration<float, std::milli>(resumedUntil - admissionResumedAt).count(),
+            false, false, *serviced, {}, nullptr, carriedCallback));
       };
       // A queued preparation completion may be the sole reason interrupting a
       // compatibility output wait. Reuse the ordinary GPU consumer now; only

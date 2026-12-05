@@ -112,6 +112,28 @@ struct OwnerPresentationDeadlines
   std::optional<Clock::time_point> presentationRelease;
 };
 
+//! Identity of an already committed selection wait. Observation is not a permit.
+struct OwnerVideoSelectionWaitIdentity
+{
+  const CRenderManager* manager{};
+  uint64_t runtimeOwner{};
+  uint64_t runtimeGeneration{};
+  uint64_t observationGeneration{};
+  std::chrono::steady_clock::time_point deadline{};
+  bool operator==(const OwnerVideoSelectionWaitIdentity&) const noexcept = default;
+};
+
+//! Publication reconciliation is admitted by the existing unsubmitted release
+//! scope, or by the identical committed selection witness with no unsubmitted latch.
+//! Neither scope grants rendering, selection evaluation or presentation authority.
+inline bool CanReconcileOwnerPresentationPublicationScope(
+    bool unsubmittedLatch,
+    const std::optional<OwnerVideoSelectionWaitIdentity>& selection,
+    const std::optional<OwnerVideoSelectionWaitIdentity>& current) noexcept
+{
+  return selection ? !unsubmittedLatch && current == selection : unsubmittedLatch;
+}
+
 //! Wait policy only: neither deferral acknowledges the underlying work.
 struct OwnerPresentationWaitDeferrals
 {
@@ -346,7 +368,9 @@ public:
 
   //! Settle routine source/output publications before observing the native presentation frontier.
   //! This does not grant rendering permission or consume a presentation deadline.
-  virtual void ReconcileOwnerPresentationPublications() noexcept {}
+  //! A supplied selection witness restricts reconciliation to that exact committed wait.
+  virtual void ReconcileOwnerPresentationPublications(
+      const std::optional<OwnerVideoSelectionWaitIdentity>& = std::nullopt) noexcept {}
 
   //! Owner-thread snapshot of independently qualified deadlines from the current render pass.
   //! Empty means no qualified deadline, not an expired deadline. Grants no rendering permission.
@@ -361,6 +385,12 @@ public:
     if (blocker)
       *blocker = "unsupported_backend";
     return 0;
+  }
+  //! Existing PQ selection witness; unsupported backends return no identity.
+  [[nodiscard]] virtual std::optional<OwnerVideoSelectionWaitIdentity>
+  ObserveOwnerPqSelectionWaitIdentity() const noexcept
+  {
+    return std::nullopt;
   }
   //! Owner-only observation of an exact, bounded native presentation hold.
   [[nodiscard]] virtual std::optional<KODI::VIDEO::VideoPresentationReleaseHold>

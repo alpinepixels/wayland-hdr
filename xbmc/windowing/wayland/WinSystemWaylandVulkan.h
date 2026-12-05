@@ -165,9 +165,12 @@ public:
   [[nodiscard]] std::optional<PresentationRefreshPhase> GetPresentationRefreshPhase()
       const noexcept override;
   [[nodiscard]] std::optional<uint64_t> NextSelectionStepDelayNs() const noexcept override;
-  void ReconcileOwnerPresentationPublications() noexcept override;
+  void ReconcileOwnerPresentationPublications(
+      const std::optional<OwnerVideoSelectionWaitIdentity>& selection = std::nullopt) noexcept override;
   [[nodiscard]] OwnerPresentationDeadlines GetOwnerPresentationDeadlines() const noexcept override;
   [[nodiscard]] uint64_t ObserveOwnerPendingReleaseWaitIdentity(const char** blocker = nullptr) override;
+  [[nodiscard]] std::optional<OwnerVideoSelectionWaitIdentity>
+  ObserveOwnerPqSelectionWaitIdentity() const noexcept override;
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationReleaseHold>
   GetOwnerVideoSelectionHold(const CRenderManager* manager) const noexcept override;
   [[nodiscard]] bool CanDeferVideoQueueReplenishmentForRelease() const noexcept override

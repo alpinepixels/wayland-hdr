@@ -3173,12 +3173,16 @@ bool CWinSystemWaylandVulkan::HasPendingOwnerRuntimeRequests(const char** blocke
   }
 }
 
-void CWinSystemWaylandVulkan::ReconcileOwnerPresentationPublications() noexcept
+void CWinSystemWaylandVulkan::ReconcileOwnerPresentationPublications(
+    const std::optional<OwnerVideoSelectionWaitIdentity>& selection) noexcept
 {
-  // No work when no ordinary PQ release/preparation frontier exists. Do not turn this
-  // owner opportunity into a general lifecycle collector or a second rendering lane.
-  if (!m_latchWindowTarget || m_latchWindowTarget->submitted || !m_renderManager ||
-      IsFrameOpen() || !CheckRuntimeOwnerThread() || !m_runtimeController)
+  // No work outside an ordinary PQ release or the exact committed selection wait.
+  // Retain the existing release gate for callers without a selection witness.
+  if (!m_renderManager || IsFrameOpen() || !CheckRuntimeOwnerThread() || !m_runtimeController)
+    return;
+  if (!CanReconcileOwnerPresentationPublicationScope(
+          m_latchWindowTarget && !m_latchWindowTarget->submitted, selection,
+          selection ? ObserveOwnerPqSelectionWaitIdentity() : std::nullopt))
     return;
   auto* const runtime = RuntimeBundle();
   if (!runtime || !runtime->PqOutputContract() || !runtime->IsVideoFrameExpected() ||
@@ -3994,6 +3998,24 @@ OwnerPresentationDeadlines CWinSystemWaylandVulkan::GetOwnerPresentationDeadline
     deadlines.videoSelection = m_renderManager->GetCurrentEarlyVideoSelectionDeadline(
         m_ownerVideoSelectionDeadline->observation);
   return deadlines;
+}
+
+std::optional<OwnerVideoSelectionWaitIdentity>
+CWinSystemWaylandVulkan::ObserveOwnerPqSelectionWaitIdentity() const noexcept
+{
+  const auto* const runtime = RuntimeBundle();
+  if (std::this_thread::get_id() != m_runtimeOwnerThread || !runtime ||
+      !runtime->PqOutputContract() || !IsOwnerVideoSelectionRuntimeCurrent() ||
+      !m_renderManager->CanShareOwnerVideoAdmissionWait())
+    return std::nullopt;
+  const auto deadlines = GetOwnerPresentationDeadlines();
+  if (!deadlines.videoSelection || deadlines.presentationRelease ||
+      *deadlines.videoSelection <= std::chrono::steady_clock::now())
+    return std::nullopt;
+  const auto& selection = *m_ownerVideoSelectionDeadline;
+  return OwnerVideoSelectionWaitIdentity{
+      selection.manager, selection.runtimeOwner.value, selection.runtimeGeneration,
+      selection.observation.witness.observationGeneration, *deadlines.videoSelection};
 }
 
 bool CWinSystemWaylandVulkan::IsOrdinaryGuiPresentationSettled(VulkanRuntimeBundle& runtime)

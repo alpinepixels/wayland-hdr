@@ -491,6 +491,29 @@ inline bool CanContinueOwnerReleaseAdmissionWait(
          until == *current.presentationRelease && now < until;
 }
 
+//! A decoder admission can share a selection wait only while the identical
+//! already committed witness and original absolute bound remain authoritative.
+inline bool CanContinueOwnerSelectionAdmissionWait(
+    const OwnerRenderPassOpportunity& pass,
+    const std::optional<OwnerVideoSelectionWaitIdentity>& original,
+    const std::optional<OwnerVideoSelectionWaitIdentity>& current,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point until,
+    bool quietGui,
+    bool competingWork) noexcept
+{
+  return quietGui && !competingWork && original && current == original &&
+         original->runtimeOwner && original->observationGeneration &&
+         pass.idlePresentPass && pass.idleAwaitingVideoSelection &&
+         !pass.ownerExecutionBlocked && !pass.ownerReobserve &&
+         !pass.frameCallbackPending && !pass.postPresentationCallback &&
+         !pass.pendingFrameCallbackIdentity && !pass.idleAwaitingOutput &&
+         !pass.idleAwaitingAdmission && !pass.idleAwaitingVideoAdmission &&
+         !pass.idleAwaitingRelease && !pass.idleAwaitingFeedback &&
+         pass.ownerDeadline == original->deadline && now < until &&
+         until <= original->deadline;
+}
+
 //! Service one exact admission using the ordinary owner consumers. Revalidate
 //! after each authority boundary; a failure retains all independently actionable
 //! reasons and returns to ordinary dispatch. Cursors are the actual consumers',
@@ -817,6 +840,29 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeFeedbackFallbackSelecti
       *current.videoSelection <= now)
     return std::nullopt;
   return DescribeOwnerDeadlineWait(current, now, true);
+}
+
+//! Complete the existing steady publication obligation before observing the
+//! post-admission selection frontier. One attempt; never grant a fresh selection
+//! evaluation or replace the original witness/deadline on a failed observation.
+template<typename Revalidate, typename Reconcile, typename Observe, typename Deadlines, typename Now>
+inline bool RequalifyOwnerSelectionAfterAdmission(
+    const std::optional<std::chrono::steady_clock::time_point>& expectedDeadline,
+    Revalidate&& revalidate,
+    Reconcile&& reconcile,
+    Observe&& observe,
+    Deadlines&& deadlines,
+    Now&& now)
+{
+  if (!revalidate())
+    return false;
+  reconcile();
+  if (!revalidate())
+    return false;
+  const auto observed = observe();
+  const auto current = deadlines();
+  return DescribeFeedbackFallbackSelectionWait(observed, current, now()) &&
+         current.videoSelection == expectedDeadline && revalidate();
 }
 
 //! A provisional retry may be replaced only by the exact newly committed

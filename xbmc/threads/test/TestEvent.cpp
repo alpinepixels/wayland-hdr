@@ -9,6 +9,7 @@
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationWakeSignal.h"
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "ServiceBroker.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "guilib/GUIMessage.h"
@@ -2286,5 +2287,191 @@ TEST(TestApplicationWakeSignal, InitialReleaseAdmissionKeepsIndependentReasonsAc
     const auto hints = Hints::FromServicedGenerations(generation, 0, generation, false, generation);
     signal.Notify(reason, 43);
     EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, std::chrono::steady_clock::now(), false, hints).notified);
+  }
+}
+
+
+TEST(TestApplicationWakeSignal, PqSelectionAdmissionServicesExactCarriedChain)
+{
+  using Reason = ApplicationWakeReason;
+  using Clock = std::chrono::steady_clock;
+  using namespace KODI::APPLICATION;
+  CApplicationWakeSignal work;
+  const auto observed = work.Snapshot();
+  work.Notify(Reason::FRAME_CALLBACK, 61);
+  ASSERT_TRUE(work.CanContinueNativeMediaWaitAfterCallback(observed, false, {}, 61));
+  CApplicationWakeSignal::NativeMediaWaitHints hints{};
+  hints.servicedCallbackIdentity = 61;
+  work.Notify(Reason::GPU_COMPLETION, 71);
+  uint64_t execution{};
+  ASSERT_TRUE(work.DispatchExactReasonSince(Reason::GPU_COMPLETION, execution, [] {}));
+  hints.execution = execution;
+  work.Notify(Reason::PRESENTATION_FEEDBACK, 91);
+  uint64_t feedback{};
+  ASSERT_TRUE(work.DispatchExactReasonSince(Reason::PRESENTATION_FEEDBACK, feedback, [] {}));
+  hints.feedback = feedback;
+  work.Notify(Reason::RENDER_MANAGER_RETIREMENT);
+  uint64_t retirement = work.Snapshot();
+  hints.retirement = retirement;
+  const auto now = Clock::time_point{};
+  const auto due = now + std::chrono::milliseconds(30);
+  const std::optional<OwnerVideoSelectionWaitIdentity> identity{
+      OwnerVideoSelectionWaitIdentity{nullptr, 1, 2, 3, due}};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = due;
+  const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(pass);
+  work.Notify(Reason::VIDEO_ADMISSION, 42);
+  const auto returned = work.Snapshot();
+  ASSERT_TRUE(work.WaitForNativeMediaUntil(observed, now, false, hints).notified);
+  uint64_t configuration{}, preparation{};
+  std::vector<int> calls;
+  bool publicationPending = false;
+  const char* result = nullptr;
+  const auto sameSelection = [&] {
+    return CanContinueOwnerSelectionAdmissionWait(
+        *pass, identity, identity, now, due, true, work.Snapshot() != returned);
+  };
+  const auto serviced = ServiceOwnerReleaseVideoAdmission(
+      work, observed, returned, hints, configuration, retirement, preparation,
+      sameSelection,
+      [&] { work.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION),
+                                     retirement, [&] { calls.push_back(1); }); },
+      [&] { calls.push_back(2); },
+      [&] { work.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION),
+                                     preparation, [&] {
+                                       calls.push_back(3);
+                                       publicationPending = true;
+                                     }); return false; },
+      result);
+  ASSERT_TRUE(serviced) << "PQ_SELECTION_ADMISSION_MUST_SERVICE_EXACT_CARRIED_CHAIN";
+  ASSERT_TRUE(publicationPending);
+  const auto observe = [&] {
+    return publicationPending
+               ? OwnerVideoWaitObservation{{}, false, OwnerVideoRetry::NONE,
+                                           OwnerCompatibilityWork::RUNTIME_LIFECYCLE}
+               : OwnerVideoWaitObservation{deadlines};
+  };
+  ASSERT_FALSE(DescribeFeedbackFallbackSelectionWait(observe(), deadlines, now));
+  ASSERT_TRUE(RequalifyOwnerSelectionAfterAdmission(
+      deadlines.videoSelection, sameSelection,
+      [&] {
+        calls.push_back(4);
+        if (CanReconcileOwnerPresentationPublicationScope(false, identity, identity))
+          publicationPending = false;
+      }, observe, [&] { return deadlines; }, [&] { return now; }))
+      << "PQ_SELECTION_ADMISSION_MUST_RECONCILE_PUBLICATION_BEFORE_OBSERVATION";
+  EXPECT_FALSE(publicationPending);
+  EXPECT_EQ(calls, (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(serviced->admission, returned);
+  EXPECT_EQ(serviced->execution, execution);
+  EXPECT_EQ(serviced->feedback, feedback);
+  EXPECT_EQ(serviced->servicedCallbackIdentity, 61U);
+  EXPECT_FALSE(work.WaitForNativeMediaUntil(observed, now, false, *serviced).notified);
+  work.Notify(Reason::VIDEO_ADMISSION, 43);
+  EXPECT_TRUE(work.WaitForNativeMediaUntil(observed, now, false, *serviced).notified);
+  EXPECT_FALSE(work.ObserveNativeMediaVideoAdmissionContinuation(observed, work.Snapshot(), *serviced));
+}
+
+TEST(TestApplicationWakeSignal, PqSelectionAdmissionRejectsChangedWitnessAndCompetingWork)
+{
+  using namespace KODI::APPLICATION;
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::time_point{};
+  const auto due = now + std::chrono::milliseconds(30);
+  const std::optional<OwnerVideoSelectionWaitIdentity> identity{
+      OwnerVideoSelectionWaitIdentity{nullptr, 1, 2, 3, due}};
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = due;
+  const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+  ASSERT_TRUE(pass);
+  EXPECT_TRUE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, identity, now, due, true, false));
+  auto replacement = identity;
+  ++replacement->observationGeneration;
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, replacement, now, due, true, false));
+  replacement = identity;
+  ++replacement->runtimeGeneration;
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, replacement, now, due, true, false));
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, std::nullopt, now, due, true, false));
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, identity, due, due, true, false));
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, identity, now, due + std::chrono::milliseconds(1), true, false));
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, identity, now, due, false, false));
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(*pass, identity, identity, now, due, true, true));
+  auto changed = *pass;
+  changed.ownerExecutionBlocked = true;
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(changed, identity, identity, now, due, true, false));
+  changed = *pass;
+  changed.frameCallbackPending = true;
+  EXPECT_FALSE(CanContinueOwnerSelectionAdmissionWait(changed, identity, identity, now, due, true, false));
+}
+
+TEST(TestApplicationWakeSignal, PqSelectionAdmissionPublicationReconciliationRejectsUnresolvedAuthority)
+{
+  using namespace KODI::APPLICATION;
+  using Reason = ApplicationWakeReason;
+  using Clock = std::chrono::steady_clock;
+  const auto now = Clock::time_point{};
+  const auto due = now + 30ms;
+  const std::optional<OwnerVideoSelectionWaitIdentity> identity{
+      OwnerVideoSelectionWaitIdentity{nullptr, 1, 2, 3, due}};
+  EXPECT_TRUE(CanReconcileOwnerPresentationPublicationScope(true, std::nullopt, std::nullopt));
+  EXPECT_FALSE(CanReconcileOwnerPresentationPublicationScope(false, std::nullopt, std::nullopt));
+  EXPECT_FALSE(CanReconcileOwnerPresentationPublicationScope(true, identity, identity));
+  EXPECT_FALSE(CanReconcileOwnerPresentationPublicationScope(false, identity, std::nullopt));
+  auto replacement = identity;
+  ++replacement->observationGeneration;
+  EXPECT_FALSE(CanReconcileOwnerPresentationPublicationScope(false, identity, replacement));
+  EXPECT_TRUE(CanReconcileOwnerPresentationPublicationScope(false, identity, identity));
+
+  for (int interrupt = 0; interrupt < 8; ++interrupt)
+  {
+    SCOPED_TRACE(interrupt);
+    CApplicationWakeSignal work;
+    work.Notify(Reason::VIDEO_ADMISSION, 42);
+    const auto returned = work.Snapshot();
+    auto currentIdentity = identity;
+    auto currentTime = now;
+    OwnerPresentationDeadlines deadlines;
+    deadlines.videoSelection = due;
+    const auto pass = DescribeOwnerDeadlineWait(deadlines, now, true);
+    ASSERT_TRUE(pass);
+    bool pending = true;
+    bool quiet = true;
+    int reconciliations = 0;
+    int observations = 0;
+    if (interrupt == 0)
+      currentIdentity = replacement;
+    const auto sameSelection = [&] {
+      return CanContinueOwnerSelectionAdmissionWait(
+          *pass, identity, currentIdentity, currentTime, due, quiet, work.Snapshot() != returned);
+    };
+    EXPECT_FALSE(RequalifyOwnerSelectionAfterAdmission(
+        std::optional{due}, sameSelection,
+        [&] {
+          ++reconciliations;
+          pending = interrupt == 1; // Refused or racing mailbox claim.
+          if (interrupt == 2)
+            currentIdentity = replacement;
+          if (interrupt == 3)
+            work.Notify(Reason::VIDEO_ADMISSION, 43);
+          if (interrupt == 4)
+            currentTime = due;
+          if (interrupt == 5)
+            quiet = false;
+        },
+        [&] {
+          ++observations;
+          if (interrupt == 6)
+            deadlines.presentationRelease = due;
+          if (interrupt == 7)
+            currentIdentity = replacement;
+          return pending ? OwnerVideoWaitObservation{{}, false, OwnerVideoRetry::NONE,
+                                                     OwnerCompatibilityWork::RUNTIME_LIFECYCLE}
+                         : OwnerVideoWaitObservation{deadlines};
+        }, [&] { return deadlines; }, [&] { return currentTime; }));
+    EXPECT_EQ(reconciliations, interrupt == 0 ? 0 : 1);
+    EXPECT_EQ(observations, interrupt == 1 || interrupt >= 6 ? 1 : 0);
+    if (interrupt == 3)
+      EXPECT_GT(work.Snapshot(), returned);
   }
 }
