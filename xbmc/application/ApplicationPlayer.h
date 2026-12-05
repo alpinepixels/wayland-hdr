@@ -81,7 +81,9 @@ public:
   //! Reconcile paused processing-only reexecution after a settings or GPU-completion event.
   void ProgressOwnerProcessingReexecution();
   //! Progress exact renderer-retirement obligations on the application owner.
-  void ProgressOwnerRendererRetirement();
+  // True only when a pending retirement obligation admits a service attempt.
+  // A true result does not imply physical release completed.
+  bool ProgressOwnerRendererRetirement();
   //! Shutdown-only progression on the application owner, followed by an exact drain assessment.
   [[nodiscard]] KODI::WINDOWING::PlaybackDisplayShutdownAssessment
   ProgressPlaybackDisplayAdaptationForShutdown();

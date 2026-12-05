@@ -440,7 +440,9 @@ public:
       const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted = nullptr,
       std::optional<RenderFrameHandle> expectedHead = std::nullopt);
   //! Reconcile only exact renderer-retirement obligations on the application owner.
-  void ProgressOwnerRendererRetirement();
+  // True only when a pending retirement obligation admits a service attempt.
+  // A true result does not imply physical release completed.
+  bool ProgressOwnerRendererRetirement();
   //! Restore video GUI admission on an explicit queue-replenishment notification.
   void ProgressOwnerVideoAdmission();
   //! Progress a decoder-published renderer configuration on the application owner.
@@ -1767,6 +1769,8 @@ protected:
   std::chrono::steady_clock::time_point m_lastRetirementReaperHeartbeat{};
   // Exact generation-qualified retirement obligations; protected by m_presentlock.
   std::vector<RenderFrameHandle> m_ownerRetirementHandles;
+  // Lock-free admission projection of the exact set. Publish only membership
+  // edges (or pool reset), under m_presentlock; each new obligation still notifies.
   std::atomic<bool> m_ownerRetirementPending{false};
   std::atomic<bool> m_ownerConfigurationWaitingForRetirement{false};
   uint64_t m_retirementCompletionSequence{0};

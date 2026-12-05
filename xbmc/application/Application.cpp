@@ -6303,8 +6303,9 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
       work.DispatchReasonsSince(reasons, m_lastOwnerRendererRetirementNotification, [&] {
         if (!m_bStop && !work.IsClosed())
         {
-          GetComponent<CApplicationPlayer>()->ProgressOwnerRendererRetirement();
-          serviced = true;
+          // A matching wake is a hint, not retirement authority. Keep the reason
+          // cursor current even when the exact retirement set is empty.
+          serviced = GetComponent<CApplicationPlayer>()->ProgressOwnerRendererRetirement();
         }
       });
       return finish(serviced);

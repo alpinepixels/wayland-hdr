@@ -12015,6 +12015,60 @@ TEST(TestRenderManagerFlush, OwnerRetirementProgressesWithoutLegacyFrameMove)
   CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
+TEST(TestRenderManagerFlush, OwnerRetirementAdmissionTracksExactPendingSet)
+{
+  CDVDClock clock;
+  CTestRenderMsg playerPort;
+  CRenderManager manager(clock, &playerPort);
+  CTestSubmissionRenderer renderer(
+      RendererSubmissionStatus::ACCEPTED, RendererSubmissionCapacity::AVAILABLE,
+      RendererSubmissionDisposition::BACKEND_RETAINED);
+  renderer.releaseStatuses = {RendererReleaseStatus::PENDING, RendererReleaseStatus::RELEASED,
+                              RendererReleaseStatus::RELEASED, RendererReleaseStatus::RELEASED};
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+
+  const CRenderManager::RetirementLivenessThresholds thresholds{10ms, 20ms, 30ms};
+  const auto heartbeat = [&] {
+    return CTestRenderManagerFlushAccess::RetirementLiveness(
+               manager, std::chrono::steady_clock::now(), thresholds).reaperHeartbeatSequence;
+  };
+  const auto initialHeartbeat = heartbeat();
+  EXPECT_FALSE(manager.ProgressOwnerRendererRetirement())
+      << "OWNER_RETIREMENT_REQUIRES_PENDING_AUTHORITY";
+  EXPECT_EQ(heartbeat(), initialHeartbeat);
+  EXPECT_TRUE(renderer.releasedHandles.empty());
+
+  const auto first = CTestRenderManagerFlushAccess::MakeFrame(1, 7711);
+  const auto second = CTestRenderManagerFlushAccess::MakeFrame(2, 7712);
+  CTestRenderManagerFlushAccess::SetQueued(manager, first);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetireModelFrame(manager, first));
+  CTestRenderManagerFlushAccess::SetQueued(manager, second);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetireModelFrame(manager, second));
+  EXPECT_TRUE(manager.ProgressOwnerRendererRetirement());
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OwnerRetirementHandles(manager).size(), 1U);
+  EXPECT_EQ(heartbeat(), initialHeartbeat + 1);
+  EXPECT_TRUE(manager.ProgressOwnerRendererRetirement());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::OwnerRetirementHandles(manager).empty());
+  EXPECT_EQ(renderer.releasedHandles.size(), 3U);
+  EXPECT_EQ(heartbeat(), initialHeartbeat + 2);
+  EXPECT_FALSE(manager.ProgressOwnerRendererRetirement())
+      << "OWNER_RETIREMENT_REQUIRES_PENDING_AUTHORITY";
+  EXPECT_EQ(heartbeat(), initialHeartbeat + 2);
+
+  const auto next = CTestRenderManagerFlushAccess::MakeFrame(3, 7713);
+  CTestRenderManagerFlushAccess::SetQueued(manager, next);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::RetireModelFrame(manager, next));
+  EXPECT_TRUE(manager.ProgressOwnerRendererRetirement());
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::OwnerRetirementHandles(manager).empty());
+  EXPECT_EQ(renderer.releasedHandles.size(), 4U);
+  EXPECT_FALSE(manager.ProgressOwnerRendererRetirement())
+      << "OWNER_RETIREMENT_REQUIRES_PENDING_AUTHORITY";
+  EXPECT_EQ(heartbeat(), initialHeartbeat + 3);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::FrameMoveCount(manager), 0U);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
 TEST(TestRenderManagerFlush, PendingOperationReleaseRetainsExactHandleUntilOwnerRetry)
 {
   CDVDClock clock;

@@ -420,7 +420,9 @@ public:
   void ProgressOwnerVideoConfiguration();
   void ProgressOwnerMediaMaintenance();
   void ProgressOwnerProcessingReexecution();
-  void ProgressOwnerRendererRetirement();
+  // True only when a pending retirement obligation admits a service attempt.
+  // A true result does not imply physical release completed.
+  bool ProgressOwnerRendererRetirement();
   void Render(bool clear, uint32_t alpha = 255, bool gui = true) override;
   bool FlushRenderer(const RenderFlushRequest& request) override;
   void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) override;

@@ -7373,7 +7373,7 @@ bool CRenderManager::Configure()
   return result;
 }
 
-void CRenderManager::ProgressOwnerRendererRetirement()
+bool CRenderManager::ProgressOwnerRendererRetirement()
 {
   const bool traceRetirement = KODI::UTILS::CAUSAL::Enabled();
   const auto traceStart = traceRetirement ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
@@ -7383,7 +7383,7 @@ void CRenderManager::ProgressOwnerRendererRetirement()
       KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::RETIREMENT_SERVICE,
           KODI::UTILS::FlightEvent::COMPLETE, 0,
           {KODI::UTILS::CurrentFlightApplicationIteration(), traceStart});
-    return;
+    return false;
   }
 
   const auto reaperNow = std::chrono::steady_clock::now();
@@ -7431,6 +7431,7 @@ void CRenderManager::ProgressOwnerRendererRetirement()
          traceEnd, traceRetiring, traceQueued, configurationPending});
   if (configurationPending && retirementDrained)
     NotifyOwnerMediaMaintenance();
+  return true;
 }
 
 void CRenderManager::ProgressOwnerVideoAdmission()
@@ -7654,8 +7655,6 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
   if (backendReleaseAttempts.empty())
   {
     std::unique_lock presentationLock(m_presentlock);
-    m_ownerRetirementPending.store(!m_ownerRetirementHandles.empty(),
-                                   std::memory_order_release);
     if (m_playerPort)
       m_playerPort->UpdateRenderBuffers(
           m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
@@ -7748,8 +7747,6 @@ void CRenderManager::PollRetiringRendererResourcesOnce(
       }
     }
 
-    m_ownerRetirementPending.store(!m_ownerRetirementHandles.empty(),
-                                   std::memory_order_release);
     if (m_playerPort)
       m_playerPort->UpdateRenderBuffers(
           m_queued.size(), static_cast<int>(m_ownerRetirementHandles.size()),
@@ -19546,16 +19543,24 @@ void CRenderManager::CommitSlotTransition(const PresentationFrame& frame,
   {
     if (std::find(m_ownerRetirementHandles.begin(), m_ownerRetirementHandles.end(), handle) ==
         m_ownerRetirementHandles.end())
+    {
+      const bool firstRetirement = m_ownerRetirementHandles.empty();
       m_ownerRetirementHandles.emplace_back(handle);
+      if (firstRetirement)
+        m_ownerRetirementPending.store(true, std::memory_order_release);
+    }
   }
   else if (next == RenderSlotState::FREE || next == RenderSlotState::UNAVAILABLE)
   {
     const auto retirement =
         std::find(m_ownerRetirementHandles.begin(), m_ownerRetirementHandles.end(), handle);
     if (retirement != m_ownerRetirementHandles.end())
+    {
       m_ownerRetirementHandles.erase(retirement);
+      if (m_ownerRetirementHandles.empty())
+        m_ownerRetirementPending.store(false, std::memory_order_release);
+    }
   }
-  m_ownerRetirementPending.store(!m_ownerRetirementHandles.empty(), std::memory_order_release);
 
   if (next == RenderSlotState::RETIRING && !slot.retireRequestedLogged)
   {

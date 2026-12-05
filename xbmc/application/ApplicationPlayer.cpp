@@ -2131,11 +2131,12 @@ void CApplicationPlayer::ProgressOwnerProcessingReexecution()
     video->ProgressOwnerProcessingReexecution();
 }
 
-void CApplicationPlayer::ProgressOwnerRendererRetirement()
+bool CApplicationPlayer::ProgressOwnerRendererRetirement()
 {
   const auto player = GetInternal();
   if (const auto video = std::dynamic_pointer_cast<CVideoPlayer>(player))
-    video->ProgressOwnerRendererRetirement();
+    return video->ProgressOwnerRendererRetirement();
+  return false;
 }
 
 KODI::WINDOWING::PlaybackDisplayShutdownAssessment

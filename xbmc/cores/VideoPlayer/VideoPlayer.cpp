@@ -7099,9 +7099,9 @@ void CVideoPlayer::ProgressOwnerProcessingReexecution()
   m_renderManager.ProgressOwnerProcessingReexecution();
 }
 
-void CVideoPlayer::ProgressOwnerRendererRetirement()
+bool CVideoPlayer::ProgressOwnerRendererRetirement()
 {
-  m_renderManager.ProgressOwnerRendererRetirement();
+  return m_renderManager.ProgressOwnerRendererRetirement();
 }
 
 void CVideoPlayer::Render(bool clear, uint32_t alpha, bool gui)
