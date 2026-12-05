@@ -79,7 +79,15 @@ ProjectLegacyPhysicalModeWhitelistOptions(const QualifiedPhysicalModeInventory& 
 [[nodiscard]] std::optional<DisplayAdaptationPolicy> BuildDisplayAdaptationPolicy(
     const DisplayAdaptationSettingsValues& values,
     DisplayAdaptationPolicyRevision revision,
-    const std::optional<QualifiedPhysicalDisplaySnapshot>& snapshot);
+    const QualifiedPhysicalDisplaySnapshot* snapshot);
+
+[[nodiscard]] inline std::optional<DisplayAdaptationPolicy> BuildDisplayAdaptationPolicy(
+    const DisplayAdaptationSettingsValues& values,
+    DisplayAdaptationPolicyRevision revision,
+    const std::optional<QualifiedPhysicalDisplaySnapshot>& snapshot)
+{
+  return BuildDisplayAdaptationPolicy(values, revision, snapshot ? &*snapshot : nullptr);
+}
 
 //! One millihertz accommodates integer-mHz native catalogue quantization while keeping
 //! 24/1 and 24000/1001 distinct.

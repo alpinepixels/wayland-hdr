@@ -5816,7 +5816,7 @@ bool CWinSystemWayland::MessagePump()
     // independent of whitelist projection onto a physical catalogue; actual mode
     // selection continues to build policy against the exact qualified snapshot.
     const auto playbackPolicy =
-        CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(std::nullopt);
+        CDisplaySettings::GetInstance().GetDisplayAdaptationPolicy(nullptr);
     m_kwinPhysicalDisplayAdaptation.PublishPlaybackPolicyRevision(
         playbackPolicy ? std::optional{playbackPolicy->revision} : std::nullopt);
 

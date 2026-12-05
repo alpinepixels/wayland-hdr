@@ -288,7 +288,7 @@ public:
     m_kwinPhysicalDisplayAdaptation.PublishPlaybackAuthorization(std::move(authorization));
   }
   [[nodiscard]] std::optional<bool> GetObservedOutputHdrEnabled() const override;
-  [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot>
+  [[nodiscard]] std::shared_ptr<const QualifiedPhysicalDisplaySnapshot>
   GetQualifiedPhysicalDisplaySnapshot() const override
   {
 #if defined(TARGET_LINUX) && defined(HAS_DBUS)

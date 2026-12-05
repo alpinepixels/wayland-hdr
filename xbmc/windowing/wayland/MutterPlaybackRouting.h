@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 
 namespace KODI::WINDOWING::WAYLAND::MUTTER
@@ -31,7 +32,7 @@ struct MutterPlaybackRouting
   bool permitted{};
   // Discovery and idle observation are owner-polled even before selection.
   bool observationPending{};
-  std::optional<QualifiedPhysicalDisplaySnapshot> snapshot;
+  std::shared_ptr<const QualifiedPhysicalDisplaySnapshot> snapshot;
   // Read-only colour witness of the associated monitor. Published by every exact
   // observation, including the read-only probe, before and without selection.
   std::optional<bool> observedOutputHdr;

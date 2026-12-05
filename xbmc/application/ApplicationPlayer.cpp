@@ -654,7 +654,7 @@ void CApplicationPlayer::ProgressPlaybackDisplayAdaptation()
       return;
     }
     const auto assessment = AssessPlaybackDisplayRestoration(
-        m_originalPhysicalBaseline, m_lastKodiVerifiedMode, snapshot,
+        m_originalPhysicalBaseline, m_lastKodiVerifiedMode, snapshot.get(),
         backend.physicalOutputAvailable, hasUnresolvedNativeWork(), restorationScope);
     m_restorationDisposition = assessment.disposition;
     if (assessment.disposition == PlaybackDisplayRestorationDisposition::ALREADY_AT_ORIGINAL_MODE)

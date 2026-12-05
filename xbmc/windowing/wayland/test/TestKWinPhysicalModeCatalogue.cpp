@@ -202,6 +202,47 @@ TEST(TestKWinPhysicalModeCatalogue, UnchangedObservationRetainsCompletedEvidence
   EXPECT_FALSE(publisher.Get());
 }
 
+TEST(TestKWinPhysicalDisplayAdaptation, ReadersPinImmutablePublicationWithoutCopying)
+{
+  SharedSnapshotFixture fixture;
+  CKWinPhysicalDisplayAdaptation adapter;
+  auto availability = MakeAvailability();
+  const auto publish = [&]()
+  {
+    return adapter.PublishObservedSnapshot(fixture.cataloguePublisher, fixture.resolver,
+                                           availability, 13);
+  };
+  ASSERT_TRUE(publish());
+  const auto first = adapter.Snapshot();
+  ASSERT_TRUE(first);
+  for (unsigned int i = 0; i < 100; ++i)
+  {
+    ASSERT_EQ(adapter.Snapshot(), first) << "PHYSICAL_DISPLAY_READ_MUST_PIN_PUBLICATION";
+    EXPECT_FALSE(publish());
+  }
+  availability.nativeTransactionOutstanding = true;
+  EXPECT_FALSE(publish());
+  EXPECT_EQ(adapter.Snapshot(), first);
+  EXPECT_TRUE(adapter.BackendStatus(true).transactionOutstanding);
+
+  fixture.device.hdrEnabled = true;
+  ++fixture.device.completedGeneration;
+  fixture.device.completedAt += std::chrono::milliseconds{1};
+  const auto& observed = fixture.resolver.Resolve(fixture.selection, {fixture.device});
+  ASSERT_EQ(fixture.cataloguePublisher.Update(observed), KWinPhysicalModeCatalogueUpdate::UNCHANGED);
+  ASSERT_TRUE(publish());
+  const auto second = adapter.Snapshot();
+  ASSERT_TRUE(second);
+  EXPECT_NE(first, second);
+  EXPECT_EQ(first->currentObservation->colour.hdrEnabled, std::optional<bool>{false});
+  EXPECT_EQ(second->currentObservation->colour.hdrEnabled, std::optional<bool>{true});
+  const auto& lost = fixture.resolver.Resolve(fixture.selection, {});
+  ASSERT_EQ(fixture.cataloguePublisher.Update(lost), KWinPhysicalModeCatalogueUpdate::INVALIDATED);
+  EXPECT_TRUE(publish());
+  EXPECT_FALSE(adapter.Snapshot());
+  EXPECT_EQ(second->currentObservation->colour.hdrEnabled, std::optional<bool>{true});
+}
+
 TEST(TestKWinPhysicalDisplayAdaptation, RetainsQualificationButRefreshesTransactionAvailability)
 {
   SharedSnapshotFixture fixture;

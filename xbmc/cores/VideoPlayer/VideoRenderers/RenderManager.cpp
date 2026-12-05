@@ -13908,7 +13908,7 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
                                    : PhysicalDisplayAdaptationBackendStatus{};
     const auto physical = backend.supported
                               ? winSystem->GetQualifiedPhysicalDisplaySnapshot()
-                              : std::nullopt;
+                              : nullptr;
     const auto scan = KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
     if (physical && CanQualifyProspectiveNativeColour(backend, *physical) && scan)
     {

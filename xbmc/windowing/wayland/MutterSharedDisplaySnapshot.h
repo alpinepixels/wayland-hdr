@@ -7,6 +7,8 @@
 #include "MutterDisplayConfigAssociation.h"
 #include "windowing/DisplayAdaptation.h"
 
+#include <memory>
+
 namespace KODI::WINDOWING::WAYLAND::MUTTER
 {
 // Owner-thread value projection. The caller must supply a correlated completed
@@ -17,7 +19,7 @@ class MutterSharedDisplaySnapshot
 public:
   using Time = std::chrono::steady_clock::time_point;
 
-  [[nodiscard]] const std::optional<QualifiedPhysicalDisplaySnapshot>& Current() const
+  [[nodiscard]] std::shared_ptr<const QualifiedPhysicalDisplaySnapshot> Current() const
   {
     return m_shared;
   }
@@ -157,7 +159,7 @@ public:
     m_surfaceGeneration = surfaceGeneration;
     m_catalogueModes = std::move(catalogueModes);
     m_native = state;
-    m_shared = std::move(shared);
+    m_shared = std::make_shared<const QualifiedPhysicalDisplaySnapshot>(std::move(shared));
     return true;
   }
 
@@ -248,7 +250,7 @@ private:
     return false;
   }
 
-  std::optional<QualifiedPhysicalDisplaySnapshot> m_shared;
+  std::shared_ptr<const QualifiedPhysicalDisplaySnapshot> m_shared;
   std::optional<Snapshot> m_native;
   std::optional<QualifiedMonitorAssociation> m_associated;
   std::vector<Mode> m_catalogueModes;

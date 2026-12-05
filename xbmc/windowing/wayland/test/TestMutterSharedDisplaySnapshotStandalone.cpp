@@ -42,7 +42,9 @@ int main()
   MutterSharedDisplaySnapshot publisher;
   CHECK(publisher.Publish(gate, owner, output, 10, baseline, now, true));
   CHECK(publisher.Current() && publisher.Native() == baseline);
-  const auto first = *publisher.Current();
+  const auto firstPublication = publisher.Current();
+  const auto first = *firstPublication;
+  CHECK(publisher.Current() == firstPublication);
   CHECK(first.HasQualifiedCurrentMode() && first.CanRequestMode());
   CHECK(first.inventory.modes.size() == 3);
   CHECK(first.inventory.modes[1].mode.refreshMilliHz == 23976);
@@ -86,7 +88,10 @@ int main()
   hdr.monitors[0].colorMode = 1;
   CHECK(publisher.Publish(gate, owner, output, 10, hdr, now + std::chrono::seconds{1}, true,
                           NativeColorMode::NATIVE_SDR));
-  const auto second = *publisher.Current();
+  const auto secondPublication = publisher.Current();
+  const auto second = *secondPublication;
+  CHECK(secondPublication != firstPublication);
+  CHECK(firstPublication->currentObservation == first.currentObservation);
   CHECK(second.inventory.catalogue == first.inventory.catalogue);
   CHECK(second.currentObservation->identity != first.currentObservation->identity);
   CHECK(second.currentObservation->colour.nativeMode->identity.value == "1");
@@ -121,7 +126,7 @@ int main()
   CHECK(!route.PollNeeded());
   CHECK(route.Publish(intent, now) == Route::Publication::UNSUPPORTED);
   route.selected = route.permitted = true;
-  route.snapshot = first;
+  route.snapshot = firstPublication;
   const auto revision = intent.policyRevision;
   route.Authorize({*intent.session, *intent.contentRevision, false, false,
                    intent.nativeColourRequirement});
@@ -192,7 +197,7 @@ int main()
   {
     Route denied;
     denied.selected = denied.permitted = true;
-    denied.snapshot = first;
+    denied.snapshot = firstPublication;
     CHECK(denied.Publish(intent, now) == Route::Publication::ACCEPTED);
     CHECK(denied.Prepare({"mutter-display-config", owner.uniqueBusOwner}, owner.busLifetime));
     const auto deniedAt = now + std::chrono::milliseconds{100};
@@ -212,7 +217,7 @@ int main()
   {
     Route denied;
     denied.selected = denied.permitted = true;
-    denied.snapshot = first;
+    denied.snapshot = firstPublication;
     CHECK(denied.Publish(intent, now) == Route::Publication::ACCEPTED);
     CHECK(denied.Prepare({"mutter-display-config", owner.uniqueBusOwner}, owner.busLifetime));
     denied.Submitted();
@@ -236,7 +241,7 @@ int main()
     request.target = original.inventory.modes[1];
     Route busy;
     busy.selected = busy.permitted = true;
-    busy.snapshot = original;
+    busy.snapshot = std::make_shared<const QualifiedPhysicalDisplaySnapshot>(original);
     busy.Authorize({*request.session, *request.contentRevision, false, false,
                     request.nativeColourRequirement});
     CHECK(CanQualifyProspectiveNativeColour(busy.Status(), original));
@@ -267,7 +272,7 @@ int main()
     // confused with a possible-send failure, or leave the next session blocked.
     Route terminal;
     terminal.selected = terminal.permitted = true;
-    terminal.snapshot = first;
+    terminal.snapshot = firstPublication;
     CHECK(terminal.Publish(intent, now) == Route::Publication::ACCEPTED);
     CHECK(terminal.Prepare({"mutter-display-config", owner.uniqueBusOwner}, owner.waylandLifetime));
     MutterDisplayConfigTransactionOwner native(owner);

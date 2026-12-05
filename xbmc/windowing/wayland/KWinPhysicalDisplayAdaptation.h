@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -632,7 +633,7 @@ public:
   {
     std::lock_guard lock{m_mutex};
     m_observationKey.reset();
-    m_snapshot = std::move(snapshot);
+    m_snapshot = std::make_shared<const QualifiedPhysicalDisplaySnapshot>(std::move(snapshot));
     m_currentModeQualified = m_snapshot && m_snapshot->HasQualifiedCurrentMode();
     m_availability = availability;
   }
@@ -642,7 +643,9 @@ public:
   {
     std::lock_guard lock{m_mutex};
     m_observationKey.reset();
-    m_snapshot = std::move(snapshot);
+    m_snapshot = snapshot ? std::make_shared<const QualifiedPhysicalDisplaySnapshot>(
+                                std::move(*snapshot))
+                          : nullptr;
     m_currentModeQualified = m_snapshot && m_snapshot->HasQualifiedCurrentMode();
     m_availability = availability;
   }
@@ -663,16 +666,20 @@ public:
     if (catalogue && observation.device && adapterLifetime != 0)
       key = ObservationKey{adapterLifetime, catalogue->catalogueGeneration,
                            observation.publicationGeneration, availability.capabilities};
-    const bool changed = key != m_observationKey || (!key && m_snapshot.has_value());
+    const bool changed = key != m_observationKey || (!key && static_cast<bool>(m_snapshot));
     if (changed)
     {
-      m_snapshot = key ? BuildKWinPhysicalDisplaySnapshot(*catalogue, observation,
-                                                          availability.capabilities, adapterLifetime)
-                       : std::nullopt;
+      auto snapshot = key ? BuildKWinPhysicalDisplaySnapshot(*catalogue, observation,
+                                                             availability.capabilities,
+                                                             adapterLifetime)
+                          : std::nullopt;
+      m_snapshot = snapshot ? std::make_shared<const QualifiedPhysicalDisplaySnapshot>(
+                                  std::move(*snapshot))
+                            : nullptr;
       m_currentModeQualified = m_snapshot && m_snapshot->HasQualifiedCurrentMode();
       m_observationKey = key;
     }
-    availability.physicalOutputAvailable = m_snapshot.has_value();
+    availability.physicalOutputAvailable = static_cast<bool>(m_snapshot);
     availability.currentModeExecutable = m_snapshot && m_currentModeQualified &&
         availability.capabilities.CanRequestAndVerifyModes() && !m_snapshot->inventory.modes.empty();
     m_availability = availability;
@@ -697,7 +704,7 @@ public:
             m_availability.internalColourRequestPermitted};
   }
 
-  [[nodiscard]] std::optional<QualifiedPhysicalDisplaySnapshot> Snapshot() const
+  [[nodiscard]] std::shared_ptr<const QualifiedPhysicalDisplaySnapshot> Snapshot() const
   {
     std::lock_guard lock{m_mutex};
     return m_snapshot;
@@ -1248,7 +1255,7 @@ private:
   };
   std::optional<ObservationKey> m_observationKey;
   bool m_currentModeQualified{};
-  std::optional<QualifiedPhysicalDisplaySnapshot> m_snapshot;
+  std::shared_ptr<const QualifiedPhysicalDisplaySnapshot> m_snapshot;
   KWinDisplayAdaptationAvailability m_availability;
   std::optional<KWinPendingPhysicalModeRequest> m_pending;
   std::optional<KWinPendingPhysicalModeRequest> m_preparingRequest;

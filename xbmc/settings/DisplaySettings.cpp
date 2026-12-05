@@ -123,7 +123,7 @@ KODI::WINDOWING::PhysicalDisplayModeSelectionDecision EmptySelectionDecision(
     KODI::WINDOWING::DisplayModeSelectionReason reason,
     const KODI::WINDOWING::PlaybackVideoContentEvidence& content,
     const std::optional<KODI::WINDOWING::DisplayAdaptationPolicy>& policy,
-    const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot)
+    const std::shared_ptr<const KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot)
 {
   KODI::WINDOWING::PhysicalDisplayModeSelectionDecision decision;
   if (reason == KODI::WINDOWING::DisplayModeSelectionReason::ADAPTATION_DISABLED)
@@ -524,12 +524,12 @@ std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> CDisplaySettings::
 {
   const auto* winSystem = CServiceBroker::GetWinSystem();
   return GetDisplayAdaptationPolicy(winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot()
-                                              : std::nullopt);
+                                              : nullptr);
 }
 
 std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> CDisplaySettings::
     GetDisplayAdaptationPolicy(
-        const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const
+        const std::shared_ptr<const KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const
 {
   const auto values = ReadDisplayAdaptationSettings();
   if (!values)
@@ -537,7 +537,7 @@ std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> CDisplaySettings::
   const auto revision = m_adaptationPolicyRevision.Observe(*values);
   if (!revision)
     return std::nullopt;
-  return KODI::WINDOWING::BuildDisplayAdaptationPolicy(*values, *revision, snapshot);
+  return KODI::WINDOWING::BuildDisplayAdaptationPolicy(*values, *revision, snapshot.get());
 }
 
 KODI::WINDOWING::PhysicalDisplayModeSelectionDecision CDisplaySettings::SelectPhysicalDisplayMode(
@@ -546,7 +546,7 @@ KODI::WINDOWING::PhysicalDisplayModeSelectionDecision CDisplaySettings::SelectPh
     std::chrono::steady_clock::duration maximumObservationAge) const
 {
   const auto* winSystem = CServiceBroker::GetWinSystem();
-  const auto snapshot = winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot() : std::nullopt;
+  const auto snapshot = winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot() : nullptr;
   const auto policy = GetDisplayAdaptationPolicy(snapshot);
   if (!policy)
     return EmptySelectionDecision(KODI::WINDOWING::DisplayModeSelectionReason::INVALID_POLICY,
@@ -841,7 +841,7 @@ void CDisplaySettings::SettingOptionsModesFiller(const std::shared_ptr<const CSe
                                                  std::string& current)
 {
   const auto* winSystem = CServiceBroker::GetWinSystem();
-  const auto physical = winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot() : std::nullopt;
+  const auto physical = winSystem ? winSystem->GetQualifiedPhysicalDisplaySnapshot() : nullptr;
   if (physical)
   {
     if (!physical->IsStructurallyValid() || !physical->capabilities.CanObserveModes() ||

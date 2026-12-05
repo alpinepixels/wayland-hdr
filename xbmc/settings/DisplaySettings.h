@@ -16,6 +16,7 @@
 #include "windowing/Resolution.h"
 
 #include <map>
+#include <memory>
 #include <set>
 #include <utility>
 #include <vector>
@@ -68,7 +69,7 @@ public:
   [[nodiscard]] std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> GetDisplayAdaptationPolicy()
       const;
   [[nodiscard]] std::optional<KODI::WINDOWING::DisplayAdaptationPolicy> GetDisplayAdaptationPolicy(
-      const std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const;
+      const std::shared_ptr<const KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>& snapshot) const;
 
   //! Production settings consumer for the shared pure selector. R69D-3 deliberately stops at
   //! this decision and does not publish a native mode intent.

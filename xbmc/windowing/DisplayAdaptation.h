@@ -2242,7 +2242,7 @@ struct PlaybackDisplayRestorationAssessment
 [[nodiscard]] inline PlaybackDisplayRestorationAssessment AssessPlaybackDisplayRestoration(
     const std::optional<PhysicalDisplayModeObservation>& original,
     const std::optional<KodiVerifiedPhysicalDisplayMode>& lastKodiVerifiedMode,
-    const std::optional<QualifiedPhysicalDisplaySnapshot>& snapshot,
+    const QualifiedPhysicalDisplaySnapshot* snapshot,
     bool physicalOutputAvailable,
     bool nativeTransactionOutstanding,
     PhysicalDisplayRestorationScope scope = PhysicalDisplayRestorationScope::MODE_ONLY)
@@ -2337,6 +2337,19 @@ struct PlaybackDisplayRestorationAssessment
   configuration.hdr = original->colour.hdrEnabled;
   configuration.wcg = original->colour.wcgEnabled;
   return {qualified.disposition, qualified.target, configuration};
+}
+
+[[nodiscard]] inline PlaybackDisplayRestorationAssessment AssessPlaybackDisplayRestoration(
+    const std::optional<PhysicalDisplayModeObservation>& original,
+    const std::optional<KodiVerifiedPhysicalDisplayMode>& lastKodiVerifiedMode,
+    const std::optional<QualifiedPhysicalDisplaySnapshot>& snapshot,
+    bool physicalOutputAvailable,
+    bool nativeTransactionOutstanding,
+    PhysicalDisplayRestorationScope scope = PhysicalDisplayRestorationScope::MODE_ONLY)
+{
+  return AssessPlaybackDisplayRestoration(original, lastKodiVerifiedMode,
+                                         snapshot ? &*snapshot : nullptr, physicalOutputAvailable,
+                                         nativeTransactionOutstanding, scope);
 }
 
 struct PlaybackDisplaySessionProgress

@@ -505,7 +505,7 @@ std::vector<LegacyPhysicalModeWhitelistOption> ProjectLegacyPhysicalModeWhitelis
 std::optional<DisplayAdaptationPolicy> BuildDisplayAdaptationPolicy(
     const DisplayAdaptationSettingsValues& values,
     DisplayAdaptationPolicyRevision revision,
-    const std::optional<QualifiedPhysicalDisplaySnapshot>& snapshot)
+    const QualifiedPhysicalDisplaySnapshot* snapshot)
 {
   if (!revision.IsValid())
     return std::nullopt;

@@ -292,10 +292,11 @@ public:
 
   //! Exact physical modes and observation for policy consumers. Legacy backends without a
   //! qualified native inventory return no snapshot and continue using their existing paths.
-  [[nodiscard]] virtual std::optional<KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>
+  // Readers pin an immutable publication; only the backend can replace its current witness.
+  [[nodiscard]] virtual std::shared_ptr<const KODI::WINDOWING::QualifiedPhysicalDisplaySnapshot>
   GetQualifiedPhysicalDisplaySnapshot() const
   {
-    return std::nullopt;
+    return nullptr;
   }
 
   //! Compositor-reported HDR state of the output Kodi is on (KWin output observation or
