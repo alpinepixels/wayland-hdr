@@ -146,10 +146,11 @@ public:
   }
 
   static void SeedOwnerFrameCallbackForTesting(CWinSystemWayland& system,
-                                               wayland::callback_t callback)
+                                               wayland::callback_t callback,
+                                               uint64_t generation = 47)
   {
     system.m_frameCallback = std::move(callback);
-    system.m_frameCallbackGeneration.store(47, std::memory_order_relaxed);
+    system.m_frameCallbackGeneration.store(generation, std::memory_order_relaxed);
     system.m_frameCallbackOutstandingSinceNs.store(1, std::memory_order_release);
     system.m_frameCallbackEvent.Reset();
   }
@@ -165,6 +166,15 @@ public:
   static bool ReconcileCompletedOwnerFrameCallbackForTesting(CWinSystemWayland& system)
   {
     return system.ReconcileCompletedOwnerFrameCallback();
+  }
+
+  static bool ReconcileSteadyStateOwnerFrameCallbackForTesting(
+      CWinSystemWaylandVulkan& system)
+  {
+    auto* const runtime = system.RuntimeBundle();
+    const auto targets = system.GetPresentationTargetAuthority().Snapshot();
+    return runtime && targets.active &&
+           system.ReconcileSteadyStateOwnerFrameCallback(*runtime, *targets.active);
   }
 
   static bool HasOwnerFrameCallbackForTesting(const CWinSystemWayland& system)
@@ -493,6 +503,22 @@ public:
                                              std::function<bool(uint64_t&)> gate)
   {
     system.m_prepareFrameCallbackForTesting = std::move(gate);
+  }
+
+  static void SetFrameCallbackIdentityArmForTesting(
+      CWinSystemWaylandVulkan& system, std::function<uint64_t()> arm)
+  {
+    system.m_armFrameCallbackIdentityForTesting = std::move(arm);
+  }
+
+  static bool HasSubmittedFrameCallbackFeedbackForTesting(
+      const CWinSystemWaylandVulkan& system, uint64_t callbackIdentity, uint64_t feedbackIdentity,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+  {
+    return system.m_submittedCallbackFeedback &&
+           system.m_submittedCallbackFeedback->callbackIdentity == callbackIdentity &&
+           system.m_submittedCallbackFeedback->feedbackIdentity == feedbackIdentity &&
+           system.m_submittedCallbackFeedback->ticket == ticket;
   }
 
   static bool HasCallbackIndependentFirstPresentationPermitForTesting(

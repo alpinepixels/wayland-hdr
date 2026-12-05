@@ -83,15 +83,22 @@ bool IsRoutineSelectionTailInput(const Head& head,
   using namespace KODI::VIDEO;
   const auto& a = head.sourceDisplayGeometry;
   const auto& b = input.sourceDisplayGeometry;
+  const bool sdr = head.sourceColorState.classification == VideoSourceClassification::SDR &&
+                   policy.desiredOutput.mode == VideoOutputMode::SDR &&
+                   policy.desiredOutput.encoding == OutputEncoding::SDR_BT709;
+  const bool hdr10 = head.sourceColorState.classification == VideoSourceClassification::HDR10 &&
+                     input.sourceColorState.classification == VideoSourceClassification::HDR10 &&
+                     head.colorPolicy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+                     head.colorPolicy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+                     policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+                     policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
   return input.identity.IsPresentationAdmissible() &&
          input.identity.epoch == head.identity.epoch &&
          input.identity.timelineGeneration == head.identity.timelineGeneration &&
          input.identity.sequence > head.identity.sequence &&
          std::isfinite(input.pts) && input.pts != DVD_NOPTS_VALUE &&
          std::isfinite(head.pts) && head.pts != DVD_NOPTS_VALUE && input.pts > head.pts &&
-         head.sourceColorState.classification == VideoSourceClassification::SDR &&
-         policy.desiredOutput.mode == VideoOutputMode::SDR &&
-         policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+         (sdr || hdr10) &&
          input.sourceScanState.scan == VideoSourceScanType::PROGRESSIVE &&
          input.executionScanState.scan == VideoSourceScanType::PROGRESSIVE &&
          HasSameSemanticSourceState(head.sourceColorState, input.sourceColorState) &&
@@ -7846,14 +7853,15 @@ CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
   const auto observed = m_earlyVideoSelection;
+  const char* blocker = nullptr;
   if (!observed || observed->presentedSource != presentedSource ||
-      !IsEarlyVideoSelectionWindowCurrentLocked(*observed))
+      !IsEarlyVideoSelectionWindowCurrentLocked(*observed, &blocker))
   {
     if (KODI::UTILS::CAUSAL::Enabled())
       KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
           "VULKAN-FRAME-DISPATCH OWNER_SELECTION_WITNESS_REJECT iteration={} stored={} "
           "sourceMatch={} generationMatch={} cadenceMatch={} currentMatch={} headMatch={} "
-          "past={} retiring={} submitting={} step={} clockSync={}",
+          "past={} retiring={} submitting={} step={} clockSync={} blocker={}",
           KODI::UTILS::CurrentFlightApplicationIteration(), observed.has_value(),
           observed && observed->presentedSource == presentedSource,
           observed && observed->observationGeneration == m_earlyVideoSelectionGeneration,
@@ -7863,7 +7871,7 @@ CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
           observed && !m_queued.empty() && observed->next == m_queued.front(),
           m_past.HasGeneration(), m_ownerRetirementHandles.size(),
           CountSlots(RenderSlotState::SUBMITTING), static_cast<int>(m_presentstep),
-          m_clockSync.m_enabled);
+          m_clockSync.m_enabled, blocker ? blocker : "missing_or_source");
     return std::nullopt;
   }
   if (KODI::UTILS::CAUSAL::Enabled() && CountSlots(RenderSlotState::SUBMITTING) != 0)
@@ -7986,10 +7994,19 @@ bool CRenderManager::HasIndependentSelectionReservationLocked(
       head->request != PresentationRequestType::NORMAL ||
       current->candidateFrameExecutionAuthorization || head->candidateFrameExecutionAuthorization ||
       !IsRoutineSelectionTailInput(*current, *head, head->colorPolicy) ||
-      ObserveOwnerSubmittedVideoStepLocked(*current->workTicket, head->workTicket, true,
-                                          observed.next, nullptr) !=
+      ObserveOwnerSubmittedVideoStepLocked(
+          *current->workTicket, head->workTicket,
+          current->sourceColorState.classification != VideoSourceClassification::HDR10,
+          observed.next, nullptr) !=
           OwnerSubmittedVideoStep::SELECTION_READY)
     return reject("reservation_frontier");
+  // The HDR10 exception certifies scheduler timing only. Both exact queued
+  // and current tickets remain independently owned, and no backend output or
+  // preparation permission is implied by this observation.
+  if (current->sourceColorState.classification == VideoSourceClassification::HDR10 &&
+      (current->fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE ||
+       head->fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE))
+    return reject("reservation_hdr10_field_contract");
 
   for (int index = 1; index < m_QueueSize; ++index)
   {

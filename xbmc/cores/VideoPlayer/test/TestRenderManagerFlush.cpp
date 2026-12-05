@@ -1150,7 +1150,8 @@ public:
   }
 
   static KODI::VIDEO::VideoPresentationWorkTicket AttachIssueTicket(
-      CRenderManager& manager, CRenderManager::PresentationFrame& frame, uint64_t ticketValue)
+      CRenderManager& manager, CRenderManager::PresentationFrame& frame, uint64_t ticketValue,
+      bool pq = false)
   {
     using namespace KODI::VIDEO;
     // The exact work ticket snapshots these policy generations in production. Keep the
@@ -1171,8 +1172,10 @@ public:
     ticket.executionContextGeneration = 1;
     ticket.presentationTargetGeneration = 1;
     const PresentationTargetOutputProjection projection{
-        OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
-        OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+        pq ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR,
+        pq ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709,
+        pq ? OutputColorTransfer::PQ : OutputColorTransfer::SDR,
+        OutputColorRange::FULL, pq ? OutputEncoding::PQ_BT2020 : OutputEncoding::SDR_BT709};
     const auto target = BuildPresentationTargetIdentity(
         KODI::WINDOWING::PresentationSurfaceIdentity{1},
         KODI::WINDOWING::PresentationDrawableGeneration{1}, projection,
@@ -19523,7 +19526,7 @@ TEST(TestRenderManagerSchedulerBoundary, ClockPolicyUsesObservedRefreshAcrossMod
   EXPECT_DOUBLE_EQ(Access::GetClockSyncState(manager).phaseErrors.Period(), 41708.333);
 }
 
-TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExactSubmittedFrontier)
+static void VerifyFeedbackSelectionReservation(bool pq)
 {
   CRecordingOutputCommandWinSystem winSystem;
   winSystem.selectionAnchored = true;
@@ -19548,10 +19551,21 @@ TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExac
   Access::ConfigurePool(manager, 4);
   const double now = clock.GetTimingSnapshot().mediaTime;
   using namespace KODI::VIDEO;
-  const auto qualifySdr = [](auto& frame) {
-    frame.sourceColorState.classification = VideoSourceClassification::SDR;
-    frame.colorPolicy.desiredOutput.mode = VideoOutputMode::SDR;
-    frame.colorPolicy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  const auto qualifyFrame = [pq](auto& frame) {
+    frame.sourceColorState.classification = pq ? VideoSourceClassification::HDR10
+                                              : VideoSourceClassification::SDR;
+    if (pq)
+    {
+      frame.sourceColorState.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                          AVCHROMA_LOC_LEFT};
+      frame.colorPolicy = Access::OutputPolicy(OutputEncoding::PQ_BT2020);
+    }
+    else
+    {
+      frame.colorPolicy.desiredOutput.mode = VideoOutputMode::SDR;
+      frame.colorPolicy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+    }
     frame.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
     frame.executionScanState = MakeVideoExecutionScanStateFromSource(frame.sourceScanState);
     frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
@@ -19560,12 +19574,12 @@ TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExac
         VideoScanDeinterlaceIntent::NONE, frame.identity, frame.pts);
   };
   auto current = Access::MakeFrame(1, 301, now - 10'000.0);
-  qualifySdr(current);
-  const auto ticket = Access::AttachIssueTicket(manager, current, 1);
+  qualifyFrame(current);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 1, pq);
   ASSERT_TRUE(ticket.IsValid());
   auto next = Access::MakeFrame(2, 302, now + 100'000'000.0);
-  qualifySdr(next);
-  ASSERT_TRUE(Access::AttachIssueTicket(manager, next, 2).IsValid());
+  qualifyFrame(next);
+  ASSERT_TRUE(Access::AttachIssueTicket(manager, next, 2, pq).IsValid());
   Access::SetCurrent(manager, current);
   Access::SetQueued(manager, next);
   static_cast<void>(Access::ObserveQueueReplenishment(manager, next.handle));
@@ -19649,7 +19663,8 @@ TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExac
   ASSERT_TRUE(manager.CancelPresentation(reservation));
   reservation = reserve(&incoming, &next.colorPolicy);
   ASSERT_TRUE(reservation.IsValid());
-  EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
+  ASSERT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation))
+      << "HDR10_EXACT_TAIL_RESERVATION_MUST_PRESERVE_SELECTION_WITNESS";
   EXPECT_TRUE(manager.ObserveEarlyVideoSelectionWindow(current.identity));
   EXPECT_TRUE(manager.CommitOwnerVideoSelectionWindow(*observation));
   EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&ticket));
@@ -19687,7 +19702,7 @@ TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExac
   submitting.pts = incoming.pts;
   Access::SetSubmitting(manager, submitting);
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
-  const auto incomingTicket = Access::AttachIssueTicket(manager, submitting, 3);
+  const auto incomingTicket = Access::AttachIssueTicket(manager, submitting, 3, pq);
   ASSERT_TRUE(incomingTicket.IsValid());
   Access::SetSubmitting(manager, submitting);
   EXPECT_TRUE(manager.IsEarlyVideoSelectionWindowCurrent(*observation));
@@ -19710,6 +19725,16 @@ TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExac
   ASSERT_TRUE(manager.CancelPresentation(reservation));
   EXPECT_FALSE(manager.ProgressOwnerReadyVideoSelection(&ticket));
   EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExactSubmittedFrontier)
+{
+  VerifyFeedbackSelectionReservation(false);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, Hdr10IndependentTailReservationPreservesSelectionWitness)
+{
+  VerifyFeedbackSelectionReservation(true);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, DeferredBackgroundResolutionDoesNotStrandSelection)

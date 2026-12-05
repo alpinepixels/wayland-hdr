@@ -191,6 +191,7 @@ public:
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
   [[nodiscard]] bool ProgressOwnerQueuedPreparationForFeedbackWait() override;
+  [[nodiscard]] uint64_t ProgressOwnerPqCallbackQueuedPreparation(uint64_t callbackIdentity) override;
   [[nodiscard]] uint64_t ObserveOwnerQueuedPreparationFeedback(uint64_t marker,
                                                                bool settled) override;
   [[nodiscard]] uint64_t ObserveOwnerVideoCallbackWait() override;
@@ -897,6 +898,7 @@ private:
       const std::optional<KODI::VIDEO::EarlyVideoSelectionWindow>& timing,
       KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
       KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure,
+      std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedQueued = std::nullopt,
       bool* freshSelectionEvaluated = nullptr);
   void ResetOwnerVideoSelectionDeadline() noexcept;
   [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
@@ -912,6 +914,8 @@ private:
     uint64_t callbackIdentity;
     uint64_t feedbackIdentity;
     KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    KODI::VIDEO::VideoPresentationPermit permit;
+    KODI::RENDERING::VULKAN::VulkanCompletionToken copyCompletion;
   };
   std::optional<SubmittedCallbackFeedback> m_submittedCallbackFeedback;
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeStagedPreparationObservation>
@@ -1073,6 +1077,7 @@ private:
   std::function<bool(uint64_t, uint64_t)> m_cancelPresentationFeedbackForTesting;
   std::function<bool(uint64_t)> m_cancelUncommittedPresentationFeedbackForTesting;
   std::function<void()> m_armFrameCallbackForTesting;
+  std::function<uint64_t()> m_armFrameCallbackIdentityForTesting;
   std::function<void()> m_cancelFrameCallbackForTesting;
   std::function<void()> m_commitMainSurfaceForTesting;
   std::function<KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus(

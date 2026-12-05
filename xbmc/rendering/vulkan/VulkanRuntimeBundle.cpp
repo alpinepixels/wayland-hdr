@@ -2837,7 +2837,7 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
     bool selectedProgressiveSdrDependencyQualified,
     bool selectedContinuationOnly) noexcept
 {
-  // This is fresh ordinary composition admission, never completion or native issue.
+  // Ordinary composition admission or the exact adopted PQ handoff, never native issue.
   // Candidate, detach, diagnostic and exceptional work retain their existing owners.
   if (!IsActive() || !m_nativeReady || !m_videoFrameExpected || m_videoGraphDetachPending ||
       m_unsubmittedPresentationRevoked ||
@@ -2852,13 +2852,41 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
       !m_native.gui->Frame().HasDefinedContent() ||
       !m_native.gui->Frame().ObserveCurrentContent() ||
       !m_outputTransform.IsValid() || !m_outputTransformGeneration || !m_realizationGeneration ||
-      m_frameCoordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       m_frameCoordinator->HasPendingVideoGraphAttachment() ||
       m_frameCoordinator->HasQueuedVideoGuiTransaction() ||
       m_frameCoordinator->HasPendingSdrOutputFlight())
     return false;
 
   const bool pq = m_pqOutputContract.has_value();
+  if (selectedContinuationOnly && pq)
+  {
+    // The selected source has already adopted its completed VIDEO_GUI target.
+    // Reuse the same positive certificate and coordinator consumer as the
+    // normal runtime pass. No fresh composition, producer poll, WSI acquire,
+    // feedback settlement or retirement is authorized by this handoff.
+    if (!requiredSource || !m_native.pqOutput || !m_native.pqPresentation ||
+        !m_native.pqOutput->HasExecutionCapacity() ||
+        m_native.pqOutput->Publication().Current() ||
+        m_native.pqPresentation->IsPending() || m_native.pqPresentation->HasPendingAcquire() ||
+        m_native.pqPresentation->ActivePermit() || m_native.pqPresentation->ReadyOutput() ||
+        m_native.pqPresentation->IsWaitingForPresentRelease())
+      return false;
+    auto input = MakeRuntimeFrameInput();
+    input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+    if (!input.videoFrame || input.videoFrame->fieldOperation ||
+        input.videoFrame->candidateAuthorization || input.videoFrame->candidateInputRetentionLease ||
+        !m_frameCoordinator->CanProgressAdoptedVideoPqOutput(input))
+      return false;
+    const auto status = m_frameCoordinator->Reconcile();
+    if (status == VulkanRuntimeFrameCoordinatorStatus::PENDING)
+      return m_frameCoordinator->ObservePendingPqOutputForTicket(ticket).has_value();
+    const auto& output = m_native.pqOutput->Publication().Current();
+    return status == VulkanRuntimeFrameCoordinatorStatus::COMPLETE && output &&
+           output->IsValid() && output->workTicket == std::optional{ticket} &&
+           output->videoSourceIdentity == std::optional{ticket.source};
+  }
+  if (m_frameCoordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+    return false;
   if (pq ? (!m_native.pqOutput || !m_native.pqOutput->HasExecutionCapacity() ||
             !m_native.pqPresentation || m_native.pqPresentation->IsPending() ||
             m_native.pqPresentation->HasPendingAcquire())

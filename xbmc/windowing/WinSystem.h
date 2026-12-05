@@ -123,6 +123,9 @@ struct OwnerPresentationWaitDeferrals
   // A completed future composition may coexist with the submitted presentation.
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedFeedbackPreparation{};
   uint64_t retainedFeedbackCompletion{};
+  // An exact accepted later producer may remain owned while retained composition
+  // feedback is serviced. It is carried without admission, selection or publication.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedFeedbackProducer{};
 };
 
 //! Concrete obligations that still require the compatibility collector. A failed
@@ -446,6 +449,13 @@ public:
   //! Progress one exact queued preparation while ordinary physical feedback is live.
   //! True certifies the existing output wait, not selection or presentation permission.
   [[nodiscard]] virtual bool ProgressOwnerQueuedPreparationForFeedbackWait() { return false; }
+
+  //! Settle one exact delivered PQ callback and admit an independent queued
+  //! preparation. Return only the accepted GPU marker; zero retains ordinary dispatch.
+  [[nodiscard]] virtual uint64_t ProgressOwnerPqCallbackQueuedPreparation(uint64_t)
+  {
+    return 0;
+  }
 
   //! Owner-local queued preparation completion probe. A live ordinary feedback
   //! identity is returned only for the exact accepted (or just settled) marker.

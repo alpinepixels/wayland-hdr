@@ -331,6 +331,9 @@ public:
     // VIDEO_ADMISSION has configuration, retirement and preparation consumers.
     // Only their oldest actually serviced generation may share the original wait.
     Generation admission{};
+    // Exact callback already settled on the owner. It is not a backend
+    // feedback certificate and cannot hide a second callback.
+    uint64_t servicedCallbackIdentity{};
 
     void ReconcileVideoAdmission(Generation configuration, Generation retirement,
                                  Generation preparation) noexcept
@@ -455,8 +458,9 @@ private:
     constexpr auto replenishment = ReasonBit(ApplicationWakeReason::VIDEO_QUEUE_REPLENISHMENT);
     constexpr auto callback = ReasonBit(ApplicationWakeReason::FRAME_CALLBACK);
     // A foreign or second callback and all independent work remain actionable.
-    const bool deferCallback = IsSingleNewFrameCallbackLocked(observed,
-                                                              deferredFrameCallbackIdentity);
+    const auto callbackIdentity = deferredFrameCallbackIdentity ? deferredFrameCallbackIdentity
+                                                                 : reconciled.servicedCallbackIdentity;
+    const bool deferCallback = IsSingleNewFrameCallbackLocked(observed, callbackIdentity);
     constexpr auto feedback = ReasonBit(ApplicationWakeReason::PRESENTATION_FEEDBACK);
     constexpr auto execution = ReasonBit(ApplicationWakeReason::GPU_COMPLETION);
     constexpr auto admission = ReasonBit(ApplicationWakeReason::VIDEO_ADMISSION);

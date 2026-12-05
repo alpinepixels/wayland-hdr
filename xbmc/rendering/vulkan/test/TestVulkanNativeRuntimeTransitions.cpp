@@ -3,6 +3,9 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <wayland-client.hpp>
 
 #ifdef HAS_WAYLAND_COLOR_MANAGEMENT
 namespace KODI::WINDOWING::WAYLAND
@@ -420,6 +423,7 @@ struct CompositionProgressScenario
   bool qualifyPqProducerSelectionDeadline{false};
   bool qualifyPqPreparationWithFeedback{false};
   bool qualifyPqNonHeadPreparationWithFeedback{false};
+  bool qualifyPqCallbackRetainedPreparation{false};
   bool qualifyPresentRenderLateTProgression{false};
   bool qualifyLateTDuringVideoReplacement{false};
   bool qualifyPrepublishedCurrentTBeforeLatePresent{false};
@@ -845,7 +849,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       scenario.compositionProgress.qualifyPqNonHeadPreparationWithFeedback;
   const auto qualifyPqPreparationWithFeedback =
       scenario.compositionProgress.qualifyPqPreparationWithFeedback ||
-      qualifyPqNonHeadPreparationWithFeedback;
+      qualifyPqNonHeadPreparationWithFeedback ||
+      scenario.compositionProgress.qualifyPqCallbackRetainedPreparation;
+  const auto qualifyPqCallbackRetainedPreparation =
+      scenario.compositionProgress.qualifyPqCallbackRetainedPreparation;
   const auto qualifyPqProducerSelectionDeadline =
       scenario.compositionProgress.qualifyPqProducerSelectionDeadline ||
       qualifyPqPreparationWithFeedback;
@@ -25129,6 +25136,32 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           }
 
           uint64_t pendingCadenceFeedbackId = 0;
+          std::shared_ptr<OrdinaryPresentationFeedbackFixture> cadenceFeedback;
+          int callbackSockets[2]{};
+          struct ServerSocketClose
+          {
+            int fd{-1};
+            ~ServerSocketClose()
+            {
+              if (fd >= 0)
+                close(fd);
+            }
+          } callbackServer;
+          std::unique_ptr<wayland::display_t> callbackDisplay;
+          uint64_t nextCallbackIdentity = 2046;
+          struct CallbackCleanup
+          {
+            CWinSystemWayland* system{};
+            ~CallbackCleanup()
+            {
+              if (system &&
+                  WaylandVulkanOutputRealizationTestAccess::
+                      HasOwnerFrameCallbackForTesting(*system))
+                WaylandVulkanOutputRealizationTestAccess::InvalidateFrameCallback(*system);
+            }
+          };
+          CallbackCleanup callbackCleanup{
+              qualifyPqCallbackRetainedPreparation ? &system : nullptr};
           if (qualifyPqProducerSelectionDeadline)
           {
             // This lifecycle scenario already owns the exact native surface snapshot used to
@@ -25140,8 +25173,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             // Model the protocol result for the exact ordinary feedback request associated with
             // A's native submission. The callback carries the active surface and host monotonic
             // clock, letting RenderManager derive its witness through the normal timing path.
-            auto cadenceFeedback =
-                std::make_shared<OrdinaryPresentationFeedbackFixture>(970000);
+            cadenceFeedback = std::make_shared<OrdinaryPresentationFeedbackFixture>(970000);
             const auto cadenceSurface = system.GetPresentationSurfaceIdentity();
             ASSERT_TRUE(cadenceSurface);
             ASSERT_EQ(*cadenceSurface, nativeSnapshot.surfaceIdentity);
@@ -25162,15 +25194,51 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 [cadenceFeedback](uint64_t id, uint64_t authority) {
                   return cadenceFeedback->Cancel(id, authority);
                 });
+            if (qualifyPqCallbackRetainedPreparation)
+            {
+              ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, callbackSockets), 0);
+              callbackServer.fd = callbackSockets[1];
+              callbackDisplay = std::make_unique<wayland::display_t>(callbackSockets[0]);
+              if (WaylandVulkanOutputRealizationTestAccess::
+                      HasOwnerFrameCallbackForTesting(system))
+              {
+                CompleteTimeline(state);
+                WaylandVulkanOutputRealizationTestAccess::
+                    PublishOwnerFrameCallbackCompletionForTesting(system, true);
+                ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                ReconcileSteadyStateOwnerFrameCallbackForTesting(system));
+              }
+              WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackIdentityArmForTesting(
+                  system, [&system, &callbackDisplay, &nextCallbackIdentity]() {
+                    if (WaylandVulkanOutputRealizationTestAccess::
+                            HasOwnerFrameCallbackForTesting(system))
+                      return uint64_t{0};
+                    const uint64_t identity = nextCallbackIdentity++;
+                    auto callback = callbackDisplay->sync();
+                    WaylandVulkanOutputRealizationTestAccess::SeedOwnerFrameCallbackForTesting(
+                        system, std::move(callback), identity);
+                    return identity;
+                  });
+              WaylandVulkanOutputRealizationTestAccess::SetFrameCallbackGateForTesting(
+                  system, [](uint64_t& generation) {
+                    generation = 2045;
+                    return true;
+                  });
+            }
             // Submit A through the ordinary native presentation path while no successor has
             // yet been admitted. This records A's exact submitted frontier without allowing
             // the render pass to consume B's pending producer state.
+            if (qualifyPqCallbackRetainedPreparation)
+              state.autoComplete = false;
+            const auto presentationsBeforeA = state.presents;
             ASSERT_TRUE(system.BeginRender());
             RenderFrame(renderManager, false);
             RenderFrame(renderManager, true);
             CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
             system.PresentRender(true, false);
             ASSERT_TRUE(system.EndRender());
+            if (qualifyPqCallbackRetainedPreparation)
+              ASSERT_GT(state.presents, presentationsBeforeA);
             const uint64_t cadenceFeedbackId = cadenceFeedback->LastRequested();
             ASSERT_NE(cadenceFeedbackId, 0U)
                 << "A's ordinary native submission must reserve its exact feedback identity";
@@ -25193,6 +25261,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    *cadenceSurface});
               EXPECT_TRUE(system.GetFrameSelectionTiming().anchored)
                   << "the exact fresh A feedback must establish the selection timing anchor";
+            }
+            if (qualifyPqCallbackRetainedPreparation)
+            {
+              const auto callbackIdentity = system.PendingFrameCallbackDiagnosticIdentity();
+              ASSERT_NE(callbackIdentity, 0U);
+              ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                              HasSubmittedFrameCallbackFeedbackForTesting(
+                                  system, callbackIdentity, pendingCadenceFeedbackId,
+                                  issue.ticket));
+              ASSERT_TRUE(mutablePqVideoCandidate->ObserveSubmittedNativePresentationCopyCompletion());
             }
           }
 
@@ -25351,6 +25429,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 << "the real B producer must issue its completion signal before selection";
             const uint64_t bProducerSignal = state.timelineSignals.back();
             ASSERT_NE(bProducerSignal, 0u);
+            if (qualifyPqCallbackRetainedPreparation)
+            {
+              EXPECT_FALSE(mutablePqVideoCandidate->ObserveSubmittedNativePresentationCopyCompletion())
+                  << "A's copy was already settled by its exact owner before B admission";
+              CompleteTimeline(state);
+              EXPECT_FALSE(mutablePqVideoCandidate->ObserveSubmittedNativePresentationCopyCompletion())
+                  << "settled A copy authority is retained by the exact callback join, not by the WSI executor";
+            }
             ASSERT_GE(state.completedValue, bProducerSignal)
                 << "exact B producer submission is complete while A remains current";
             EXPECT_EQ(queuedContent.lifecycle,
@@ -25400,7 +25486,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             {
               fullscreenVideoTestScope.emplace(system.GetGfxContext());
               CTestRenderManagerOwnerLoop registeredVideoPlayer(system, renderManager);
-              if (WaylandVulkanOutputRealizationTestAccess::HasOwnerFrameCallbackForTesting(system))
+              if (!qualifyPqCallbackRetainedPreparation &&
+                  WaylandVulkanOutputRealizationTestAccess::HasOwnerFrameCallbackForTesting(system))
               {
                 WaylandVulkanOutputRealizationTestAccess::PublishOwnerFrameCallbackCompletionForTesting(
                     system, true);
@@ -25466,8 +25553,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   system, extraFeedback, *surface));
 
               state.autoComplete = false;
-              ASSERT_TRUE(system.ProgressOwnerQueuedPreparationForFeedbackWait())
-                  << "EXACT_PQ_FEEDBACK_MUST_ADMIT_QUEUED_PREPARATION_WITHOUT_SELECTION";
+              if (qualifyPqCallbackRetainedPreparation)
+              {
+                EXPECT_FALSE(mutablePqVideoCandidate->ObserveSubmittedNativePresentationCopyCompletion());
+                ASSERT_TRUE(system.ProgressOwnerVideoPreparation());
+              }
+              else
+                ASSERT_TRUE(system.ProgressOwnerQueuedPreparationForFeedbackWait())
+                    << "EXACT_PQ_FEEDBACK_MUST_ADMIT_QUEUED_PREPARATION_WITHOUT_SELECTION";
               auto* const coordinator = mutablePqVideoCandidate->FrameCoordinator();
               ASSERT_TRUE(coordinator->HasQueuedVideoGuiTransaction());
               ASSERT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
@@ -25483,15 +25576,306 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                         transport.presentationPermit);
               EXPECT_EQ(system.ObserveOwnerQueuedPreparationFeedback(completion->timelineValue, false), 0U)
                   << "pending GPU work is not completion";
-              EXPECT_EQ(system.ObserveOwnerPresentationWaitDeferrals(0, true).feedbackIdentity, 0U)
-                  << "pending queued composition must not qualify independent feedback";
+              if (!qualifyPqCallbackRetainedPreparation)
+                EXPECT_EQ(system.ObserveOwnerPresentationWaitDeferrals(0, true).feedbackIdentity,
+                          0U)
+                    << "pending queued composition must not qualify independent feedback";
               CompleteTimeline(state);
-              ASSERT_EQ(system.ObserveOwnerQueuedPreparationFeedback(completion->timelineValue, false),
-                        pendingCadenceFeedbackId);
+              if (!qualifyPqCallbackRetainedPreparation)
+                ASSERT_EQ(system.ObserveOwnerQueuedPreparationFeedback(
+                              completion->timelineValue, false), pendingCadenceFeedbackId);
               static_cast<void>(coordinator->ProgressQueuedVideoGuiPreparation(renderManager));
-              EXPECT_EQ(system.ObserveOwnerQueuedPreparationFeedback(completion->timelineValue, true),
-                        pendingCadenceFeedbackId);
+              if (qualifyPqCallbackRetainedPreparation)
+              {
+                EXPECT_FALSE(mutablePqVideoCandidate->ObserveSubmittedNativePresentationCopyCompletion());
+              }
+              if (!qualifyPqCallbackRetainedPreparation)
+                EXPECT_EQ(system.ObserveOwnerQueuedPreparationFeedback(
+                              completion->timelineValue, true), pendingCadenceFeedbackId);
               EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source);
+              if (qualifyPqCallbackRetainedPreparation)
+              {
+                ASSERT_TRUE(coordinator->PreparedVideoGuiOutput());
+                ASSERT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
+                const auto& retainedOutput = *coordinator->PreparedVideoGuiOutput();
+                ASSERT_EQ(retainedOutput.producerCompletion.timelineValue,
+                          completion->timelineValue);
+                ASSERT_TRUE(retainedOutput.IsValid());
+
+                const uint64_t callbackIdentity =
+                    system.PendingFrameCallbackDiagnosticIdentity();
+                ASSERT_NE(callbackIdentity, 0U);
+                ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                HasSubmittedFrameCallbackFeedbackForTesting(
+                                    system, callbackIdentity, pendingCadenceFeedbackId,
+                                    issue.ticket));
+                CompleteTimeline(state);
+
+                // Admit N+2 through the real renderer while N+1's completed VIDEO_GUI
+                // output remains coordinator-owned. This reproduces the flight's busy
+                // producer group without manufacturing scheduler or producer flags.
+                VideoPicture frameC;
+                frameC.CopyRef(frameB);
+                ++frameC.identity.sequence;
+                frameC.sourcePacketSequence = frameC.identity.sequence;
+                frameC.sourceContributorIdentity = {frameC.identity.sequence,
+                                                    frameC.identity.timelineGeneration};
+                frameC.pts += frameDuration;
+                const auto policyC = renderManager.ResolveColorPolicy(frameC);
+                ASSERT_EQ(policyC.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+                const auto reservationC = renderManager.ReservePresentation(frameC.identity);
+                ASSERT_TRUE(reservationC);
+                CTestVulkanNativeTransportAccess::ConfigureFrameSchedulerForTest(
+                    renderManager, frameC, 24.0F);
+                const auto acceptedC = renderManager.AddVideoPicture(
+                    frameC, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+                    CRenderManager::PresentationRequestType::NORMAL, *reservationC, policyC);
+                ASSERT_EQ(acceptedC.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+                const auto queuedC = CTestVulkanNativeTransportAccess::InspectQueuedPresentation(
+                    renderManager, reservationC->handle);
+                ASSERT_TRUE(queuedC);
+                ASSERT_TRUE(queuedC->workTicket);
+                ASSERT_EQ(queuedC->workTicket->source, frameC.identity);
+                ASSERT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
+                          std::optional{issue.ticket});
+                CompleteTimeline(state);
+                const auto producerBeforeCallback = videoGraph->ObserveProducerState();
+                ASSERT_EQ(producerBeforeCallback.status,
+                          VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED);
+                ASSERT_TRUE(producerBeforeCallback.facts);
+                ASSERT_EQ(producerBeforeCallback.facts->pendingWorkTicket, queuedC->workTicket);
+                ASSERT_TRUE(producerBeforeCallback.facts->HasAcceptedSelectionTimingSubmission());
+                ASSERT_TRUE(producerBeforeCallback.facts->HasAcceptedQueuedSelectionInput(
+                    queuedB->workTicket->handle));
+                EXPECT_FALSE(producerBeforeCallback.facts->pendingBobOperation);
+                EXPECT_FALSE(producerBeforeCallback.facts->preparedRead);
+                EXPECT_FALSE(producerBeforeCallback.facts->outstandingReadOwnership);
+                EXPECT_FALSE(producerBeforeCallback.facts->outstandingPreparationResource);
+                ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                HasOwnerFrameCallbackForTesting(system));
+                ASSERT_EQ(system.PendingFrameCallbackDiagnosticIdentity(), callbackIdentity);
+                ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                HasSubmittedFrameCallbackFeedbackForTesting(
+                                    system, callbackIdentity, pendingCadenceFeedbackId,
+                                    issue.ticket));
+                WaylandVulkanOutputRealizationTestAccess::
+                    PublishOwnerFrameCallbackCompletionForTesting(system, true);
+
+                // This is the intended red assertion against the current blanket
+                // retained-composition refusal. The callback bridge must reuse N+1's
+                // exact completed marker while leaving accepted producer N+2 untouched.
+                const uint64_t retainedMarker =
+                    system.ProgressOwnerPqCallbackQueuedPreparation(callbackIdentity);
+                ASSERT_NE(retainedMarker, 0U)
+                    << "completed N+1 must be reusable for callback/feedback continuation";
+                EXPECT_EQ(retainedMarker, completion->timelineValue);
+                EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                                 HasOwnerFrameCallbackForTesting(system));
+                EXPECT_EQ(system.ObserveOwnerQueuedPreparationFeedback(retainedMarker, true),
+                          pendingCadenceFeedbackId);
+                ASSERT_EQ(mutablePqVideoCandidate->FrameCoordinator()->QueuedVideoGuiWorkTicket(),
+                          queuedB->workTicket);
+                ASSERT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket);
+
+                const auto callbackDeferrals =
+                    system.ObserveOwnerPresentationWaitDeferrals(0, true);
+                ASSERT_EQ(callbackDeferrals.feedbackIdentity, pendingCadenceFeedbackId);
+                ASSERT_EQ(callbackDeferrals.independentFeedbackTicket,
+                          std::optional{issue.ticket});
+                ASSERT_EQ(callbackDeferrals.retainedFeedbackPreparation,
+                          queuedB->workTicket);
+                ASSERT_EQ(callbackDeferrals.retainedFeedbackCompletion, retainedMarker);
+                ASSERT_EQ(callbackDeferrals.retainedFeedbackProducer, queuedC->workTicket);
+                ASSERT_FALSE(callbackDeferrals.queueTail);
+                ASSERT_EQ(callbackDeferrals.frameCallbackIdentity, 0U);
+
+                // Exercise the production wait projection BEFORE delivering A's
+                // physical feedback, while C still owns its accepted producer.
+                // A qualified backend receipt alone must not conceal this gap.
+                const auto retainedFeedbackWait = system.ObserveOwnerVideoWait();
+                ASSERT_EQ(retainedFeedbackWait.retry, OwnerVideoRetry::FEEDBACK)
+                    << "RETAINED_PQ_PRODUCER_MUST_WAIT_FOR_EXACT_FEEDBACK";
+                EXPECT_EQ(retainedFeedbackWait.compatibilityWork, OwnerCompatibilityWork::NONE);
+                EXPECT_FALSE(retainedFeedbackWait.producerIdle);
+                EXPECT_FALSE(retainedFeedbackWait.deadlines.videoSelection);
+                EXPECT_FALSE(retainedFeedbackWait.deadlines.presentationRelease);
+                EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
+                          std::optional{issue.ticket});
+                EXPECT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
+                ASSERT_TRUE(videoGraph->ObserveProducerState().facts);
+                EXPECT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket);
+
+                timespec callbackFeedbackStamp{};
+                ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &callbackFeedbackStamp), 0);
+                ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                CompleteOwnerFeedbackForTesting(
+                                    system, pendingCadenceFeedbackId, *surface));
+                WaylandVulkanOutputRealizationTestAccess::DeliverNativePresentationFeedback(
+                    system, {pendingCadenceFeedbackId, 0,
+                             CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED,
+                             callbackFeedbackStamp, 16'683'350, 1, 0, CLOCK_MONOTONIC, true, 0, 0,
+                             *surface});
+                ASSERT_TRUE(system.CanSettleOwnerPresentationWaitFeedback(callbackDeferrals));
+                static_cast<void>(system.ProgressOwnerPresentationFeedback());
+                ASSERT_TRUE(system.ReconcileOwnerPresentationWaitAfterFeedback(callbackDeferrals));
+                EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
+                          std::optional{issue.ticket});
+                EXPECT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
+                EXPECT_EQ(coordinator->PreparedVideoGuiOutput()->producerCompletion.timelineValue,
+                          retainedMarker);
+                const auto producerAfterFeedback = videoGraph->ObserveProducerState();
+                ASSERT_TRUE(producerAfterFeedback.facts);
+                EXPECT_EQ(producerAfterFeedback.facts->pendingWorkTicket, queuedC->workTicket);
+                EXPECT_TRUE(producerAfterFeedback.facts->HasAcceptedQueuedSelectionInput(
+                    queuedB->workTicket->handle));
+
+                // Do not commit a deadline before exercising the post-feedback
+                // stale-target boundary below. All three owners remain independent.
+                EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
+                          std::optional{issue.ticket});
+                EXPECT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
+                EXPECT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket);
+
+                // Continue through the real cadence deadline after the callback has
+                // consumed A's independent presentation obligation. The queued B handle
+                // is the scheduler head while C remains the accepted producer transaction.
+                ASSERT_TRUE(system.GetFrameSelectionTiming().anchored)
+                    << "the settled exact native feedback must anchor cadence before deadline admission";
+                playerFrameMove();
+                const auto currentBeforeCallbackSelection = renderManager.GetVideoPresentationInfo();
+                ASSERT_TRUE(currentBeforeCallbackSelection.IsCurrent());
+                ASSERT_EQ(currentBeforeCallbackSelection.workTicket, std::optional{issue.ticket});
+                const auto callbackSelectionTiming =
+                    renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
+                ASSERT_TRUE(callbackSelectionTiming);
+                ASSERT_EQ(callbackSelectionTiming->next, queuedB->workTicket->handle);
+                ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
+                const auto originalGeneration = callbackSelectionTiming->observationGeneration;
+                // Inject the same target mismatch as the physical flight, leaving
+                // the scheduler frontier, retained B and accepted C untouched.
+                WaylandVulkanOutputRealizationTestAccess::InvalidateSelectionVblankTargetForTesting(
+                    system);
+                static_cast<void>(system.ObserveOwnerVideoWait());
+                ASSERT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
+                const auto unchanged = renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
+                ASSERT_TRUE(unchanged);
+                EXPECT_EQ(unchanged->observationGeneration, originalGeneration);
+                EXPECT_EQ(unchanged->next, queuedB->workTicket->handle);
+
+                bool callbackSelectionEvaluated = false;
+                static_cast<void>(system.ObserveOwnerVideoWait(&callbackSelectionEvaluated));
+                ASSERT_TRUE(callbackSelectionEvaluated)
+                    << "RETAINED_PQ_PENDING_PRODUCER_MUST_REFRESH_STALE_SELECTION";
+                const auto refreshed = renderManager.ObserveEarlyVideoSelectionWindow(issue.source);
+                ASSERT_TRUE(refreshed);
+                EXPECT_NE(refreshed->observationGeneration, originalGeneration);
+                EXPECT_EQ(refreshed->next, queuedB->workTicket->handle);
+                EXPECT_FALSE(system.GetOwnerPresentationDeadlines().videoSelection);
+                EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
+                          std::optional{issue.ticket});
+                EXPECT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
+                ASSERT_TRUE(coordinator->PreparedVideoGuiOutput());
+                EXPECT_EQ(coordinator->PreparedVideoGuiOutput()->producerCompletion.timelineValue,
+                          retainedMarker);
+                ASSERT_TRUE(videoGraph->ObserveProducerState().facts);
+                EXPECT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket);
+
+                // Match the application continuation: ordinary preparation and
+                // renderer retirement, then read-only observation without a
+                // second evaluation allowance.
+                static_cast<void>(system.ProgressOwnerVideoPreparation());
+                renderManager.ProgressOwnerRendererRetirement();
+                const auto callbackSelectionObservation = system.ObserveOwnerVideoWait();
+                const auto callbackSelectionDeadlines = system.GetOwnerPresentationDeadlines();
+                EXPECT_EQ(callbackSelectionObservation.compatibilityWork,
+                          OwnerCompatibilityWork::NONE);
+                EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
+                          std::optional{issue.ticket});
+                EXPECT_EQ(coordinator->QueuedVideoGuiWorkTicket(), queuedB->workTicket);
+                ASSERT_TRUE(videoGraph->ObserveProducerState().facts);
+                EXPECT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket);
+                ASSERT_TRUE(callbackSelectionDeadlines.videoSelection)
+                    << "the exact B scheduler head must retain its qualified PQ selection deadline";
+                EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                                 OwnerSelectionPendingProducerHeadForTesting(system))
+                    << "B is already the exact retained preparation candidate; the later C producer "
+                       "remains independently owned while B is selected";
+                state.autoComplete = true;
+                deterministicClockFrameIndex = 5;
+                deterministicPlaybackTime.SetAtFrame(
+                    deterministicClockFrameIndex, static_cast<int64_t>(clock.GetFrequency()));
+                ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
+                                ProgressOwnerVideoSelectionAtForTesting(
+                                    system, *callbackSelectionDeadlines.videoSelection));
+                playerFrameMove();
+                const auto selectedB = renderManager.GetVideoPresentationInfo();
+                ASSERT_TRUE(selectedB.IsCurrent());
+                ASSERT_EQ(selectedB.identity, frameB.identity);
+                ASSERT_EQ(selectedB.workTicket, queuedB->workTicket);
+                EXPECT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket)
+                    << "selection of B must not replace the separately accepted C producer";
+                renderManager.ProgressOwnerRendererRetirement();
+                static_cast<void>(system.ProgressOwnerExecutionCompletion());
+                static_cast<void>(system.ProgressOwnerSelectedVideoPublication());
+                static_cast<void>(system.ProgressOwnerPresentationFlip());
+                ASSERT_TRUE(mutablePqVideoCandidate->HasPresentedVideoFrameExact(
+                    selectedB.identity, *selectedB.workTicket));
+                ASSERT_EQ(coordinator->State(),
+                          VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE);
+                ASSERT_TRUE(videoGraph->ObserveProducerState().facts);
+                ASSERT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket);
+                // Hold execution completion independently. The adopted B target
+                // must be offered to the existing PQ coordinator before any
+                // compatibility render. The accepted C producer must stay owned.
+                state.autoComplete = false;
+                ASSERT_TRUE(system.ProgressOwnerVideoComposition(true))
+                    << "RETAINED_PQ_SELECTED_COMPOSITION_MUST_ENTER_OUTPUT_CONSUMER";
+                ASSERT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+                const auto selectedOutput =
+                    coordinator->ObservePendingPqOutputForTicket(*selectedB.workTicket);
+                ASSERT_TRUE(selectedOutput);
+                EXPECT_NE(selectedOutput->timelineValue, retainedMarker);
+                EXPECT_FALSE(coordinator->ObservePendingPqOutputForTicket(*queuedC->workTicket));
+                EXPECT_EQ(renderManager.GetVideoPresentationInfo().workTicket,
+                          selectedB.workTicket);
+                ASSERT_TRUE(videoGraph->ObserveProducerState().facts);
+                EXPECT_EQ(videoGraph->ObserveProducerState().facts->pendingWorkTicket,
+                          queuedC->workTicket);
+                EXPECT_FALSE(system.ProgressOwnerVideoComposition(true))
+                    << "the accepted PQ consumer must not be submitted a second time";
+                state.autoComplete = true;
+                CompleteTimeline(state);
+                ASSERT_TRUE(system.BeginRender());
+                RenderFrame(renderManager, false);
+                RenderFrame(renderManager, true);
+                CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                system.PresentRender(true, false);
+                ASSERT_TRUE(system.EndRender());
+                CompleteTimeline(state);
+                ASSERT_EQ(mutablePqVideoCandidate->FrameCoordinator()->Reconcile(),
+                          VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+                    << "B's selected composition must settle under its exact completion authority";
+                static_cast<void>(system.ProgressOwnerSelectedVideoPublication());
+                const auto* const selectedBPublication =
+                    KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::
+                        Producer(*videoGraph)
+                            .Publication()
+                            .FindExact(frameB.identity);
+                ASSERT_NE(selectedBPublication, nullptr)
+                    << "the exact selected B source must advance through ordinary publication";
+                EXPECT_EQ(selectedBPublication->source, frameB.identity);
+                EXPECT_EQ(selectedBPublication->workTicket, selectedB.workTicket);
+                EXPECT_TRUE(selectedBPublication->IsStructurallyValid());
+                EXPECT_FALSE(videoGraph->HasPendingSubmission());
+                return;
+              }
               if (precedingQueuedHandle)
               {
                 RenderFrameHandle observedHead;
@@ -32609,6 +32993,24 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
           .qualifyFutureTBeforeCurrentSelection = true,
           .qualifyProductionQueuedPreparationBridge = true,
           .qualifyPqNonHeadPreparationWithFeedback = true,
+      },
+  });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       PqCallbackReusesRetainedPreparationAndPreservesAcceptedProducer)
+{
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {.qualifyNativeVideoAdmission = true},
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
+      },
+      .compositionProgress = {
+          .qualifyFutureTBeforeCurrentSelection = true,
+          .qualifyProductionQueuedPreparationBridge = true,
+          .qualifyPqCallbackRetainedPreparation = true,
       },
   });
 }

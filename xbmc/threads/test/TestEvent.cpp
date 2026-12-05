@@ -1326,6 +1326,54 @@ TEST(TestApplicationWakeSignal, ChainedFeedbackRejectsIndependentWork)
   }
 }
 
+TEST(TestApplicationWakeSignal, ServicedCallbackCarriesPreparationAndFeedbackAuthority)
+{
+  using Reason = ApplicationWakeReason;
+  CApplicationWakeSignal signal;
+  const auto pass = signal.Snapshot();
+  signal.Notify(Reason::FRAME_CALLBACK, 61);
+  ASSERT_TRUE(signal.CanContinueNativeMediaWaitAfterCallback(pass, false, {}, 61));
+  CApplicationWakeSignal::NativeMediaWaitHints hints{};
+  hints.servicedCallbackIdentity = 61;
+  signal.Notify(Reason::GPU_COMPLETION, 71);
+  const auto execution = signal.ObserveNativeMediaExecutionContinuation(
+      pass, signal.Snapshot(), false, hints);
+  ASSERT_TRUE(execution) << "SERVICED_CALLBACK_MUST_CARRY_EXACT_PREPARATION_WAKE";
+  uint64_t cursor{};
+  ASSERT_TRUE(signal.DispatchExactReasonSince(Reason::GPU_COMPLETION, cursor, [] {}));
+  hints.execution = cursor;
+  signal.Notify(Reason::PRESENTATION_FEEDBACK, 91);
+  const auto feedback = signal.ObserveNativeMediaFeedbackContinuation(
+      pass, signal.Snapshot(), false, hints, 0, 91);
+  ASSERT_TRUE(feedback);
+  hints.feedback = *feedback;
+  const auto deadline = std::chrono::steady_clock::now();
+  EXPECT_FALSE(signal.WaitForNativeMediaUntil(pass, deadline, false, hints).notified);
+  signal.Notify(Reason::FRAME_CALLBACK, 62);
+  EXPECT_TRUE(signal.WaitForNativeMediaUntil(pass, deadline, false, hints).notified);
+}
+
+TEST(TestApplicationWakeSignal, ServicedCallbackCannotHideIndependentWork)
+{
+  using Reason = ApplicationWakeReason;
+  for (const auto reason : {Reason::FRAME_CALLBACK, Reason::CALLBACK_INVALIDATED,
+                            Reason::VIDEO_ADMISSION, Reason::VIDEO_QUEUE_REPLENISHMENT,
+                            Reason::PLAYER_CACHE_LEVEL, Reason::APP_INPUT,
+                            Reason::OUTPUT_ENVIRONMENT, Reason::PRESENTATION_FEEDBACK})
+  {
+    CApplicationWakeSignal signal;
+    const auto pass = signal.Snapshot();
+    signal.Notify(Reason::FRAME_CALLBACK, 61);
+    ASSERT_TRUE(signal.CanContinueNativeMediaWaitAfterCallback(pass, false, {}, 61));
+    CApplicationWakeSignal::NativeMediaWaitHints hints{};
+    hints.servicedCallbackIdentity = 61;
+    signal.Notify(Reason::GPU_COMPLETION, 71);
+    ASSERT_TRUE(signal.ObserveNativeMediaExecutionContinuation(pass, signal.Snapshot(), false, hints));
+    signal.Notify(reason, 62);
+    EXPECT_FALSE(signal.ObserveNativeMediaExecutionContinuation(pass, signal.Snapshot(), false, hints));
+  }
+}
+
 TEST(TestApplicationWakeSignal, ExactExecutionContinuationPreservesOtherWakeAuthorities)
 {
   using Reason = ApplicationWakeReason;
