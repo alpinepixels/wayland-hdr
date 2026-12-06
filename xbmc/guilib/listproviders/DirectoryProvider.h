@@ -89,8 +89,7 @@ private:
   enum class UpdateState
   {
     OK,
-    INVALIDATED,
-    DONE
+    INVALIDATED
   };
 
   class CRequestCallback;
@@ -100,6 +99,17 @@ private:
                               unsigned int jobID,
                               bool success,
                               CJob* job);
+  // A worker may complete between Update() and Fetch(). Only the owner
+  // adopts completed rows; Fetch always reads the adopted collection.
+  struct CompletedResult
+  {
+    std::vector<CGUIStaticItemPtr> items;
+    std::string target;
+  };
+  void StageCompletedResultLocked(const std::vector<CGUIStaticItemPtr>& items,
+                                  const std::string& target,
+                                  bool shared);
+  std::optional<CompletedResult> m_completedResult;
   using RefreshClock = std::chrono::steady_clock;
   static std::chrono::milliseconds RefreshDelay(RefreshClock::time_point lastStart,
                                                 RefreshClock::time_point now);

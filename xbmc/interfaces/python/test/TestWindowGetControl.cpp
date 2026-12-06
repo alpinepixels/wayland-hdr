@@ -1630,8 +1630,25 @@ public:
     std::unique_lock lock(*provider.m_section);
     provider.m_currentSort.sortBy = SortBy::NONE;
     provider.m_itemTypes = {InfoTagType::VIDEO};
-    provider.m_updateState = completed ? CDirectoryProvider::UpdateState::DONE
-                                       : CDirectoryProvider::UpdateState::OK;
+    provider.m_updateState = CDirectoryProvider::UpdateState::OK;
+    provider.m_completedResult.reset();
+    if (completed)
+      provider.m_completedResult.emplace();
+  }
+  static void StageResult(CDirectoryProvider& provider,
+                          const std::vector<CGUIStaticItemPtr>& rows,
+                          const std::string& target,
+                          bool shared)
+  {
+    std::unique_lock lock(*provider.m_section);
+    // Empty XML input: do not change the configured sort during Update().
+    provider.m_currentSort.sortBy = SortBy::NONE;
+    provider.m_currentSort.sortOrder = SortOrder::ASCENDING;
+    provider.StageCompletedResultLocked(rows, target, shared);
+  }
+  static std::string Target(const CDirectoryProvider& provider, const CFileItem& item)
+  {
+    return provider.GetTarget(item);
   }
   static std::shared_ptr<IJobCallback> AdmitRequest(CDirectoryProvider& provider, unsigned int id)
   {
@@ -1825,7 +1842,7 @@ TEST_F(TestWindowGetControl, DirectoryInvalidationPublishesEffectiveWorkerWake)
   EXPECT_TRUE(provider.OnEventPublished(Topic::PLAYER));
   EXPECT_EQ(generation(), before + 1);
 
-  // A new invalidation must also supersede DONE and publish even when the
+  // A new invalidation must also publish with a completed result pending, even when the
   // observable pending boolean was already true.
   CContainerUpdatingTestAccess::ConfigureEventState(provider, true);
   EXPECT_TRUE(provider.IsUpdating());
@@ -1833,6 +1850,59 @@ TEST_F(TestWindowGetControl, DirectoryInvalidationPublishesEffectiveWorkerWake)
   EXPECT_EQ(generation(), before + 2);
   EXPECT_TRUE(provider.OnEventPublished(Topic::UNSPECIFIED));
   EXPECT_EQ(generation(), before + 2);
+}
+
+TEST_F(TestWindowGetControl, DirectoryCompletedRowsRequireOwnerAdoption)
+{
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  CFileItem firstItem;
+  firstItem.SetLabel("first");
+  auto first = std::make_shared<CGUIStaticItem>(firstItem);
+  CFileItem secondItem;
+  secondItem.SetLabel("second");
+  auto second = std::make_shared<CGUIStaticItem>(secondItem);
+  std::vector<std::shared_ptr<CGUIListItem>> rows;
+
+  CContainerUpdatingTestAccess::StageResult(provider, {first}, "first-target", false);
+  EXPECT_TRUE(provider.IsUpdating());
+  provider.Fetch(rows);
+  EXPECT_TRUE(rows.empty());
+  ASSERT_TRUE(provider.Update(false));
+  EXPECT_FALSE(provider.IsUpdating());
+
+  // Model a new worker result arriving between the owner's Update and Fetch.
+  std::thread worker([&]()
+  {
+    CContainerUpdatingTestAccess::StageResult(provider, {second}, "second-target", true);
+  });
+  worker.join();
+  provider.Fetch(rows);
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.front(), first);
+  EXPECT_EQ(CContainerUpdatingTestAccess::Target(provider, *first), "first-target");
+  EXPECT_TRUE(provider.IsUpdating());
+
+  ASSERT_TRUE(provider.Update(false));
+  provider.Fetch(rows);
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_NE(rows.front().get(), second.get());
+  EXPECT_EQ(rows.front()->GetLabel(), "second");
+  EXPECT_EQ(CContainerUpdatingTestAccess::Target(provider, *second), "second-target");
+  EXPECT_FALSE(provider.Update(false));
+
+  // An empty successful result is still a result and must replace the list.
+  CContainerUpdatingTestAccess::StageResult(provider, {}, "empty-target", false);
+  ASSERT_TRUE(provider.Update(false));
+  provider.Fetch(rows);
+  EXPECT_TRUE(rows.empty());
+  EXPECT_FALSE(provider.IsUpdating());
+
+  CContainerUpdatingTestAccess::StageResult(provider, {first}, "retired", false);
+  provider.Reset();
+  provider.Fetch(rows);
+  EXPECT_TRUE(rows.empty());
+  EXPECT_FALSE(provider.IsUpdating());
 }
 
 TEST_F(TestWindowGetControl, DirectoryExtractedCallbackCannotAccessDestroyedProvider)

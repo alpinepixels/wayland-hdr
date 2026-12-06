@@ -575,7 +575,7 @@ bool CDirectoryProvider::Update(bool forceRefresh)
   std::unique_lock lock(*m_section);
   if (m_updateState == UpdateState::INVALIDATED)
     fireJob = true;
-  else if (m_updateState == UpdateState::DONE)
+  else if (m_completedResult)
     changed = true;
 
   m_updateState = UpdateState::OK;
@@ -605,10 +605,18 @@ bool CDirectoryProvider::Update(bool forceRefresh)
     }
   }
 
-  // The deadline remains authoritative even if CTimer::Start rejected a
-  // restart while the old timer thread was retiring. A processed provider
-  // can service the same pending request without waiting for periodic polling.
+  // The absolute deadline is authoritative; the owner and timer share
+  // the same admission contract.
   ObservePendingRefreshLocked(RefreshClock::now());
+
+  if (changed && m_completedResult)
+  {
+    // Publish the completed collection and its target as one owner-side
+    // adoption. A later worker completion cannot replace this Fetch view.
+    m_items = std::move(m_completedResult->items);
+    m_currentTarget = std::move(m_completedResult->target);
+    m_completedResult.reset();
+  }
 
   if (!changed)
   {
@@ -647,6 +655,7 @@ void CDirectoryProvider::Reset()
     m_jobPending = false;
     m_lastJobStartedAt = {};
     RetireRefreshTimerLocked();
+    m_completedResult.reset();
     m_items.clear();
     m_currentTarget.clear();
     m_currentUrl.clear();
@@ -671,6 +680,23 @@ void CDirectoryProvider::FreeResources(bool immediately)
     item->FreeMemory(immediately);
 }
 
+void CDirectoryProvider::StageCompletedResultLocked(
+    const std::vector<CGUIStaticItemPtr>& items, const std::string& target, bool shared)
+{
+  CompletedResult completed;
+  completed.target = target;
+  if (shared)
+  {
+    // Each provider needs independent row visibility and layouts.
+    completed.items.reserve(items.size());
+    for (const auto& item : items)
+      completed.items.emplace_back(std::make_shared<CGUIStaticItem>(*item));
+  }
+  else
+    completed.items = items;
+  m_completedResult = std::move(completed);
+}
+
 void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registration,
                                                 unsigned int jobID,
                                                 bool success,
@@ -684,25 +710,10 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
   RevokeJobCallback();
   if (success)
   {
-    if (job->GetPendingCallbackCount() > 1)
-    {
-      // Deep copy items since other callbacks will also receive this job's results,
-      // and each container needs independent visibility state and layout
-      const auto& sourceItems = static_cast<CDirectoryJob*>(job)->GetItems();
-      m_items.clear();
-      m_items.reserve(sourceItems.size());
-      for (const auto& item : sourceItems)
-        m_items.emplace_back(std::make_shared<CGUIStaticItem>(*item));
-    }
-    else
-    {
-      m_items = static_cast<CDirectoryJob*>(job)->GetItems();
-    }
-
-    m_currentTarget = static_cast<CDirectoryJob*>(job)->GetTarget();
-    static_cast<CDirectoryJob*>(job)->GetItemTypes(m_itemTypes);
-    if (m_updateState == UpdateState::OK)
-      m_updateState = UpdateState::DONE;
+    auto* directoryJob = static_cast<CDirectoryJob*>(job);
+    StageCompletedResultLocked(directoryJob->GetItems(), directoryJob->GetTarget(),
+                               job->GetPendingCallbackCount() > 1);
+    directoryJob->GetItemTypes(m_itemTypes);
   }
   m_jobID = 0;
 
@@ -890,7 +901,7 @@ bool CDirectoryProvider::OnContextMenu(const std::shared_ptr<CGUIListItem>& item
 
 bool CDirectoryProvider::HasPendingUpdateLocked() const
 {
-  return m_jobID || m_jobPending || m_updateState == UpdateState::DONE ||
+  return m_jobID || m_jobPending || m_completedResult.has_value() ||
          m_updateState == UpdateState::INVALIDATED;
 }
 
