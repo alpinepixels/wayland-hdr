@@ -1614,6 +1614,36 @@ TEST_F(TestWindowGetControl, DirectoryCompletionRequiresCurrentRegistrationAndJo
   EXPECT_FALSE(provider.IsUpdating());
 }
 
+TEST_F(TestWindowGetControl, DirectoryAcceptedCompletionPublishesWorkerWake)
+{
+  ScopedPropertyWakePort port;
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  constexpr unsigned int id = 0xfffffff2u;
+  auto retired = CContainerUpdatingTestAccess::AdmitRequest(provider, id);
+  provider.Reset();
+  auto current = CContainerUpdatingTestAccess::AdmitRequest(provider, id);
+  auto& signal = port.current->WorkAvailable();
+  const auto generation = [&]
+  { return signal.ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation; };
+  const auto before = generation();
+
+  retired->OnJobComplete(id, false, nullptr);
+  current->OnJobComplete(id + 1, false, nullptr);
+  EXPECT_EQ(generation(), before);
+  EXPECT_TRUE(provider.IsUpdating());
+
+  // A failed accepted job still changes the observable updating state. It
+  // must wake the owner without requiring another provider traversal.
+  std::thread worker([current]() { current->OnJobComplete(id, false, nullptr); });
+  worker.join();
+  EXPECT_FALSE(provider.IsUpdating());
+  EXPECT_EQ(generation(), before + 1);
+
+  current->OnJobComplete(id, false, nullptr);
+  EXPECT_EQ(generation(), before + 1);
+}
+
 TEST_F(TestWindowGetControl, DirectoryExtractedCallbackCannotAccessDestroyedProvider)
 {
   TiXmlElement content("content");

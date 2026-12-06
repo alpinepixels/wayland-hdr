@@ -14,6 +14,7 @@
 #include "addons/AddonEvents.h"
 #include "addons/AddonManager.h"
 #include "addons/RepositoryUpdater.h"
+#include "application/AppInboundProtocol.h"
 #include "favourites/FavouritesService.h"
 #include "filesystem/Directory.h"
 #include "interfaces/AnnouncementManager.h"
@@ -654,6 +655,13 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
           std::chrono::duration_cast<std::chrono::milliseconds>(nextJobAllowedAt - now));
     }
   }
+
+  // Publish the accepted completion only after its state and any follow-up
+  // request have been installed. The registration still holds the provider
+  // section, so reset/revocation cannot interleave with publication.
+  // The application port is worker-safe; do not traverse GUI controls here.
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CDirectoryProvider::OnTimeout()
