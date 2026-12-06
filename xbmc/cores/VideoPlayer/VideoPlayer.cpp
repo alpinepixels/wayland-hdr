@@ -3758,7 +3758,8 @@ void CVideoPlayer::OnExit()
   }
   bookmark.player = m_name;
   bookmark.playerState = GetPlayerState();
-  m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark); });
+  const auto closeContext{m_playerOptions.closeContext};
+  m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark, closeContext); });
 
   // destroy objects
   m_renderManager.Flush(false, {RenderFlushReason::SHUTDOWN});
@@ -3825,7 +3826,8 @@ void CVideoPlayer::HandleMessages()
       }
       bookmark.player = m_name;
       bookmark.playerState = GetPlayerState();
-      m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark); });
+      const auto closeContext{m_playerOptions.closeContext};
+      m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark, closeContext); });
 
       m_item = msg.GetItem();
       m_playerOptions = msg.GetOptions();

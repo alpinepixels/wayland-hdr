@@ -11,6 +11,7 @@
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
 #include "application/ApplicationSettingsHandling.h"
+#include "application/ApplicationStackHelper.h"
 #include "cores/IPlayerCallback.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
@@ -221,6 +222,38 @@ TEST_F(TestVideoPlayer, ReplacementAdmissionPreservesExactItemAndOptions)
   EXPECT_EQ(replacement->GetItem().GetPath(), "/video/original.mkv");
   EXPECT_DOUBLE_EQ(replacement->GetOptions().starttime, 42.0);
   EXPECT_EQ(player.TakeReplacement(message), MSGQ_TIMEOUT);
+  player.EndReplacementQueue();
+}
+
+TEST_F(TestVideoPlayer, ReplacementAdmissionRetainsOriginatingCloseContext)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  CApplicationStackHelper helper;
+  const CFileItem item("/video/same-path-replacement.mkv", false);
+  CPlayerOptions a;
+  a.closeContext = helper.CapturePlaybackCloseContext(item);
+  CPlayerOptions b;
+  b.closeContext = helper.CapturePlaybackCloseContext(item);
+  ASSERT_TRUE(a.closeContext && b.closeContext);
+  ASSERT_NE(a.closeContext, b.closeContext);
+  const auto aIdentity{a.closeContext};
+  const auto bIdentity{b.closeContext};
+  player.InitReplacementQueue();
+  ASSERT_EQ(player.QueueReplacement(item, a), MSGQ_OK);
+  ASSERT_EQ(player.QueueReplacement(item, b), MSGQ_OK);
+  a = {};
+  b = {};
+  helper.Clear();
+  std::shared_ptr<CDVDMsg> message;
+  ASSERT_EQ(player.TakeReplacement(message), MSGQ_OK);
+  ASSERT_TRUE(message && message->IsType(CDVDMsg::PLAYER_OPENFILE));
+  EXPECT_EQ(std::static_pointer_cast<CDVDMsgOpenFile>(message)->GetOptions().closeContext,
+            aIdentity);
+  ASSERT_EQ(player.TakeReplacement(message), MSGQ_OK);
+  ASSERT_TRUE(message && message->IsType(CDVDMsg::PLAYER_OPENFILE));
+  EXPECT_EQ(std::static_pointer_cast<CDVDMsgOpenFile>(message)->GetOptions().closeContext,
+            bIdentity);
   player.EndReplacementQueue();
 }
 

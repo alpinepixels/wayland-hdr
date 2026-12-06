@@ -332,13 +332,6 @@ void UpdateStackAndItem(const CFileItem& file,
       fileItem.GetVideoInfoTag()
           ->m_streamDetails.Reset(); // Don't save streamdetails as nothing played
   }
-  else
-  {
-    stackHelper->SetCurrentPartFinished(
-        IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds));
-
-    ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
-  }
 }
 
 bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
@@ -364,6 +357,14 @@ bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
 
 void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
                                                    const CBookmark& bookmarkParam)
+{
+  OnPlayerCloseFile(file, bookmarkParam, {});
+}
+
+void CApplicationPlayerCallback::OnPlayerCloseFile(
+    const CFileItem& file,
+    const CBookmark& bookmarkParam,
+    const std::shared_ptr<const CPlaybackCloseContext>& context)
 {
   const auto admission{m_playbackStatePersistence.TryAdmit()};
   if (!admission)
@@ -394,10 +395,19 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
     UpdateRemovableBlurayPath(fileItem, file.GetProperty("update_stream_details").asBoolean(false));
 #endif
 
-    // Update the stack
-    stackIdentity = stackHelper->CaptureStackFileIdentity(file, fileItem);
-    if (stackIdentity.stackItem)
-      UpdateStackAndItem(file, fileItem, bookmark, stackHelper, stackIdentity, timeline);
+    // Resolve stack persistence before the asynchronous lane owns the payload.
+    const auto prepared{stackHelper->PreparePlaybackClose(
+        context.get(), file, fileItem, bookmark,
+        IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))};
+    if (prepared.disposition == CApplicationStackHelper::CloseDisposition::RETIRED)
+      return;
+    stackIdentity = prepared.identity;
+    if (prepared.disposition == CApplicationStackHelper::CloseDisposition::LEGACY_DISC)
+    {
+      stackIdentity = stackHelper->CaptureStackFileIdentity(file, fileItem);
+      if (stackIdentity.stackItem)
+        UpdateStackAndItem(file, fileItem, bookmark, stackHelper, stackIdentity, timeline);
+    }
 
     if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
         IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))

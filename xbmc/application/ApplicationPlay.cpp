@@ -351,6 +351,7 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
 
   // A MIME observation belongs to one GatherPlaybackDetails attempt, including stack opens.
   m_options.mimeTypeObservation.Reset();
+  m_options.closeContext.reset();
   m_item = item;
   m_player = std::move(player);
 
@@ -425,5 +426,7 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoPreferStereoStream &&
       CServiceBroker::GetActiveAE()->HasStereoAudioChannelCount();
 
+  // Capture only after path resolution and all option resets, before admission.
+  m_options.closeContext = m_stackHelper.CapturePlaybackCloseContext(m_item);
   return GatherPlaybackDetailsResult::RESULT_SUCCESS;
 }

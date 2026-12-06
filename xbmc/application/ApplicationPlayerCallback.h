@@ -29,6 +29,9 @@ public:
   void OnPlayBackEnded() override;
   void OnPlayBackStarted(const CFileItem& file) override;
   void OnPlayerCloseFile(const CFileItem& file, const CBookmark& bookmark) override;
+  void OnPlayerCloseFile(const CFileItem& file,
+                         const CBookmark& bookmark,
+                         const std::shared_ptr<const CPlaybackCloseContext>& context) override;
   void OnPlayBackPaused() override;
   void OnPlayBackResumed() override;
   void OnPlayBackBuffering(bool buffering) override;

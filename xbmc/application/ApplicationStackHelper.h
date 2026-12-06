@@ -23,6 +23,7 @@
 class CPlayerOptions;
 class CFileItem;
 class CFileItemList;
+struct CPlaybackCloseContext;
 
 class CApplicationStackHelper : public IApplicationComponent
 {
@@ -198,6 +199,23 @@ public:
   StackFileIdentity CaptureStackFileIdentity(const CFileItem& part, CFileItem& snapshot) const;
   bool SetStackFileIds(const StackFileIdentity& identity, int fileId);
 
+  struct CloseProfileAuthority {};
+  enum class CloseDisposition { PREPARED, LEGACY_DISC, RETIRED };
+  struct PreparedClose
+  {
+    CloseDisposition disposition{CloseDisposition::PREPARED};
+    StackFileIdentity identity;
+  };
+  // A null context preserves the legacy close contract (including disc navigation).
+  std::shared_ptr<const CPlaybackCloseContext> CapturePlaybackCloseContext(
+      const CFileItem& file) const;
+  PreparedClose PreparePlaybackClose(const CPlaybackCloseContext* context,
+                                     const CFileItem& file,
+                                     CFileItem& snapshot,
+                                     CBookmark& bookmark,
+                                     bool finished);
+
+
   /*!
   \brief Sets the stream details of the VideoInfoTag of the given part of the stack.
   \param item the reference to the item that is part of a stack
@@ -288,6 +306,8 @@ public:
 
 private:
   mutable CCriticalSection m_critSection;
+  std::shared_ptr<const CloseProfileAuthority> m_closeProfileAuthority{
+      std::make_shared<const CloseProfileAuthority>()};
 
   void NotifyGuiStateChanged() const;
 
@@ -324,4 +344,16 @@ private:
   bool m_wasDiscStack{false};
   bool m_partFinished{false};
   bool m_seekingParts{false};
+};
+
+// Immutable admission-time evidence for ordinary files and measured regular stacks.
+// The identity is a publication lease, not a source of mutable timing or item metadata.
+struct CPlaybackCloseContext
+{
+  std::shared_ptr<const CApplicationStackHelper::CloseProfileAuthority> profile;
+  CApplicationStackHelper::StackFileIdentity identity;
+  std::shared_ptr<const CFileItem> stackSnapshot;
+  std::chrono::milliseconds start{0};
+  std::chrono::milliseconds total{0};
+  int part{-1};
 };

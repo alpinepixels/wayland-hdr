@@ -58,6 +58,7 @@ public:
   bool videoOnly; /* player is not allowed to play audio streams, video streams only */
   bool preferStereo; /* prefer stereo streams when selecting initial audio stream*/
   CPlaybackMimeTypeObservation mimeTypeObservation;
+  std::shared_ptr<const CPlaybackCloseContext> closeContext;
 };
 
 class CFileItem;

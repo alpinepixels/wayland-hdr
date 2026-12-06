@@ -5,6 +5,12 @@
 
 #include "FileItem.h"
 #include "FileItemList.h"
+#include "ServiceBroker.h"
+#include "application/ApplicationStackHelper.h"
+#include "filesystem/StackDirectory.h"
+#include "profiles/ProfileManager.h"
+#include "settings/SettingsComponent.h"
+#include "video/Bookmark.h"
 #include "application/Application.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationMessageHandling.h"
@@ -692,4 +698,184 @@ TEST(TestApplicationPresentationPolicy, AcceptedOutputReobservedBeforeCompletion
   EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, {}, true, due, observe, current));
   submitted = false;
   EXPECT_FALSE(ReobserveOwnerOutputReleaseAfterRender(pass, {}, true, now, observe, current));
+}
+
+namespace
+{
+using namespace std::chrono_literals;
+void SeedRegularCloseStack(CApplicationStackHelper& helper,
+                           const std::string& stackPath,
+                           std::vector<std::chrono::milliseconds> times)
+{
+  const auto folder{CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetDatabaseFolder()};
+  const auto timeline{std::make_shared<const CApplicationStackHelper::DiscStackTimeline>(
+      CApplicationStackHelper::DiscStackTimeline{stackPath, std::move(times)})};
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, timeline));
+  ASSERT_TRUE(helper.InitializeStack(CFileItem(stackPath, false)));
+  helper.RetirePendingTimeline(folder, timeline);
+}
+} // namespace
+
+TEST(TestPlaybackCloseContext, RegularPredecessorRetainsTimelineAfterReplacement)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-context-a.mkv", "/tmp/close-context-b.mkv"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s, 200s}));
+  const CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto old{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(old && old->stackSnapshot);
+  // B may even be another playback of the same stack, with a different measured timeline.
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {300s, 600s}));
+  helper.SetStackPartAsCurrent(1);
+  const auto successor{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(successor && successor->stackSnapshot);
+  ASSERT_NE(old->identity.stackItem, successor->identity.stackItem);
+  CFileItem snapshot{part};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 15;
+  bookmark.totalTimeInSeconds = 100;
+  const auto result{helper.PreparePlaybackClose(old.get(), part, snapshot, bookmark, true)};
+  EXPECT_EQ(result.disposition, CApplicationStackHelper::CloseDisposition::PREPARED);
+  EXPECT_EQ(result.identity.stackItem, old->identity.stackItem);
+  EXPECT_EQ(snapshot.GetDynPath(), path);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 115) << "PREDECESSOR_CLOSE_TIMELINE";
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, 200);
+  EXPECT_FALSE(helper.IsCurrentPartFinished());
+  EXPECT_FALSE(helper.SetStackFileIds(result.identity, 42));
+}
+
+TEST(TestPlaybackCloseContext, OrdinaryPredecessorCannotInheritSuccessorStack)
+{
+  CApplicationStackHelper helper;
+  const CFileItem part{"/tmp/close-context-ordinary.mkv", false};
+  const auto old{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(old && !old->stackSnapshot);
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-context-first.mkv", part.GetPath()}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s, 200s}));
+  helper.SetStackPartAsCurrent(1);
+  CFileItem snapshot{part};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 15;
+  bookmark.totalTimeInSeconds = 100;
+  const auto result{helper.PreparePlaybackClose(old.get(), part, snapshot, bookmark, true)};
+  EXPECT_EQ(result.disposition, CApplicationStackHelper::CloseDisposition::PREPARED);
+  EXPECT_FALSE(result.identity.stackItem);
+  EXPECT_EQ(snapshot.GetPath(), part.GetPath());
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 15) << "ORDINARY_CLOSE_NOT_STACK";
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, 100);
+  EXPECT_FALSE(helper.IsCurrentPartFinished());
+}
+
+TEST(TestPlaybackCloseContext, CurrentPartAndProfileLeaseRemainValid)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-context-current-a.mkv", "/tmp/close-context-current-b.mkv"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s, 200s}));
+  const CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto context{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(context && context->stackSnapshot);
+  CFileItem snapshot{part};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 99.5;
+  bookmark.totalTimeInSeconds = 100;
+  const auto result{helper.PreparePlaybackClose(context.get(), part, snapshot, bookmark, true)};
+  EXPECT_EQ(result.identity.stackItem, context->identity.stackItem);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 199.5);
+  EXPECT_TRUE(helper.IsCurrentPartFinished());
+  EXPECT_TRUE(helper.SetStackFileIds(result.identity, 42));
+  helper.ClearPendingTimelines(); // Existing profile-transition invalidation boundary.
+  helper.Clear();
+  snapshot = part;
+  bookmark.timeInSeconds = 15;
+  bookmark.totalTimeInSeconds = 100;
+  EXPECT_EQ(helper.PreparePlaybackClose(context.get(), part, snapshot, bookmark, false).disposition,
+            CApplicationStackHelper::CloseDisposition::RETIRED);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 15);
+}
+
+TEST(TestPlaybackCloseContext, SupersededPartPreservesOffsetWithoutFinishingNewPart)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-context-part-a.mkv", "/tmp/close-context-part-b.mkv"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s, 200s}));
+  const CFileItem first{helper.SetStackPartAsCurrent(0)};
+  const auto old{helper.CapturePlaybackCloseContext(first)};
+  ASSERT_TRUE(old && old->stackSnapshot);
+  helper.SetStackPartAsCurrent(1);
+  CFileItem snapshot{first};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 99;
+  bookmark.totalTimeInSeconds = 100;
+  const auto result{helper.PreparePlaybackClose(old.get(), first, snapshot, bookmark, true)};
+  EXPECT_EQ(result.identity.stackItem, old->identity.stackItem);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 99);
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, 200);
+  EXPECT_FALSE(helper.IsCurrentPartFinished());
+  helper.Clear();
+  snapshot = first;
+  bookmark.timeInSeconds = 20;
+  bookmark.totalTimeInSeconds = 100;
+  EXPECT_EQ(helper.PreparePlaybackClose(old.get(), first, snapshot, bookmark, false).identity.stackItem,
+            old->identity.stackItem);
+  EXPECT_EQ(snapshot.GetDynPath(), path);
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, 200);
+}
+
+TEST(TestPlaybackCloseContext, DiscNavigationRetainsLegacyCloseContract)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-context-disc-a.iso", "/tmp/close-context-disc-b.iso"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s}));
+  const CFileItem first{helper.GetCurrentStackPart()};
+  EXPECT_FALSE(helper.CapturePlaybackCloseContext(first));
+  CFileItem snapshot{first};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 15;
+  bookmark.totalTimeInSeconds = 100;
+  EXPECT_EQ(helper.PreparePlaybackClose(nullptr, first, snapshot, bookmark, false).disposition,
+            CApplicationStackHelper::CloseDisposition::LEGACY_DISC);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 15);
+}
+
+TEST(TestPlaybackCloseContext, OptionsRetainOriginAndLegacyCallbackStillReceivesClose)
+{
+  class LegacyCallback : public IPlayerCallback
+  {
+  public:
+    void OnPlayBackEnded() override {}
+    void OnPlayBackStarted(const CFileItem&) override {}
+    void OnPlayBackStopped() override {}
+    void OnPlayBackError() override {}
+    void OnQueueNextItem() override {}
+    void OnPlayerCloseFile(const CFileItem& file, const CBookmark&) override
+    {
+      ++calls;
+      path = file.GetPath();
+    }
+    int calls{0};
+    std::string path;
+  } callback;
+  CApplicationStackHelper helper;
+  const CFileItem file{"/tmp/close-context-legacy.mkv", false};
+  CPlayerOptions options;
+  options.closeContext = helper.CapturePlaybackCloseContext(file);
+  ASSERT_TRUE(options.closeContext);
+  const auto queued{options};
+  options = {};
+  helper.Clear();
+  ASSERT_TRUE(queued.closeContext);
+  IPlayerCallback& base{callback};
+  base.OnPlayerCloseFile(file, CBookmark{}, queued.closeContext);
+  EXPECT_EQ(callback.calls, 1);
+  EXPECT_EQ(callback.path, file.GetPath());
 }

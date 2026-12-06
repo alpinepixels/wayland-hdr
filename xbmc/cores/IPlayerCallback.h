@@ -12,9 +12,11 @@
 #include "windowing/DisplayAdaptation.h"
 
 #include <stdint.h>
+#include <memory>
 
 class CFileItem;
 class CBookmark;
+struct CPlaybackCloseContext;
 
 class IPlayerCallback
 {
@@ -23,6 +25,12 @@ public:
   virtual void OnPlayBackEnded() = 0;
   virtual void OnPlayBackStarted(const CFileItem &file) = 0;
   virtual void OnPlayerCloseFile(const CFileItem& file, const CBookmark& bookmark) {}
+  virtual void OnPlayerCloseFile(const CFileItem& file,
+                                 const CBookmark& bookmark,
+                                 const std::shared_ptr<const CPlaybackCloseContext>& context)
+  {
+    OnPlayerCloseFile(file, bookmark);
+  }
   virtual void OnPlayBackPaused() {}
   virtual void OnPlayBackResumed() {}
   virtual void OnPlayBackBuffering(bool buffering) {}

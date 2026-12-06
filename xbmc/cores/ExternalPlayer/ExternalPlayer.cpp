@@ -87,6 +87,7 @@ bool CExternalPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &opti
   try
   {
     m_file = file;
+    m_closeContext = options.closeContext;
     m_bIsPlaying = true;
     m_time = 0;
     m_playbackStartTime = std::chrono::steady_clock::now();
@@ -379,7 +380,7 @@ void CExternalPlayer::Process()
   bookmark.totalTimeInSeconds = 1;
   bookmark.timeInSeconds = (duration.count() / 1000 >= m_playCountMinTime) ? 1 : 0;
   bookmark.player = m_name;
-  m_callback.OnPlayerCloseFile(m_file, bookmark);
+  m_callback.OnPlayerCloseFile(m_file, bookmark, m_closeContext);
 
   /* Resume AE processing of XBMC native audio */
   if (!CServiceBroker::GetActiveAE()->Resume())

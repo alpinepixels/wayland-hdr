@@ -370,6 +370,7 @@ void CApplicationStackHelper::ClearPendingTimelines()
 {
   std::unique_lock stackLock(m_critSection);
   m_pendingTimelines.clear();
+  m_closeProfileAuthority = std::make_shared<const CloseProfileAuthority>();
 }
 
 void CApplicationStackHelper::RetirePendingTimeline(const std::string& databaseFolder,
@@ -562,6 +563,69 @@ CApplicationStackHelper::StackFileIdentity CApplicationStackHelper::CaptureStack
     return {};
   snapshot = *part->stackItem;
   return {part->stackItem, m_stackPathGeneration, m_oldStackPath};
+}
+
+std::shared_ptr<const CPlaybackCloseContext> CApplicationStackHelper::CapturePlaybackCloseContext(
+    const CFileItem& file) const
+{
+  std::unique_lock stackLock(m_critSection);
+  if (m_wasDiscStack)
+    return {}; // Disc playlist paths and durations remain mutable during playback.
+
+  CPlaybackCloseContext context;
+  context.profile = m_closeProfileAuthority;
+  if (!m_stackMap.empty())
+  {
+    const auto part{GetStackPartInformation(file)};
+    if (!part || !part->stackItem || part->partNumber != m_currentStackPosition)
+      return {}; // Unresolved or inconsistent stack membership is not authority.
+    context.identity = {part->stackItem, m_stackPathGeneration, m_oldStackPath};
+    context.stackSnapshot = std::make_shared<const CFileItem>(*part->stackItem);
+    context.start = part->startTime;
+    context.total = m_stackTotalTime;
+    context.part = part->partNumber;
+  }
+  return std::make_shared<const CPlaybackCloseContext>(std::move(context));
+}
+
+CApplicationStackHelper::PreparedClose CApplicationStackHelper::PreparePlaybackClose(
+    const CPlaybackCloseContext* context,
+    const CFileItem& file,
+    CFileItem& snapshot,
+    CBookmark& bookmark,
+    bool finished)
+{
+  std::unique_lock stackLock(m_critSection);
+  if (context && context->profile != m_closeProfileAuthority)
+    return {CloseDisposition::RETIRED, {}};
+  if (context)
+  {
+    if (!context->stackSnapshot)
+      return {}; // Explicitly ordinary playback, regardless of the successor stack.
+
+    const auto part{GetStackPartInformation(file)};
+    const bool sameStack{part && part->stackItem == context->identity.stackItem &&
+                         m_stackPathGeneration == context->identity.pathGeneration};
+    snapshot = sameStack ? *part->stackItem : *context->stackSnapshot;
+    if (sameStack && part->partNumber == context->part &&
+        m_currentStackPosition == context->part)
+      m_partFinished = finished;
+    bookmark.timeInSeconds += std::chrono::duration<double>(context->start).count();
+    bookmark.totalTimeInSeconds = std::chrono::duration<double>(context->total).count();
+    return {CloseDisposition::PREPARED, context->identity};
+  }
+  // Legacy callers, including disc navigation, retain the existing contract.
+  if (m_wasDiscStack)
+    return {CloseDisposition::LEGACY_DISC, {}};
+  const auto part{GetStackPartInformation(file)};
+  if (!part || !part->stackItem)
+    return {};
+  snapshot = *part->stackItem;
+  m_partFinished = finished;
+  bookmark.timeInSeconds += std::chrono::duration<double>(part->startTime).count();
+  bookmark.totalTimeInSeconds = std::chrono::duration<double>(m_stackTotalTime).count();
+  return {CloseDisposition::PREPARED,
+          {part->stackItem, m_stackPathGeneration, m_oldStackPath}};
 }
 
 bool CApplicationStackHelper::SetStackFileIds(const StackFileIdentity& identity, int fileId)
