@@ -25504,6 +25504,21 @@ msgctxt "#39306"
 msgid "Monitored playback time"
 msgstr ""
 
+#. Settings -> System -> Input: group for HDMI-CEC
+msgctxt "#39307"
+msgid "HDMI-CEC"
+msgstr ""
+
+#. Settings -> System -> Input: enable HDMI-CEC support
+msgctxt "#39308"
+msgid "Enable HDMI-CEC"
+msgstr ""
+
+#. Help text for setting "Enable HDMI-CEC" of label #39308
+msgctxt "#39309"
+msgid "Control the TV and connected devices over HDMI-CEC. When disabled, Kodi does not load libCEC or look for CEC adapters."
+msgstr ""
+
 # Player Info normal presentation row: decode
 msgctxt "#39218"
 msgid "Decode"

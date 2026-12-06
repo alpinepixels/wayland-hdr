@@ -446,6 +446,9 @@ void CSettingConditions::Initialize()
 #ifdef HAS_UPNP
   m_simpleConditions.emplace("has_upnp");
 #endif
+#ifdef HAVE_LIBCEC
+  m_simpleConditions.emplace("have_libcec");
+#endif
 #ifdef HAS_AIRPLAY
   m_simpleConditions.emplace("has_airplay");
 #endif

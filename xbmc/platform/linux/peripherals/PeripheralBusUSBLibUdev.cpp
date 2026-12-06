@@ -220,6 +220,10 @@ void CPeripheralBusUSB::Process(void)
   {
     CLog::Log(LOGERROR, "Could not limit filter on USB only");
   }
+  // CEC adapters appear as USB serial (tty) or kernel CEC (cec) devices. Reporting those here
+  // lets the CEC bus rescan only on hotplug instead of on a timer.
+  udev_monitor_filter_add_match_subsystem_devtype(m_udevMon, "tty", nullptr);
+  udev_monitor_filter_add_match_subsystem_devtype(m_udevMon, "cec", nullptr);
 
   CLog::Log(LOGDEBUG, "{} - initialised udev monitor", __FUNCTION__);
 
@@ -230,7 +234,12 @@ void CPeripheralBusUSB::Process(void)
   {
     bUpdated = WaitForUpdate();
     if (bUpdated && !m_bStop)
-      ScanForDevices();
+    {
+      if (m_lastSubsystem == "usb")
+        ScanForDevices();
+      if (m_lastSubsystem == "usb" || m_lastSubsystem == "tty" || m_lastSubsystem == "cec")
+        m_manager.TriggerDeviceScan(PERIPHERAL_BUS_CEC);
+    }
   }
   udev_monitor_unref(m_udevMon);
   udev_unref(m_udev);
@@ -267,7 +276,9 @@ bool CPeripheralBusUSB::WaitForUpdate()
   {
     pollFds[0].revents = 0;
     pollFds[1].revents = 0;
-    const int iPollResult = poll(pollFds, pollCount, 100);
+    // The wake eventfd delivers stop requests, so the wait needs no timeout; without it, keep
+    // the bounded wait so a stop is still observed.
+    const int iPollResult = poll(pollFds, pollCount, pollCount > 1 ? -1 : 100);
     if (iPollResult < 0)
     {
       if (errno == EINTR)
@@ -299,7 +310,11 @@ bool CPeripheralBusUSB::WaitForUpdate()
   /* we have to read the message from the queue, even though we're not actually using it */
   struct udev_device *dev = udev_monitor_receive_device(m_udevMon);
   if (dev)
+  {
+    const char* subsystem = udev_device_get_subsystem(dev);
+    m_lastSubsystem = subsystem ? subsystem : "";
     udev_device_unref(dev);
+  }
   else
   {
     CLog::Log(LOGERROR, "{} - failed to get device from udev_monitor_receive_device()",

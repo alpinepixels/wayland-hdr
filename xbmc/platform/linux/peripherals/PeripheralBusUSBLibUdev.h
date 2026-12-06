@@ -11,6 +11,8 @@
 #include "peripherals/bus/PeripheralBus.h"
 #include "peripherals/devices/Peripheral.h"
 
+#include <string>
+
 struct udev;
 struct udev_monitor;
 
@@ -45,5 +47,7 @@ namespace PERIPHERALS
     // eventfd watched by WaitForUpdate() next to the udev monitor. Stopping the thread
     // signals it after requesting the stop; WaitForUpdate() drains it and checks m_bStop.
     int m_wakeFd{-1};
+    // Subsystem of the last udev event; USB scans follow "usb", CEC scans follow usb/tty/cec.
+    std::string m_lastSubsystem;
   };
 }

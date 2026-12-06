@@ -235,7 +235,12 @@ void CPeripheralBus::Process(void)
       break;
 
     if (!m_bStop)
-      m_triggerEvent.Wait(m_iRescanTime);
+    {
+      if (m_bRescanOnTriggerOnly)
+        m_triggerEvent.Wait();
+      else
+        m_triggerEvent.Wait(m_iRescanTime);
+    }
   }
 }
 

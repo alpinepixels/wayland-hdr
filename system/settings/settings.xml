@@ -3729,6 +3729,14 @@
       </group>
     </category>
     <category id="input" label="14125" help="36374">
+      <group id="5" label="39307">
+        <setting id="input.enablecec" type="boolean" label="39308" help="39309">
+          <requirement>HAVE_LIBCEC</requirement>
+          <level>0</level>
+          <default>true</default>
+          <control type="toggle" />
+        </setting>
+      </group>
       <group id="1" label="35000">
         <setting id="input.peripherals" type="action" label="35000" help="36375">
           <level>1</level>

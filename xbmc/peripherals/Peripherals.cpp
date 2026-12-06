@@ -105,7 +105,7 @@ CPeripherals::CPeripherals(CInputManager& inputManager,
   CServiceBroker::GetSettingsComponent()->GetSettings()->RegisterCallback(
       this, {CSettings::SETTING_INPUT_PERIPHERALS, CSettings::SETTING_INPUT_PERIPHERALLIBRARIES,
              CSettings::SETTING_INPUT_CONTROLLERCONFIG, CSettings::SETTING_INPUT_TESTRUMBLE,
-             CSettings::SETTING_LOCALE_LANGUAGE});
+             CSettings::SETTING_LOCALE_LANGUAGE, CSettings::SETTING_INPUT_ENABLECEC});
 }
 
 CPeripherals::~CPeripherals()
@@ -138,7 +138,8 @@ void CPeripherals::Initialise()
   busses.push_back(std::make_shared<CPeripheralBusUSB>(*this));
 #endif
 #if defined(HAVE_LIBCEC)
-  busses.push_back(std::make_shared<CPeripheralBusCEC>(*this));
+  if (IsCecEnabled())
+    busses.push_back(std::make_shared<CPeripheralBusCEC>(*this));
 #endif
   busses.push_back(std::make_shared<CPeripheralBusAddon>(*this));
 #if defined(TARGET_ANDROID)
@@ -228,6 +229,45 @@ void CPeripherals::TriggerDeviceScan(const PeripheralBusType type /* = PERIPHERA
     if (bScan)
       bus->TriggerDeviceScan();
   }
+}
+
+bool CPeripherals::IsCecEnabled()
+{
+  const auto component = CServiceBroker::GetSettingsComponent();
+  const auto settings = component ? component->GetSettings() : nullptr;
+  return !settings || settings->GetBool(CSettings::SETTING_INPUT_ENABLECEC);
+}
+
+void CPeripherals::ApplyCecSetting()
+{
+#if defined(HAVE_LIBCEC)
+  const bool enabled = IsCecEnabled();
+  PeripheralBusPtr retiring;
+  PeripheralBusPtr created;
+  {
+    std::unique_lock lock(m_critSectionBusses);
+    const auto it = std::find_if(m_busses.begin(), m_busses.end(), [](const PeripheralBusPtr& bus)
+                                 { return bus->Type() == PERIPHERAL_BUS_CEC; });
+    if (!enabled && it != m_busses.end())
+    {
+      retiring = *it;
+      m_busses.erase(it);
+    }
+    else if (enabled && it == m_busses.end())
+    {
+      created = std::make_shared<CPeripheralBusCEC>(*this);
+      m_busses.push_back(created);
+    }
+  }
+  // Same retirement as Clear(): stop the bus and its adapters outside the bus lock.
+  if (retiring)
+  {
+    retiring->Clear();
+    retiring.reset();
+  }
+  if (created)
+    created->Initialise();
+#endif
 }
 
 PeripheralBusPtr CPeripherals::GetBusByType(const PeripheralBusType type) const
@@ -1067,6 +1107,11 @@ void CPeripherals::OnSettingChanged(const std::shared_ptr<const CSetting>& setti
     return;
 
   const std::string& settingId = setting->GetId();
+  if (settingId == CSettings::SETTING_INPUT_ENABLECEC)
+  {
+    ApplyCecSetting();
+    return;
+  }
   if (settingId == CSettings::SETTING_LOCALE_LANGUAGE)
   {
     // user set language, no longer use the TV's language

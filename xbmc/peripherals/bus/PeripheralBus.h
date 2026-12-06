@@ -216,6 +216,8 @@ protected:
 
   PeripheralVector m_peripherals;
   std::chrono::milliseconds m_iRescanTime;
+  //! A hotplug source calls TriggerDeviceScan() for this bus, so it rescans on that trigger only.
+  bool m_bRescanOnTriggerOnly{false};
   bool m_bNeedsPolling =
       true; /*!< true when this bus needs to be polled for new devices, false when it
                            uses callbacks to notify this bus of changed */

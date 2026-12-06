@@ -20,6 +20,11 @@ CPeripheralBusCEC::CPeripheralBusCEC(CPeripherals& manager)
   : CPeripheralBus("PeripBusCEC", manager, PERIPHERAL_BUS_CEC)
 {
   m_cecAdapter = CECInitialise(&m_configuration);
+#if defined(HAVE_LIBUDEV)
+  // The udev USB bus reports usb, tty and cec hotplug to this bus (TriggerDeviceScan), so the
+  // initial scan finds present adapters and later ones are found when the kernel announces them.
+  m_bRescanOnTriggerOnly = true;
+#endif
 }
 
 CPeripheralBusCEC::~CPeripheralBusCEC(void)

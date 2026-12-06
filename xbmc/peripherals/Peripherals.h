@@ -391,6 +391,10 @@ public:
   bool WaitForGUI();
 
 private:
+  //! Whether the user allows the CEC bus (and libCEC) to run at all.
+  static bool IsCecEnabled();
+  //! Create or retire the CEC bus to match the setting, outside Initialise().
+  void ApplyCecSetting();
   bool LoadMappings();
   static bool MappingMatchesPeripheral(const PeripheralDeviceMapping& mapping,
                                        const CPeripheral& peripheral);
