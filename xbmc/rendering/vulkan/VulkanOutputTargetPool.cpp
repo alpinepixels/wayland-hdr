@@ -108,7 +108,13 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkCompletedReadSubmitted
 
 VulkanOutputTargetPoolStatus VulkanOutputTargetLease::Poll() noexcept
 {
-  return m_pool ? m_pool->Poll(m_handle) : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  if (!IsValid() || !m_pool->IsExactHandleCurrent(m_handle))
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  // The pool may already have observed this exact lease's completion independently.
+  // This does not retire the lease or authorize a different target generation.
+  if (m_pool->State(m_handle.slot) == VulkanOutputTargetState::COMPLETE)
+    return VulkanOutputTargetPoolStatus::COMPLETE;
+  return m_pool->Poll(m_handle);
 }
 
 bool VulkanOutputTargetLease::RecordLayoutBarrier(VkCommandBuffer commandBuffer,

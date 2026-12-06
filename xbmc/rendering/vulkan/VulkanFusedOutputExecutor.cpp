@@ -637,6 +637,11 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Reconcile() noexcept
   if (m_state != VulkanFusedOutputExecutorStatus::PENDING || !m_token.IsValid() ||
       !m_recording.IsValid() || !m_outputLease.IsValid())
     return VulkanFusedOutputExecutorStatus::INVALID_INPUT;
+  // Reconcile only our exact output lease, not other accepted consumers sharing the pool.
+  // Do not consume the command recording while its target completion is still pending.
+  const auto output = m_outputLease.Poll();
+  if (output == VulkanOutputTargetPoolStatus::PENDING)
+    return m_state;
   const auto command = m_commands->Poll(m_recording, m_executionContext);
   if (command == VulkanCommandPollStatus::PENDING)
     return m_state;
@@ -645,7 +650,6 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Reconcile() noexcept
     ContainIssued();
     return m_state;
   }
-  const auto output = m_outputPool->Poll();
   // Submission transferred the provisional video read into the publication owner.
   // IsValid() on the original lease is now false, but the accepted read still needs settlement.
   const bool hasAcceptedVideo = m_videoLease.has_value() || m_preparationVideoLease.has_value();
@@ -657,9 +661,8 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Reconcile() noexcept
       ? m_preparationVideoLease->View().qualifiedRpuRenderInputAttached
       : (m_videoLease ? m_videoLease->View().qualifiedRpuRenderInputAttached : std::nullopt);
   const auto gui = m_guiLease ? m_guiPool->Poll() : VulkanGuiTargetPoolStatus::ACQUIRED;
-  if (videoContained || output == VulkanOutputTargetPoolStatus::CONTAINED ||
-      gui == VulkanGuiTargetPoolStatus::CONTAINED ||
-      m_outputPool->State(m_outputLease.Handle().slot) != VulkanOutputTargetState::COMPLETE)
+  if (videoContained || output != VulkanOutputTargetPoolStatus::COMPLETE ||
+      gui == VulkanGuiTargetPoolStatus::CONTAINED)
   {
     ContainIssued();
     return m_state;

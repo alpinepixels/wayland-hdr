@@ -4406,6 +4406,66 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(bundle.PqPresentationGraph()->SubmittedOutput()->view.handle, outputHandle);
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, PqFusedAndPresentationCopySettleExactIndependentTargets)
+{
+  using GraphStatus = VulkanRuntimePqPresentationGraphStatus;
+  TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+  auto built = BuildGuiOnlyPqRuntime(state, system, nullptr, 2);
+  ASSERT_TRUE(built.Succeeded());
+  auto& bundle = *built.bundle;
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  auto& pq = *bundle.PqOutputGraph();
+  auto& present = *bundle.PqPresentationGraph();
+  auto& coordinator = *bundle.FrameCoordinator();
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  state.autoComplete = false;
+  auto input = GuiOnlyFrameInput(bundle);
+  ASSERT_EQ(coordinator.Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  CompleteTimeline(state);
+  ASSERT_EQ(coordinator.Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(pq.Publication().Current());
+  const auto handleA = pq.Publication().Current()->view.handle;
+  ASSERT_EQ(present.PresentCompletedOutput(), GraphStatus::SUBMITTED);
+  ASSERT_TRUE(present.HasSubmittedPresentationWork());
+  ASSERT_EQ(pq.Targets().State(handleA.slot), VulkanOutputTargetState::PENDING);
+  ASSERT_EQ(state.presents, 1U);
+
+  ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
+  ASSERT_EQ(coordinator.Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  CompleteTimeline(state);
+  ASSERT_EQ(coordinator.Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(pq.Publication().Current());
+  const auto handleB = pq.Publication().Current()->view.handle;
+  ASSERT_NE(handleA.slot, handleB.slot);
+  EXPECT_EQ(pq.Targets().State(handleA.slot), VulkanOutputTargetState::PENDING)
+      << "PQ_FUSED_EXACT_TARGET_ONLY";
+  ASSERT_EQ(pq.Targets().State(handleB.slot), VulkanOutputTargetState::COMPLETE);
+
+  // An independent pool observer may already have settled the accepted copy's exact target.
+  // That is completion evidence, not retirement or permission to submit another presentation.
+  static_cast<void>(pq.Targets().Poll());
+  ASSERT_TRUE(pq.Targets().IsExactHandleCurrent(handleA));
+  ASSERT_EQ(pq.Targets().State(handleA.slot), VulkanOutputTargetState::COMPLETE);
+  const auto submissions = state.submissions.size();
+  const auto acquisitions = state.acquisitions;
+  ASSERT_EQ(present.Reconcile(), GraphStatus::COMPLETE) << "PQ_COPY_PRESETTLED_TARGET";
+  EXPECT_FALSE(present.HasOutstandingOwnership());
+  EXPECT_EQ(pq.Targets().State(handleA.slot), VulkanOutputTargetState::FREE);
+  EXPECT_FALSE(pq.Targets().IsExactHandleCurrent(handleA));
+  ASSERT_TRUE(pq.Publication().Current());
+  EXPECT_EQ(pq.Publication().Current()->view.handle, handleB);
+  EXPECT_EQ(pq.Targets().State(handleB.slot), VulkanOutputTargetState::COMPLETE);
+  EXPECT_EQ(present.Reconcile(), GraphStatus::COMPLETE);
+  EXPECT_EQ(state.submissions.size(), submissions);
+  EXPECT_EQ(state.acquisitions, acquisitions);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_TRUE(bundle.WaylandTarget()->HasOutstandingPresentationOwnership());
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, PqReplacementDrainsMailboxAndAcquireIndependentlyOfQueuedPresent)
 {
   using GraphStatus = VulkanRuntimePqPresentationGraphStatus;

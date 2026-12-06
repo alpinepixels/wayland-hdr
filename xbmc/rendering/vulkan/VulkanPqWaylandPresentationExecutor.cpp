@@ -787,6 +787,12 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile(
   if (m_state != VulkanWaylandPresentationStatus::PENDING &&
       m_state != VulkanWaylandPresentationStatus::CONTAINED)
     return m_state;
+  // The source target and command recording have independent completion observations.
+  // Polling the command consumes its recording on COMPLETE, so settle the exact target first.
+  const auto sourcePoll = m_output ? m_output->lease.Poll()
+                                   : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  if (sourcePoll == VulkanOutputTargetPoolStatus::PENDING)
+    return m_state;
   const auto poll = m_commandPool->Poll(m_recording, m_identity);
   if (poll == VulkanCommandPollStatus::PENDING)
     return m_state;
@@ -795,9 +801,6 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Reconcile(
     Contain(true);
     return m_state;
   }
-  const auto sourcePoll = m_output->lease.Poll();
-  if (sourcePoll == VulkanOutputTargetPoolStatus::PENDING)
-    return m_state;
   if (sourcePoll != VulkanOutputTargetPoolStatus::COMPLETE ||
       !m_output->lease.CommitCompletedReadLayout(SOURCE_LAYOUT,
                                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) ||

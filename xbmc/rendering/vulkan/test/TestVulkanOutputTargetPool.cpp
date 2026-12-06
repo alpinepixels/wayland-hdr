@@ -398,7 +398,9 @@ TEST_F(VulkanOutputTargetPoolTest, PendingPresentationReadOnAAllowsIndependentTa
   EXPECT_EQ(pool->Poll(bHandle), VulkanOutputTargetPoolStatus::PENDING);
   EXPECT_EQ(pool->State(bHandle.slot), VulkanOutputTargetState::PENDING);
   EXPECT_EQ(pool->State(aHandle.slot), VulkanOutputTargetState::COMPLETE);
+  EXPECT_EQ(a.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
   EXPECT_EQ(a.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  EXPECT_EQ(a.Poll(), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
   VulkanOutputTargetLease reused;
   ASSERT_EQ(pool->Acquire(reused), VulkanOutputTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(reused.Handle().slot, aHandle.slot);
