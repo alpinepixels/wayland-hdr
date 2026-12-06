@@ -292,3 +292,39 @@ TEST(TestSaveFileStateJob, DiscStackDoesNotInventTimingAcrossUnmeasuredDisc)
   EXPECT_EQ(0ms, helper.GetStackPartEndTime(1));
   EXPECT_EQ(0, helper.GetStackPartNumberAtTime(1500ms));
 }
+
+TEST(TestSaveFileStateJob, ProfileTransitionClearsResumeAuthorityWithoutReusingGeneration)
+{
+  const CFileItem item{"/tmp/profile-transition-resume.mkv", false};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 12.0;
+  uint64_t previous{0};
+  ASSERT_TRUE(CSaveFileState::PublishPendingResume(item, bookmark, previous));
+  CSaveFileState::CompletePendingResume(item.GetPath(), previous, false);
+  CSaveFileState::ClearPendingResumes();
+  CBookmark observed;
+  EXPECT_FALSE(CSaveFileState::GetFailedResume(item.GetPath(), observed));
+  EXPECT_FALSE(CSaveFileState::GetPendingResume(item.GetPath(), observed));
+  uint64_t current{0};
+  ASSERT_TRUE(CSaveFileState::PublishPendingResume(item, bookmark, current));
+  EXPECT_GT(current, previous);
+  CSaveFileState::CompletePendingResume(item.GetPath(), previous, true);
+  EXPECT_TRUE(CSaveFileState::GetPendingResume(item.GetPath(), observed));
+  CSaveFileState::CompletePendingResume(item.GetPath(), current, true);
+}
+
+TEST(TestSaveFileStateJob, ProfileTransitionClearsSharedDatabaseTimelineAuthority)
+{
+  CApplicationStackHelper helper;
+  const std::string folder{"shared-database"};
+  const auto timeline = std::make_shared<const StackTimeline>(
+      StackTimeline{"stack://profile-transition", {1000ms}});
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, timeline));
+  helper.ClearPendingTimelines();
+  EXPECT_FALSE(helper.GetPendingTimeline(folder, timeline->path));
+  const auto replacement = std::make_shared<const StackTimeline>(
+      StackTimeline{timeline->path, {2000ms}});
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, replacement));
+  helper.RetirePendingTimeline(folder, timeline);
+  EXPECT_EQ(replacement, helper.GetPendingTimeline(folder, timeline->path));
+}

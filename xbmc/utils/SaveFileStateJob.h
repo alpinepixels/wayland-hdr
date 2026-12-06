@@ -27,6 +27,7 @@ public:
   // Only in-flight intent can override a database observation. Failed intent is retained for
   // explicit inspection, never used as a resume point and never replayed as a whole save job.
   static bool GetPendingResume(const std::string& path, CBookmark& bookmark);
+  static void ClearPendingResumes();
   static bool GetFailedResume(const std::string& path, CBookmark& bookmark);
   static void CompletePendingResume(const std::string& path,
                                    uint64_t generation,

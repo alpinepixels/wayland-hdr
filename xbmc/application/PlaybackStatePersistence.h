@@ -32,6 +32,47 @@ class CPlaybackStatePersistence
 public:
   ~CPlaybackStatePersistence() { Drain(); }
 
+  // A producer holds this lease from before reading profile settings until its immutable
+  // write has been admitted. Closing admission never blocks a late player callback.
+  struct ReleaseAdmission
+  {
+    void operator()(CPlaybackStatePersistence* owner) const { owner->ReleaseProducer(); }
+  };
+  using Admission = std::unique_ptr<CPlaybackStatePersistence, ReleaseAdmission>;
+
+  struct EndTransition
+  {
+    bool reopen{true};
+    void operator()(CPlaybackStatePersistence* owner) const { owner->FinishTransition(reopen); }
+  };
+  using ProfileTransition = std::unique_ptr<CPlaybackStatePersistence, EndTransition>;
+
+  [[nodiscard]] Admission TryAdmit()
+  {
+    std::unique_lock lock(m_admissionMutex);
+    if (!m_admissionOpen)
+      return Admission{};
+    ++m_producers;
+    return Admission{this};
+  }
+
+  // Must be called without profile, stack or GUI locks held. The transition owns the closed
+  // gate until settings/database initialization has finished, not just until the drain returns.
+  [[nodiscard]] ProfileTransition CloseAdmissionAndDrain()
+  {
+    {
+      std::unique_lock lock(m_admissionMutex);
+      if (m_transitionActive)
+        return ProfileTransition{};
+      m_transitionActive = true;
+      m_admissionOpen = false;
+      m_admissionChanged.wait(lock, [this] { return m_producers == 0; });
+    }
+    ProfileTransition transition{this};
+    Drain();
+    return transition;
+  }
+
   // All stack aliases share one lane, including paths rewritten by disc selection.
   static std::string LaneKey(const std::string& trackingPath, bool stack)
   {
@@ -130,6 +171,26 @@ public:
   }
 
 private:
+  void ReleaseProducer()
+  {
+    std::unique_lock lock(m_admissionMutex);
+    if (--m_producers == 0)
+      m_admissionChanged.notify_all();
+  }
+
+  void FinishTransition(bool reopen)
+  {
+    std::unique_lock lock(m_admissionMutex);
+    m_admissionOpen = reopen;
+    m_transitionActive = false;
+  }
+
+  std::mutex m_admissionMutex;
+  std::condition_variable m_admissionChanged;
+  size_t m_producers{0};
+  bool m_admissionOpen{true};
+  bool m_transitionActive{false};
+
   struct State
   {
     std::mutex mutex;

@@ -127,6 +127,13 @@ bool CSaveFileState::GetPendingResume(const std::string& path, CBookmark& bookma
   return true;
 }
 
+void CSaveFileState::ClearPendingResumes()
+{
+  std::unique_lock lock(g_pendingResumeMutex);
+  g_pendingResume.clear();
+  // Keep generation allocation monotonic across profile transitions.
+}
+
 bool CSaveFileState::GetFailedResume(const std::string& path, CBookmark& bookmark)
 {
   std::unique_lock lock(g_pendingResumeMutex);

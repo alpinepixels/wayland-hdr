@@ -365,6 +365,12 @@ CApplicationStackHelper::Timeline CApplicationStackHelper::GetPendingTimeline(
   return it == m_pendingTimelines.end() ? Timeline{} : it->second;
 }
 
+void CApplicationStackHelper::ClearPendingTimelines()
+{
+  std::unique_lock stackLock(m_critSection);
+  m_pendingTimelines.clear();
+}
+
 void CApplicationStackHelper::RetirePendingTimeline(const std::string& databaseFolder,
                                                     const Timeline& timeline)
 {

@@ -23,6 +23,7 @@ public:
   CApplicationPlayerCallback() = default;
   ~CApplicationPlayerCallback() override;
   void DrainPlaybackStatePersistence();
+  [[nodiscard]] CPlaybackStatePersistence::ProfileTransition BeginPlaybackPersistenceProfileTransition();
   void PersistNextStackPartBookmark(const std::string& path);
 
   void OnPlayBackEnded() override;

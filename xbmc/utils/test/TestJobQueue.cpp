@@ -406,3 +406,40 @@ TEST_F(TestJobQueue, SynchronousPersistenceFallbackDrainsCancelledWorker)
   persistence.Submit("video://sync-cancel", [&] { completed.push_back(2); return true; }, true);
   EXPECT_EQ((std::vector<int>{1, 2}), completed);
 }
+
+TEST_F(TestJobQueue, ProfileTransitionDrainsAdmittedProducerAndRejectsLateAdmission)
+{
+  CPlaybackStatePersistence persistence;
+  auto admission{persistence.TryAdmit()};
+  ASSERT_TRUE(admission);
+  std::atomic<bool> persisted{false};
+  auto transitionFuture = std::async(std::launch::async, [&] {
+    return persistence.CloseAdmissionAndDrain();
+  });
+  const bool closed{poll([&] { return !persistence.TryAdmit(); })};
+  persistence.Submit("profile://old", [&] { persisted = true; return true; });
+  admission.reset();
+  auto transition{transitionFuture.get()};
+  ASSERT_TRUE(transition);
+  EXPECT_TRUE(closed);
+  EXPECT_TRUE(persisted.load());
+  EXPECT_FALSE(persistence.TryAdmit());
+  EXPECT_FALSE(persistence.CloseAdmissionAndDrain());
+  transition.reset();
+  EXPECT_TRUE(persistence.TryAdmit());
+}
+
+TEST_F(TestJobQueue, FailedProfileInitializationKeepsAdmissionClosedUntilRecovery)
+{
+  CPlaybackStatePersistence persistence;
+  auto transition{persistence.CloseAdmissionAndDrain()};
+  ASSERT_TRUE(transition);
+  transition.get_deleter().reopen = false;
+  transition.reset();
+  EXPECT_FALSE(persistence.TryAdmit());
+  auto recovery{persistence.CloseAdmissionAndDrain()};
+  ASSERT_TRUE(recovery);
+  EXPECT_FALSE(persistence.TryAdmit());
+  recovery.reset();
+  EXPECT_TRUE(persistence.TryAdmit());
+}

@@ -14,6 +14,7 @@
 #include "threads/CriticalSection.h"
 
 #include <memory>
+#include <mutex>
 #include <stdint.h>
 #include <vector>
 
@@ -126,7 +127,7 @@ public:
     Loads the master user.  Identical to LoadProfile(MASTER_PROFILE_ID) but doesn't
     update the last logged in details
     */
-  void LoadMasterProfileForLogin();
+  bool LoadMasterProfileForLogin();
 
   /*! \brief Retrieve the last used profile index
     \return the last used profile that logged in.  Does not count the
@@ -215,6 +216,8 @@ private:
   int m_nextProfileId{
       MASTER_PROFILE_ID}; // for tracking the next available id to give to a new profile to ensure id's are not re-used
   mutable CCriticalSection m_critical;
+  // Held outside m_critical across the playback drain and profile switch.
+  std::mutex m_profileTransitionMutex;
 
   // Event properties
   std::unique_ptr<CEventLogManager> m_eventLogs;

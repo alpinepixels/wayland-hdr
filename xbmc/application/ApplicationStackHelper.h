@@ -57,6 +57,7 @@ public:
   Timeline CaptureDiscStackTimeline(const CFileItem& playedFile);
   bool PublishPendingTimeline(const std::string& databaseFolder, const Timeline& timeline);
   Timeline GetPendingTimeline(const std::string& databaseFolder, const std::string& path) const;
+  void ClearPendingTimelines();
   void RetirePendingTimeline(const std::string& databaseFolder, const Timeline& timeline);
 
   /*!

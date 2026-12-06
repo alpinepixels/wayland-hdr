@@ -373,6 +373,10 @@ bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
 void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
                                                    const CBookmark& bookmarkParam)
 {
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
+
   auto& components{CServiceBroker::GetAppComponents()};
   const auto stackHelper{components.GetComponent<CApplicationStackHelper>()};
   const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
@@ -498,6 +502,9 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
 
 void CApplicationPlayerCallback::PersistNextStackPartBookmark(const std::string& path)
 {
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
   if (path.empty() || !CServiceBroker::GetSettingsComponent()
                            ->GetProfileManager()->GetCurrentProfile().canWriteDatabases())
     return;
@@ -543,6 +550,22 @@ void CApplicationPlayerCallback::PersistNextStackPartBookmark(const std::string&
           CSaveFileState::CompletePendingResume(path, generation, persisted);
         return persisted;
       }, !pending);
+}
+
+CPlaybackStatePersistence::ProfileTransition
+CApplicationPlayerCallback::BeginPlaybackPersistenceProfileTransition()
+{
+  auto transition{m_playbackStatePersistence.CloseAdmissionAndDrain()};
+  if (transition)
+  {
+    // No old producer can publish after the drain. Failed intents are diagnostic only and
+    // must not follow the user into a different profile, even one sharing the same database.
+    CSaveFileState::ClearPendingResumes();
+    const auto stackHelper{CServiceBroker::GetAppComponents().GetComponent<CApplicationStackHelper>()};
+    stackHelper->ClearPendingTimelines();
+    stackHelper->Clear();
+  }
+  return transition;
 }
 
 void CApplicationPlayerCallback::DrainPlaybackStatePersistence()
@@ -659,6 +682,9 @@ void CApplicationPlayerCallback::OnAVStarted(const CFileItem& file)
 
 void CApplicationPlayerCallback::RequestVideoSettings(const CFileItem& fileItem)
 {
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
   CVideoDatabase dbs;
   if (dbs.Open())
   {
@@ -680,6 +706,9 @@ void CApplicationPlayerCallback::RequestVideoSettings(const CFileItem& fileItem)
 void CApplicationPlayerCallback::StoreVideoSettings(const CFileItem& fileItem,
                                                     const CVideoSettings& vs)
 {
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
   CVideoDatabase dbs;
   if (dbs.Open())
   {
