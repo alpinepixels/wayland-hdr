@@ -305,6 +305,7 @@ bool CFileCache::Open(const CURL& url)
   std::unique_lock lock(m_sync);
 
   m_sourcePath = url.GetRedacted();
+  m_exactHttpTailSeek = url.IsProtocol("http") || url.IsProtocol("https");
   m_n3ReadDiagnosticBudget = N3_READ_DIAGNOSTIC_BUDGET;
 
   const auto openOperation = m_operationSequence.Next(generation, SourceOperationKind::OPEN);
@@ -1376,8 +1377,15 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
       return -1;
     }
 
-    // Never request closer to end than one chunk. Speeds up tag reading
-    const int64_t seekPos = std::min(iTarget, std::max((int64_t)0, m_fileSize - m_chunkSize));
+    // HTTP range sources can satisfy a byte-accurate seek without acquiring
+    // preceding tail data. Preserve the historical tag-reading preroll for
+    // other transports and the existing handling of the EOF boundary itself.
+    const int64_t fileSize = m_fileSize.load();
+    const bool exactHttpPosition = m_exactHttpTailSeek && fileSize > 0 &&
+                                   iTarget >= 0 && iTarget < fileSize;
+    const int64_t seekPos = exactHttpPosition
+                                ? iTarget
+                                : std::min(iTarget, std::max(int64_t{0}, fileSize - m_chunkSize));
 
     CSourceGeneration::Token generation;
     uint64_t oldGeneration;

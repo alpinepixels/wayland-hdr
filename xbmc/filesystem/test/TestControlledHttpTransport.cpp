@@ -258,6 +258,20 @@ public:
     return m_condition.wait_for(lock, 1s, [this, count] { return m_bodyBytesSent >= count; });
   }
 
+  [[nodiscard]] bool WaitForRangeBodyBytesAtLeast(std::string_view path,
+                                                  int64_t offset,
+                                                  std::size_t count)
+  {
+    const std::string range = "bytes=" + std::to_string(offset) + "-";
+    std::unique_lock lock(m_mutex);
+    return m_condition.wait_for(lock, 1s, [&]
+    {
+      return std::any_of(m_requests.begin(), m_requests.end(), [&](const Request& request)
+                         { return request.path == path && request.method == "GET" &&
+                                  request.range == range && request.bodyBytes >= count; });
+    });
+  }
+
   [[nodiscard]] const std::vector<char>& Content() const { return m_content; }
 
 private:
@@ -298,6 +312,30 @@ private:
         return false;
       data += sent;
       size -= static_cast<std::size_t>(sent);
+    }
+    return true;
+  }
+
+  // Account for bytes accepted by the socket even when a later send fails.
+  // Bound each blocking write: a whole-response send can withhold progress
+  // while the client has already consumed bytes and stopped reading ahead.
+  bool SendBody(int fd, const char* data, std::size_t size, std::size_t requestIndex)
+  {
+    constexpr std::size_t writeChunk = 4096;
+    while (size != 0)
+    {
+      const ssize_t sent = send(fd, data, std::min(size, writeChunk), MSG_NOSIGNAL);
+      if (sent <= 0)
+        return false;
+      const auto count = static_cast<std::size_t>(sent);
+      {
+        std::lock_guard lock(m_mutex);
+        m_bodyBytesSent += count;
+        m_requests[requestIndex].bodyBytes += count;
+      }
+      m_condition.notify_all();
+      data += count;
+      size -= count;
     }
     return true;
   }
@@ -399,12 +437,10 @@ private:
     if (stall)
     {
       // Let Curl finish Connect() while leaving the following source Read blocked.
-      if (!SendAll(fd, m_content.data() + begin, 1))
+      if (!SendBody(fd, m_content.data() + begin, 1, requestIndex))
         return false;
       {
         std::lock_guard lock(m_mutex);
-        ++m_bodyBytesSent;
-        ++m_requests[requestIndex].bodyBytes;
         m_stallReady = true;
       }
       m_condition.notify_all();
@@ -435,14 +471,8 @@ private:
 
     if (request.path == "/disconnect" && getCount == 1)
     {
-      if (!SendAll(fd, m_content.data() + begin, 1))
+      if (!SendBody(fd, m_content.data() + begin, 1, requestIndex))
         return false;
-      {
-        std::lock_guard lock(m_mutex);
-        ++m_bodyBytesSent;
-        ++m_requests[requestIndex].bodyBytes;
-      }
-      m_condition.notify_all();
       std::unique_lock lock(m_mutex);
       m_condition.wait(lock, [&] { return m_releaseDisconnect || m_stopping; });
       return false;
@@ -455,14 +485,8 @@ private:
       dataOffset++;
       bytesToSend--;
     }
-    if (!SendAll(fd, m_content.data() + dataOffset, bytesToSend))
+    if (!SendBody(fd, m_content.data() + dataOffset, bytesToSend, requestIndex))
       return false;
-    {
-      std::lock_guard lock(m_mutex);
-      m_bodyBytesSent += bytesToSend;
-      m_requests[requestIndex].bodyBytes += bytesToSend;
-    }
-    m_condition.notify_all();
     return request.path != "/disconnect" || getCount != 1;
   }
 
@@ -830,6 +854,70 @@ TEST(TestControlledHttpTransport, NormalReadAndSeekThroughFileCache)
   cache.Close();
 }
 
+TEST(TestControlledHttpTransport, ExactHttpTailSeekAcquiresOnlyRequestedBytes)
+{
+  CControlledHttpServer server;
+  ASSERT_TRUE(server.Start());
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  ASSERT_TRUE(settings);
+  struct RestoreCacheMemory
+  {
+    std::shared_ptr<CSettings> settings;
+    int value;
+    ~RestoreCacheMemory() { settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, value); }
+  } restore{settings, settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE)};
+  ASSERT_TRUE(settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, 2));
+
+  // This endpoint stalls its initial GET after one byte, so the tail cannot
+  // have been read ahead and the seek must establish a new source position.
+  constexpr std::string_view path = "/seek";
+  CFileCache cache(XFILE::READ_MULTI_STREAM);
+  ASSERT_TRUE(cache.Open(CURL{server.Url(path)}));
+  ASSERT_TRUE(server.WaitForStalledRequest());
+  char first{};
+  ASSERT_EQ(1, cache.Read(&first, 1));
+  ASSERT_EQ(server.Content().front(), first);
+
+  const int64_t length = static_cast<int64_t>(server.Content().size());
+  constexpr int64_t tailBytes = 76;
+  const int64_t tail = length - tailBytes;
+  ASSERT_EQ(tail, cache.Seek(tail, SEEK_SET));
+  std::array<char, tailBytes> bytes{};
+  size_t consumed = 0;
+  while (consumed < bytes.size())
+  {
+    const ssize_t count = cache.Read(bytes.data() + consumed, bytes.size() - consumed);
+    ASSERT_GT(count, 0);
+    ASSERT_LE(static_cast<size_t>(count), bytes.size() - consumed);
+    consumed += static_cast<size_t>(count);
+  }
+  EXPECT_TRUE(std::equal(bytes.begin(), bytes.end(), server.Content().begin() + tail));
+  ASSERT_EQ(0, cache.Read(&first, 1));
+  ASSERT_TRUE(server.SawRange(path, tail))
+      << "HTTP tail seek must request the exact logical byte offset";
+  ASSERT_TRUE(server.WaitForBodyBytesAtLeast(1 + tailBytes));
+  const auto requests = server.GetRequests();
+  const std::string expectedRange = "bytes=" + std::to_string(tail) + "-";
+  const auto exact = std::find_if(requests.begin(), requests.end(), [&](const auto& request)
+                                 { return request.method == "GET" && request.range == expectedRange; });
+  ASSERT_NE(requests.end(), exact);
+  EXPECT_EQ(static_cast<size_t>(tailBytes), exact->bodyBytes);
+  RecordProperty("tail_http_body_bytes", std::to_string(exact->bodyBytes));
+
+  // Earlier metadata must still be readable on demand, even after true EOF.
+  const int64_t earlier = tail - 4096;
+  ASSERT_EQ(earlier, cache.Seek(earlier, SEEK_SET));
+  ASSERT_EQ(1, cache.Read(&first, 1));
+  EXPECT_EQ(server.Content()[earlier], first);
+  EXPECT_TRUE(server.SawRange(path, earlier));
+  // Returning to the original retained region must not inherit tail EOF.
+  ASSERT_EQ(0, cache.Seek(0, SEEK_SET));
+  ASSERT_EQ(1, cache.Read(&first, 1));
+  EXPECT_EQ(server.Content().front(), first);
+  cache.Close();
+}
+
 TEST(TestControlledHttpTransport, RetainedFileCacheReadDoesNotIssueAnotherRangeRequest)
 {
   CControlledHttpServer server;
@@ -852,10 +940,19 @@ TEST(TestControlledHttpTransport, RetainedFileCacheReadDoesNotIssueAnotherRangeR
   constexpr std::string_view path = "/retained-cache";
   CFileCache cache(XFILE::READ_MULTI_STREAM);
   ASSERT_TRUE(cache.Open(CURL{server.Url(path)}));
-  std::array<char, 1> initial{};
-  ASSERT_EQ(1, cache.Read(initial.data(), initial.size()));
-  EXPECT_EQ(server.Content()[0], initial[0]);
+  // Establish the entire retained region before revoking the initial source.
+  std::array<char, 4096> initial{};
+  std::size_t consumed = 0;
+  while (consumed < initial.size())
+  {
+    const ssize_t count = cache.Read(initial.data() + consumed, initial.size() - consumed);
+    ASSERT_GT(count, 0);
+    ASSERT_LE(static_cast<std::size_t>(count), initial.size() - consumed);
+    consumed += static_cast<std::size_t>(count);
+  }
+  ASSERT_TRUE(std::equal(initial.begin(), initial.end(), server.Content().begin()));
   ASSERT_TRUE(server.WaitForGetRequest(path));
+  ASSERT_TRUE(server.WaitForBodyBytesAtLeast(initial.size()));
 
   constexpr int64_t target = 4 * 1024 * 1024;
   ASSERT_EQ(target, cache.Seek(target, SEEK_SET));
@@ -864,7 +961,7 @@ TEST(TestControlledHttpTransport, RetainedFileCacheReadDoesNotIssueAnotherRangeR
   EXPECT_EQ(server.Content()[target], atTarget[0]);
   ASSERT_TRUE(server.WaitForGetRequest(path, 2));
   ASSERT_TRUE(server.SawRange(path, target));
-  ASSERT_TRUE(server.WaitForBodyBytesAtLeast(1));
+  ASSERT_TRUE(server.WaitForRangeBodyBytesAtLeast(path, target, 1));
 
   const std::size_t rangeGetsBefore = server.GetRangeGetCount(path);
   const std::size_t bodyBytesBefore = server.GetBodyBytesSent();

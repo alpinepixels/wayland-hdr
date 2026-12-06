@@ -164,6 +164,7 @@ public:
     int m_seekPossible = 0;
     std::unique_ptr<IFileCacheSource> m_source;
     std::string m_sourcePath;
+    bool m_exactHttpTailSeek{false};
     CEvent m_seekEvent;
     CEvent m_seekEnded;
     std::atomic<int> m_seekError{0};
