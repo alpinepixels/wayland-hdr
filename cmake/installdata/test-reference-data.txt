@@ -63,6 +63,8 @@ xbmc/cores/VideoPlayer/test/testdata/h264_8bit_320x240.mkv
 xbmc/cores/VideoPlayer/test/testdata/seek_h264_160x90_10fps.mkv
 xbmc/cores/VideoPlayer/test/testdata/seek_h264_raw_no_timestamps.h264
 xbmc/cores/VideoPlayer/test/testdata/seek_hevc_64x64_5fps.mkv
+xbmc/cores/VideoPlayer/test/testdata/seek_h264_reordered.mp4
+xbmc/cores/VideoPlayer/test/testdata/seek_hevc10_audio.mp4
 xbmc/video/test/testdata/moviestack_ab/Movie-(2001)/Movie-(2001)A.mp4
 xbmc/video/test/testdata/moviestack_ab/Movie-(2001)/Movie-(2001)B.mp4
 xbmc/video/test/testdata/moviestack_part/Movie_(2001)/Movie_(2001)_part1.mkv

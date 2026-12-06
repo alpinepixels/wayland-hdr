@@ -806,8 +806,16 @@ void CDVDDemuxFFmpeg::ClearSeekRecoveryPacket()
 
 bool CDVDDemuxFFmpeg::CanTransferSeekRecoveryPacket(const DemuxPacket* packet) const
 {
-  return packet && packet->iStreamId >= 0 && m_currentPts != DVD_NOPTS_VALUE && m_bMatroska &&
-         !m_checkTransportStream && m_pInput && !m_pInput->IsRealtime() && !IsStreaming();
+  // MOV time seeks can also leave a fully materialized packet at the timestamp frontier.
+  // Keep the existing analysis/timeline contract; do not admit unknown or estimated timelines.
+  const bool movWithKnownTimeline = m_pFormatContext && m_pFormatContext->iformat &&
+                          strcmp(m_pFormatContext->iformat->name, "mov,mp4,m4a,3gp,3g2,mj2") == 0 &&
+                          m_pFormatContext->start_time != AV_NOPTS_VALUE &&
+                          m_pFormatContext->duration > 0 &&
+                          m_pFormatContext->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE;
+  return packet && packet->iStreamId >= 0 && m_currentPts != DVD_NOPTS_VALUE &&
+         (m_bMatroska || movWithKnownTimeline) && !m_checkTransportStream && m_pInput &&
+         !m_pInput->IsRealtime() && !IsStreaming();
 }
 
 void CDVDDemuxFFmpeg::Abort()

@@ -511,6 +511,7 @@ public:
   int RetainedAvPacketResult() const { return m_pkt.result; }
   double CurrentPts() const { return m_currentPts; }
   bool HasSeekRecoveryPacket() const { return m_seekRecoveryPacket != nullptr; }
+  const DemuxPacket* PendingSeekPacket() const { return m_seekRecoveryPacket; }
   bool CanTransfer(const DemuxPacket* packet) const
   {
     return CanTransferSeekRecoveryPacket(packet);
@@ -677,4 +678,85 @@ TEST(TestDVDDemuxFFmpegStreamControl, RawH264WithoutTimestampsUsesUnchangedFallb
   EXPECT_LT(demux.RetainedAvPacketResult(), 0)
       << "the raw elementary-stream seek reaches EOF without a timed recovery packet";
   EXPECT_EQ(demux.Read(), nullptr);
+}
+
+TEST(TestDVDDemuxFFmpegStreamControl, MovSeekRecoveryTransfersPreparedPacket)
+{
+  for (const std::string relativeFixture :
+       {"xbmc/cores/VideoPlayer/test/testdata/seek_h264_reordered.mp4",
+        "xbmc/cores/VideoPlayer/test/testdata/seek_hevc10_audio.mp4"})
+  {
+    SCOPED_TRACE(relativeFixture);
+    const std::string fixture = XBMC_REF_FILE_PATH(relativeFixture);
+    const auto bytes = LoadFixture(fixture);
+    ASSERT_FALSE(bytes.empty());
+    auto input = std::make_shared<FixtureInputStream>(CFileItem(fixture, false), bytes);
+    PlaybackDemux demux;
+    ASSERT_TRUE(demux.Open(input, false));
+    ASSERT_GT(demux.GetStreamLength(), 6000);
+    using Packet = std::unique_ptr<DemuxPacket, decltype(&CDVDDemuxUtils::FreeDemuxPacket)>;
+    for (const int target : {2000, 5000})
+    {
+      double start = DVD_NOPTS_VALUE;
+      ASSERT_TRUE(demux.SeekTime(target, true, &start));
+      EXPECT_DOUBLE_EQ(start, DVD_MSEC_TO_TIME(target));
+      ASSERT_NE(demux.CurrentPts(), DVD_NOPTS_VALUE);
+      ASSERT_TRUE(demux.HasSeekRecoveryPacket()) << "MOV must transfer its prepared recovery packet";
+      const auto* pending = demux.PendingSeekPacket();
+      ASSERT_GT(pending->iSize, 0);
+      const auto pts = pending->pts;
+      const auto dts = pending->dts;
+      const auto duration = pending->duration;
+      const auto id = pending->iStreamId;
+      const auto recovery = pending->recoveryPoint;
+      const auto boundary = pending->m_recoveryBoundary;
+      const auto classified = pending->m_recoveryBoundaryClassified;
+      const auto sideData = pending->iSideDataElems;
+      const std::vector<uint8_t> payload(pending->pData, pending->pData + pending->iSize);
+      const auto reads = input->ReadCalls();
+      const auto seeks = input->SeekCalls();
+      const auto acquired = input->BytesRead();
+      EXPECT_EQ(demux.RetainedAvPacketResult(), -1);
+      Packet first(demux.Read(), &CDVDDemuxUtils::FreeDemuxPacket);
+      ASSERT_NE(first, nullptr);
+      EXPECT_EQ(first.get(), pending);
+      EXPECT_EQ(first->iStreamId, id);
+      EXPECT_DOUBLE_EQ(first->pts, pts);
+      EXPECT_DOUBLE_EQ(first->dts, dts);
+      EXPECT_DOUBLE_EQ(first->duration, duration);
+      EXPECT_EQ(first->recoveryPoint, recovery);
+      EXPECT_EQ(first->m_recoveryBoundary, boundary);
+      EXPECT_EQ(first->m_recoveryBoundaryClassified, classified);
+      EXPECT_EQ(first->iSideDataElems, sideData);
+      ASSERT_EQ(first->iSize, static_cast<int>(payload.size()));
+      EXPECT_TRUE(std::equal(payload.begin(), payload.end(), first->pData));
+      EXPECT_EQ(input->ReadCalls(), reads);
+      EXPECT_EQ(input->SeekCalls(), seeks);
+      EXPECT_EQ(input->BytesRead(), acquired);
+      EXPECT_FALSE(demux.HasSeekRecoveryPacket());
+      Packet next(demux.Read(), &CDVDDemuxUtils::FreeDemuxPacket);
+      ASSERT_NE(next, nullptr);
+      EXPECT_NE(next.get(), first.get());
+      EXPECT_TRUE(next->iStreamId != id || next->pts != pts || next->dts != dts);
+    }
+
+    ASSERT_TRUE(demux.SeekTime(2000, true));
+    ASSERT_TRUE(demux.HasSeekRecoveryPacket());
+    demux.Flush();
+    EXPECT_FALSE(demux.HasSeekRecoveryPacket());
+    ASSERT_TRUE(demux.SeekTime(5000, true));
+    ASSERT_TRUE(demux.HasSeekRecoveryPacket());
+    ASSERT_TRUE(demux.SeekTime(2000, true));
+    ASSERT_TRUE(demux.HasSeekRecoveryPacket());
+    const auto* replacement = demux.PendingSeekPacket();
+    Packet first(demux.Read(), &CDVDDemuxUtils::FreeDemuxPacket);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(first.get(), replacement);
+    EXPECT_FALSE(demux.HasSeekRecoveryPacket());
+    ASSERT_TRUE(demux.SeekTime(5000, true));
+    EXPECT_FALSE(demux.SeekTime(20000, true));
+    EXPECT_FALSE(demux.HasSeekRecoveryPacket());
+    demux.Dispose();
+    EXPECT_FALSE(demux.HasSeekRecoveryPacket());
+  }
 }
