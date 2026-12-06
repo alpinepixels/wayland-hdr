@@ -941,8 +941,7 @@ LibplaceboSourceFrameDescriptionStatus PopulateLibplaceboEnhancementLayerDescrip
   frame.crop = {0.0F, 0.0F, static_cast<float>(importedLayout.decodedWidth),
                 static_cast<float>(importedLayout.decodedHeight)};
   frame.rotation = PL_ROTATION_0;
-  frame.acquire = nullptr;
-  frame.release = nullptr;
+  // Description does not own the mapped frame or its synchronization state.
   return LibplaceboSourceFrameDescriptionStatus::SUCCESS;
 }
 
