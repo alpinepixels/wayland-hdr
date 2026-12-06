@@ -55,6 +55,7 @@ void CApplicationStackHelper::Clear()
   m_stackPaths.clear();
   m_originalStackItems.Clear();
   m_oldStackPath.clear();
+  ++m_stackPathGeneration;
   m_stackMap.clear();
   m_timelineDirty = false;
   m_wasDiscStack = false;
@@ -552,26 +553,30 @@ std::chrono::milliseconds CApplicationStackHelper::GetStackPartStartTime(
   return 0ms;
 }
 
-void CApplicationStackHelper::SetStackFileIds(int fileId)
+CApplicationStackHelper::StackFileIdentity CApplicationStackHelper::CaptureStackFileIdentity(
+    const CFileItem& item, CFileItem& snapshot) const
 {
   std::unique_lock stackLock(m_critSection);
-
-  for (const auto& stackMapItem : m_stackMap | std::views::values)
-    stackMapItem->stackItem->GetVideoInfoTag()->m_iFileId = fileId;
+  const auto part{GetStackPartInformation(item)};
+  if (!part || !part->stackItem)
+    return {};
+  snapshot = *part->stackItem;
+  return {part->stackItem, m_stackPathGeneration, m_oldStackPath};
 }
 
-void CApplicationStackHelper::SetStackFileIds(
-    const std::shared_ptr<const CFileItem>& stackItem, int fileId)
+bool CApplicationStackHelper::SetStackFileIds(const StackFileIdentity& identity, int fileId)
 {
-  if (!stackItem)
-    return;
+  if (!identity.stackItem || fileId <= 0)
+    return false;
 
   std::unique_lock stackLock(m_critSection);
-  for (const auto& info : m_stackMap | std::views::values)
-  {
-    if (info->stackItem == stackItem)
-      info->stackItem->GetVideoInfoTag()->m_iFileId = fileId;
-  }
+  if (identity.pathGeneration != m_stackPathGeneration || m_stackMap.empty())
+    return false;
+  const auto& item{m_stackMap.begin()->second->stackItem};
+  if (item != identity.stackItem)
+    return false;
+  item->GetVideoInfoTag()->m_iFileId = fileId;
+  return true;
 }
 
 void CApplicationStackHelper::SetStackPartStreamDetails(const CFileItem& item)
@@ -603,8 +608,12 @@ void CApplicationStackHelper::SetStackPartStartTime(const CFileItem& item,
   }
 }
 
-void CApplicationStackHelper::SetStackDynPaths(const std::string& newPath) const
+void CApplicationStackHelper::SetStackDynPaths(const std::string& newPath)
 {
+  std::unique_lock stackLock(m_critSection);
+  if (m_stackMap.empty() || m_stackMap.begin()->second->stackItem->GetDynPath() == newPath)
+    return;
+  ++m_stackPathGeneration;
   for (const auto& stackMapItem : m_stackMap | std::views::values)
     stackMapItem->stackItem->SetDynPath(newPath);
 }
@@ -630,13 +639,18 @@ void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
   }
   const int partNumber{static_cast<int>(std::ranges::distance(paths.begin(), it))};
 
+  const std::string& newPath{item.GetDynPath()};
+  const std::string oldPath{m_stackPaths[partNumber]};
+  if (newPath == oldPath)
+    return;
+  if (m_stackMap.contains(newPath))
+    return; // Do not collapse two distinct parts into one map entry.
+
   // Save current (old) stack:// path
   m_oldStackPath = stackedPath;
 
   // Update the stack map with the new path for this part
   // Update the key (the path) in the map
-  const std::string& newPath{item.GetDynPath()};
-  const std::string oldPath{m_stackPaths[partNumber]};
   auto node{m_stackMap.extract(oldPath)};
   node.key() = newPath;
   node.mapped()->stackItem->SetPath(newPath);

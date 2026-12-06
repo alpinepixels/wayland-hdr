@@ -301,17 +301,9 @@ void UpdateStackAndItem(const CFileItem& file,
                         CFileItem& fileItem,
                         CBookmark& bookmark,
                         const std::shared_ptr<CApplicationStackHelper>& stackHelper,
+                        const CApplicationStackHelper::StackFileIdentity& identity,
                         CApplicationStackHelper::Timeline& timeline)
 {
-  // Get stack component (current fileItem refers to single part)
-  if (const auto part{stackHelper->GetStack(file)}; part)
-    fileItem = *part;
-  else
-  {
-    CLog::LogF(LOGERROR, "Stack part {} not found in stack", file.GetPath());
-    return;
-  }
-
   if (stackHelper->WasPlayingDiscStack())
   {
     timeline = stackHelper->CaptureDiscStackTimeline(file);
@@ -322,7 +314,7 @@ void UpdateStackAndItem(const CFileItem& file,
           file.GetVideoInfoTag()->m_streamDetails; // Update streamdetails
     }
 
-    const std::string oldStackPath{stackHelper->GetOldStackDynPath()};
+    const std::string& oldStackPath{identity.oldPath};
     if (!oldStackPath.empty())
     {
       fileItem.SetProperty("new_stack_path", true);
@@ -384,6 +376,7 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
   CFileItem fileItem{file};
   CBookmark bookmark{bookmarkParam};
   CApplicationStackHelper::Timeline timeline;
+  CApplicationStackHelper::StackFileIdentity stackIdentity;
 
   // Make sure we don't reset existing bookmark etc. on eg. player start failure
   if (bookmark.timeInSeconds == 0.0)
@@ -402,8 +395,9 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
 #endif
 
     // Update the stack
-    if (stackHelper->GetStack(file) != nullptr)
-      UpdateStackAndItem(file, fileItem, bookmark, stackHelper, timeline);
+    stackIdentity = stackHelper->CaptureStackFileIdentity(file, fileItem);
+    if (stackIdentity.stackItem)
+      UpdateStackAndItem(file, fileItem, bookmark, stackHelper, stackIdentity, timeline);
 
     if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
         IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
@@ -429,7 +423,6 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
           .canWriteDatabases())
   {
     const bool isVideo{VIDEO::IsVideo(fileItem)};
-    const auto stackItem{isVideo ? stackHelper->GetStack(file) : nullptr};
     const std::string databaseFolder{
         timeline ? CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetDatabaseFolder()
                  : std::string{}};
@@ -441,12 +434,12 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
     const std::string trackingPath{CSaveFileState::GetProgressTrackingFile(fileItem)};
     const bool updatePlayCount{UpdatePlayCount(fileItem, bookmark)};
     // Path rewrites must not reorder stack progress or cancelled handover bookmarks.
-    const auto laneKey{CPlaybackStatePersistence::LaneKey(trackingPath, stackItem != nullptr)};
+    const auto laneKey{CPlaybackStatePersistence::LaneKey(trackingPath, stackIdentity.stackItem != nullptr)};
     m_playbackStatePersistence.Submit(
         laneKey,
         [fileItem = std::move(fileItem), bookmark = std::move(bookmark), updatePlayCount,
          trackingPath, pendingGeneration, hasPendingResume, isVideo, stackHelper,
-         stackItem, timeline, databaseFolder, pendingTimeline]() mutable -> bool {
+         stackIdentity, timeline, databaseFolder, pendingTimeline]() mutable -> bool {
           bool persisted{false};
           try
           {
@@ -494,7 +487,7 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
             CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, persisted);
 
           if (persisted && isVideo && fileItem.HasVideoInfoTag())
-            stackHelper->SetStackFileIds(stackItem, fileItem.GetVideoInfoTag()->m_iFileId);
+            stackHelper->SetStackFileIds(stackIdentity, fileItem.GetVideoInfoTag()->m_iFileId);
           return persisted;
         }, (isVideo && !hasPendingResume) || (timeline && !pendingTimeline));
   }

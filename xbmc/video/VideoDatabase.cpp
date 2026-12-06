@@ -6974,6 +6974,130 @@ void CVideoDatabase::UpdateFanart(const CFileItem& item, VideoDbContentType type
   }
 }
 
+std::optional<int> CVideoDatabase::ReconcileStackFileIdentity(const CFileItem& item,
+                                                               const std::string& path,
+                                                               int targetId)
+{
+  assert(InTransaction());
+  const auto* tag{item.GetVideoInfoTag()};
+  const auto type{item.GetVideoContentType()};
+  const int mediaId{tag->m_iDbId};
+  const std::string oldPath{item.GetProperty("old_stack_path").asString()};
+  if (!URIUtils::IsStack(oldPath) || !URIUtils::IsStack(path) || targetId <= 0)
+    return std::nullopt;
+
+  // Unlike GetFileId(), this cannot fall back to a different playlist of the same discs.
+  // The full stack path is stored as strFileName. Reject duplicate/failed lookups.
+  const auto exactId = [&](const std::string& stack) -> std::optional<int>
+  {
+    if (!m_pDS->query(PrepareSQL("SELECT idFile, strFileName FROM files WHERE strFileName='%s'",
+                                stack.c_str())) ||
+        m_pDS->num_rows() > 1 ||
+        (!m_pDS->eof() && m_pDS->fv(1).get_asString() != stack))
+    {
+      m_pDS->close();
+      return std::nullopt;
+    }
+    const int id{m_pDS->eof() ? -1 : m_pDS->fv(0).get_asInt()};
+    m_pDS->close();
+    return id;
+  };
+  const auto source{exactId(oldPath)};
+  const auto target{exactId(path)};
+  if (!source || !target || *target != targetId)
+    return std::nullopt;
+
+  // Establish media ownership without using a listing's stale idFile. Do not steal
+  // extras, versions belonging to another movie, or files shared by other media.
+  struct Ownership
+  {
+    bool matching{false};
+    bool foreign{false};
+  };
+  const auto ownership = [&](int id) -> std::optional<Ownership>
+  {
+    if (!m_pDS->query(PrepareSQL(
+            "SELECT 'movie', idMovie, -1 FROM movie WHERE idFile=%i "
+            "UNION ALL SELECT 'episode', idEpisode, 0 FROM episode WHERE idFile=%i "
+            "UNION ALL SELECT 'musicvideo', idMVideo, 0 FROM musicvideo WHERE idFile=%i "
+            "UNION ALL SELECT media_type, idMedia, itemType FROM videoversion WHERE idFile=%i",
+            id, id, id, id)))
+    {
+      m_pDS->close();
+      return std::nullopt;
+    }
+    Ownership result;
+    while (!m_pDS->eof())
+    {
+      const std::string mediaType{m_pDS->fv(0).get_asString()};
+      const int owner{m_pDS->fv(1).get_asInt()};
+      const int asset{m_pDS->fv(2).get_asInt()};
+      const bool matches{owner == mediaId &&
+          ((type == VideoDbContentType::MOVIES && mediaType == "movie" &&
+            (asset == -1 || asset == static_cast<int>(VideoAssetType::VERSION))) ||
+           (type == VideoDbContentType::EPISODES && mediaType == "episode"))};
+      result.matching |= matches;
+      result.foreign |= !matches;
+      m_pDS->next();
+    }
+    m_pDS->close();
+    return result;
+  };
+  const auto destinationOwner{ownership(targetId)};
+  if (!destinationOwner || destinationOwner->foreign)
+    return std::nullopt;
+  if (destinationOwner->matching)
+    return -1; // Already reconciled, or an existing version of the same movie.
+  if (*source <= 0 || *source == targetId)
+  {
+    // An unindexed removable disc has no library relationship to transfer. An
+    // already retired predecessor must not cause another destructive operation.
+    if (type == VideoDbContentType::UNKNOWN)
+      return -1;
+    return std::nullopt; // No exact predecessor for a destructive transfer.
+  }
+  const auto sourceOwner{ownership(*source)};
+  if (!sourceOwner || sourceOwner->foreign ||
+      (type != VideoDbContentType::UNKNOWN && !sourceOwner->matching))
+    return std::nullopt;
+
+  // Preserve durable progress from the predecessor before this transaction applies
+  // the newly measured progress. The target may have been created by timeline persistence.
+  if (!m_pDS->query(PrepareSQL("SELECT playCount, dateAdded FROM files WHERE idFile=%i", *source)) ||
+      m_pDS->num_rows() != 1)
+  {
+    m_pDS->close();
+    return std::nullopt;
+  }
+  const auto count{m_pDS->fv(0).get_asInt64()};
+  const bool hasDate{!m_pDS->fv(1).get_isNull()};
+  const std::string date{m_pDS->fv(1).get_asString()};
+  m_pDS->close();
+  if (count < 0 || count > std::numeric_limits<int>::max())
+    return std::nullopt;
+  m_pDS->exec(PrepareSQL("UPDATE files SET playCount=%i WHERE idFile=%i",
+                         static_cast<int>(count), targetId));
+  if (hasDate)
+    m_pDS->exec(PrepareSQL("UPDATE files SET dateAdded='%s' WHERE idFile=%i", date.c_str(), targetId));
+
+  int reconciled{-1};
+  switch (type)
+  {
+    case VideoDbContentType::MOVIES:
+      reconciled = SetFileForMovie(path, mediaId, *source, targetId);
+      break;
+    case VideoDbContentType::EPISODES:
+      reconciled = SetFileForEpisode(path, mediaId, *source, targetId);
+      break;
+    case VideoDbContentType::UNKNOWN:
+      reconciled = SetFileForUnknown(path, *source, targetId);
+      break;
+    default:
+      return std::nullopt;
+  }
+  return reconciled == targetId ? std::optional<int>{*source} : std::nullopt;
+}
+
 std::optional<CVideoDatabase::PlaybackProgressResult> CVideoDatabase::SavePlaybackProgress(
     const CFileItem& item, const std::string& path, const CBookmark& bookmark, bool updatePlayCount)
 {
@@ -6996,6 +7120,21 @@ std::optional<CVideoDatabase::PlaybackProgressResult> CVideoDatabase::SavePlayba
   PlaybackProgressResult result;
   const auto write = [&]() -> bool
   {
+    const auto* tag{item.HasVideoInfoTag() ? item.GetVideoInfoTag() : nullptr};
+    const auto type{item.GetVideoContentType()};
+    const bool reconcileStack{item.IsStack() && tag &&
+        item.GetProperty("new_stack_path").asBoolean(false) &&
+        (((type == VideoDbContentType::MOVIES || type == VideoDbContentType::EPISODES) &&
+          tag->m_iDbId >= 0) ||
+         (type == VideoDbContentType::UNKNOWN && tag->m_iFileId >= 0))};
+    if (reconcileStack)
+    {
+      const int target{AddFile(path, "", CDateTime(), 0, CDateTime(), &*resumeFile)};
+      const auto replaced{ReconcileStackFileIdentity(item, path, target)};
+      if (!replaced)
+        return false;
+      result.replacedFileId = *replaced;
+    }
     if (writeCount)
     {
       // Match the existing SetPlayCount file-selection contract, but do not announce
@@ -7033,6 +7172,7 @@ std::optional<CVideoDatabase::PlaybackProgressResult> CVideoDatabase::SavePlayba
     const int id = AddFile(path, "", CDateTime(), 0, CDateTime(), &*resumeFile);
     if (id <= 0)
       return false;
+    result.fileId = id;
     if (!m_pDS->query(PrepareSQL("SELECT * FROM bookmark WHERE idFile=%i AND type=%i", id,
                                  static_cast<int>(CBookmark::RESUME))))
     {

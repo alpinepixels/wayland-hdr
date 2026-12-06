@@ -246,6 +246,7 @@ bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
         };
 
         bool updateListing = false;
+        int replacedFileId{-1};
         // No resume & watched status for livetv
         if (!item.IsLiveTV())
         {
@@ -263,10 +264,13 @@ bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
           const bool watched = updatePlayCount && progress->playCount.has_value();
           if (watched)
             item.SetOverlayImage(CGUIListItem::ICON_OVERLAY_WATCHED);
-          updateListing = watched || progress->resumeChanged;
+          replacedFileId = progress->replacedFileId;
+          updateListing = watched || progress->resumeChanged || replacedFileId > 0;
           if (item.HasVideoInfoTag())
           {
             auto* tag = item.GetVideoInfoTag();
+            if (item.IsStack())
+              tag->m_iFileId = progress->fileId;
             CVariant data;
             if (progress->playCount)
             {
@@ -335,8 +339,8 @@ bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
         const bool updateNeeded{
             [&item, &tag]
             {
-              if (!tag || tag->m_iFileId < 0)
-                return false; // No tag or file to update
+              if (item.IsStack() || !tag || tag->m_iFileId < 0)
+                return false; // Stack identity was resolved in the joined progress transaction.
               if (tag->m_iDbId < 0 && item.GetVideoContentType() != VideoDbContentType::UNKNOWN)
                 return false; // No video db item to update
               if (URIUtils::IsBlurayPath(item.GetDynPath()) &&
@@ -345,12 +349,9 @@ bool CSaveFileState::DoWork(CFileItem& item, CBookmark& bookmark, bool updatePla
                 return true; // Bluray path to update
               if (item.GetProperty("new_playlist_path").asBoolean(false))
                 return true; // Bluray playlist replaced by user selection
-              if (item.GetProperty("new_stack_path").asBoolean(false))
-                return true; // Stack path to update
               return false;
             }()};
 
-        int replacedFileId{-1};
         if (updateNeeded)
         {
           const bool admitted = beginFileState();

@@ -227,6 +227,8 @@ public:
     std::optional<int> playCount;
     CDateTime lastPlayed;
     bool resumeChanged{false};
+    int fileId{-1};
+    int replacedFileId{-1};
   };
   std::optional<PlaybackProgressResult> SavePlaybackProgress(const CFileItem& item,
                                                              const std::string& path,
@@ -1288,6 +1290,12 @@ protected:
                              int min,
                              int max,
                              const T& offsets) const;
+
+  // Resolve and transfer only an exact predecessor belonging to the same media.
+  // Caller owns the playback-progress transaction and the exact destination row.
+  std::optional<int> ReconcileStackFileIdentity(const CFileItem& item,
+                                                const std::string& path,
+                                                int targetId);
 
   int SetFileForEpisode(const std::string& fileAndPath,
                         int idEpisode,

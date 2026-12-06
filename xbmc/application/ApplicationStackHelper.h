@@ -13,6 +13,7 @@
 #include "threads/CriticalSection.h"
 
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -187,8 +188,15 @@ public:
   \brief Sets the file id of the VideoInfoTag of each part in the stack.
   \param fileId the file id
   */
-  void SetStackFileIds(int fileId);
-  void SetStackFileIds(const std::shared_ptr<const CFileItem>& stackItem, int fileId);
+  // Capture the item and the authority to publish its durable file identity under one lock.
+  struct StackFileIdentity
+  {
+    std::shared_ptr<const CFileItem> stackItem;
+    uint64_t pathGeneration{0};
+    std::string oldPath;
+  };
+  StackFileIdentity CaptureStackFileIdentity(const CFileItem& part, CFileItem& snapshot) const;
+  bool SetStackFileIds(const StackFileIdentity& identity, int fileId);
 
   /*!
   \brief Sets the stream details of the VideoInfoTag of the given part of the stack.
@@ -200,7 +208,7 @@ public:
   \brief Updates the DynPath (which contains the entire stack://) of each part in the stack.
   \param newPath the updated stack:// path
   */
-  void SetStackDynPaths(const std::string& newPath) const;
+  void SetStackDynPaths(const std::string& newPath);
 
   /*!
   \brief Updates the stack:// with the DynPath of the given item and then updates all parts in the stack.
@@ -311,6 +319,7 @@ private:
   int m_currentStackPosition{0};
   int m_knownStackParts{0};
   std::string m_oldStackPath{};
+  uint64_t m_stackPathGeneration{0};
   mutable bool m_timelineDirty{false};
   bool m_wasDiscStack{false};
   bool m_partFinished{false};

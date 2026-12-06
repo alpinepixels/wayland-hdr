@@ -16,6 +16,7 @@
 #include "utils/SaveFileStateJob.h"
 #include "video/Bookmark.h"
 #include "video/VideoDatabase.h"
+#include "video/VideoInfoTag.h"
 
 #include <chrono>
 #include <memory>
@@ -327,4 +328,74 @@ TEST(TestSaveFileStateJob, ProfileTransitionClearsSharedDatabaseTimelineAuthorit
   ASSERT_TRUE(helper.PublishPendingTimeline(folder, replacement));
   helper.RetirePendingTimeline(folder, timeline);
   EXPECT_EQ(replacement, helper.GetPendingTimeline(folder, timeline->path));
+}
+
+TEST(TestSaveFileStateJob, StackFileIdentityRejectsEarlierPathGeneration)
+{
+  CApplicationStackHelper helper;
+  const std::vector<std::string> paths{"/tmp/stack-id-part1.iso", "/tmp/stack-id-part2.iso"};
+  std::string stackPath;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(paths, stackPath));
+  const std::string folder{TimelineDatabaseFolder()};
+  const auto seed = std::make_shared<const StackTimeline>(StackTimeline{stackPath, {1000ms}});
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, seed));
+  ASSERT_TRUE(helper.InitializeStack(CFileItem(stackPath, false)));
+  helper.RetirePendingTimeline(folder, seed);
+
+  CFileItem first{helper.GetCurrentStackPart()};
+  CFileItem snapshot;
+  const auto before{helper.CaptureStackFileIdentity(first, snapshot)};
+  ASSERT_TRUE(before.stackItem);
+  ASSERT_TRUE(helper.SetStackFileIds(before, 17));
+
+  first.SetDynPath("/tmp/stack-id-part1-resolved.iso");
+  helper.SetStackPartPath(first);
+  CFileItem current{helper.GetCurrentStackPart()};
+  const auto after{helper.CaptureStackFileIdentity(current, snapshot)};
+  ASSERT_EQ(before.stackItem, after.stackItem);
+  EXPECT_NE(before.pathGeneration, after.pathGeneration);
+  EXPECT_EQ(stackPath, after.oldPath);
+  EXPECT_FALSE(helper.SetStackFileIds(before, 99));
+  EXPECT_TRUE(helper.SetStackFileIds(after, 23));
+
+  // Resolve back to the original path: equality of paths alone cannot authorize an older result.
+  current.SetDynPath(paths[0]);
+  helper.SetStackPartPath(current);
+  current = helper.GetCurrentStackPart();
+  const auto returned{helper.CaptureStackFileIdentity(current, snapshot)};
+  ASSERT_EQ(before.stackItem, returned.stackItem);
+  EXPECT_EQ(stackPath, snapshot.GetDynPath());
+  EXPECT_FALSE(helper.SetStackFileIds(before, 100));
+  EXPECT_FALSE(helper.SetStackFileIds(after, 101));
+  EXPECT_TRUE(helper.SetStackFileIds(returned, 31));
+  EXPECT_EQ(31, helper.GetStack(current)->GetVideoInfoTag()->m_iFileId);
+}
+
+TEST(TestSaveFileStateJob, StackFileIdentityRejectsReplacementAndInvalidId)
+{
+  CApplicationStackHelper helper;
+  const std::vector<std::string> paths{"/tmp/stack-id-reopen1.iso", "/tmp/stack-id-reopen2.iso"};
+  std::string stackPath;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(paths, stackPath));
+  const std::string folder{TimelineDatabaseFolder()};
+  const auto seed = std::make_shared<const StackTimeline>(StackTimeline{stackPath, {1000ms}});
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, seed));
+  ASSERT_TRUE(helper.InitializeStack(CFileItem(stackPath, false)));
+  CFileItem current{helper.GetCurrentStackPart()};
+  CFileItem snapshot;
+  const auto previous{helper.CaptureStackFileIdentity(current, snapshot)};
+  ASSERT_TRUE(previous.stackItem);
+  EXPECT_TRUE(helper.SetStackFileIds(previous, 21));
+  EXPECT_FALSE(helper.SetStackFileIds(previous, -1));
+  EXPECT_EQ(21, helper.GetStack(current)->GetVideoInfoTag()->m_iFileId);
+
+  ASSERT_TRUE(helper.InitializeStack(CFileItem(stackPath, false)));
+  helper.RetirePendingTimeline(folder, seed);
+  current = helper.GetCurrentStackPart();
+  const auto replacement{helper.CaptureStackFileIdentity(current, snapshot)};
+  ASSERT_TRUE(replacement.stackItem);
+  EXPECT_NE(previous.stackItem, replacement.stackItem);
+  EXPECT_FALSE(helper.SetStackFileIds(previous, 99));
+  EXPECT_TRUE(helper.SetStackFileIds(replacement, 35));
+  EXPECT_EQ(35, helper.GetStack(current)->GetVideoInfoTag()->m_iFileId);
 }
