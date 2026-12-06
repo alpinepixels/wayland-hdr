@@ -32,6 +32,14 @@ protected:
   /* connect descriptor */
   MYSQL* conn{nullptr};
   bool _in_transaction{false};
+  bool m_transactionFailed{false};
+
+  // Client calls are kept separate from the connection/transaction policy so failures
+  // can be exercised without a running database server.
+  virtual int ClientSetAutocommit(bool enabled);
+  virtual int ClientCommit();
+  virtual int ClientRollback();
+  virtual int ClientQuery(std::string_view query);
 
 public:
   /* default constructor */
@@ -80,6 +88,8 @@ public:
   void configure_connection();
 
 private:
+  void FailTransaction(const char* operation, int result);
+  void RestoreAutocommit();
   char et_getdigit(double* val, int* cnt) const;
   std::string mysql_vmprintf(const char* zFormat, va_list ap);
 

@@ -261,3 +261,225 @@ TEST(VPrepareInt64Param, ALiteralPercentBetweenConversionsMySql)
                                                    int64_t{7258118400}));
 }
 #endif
+
+#if defined(HAS_MYSQL) || defined(HAS_MARIADB)
+namespace
+{
+// Exercise the actual adapter's transaction policy with a real allocated client
+// handle, substituting only the client calls that would require a server.
+class TransactionTestDatabase : public dbiplus::MysqlDatabase
+{
+public:
+  TransactionTestDatabase()
+  {
+    conn = mysql_init(nullptr);
+    active = conn != nullptr;
+  }
+
+  int beginResult{0};
+  int restoreResult{0};
+  int commitResult{0};
+  int rollbackResult{0};
+  int queryResult{0};
+  bool reconnectSucceeds{true};
+  int begins{0};
+  int restores{0};
+  int commits{0};
+  int rollbacks{0};
+  int queries{0};
+  int reconnects{0};
+
+  int connect(bool) override
+  {
+    ++reconnects;
+    disconnect();
+    if (!reconnectSucceeds)
+      return dbiplus::DB_CONNECTION_NONE;
+    conn = mysql_init(nullptr);
+    active = conn != nullptr;
+    queryResult = 0;
+    return active ? dbiplus::DB_CONNECTION_OK : dbiplus::DB_CONNECTION_NONE;
+  }
+
+protected:
+  int ClientSetAutocommit(bool enabled) override
+  {
+    if (enabled)
+    {
+      ++restores;
+      return restoreResult;
+    }
+    ++begins;
+    return beginResult;
+  }
+  int ClientCommit() override
+  {
+    ++commits;
+    return commitResult;
+  }
+  int ClientRollback() override
+  {
+    ++rollbacks;
+    return rollbackResult;
+  }
+  int ClientQuery(std::string_view) override
+  {
+    ++queries;
+    return queryResult;
+  }
+};
+
+constexpr int CONNECTION_LOST = 2013;
+constexpr int DEADLOCK = 1213;
+constexpr int LOCK_WAIT_TIMEOUT = 1205;
+} // namespace
+
+TEST(TestMysqlTransaction, FailedBeginRetiresConnectionAndRejectsWrites)
+{
+  TransactionTestDatabase database;
+  ASSERT_NE(nullptr, database.getHandle());
+  database.beginResult = 1;
+  EXPECT_THROW(database.start_transaction(), dbiplus::DbErrors);
+  EXPECT_FALSE(database.in_transaction());
+  EXPECT_EQ(nullptr, database.getHandle());
+  EXPECT_NE(0, database.query_with_reconnect("UPDATE table_name SET value=1"));
+  EXPECT_THROW(database.commit_transaction(), dbiplus::DbErrors);
+  EXPECT_EQ(0, database.queries);
+  EXPECT_EQ(0, database.reconnects);
+  EXPECT_EQ(0, database.restores);
+}
+
+TEST(TestMysqlTransaction, NestedBeginAndExplicitReconnectPreserveOwner)
+{
+  TransactionTestDatabase database;
+  ASSERT_NO_THROW(database.start_transaction());
+  EXPECT_THROW(database.start_transaction(), dbiplus::DbErrors);
+  EXPECT_EQ(dbiplus::DB_CONNECTION_NONE, database.MysqlDatabase::connect(true));
+  EXPECT_EQ(1, database.begins);
+  EXPECT_TRUE(database.in_transaction());
+  EXPECT_NO_THROW(database.commit_transaction());
+  EXPECT_EQ(1, database.commits);
+  EXPECT_EQ(1, database.restores);
+  EXPECT_FALSE(database.in_transaction());
+  EXPECT_NE(nullptr, database.getHandle());
+}
+
+TEST(TestMysqlTransaction, CommitFailureDoesNotRestoreAutocommit)
+{
+  TransactionTestDatabase database;
+  ASSERT_NO_THROW(database.start_transaction());
+  database.commitResult = 1;
+  EXPECT_THROW(database.commit_transaction(), dbiplus::DbErrors);
+  EXPECT_EQ(1, database.commits);
+  EXPECT_EQ(0, database.restores);
+  EXPECT_FALSE(database.in_transaction());
+  EXPECT_EQ(nullptr, database.getHandle());
+  EXPECT_THROW(database.commit_transaction(), dbiplus::DbErrors);
+}
+
+TEST(TestMysqlTransaction, RollbackFailureDoesNotRestoreAutocommit)
+{
+  TransactionTestDatabase database;
+  ASSERT_NO_THROW(database.start_transaction());
+  database.rollbackResult = 1;
+  EXPECT_THROW(database.rollback_transaction(), dbiplus::DbErrors);
+  EXPECT_EQ(1, database.rollbacks);
+  EXPECT_EQ(0, database.restores);
+  EXPECT_EQ(nullptr, database.getHandle());
+  EXPECT_FALSE(database.in_transaction());
+}
+
+TEST(TestMysqlTransaction, AcknowledgedCommitSurvivesFailedSessionReset)
+{
+  TransactionTestDatabase database;
+  ASSERT_NO_THROW(database.start_transaction());
+  database.restoreResult = 1;
+  EXPECT_NO_THROW(database.commit_transaction());
+  EXPECT_EQ(1, database.commits);
+  EXPECT_EQ(1, database.restores);
+  EXPECT_EQ(nullptr, database.getHandle());
+  EXPECT_FALSE(database.in_transaction());
+  EXPECT_NE(0, database.query_with_reconnect("SELECT 1"));
+  EXPECT_EQ(0, database.queries);
+}
+
+TEST(TestMysqlTransaction, AcknowledgedRollbackSurvivesFailedSessionReset)
+{
+  TransactionTestDatabase database;
+  ASSERT_NO_THROW(database.start_transaction());
+  database.restoreResult = 1;
+  EXPECT_NO_THROW(database.rollback_transaction());
+  EXPECT_EQ(1, database.rollbacks);
+  EXPECT_EQ(1, database.restores);
+  EXPECT_EQ(nullptr, database.getHandle());
+  EXPECT_FALSE(database.in_transaction());
+}
+
+TEST(TestMysqlTransaction, ConnectionLossRejectsReplayAndCommit)
+{
+  TransactionTestDatabase database;
+  ASSERT_NO_THROW(database.start_transaction());
+  database.queryResult = CONNECTION_LOST;
+  EXPECT_EQ(CONNECTION_LOST, database.query_with_reconnect("UPDATE table_name SET value=1"));
+  database.queryResult = 0;
+  EXPECT_NE(0, database.query_with_reconnect("UPDATE table_name SET value=2"));
+  EXPECT_TRUE(database.in_transaction());
+  EXPECT_THROW(database.commit_transaction(), dbiplus::DbErrors);
+  EXPECT_EQ(1, database.queries);
+  EXPECT_EQ(0, database.reconnects);
+  EXPECT_EQ(0, database.commits);
+  database.rollbackResult = 1;
+  EXPECT_THROW(database.rollback_transaction(), dbiplus::DbErrors);
+  EXPECT_EQ(nullptr, database.getHandle());
+}
+
+TEST(TestMysqlTransaction, ServerRollbackErrorsRevokeCommitUntilRetirement)
+{
+  for (int error : {DEADLOCK, LOCK_WAIT_TIMEOUT})
+  {
+    TransactionTestDatabase database;
+    ASSERT_NO_THROW(database.start_transaction());
+    database.queryResult = error;
+    EXPECT_EQ(error, database.query_with_reconnect("UPDATE table_name SET value=1"));
+    EXPECT_THROW(database.commit_transaction(), dbiplus::DbErrors);
+    EXPECT_EQ(0, database.commits);
+    EXPECT_EQ(0, database.reconnects);
+    ASSERT_NO_THROW(database.rollback_transaction());
+    EXPECT_FALSE(database.in_transaction());
+    database.queryResult = 0;
+    EXPECT_NO_THROW(database.start_transaction());
+    EXPECT_EQ(0, database.query_with_reconnect("SELECT 1"));
+    EXPECT_NO_THROW(database.commit_transaction());
+  }
+}
+
+TEST(TestMysqlTransaction, StandaloneReconnectRequiresSuccessfulConnection)
+{
+  TransactionTestDatabase database;
+  database.queryResult = CONNECTION_LOST;
+  EXPECT_EQ(0, database.query_with_reconnect("SELECT 1"));
+  EXPECT_EQ(1, database.reconnects);
+  EXPECT_EQ(2, database.queries);
+  database.queryResult = CONNECTION_LOST;
+  database.reconnectSucceeds = false;
+  EXPECT_EQ(CONNECTION_LOST, database.query_with_reconnect("SELECT 1"));
+  EXPECT_EQ(2, database.reconnects);
+  EXPECT_EQ(3, database.queries);
+  EXPECT_EQ(nullptr, database.getHandle());
+  EXPECT_EQ(CONNECTION_LOST, database.setErr(CONNECTION_LOST, "SELECT 1"));
+}
+
+TEST(TestMysqlTransaction, DisconnectClearsTransactionAuthority)
+{
+  TransactionTestDatabase database;
+  ASSERT_NO_THROW(database.start_transaction());
+  database.queryResult = CONNECTION_LOST;
+  EXPECT_EQ(CONNECTION_LOST, database.query_with_reconnect("SELECT 1"));
+  database.disconnect();
+  EXPECT_FALSE(database.in_transaction());
+  EXPECT_THROW(database.commit_transaction(), dbiplus::DbErrors);
+  EXPECT_EQ(nullptr, database.getHandle());
+  EXPECT_EQ(0, database.commits);
+  EXPECT_EQ(0, database.restores);
+}
+#endif

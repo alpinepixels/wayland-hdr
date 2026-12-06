@@ -40,6 +40,8 @@ namespace
 {
 constexpr int MYSQL_OK = 0;
 constexpr int ER_BAD_DB_ERROR = 1049;
+constexpr int MYSQL_LOCK_WAIT_TIMEOUT = 1205;
+constexpr int MYSQL_DEADLOCK = 1213;
 
 #define DEF_CHARSET "utf8mb4"
 #define DEF_COLLATION "utf8mb4_general_ci"
@@ -161,6 +163,10 @@ int MysqlDatabase::setErr(int err_code, const char* qry)
   {
     error = "Success";
   }
+  else if (!conn)
+  {
+    error = StringUtils::Format("MySQL error {}: connection unavailable", err_code);
+  }
   else
   {
     const unsigned int err = mysql_errno(conn);
@@ -227,6 +233,10 @@ void MysqlDatabase::configure_connection()
 
 int MysqlDatabase::connect(bool create_new)
 {
+  // Never replace a connection that still owns a transaction, even a failed one.
+  if (_in_transaction)
+    return DB_CONNECTION_NONE;
+
   if (host.empty() || db.empty())
     return DB_CONNECTION_NONE;
 
@@ -260,6 +270,15 @@ int MysqlDatabase::connect(bool create_new)
     if (!conn)
     {
       conn = mysql_init(conn);
+      if (!conn)
+        return DB_CONNECTION_NONE;
+      // The wrapper, not the client library, decides whether reconnect is safe.
+      const bool reconnect = false;
+      if (mysql_options(conn, MYSQL_OPT_RECONNECT, &reconnect) != MYSQL_OK)
+      {
+        disconnect();
+        return DB_CONNECTION_NONE;
+      }
       if (!key.empty() || !cert.empty() || !ca.empty() || !capath.empty() || !ciphers.empty())
       {
         mysql_ssl_set(conn, key.empty() ? nullptr : key.c_str(),
@@ -311,8 +330,9 @@ int MysqlDatabase::connect(bool create_new)
         }
       }
 
-      // disable mysql autocommit since we handle it
-      //mysql_autocommit(conn, false);
+      // Establish a known session state before exposing the connection.
+      if (ClientSetAutocommit(true) != MYSQL_OK)
+        throw DbErrors("Can't establish MySQL autocommit state");
 
       // enforce charset usage
       if (mysql_set_character_set(conn, DEF_CHARSET)) // returns 0 on success
@@ -332,7 +352,8 @@ int MysqlDatabase::connect(bool create_new)
       {
         const std::string sqlcmd{
             StringUtils::Format("CREATE DATABASE `{}` {}", db, SQL_CHARSET_COLLATION)};
-        const int ret = query_with_reconnect(sqlcmd);
+        // Connection setup itself must not recursively enter reconnect.
+        const int ret = ClientQuery(sqlcmd);
         if (ret != MYSQL_OK)
         {
           throw DbErrors("Can't create new database: '%s' (%d)", db.c_str(), ret);
@@ -368,6 +389,7 @@ int MysqlDatabase::connect(bool create_new)
   catch (...)
   {
     CLog::Log(LOGERROR, "Unable to open database: {} ({})", db, GetLastError());
+    disconnect();
   }
   return DB_CONNECTION_NONE;
 }
@@ -381,6 +403,8 @@ void MysqlDatabase::disconnect()
   }
 
   active = false;
+  _in_transaction = false;
+  m_transactionFailed = false;
 }
 
 int MysqlDatabase::create()
@@ -623,22 +647,44 @@ int MysqlDatabase::drop_analytics()
   return 1;
 }
 
+int MysqlDatabase::ClientQuery(std::string_view query)
+{
+  if (mysql_real_query(conn, query.data(), query.size()) == MYSQL_OK)
+    return MYSQL_OK;
+
+  const int result = mysql_errno(conn);
+  return result != MYSQL_OK ? result : CR_UNKNOWN_ERROR;
+}
+
 int MysqlDatabase::query_with_reconnect(std::string_view query)
 {
-  int attempts = 5;
-  int result;
+  if (!conn || !active || m_transactionFailed)
+    return CR_SERVER_GONE_ERROR;
 
-  // try to reconnect if server is gone
-  while (((result = mysql_real_query(conn, query.data(), query.size())) != MYSQL_OK) &&
-         ((result = mysql_errno(conn)) == CR_SERVER_GONE_ERROR || result == CR_SERVER_LOST) &&
-         (attempts-- > 0))
+  int result = ClientQuery(query);
+  if (_in_transaction)
+  {
+    // A lost connection or server-side rollback invalidates this transaction. Do
+    // not reconnect, retry, or admit later statements on its behalf.
+    // ER_LOCK_WAIT_TIMEOUT may roll back the whole transaction depending on server settings.
+    if (result == CR_SERVER_GONE_ERROR || result == CR_SERVER_LOST || result == MYSQL_DEADLOCK ||
+        result == MYSQL_LOCK_WAIT_TIMEOUT)
+      m_transactionFailed = true;
+    return result;
+  }
+
+  // Retain the existing reconnect policy for non-transactional operations.
+  for (int attempts = 5; attempts > 0 &&
+                         (result == CR_SERVER_GONE_ERROR || result == CR_SERVER_LOST);
+       --attempts)
   {
     CLog::Log(LOGINFO, "MYSQL server has gone. Will try {} more attempt(s) to reconnect.",
               attempts);
     active = false;
-    connect(true);
+    if (connect(true) != DB_CONNECTION_OK || !conn || !active)
+      return result;
+    result = ClientQuery(query);
   }
-
   return result;
 }
 
@@ -692,43 +738,80 @@ long MysqlDatabase::nextid(const char* sname)
 
 // methods for transactions
 // ---------------------------------------------
+int MysqlDatabase::ClientSetAutocommit(bool enabled)
+{
+  return mysql_autocommit(conn, enabled);
+}
+
+int MysqlDatabase::ClientCommit()
+{
+  return mysql_commit(conn);
+}
+
+int MysqlDatabase::ClientRollback()
+{
+  return mysql_rollback(conn);
+}
+
+void MysqlDatabase::FailTransaction(const char* operation, int result)
+{
+  // Capture diagnostics before destroying the session. In particular, enabling
+  // autocommit after a failed COMMIT or ROLLBACK could commit unfinished work.
+  CLog::Log(LOGERROR, "MySQL {} failed ({}): {}", operation, result,
+            conn ? mysql_error(conn) : "no connection");
+  disconnect();
+  throw DbErrors("MySQL %s failed (%d)", operation, result);
+}
+
+void MysqlDatabase::RestoreAutocommit()
+{
+  // The transaction result has already been acknowledged by the server. A
+  // failed session reset cannot change that result; retire the connection.
+  if (const int result = ClientSetAutocommit(true); result != MYSQL_OK)
+  {
+    CLog::Log(LOGERROR, "MySQL autocommit restoration failed ({}); retiring connection", result);
+    disconnect();
+  }
+}
+
 void MysqlDatabase::start_transaction()
 {
-  if (active)
-  {
-    assert(!_in_transaction);
-    mysql_autocommit(conn, false);
-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Start transaction");
+  if (!active || !conn || _in_transaction)
+    throw DbErrors("MySQL transaction admission requires an idle active connection");
 
-    if (_in_transaction)
-      CLog::LogF(LOGERROR, "error: nested transactions are not supported.");
-    else
-      _in_transaction = true;
-  }
+  if (const int result = ClientSetAutocommit(false); result != MYSQL_OK)
+    FailTransaction("begin", result);
+
+  _in_transaction = true;
+  m_transactionFailed = false;
+  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Start transaction");
 }
 
 void MysqlDatabase::commit_transaction()
 {
-  if (active)
-  {
-    assert(_in_transaction);
-    mysql_commit(conn);
-    mysql_autocommit(conn, true);
-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Commit transaction");
-    _in_transaction = false;
-  }
+  if (!active || !conn || !_in_transaction || m_transactionFailed)
+    throw DbErrors("MySQL transaction has no valid commit authority");
+
+  if (const int result = ClientCommit(); result != MYSQL_OK)
+    FailTransaction("commit (outcome may be unknown)", result);
+
+  _in_transaction = false;
+  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Commit transaction");
+  RestoreAutocommit();
 }
 
 void MysqlDatabase::rollback_transaction()
 {
-  if (active)
-  {
-    assert(_in_transaction);
-    mysql_rollback(conn);
-    mysql_autocommit(conn, true);
-    CLog::LogFC(LOGDEBUG, LOGDATABASE, "Rollback transaction");
-    _in_transaction = false;
-  }
+  if (!active || !conn || !_in_transaction)
+    throw DbErrors("MySQL transaction has no rollback authority");
+
+  if (const int result = ClientRollback(); result != MYSQL_OK)
+    FailTransaction("rollback", result);
+
+  _in_transaction = false;
+  m_transactionFailed = false;
+  CLog::LogFC(LOGDEBUG, LOGDATABASE, "Rollback transaction");
+  RestoreAutocommit();
 }
 
 bool MysqlDatabase::exists()
@@ -1674,6 +1757,11 @@ void CStrAccum::VXPrintf(MYSQL* conn,
         if (needQuote)
           bufpt[j++] = q;
         k = i;
+        if (!conn)
+        {
+          free(zExtra);
+          throw DbErrors("No MySQL connection for SQL escaping");
+        }
         j += mysql_real_escape_string(conn, bufpt, escarg, k);
         if (needQuote)
           bufpt[j++] = q;
@@ -1832,23 +1920,31 @@ void MysqlDataset::make_query(StringList& _sql)
   std::string query;
   if (!db)
     throw DbErrors("No Database Connection");
+  bool ownsTransaction = false;
   try
   {
     if (autocommit)
+    {
       db->start_transaction();
+      ownsTransaction = true;
+    }
 
     for (const std::string& i : _sql)
     {
       query = i;
       Dataset::parse_sql(query);
-      if ((static_cast<MysqlDatabase*>(db)->query_with_reconnect(query)) != MYSQL_OK)
+      if (db->setErr(static_cast<MysqlDatabase*>(db)->query_with_reconnect(query), query.c_str()) !=
+          MYSQL_OK)
       {
         throw DbErrors("%s", db->getErrorMsg());
       }
     } // end of for
 
-    if (db->in_transaction() && autocommit)
+    if (ownsTransaction)
+    {
       db->commit_transaction();
+      ownsTransaction = false;
+    }
 
     active = true;
     ds_state = dsSelect;
@@ -1857,8 +1953,17 @@ void MysqlDataset::make_query(StringList& _sql)
   } // end of try
   catch (...)
   {
-    if (db->in_transaction())
-      db->rollback_transaction();
+    if (ownsTransaction && db->in_transaction())
+    {
+      try
+      {
+        db->rollback_transaction();
+      }
+      catch (...)
+      {
+        CLog::Log(LOGERROR, "MySQL dataset transaction rollback failed");
+      }
+    }
     throw;
   }
 }
@@ -2244,7 +2349,7 @@ std::string MysqlDatabase::GetServerDefaultEngine()
     }
   }
   CLog::Log(LOGWARNING, "MYSQL: Unable to retrieve the server default storage engine ({}).",
-            mysql_errno(conn));
+            conn ? mysql_errno(conn) : CR_SERVER_GONE_ERROR);
   return {};
 }
 
