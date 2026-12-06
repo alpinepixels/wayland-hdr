@@ -70,12 +70,7 @@ std::string CSkinVariableString::GetValue(int contextWindow,
     int context = m_context == INFO::DEFAULT_CONTEXT ? contextWindow : m_context;
     if (!it.m_condition || it.m_condition->Get(context, item))
     {
-      if (item)
-        return it.m_label.GetItemLabel(item, preferImage);
-      else
-      {
-        return it.m_label.GetLabel(context, preferImage);
-      }
+      return it.m_label.EvaluateSkinVariable(context, preferImage, item);
     }
   }
   return "";

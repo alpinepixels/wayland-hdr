@@ -154,6 +154,51 @@ const std::string& CGUIInfoLabel::GetItemLabel(const CGUIListItem* item,
   return CacheLabel(needsUpdate);
 }
 
+std::string CGUIInfoLabel::EvaluateSkinVariable(int contextWindow,
+                                               bool preferImage,
+                                               const CGUIListItem* item) const
+{
+  // A fresh skin-variable label has an empty cache and no fallback. The old
+  // copied-label path returns empty for a non-file list item, even for literals.
+  if (item && !item->IsFileItem())
+    return {};
+
+  auto& infoMgr = CServiceBroker::GetGUI()->GetInfoManager();
+  std::string result;
+  for (const auto& portion : m_infoLabel)
+  {
+    const int info = portion.GetInfo();
+    if (!info)
+    {
+      portion.AppendResolved(result, {});
+      continue;
+    }
+
+    std::string value;
+    if (item)
+    {
+      // Item image lookup already defines its own fallback; unlike the window
+      // route, the legacy item label path does not perform a second lookup.
+      if (preferImage)
+        value = infoMgr.GetItemImage(item, 0, info);
+      else
+        value = infoMgr.GetItemLabel(static_cast<const CFileItem*>(item), 0, info);
+    }
+    else
+    {
+      if (preferImage)
+        value = infoMgr.GetImage(info, contextWindow);
+      if (value.empty())
+        value = infoMgr.GetLabel(info, contextWindow);
+    }
+
+    if (portion.HasMap())
+      value = portion.ResolveMap(value);
+    portion.AppendResolved(result, value);
+  }
+  return result;
+}
+
 void CGUIInfoLabel::RebuildLabel(std::string& label,
                                  const std::vector<CInfoPortion>& infoPortion) const
 {
@@ -475,36 +520,53 @@ bool CGUIInfoLabel::CInfoPortion::NeedsUpdate(std::string_view label) const
     return false;
 
   m_rawLabel = label;
-  if (!label.empty())
+  m_label = ResolveMap(m_rawLabel);
+  return true;
+}
+
+std::string CGUIInfoLabel::CInfoPortion::ResolveMap(const std::string& value) const
+{
+  if (value.empty())
+    return {};
+  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+  return skin ? skin->LookupSkinMap(m_mapName, value) : std::string{};
+}
+
+void CGUIInfoLabel::CInfoPortion::AppendResolved(std::string& result,
+                                               std::string_view value) const
+{
+  if (!m_info)
   {
-    auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
-    if (skin)
-      m_label = skin->LookupSkinMap(m_mapName, m_rawLabel);
-    else
-      m_label.clear();
+    result += m_prefix;
+    return;
   }
-  else
+  if (value.empty())
+    return;
+
+  if (!m_escaped)
   {
-    m_label.clear();
+    result += m_prefix;
+    result.append(value);
+    result += m_postfix;
+    return;
   }
 
-  return true;
+  std::string label = m_prefix;
+  label.append(value);
+  label += m_postfix;
+  // Escape all quotes and backslashes, then quote the entire portion.
+  StringUtils::Replace(label, "\\", "\\\\");
+  StringUtils::Replace(label, "\"", "\\\"");
+  result += '"';
+  result += label;
+  result += '"';
 }
 
 std::string CGUIInfoLabel::CInfoPortion::Get() const
 {
-  if (!m_info)
-    return m_prefix;
-  else if (m_label.empty())
-    return "";
-  std::string label = m_prefix + m_label + m_postfix;
-  if (m_escaped) // escape all quotes and backslashes, then quote
-  {
-    StringUtils::Replace(label, "\\", "\\\\");
-    StringUtils::Replace(label, "\"", "\\\"");
-    return "\"" + label + "\"";
-  }
-  return label;
+  std::string result;
+  AppendResolved(result, m_label);
+  return result;
 }
 
 std::string CGUIInfoLabel::GetLabel(const std::string& label,

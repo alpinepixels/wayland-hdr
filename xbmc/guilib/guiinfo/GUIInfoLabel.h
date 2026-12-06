@@ -21,6 +21,10 @@
 #include <vector>
 
 class CGUIListItem;
+namespace INFO
+{
+class CSkinVariableString;
+}
 
 namespace KODI::GUILIB::GUIINFO
 {
@@ -130,6 +134,14 @@ public:
                                               const StringReplacerFunc& func);
 
 private:
+  friend class INFO::CSkinVariableString;
+
+  // Skin-variable labels are freshly parsed definitions with no fallback label.
+  // Evaluate without mutating either the definition or the ordinary control cache.
+  std::string EvaluateSkinVariable(int contextWindow,
+                                   bool preferImage,
+                                   const CGUIListItem* item) const;
+
   class CInfoPortion
   {
   public:
@@ -149,6 +161,9 @@ private:
                  const std::string& mapName = "");
     bool NeedsUpdate(std::string_view label) const;
     std::string Get() const;
+    void AppendResolved(std::string& result, std::string_view value) const;
+    bool HasMap() const { return !m_mapName.empty(); }
+    std::string ResolveMap(const std::string& value) const;
     int GetInfo() const { return m_info; }
 
   private:

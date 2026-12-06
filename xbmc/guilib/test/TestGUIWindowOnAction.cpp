@@ -65,6 +65,7 @@
 #include "video/windows/GUIWindowFullScreen.h"
 #include "windowing/WinSystem.h"
 #include "utils/Variant.h"
+#include "utils/XBMCTinyXML.h"
 #include "utils/TimeFormat.h"
 #include "utils/GpuTelemetryStore.h"
 #include "utils/ResourceTelemetry.h"
@@ -4949,4 +4950,171 @@ TEST(TestGUIProcessingObservation, NativePointerVisibilityPublishesDeadlineIntoT
     EXPECT_FALSE(scope.GetObservation().earliestDeadline);
     EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
   }
+}
+
+namespace
+{
+int RegisterTestSkinVariable(CGUIInfoManager& manager, const char* xmlText, int context = 0)
+{
+  CXBMCTinyXML xml;
+  if (!xml.Parse(std::string{xmlText}) || !xml.RootElement())
+    return 0;
+  return manager.RegisterSkinVariableString(
+      INFO::CSkinVariable::CreateFromXML(*xml.RootElement(), context));
+}
+
+class CTestSkinVariableProvider : public KODI::GUILIB::GUIINFO::CGUIInfoProvider
+{
+public:
+  std::function<void()> onRead;
+  bool InitCurrentItem(CFileItem*) override { return false; }
+  bool GetLabel(std::string& value,
+                const CFileItem*,
+                int context,
+                const KODI::GUILIB::GUIINFO::CGUIInfo& info,
+                std::string*) const override
+  {
+    if (info.GetInfo() != PVR_CHANNEL_NUMBER_INPUT)
+      return false;
+    if (onRead)
+      onRead();
+    value = std::to_string(context);
+    return true;
+  }
+  bool GetInt(int&, const CGUIListItem*, int,
+              const KODI::GUILIB::GUIINFO::CGUIInfo&) const override { return false; }
+  bool GetBool(bool&, const CGUIListItem*, int,
+               const KODI::GUILIB::GUIINFO::CGUIInfo&) const override { return false; }
+};
+} // namespace
+
+TEST(TestSkinVariableEvaluation, FreshItemLabelsMatchOrdinaryLabelSemantics)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetInfoManager();
+  const char* expression = R"(prefix$INFO[ListItem.Label,$LBRACKET,$RBRACKET]$ESCINFO[ListItem.Label2]suffix)";
+  const auto id = RegisterTestSkinVariable(manager,
+      R"(<variable name="FreshItem"><value>prefix$INFO[ListItem.Label,$LBRACKET,$RBRACKET]$ESCINFO[ListItem.Label2]suffix</value></variable>)");
+  ASSERT_GT(id, 0);
+  CFileItem first;
+  first.SetLabel("first");
+  first.SetLabel2("quote\" and slash\\");
+  CFileItem second;
+  second.SetLabel("second");
+  for (const auto* item : {&first, &second, &first})
+  {
+    for (bool preferImage : {false, true})
+    {
+      KODI::GUILIB::GUIINFO::CGUIInfoLabel reference(expression);
+      const auto expected = reference.GetItemLabel(item, preferImage);
+      EXPECT_EQ(preferImage ? manager.GetItemImage(item, 0, id)
+                            : manager.GetItemLabel(item, 0, id), expected);
+    }
+  }
+  EXPECT_EQ(manager.GetItemLabel(&second, 0, id), "prefix[second]suffix");
+}
+
+TEST(TestSkinVariableEvaluation, NestedConditionalVariablesRemainIndependent)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetInfoManager();
+  ASSERT_GT(RegisterTestSkinVariable(manager,
+      R"(<variable name="Inner"><value condition="ListItem.IsFolder">folder:$INFO[ListItem.Label]</value><value>file:$INFO[ListItem.Label]</value></variable>)"), 0);
+  const auto outer = RegisterTestSkinVariable(manager,
+      R"(<variable name="Outer"><value>$VAR[Inner] / $VAR[Inner]</value></variable>)");
+  ASSERT_GT(outer, 0);
+  EXPECT_EQ(manager.TranslateSkinVariableString("oUTER", 0), outer);
+  CFileItem folder;
+  folder.SetFolder(true);
+  folder.SetLabel("A");
+  CFileItem file;
+  file.SetFolder(false);
+  file.SetLabel("B");
+  manager.ResetCache();
+  EXPECT_EQ(manager.GetItemLabel(&folder, 0, outer), "folder:A / folder:A");
+  EXPECT_EQ(manager.GetItemLabel(&file, 0, outer), "file:B / file:B");
+  EXPECT_EQ(manager.GetItemLabel(&folder, 0, outer), "folder:A / folder:A");
+}
+
+TEST(TestSkinVariableEvaluation, ContextAndRegistryLifetimeArePreserved)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetInfoManager();
+  CTestSkinVariableProvider provider;
+  auto& providers = manager.GetInfoProviders();
+  providers.RegisterProvider(&provider, false);
+  struct Cleanup
+  {
+    CGUIInfoManager& manager;
+    CTestSkinVariableProvider& provider;
+    ~Cleanup() { manager.GetInfoProviders().UnregisterProvider(&provider); }
+  } cleanup{manager, provider};
+  const auto dynamic = RegisterTestSkinVariable(manager,
+      R"(<variable name="Context"><value>$INFO[PVR.ChannelNumberInput]</value></variable>)");
+  const auto fixed = RegisterTestSkinVariable(manager,
+      R"(<variable name="Context"><value>$INFO[PVR.ChannelNumberInput]</value></variable>)", 5000);
+  ASSERT_GT(dynamic, 0);
+  ASSERT_GT(fixed, 0);
+  ASSERT_NE(dynamic, fixed);
+  EXPECT_EQ(manager.GetLabel(dynamic, 6000), "6000");
+  EXPECT_EQ(manager.GetImage(dynamic, 7000), "7000");
+  EXPECT_EQ(manager.GetLabel(fixed, 6000), "5000");
+  int replacement = 0;
+  provider.onRead = [&]
+  {
+    manager.Clear();
+    replacement = RegisterTestSkinVariable(manager,
+        R"(<variable name="Replacement"><value>new value</value></variable>)");
+  };
+  // Clearing the registry during provider evaluation must not destroy the
+  // definition that owns the in-flight label. Reused ID is a new lookup.
+  EXPECT_EQ(manager.GetLabel(dynamic, 8000), "8000");
+  provider.onRead = {};
+  EXPECT_EQ(replacement, dynamic);
+  EXPECT_EQ(manager.GetLabel(replacement, 8000), "new value");
+  EXPECT_TRUE(manager.GetLabel(fixed, 8000).empty());
+}
+
+TEST(TestSkinVariableEvaluation, EmptyMappedAndNonFileItemValuesMatchFreshLabels)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetInfoManager();
+  const auto mapped = RegisterTestSkinVariable(manager,
+      R"(<variable name="Mapped"><value>a$MAP[MissingMap,ListItem.Label,(,)]b</value></variable>)");
+  ASSERT_GT(mapped, 0);
+  CFileItem item;
+  item.SetLabel("not empty");
+  KODI::GUILIB::GUIINFO::CGUIInfoLabel reference("a$MAP[MissingMap,ListItem.Label,(,)]b");
+  EXPECT_EQ(manager.GetItemLabel(&item, 0, mapped), reference.GetItemLabel(&item));
+  EXPECT_EQ(manager.GetItemLabel(&item, 0, mapped), "ab");
+  CXBMCTinyXML xml;
+  ASSERT_TRUE(xml.Parse(std::string{R"(<variable name="Literal"><value>constant</value></variable>)"}));
+  ASSERT_NE(xml.RootElement(), nullptr);
+  std::unique_ptr<const INFO::CSkinVariableString> literal(
+      INFO::CSkinVariable::CreateFromXML(*xml.RootElement(), 0));
+  ASSERT_TRUE(literal);
+  CGUIListItem nonFile;
+  EXPECT_EQ(literal->GetValue(0), "constant");
+  EXPECT_TRUE(literal->GetValue(0, false, &nonFile).empty());
+  EXPECT_EQ(literal->GetValue(0, false, &item), "constant");
 }
