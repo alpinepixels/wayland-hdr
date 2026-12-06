@@ -7,13 +7,16 @@
  */
 
 #include "ServiceBroker.h"
+#include "jobs/IJobCallback.h"
 #include "jobs/Job.h"
 #include "jobs/JobManager.h"
 #include "test/MtTestUtils.h"
 #include "utils/XTimeUtils.h"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -283,6 +286,178 @@ private:
   CountingJob::Shared& m_shared;
 };
 } // namespace
+
+namespace
+{
+struct OwnedJobState
+{
+  std::atomic<bool> started{false};
+  std::atomic<bool> allowWork{false};
+  std::atomic<bool> completionEntered{false};
+  std::atomic<bool> allowCompletion{false};
+  std::atomic<int> firstCalls{0};
+  std::atomic<int> secondCalls{0};
+  std::atomic<size_t> firstPending{0};
+  std::atomic<size_t> secondPending{0};
+};
+
+// Ensure a failed assertion cannot leave a worker or a callback blocked during fixture teardown.
+struct ReleaseOwnedJob
+{
+  std::shared_ptr<OwnedJobState> state;
+  ~ReleaseOwnedJob()
+  {
+    state->allowWork = true;
+    state->allowCompletion = true;
+  }
+};
+
+class SharedOwnedJob : public CJob
+{
+public:
+  explicit SharedOwnedJob(std::shared_ptr<OwnedJobState> state) : m_state(std::move(state)) {}
+  bool Equals(const CJob* job) const override
+  {
+    const auto* other = dynamic_cast<const SharedOwnedJob*>(job);
+    return other && other->m_state == m_state;
+  }
+  bool DoWork() override
+  {
+    m_state->started = true;
+    while (!m_state->allowWork)
+      std::this_thread::yield();
+    return true;
+  }
+
+private:
+  std::shared_ptr<OwnedJobState> m_state;
+};
+
+class OwnedCompletion : public IJobCallback
+{
+public:
+  OwnedCompletion(std::shared_ptr<OwnedJobState> state, bool second, bool block = false)
+    : m_state(std::move(state)), m_second(second), m_block(block)
+  {
+  }
+  void OnJobComplete(unsigned int jobID, bool success, CJob* job) override
+  {
+    if (m_block)
+    {
+      m_state->completionEntered = true;
+      while (!m_state->allowCompletion)
+        std::this_thread::yield();
+    }
+    if (success && jobID != 0)
+    {
+      if (m_second)
+      {
+        m_state->secondPending = job->GetPendingCallbackCount();
+        ++m_state->secondCalls;
+      }
+      else
+      {
+        m_state->firstPending = job->GetPendingCallbackCount();
+        ++m_state->firstCalls;
+      }
+    }
+  }
+
+private:
+  std::shared_ptr<OwnedJobState> m_state;
+  const bool m_second;
+  const bool m_block;
+};
+} // namespace
+
+TEST_F(TestJobManager, OwnedCallbackDetachesOnlyItsQueuedRegistration)
+{
+  const auto manager = CServiceBroker::GetJobManager();
+  manager->PauseJobs();
+  const auto state = std::make_shared<OwnedJobState>();
+  const ReleaseOwnedJob release{state};
+  auto first = std::make_shared<OwnedCompletion>(state, false);
+  auto second = std::make_shared<OwnedCompletion>(state, true);
+  const std::weak_ptr<IJobCallback> firstLifetime = first;
+  const std::weak_ptr<IJobCallback> secondLifetime = second;
+  const auto priority = CJob::PRIORITY_LOW_PAUSABLE;
+  const auto id = manager->AddOwnedJob(new SharedOwnedJob(state), first, priority);
+  ASSERT_NE(id, 0u);
+  ASSERT_EQ(manager->AddOwnedJob(new SharedOwnedJob(state), second, priority), id);
+  EXPECT_TRUE(manager->DetachOwnedJobCallback(id, first));
+  EXPECT_FALSE(manager->DetachOwnedJobCallback(id, first));
+  first.reset();
+  second.reset();
+  EXPECT_TRUE(firstLifetime.expired());
+  EXPECT_FALSE(secondLifetime.expired());
+  state->allowWork = true;
+  manager->UnPauseJobs();
+  ASSERT_TRUE(poll([&state]() { return state->secondCalls == 1; }));
+  manager->CancelJobs();
+  manager->Restart();
+  EXPECT_EQ(state->firstCalls.load(), 0);
+  EXPECT_EQ(state->secondPending.load(), 1u);
+  EXPECT_TRUE(secondLifetime.expired());
+}
+
+TEST_F(TestJobManager, OwnedCallbackDetachesOnlyItsProcessingRegistration)
+{
+  const auto manager = CServiceBroker::GetJobManager();
+  const auto state = std::make_shared<OwnedJobState>();
+  const ReleaseOwnedJob release{state};
+  auto first = std::make_shared<OwnedCompletion>(state, false);
+  auto second = std::make_shared<OwnedCompletion>(state, true);
+  const std::weak_ptr<IJobCallback> firstLifetime = first;
+  const auto id = manager->AddOwnedJob(new SharedOwnedJob(state), first);
+  ASSERT_NE(id, 0u);
+  ASSERT_TRUE(poll([&state]() { return state->started.load(); }));
+  ASSERT_EQ(manager->AddOwnedJob(new SharedOwnedJob(state), second), id);
+  EXPECT_TRUE(manager->DetachOwnedJobCallback(id, first));
+  first.reset();
+  EXPECT_TRUE(firstLifetime.expired());
+  second.reset();
+  state->allowWork = true;
+  ASSERT_TRUE(poll([&state]() { return state->secondCalls == 1; }));
+  manager->CancelJobs();
+  manager->Restart();
+  EXPECT_EQ(state->firstCalls.load(), 0);
+  EXPECT_EQ(state->secondPending.load(), 1u);
+}
+
+TEST_F(TestJobManager, OwnedCallbackSurvivesExtractedCompletionDispatch)
+{
+  const auto manager = CServiceBroker::GetJobManager();
+  manager->PauseJobs();
+  const auto state = std::make_shared<OwnedJobState>();
+  const ReleaseOwnedJob release{state};
+  auto first = std::make_shared<OwnedCompletion>(state, false);
+  auto second = std::make_shared<OwnedCompletion>(state, true, true);
+  const std::weak_ptr<IJobCallback> firstLifetime = first;
+  const std::weak_ptr<IJobCallback> secondLifetime = second;
+  const auto priority = CJob::PRIORITY_LOW_PAUSABLE;
+  const auto id = manager->AddOwnedJob(new SharedOwnedJob(state), first, priority);
+  ASSERT_NE(id, 0u);
+  ASSERT_EQ(manager->AddOwnedJob(new SharedOwnedJob(state), second, priority), id);
+  second.reset();
+  state->allowWork = true;
+  manager->UnPauseJobs();
+  // Completion is LIFO. The second callback is already executing while the first is
+  // retained in the extracted work item, outside the manager's processing collection.
+  ASSERT_TRUE(poll([&state]() { return state->completionEntered.load(); }));
+  EXPECT_FALSE(manager->DetachOwnedJobCallback(id, first));
+  first.reset();
+  EXPECT_FALSE(firstLifetime.expired());
+  EXPECT_FALSE(secondLifetime.expired());
+  state->allowCompletion = true;
+  ASSERT_TRUE(poll([&state]() { return state->firstCalls == 1; }));
+  manager->CancelJobs();
+  manager->Restart();
+  EXPECT_EQ(state->secondCalls.load(), 1);
+  EXPECT_EQ(state->secondPending.load(), 2u);
+  EXPECT_EQ(state->firstPending.load(), 1u);
+  EXPECT_TRUE(firstLifetime.expired());
+  EXPECT_TRUE(secondLifetime.expired());
+}
 
 TEST_F(TestJobManager, PausableJobsRunInParallelFromCold)
 {

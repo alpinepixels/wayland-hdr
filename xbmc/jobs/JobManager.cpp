@@ -113,8 +113,8 @@ void CJobManager::CancelJobs()
     std::ranges::for_each(m_jobQueue[priority],
                           [](CWorkItem& wi)
                           {
-                            for (auto* callback : wi.GetCallbacks())
-                              callback->OnJobAbort(wi.GetId(), wi.GetJob());
+                            for (const auto& registration : wi.GetCallbacks())
+                              registration.callback->OnJobAbort(wi.GetId(), wi.GetJob());
                             wi.FreeJob();
                           });
     m_jobQueue[priority].clear();
@@ -124,8 +124,8 @@ void CJobManager::CancelJobs()
   std::ranges::for_each(m_processing,
                         [](CWorkItem& wi)
                         {
-                          for (auto* callback : wi.GetCallbacks())
-                            callback->OnJobAbort(wi.GetId(), wi.GetJob());
+                          for (const auto& registration : wi.GetCallbacks())
+                            registration.callback->OnJobAbort(wi.GetId(), wi.GetJob());
                           wi.Cancel();
                         });
 
@@ -141,6 +141,21 @@ void CJobManager::CancelJobs()
 
 unsigned int CJobManager::AddJob(CJob* job, IJobCallback* callback, CJob::PRIORITY priority)
 {
+  return AddJobInternal(job, callback, priority, {});
+}
+
+unsigned int CJobManager::AddOwnedJob(CJob* job,
+                                      std::shared_ptr<IJobCallback> callback,
+                                      CJob::PRIORITY priority)
+{
+  return AddJobInternal(job, callback.get(), priority, callback);
+}
+
+unsigned int CJobManager::AddJobInternal(CJob* job,
+                                         IJobCallback* callback,
+                                         CJob::PRIORITY priority,
+                                         const std::shared_ptr<IJobCallback>& lifetime)
+{
   std::unique_lock lock(m_section);
 
   if (!m_running)
@@ -154,7 +169,7 @@ unsigned int CJobManager::AddJob(CJob* job, IJobCallback* callback, CJob::PRIORI
                                  [job](const CWorkItem& wi) { return wi.GetJob()->Equals(job); });
   if (it != m_jobQueue[priority].end())
   {
-    it->AddCallback(callback);
+    it->AddCallback(callback, lifetime);
     delete job;
     return it->GetId();
   }
@@ -167,7 +182,7 @@ unsigned int CJobManager::AddJob(CJob* job, IJobCallback* callback, CJob::PRIORI
                                      { return wi.GetJob()->Equals(job); });
   if (procIt != m_processing.end())
   {
-    procIt->AddCallback(callback);
+    procIt->AddCallback(callback, lifetime);
     delete job;
     return procIt->GetId();
   }
@@ -178,11 +193,31 @@ unsigned int CJobManager::AddJob(CJob* job, IJobCallback* callback, CJob::PRIORI
     m_jobCounter++;
 
   // create a work item for this job
-  CWorkItem work(job, m_jobCounter, priority, callback);
+  CWorkItem work(job, m_jobCounter, priority, callback, lifetime);
   m_jobQueue[priority].emplace_back(work);
 
   StartWorkers(priority);
   return work.GetId();
+}
+
+bool CJobManager::DetachOwnedJobCallback(unsigned int jobID,
+                                         const std::shared_ptr<IJobCallback>& callback)
+{
+  if (!callback || !jobID)
+    return false;
+
+  std::unique_lock lock(m_section);
+  // Detachment is registration-specific, not cancellation of a shared execution.
+  for (auto& queue : m_jobQueue)
+  {
+    const auto it = std::ranges::find_if(queue, [jobID](const auto& wi) { return wi.GetId() == jobID; });
+    if (it != queue.end())
+      return it->DetachOwnedCallback(callback);
+  }
+
+  const auto it =
+      std::ranges::find_if(m_processing, [jobID](const auto& wi) { return wi.GetId() == jobID; });
+  return it != m_processing.end() && it->DetachOwnedCallback(callback);
 }
 
 void CJobManager::CancelJob(unsigned int jobID)
@@ -353,8 +388,8 @@ bool CJobManager::OnJobProgress(unsigned int progress, unsigned int total, const
     lock.unlock(); // leave section prior to call
     if (!item.GetCallbacks().empty())
     {
-      for (auto* callback : item.GetCallbacks())
-        callback->OnJobProgress(item.GetId(), progress, total, job);
+      for (const auto& registration : item.GetCallbacks())
+        registration.callback->OnJobProgress(item.GetId(), progress, total, job);
       return false;
     }
   }
@@ -395,11 +430,11 @@ void CJobManager::OnJobComplete(bool success, CJob* job)
         return m_pendingCallbacks.insert_or_assign(job, item->GetCallbacks().size()).first->second;
       }();
 
-      while (IJobCallback* callback = item->PopCallback())
+      while (auto registration = item->PopCallback())
       {
         try
         {
-          callback->OnJobComplete(item->GetId(), success, job);
+          registration->callback->OnJobComplete(item->GetId(), success, job);
         }
         catch (...)
         {

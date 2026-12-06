@@ -16,9 +16,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 class IJobCallback;
@@ -85,6 +88,23 @@ public:
   {
     AddJob(new CLambdaJob<F>(std::move(f)), callback, priority);
   }
+
+  /*! Retain an opt-in callback object through queued, running and extracted dispatch.
+   *  The callback must manage any target it references independently of its own lifetime.
+   *  Existing raw callback registrations retain their original lifetime contract.
+   */
+  unsigned int AddOwnedJob(CJob* job,
+                           std::shared_ptr<IJobCallback> callback,
+                           CJob::PRIORITY priority = CJob::PRIORITY_LOW);
+
+  /*! Remove only this owned registration from a queued or running job.
+   *  Work and other registrations are left intact, including callback-less submissions.
+   *  A false result includes completion already extracted from the manager. Progress or
+   *  completion already copied for dispatch may still arrive: revoke the target first.
+   *  This is not a drain or a guarantee that the callback will not execute.
+   */
+  bool DetachOwnedJobCallback(unsigned int jobID,
+                              const std::shared_ptr<IJobCallback>& callback);
 
   /*!
    \brief Cancel a job with the given id.
@@ -189,16 +209,28 @@ private:
   class CJobWorker;
   struct JobFinder;
 
+  unsigned int AddJobInternal(CJob* job,
+                              IJobCallback* callback,
+                              CJob::PRIORITY priority,
+                              const std::shared_ptr<IJobCallback>& lifetime);
+
+  struct CallbackRegistration
+  {
+    IJobCallback* callback{};
+    std::shared_ptr<IJobCallback> lifetime;
+  };
+
   class CWorkItem
   {
   public:
-    CWorkItem(CJob* job, unsigned int id, CJob::PRIORITY priority, IJobCallback* callback)
-      : m_job(job),
-        m_id(id),
-        m_priority(priority)
+    CWorkItem(CJob* job,
+              unsigned int id,
+              CJob::PRIORITY priority,
+              IJobCallback* callback,
+              const std::shared_ptr<IJobCallback>& lifetime)
+      : m_job(job), m_id(id), m_priority(priority)
     {
-      if (callback)
-        m_callbacks.push_back(callback);
+      AddCallback(callback, lifetime);
     }
 
     void FreeJob()
@@ -210,26 +242,36 @@ private:
     void Cancel() { m_callbacks.clear(); }
     CJob* GetJob() const { return m_job; }
     unsigned int GetId() const { return m_id; }
-    const std::vector<IJobCallback*>& GetCallbacks() const { return m_callbacks; }
-    void AddCallback(IJobCallback* callback)
+    const std::vector<CallbackRegistration>& GetCallbacks() const { return m_callbacks; }
+    void AddCallback(IJobCallback* callback, const std::shared_ptr<IJobCallback>& lifetime)
     {
-      if (callback && std::ranges::find(m_callbacks, callback) == m_callbacks.end())
-        m_callbacks.push_back(callback);
+      if (!callback)
+        return;
+      const auto it = std::ranges::find(m_callbacks, callback, &CallbackRegistration::callback);
+      if (it == m_callbacks.end())
+        m_callbacks.push_back({callback, lifetime});
+      else if (lifetime && !it->lifetime)
+        it->lifetime = lifetime;
     }
-    IJobCallback* PopCallback()
+    bool DetachOwnedCallback(const std::shared_ptr<IJobCallback>& callback)
+    {
+      return std::erase_if(m_callbacks, [&callback](const auto& registration)
+                           { return registration.lifetime && registration.lifetime == callback; }) != 0;
+    }
+    std::optional<CallbackRegistration> PopCallback()
     {
       if (m_callbacks.empty())
-        return nullptr;
-      IJobCallback* callback = m_callbacks.back();
+        return std::nullopt;
+      auto registration = std::move(m_callbacks.back());
       m_callbacks.pop_back();
-      return callback;
+      return registration;
     }
     CJob::PRIORITY GetPriority() const { return m_priority; }
 
   private:
     CJob* m_job{nullptr};
     unsigned int m_id{0};
-    std::vector<IJobCallback*> m_callbacks;
+    std::vector<CallbackRegistration> m_callbacks;
     CJob::PRIORITY m_priority{CJob::PRIORITY::PRIORITY_LOW};
   };
 
