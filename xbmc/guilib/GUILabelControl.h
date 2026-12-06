@@ -35,6 +35,10 @@ public:
   bool CanFocus() const override;
   bool OnMessage(CGUIMessage& message) override;
   std::string GetDescription() const override;
+  bool HasPublishedConstantDescription() const
+  {
+    return m_infoLabel.IsConstant() && m_infoLabel.GetFallback().empty();
+  }
   float GetWidth() const override;
   void SetWidth(float width) override;
   CRect CalcRenderRegion() const override;

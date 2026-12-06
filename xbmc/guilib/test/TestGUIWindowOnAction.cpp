@@ -41,6 +41,7 @@
 #include "guilib/listproviders/StaticProvider.h"
 #include "guilib/GUIStaticItem.h"
 #include "guilib/GUIControlGroup.h"
+#include "guilib/GUILabelControl.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
 #include "guilib/GUIMultiImage.h"
@@ -12679,15 +12680,15 @@ TEST(TestGUIProcessingObservation, IndexedGroupSelectedChildDependencyUsesPublis
     EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
   };
   check(selected, false, true);
-  check(recursive, false, false);
+  check(recursive, false, true);
 
   CGUIMessage select(GUI_MSG_ITEM_SELECT, WINDOW_ID, GROUP_ID, CHILD_ID);
   auto generation = work.SnapshotGuiWork();
   ASSERT_TRUE(group->OnMessage(select));
   EXPECT_GT(work.SnapshotGuiWork(), generation);
   check(selected, true, true);
-  // Selecting a child does not itself grant recursive focus authority.
-  check(recursive, false, false);
+  // Cached selection does not imply actual focus in the qualified subtree.
+  check(recursive, false, true);
   generation = work.SnapshotGuiWork();
   ASSERT_TRUE(group->OnMessage(select));
   EXPECT_EQ(work.SnapshotGuiWork(), generation);
@@ -12708,6 +12709,81 @@ TEST(TestGUIProcessingObservation, IndexedGroupSelectedChildDependencyUsesPublis
   ASSERT_TRUE(window->RemoveControl(group));
   delete group;
   check(selected, false, false);
+}
+
+TEST(TestGUIProcessingObservation, NativeControlConsumersUsePublishedState)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* group = new CGUIControlGroup(WINDOW_ID, GROUP_ID, 0, 0, 100, 100);
+  window->AddControl(group);
+  auto* list = new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                     VERTICAL, CScroller(0), 0);
+  group->AddControl(list);
+  constexpr int labelId = 18900;
+  auto* label = new CGUILabelControl(WINDOW_ID, labelId, 0, 0, 100, 100,
+                                     CLabelInfo{}, false, false);
+  group->AddControl(label);
+  const auto check = [&](const std::string& text, bool expected, bool complete)
+  {
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression);
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected) << text;
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete) << text;
+  };
+  const auto focus = "ControlGroup(" + std::to_string(GROUP_ID) + ").HasFocus(0)";
+  const std::string empty = "String.IsEmpty(Control.GetLabel(18900))";
+  check(focus, false, true);
+  auto generation = work.SnapshotGuiWork();
+  list->SetFocus(true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(focus, true, true);
+  list->SetFocus(false);
+  check(focus, false, true);
+  class COpaqueGroup : public CGUIControlGroup
+  {
+  public:
+    COpaqueGroup() : CGUIControlGroup(WINDOW_ID, 5199, 0, 0, 10, 10) {}
+  };
+  auto* opaque = new COpaqueGroup;
+  group->AddControl(opaque);
+  check(focus, false, false);
+  ASSERT_TRUE(group->RemoveControl(opaque));
+  delete opaque;
+  check(focus, false, true);
+  check(empty, true, true);
+  generation = work.SnapshotGuiWork();
+  label->SetLabel("title");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(empty, false, true);
+  generation = work.SnapshotGuiWork();
+  label->SetLabel("title");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  label->SetInfo(CGUIInfoLabel(""));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(empty, true, true);
+  label->SetInfo(CGUIInfoLabel("title", "fallback"));
+  check(empty, false, false);
 }
 
 TEST(TestGUIProcessingObservation, IndexedContainerSelectionAndContentPublishSemanticChanges)

@@ -200,6 +200,9 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
           (provider == &m_guiControlsGUIInfo && HasOnlyKnownProviders() &&
            (m_guiControlsGUIInfo.CanObserveIndexedContainerGeometry(contextWindow, info, true) ||
             m_guiControlsGUIInfo.CanObserveImplicitMediaView(contextWindow, info, true))) ||
+          (provider == &m_guiControlsGUIInfo && id == CONTROL_GET_LABEL &&
+           HasOnlyKnownProviders() &&
+           m_guiControlsGUIInfo.CanObserveIndexedControlState(contextWindow, info)) ||
           (provider == &m_skinGUIInfo && id == SKIN_STRING && HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && currentVideoMetadata) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||

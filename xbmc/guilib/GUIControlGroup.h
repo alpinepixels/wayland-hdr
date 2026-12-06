@@ -38,6 +38,8 @@ public:
   bool OnMessage(CGUIMessage& message) override;
   virtual bool SendControlMessage(CGUIMessage& message);
   bool HasFocus() const override;
+  // Recursive focus is observable only for audited, published descendants.
+  bool HasPublishedFocusTree(const CGUIControlLookup& root) const;
   void AllocResources() override;
   void FreeResources(bool immediately = false) override;
   void DynamicResourceAlloc(bool bOnOff) override;

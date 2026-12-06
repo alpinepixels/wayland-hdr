@@ -9,6 +9,15 @@
 #include "GUIControlGroup.h"
 
 #include "GUIComponent.h"
+#include "GUIButtonControl.h"
+#include "GUIControlGroupList.h"
+#include "GUIFixedListContainer.h"
+#include "GUIImage.h"
+#include "GUILabelControl.h"
+#include "GUIListContainer.h"
+#include "GUIPanelContainer.h"
+#include "GUIRadioButtonControl.h"
+#include "GUIWrappingListContainer.h"
 #include "GUIListItemLayout.h"
 #include "GUIWindow.h"
 #include "GUIWindowManager.h"
@@ -21,6 +30,7 @@
 #include <algorithm>
 #include <cassert>
 #include <utility>
+#include <typeinfo>
 #include "utils/log.h"
 
 using namespace KODI;
@@ -186,6 +196,32 @@ bool CGUIControlGroup::HasFocus() const
       return true;
   }
   return false;
+}
+
+bool CGUIControlGroup::HasPublishedFocusTree(const CGUIControlLookup& root) const
+{
+  // Only these groups implement focus by visiting the actual child tree.
+  const auto& type = typeid(*this);
+  if (type != typeid(CGUIControlGroup) && type != typeid(CGUIControlGroupList))
+    return false;
+
+  return std::all_of(m_children.begin(), m_children.end(), [&](const auto* child)
+  {
+    const auto& childType = typeid(*child);
+    if (childType == typeid(CGUIControlGroup) || childType == typeid(CGUIControlGroupList))
+      return static_cast<const CGUIControlGroup*>(child)->HasPublishedFocusTree(root);
+
+    // Focus mutations of these exact leaf implementations use the indexed
+    // base-control notification. Anonymous leaves and foreign overrides do not.
+    return root.ContainsIndexedControl(*child) &&
+           (childType == typeid(CGUIButtonControl) ||
+            childType == typeid(CGUIRadioButtonControl) ||
+            childType == typeid(CGUIImage) || childType == typeid(CGUILabelControl) ||
+            childType == typeid(CGUIListContainer) ||
+            childType == typeid(CGUIFixedListContainer) ||
+            childType == typeid(CGUIPanelContainer) ||
+            childType == typeid(CGUIWrappingListContainer));
+  });
 }
 
 bool CGUIControlGroup::OnMessage(CGUIMessage& message)

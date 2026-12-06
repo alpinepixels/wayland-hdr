@@ -22,6 +22,7 @@
 #include "guilib/GUIWrappingListContainer.h"
 #include "guilib/GUIControlGroupList.h"
 #include "guilib/GUIButtonControl.h"
+#include "guilib/GUIRadioButtonControl.h"
 #include "guilib/GUIImage.h"
 #include "guilib/GUILabelControl.h"
 #include "guilib/GUITextBox.h"
@@ -127,7 +128,8 @@ bool CGUIControlsGUIInfo::CanObserveIndexedControlState(int contextWindow,
 {
   if (!GUIProcessingObservationScope::IsInformationCandidate() || !info.GetData1() ||
       (info.GetInfo() != CONTROL_IS_VISIBLE && info.GetInfo() != CONTROL_IS_ENABLED &&
-       info.GetInfo() != CONTROL_HAS_FOCUS && info.GetInfo() != CONTROL_GROUP_HAS_FOCUS))
+       info.GetInfo() != CONTROL_HAS_FOCUS && info.GetInfo() != CONTROL_GROUP_HAS_FOCUS &&
+       info.GetInfo() != CONTROL_GET_LABEL))
     return false;
 
   const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
@@ -148,22 +150,30 @@ bool CGUIControlsGUIInfo::CanObserveIndexedControlState(int contextWindow,
 
   if (info.GetInfo() == CONTROL_GROUP_HAS_FOCUS)
   {
-    // With a child ID, ControlGroupHasFocus reads GUI_MSG_ITEM_SELECTED,
-    // which returns the published cached ID for an ordinary control group.
-    // Without a child ID it recursively evaluates HasFocus instead.
-    if (!info.GetData2() || info.GetData1() == static_cast<uint32_t>(window->GetID()) ||
-        typeid(*control) != typeid(CGUIControlGroup))
+    if (info.GetData1() == static_cast<uint32_t>(window->GetID()))
       return false;
     const auto* focusable = window->GetFirstFocusableControl(info.GetData1());
-    return !focusable || focusable == control;
+    if (focusable && focusable != control)
+      return false;
+    // A selected child ID and recursive focus are distinct producers.
+    const auto& type = typeid(*control);
+    if (info.GetData2())
+      return type == typeid(CGUIControlGroup);
+    return (type == typeid(CGUIControlGroup) || type == typeid(CGUIControlGroupList)) &&
+           static_cast<const CGUIControlGroup*>(control)->HasPublishedFocusTree(*window);
   }
+
+  if (info.GetInfo() == CONTROL_GET_LABEL)
+    return !info.GetData2() && typeid(*control) == typeid(CGUILabelControl) &&
+           static_cast<const CGUILabelControl*>(control)->HasPublishedConstantDescription();
 
   // These concrete controls use the base visibility/enabled state and the
   // indexed semantic publication contract. Page controls and foreign derived
   // controls may compute visibility from independently changing state.
   const auto& type = typeid(*control);
   return type == typeid(CGUIControlGroup) || type == typeid(CGUIControlGroupList) ||
-         type == typeid(CGUIButtonControl) || type == typeid(CGUIImage) ||
+         type == typeid(CGUIButtonControl) || type == typeid(CGUIRadioButtonControl) ||
+         type == typeid(CGUIImage) ||
          type == typeid(CGUILabelControl);
 }
 

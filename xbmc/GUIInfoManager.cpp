@@ -12438,6 +12438,7 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
       // has to establish provider authority through the observation scope.
       return observableSeekLabel(label.GetInfo()) || label.GetInfo() == PLAYER_ITEM_ART ||
              label.GetInfo() == PLAYER_DURATION || label.GetInfo() == SKIN_STRING ||
+             (label.GetInfo() == CONTROL_GET_LABEL && m_infoProviders.HasOnlyKnownProviders()) ||
              observableScreenResolution(label);
     }
     return observableSeekLabel(operand) || operand == PVR_CHANNEL_NUMBER_INPUT ||

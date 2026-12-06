@@ -57,6 +57,7 @@ void CGUILabelControl::SetCursorPos(int iPos)
 void CGUILabelControl::SetInfo(const GUIINFO::CGUIInfoLabel &infoLabel)
 {
   m_infoLabel = infoLabel;
+  NotifyControlInformationChanged();
 }
 
 bool CGUILabelControl::UpdateColors(const CGUIListItem* item)
@@ -166,6 +167,7 @@ void CGUILabelControl::SetLabel(const std::string &strLabel)
       m_iCursorPos = strLabel.size();
 
     SetInvalid();
+    NotifyControlInformationChanged();
   }
 }
 
