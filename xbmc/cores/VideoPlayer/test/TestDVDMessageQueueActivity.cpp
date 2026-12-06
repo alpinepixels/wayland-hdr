@@ -285,3 +285,61 @@ TEST(TestDVDMessageQueueActivity, SynchronizeBarriersKeepTimelineAndTriggerIdent
     EXPECT_NE(oldSnapshot.barrierIdentity, newSnapshot.barrierIdentity);
   }
 }
+
+TEST(TestDVDMessageQueueActivity, TakingAMessageSignalsCapacityObserver)
+{
+  CDVDMessageQueue queue{"capacity-observer-test"};
+  queue.Init();
+
+  CEvent capacity;
+  queue.SetCapacityObserver(&capacity);
+  ASSERT_TRUE(capacity.Wait(std::chrono::milliseconds::zero())); // registration reports state
+
+  queue.Put(std::make_shared<CDVDMsg>(CDVDMsg::GENERAL_RESYNC));
+  EXPECT_FALSE(capacity.Wait(std::chrono::milliseconds::zero())); // Put never signals capacity
+
+  std::shared_ptr<CDVDMsg> message;
+  ASSERT_EQ(queue.Get(message, std::chrono::milliseconds::zero()), MSGQ_OK);
+  EXPECT_TRUE(capacity.Wait(std::chrono::milliseconds::zero()));
+
+  queue.SetCapacityObserver(nullptr);
+  queue.End();
+  EXPECT_FALSE(capacity.Wait(std::chrono::milliseconds::zero())); // unregistered owner untouched
+}
+
+TEST(TestDVDMessageQueueActivity, FlushAndAbortSignalCapacityObserver)
+{
+  CDVDMessageQueue queue{"capacity-observer-test"};
+  queue.Init();
+  CEvent capacity;
+  queue.SetCapacityObserver(&capacity);
+  capacity.Wait(std::chrono::milliseconds::zero());
+
+  queue.Flush();
+  EXPECT_TRUE(capacity.Wait(std::chrono::milliseconds::zero()));
+  queue.Abort();
+  EXPECT_TRUE(capacity.Wait(std::chrono::milliseconds::zero()));
+
+  queue.SetCapacityObserver(nullptr);
+  queue.End();
+}
+
+TEST(TestDVDMessageQueueActivity, TimedActivityReportsDeadline)
+{
+  CDVDMessageQueue queue{"timed-activity-test"};
+  queue.Init();
+  CEvent capacity;
+  CEvent control;
+
+  EXPECT_FALSE(queue
+                   .WaitForActivityUntil(0, capacity, control,
+                                         std::chrono::steady_clock::now() +
+                                             std::chrono::milliseconds(5))
+                   .has_value());
+
+  control.Set();
+  EXPECT_EQ(queue.WaitForActivityUntil(0, capacity, control,
+                                       std::chrono::steady_clock::now() + std::chrono::hours(1)),
+            std::optional{MsgQueueActivityResult::EXTERNAL_EVENT_2});
+  queue.End();
+}

@@ -269,6 +269,7 @@ public:
   void CloseStream(bool bWaitForBuffers) override;
   void Flush(bool sync, VideoFlushPolicy policy, double boundaryPts) override;
   bool AcceptsData() const override;
+  void SetCapacityObserver(CEvent* event) override { m_messageQueue.SetCapacityObserver(event); }
   bool HasData() const override;
   bool IsInited() const override;
   void SendMessage(std::shared_ptr<CDVDMsg> pMsg, int priority = 0) override;

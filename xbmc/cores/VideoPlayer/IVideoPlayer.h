@@ -9,6 +9,7 @@
 #pragma once
 
 #include "DVDClock.h"
+#include "threads/Event.h"
 
 #include <string>
 #include <utility>
@@ -44,6 +45,9 @@ public:
   virtual void FlushMessages() = 0;
   virtual bool IsInited() const = 0;
   virtual bool AcceptsData() const = 0;
+  //! Register the event set when AcceptsData() may have become true. A player that cannot signal
+  //! capacity keeps the default; its producer then relies on its own bounded deadline.
+  virtual void SetCapacityObserver(CEvent* /*event*/) {}
   virtual bool IsStalled() const = 0;
 
   enum ESyncState

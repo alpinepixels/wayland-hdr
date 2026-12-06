@@ -863,6 +863,8 @@ void CVideoPlayer::CreatePlayers()
   m_VideoPlayerTeletext = std::make_unique<CDVDTeletextData>(*m_processInfo);
   m_VideoPlayerRadioRDS = std::make_unique<CDVDRadioRDSData>(*m_processInfo);
   m_VideoPlayerAudioID3 = std::make_unique<CVideoPlayerAudioID3>(*m_processInfo);
+  m_VideoPlayerVideo->SetCapacityObserver(&m_demuxCapacityEvent);
+  m_VideoPlayerAudio->SetCapacityObserver(&m_demuxCapacityEvent);
   m_players_created = true;
 }
 
@@ -871,6 +873,8 @@ void CVideoPlayer::DestroyPlayers()
   if (!m_players_created)
     return;
 
+  m_VideoPlayerVideo->SetCapacityObserver(nullptr);
+  m_VideoPlayerAudio->SetCapacityObserver(nullptr);
   m_VideoPlayerVideo.reset();
   m_VideoPlayerAudio.reset();
   m_VideoPlayerSubtitle.reset();
@@ -1341,6 +1345,7 @@ bool CVideoPlayer::CloseFile(bool reopen)
     // set the abort request so that other threads can finish up
     m_bAbortRequest = true;
     m_bCloseRequest = true;
+    m_demuxControlEvent.Set();
 
     // tell demuxer to abort
     if (m_pDemuxer)
@@ -2164,10 +2169,10 @@ void CVideoPlayer::Process()
 
   while (!m_bAbortRequest)
   {
-    // check display lost
+    // check display lost: OnResetDisplay() and CloseFile() wake the wait
     if (m_displayLost)
     {
-      CThread::Sleep(50ms);
+      WaitForDemuxActivity();
       continue;
     }
 
@@ -2261,7 +2266,7 @@ void CVideoPlayer::Process()
           m_pDemuxer->SetSpeed(DVD_PLAYSPEED_PAUSE);
         m_demuxerSpeed = DVD_PLAYSPEED_PAUSE;
       }
-      CThread::Sleep(10ms);
+      WaitForDemuxActivity();
       continue;
     }
 
@@ -6638,6 +6643,24 @@ int ToVisibleChapter(const std::vector<int>& rawChapters, int rawChapter)
 }
 } // namespace
 
+void CVideoPlayer::WaitForDemuxActivity()
+{
+  // The loop publishes play state every 200 ms (UpdatePlayState(200)); that is the only timed
+  // obligation while the queues are full. Everything else wakes the wait exactly.
+  constexpr double PLAY_STATE_INTERVAL_MS = 200.0;
+  auto deadline = std::chrono::steady_clock::now();
+  if (m_State.timestamp != 0)
+  {
+    const double remaining = m_State.timestamp + DVD_MSEC_TO_TIME(PLAY_STATE_INTERVAL_MS) -
+                             m_clock.GetAbsoluteClock();
+    if (remaining > 0)
+      deadline += std::chrono::microseconds(
+          static_cast<int64_t>(remaining * 1000000.0 / DVD_TIME_BASE));
+  }
+  static_cast<void>(
+      m_messenger.WaitForActivityUntil(0, m_demuxCapacityEvent, m_demuxControlEvent, deadline));
+}
+
 void CVideoPlayer::UpdatePlayState(double timeout)
 {
   if (m_State.timestamp != 0 &&
@@ -7312,6 +7335,7 @@ void CVideoPlayer::OnLostDisplay()
     m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, true), 1);
   m_clock.Pause(true);
   m_displayLost = true;
+  m_demuxControlEvent.Set();
   FlushRenderer({RenderFlushReason::TIMELINE_INVALIDATION});
 }
 
@@ -7325,6 +7349,7 @@ void CVideoPlayer::OnResetDisplay()
   m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgBool>(CDVDMsg::GENERAL_PAUSE, false), 1);
   m_clock.Pause(false);
   m_displayLost = false;
+  m_demuxControlEvent.Set();
   m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_DISPLAY_RESET), 1);
 }
 

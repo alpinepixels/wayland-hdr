@@ -754,6 +754,14 @@ protected:
   CPlaybackOutputAdmission m_outputAdmission;
 
   CDVDMessageQueue m_messenger;
+  // Set by the audio/video message queues when their level can have fallen; the demux thread
+  // waits on it instead of polling AcceptsData().
+  CEvent m_demuxCapacityEvent;
+  // Set by control changes the demux wait must observe that do not arrive through m_messenger:
+  // close, and display loss/reset.
+  CEvent m_demuxControlEvent;
+  //! Wait for capacity, a control change, a player message, or the play-state publication due.
+  void WaitForDemuxActivity();
   std::unique_ptr<CJobQueue> m_outboundEvents;
 
   std::unique_ptr<IDVDStreamPlayerVideo> m_VideoPlayerVideo;

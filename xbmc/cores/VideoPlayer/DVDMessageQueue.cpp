@@ -63,6 +63,7 @@ void CDVDMessageQueue::Flush(CDVDMsg::Message type)
     m_TimeBack = DVD_NOPTS_VALUE;
     m_TimeFront = DVD_NOPTS_VALUE;
   }
+  NotifyCapacityLocked();
 }
 
 void CDVDMessageQueue::Abort()
@@ -73,6 +74,14 @@ void CDVDMessageQueue::Abort()
 
   // inform waiter for abort action
   m_hEvent.Set();
+  NotifyCapacityLocked();
+}
+
+void CDVDMessageQueue::SetCapacityObserver(CEvent* event)
+{
+  std::unique_lock lock(m_section);
+  m_capacityObserver = event;
+  NotifyCapacityLocked();
 }
 
 void CDVDMessageQueue::End()
@@ -84,6 +93,7 @@ void CDVDMessageQueue::End()
   m_bInitialized = false;
   m_iDataSize = 0;
   m_bAbortRequest = false;
+  NotifyCapacityLocked();
 }
 
 MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg, int priority)
@@ -203,6 +213,7 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
       pMsg = std::move(item.message);
       msgs.pop_back();
       UpdateTimeBack();
+      NotifyCapacityLocked();
       ret = MSGQ_OK;
       break;
     }
@@ -324,6 +335,107 @@ MsgQueueActivityResult CDVDMessageQueue::WaitForActivity(
      * m_hEvent may have been signaled by an ineligible low-priority queue
      * message. Loop without transport retry and without a timer.
      */
+  }
+}
+
+
+std::optional<MsgQueueActivityResult> CDVDMessageQueue::WaitForActivityUntil(
+    int priority,
+    CEvent& externalEvent1,
+    CEvent& externalEvent2,
+    std::chrono::steady_clock::time_point deadline)
+{
+  std::unique_lock lock(m_section);
+
+  for (;;)
+  {
+    if (!m_bInitialized)
+      return MsgQueueActivityResult::NOT_INITIALIZED;
+
+    if (m_bAbortRequest)
+      return MsgQueueActivityResult::ABORT;
+
+    std::list<DVDMessageListItem>& msgs =
+        (priority > 0 || !m_prioMessages.empty())
+            ? m_prioMessages
+            : m_messages;
+
+    if (!msgs.empty() &&
+        (msgs.back().priority >= priority || m_drain))
+    {
+      return MsgQueueActivityResult::MESSAGE;
+    }
+
+    /*
+     * Put()/Abort() also require m_section.
+     *
+     * Reset the manual queue event before releasing that lock and construct
+     * the CEventGroup while still protected. This preserves queue wake
+     * ordering while CEventGroup protects set-before-wait external edges.
+     */
+    m_hEvent.Reset();
+
+    CEvent* signaledEvent = nullptr;
+
+    {
+      XbmcThreads::CEventGroup activity{
+          &m_hEvent,
+          &externalEvent1,
+          &externalEvent2};
+
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline)
+        return std::nullopt;
+      lock.unlock();
+      signaledEvent = activity.wait(
+          std::chrono::ceil<std::chrono::milliseconds>(deadline - now));
+      lock.lock();
+    }
+
+    /*
+     * Lifecycle/control always outranks transport readiness.
+     */
+    if (m_bAbortRequest)
+      return MsgQueueActivityResult::ABORT;
+
+    std::list<DVDMessageListItem>& awakenedMsgs =
+        (priority > 0 || !m_prioMessages.empty())
+            ? m_prioMessages
+            : m_messages;
+
+    if (!awakenedMsgs.empty() &&
+        (awakenedMsgs.back().priority >= priority || m_drain))
+    {
+      return MsgQueueActivityResult::MESSAGE;
+    }
+
+    /*
+     * Cancellation outranks ordinary readiness if both occurred.
+     */
+    if (signaledEvent == &externalEvent2)
+      return MsgQueueActivityResult::EXTERNAL_EVENT_2;
+
+    if (externalEvent2.Signaled())
+    {
+      externalEvent2.Wait(
+          std::chrono::milliseconds::zero());
+
+      return MsgQueueActivityResult::EXTERNAL_EVENT_2;
+    }
+
+    if (signaledEvent == &externalEvent1)
+      return MsgQueueActivityResult::EXTERNAL_EVENT_1;
+
+    if (externalEvent1.Signaled())
+    {
+      externalEvent1.Wait(
+          std::chrono::milliseconds::zero());
+
+      return MsgQueueActivityResult::EXTERNAL_EVENT_1;
+    }
+
+    if (!signaledEvent && std::chrono::steady_clock::now() >= deadline)
+      return std::nullopt;
   }
 }
 

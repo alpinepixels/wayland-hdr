@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <atomic>
 #include <list>
+#include <chrono>
 #include <mutex>
+#include <optional>
 #include <string>
 
 struct DVDMessageListItem
@@ -95,6 +97,25 @@ public:
       CEvent& externalEvent1,
       CEvent& externalEvent2);
 
+  /*!
+   * \brief WaitForActivity() bounded by an exact deadline owned by the caller.
+   * \return The activity, or std::nullopt when the deadline passed first.
+   */
+  std::optional<MsgQueueActivityResult> WaitForActivityUntil(
+      int priority,
+      CEvent& externalEvent1,
+      CEvent& externalEvent2,
+      std::chrono::steady_clock::time_point deadline);
+
+  /*!
+   * \brief Register the producer's capacity event.
+   *
+   * The queue sets it whenever its level can have fallen (a message was taken, flushed, aborted
+   * or ended), so a producer waiting on IsFull() wakes when there is room instead of polling.
+   * The owner of the event must clear it with SetCapacityObserver(nullptr) before destroying it.
+   */
+  void SetCapacityObserver(CEvent* event);
+
   int GetDataSize() const
   {
     std::unique_lock lock(m_section);
@@ -133,6 +154,12 @@ private:
   void UpdateTimeBack();
 
   CEvent m_hEvent;
+  CEvent* m_capacityObserver{nullptr};
+  void NotifyCapacityLocked()
+  {
+    if (m_capacityObserver)
+      m_capacityObserver->Set();
+  }
   mutable CCriticalSection m_section;
 
   std::atomic<bool> m_bAbortRequest = false;

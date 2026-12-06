@@ -137,6 +137,7 @@ public:
 
   // waits until all available data has been rendered
   bool AcceptsData() const override;
+  void SetCapacityObserver(CEvent* event) override { m_messageQueue.SetCapacityObserver(event); }
   bool HasData() const override { return m_messageQueue.GetDataSize() > 0; }
   int  GetLevel() const override { return m_messageQueue.GetLevel(); }
   bool IsInited() const override { return m_messageQueue.IsInited(); }
