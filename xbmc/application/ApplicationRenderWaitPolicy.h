@@ -723,6 +723,21 @@ inline bool CanReuseFullscreenGuiObservation(
          !observation->animationDeadline && !observation->requiresCadence;
 }
 
+//! Consult an early service opportunity only on an already executing GUI dispatch.
+//! Retained-observation validity and every wait deadline remain unchanged.
+inline bool CanDeferFullscreenGuiTraversal(
+    const std::optional<KODI::GUILIB::GUIProcessingObservation>& observation,
+    const std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point>& deadline,
+    KODI::GUILIB::GUIProcessingObservation::Clock::time_point now,
+    bool eligible,
+    std::optional<uint64_t> processedGuiWork,
+    uint64_t currentGuiWork)
+{
+  return CanReuseFullscreenGuiObservation(observation, deadline, now, eligible,
+                                          processedGuiWork, currentGuiWork) &&
+         (!observation->opportunisticRefreshStart || now < *observation->opportunisticRefreshStart);
+}
+
 //! Relax a fallback only from a current positive quiet observation. A maintenance
 //! boundary by itself does not describe the cadence of the retained controls.
 inline bool HasCurrentQuietGuiWaitObservation(

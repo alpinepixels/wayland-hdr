@@ -35,6 +35,8 @@ struct GUIProcessingObservation
   // Default observations are partial. Only an explicitly qualified traversal
   // can retire the conservative information/visibility refresh deadline.
   bool informationDependenciesComplete{false};
+  // An early service opportunity, never an independent wake deadline.
+  std::optional<Clock::time_point> opportunisticRefreshStart;
 
   // Only explicitly timed animation observations can relax traversal cadence.
   // A generic cadence producer or an incomplete observation remains conservative.
@@ -122,6 +124,20 @@ public:
       auto& earliest = m_current->m_observation.earliestDeadline;
       if (!earliest || deadline < *earliest)
         earliest = deadline;
+    }
+  }
+
+  // The latest deadline is mandatory. The earlier bound is consulted only
+  // when the ordinary owner is already dispatching GUI work.
+  static void ObserveOpportunisticRefresh(GUIProcessingObservation::Clock::time_point earliest,
+                                          GUIProcessingObservation::Clock::time_point latest)
+  {
+    ObserveDeadline(latest);
+    if (m_current && !m_read && earliest < latest)
+    {
+      auto& start = m_current->m_observation.opportunisticRefreshStart;
+      if (!start || earliest < *start)
+        start = earliest;
     }
   }
 

@@ -1383,3 +1383,30 @@ TEST(TestFullscreenGuiMaintenance, InitialReleasePublicationReconciliationPreser
     EXPECT_EQ(observations, scenario == 0 ? 0 : 1);
   }
 }
+
+TEST(TestFullscreenGuiMaintenance, OpportunisticRefreshNeverArmsAnEarlyWait)
+{
+  using namespace KODI::APPLICATION;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservation observation;
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    GUIProcessingObservationScope::ObserveOpportunisticRefresh(now + 80ms, now + 100ms);
+    observation = scope.GetObservation();
+  }
+  ASSERT_EQ(observation.opportunisticRefreshStart, now + 80ms);
+  ASSERT_EQ(observation.earliestDeadline, now + 100ms);
+  const auto deadline = FullscreenGuiMaintenanceDeadline(observation, now);
+  ASSERT_EQ(deadline, now + 100ms);
+  EXPECT_TRUE(CanDeferFullscreenGuiTraversal(observation, deadline, now + 79ms, true, 4, 4));
+  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(observation, deadline, now + 80ms, true, 4, 4))
+      << "PPI_EXISTING_OWNER_DISPATCH";
+  // Wait continuations must keep the hard bound, not manufacture an early wake.
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(observation, deadline, now + 80ms, true, 4, 4));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(observation, deadline, now + 100ms, true, 4, 4));
+  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(observation, deadline, now + 1ms, true, 4, 5));
+  EXPECT_FALSE(CanDeferFullscreenGuiTraversal(observation, deadline, now + 1ms, false, 4, 4));
+  observation.earliestDeadline = now + 30ms;
+  EXPECT_EQ(FullscreenGuiMaintenanceDeadline(observation, now), now + 30ms);
+}

@@ -65,7 +65,8 @@ private:
   bool ShouldRefreshPresentationRows(const KODI::VIDEO::VideoPresentationInfo& presentation,
                                      int focusedControl,
                                      std::chrono::steady_clock::time_point now,
-                                     bool felCaptureActive);
+                                     bool felCaptureActive,
+                                     bool opportunistic = false);
   bool BindPresentationRows();
   bool BindVideoSource();
   bool BindVideoOutput();

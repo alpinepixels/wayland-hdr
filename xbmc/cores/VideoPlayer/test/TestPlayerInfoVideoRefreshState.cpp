@@ -28,9 +28,11 @@ public:
                             const VideoPresentationInfo& presentation,
                             int focus,
                             std::chrono::steady_clock::time_point now,
-                            bool felCaptureActive = false)
+                            bool felCaptureActive = false,
+                            bool opportunistic = false)
   {
-    return dialog.ShouldRefreshPresentationRows(presentation, focus, now, felCaptureActive);
+    return dialog.ShouldRefreshPresentationRows(presentation, focus, now, felCaptureActive,
+                                                opportunistic);
   }
 
   static void ResetBindings(CGUIDialogPlayerProcessInfo& dialog)
@@ -205,4 +207,26 @@ TEST(TestPlayerInfoVideoRefreshState, DescriptiveRowsNeverThrottleFelOrReopening
   EXPECT_FALSE(Access::ShouldRefresh(dialog, presentation, 5561, now + 3ms));
   Access::ResetBindings(dialog);
   EXPECT_TRUE(Access::ShouldRefresh(dialog, presentation, 5561, now + 4ms));
+}
+
+TEST(TestPlayerInfoVideoRefreshState, DescriptiveRowsShareExistingNativeOwnerOpportunity)
+{
+  using Access = PlayerInfoVideoRefreshStateTestAccess;
+  using namespace std::chrono_literals;
+  CGUIDialogPlayerProcessInfo dialog;
+  const auto now = std::chrono::steady_clock::time_point{};
+  const auto first = CurrentPresentation(2, "hevc");
+  const auto next = CurrentPresentation(3, "hevc");
+  ASSERT_TRUE(Access::ShouldRefresh(dialog, first, 5561, now, false, true));
+  Access::Refresh(dialog, first);
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, next, 5561, now + 79ms, false, true));
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, next, 5561, now + 80ms));
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, next, 5561, now + 80ms, false, true))
+      << "PPI_EXISTING_OWNER_OPPORTUNITY";
+  Access::Refresh(dialog, next);
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, next, 5561, now + 100ms, false, true));
+  EXPECT_FALSE(Access::ShouldRefresh(dialog, next, 5561, now + 179ms));
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, next, 5561, now + 180ms));
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, next, 5565, now + 181ms, false, true));
+  EXPECT_TRUE(Access::ShouldRefresh(dialog, next, 5565, now + 182ms, true, true));
 }

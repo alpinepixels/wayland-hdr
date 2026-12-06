@@ -4713,11 +4713,11 @@ void CApplication::DispatchOwnerGuiWork(bool processEvents,
       // the current control tree only when there is a traversal to defer.
       // A skipped traversal keeps its original observation and absolute deadline.
       const bool deferTraversal = observeWork &&
-          KODI::APPLICATION::CanReuseFullscreenGuiObservation(
+          KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
               m_guiProcessingObservation, m_fullscreenGuiProcessDeadline, traversalStart, true,
               m_fullscreenGuiWorkGeneration, guiWorkGeneration) &&
           eligibleForMaintenance() &&
-          KODI::APPLICATION::CanReuseFullscreenGuiObservation(
+          KODI::APPLICATION::CanDeferFullscreenGuiTraversal(
               m_guiProcessingObservation, m_fullscreenGuiProcessDeadline,
               std::chrono::steady_clock::now(), !m_pMsgHandling->WorkAvailable().IsClosed(),
               m_fullscreenGuiWorkGeneration, m_pMsgHandling->WorkAvailable().SnapshotGuiWork());

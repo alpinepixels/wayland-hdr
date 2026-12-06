@@ -40,6 +40,8 @@
 
 namespace
 {
+constexpr auto PRESENTATION_REFRESH_INTERVAL = std::chrono::milliseconds(100);
+constexpr auto PRESENTATION_REFRESH_OPPORTUNITY = std::chrono::milliseconds(20);
 constexpr int CONTROL_VIDEO_SOURCE{5561};
 constexpr int CONTROL_VIDEO_OUTPUT{5562};
 constexpr int CONTROL_AUDIO_SOURCE{5563};
@@ -515,7 +517,8 @@ bool CGUIDialogPlayerProcessInfo::ShouldRefreshPresentationRows(
     const KODI::VIDEO::VideoPresentationInfo& presentation,
     int focusedControl,
     std::chrono::steady_clock::time_point now,
-    bool felCaptureActive)
+    bool felCaptureActive,
+    bool opportunistic)
 {
   // This is the cadence of descriptive rows, not the GUI traversal or player.
   // A frame sequence change alone is not a new presentation authority.
@@ -533,11 +536,13 @@ bool CGUIDialogPlayerProcessInfo::ShouldRefreshPresentationRows(
         previous.colorPolicy.settingsGeneration != presentation.colorPolicy.settingsGeneration ||
         previous.targetUse != presentation.targetUse));
   if (!felCaptureActive && !authorityChanged && m_lastPresentationFocus == focusedControl &&
-      m_nextPresentationRefresh && now < *m_nextPresentationRefresh)
+      m_nextPresentationRefresh &&
+      now < *m_nextPresentationRefresh -
+                (opportunistic ? PRESENTATION_REFRESH_OPPORTUNITY : std::chrono::milliseconds(0)))
     return false;
 
   m_lastPresentationFocus = focusedControl;
-  m_nextPresentationRefresh = now + std::chrono::milliseconds(100);
+  m_nextPresentationRefresh = now + PRESENTATION_REFRESH_INTERVAL;
   return true;
 }
 
@@ -581,12 +586,25 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
   // still runs on every pass, including animation and closing invalidation.
   const int focusedControl = GetFocusedControlID();
   const bool felCaptureActive = felSource || m_felCaptureRequestId != 0;
+  const bool opportunistic = appPlayer && presentation.IsCurrent() && !felCaptureActive &&
+      KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() &&
+      appPlayer->UsesNativeOwnerMediaExecution() && appPlayer->IsPlayingVideo() &&
+      appPlayer->IsRenderingVideoLayer() && !appPlayer->IsPausedPlayback() &&
+      appPlayer->GetPlaySpeed() == 1.0f && !appPlayer->IsCaching() && !appPlayer->IsInMenu();
   const bool refreshRows = ShouldRefreshPresentationRows(
-      presentation, focusedControl, std::chrono::steady_clock::now(), felCaptureActive);
+      presentation, focusedControl, std::chrono::steady_clock::now(), felCaptureActive,
+      opportunistic);
   if (felCaptureActive)
     KODI::GUILIB::GUIProcessingObservationScope::ObserveCadence();
   else if (m_nextPresentationRefresh)
-    KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*m_nextPresentationRefresh);
+  {
+    if (opportunistic)
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveOpportunisticRefresh(
+          *m_nextPresentationRefresh - PRESENTATION_REFRESH_OPPORTUNITY,
+          *m_nextPresentationRefresh);
+    else
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*m_nextPresentationRefresh);
+  }
   if (!refreshRows)
   {
     CGUIDialog::DoProcess(currentTime, dirtyregions);
