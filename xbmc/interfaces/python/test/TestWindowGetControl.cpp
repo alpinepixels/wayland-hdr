@@ -1579,6 +1579,12 @@ public:
   {
     return subscription ? provider.m_subscriptionSection : *provider.m_section;
   }
+  static std::chrono::milliseconds DirectoryRefreshDelay(
+      std::chrono::steady_clock::time_point lastStart,
+      std::chrono::steady_clock::time_point now)
+  {
+    return CDirectoryProvider::RefreshDelay(lastStart, now);
+  }
   static void ConfigureEventState(CDirectoryProvider& provider, bool completed)
   {
     std::unique_lock lock(*provider.m_section);
@@ -1650,6 +1656,21 @@ TEST_F(TestWindowGetControl, DirectoryAcceptedCompletionPublishesWorkerWake)
 
   current->OnJobComplete(id, false, nullptr);
   EXPECT_EQ(generation(), before + 1);
+}
+
+TEST_F(TestWindowGetControl, DirectoryRefreshRateLimitUsesMonotonicDeadline)
+{
+  using namespace std::chrono_literals;
+  const auto start = std::chrono::steady_clock::time_point{} + 10s;
+  const auto delay = [&](auto elapsed)
+  { return CContainerUpdatingTestAccess::DirectoryRefreshDelay(start, start + elapsed); };
+
+  EXPECT_EQ(delay(0ms), 1000ms);
+  EXPECT_EQ(delay(250ms), 750ms);
+  EXPECT_EQ(delay(999ms), 1ms);
+  EXPECT_EQ(delay(999500us), 1ms);
+  EXPECT_EQ(delay(1s), 0ms);
+  EXPECT_EQ(delay(2s), 0ms);
 }
 
 TEST_F(TestWindowGetControl, DirectoryInvalidationPublishesEffectiveWorkerWake)

@@ -99,6 +99,9 @@ private:
                               unsigned int jobID,
                               bool success,
                               CJob* job);
+  using RefreshClock = std::chrono::steady_clock;
+  static std::chrono::milliseconds RefreshDelay(RefreshClock::time_point lastStart,
+                                                RefreshClock::time_point now);
   void StartDirectoryJob();
 
   // ITimerCallback implementation
@@ -108,7 +111,7 @@ private:
   unsigned int m_jobID = 0;
   std::shared_ptr<CRequestCallback> m_jobCallback;
   bool m_jobPending{false};
-  std::chrono::time_point<std::chrono::system_clock> m_lastJobStartedAt;
+  RefreshClock::time_point m_lastJobStartedAt;
   CTimer m_nextJobTimer;
 
   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_url;

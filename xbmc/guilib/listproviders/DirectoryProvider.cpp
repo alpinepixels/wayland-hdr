@@ -473,13 +473,26 @@ void CDirectoryProvider::RevokeJobCallback()
   }
 }
 
+std::chrono::milliseconds CDirectoryProvider::RefreshDelay(RefreshClock::time_point lastStart,
+                                                          RefreshClock::time_point now)
+{
+  using namespace std::chrono_literals;
+  const auto deadline = lastStart + 1s;
+  if (now >= deadline)
+    return 0ms;
+
+  // CTimer rejects zero-length starts. Round up rather than launching early
+  // or losing the pending refresh in the final fractional millisecond.
+  return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+}
+
 void CDirectoryProvider::StartDirectoryJob()
 {
   std::unique_lock lock(*m_section);
   if (m_jobID)
     return;
   m_jobPending = false;
-  m_lastJobStartedAt = std::chrono::system_clock::now();
+  m_lastJobStartedAt = RefreshClock::now();
   m_nextJobTimer.Stop();
 
   CLog::Log(LOGDEBUG, "CDirectoryProvider[{}]: refreshing...", m_currentUrl);
@@ -638,12 +651,9 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
   {
     // Handle delayed update request(s).
 
-    using namespace std::chrono_literals;
-    static constexpr auto JOB_RATE_LIMIT = 1s;
-    const auto now{std::chrono::system_clock::now()};
-    const auto nextJobAllowedAt{m_lastJobStartedAt + JOB_RATE_LIMIT};
+    const auto delay = RefreshDelay(m_lastJobStartedAt, RefreshClock::now());
 
-    if (now >= nextJobAllowedAt)
+    if (delay == std::chrono::milliseconds::zero())
     {
       // Finished job ended after job schedule timeslice was over. Start a new update job now.
       StartDirectoryJob();
@@ -651,8 +661,7 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
     else
     {
       // Finished job ended before job schedule timeslice was over. Start a new update job delayed.
-      m_nextJobTimer.Start(
-          std::chrono::duration_cast<std::chrono::milliseconds>(nextJobAllowedAt - now));
+      m_nextJobTimer.Start(delay);
     }
   }
 
