@@ -23,6 +23,7 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 
+#include <functional>
 #include <stdexcept>
 #include <vector>
 
@@ -34,7 +35,12 @@ class CTestPlayerCallback : public IPlayerCallback
 {
 public:
   void OnPlayBackEnded() override {}
-  void OnPlayBackStarted(const CFileItem& file) override {}
+  void OnPlayBackStarted(const CFileItem& file) override
+  {
+    if (onStarted)
+      onStarted(file);
+  }
+  std::function<void(const CFileItem&)> onStarted;
   void OnPlayBackStopped() override {}
   void OnPlayBackError() override {}
   void OnQueueNextItem() override {}
@@ -122,6 +128,19 @@ public:
     return m_messenger.Get(message, 0ms);
   }
 
+  void BeginInitialStart() { BeginInitialPlaybackPublication(); }
+  void CompleteInitialStart(const CFileItem& file) { CompleteInitialPlaybackPublication(file); }
+  bool InitialStartPublished() { return m_initialPlaybackPublished.Signaled(); }
+  bool StartupAborted() const { return m_bAbortRequest && m_error; }
+  void SetExitTimes(double time, double total)
+  {
+    m_State.time = time;
+    m_State.timeMax = total;
+  }
+  void ReconcileExit(CFileItem& item) { ReconcileInputStreamExitState(item); }
+  double ExitTime() const { return m_State.time; }
+  double ExitTotal() const { return m_State.timeMax; }
+
   bool IsCachingDone() const { return m_caching == CACHESTATE_DONE; }
 
   void SetCurrentVideoId(int id) { m_CurrentVideo.id = id; }
@@ -203,6 +222,53 @@ TEST_F(TestVideoPlayer, ReplacementAdmissionPreservesExactItemAndOptions)
   EXPECT_DOUBLE_EQ(replacement->GetOptions().starttime, 42.0);
   EXPECT_EQ(player.TakeReplacement(message), MSGQ_TIMEOUT);
   player.EndReplacementQueue();
+}
+
+TEST_F(TestVideoPlayer, InitialStartPublicationQualifiesQueueBeforeReleasingWorker)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  const CFileItem item("/video/start.mkv", false);
+  bool notified = false;
+  player.BeginInitialStart();
+  EXPECT_FALSE(player.InitialStartPublished());
+  callback.onStarted = [&](const CFileItem& started)
+  {
+    notified = true;
+    EXPECT_EQ(started.GetPath(), item.GetPath());
+    EXPECT_FALSE(player.InitialStartPublished());
+    EXPECT_EQ(player.QueueReplacement(item, CPlayerOptions{}), MSGQ_OK);
+  };
+  player.CompleteInitialStart(item);
+  EXPECT_TRUE(notified);
+  EXPECT_TRUE(player.InitialStartPublished());
+  std::shared_ptr<CDVDMsg> message;
+  EXPECT_EQ(player.TakeReplacement(message), MSGQ_OK);
+  player.EndReplacementQueue();
+}
+
+TEST_F(TestVideoPlayer, InitialStartPublicationExceptionReleasesAbortedWorker)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  player.BeginInitialStart();
+  callback.onStarted = [](const CFileItem&) { throw std::runtime_error("start notification"); };
+  EXPECT_THROW(player.CompleteInitialStart(CFileItem("/video/start.mkv", false)),
+               std::runtime_error);
+  EXPECT_TRUE(player.InitialStartPublished());
+  EXPECT_TRUE(player.StartupAborted());
+  player.EndReplacementQueue();
+}
+
+TEST_F(TestVideoPlayer, ExitWithoutInputStreamClearsPreviousPlaybackTimes)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  CFileItem item("/video/failed.mkv", false);
+  player.SetExitTimes(123000, 240000);
+  player.ReconcileExit(item);
+  EXPECT_EQ(player.ExitTime(), 0.0);
+  EXPECT_EQ(player.ExitTotal(), 0.0);
 }
 
 TEST(TestVideoPlayerAudioOutputSettings, PassthroughContractChangesAreAudioOnly)

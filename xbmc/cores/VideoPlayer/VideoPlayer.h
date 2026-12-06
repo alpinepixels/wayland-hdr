@@ -27,6 +27,7 @@
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "guilib/DispResource.h"
+#include "threads/Event.h"
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 #include "windowing/WinSystem.h"
@@ -481,6 +482,11 @@ protected:
   // proof that its replacement queue is still accepting messages.
   MsgQueueReturnCode QueuePlaybackReplacement(const CFileItem& file, const CPlayerOptions& options);
 
+  // The initial owner-side start notification must precede worker preparation.
+  void BeginInitialPlaybackPublication();
+  void CompleteInitialPlaybackPublication(const CFileItem& file);
+  void ReconcileInputStreamExitState(CFileItem& file);
+
   void OnStartup() override;
   void OnExit() override;
   void Process() override;
@@ -757,6 +763,7 @@ protected:
 
   CPlaybackOutputAdmission m_outputAdmission;
 
+  CEvent m_initialPlaybackPublished{true, true};
   CDVDMessageQueue m_messenger;
   // Set by the audio/video message queues when their level can have fallen; the demux thread
   // waits on it instead of polling AcceptsData().
