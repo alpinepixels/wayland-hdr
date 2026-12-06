@@ -233,6 +233,27 @@ bool VulkanFusedOutputExecutor::HasAcceptedVideoRead(
          m_videoLease->View().source == ticket.source;
 }
 
+bool VulkanFusedOutputExecutor::HasAcceptedGuiReadFor(
+    const VulkanGuiCurrentContentIdentity& identity) const noexcept
+{
+  if (!identity.IsValid() || m_state != VulkanFusedOutputExecutorStatus::PENDING ||
+      !m_guiPool || !m_guiLease || m_guiLease->IsValid() ||
+      m_guiLease->ConsumerLeaseIdentity() == 0 || m_guiLease->Identity() != identity.target ||
+      m_guiContentIdentity != std::optional{identity} || !m_completion ||
+      !m_completionDependency.IsValid() || m_completionDependency.Token() != m_token ||
+      !m_recording.IsValid() || !m_outputLease.IsValid() || !m_outputPool)
+    return false;
+  const auto slot = m_outputPool->ObserveSlot(m_outputLease.Handle().slot);
+  if (!slot || !slot->targetValid || slot->handle != m_outputLease.Handle() ||
+      !((slot->state == VulkanOutputTargetState::PENDING && slot->completion == m_token) ||
+        (slot->state == VulkanOutputTargetState::COMPLETE && !slot->completion.IsValid())))
+    return false;
+  // A missing pending reader is not itself proof of completion. The exact accepted
+  // submission must be complete according to its original completion authority.
+  return OwnsPendingGuiReadFor(identity) ||
+         m_completion->Poll(m_token) == VulkanCompletionPollStatus::COMPLETE;
+}
+
 VulkanCompletedVideoTargetView VulkanFusedOutputExecutor::VideoView() const noexcept
 {
   if (m_preparationVideoLease && m_preparationVideoLease->IsValid())

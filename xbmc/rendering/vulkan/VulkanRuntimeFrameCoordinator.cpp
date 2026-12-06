@@ -2582,7 +2582,7 @@ bool VulkanRuntimeFrameCoordinator::HasValidPendingTransaction() const noexcept
       fusedGuiOnlyInput && fusedExecutor &&
       ((fusedExecutor->State() == VulkanFusedOutputExecutorStatus::PENDING &&
         fusedExecutor->HasOutputLease() && fusedExecutor->CompletionToken().IsValid() &&
-        fusedExecutor->OwnsPendingGuiReadFor(*m_fusedExpectedGuiContent)) ||
+        fusedExecutor->HasAcceptedGuiReadFor(*m_fusedExpectedGuiContent)) ||
        (fusedExecutor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
         fusedExecutor->HasCompletedResult() &&
         fusedExecutor->HasGuiLeaseFor(*m_fusedExpectedGuiContent)));

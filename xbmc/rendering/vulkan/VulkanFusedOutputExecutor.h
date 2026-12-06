@@ -146,6 +146,10 @@ public:
     }
     return m_completed && m_completed->guiContentIdentity == std::optional{identity};
   }
+  //! Exact accepted GUI read, including a consumer independently settled before
+  //! the fused command is reconciled. This is provenance, not permission to read again.
+  [[nodiscard]] bool HasAcceptedGuiReadFor(
+      const VulkanGuiCurrentContentIdentity& identity) const noexcept;
   //! Exact GUI read ownership after submission moved the lease into the GUI pool's pending
   //! consumer record. The completion token is ownership evidence, not GPU completion evidence.
   [[nodiscard]] bool OwnsPendingGuiReadFor(

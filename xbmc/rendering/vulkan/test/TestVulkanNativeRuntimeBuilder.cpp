@@ -760,6 +760,99 @@ TEST_F(VulkanNativeRuntimeBuilderTest, FusedMarkerFailureContainsGuiAndDescripto
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+     AttachVideoGraphAfterGuiConsumerSettlementBeforeFusedReconcile)
+{
+  ScopedVideoGraphAttachState attachState;
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+  auto& fused = bundle.OutputGraph()->FusedExecutor();
+  auto& gui = bundle.GuiGraph()->Targets();
+  const auto content = gui.CurrentContentIdentity();
+  ASSERT_TRUE(content && content->IsValid());
+  state.autoComplete = false;
+  ASSERT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
+            VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(fused.State(), VulkanFusedOutputExecutorStatus::PENDING);
+  ASSERT_TRUE(fused.OwnsPendingGuiReadFor(*content));
+  EXPECT_TRUE(fused.HasAcceptedGuiReadFor(*content));
+  const auto completion = fused.CompletionToken();
+  const auto output = fused.OutputHandle();
+  const auto submissions = fused.SubmissionCount();
+  ASSERT_TRUE(completion.IsValid());
+  ASSERT_TRUE(output.IsValid());
+  ASSERT_GT(completion.timelineValue, state.completedValue);
+
+  // The independent GUI bridge can settle its exact consumer before the
+  // coordinator or fused executor observes the same completion.
+  CompleteTimeline(state);
+  static_cast<void>(gui.Poll());
+  ASSERT_FALSE(fused.OwnsPendingGuiReadFor(*content));
+  EXPECT_TRUE(fused.HasAcceptedGuiReadFor(*content));
+  auto wrongContent = *content;
+  ++wrongContent.contentGeneration;
+  EXPECT_FALSE(fused.HasAcceptedGuiReadFor(wrongContent));
+  auto wrongImage = *content;
+  ++wrongImage.imageGeneration;
+  EXPECT_FALSE(fused.HasAcceptedGuiReadFor(wrongImage));
+  auto wrongTarget = *content;
+  ++wrongTarget.target.slotGeneration;
+  EXPECT_FALSE(fused.HasAcceptedGuiReadFor(wrongTarget));
+  // A missing pool reader cannot substitute for the original completion authority.
+  // Inject query failures only into the read-only predicate, then restore the fixture.
+  state.counterResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+  EXPECT_FALSE(fused.HasAcceptedGuiReadFor(*content));
+  state.counterResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_FALSE(fused.HasAcceptedGuiReadFor(*content));
+  state.counterResult = VK_SUCCESS;
+  EXPECT_TRUE(fused.HasAcceptedGuiReadFor(*content));
+  ASSERT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  ASSERT_EQ(fused.State(), VulkanFusedOutputExecutorStatus::PENDING);
+  ASSERT_TRUE(fused.HasOutputLease());
+  ASSERT_EQ(fused.CompletionToken(), completion);
+  ASSERT_EQ(fused.OutputHandle(), output);
+
+  const auto attached = bundle.AttachVideoGraph(VideoGraphAttachRequest());
+  EXPECT_EQ(attached.disposition,
+            VulkanRuntimeVideoGraphAttachDisposition::DEFERRED_TRANSACTION)
+      << "ATTACH_AFTER_GUI_SETTLEMENT: " << attached.reason;
+  if (attached.IsAccepted())
+  {
+    ASSERT_NE(bundle.VideoGraph(), nullptr);
+    EXPECT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::PENDING);
+    EXPECT_TRUE(coordinator->HasPendingVideoGraphAttachment());
+    EXPECT_TRUE(fused.VideoProviderMatches(nullptr));
+  }
+  EXPECT_EQ(fused.SubmissionCount(), submissions);
+  EXPECT_EQ(fused.CompletionToken(), completion);
+  EXPECT_EQ(fused.OutputHandle(), output);
+  CompleteTimeline(state);
+  static_cast<void>(coordinator->Reconcile());
+  EXPECT_EQ(coordinator->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  EXPECT_EQ(fused.State(), VulkanFusedOutputExecutorStatus::IDLE);
+  EXPECT_FALSE(fused.HasAcceptedGuiReadFor(*content));
+  EXPECT_EQ(fused.SubmissionCount(), submissions);
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Current());
+  EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->view.handle, output);
+  EXPECT_EQ(bundle.OutputGraph()->Publication().Current()->completion, completion);
+  if (attached.IsAccepted())
+  {
+    EXPECT_EQ(bundle.VideoGraph()->AttachmentState(), VulkanVideoGraphAttachmentState::ACTIVE);
+    EXPECT_FALSE(coordinator->HasPendingVideoGraphAttachment());
+    EXPECT_TRUE(fused.VideoProviderMatches(bundle.VideoGraph()));
+    EXPECT_TRUE(bundle.OutputGraph()->FusedPreparationExecutor().VideoProviderMatches(
+        bundle.VideoGraph()));
+  }
+  ASSERT_TRUE(bundle.OutputGraph()->Publication().Retire());
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      AttachVideoGraphPreservesPendingGuiCompositionTransaction)
 {
   TEST::NativeGraphState state;
