@@ -81,6 +81,8 @@ public:
 
   const RESOLUTION_INFO& GetResolutionInfo(size_t index) const;
   const RESOLUTION_INFO& GetResolutionInfo(RESOLUTION resolution) const;
+  //! Read only the refresh rate while the resolution catalogue lock is held.
+  float GetResolutionRefreshRate(RESOLUTION resolution) const;
   RESOLUTION_INFO& GetResolutionInfo(size_t index);
   RESOLUTION_INFO& GetResolutionInfo(RESOLUTION resolution);
   size_t ResolutionInfoSize() const { return m_resolutions.size(); }

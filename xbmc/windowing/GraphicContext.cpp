@@ -964,9 +964,12 @@ float CGraphicContext::GetFPS() const
 {
   if (m_Resolution != RES_INVALID)
   {
-    RESOLUTION_INFO info = GetResInfo();
-    if (info.fRefreshRate > 0)
-      return info.fRefreshRate;
+    // Stereo adjustments do not affect refresh rate. Avoid copying the mode strings
+    // and calibration data for this hot scalar query.
+    const float refreshRate = CDisplaySettings::GetInstance().GetResolutionRefreshRate(m_Resolution);
+    const float fps = m_fFPSOverride != 0.0f ? m_fFPSOverride : refreshRate;
+    if (fps > 0.0f)
+      return fps;
   }
   return 60.0f;
 }

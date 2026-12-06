@@ -8,9 +8,12 @@
 
 #include "GUIInfoManager.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "settings/DisplaySettings.h"
+#include "windowing/GraphicContext.h"
 
 #include <gtest/gtest.h>
 
+#include <limits>
 #include <utility>
 
 using namespace KODI::GUILIB::GUIINFO;
@@ -69,4 +72,88 @@ TEST(TestSystemGUIInfo, RegistersParameterizedResourceStatisticsAndPreservesCpuL
             SYSTEM_RESOURCE_SAMPLING_DURATION);
   EXPECT_EQ(infoManager.TranslateString("System.CpuUsage"), SYSTEM_CPU_USAGE);
   EXPECT_EQ(infoManager.TranslateString("System.CpuUsageTotal"), SYSTEM_CPU_USAGE_TOTAL);
+}
+
+namespace
+{
+class RefreshRateTestContext : public CGraphicContext
+{
+public:
+  void SelectResolution(RESOLUTION resolution) { UpdateInternalStateWithResolution(resolution); }
+  void SelectStereoMode(RenderStereoMode mode) { m_stereoMode = mode; }
+};
+
+class ScopedDesktopRefreshRate
+{
+public:
+  ScopedDesktopRefreshRate()
+    : m_previous(CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP).fRefreshRate)
+  {
+  }
+  ~ScopedDesktopRefreshRate() { Set(m_previous); }
+  void Set(float rate)
+  {
+    CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP).fRefreshRate = rate;
+  }
+
+private:
+  const float m_previous;
+};
+} // namespace
+
+TEST(TestGraphicContextFPS, ScalarReadTracksResolutionAndStereoChanges)
+{
+  ScopedDesktopRefreshRate rate;
+  RefreshRateTestContext context;
+  rate.Set(144.0f);
+  context.SelectResolution(RES_DESKTOP);
+  for (auto mode : {RenderStereoMode::OFF, RenderStereoMode::SPLIT_HORIZONTAL,
+                    RenderStereoMode::SPLIT_VERTICAL})
+  {
+    context.SelectStereoMode(mode);
+    EXPECT_FLOAT_EQ(context.GetFPS(), context.GetResInfo().fRefreshRate);
+    EXPECT_FLOAT_EQ(context.GetFPS(), 144.0f);
+  }
+  rate.Set(23.976f);
+  EXPECT_FLOAT_EQ(context.GetFPS(), 23.976f);
+  EXPECT_FLOAT_EQ(CDisplaySettings::GetInstance().GetResolutionRefreshRate(RES_DESKTOP), 23.976f);
+}
+
+TEST(TestGraphicContextFPS, OverridesAndFallbackPreserveExistingSemantics)
+{
+  ScopedDesktopRefreshRate rate;
+  RefreshRateTestContext context;
+  context.SetFPS(120.0f);
+  EXPECT_FLOAT_EQ(context.GetFPS(), 60.0f); // No selected resolution.
+  rate.Set(144.0f);
+  context.SelectResolution(RES_DESKTOP); // Selection clears the override.
+  EXPECT_FLOAT_EQ(context.GetFPS(), 144.0f);
+  context.SetFPS(24.0f);
+  EXPECT_FLOAT_EQ(context.GetFPS(), 24.0f);
+  context.SetFPS(-1.0f);
+  EXPECT_FLOAT_EQ(context.GetFPS(), 60.0f);
+  context.SetFPS(std::numeric_limits<float>::quiet_NaN());
+  EXPECT_FLOAT_EQ(context.GetFPS(), 60.0f);
+  context.SetFPS(0.0f);
+  EXPECT_FLOAT_EQ(context.GetFPS(), 144.0f);
+  for (float refresh : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN()})
+  {
+    rate.Set(refresh);
+    EXPECT_FLOAT_EQ(context.GetFPS(), 60.0f);
+  }
+}
+
+TEST(TestGraphicContextFPS, InvalidCatalogueLookupPreservesFallback)
+{
+  auto& settings = CDisplaySettings::GetInstance();
+  EXPECT_FLOAT_EQ(settings.GetResolutionRefreshRate(RES_INVALID), 0.0f);
+  if (settings.ResolutionInfoSize() == static_cast<size_t>(RES_CUSTOM))
+  {
+    EXPECT_FLOAT_EQ(settings.GetResolutionRefreshRate(RES_CUSTOM), 0.0f);
+    RefreshRateTestContext context;
+    context.SelectResolution(RES_CUSTOM);
+    EXPECT_FLOAT_EQ(context.GetFPS(), 60.0f);
+    context.SetFPS(50.0f);
+    EXPECT_FLOAT_EQ(context.GetFPS(), 50.0f);
+  }
 }
