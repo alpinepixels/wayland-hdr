@@ -40,6 +40,9 @@ public:
    */
   std::string GetPictureExtensions() const;
 
+  /*! @brief Check the configured picture extensions and internal texture formats. */
+  bool HasPictureExtension(const std::string& path) const;
+
   /*!
    * @brief Returns a list of music extensions
    */
@@ -103,6 +106,7 @@ public:
   std::string GetGameExtensions() const;
 
 private:
+  std::shared_ptr<const std::string> GetPictureExtensionSnapshot() const;
   std::string GetAddonExtensions(ADDON::AddonType type) const;
   std::string GetAddonFileFolderExtensions(ADDON::AddonType type) const;
   void SetAddonExtensions();
@@ -144,6 +148,7 @@ private:
   // std::atomic_load/store of std::shared_ptr<T> is deprecated in C++20 and removed in C++26
   mutable std::shared_ptr<const std::string> m_discStubExtensions;
   mutable std::shared_ptr<const std::string> m_musicExtensions;
+  // Includes internal texture extensions; GetPictureExtensions exposes only the configured list.
   mutable std::shared_ptr<const std::string> m_pictureExtensions;
   mutable std::shared_ptr<const std::string> m_subtitlesExtensions;
   mutable std::shared_ptr<const std::string> m_videoExtensions;

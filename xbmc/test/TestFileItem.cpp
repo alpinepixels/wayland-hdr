@@ -13,6 +13,9 @@
 #include "URL.h"
 #include "Util.h"
 #include "filesystem/Directory.h"
+#include "guilib/guiinfo/GUIInfo.h"
+#include "guilib/guiinfo/GUIInfoLabels.h"
+#include "guilib/guiinfo/PicturesGUIInfo.h"
 #include "media/MediaType.h"
 #include "music/tags/MusicInfoTag.h"
 #include "platform/Filesystem.h"
@@ -1477,4 +1480,25 @@ TEST(TestFileItemIsSamePath, OriginalListItemUrlIsTheIdentity)
 
   EXPECT_TRUE(Same(resolved, MakeItem("plugin://source/item/1")));
   EXPECT_FALSE(Same(resolved, MakeItem("plugin://source/item/2")));
+}
+
+TEST(TestPicturesGUIInfo, PicturePathAndUnrelatedLabelsPreserveSemantics)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  CPicturesGUIInfo provider;
+  CFileItem picture("/tmp/artwork.tbn", false);
+  CFileItem video("/tmp/movie.mkv", false);
+  std::string value = "unchanged";
+  EXPECT_FALSE(provider.GetLabel(value, &picture, 0, CGUIInfo(LISTITEM_LABEL), nullptr));
+  EXPECT_EQ(value, "unchanged");
+  EXPECT_FALSE(provider.GetLabel(value, &video, 0, CGUIInfo(LISTITEM_PICTURE_PATH), nullptr));
+  EXPECT_TRUE(provider.GetLabel(value, &picture, 0, CGUIInfo(LISTITEM_PICTURE_PATH), nullptr));
+  EXPECT_EQ(value, picture.GetPath());
+  CFileItem archive("/tmp/archive.zip", false);
+  archive.SetMimeType("image/jpeg");
+  EXPECT_FALSE(provider.GetLabel(value, &archive, 0, CGUIInfo(LISTITEM_PICTURE_PATH), nullptr));
+  EXPECT_FALSE(provider.GetLabel(value, &picture, 0, CGUIInfo(LISTITEM_PICTURE_RESOLUTION), nullptr));
+  provider.SetCurrentSlide(&picture);
+  EXPECT_TRUE(provider.GetLabel(value, &video, 0, CGUIInfo(SLIDESHOW_FILE_NAME), nullptr));
+  EXPECT_EQ(value, "artwork.tbn");
 }

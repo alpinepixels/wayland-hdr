@@ -827,8 +827,7 @@ bool CURL::IsDiscImage() const
 
 bool CURL::IsPicture() const
 {
-  return HasExtension(CServiceBroker::GetFileExtensionProvider().GetPictureExtensions() +
-                      "|.tbn|.dds");
+  return CServiceBroker::GetFileExtensionProvider().HasPictureExtension(m_strFileName);
 }
 
 bool CURL::HasParentInHostname() const

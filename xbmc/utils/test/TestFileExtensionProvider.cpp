@@ -9,6 +9,7 @@
 #include "ServiceBroker.h"
 #include "addons/AddonManager.h"
 #include "utils/FileExtensionProvider.h"
+#include "utils/URIUtils.h"
 
 #include <string>
 
@@ -36,4 +37,31 @@ TEST(TestFileExtensionProvider, GettersAnswerEmptyAfterDeinitialization)
 
   EXPECT_TRUE(provider.GetCompoundArchiveExtensions().empty()); // "cold" list
   EXPECT_TRUE(provider.GetVideoExtensions().empty());
+}
+
+TEST(TestFileExtensionProvider, PictureDetectionPreservesMatchingAcrossLifecycle)
+{
+  CFileExtensionProvider provider;
+  auto check = [&provider]()
+  {
+    const std::string extensions = provider.GetPictureExtensions() + "|.tbn|.dds";
+    for (const char* path : {"", "image.JPG", "image.png", "image.tbn", "image.DDS",
+                             "movie.mkv", "archive.tar.gz", ".jpg", "image.jpg.",
+                             "/folder.jpg/movie", "https://example.org/image.JPG"})
+      EXPECT_EQ(provider.HasPictureExtension(path), URIUtils::HasExtension(path, extensions))
+          << path;
+  };
+
+  check();
+  provider.Initialize(CServiceBroker::GetAddonMgr());
+  ASSERT_FALSE(provider.GetPictureExtensions().empty());
+  check();
+  EXPECT_TRUE(provider.HasPictureExtension("image.tbn"));
+  EXPECT_TRUE(provider.HasPictureExtension("image.DDS"));
+  provider.Deinitialize();
+  EXPECT_TRUE(provider.GetPictureExtensions().empty());
+  check();
+  EXPECT_FALSE(provider.HasPictureExtension("image.jpg"));
+  provider.Initialize(CServiceBroker::GetAddonMgr());
+  check();
 }

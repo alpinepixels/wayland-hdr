@@ -122,7 +122,7 @@ void CFileExtensionProvider::ReleaseSettingsDerivedLists()
 
 namespace
 {
-std::string NotInitialized()
+std::shared_ptr<const std::string> NotInitialized()
 {
   // The provider can be read before the logging service exists and after it has gone.
   if (CServiceBroker::IsLoggingUp())
@@ -131,10 +131,12 @@ std::string NotInitialized()
   return {};
 }
 
-std::string GetExtensions(const std::atomic<bool>& initialized,
-                          CCriticalSection& mutex,
-                          std::shared_ptr<const std::string>& cache,
-                          std::function<std::string()> newlist)
+template<typename Builder>
+std::shared_ptr<const std::string> GetExtensionSnapshot(
+    const std::atomic<bool>& initialized,
+    CCriticalSection& mutex,
+    std::shared_ptr<const std::string>& cache,
+    Builder&& newlist)
 {
   if (!initialized)
     return NotInitialized();
@@ -159,8 +161,19 @@ std::string GetExtensions(const std::atomic<bool>& initialized,
       std::atomic_store_explicit(&cache, tmp, std::memory_order_release);
     }
   }
-  return *tmp;
+  return tmp;
 }
+
+std::string GetExtensions(const std::atomic<bool>& initialized,
+                          CCriticalSection& mutex,
+                          std::shared_ptr<const std::string>& cache,
+                          std::function<std::string()> newlist)
+{
+  const auto snapshot = GetExtensionSnapshot(initialized, mutex, cache, newlist);
+  return snapshot ? *snapshot : std::string{};
+}
+
+constexpr std::string_view INTERNAL_PICTURE_EXTENSIONS{"|.tbn|.dds"};
 } // namespace
 
 std::string CFileExtensionProvider::GetDiscStubExtensions() const
@@ -180,15 +193,36 @@ std::string CFileExtensionProvider::GetMusicExtensions() const
                        });
 }
 
+std::shared_ptr<const std::string> CFileExtensionProvider::GetPictureExtensionSnapshot() const
+{
+  return GetExtensionSnapshot(m_initialized, m_critSection, m_pictureExtensions,
+                              [this]()
+                              {
+                                std::string extensions =
+                                    m_advancedSettings->m_pictureExtensions + '|' +
+                                    GetAddonExtensions(AddonType::VFS) + '|' +
+                                    GetAddonExtensions(AddonType::IMAGEDECODER);
+                                extensions += INTERNAL_PICTURE_EXTENSIONS;
+                                return extensions;
+                              });
+}
+
 std::string CFileExtensionProvider::GetPictureExtensions() const
 {
-  return GetExtensions(m_initialized, m_critSection, m_pictureExtensions,
-                       [this]()
-                       {
-                         return m_advancedSettings->m_pictureExtensions + '|' +
-                                GetAddonExtensions(AddonType::VFS) + '|' +
-                                GetAddonExtensions(AddonType::IMAGEDECODER);
-                       });
+  const auto snapshot = GetPictureExtensionSnapshot();
+  if (!snapshot)
+    return {};
+
+  // Preserve the configured-list API; internal texture extensions are only for detection.
+  return snapshot->substr(0, snapshot->size() - INTERNAL_PICTURE_EXTENSIONS.size());
+}
+
+bool CFileExtensionProvider::HasPictureExtension(const std::string& path) const
+{
+  const auto snapshot = GetPictureExtensionSnapshot();
+  // Preserve the exact matching list, including internal formats when uninitialized.
+  return URIUtils::HasExtension(path, snapshot ? std::string_view{*snapshot}
+                                               : INTERNAL_PICTURE_EXTENSIONS);
 }
 
 std::string CFileExtensionProvider::GetSubtitleExtensions() const

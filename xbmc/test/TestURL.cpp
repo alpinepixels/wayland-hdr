@@ -8,6 +8,9 @@
 
 #include "URL.h"
 
+#include "ServiceBroker.h"
+#include "utils/FileExtensionProvider.h"
+
 #include <gtest/gtest.h>
 
 using ::testing::Test;
@@ -469,3 +472,16 @@ const TestNFSURLParsingData nfsParsingData[] = {
 };
 
 INSTANTIATE_TEST_SUITE_P(NFSParsing, TestNFSURLParsing, ValuesIn(nfsParsingData));
+
+TEST_F(TestCURL, PictureDetectionMatchesConfiguredAndInternalExtensions)
+{
+  const auto extensions = CServiceBroker::GetFileExtensionProvider().GetPictureExtensions() +
+                          "|.tbn|.dds";
+  for (const char* path : {"/tmp/image.JPG", "/tmp/image.dds", "/tmp/image.tbn",
+                           "/tmp/movie.mkv", "/tmp/.jpg", "/tmp/image.jpg.",
+                           "https://example.org/image.png?foo=bar", "smb://server/share/image.JPG"})
+  {
+    const CURL url(path);
+    EXPECT_EQ(url.IsPicture(), url.HasExtension(extensions)) << path;
+  }
+}
