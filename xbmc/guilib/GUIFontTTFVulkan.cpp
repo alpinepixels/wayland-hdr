@@ -68,6 +68,10 @@ void CGUIFontTTFVulkan::LastEnd()
   if (!m_textureReady || !m_texture)
     return;
 
+  // SubmitDrawItem borrows geometry only for the synchronous sink call. Keep
+  // the allocation local while flushing, so no in-flight draw borrows cached storage.
+  GUITextureDrawItem item;
+  item.quads.swap(m_quadScratch);
   for (const auto& translated : m_vertexTrans)
   {
     if (!translated.m_vertexBuffer || translated.m_vertexBuffer->bufferHandle == 0)
@@ -81,7 +85,6 @@ void CGUIFontTTFVulkan::LastEnd()
     const GUIFontTTFVulkanGeometry::PreparedVertexTransform vertexTransform(
         translated.m_transform, translated.m_translateX, translated.m_translateY,
         translated.m_offsetX, translated.m_offsetY);
-    GUITextureDrawItem item;
     item.texture = m_texture.get();
     item.diagnosticPrimitive = GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS;
     item.depth = GUIFontTTFVulkanGeometry::DrawDepth(translated.m_transform);
@@ -122,6 +125,11 @@ void CGUIFontTTFVulkan::LastEnd()
         CGUITextureVulkan::SubmitDrawItem(item);
     }
   }
+
+  // Retain ordinary label capacity, not arbitrarily large one-off text runs.
+  item.quads.clear();
+  if (item.quads.capacity() <= MAX_RETAINED_QUAD_BYTES / sizeof(GUITextureDrawQuad))
+    item.quads.swap(m_quadScratch);
 }
 
 CVertexBuffer CGUIFontTTFVulkan::CreateVertexBuffer(const std::vector<SVertex>& vertices) const
@@ -204,5 +212,6 @@ void CGUIFontTTFVulkan::DeleteHardwareTexture()
 {
   m_texture.reset();
   m_buffers.clear();
+  std::vector<GUITextureDrawQuad>().swap(m_quadScratch);
   m_textureReady = false;
 }

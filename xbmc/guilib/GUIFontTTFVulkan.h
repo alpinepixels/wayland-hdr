@@ -168,5 +168,9 @@ private:
   };
   mutable std::unordered_map<unsigned int, CachedGlyphBuffer> m_buffers;
   mutable unsigned int m_nextBuffer{1};
+  // Scratch belongs to this font, not to a GPU submission. Retention is bounded
+  // independently of the maximum supported label length.
+  static constexpr size_t MAX_RETAINED_QUAD_BYTES = 64 * 1024;
+  std::vector<GUITextureDrawQuad> m_quadScratch;
   bool m_textureReady{};
 };

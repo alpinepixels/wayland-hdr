@@ -8,12 +8,14 @@
 
 #include "guilib/GUIFontTTF.h"
 #include "guilib/GUIFontTTFVulkan.h"
+#include "guilib/GUITextureVulkan.h"
 #include "windowing/GraphicContext.h"
 #include "rendering/vulkan/VulkanGuiLiveTextureAssociation.h"
 #include "rendering/vulkan/test/VulkanGuiTextureResolverTestHelpers.h"
 
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <vector>
 
 #include <ft2build.h>
@@ -82,6 +84,31 @@ public:
   {
     return font.m_buffers.find(handle) != font.m_buffers.end();
   }
+
+  static void Queue(CGUIFontTTFVulkan& font,
+                    const CVertexBuffer& buffer,
+                    const GUIFontTTFTransformSnapshot& transform,
+                    const CRect& clip,
+                    float x,
+                    float y,
+                    float scrollX = 0.0F)
+  {
+    font.m_vertexTrans.emplace_back(x, y, 0.0F, &buffer, clip, transform, scrollX);
+  }
+
+  static size_t ScratchCapacity(const CGUIFontTTFVulkan& font)
+  {
+    return font.m_quadScratch.capacity();
+  }
+
+  static size_t ScratchSize(const CGUIFontTTFVulkan& font) { return font.m_quadScratch.size(); }
+
+  static size_t ScratchLimit()
+  {
+    return CGUIFontTTFVulkan::MAX_RETAINED_QUAD_BYTES / sizeof(GUITextureDrawQuad);
+  }
+
+  static void DeleteAtlas(CGUIFontTTFVulkan& font) { font.DeleteHardwareTexture(); }
 
   static float TextureScaleY(const CGUIFontTTFVulkan& font) { return font.m_textureScaleY; }
 };
@@ -694,4 +721,112 @@ TEST(GUIFontTTFVulkan, PreparedVertexTransformMatchesOriginalPerVertexArithmetic
       EXPECT_EQ(actual.z, z);
     }
   }
+}
+
+
+TEST(GUIFontTTFVulkan, ReusesBorrowedQuadStorageAcrossLabelsAndFlushes)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  CGUIFontTTFVulkan font("reusable-font-quads");
+  ASSERT_TRUE(CGUIFontTTFVulkanTestAccess::InitializeAtlas(font, 4, 4));
+  std::vector<SVertex> vertices(16);
+  for (size_t i = 0; i < vertices.size(); ++i)
+  {
+    auto& vertex = vertices[i];
+    vertex.x = static_cast<float>(i * 2);
+    vertex.y = static_cast<float>(i * 3);
+    vertex.u = static_cast<float>(i) / 16.0F;
+    vertex.v = 0.25F;
+    vertex.r = vertex.b = vertex.a = 0xff;
+    vertex.g = i < 12 ? 0xff : 0;
+  }
+  auto buffer = font.CreateVertexBuffer(vertices);
+  const CRect clip{1, 2, 100, 200};
+  const GUIFontTTFTransformSnapshot transform(
+      TransformMatrix::CreateTranslation(3.0F, 4.0F), 1.0F, 1.0F, 0.25F,
+      CRect{0, 0, 500, 500});
+  struct SinkCleanup
+  {
+    ~SinkCleanup() { CGUITextureVulkan::ClearDrawSink(); }
+  } cleanup;
+  size_t calls = 0;
+  std::uintptr_t storage = 0;
+  CGUITextureVulkan::SetDrawSink([&](const GUITextureDrawItem& item) {
+    const size_t run = calls % 2;
+    const size_t label = calls / 2;
+    const auto address = reinterpret_cast<std::uintptr_t>(item.quads.data());
+    if (calls == 0)
+      storage = address;
+    EXPECT_EQ(address, storage);
+    EXPECT_EQ(item.texture, &CGUIFontTTFVulkanTestAccess::Atlas(font));
+    EXPECT_EQ(item.diagnosticPrimitive, GUITextureDrawDiagnosticPrimitive::FONT_GLYPHS);
+    EXPECT_EQ(item.color, run == 0 ? 0xffffffffU : 0xffff00ffU);
+    EXPECT_FLOAT_EQ(item.depth, 0.25F);
+    EXPECT_TRUE(item.hasClip);
+    EXPECT_EQ(item.clip, GUIFontTTFVulkanGeometry::TransformClip(transform, clip));
+    ASSERT_EQ(item.quads.size(), run == 0 ? 3U : 1U);
+    for (size_t q = 0; q < item.quads.size(); ++q)
+    {
+      const auto& quad = item.quads[q];
+      for (size_t i = 0; i < 4; ++i)
+      {
+        const auto& source = vertices[run * 12 + q * 4 +
+                                      GUIFontTTFVulkanGeometry::VULKAN_QUAD_SOURCE_ORDER[i]];
+        const auto expected = GUIFontTTFVulkanGeometry::TransformVertex(
+            transform, source.x, source.y, static_cast<float>(label * 10), 5.0F, 2.0F, 0.0F);
+        EXPECT_FLOAT_EQ(quad.vertices[i].x, expected.x);
+        EXPECT_FLOAT_EQ(quad.vertices[i].y, expected.y);
+        EXPECT_FLOAT_EQ(quad.vertices[i].z, expected.z);
+        EXPECT_FLOAT_EQ(quad.vertices[i].u, source.u);
+        EXPECT_FLOAT_EQ(quad.vertices[i].v, source.v);
+      }
+      EXPECT_EQ(quad.textureRect, CRect(0, 0, 1, 1));
+      EXPECT_EQ(quad.diffuseRect, quad.textureRect);
+    }
+    ++calls;
+  });
+  for (size_t frame = 0; frame < 2; ++frame)
+  {
+    font.Begin();
+    for (size_t label = frame * 2; label < frame * 2 + 2; ++label)
+      CGUIFontTTFVulkanTestAccess::Queue(font, buffer, transform, clip,
+                                        static_cast<float>(label * 10), 5.0F, 2.0F);
+    font.End();
+    EXPECT_GE(CGUIFontTTFVulkanTestAccess::ScratchCapacity(font), 3U);
+    EXPECT_EQ(CGUIFontTTFVulkanTestAccess::ScratchSize(font), 0U);
+  }
+  EXPECT_EQ(calls, 8U);
+  font.DestroyVertexBuffer(buffer);
+  CGUIFontTTFVulkanTestAccess::DeleteAtlas(font);
+  EXPECT_EQ(CGUIFontTTFVulkanTestAccess::ScratchCapacity(font), 0U);
+}
+
+TEST(GUIFontTTFVulkan, OversizedQuadRunIsDrawnButNotRetained)
+{
+  ScopedVulkanGuiTextureTestServices services;
+  CGUIFontTTFVulkan font("oversized-font-quads");
+  ASSERT_TRUE(CGUIFontTTFVulkanTestAccess::InitializeAtlas(font, 4, 4));
+  const size_t count = CGUIFontTTFVulkanTestAccess::ScratchLimit() + 1;
+  std::vector<SVertex> vertices(count * 4);
+  for (auto& vertex : vertices)
+    vertex.r = vertex.g = vertex.b = vertex.a = 0xff;
+  auto buffer = font.CreateVertexBuffer(vertices);
+  const CRect clip{0, 0, 100, 100};
+  const GUIFontTTFTransformSnapshot transform(
+      TransformMatrix::CreateTranslation(0.0F, 0.0F), 1.0F, 1.0F, 0.0F, clip);
+  struct SinkCleanup
+  {
+    ~SinkCleanup() { CGUITextureVulkan::ClearDrawSink(); }
+  } cleanup;
+  size_t calls = 0;
+  CGUITextureVulkan::SetDrawSink([&](const GUITextureDrawItem& item) {
+    ++calls;
+    EXPECT_EQ(item.quads.size(), count);
+  });
+  font.Begin();
+  CGUIFontTTFVulkanTestAccess::Queue(font, buffer, transform, clip, 0.0F, 0.0F);
+  font.End();
+  EXPECT_EQ(calls, 1U);
+  EXPECT_EQ(CGUIFontTTFVulkanTestAccess::ScratchCapacity(font), 0U);
+  font.DestroyVertexBuffer(buffer);
 }
