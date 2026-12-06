@@ -1922,6 +1922,60 @@ TEST_F(TestWindowGetControl, DirectoryCompletedRowsRequireOwnerAdoption)
   EXPECT_FALSE(provider.IsUpdating());
 }
 
+TEST_F(TestWindowGetControl, DirectoryMetadataObservationFollowsAdoptedRows)
+{
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  CFileItem firstItem;
+  firstItem.SetLabel("first");
+  auto first = std::make_shared<CGUIStaticItem>(firstItem);
+  CFileItem nextItem;
+  nextItem.SetLabel("next");
+  auto next = std::make_shared<CGUIStaticItem>(nextItem);
+  std::vector<std::shared_ptr<CGUIListItem>> rows;
+
+  CContainerUpdatingTestAccess::StageResult(provider, {first}, "first-target", false);
+  ASSERT_TRUE(provider.Update(false));
+  EXPECT_FALSE(provider.ItemPropertiesChanged());
+  ASSERT_FALSE(provider.Update(false));
+  EXPECT_FALSE(provider.ItemPropertiesChanged());
+
+  first->SetProperty("test.metadata", "new-value");
+  EXPECT_FALSE(provider.Update(false));
+  EXPECT_TRUE(provider.ItemPropertiesChanged());
+  provider.Fetch(rows);
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.front(), first);
+  first->SetProperty("test.metadata", "new-value");
+  EXPECT_FALSE(provider.Update(false));
+  EXPECT_FALSE(provider.ItemPropertiesChanged());
+  first->SetArt("thumb", "new-thumb");
+  EXPECT_FALSE(provider.Update(false));
+  EXPECT_TRUE(provider.ItemPropertiesChanged());
+
+  // A shared result is copied. Its original rows and the previous adopted
+  // rows cannot contribute revisions to the newly adopted collection.
+  CContainerUpdatingTestAccess::StageResult(provider, {next}, "next-target", true);
+  ASSERT_TRUE(provider.Update(false));
+  EXPECT_FALSE(provider.ItemPropertiesChanged());
+  provider.Fetch(rows);
+  ASSERT_EQ(rows.size(), 1u);
+  ASSERT_NE(rows.front().get(), next.get());
+  first->SetLabel("retired");
+  next->SetLabel("not adopted");
+  EXPECT_FALSE(provider.Update(false));
+  EXPECT_FALSE(provider.ItemPropertiesChanged());
+  rows.front()->SetLabel("adopted change");
+  EXPECT_FALSE(provider.Update(false));
+  EXPECT_TRUE(provider.ItemPropertiesChanged());
+
+  provider.Reset();
+  EXPECT_FALSE(provider.ItemPropertiesChanged());
+  rows.front()->SetLabel("after reset");
+  EXPECT_FALSE(provider.Update(false));
+  EXPECT_FALSE(provider.ItemPropertiesChanged());
+}
+
 TEST_F(TestWindowGetControl, DirectoryResultRequiresCurrentRequestConfiguration)
 {
   TiXmlElement content("content");

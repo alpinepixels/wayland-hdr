@@ -568,6 +568,7 @@ bool CDirectoryProvider::Update(bool forceRefresh)
   bool fireJob = false;
 
   std::unique_lock lock(*m_section);
+  m_itemPropertiesChanged = false;
   const auto url = m_url.GetLabel(GetParentId(), false);
   const bool urlChanged = url != m_currentUrl;
   if (urlChanged)
@@ -649,16 +650,34 @@ bool CDirectoryProvider::Update(bool forceRefresh)
     // Publish the completed collection and its target as one owner-side
     // adoption. A later worker completion cannot replace this Fetch view.
     m_items = std::move(m_completedResult->items);
+    m_observedMetadataRevisions.clear();
+    m_observedMetadataRevisions.reserve(m_items.size());
+    for (const auto& item : m_items)
+      m_observedMetadataRevisions.push_back(item->GetMetadataRevision());
     m_currentTarget = std::move(m_completedResult->target);
     m_completedResult.reset();
   }
 
   if (!changed)
   {
+    size_t index = 0;
     for (const auto& i : m_items)
+    {
       changed |= i->UpdateVisibility(GetParentId());
+      // Observe existing rows during their normal traversal. Do not replace
+      // the collection merely because a label, property or artwork changed.
+      const auto revision = i->GetMetadataRevision();
+      m_itemPropertiesChanged |= m_observedMetadataRevisions[index] != revision;
+      m_observedMetadataRevisions[index++] = revision;
+    }
   }
-  return changed; //! @todo Also returned changed if properties are changed (if so, need to update scroll to letter).
+  return changed;
+}
+
+bool CDirectoryProvider::ItemPropertiesChanged() const
+{
+  std::unique_lock lock(*m_section);
+  return m_itemPropertiesChanged;
 }
 
 void CDirectoryProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items)
@@ -692,6 +711,8 @@ void CDirectoryProvider::Reset()
     RetireRefreshTimerLocked();
     m_completedResult.reset();
     m_items.clear();
+    m_observedMetadataRevisions.clear();
+    m_itemPropertiesChanged = false;
     m_currentTarget.clear();
     m_requestedTarget.clear();
     ++m_configurationGeneration;

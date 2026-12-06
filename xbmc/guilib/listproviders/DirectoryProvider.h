@@ -66,6 +66,7 @@ public:
   // Implementation of IListProvider
   std::unique_ptr<IListProvider> Clone() override;
   bool Update(bool forceRefresh) override;
+  bool ItemPropertiesChanged() const override;
   void Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items) override;
   void Reset() override;
   bool OnClick(const std::shared_ptr<CGUIListItem>& item) override;
@@ -151,6 +152,9 @@ private:
   unsigned int m_currentLimit{0};
   BrowseMode m_currentBrowse{BrowseMode::AUTO};
   std::vector<CGUIStaticItemPtr> m_items;
+  // Revisions belong to the adopted rows, not to pending worker results.
+  std::vector<std::uint64_t> m_observedMetadataRevisions;
+  bool m_itemPropertiesChanged{false};
   std::vector<InfoTagType> m_itemTypes;
   // The registration can outlive the provider. Its gate must remain valid until
   // extracted callbacks retire; the same lock serializes provider state and revocation.
