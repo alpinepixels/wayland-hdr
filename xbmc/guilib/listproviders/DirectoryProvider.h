@@ -47,7 +47,6 @@ public:
 };
 
 class CDirectoryProvider : public IListProvider,
-                           public IJobCallback,
                            public ISubscriberCallback,
                            private ITimerCallback
 {
@@ -76,9 +75,6 @@ public:
   std::optional<bool> TryIsUpdating() const override;
   void FreeResources(bool immediately) override;
 
-  // callback from directory job
-  void OnJobComplete(unsigned int jobID, bool success, CJob* job) override;
-
   // ISubscriberCallback implementation
   bool OnEventPublished(Topic topic = Topic::UNSPECIFIED) override;
 
@@ -96,6 +92,13 @@ private:
     DONE
   };
 
+  class CRequestCallback;
+  std::shared_ptr<IJobCallback> CreateJobCallback();
+  void RevokeJobCallback();
+  void OnDirectoryJobComplete(const CRequestCallback* registration,
+                              unsigned int jobID,
+                              bool success,
+                              CJob* job);
   void StartDirectoryJob();
 
   // ITimerCallback implementation
@@ -103,6 +106,7 @@ private:
 
   UpdateState m_updateState{UpdateState::OK};
   unsigned int m_jobID = 0;
+  std::shared_ptr<CRequestCallback> m_jobCallback;
   bool m_jobPending{false};
   std::chrono::time_point<std::chrono::system_clock> m_lastJobStartedAt;
   CTimer m_nextJobTimer;
@@ -120,7 +124,9 @@ private:
   BrowseMode m_currentBrowse{BrowseMode::AUTO};
   std::vector<CGUIStaticItemPtr> m_items;
   std::vector<InfoTagType> m_itemTypes;
-  mutable CCriticalSection m_section;
+  // The registration can outlive the provider. Its gate must remain valid until
+  // extracted callbacks retire; the same lock serializes provider state and revocation.
+  const std::shared_ptr<CCriticalSection> m_section{std::make_shared<CCriticalSection>()};
 
   bool UpdateURL();
   bool UpdateLimit();

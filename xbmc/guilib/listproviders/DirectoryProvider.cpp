@@ -370,6 +370,30 @@ private:
 };
 } // unnamed namespace
 
+class CDirectoryProvider::CRequestCallback final : public IJobCallback
+{
+public:
+  CRequestCallback(CDirectoryProvider& provider, std::shared_ptr<CCriticalSection> section)
+    : m_section(std::move(section)), m_provider(&provider)
+  {
+  }
+
+  void OnJobComplete(unsigned int jobID, bool success, CJob* job) override
+  {
+    std::unique_lock lock(*m_section);
+    if (m_provider)
+      m_provider->OnDirectoryJobComplete(this, jobID, success, job);
+  }
+
+  // Called with the shared section held. An extracted callback can still run,
+  // but it can no longer dereference the provider after revocation.
+  void Revoke() { m_provider = nullptr; }
+
+private:
+  const std::shared_ptr<CCriticalSection> m_section;
+  CDirectoryProvider* m_provider;
+};
+
 CDirectoryProvider::CDirectoryProvider(const TiXmlElement* element, int parentID)
   : IListProvider(parentID),
     m_nextJobTimer(this)
@@ -422,6 +446,8 @@ CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other)
 CDirectoryProvider::~CDirectoryProvider()
 {
   Reset();
+  // Drain the existing timer outside the provider section before members retire.
+  m_nextJobTimer.Stop(true);
 }
 
 std::unique_ptr<IListProvider> CDirectoryProvider::Clone()
@@ -429,18 +455,40 @@ std::unique_ptr<IListProvider> CDirectoryProvider::Clone()
   return std::make_unique<CDirectoryProvider>(*this);
 }
 
+std::shared_ptr<IJobCallback> CDirectoryProvider::CreateJobCallback()
+{
+  // The caller holds the shared provider section until the returned job ID is
+  // installed. A fast completion therefore cannot observe a partially admitted request.
+  m_jobCallback = std::make_shared<CRequestCallback>(*this, m_section);
+  return m_jobCallback;
+}
+
+void CDirectoryProvider::RevokeJobCallback()
+{
+  if (m_jobCallback)
+  {
+    m_jobCallback->Revoke();
+    m_jobCallback.reset();
+  }
+}
+
 void CDirectoryProvider::StartDirectoryJob()
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
+  if (m_jobID)
+    return;
   m_jobPending = false;
   m_lastJobStartedAt = std::chrono::system_clock::now();
   m_nextJobTimer.Stop();
 
   CLog::Log(LOGDEBUG, "CDirectoryProvider[{}]: refreshing...", m_currentUrl);
-  m_jobID = CServiceBroker::GetJobManager()->AddJob(
+  auto registration = CreateJobCallback();
+  m_jobID = CServiceBroker::GetJobManager()->AddOwnedJob(
       new CDirectoryJob(m_currentUrl, m_target.GetLabel(GetParentId(), false), m_currentSort,
                         m_currentLimit, m_currentBrowse, GetParentId()),
-      this);
+      std::move(registration));
+  if (!m_jobID)
+    RevokeJobCallback();
 }
 
 bool CDirectoryProvider::Update(bool forceRefresh)
@@ -456,7 +504,7 @@ bool CDirectoryProvider::Update(bool forceRefresh)
   fireJob |= UpdateBrowse();
   fireJob &= !m_currentUrl.empty();
 
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   if (m_updateState == UpdateState::INVALIDATED)
     fireJob = true;
   else if (m_updateState == UpdateState::DONE)
@@ -499,7 +547,7 @@ bool CDirectoryProvider::Update(bool forceRefresh)
 
 void CDirectoryProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items)
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   items.clear();
   for (const auto& i : m_items)
   {
@@ -511,10 +559,18 @@ void CDirectoryProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items
 void CDirectoryProvider::Reset()
 {
   {
-    std::unique_lock lock(m_section);
-    if (m_jobID)
-      CServiceBroker::GetJobManager()->CancelJob(m_jobID);
+    std::unique_lock lock(*m_section);
+    const auto jobID = m_jobID;
+    const auto registration = m_jobCallback;
+    RevokeJobCallback();
     m_jobID = 0;
+    // Revocation precedes detachment, including when dispatch has already been extracted.
+    // Other providers sharing the same execution retain their registrations.
+    if (jobID && registration)
+    {
+      if (const auto manager = CServiceBroker::GetJobManager())
+        manager->DetachOwnedJobCallback(jobID, registration);
+    }
     m_jobPending = false;
     m_lastJobStartedAt = {};
     m_nextJobTimer.Stop();
@@ -537,14 +593,22 @@ void CDirectoryProvider::Reset()
 
 void CDirectoryProvider::FreeResources(bool immediately)
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   for (const auto& item : m_items)
     item->FreeMemory(immediately);
 }
 
-void CDirectoryProvider::OnJobComplete(unsigned int jobID, bool success, CJob* job)
+void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registration,
+                                                unsigned int jobID,
+                                                bool success,
+                                                CJob* job)
 {
-  std::unique_lock lock(m_section);
+  // The callback holds the shared section. Job IDs alone are insufficient:
+  // a replacement registration may attach to the same shared execution.
+  if (!jobID || m_jobID != jobID || m_jobCallback.get() != registration)
+    return;
+
+  RevokeJobCallback();
   if (success)
   {
     if (job->GetPendingCallbackCount() > 1)
@@ -594,7 +658,7 @@ void CDirectoryProvider::OnJobComplete(unsigned int jobID, bool success, CJob* j
 
 void CDirectoryProvider::OnTimeout()
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
 
   if (m_jobPending)
   {
@@ -605,7 +669,7 @@ void CDirectoryProvider::OnTimeout()
 
 bool CDirectoryProvider::OnEventPublished(Topic topic /*= Topic::UNSPECIFIED*/)
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   switch (topic)
   {
     case Topic::UNSPECIFIED:
@@ -633,7 +697,7 @@ std::string CDirectoryProvider::GetTarget(const CFileItem& item) const
 {
   std::string target = item.GetProperty("node.target").asString();
 
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   if (target.empty())
     target = m_currentTarget;
   if (target.empty())
@@ -743,7 +807,7 @@ bool CDirectoryProvider::HasPendingUpdateLocked() const
 bool CDirectoryProvider::IsUpdating() const
 {
   {
-    std::unique_lock lock(m_section);
+    std::unique_lock lock(*m_section);
     if (HasPendingUpdateLocked())
       return true;
   }
@@ -757,7 +821,7 @@ std::optional<bool> CDirectoryProvider::TryIsUpdating() const
   if (typeid(*this) != typeid(CDirectoryProvider))
     return std::nullopt;
   {
-    std::unique_lock lock(m_section, std::try_to_lock);
+    std::unique_lock lock(*m_section, std::try_to_lock);
     if (!lock.owns_lock())
       return std::nullopt;
     if (HasPendingUpdateLocked())
@@ -776,7 +840,7 @@ bool CDirectoryProvider::UpdateURL()
 {
   std::string value;
   {
-    std::unique_lock lock(m_section);
+    std::unique_lock lock(*m_section);
     value = m_url.GetLabel(GetParentId(), false);
     if (value == m_currentUrl)
       return false;
@@ -791,7 +855,7 @@ bool CDirectoryProvider::UpdateURL()
 
 bool CDirectoryProvider::UpdateLimit()
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   unsigned int value = m_limit.GetIntValue(GetParentId());
   if (value == m_currentLimit)
     return false;
@@ -802,7 +866,7 @@ bool CDirectoryProvider::UpdateLimit()
 
 bool CDirectoryProvider::UpdateBrowse()
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   const std::string stringValue{m_browse.GetLabel(GetParentId(), false)};
   BrowseMode value{m_currentBrowse};
   if (StringUtils::EqualsNoCase(stringValue, "always"))
@@ -821,7 +885,7 @@ bool CDirectoryProvider::UpdateBrowse()
 
 bool CDirectoryProvider::UpdateSort()
 {
-  std::unique_lock lock(m_section);
+  std::unique_lock lock(*m_section);
   SortBy sortMethod(SortUtils::SortMethodFromString(m_sortMethod.GetLabel(GetParentId(), false)));
   SortOrder sortOrder(SortUtils::SortOrderFromString(m_sortOrder.GetLabel(GetParentId(), false)));
   if (sortOrder == SortOrder::NONE)

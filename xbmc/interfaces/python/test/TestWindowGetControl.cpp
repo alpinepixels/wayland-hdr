@@ -1577,9 +1577,62 @@ public:
   }
   static CCriticalSection& Section(CDirectoryProvider& provider, bool subscription)
   {
-    return subscription ? provider.m_subscriptionSection : provider.m_section;
+    return subscription ? provider.m_subscriptionSection : *provider.m_section;
+  }
+  static std::shared_ptr<IJobCallback> AdmitRequest(CDirectoryProvider& provider, unsigned int id)
+  {
+    std::unique_lock lock(*provider.m_section);
+    auto registration = provider.CreateJobCallback();
+    provider.m_jobID = id;
+    return registration;
   }
 };
+
+TEST_F(TestWindowGetControl, DirectoryCompletionRequiresCurrentRegistrationAndJobId)
+{
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  constexpr unsigned int id = 0xfffffff0u;
+  auto retired = CContainerUpdatingTestAccess::AdmitRequest(provider, id);
+  EXPECT_TRUE(provider.IsUpdating());
+  provider.Reset();
+  EXPECT_FALSE(provider.IsUpdating());
+
+  // A replacement may attach to the same shared job ID, but its registration is distinct.
+  auto current = CContainerUpdatingTestAccess::AdmitRequest(provider, id);
+  retired->OnJobComplete(id, false, nullptr);
+  EXPECT_TRUE(provider.IsUpdating());
+  current->OnJobComplete(id + 1, false, nullptr);
+  EXPECT_TRUE(provider.IsUpdating());
+  current->OnJobComplete(id, false, nullptr);
+  EXPECT_FALSE(provider.IsUpdating());
+
+  auto replacement = CContainerUpdatingTestAccess::AdmitRequest(provider, id);
+  current->OnJobComplete(id, false, nullptr);
+  EXPECT_TRUE(provider.IsUpdating());
+  replacement->OnJobComplete(id, false, nullptr);
+  EXPECT_FALSE(provider.IsUpdating());
+}
+
+TEST_F(TestWindowGetControl, DirectoryExtractedCallbackCannotAccessDestroyedProvider)
+{
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, WINDOW_ID);
+  constexpr unsigned int id = 0xfffffff1u;
+  auto extracted = CContainerUpdatingTestAccess::AdmitRequest(*provider, id);
+  std::promise<void> dispatch;
+  auto ready = dispatch.get_future();
+  std::thread worker([callback = extracted, ready = std::move(ready)]() mutable
+  {
+    ready.wait();
+    callback->OnJobComplete(id, false, nullptr);
+  });
+  provider.reset();
+  dispatch.set_value();
+  worker.join();
+  // The registration and its section survive independently of the provider.
+  EXPECT_EQ(extracted.use_count(), 1);
+}
 
 TEST_F(TestWindowGetControl, ContainerConditionPreservesProviderStateAndRefresh)
 {
