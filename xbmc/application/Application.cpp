@@ -6051,8 +6051,10 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   if (!appPlayer->IsPlaybackAdmissionOpen())
     return false;
 
-  appPlayer->OpenFile(resolvedItem, appPlay.GetPlayerOptions(),
-                      m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(), *this);
+  if (!appPlayer->OpenFile(resolvedItem, appPlay.GetPlayerOptions(),
+                           m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(),
+                           *this))
+    return false;
 
   if (!appPlayer->IsPlaybackAdmissionOpen())
     return false;

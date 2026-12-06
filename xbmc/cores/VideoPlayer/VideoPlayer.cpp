@@ -1215,6 +1215,16 @@ CVideoPlayer::~CVideoPlayer()
   m_platformAuthorityInvalidationRegistration.reset();
 }
 
+MsgQueueReturnCode CVideoPlayer::QueuePlaybackReplacement(const CFileItem& file,
+                                                        const CPlayerOptions& options)
+{
+  CDVDMsgOpenFile::FileParams params;
+  params.m_item = file;
+  params.m_options = options;
+  params.m_item.SetMimeTypeForInternetFile();
+  return m_messenger.PutIfInitialized(std::make_shared<CDVDMsgOpenFile>(params), 1);
+}
+
 bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
 {
   if (HasPendingRendererShutdown())
@@ -1240,11 +1250,15 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options
 
   if (threadRunning)
   {
-    CDVDMsgOpenFile::FileParams params;
-    params.m_item = file;
-    params.m_options = options;
-    params.m_item.SetMimeTypeForInternetFile();
-    m_messenger.Put(std::make_shared<CDVDMsgOpenFile>(params), 1);
+    const auto admission = QueuePlaybackReplacement(file, options);
+    if (admission != MSGQ_OK)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} "
+                "reason=REPLACEMENT_QUEUE_REJECTED return=0 queueResult={}",
+                attempt, static_cast<int>(admission));
+      return false;
+    }
 
     CLog::Log(LOGINFO,
               "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=QUEUED_TO_RUNNING_PLAYER "
@@ -3769,7 +3783,9 @@ void CVideoPlayer::HandleMessages()
 
       m_processInfo->SetPlayTimes(0, 0, 0, 0);
 
-      m_outboundEvents->Submit([this]() { m_callback.OnPlayBackStarted(m_item); });
+      // The job can run after another replacement has changed m_item. Publish the
+      // item belonging to this notification, not the player's later mutable state.
+      m_outboundEvents->Submit([cb, item = m_item]() { cb->OnPlayBackStarted(item); });
 
       FlushBuffers(DVD_NOPTS_VALUE, true, true);
       m_renderManager.Flush(false, {RenderFlushReason::RECONFIGURE});

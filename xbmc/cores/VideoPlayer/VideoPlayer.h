@@ -477,6 +477,10 @@ protected:
       CRenderManager& renderManager,
       const CWinSystemBase::OutputAuthorityInvalidationEvent& event);
 
+  // Return the exact queue admission result; a running thread alone is not
+  // proof that its replacement queue is still accepting messages.
+  MsgQueueReturnCode QueuePlaybackReplacement(const CFileItem& file, const CPlayerOptions& options);
+
   void OnStartup() override;
   void OnExit() override;
   void Process() override;

@@ -131,6 +131,10 @@ MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,
     return MSGQ_INVALID_MSG;
   }
 
+  // Replacement admission must not succeed after this queue has been aborted.
+  if (pMsg->IsType(CDVDMsg::PLAYER_OPENFILE) && m_bAbortRequest)
+    return MSGQ_ABORT;
+
   if (priority > 0)
   {
     int prio = priority;

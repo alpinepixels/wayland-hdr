@@ -109,6 +109,19 @@ public:
     return queued;
   }
 
+  MsgQueueReturnCode QueueReplacement(const CFileItem& item, const CPlayerOptions& options)
+  {
+    return QueuePlaybackReplacement(item, options);
+  }
+
+  void InitReplacementQueue() { m_messenger.Init(); }
+  void AbortReplacementQueue() { m_messenger.Abort(); }
+  void EndReplacementQueue() { m_messenger.End(); }
+  MsgQueueReturnCode TakeReplacement(std::shared_ptr<CDVDMsg>& message)
+  {
+    return m_messenger.Get(message, 0ms);
+  }
+
   bool IsCachingDone() const { return m_caching == CACHESTATE_DONE; }
 
   void SetCurrentVideoId(int id) { m_CurrentVideo.id = id; }
@@ -153,6 +166,44 @@ protected:
   }
   static void TearDownTestSuite() { CServiceBroker::UnregisterJobManager(); }
 };
+
+TEST_F(TestVideoPlayer, ReplacementAdmissionRejectsUninitializedAbortedAndEndedQueue)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  const CFileItem item("/video/replacement.mkv", false);
+  const CPlayerOptions options;
+
+  EXPECT_EQ(player.QueueReplacement(item, options), MSGQ_NOT_INITIALIZED);
+  player.InitReplacementQueue();
+  player.AbortReplacementQueue();
+  EXPECT_EQ(player.QueueReplacement(item, options), MSGQ_ABORT);
+  player.EndReplacementQueue();
+  EXPECT_EQ(player.QueueReplacement(item, options), MSGQ_NOT_INITIALIZED);
+}
+
+TEST_F(TestVideoPlayer, ReplacementAdmissionPreservesExactItemAndOptions)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  CFileItem item("/video/original.mkv", false);
+  CPlayerOptions options;
+  options.starttime = 42.0;
+  player.InitReplacementQueue();
+  ASSERT_EQ(player.QueueReplacement(item, options), MSGQ_OK);
+
+  item.SetPath("/video/later.mkv");
+  options.starttime = 99.0;
+  std::shared_ptr<CDVDMsg> message;
+  ASSERT_EQ(player.TakeReplacement(message), MSGQ_OK);
+  ASSERT_TRUE(message);
+  ASSERT_TRUE(message->IsType(CDVDMsg::PLAYER_OPENFILE));
+  const auto replacement = std::static_pointer_cast<CDVDMsgOpenFile>(message);
+  EXPECT_EQ(replacement->GetItem().GetPath(), "/video/original.mkv");
+  EXPECT_DOUBLE_EQ(replacement->GetOptions().starttime, 42.0);
+  EXPECT_EQ(player.TakeReplacement(message), MSGQ_TIMEOUT);
+  player.EndReplacementQueue();
+}
 
 TEST(TestVideoPlayerAudioOutputSettings, PassthroughContractChangesAreAudioOnly)
 {
