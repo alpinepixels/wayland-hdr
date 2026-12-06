@@ -26,6 +26,7 @@
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "video/VideoDatabase.h"
+#include "video/VideoInfoTag.h"
 #include "video/VideoUtils.h"
 
 #include <algorithm>
@@ -49,6 +50,11 @@ void CApplicationStackHelper::Clear()
                        m_stackTotalTime != 0ms || m_currentStackPosition != 0 ||
                        m_knownStackParts != 0 || m_wasDiscStack || m_partFinished ||
                        m_seekingParts;
+  if (m_discCloseLease)
+  {
+    m_discCloseLease->retired = std::make_unique<DiscCloseState>(CaptureDiscCloseState());
+    m_discCloseLease.reset();
+  }
   m_currentStackPosition = 0;
   m_stackTotalTime = 0ms;
   m_knownStackParts = 0;
@@ -286,6 +292,21 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
     NotifyGuiStateChanged();
 }
 
+CApplicationStackHelper::DiscCloseState CApplicationStackHelper::CaptureDiscCloseState() const
+{
+  return {m_stackMap, m_stackPaths, m_stackTotalTime, m_currentStackPosition,
+          m_knownStackParts, m_oldStackPath, m_stackPathGeneration, m_timelineDirty,
+          m_partFinished, m_seekingParts};
+}
+
+void CApplicationStackHelper::ApplyDiscCloseState(const DiscCloseState& state)
+{
+  // The part objects are shared with the live map. Only scalar close results need publication.
+  m_stackTotalTime = state.m_stackTotalTime;
+  m_timelineDirty = state.m_timelineDirty;
+  m_partFinished = state.m_partFinished;
+}
+
 CApplicationStackHelper::Timeline CApplicationStackHelper::CaptureDiscStackTimeline(
     const CFileItem& playedFile)
 {
@@ -293,12 +314,28 @@ CApplicationStackHelper::Timeline CApplicationStackHelper::CaptureDiscStackTimel
   const auto part{GetStackPartInformation(playedFile)};
   if (!m_wasDiscStack || !part || part->partNumber != m_currentStackPosition)
     return {};
+  bool changed{false};
+  auto state = CaptureDiscCloseState();
+  auto timeline = CaptureDiscTimeline(state, part, playedFile, changed);
+  ApplyDiscCloseState(state);
+  stackLock.unlock();
+  if (changed)
+    NotifyGuiStateChanged();
+  return timeline;
+}
 
+CApplicationStackHelper::Timeline CApplicationStackHelper::CaptureDiscTimeline(
+    DiscCloseState& state,
+    const std::shared_ptr<StackPartInformation>& part,
+    const CFileItem& file,
+    bool& changed)
+{
   std::vector<std::chrono::milliseconds> times;
   std::chrono::milliseconds previous{0ms};
-  for (const auto& path : m_stackPaths)
+  for (const auto& path : state.m_stackPaths)
   {
-    const auto info{GetStackPartInformation(path)};
+    const auto it{state.m_stackMap.find(path)};
+    const auto info{it == state.m_stackMap.end() ? nullptr : it->second};
     if (!info || info->startTime != previous || info->endTime <= previous)
       break;
     previous = info->endTime;
@@ -307,33 +344,29 @@ CApplicationStackHelper::Timeline CApplicationStackHelper::CaptureDiscStackTimel
 
   // Blu-ray supplies exact offsets during playlist selection. DVD may initially supply no
   // duration. Only extend a contiguous prefix, never invent timing for skipped discs.
-  bool changed{false};
   if (part->partNumber == static_cast<int>(times.size()) &&
-      part->partNumber < m_knownStackParts && playedFile.HasVideoInfoTag() &&
-      !playedFile.GetProperty("no_main_title").asBoolean(false))
+      part->partNumber < state.m_knownStackParts && file.HasVideoInfoTag() &&
+      !file.GetProperty("no_main_title").asBoolean(false))
   {
-    const auto duration{playedFile.GetVideoInfoTag()->m_streamDetails.GetVideoDuration() * 1000ms};
+    const auto duration{file.GetVideoInfoTag()->m_streamDetails.GetVideoDuration() * 1000ms};
     if (duration > 0ms &&
         previous.count() <= std::numeric_limits<int64_t>::max() - duration.count())
     {
       part->startTime = previous;
       part->endTime = previous + duration;
       times.emplace_back(part->endTime);
-      m_stackTotalTime = part->endTime;
+      state.m_stackTotalTime = part->endTime;
       part->stackItem->SetEndOffset(part->endTime.count());
-      m_timelineDirty = true;
+      state.m_timelineDirty = true;
       changed = true;
     }
   }
 
   Timeline snapshot;
-  if (m_timelineDirty && !times.empty())
+  if (state.m_timelineDirty && !times.empty())
     snapshot = std::make_shared<const DiscStackTimeline>(
         DiscStackTimeline{part->stackItem->GetDynPath(), std::move(times)});
 
-  stackLock.unlock();
-  if (changed)
-    NotifyGuiStateChanged();
   return snapshot;
 }
 
@@ -569,9 +602,6 @@ std::shared_ptr<const CPlaybackCloseContext> CApplicationStackHelper::CapturePla
     const CFileItem& file) const
 {
   std::unique_lock stackLock(m_critSection);
-  if (m_wasDiscStack)
-    return {}; // Disc playlist paths and durations remain mutable during playback.
-
   CPlaybackCloseContext context;
   context.profile = m_closeProfileAuthority;
   if (!m_stackMap.empty())
@@ -580,6 +610,12 @@ std::shared_ptr<const CPlaybackCloseContext> CApplicationStackHelper::CapturePla
     if (!part || !part->stackItem || part->partNumber != m_currentStackPosition)
       return {}; // Unresolved or inconsistent stack membership is not authority.
     context.identity = {part->stackItem, m_stackPathGeneration, m_oldStackPath};
+    if (m_wasDiscStack)
+    {
+      if (!m_discCloseLease)
+        m_discCloseLease = std::make_shared<DiscCloseLease>();
+      context.discLease = m_discCloseLease;
+    }
     context.stackSnapshot = std::make_shared<const CFileItem>(*part->stackItem);
     context.start = part->startTime;
     context.total = m_stackTotalTime;
@@ -600,6 +636,22 @@ CApplicationStackHelper::PreparedClose CApplicationStackHelper::PreparePlaybackC
     return {CloseDisposition::RETIRED, {}};
   if (context)
   {
+    if (context->discLease)
+    {
+      bool changed{false};
+      if (context->discLease->retired)
+        return PrepareDiscClose(*context->discLease->retired, context->part, file, snapshot,
+                                bookmark, changed);
+      if (context->discLease != m_discCloseLease)
+        return {CloseDisposition::RETIRED, {}};
+      auto state = CaptureDiscCloseState();
+      auto result = PrepareDiscClose(state, context->part, file, snapshot, bookmark, changed);
+      ApplyDiscCloseState(state);
+      stackLock.unlock();
+      if (changed)
+        NotifyGuiStateChanged();
+      return result;
+    }
     if (!context->stackSnapshot)
       return {}; // Explicitly ordinary playback, regardless of the successor stack.
 
@@ -614,7 +666,7 @@ CApplicationStackHelper::PreparedClose CApplicationStackHelper::PreparePlaybackC
     bookmark.totalTimeInSeconds = std::chrono::duration<double>(context->total).count();
     return {CloseDisposition::PREPARED, context->identity};
   }
-  // Legacy callers, including disc navigation, retain the existing contract.
+  // Legacy callers without a captured context retain their existing contract.
   if (m_wasDiscStack)
     return {CloseDisposition::LEGACY_DISC, {}};
   const auto part{GetStackPartInformation(file)};
@@ -626,6 +678,151 @@ CApplicationStackHelper::PreparedClose CApplicationStackHelper::PreparePlaybackC
   bookmark.totalTimeInSeconds = std::chrono::duration<double>(m_stackTotalTime).count();
   return {CloseDisposition::PREPARED,
           {part->stackItem, m_stackPathGeneration, m_oldStackPath}};
+}
+
+namespace
+{
+bool WithinPercentOfEnd(const CBookmark& bookmark, float ignorePercentAtEnd)
+{
+  return ignorePercentAtEnd > 0.0f &&
+         (bookmark.totalTimeInSeconds - bookmark.timeInSeconds) <
+             (static_cast<double>(ignorePercentAtEnd) * bookmark.totalTimeInSeconds / 100.0);
+}
+} // namespace
+
+CApplicationStackHelper::PreparedClose CApplicationStackHelper::PrepareLegacyDiscClose(
+    const CFileItem& file, CFileItem& snapshot, CBookmark& bookmark)
+{
+  std::unique_lock stackLock(m_critSection);
+  const auto part{GetStackPartInformation(file)};
+  if (!m_wasDiscStack || !part)
+    return {};
+  bool changed{false};
+  auto state = CaptureDiscCloseState();
+  auto result = PrepareDiscClose(state, part->partNumber, file, snapshot, bookmark, changed);
+  ApplyDiscCloseState(state);
+  stackLock.unlock();
+  if (changed)
+    NotifyGuiStateChanged();
+  return result;
+}
+
+CApplicationStackHelper::PreparedClose CApplicationStackHelper::PrepareDiscClose(
+    DiscCloseState& state,
+    int partNumber,
+    const CFileItem& file,
+    CFileItem& snapshot,
+    CBookmark& bookmark,
+    bool& changed)
+{
+  // Called with m_critSection held. Resolve by originating part number, not a successor path.
+  if (partNumber < 0 || partNumber >= static_cast<int>(state.m_stackPaths.size()))
+    return {CloseDisposition::RETIRED, {}};
+  const auto it{state.m_stackMap.find(state.m_stackPaths[partNumber])};
+  if (it == state.m_stackMap.end() || !it->second || !it->second->stackItem)
+    return {CloseDisposition::RETIRED, {}};
+  const auto& part{it->second};
+  Timeline timeline;
+  // A cross-part close cannot extend an unrelated current part's measured prefix.
+  if (partNumber == state.m_currentStackPosition)
+    timeline = CaptureDiscTimeline(state, part, file, changed);
+  snapshot = *part->stackItem;
+  const StackFileIdentity identity{part->stackItem, state.m_stackPathGeneration,
+                                   partNumber == state.m_currentStackPosition
+                                       ? state.m_oldStackPath : std::string{}};
+  if (file.GetProperty("update_stream_details").asBoolean(false) && file.HasVideoInfoTag())
+    snapshot.GetVideoInfoTag()->m_streamDetails = file.GetVideoInfoTag()->m_streamDetails;
+  if (!identity.oldPath.empty())
+  {
+    snapshot.SetProperty("new_stack_path", true);
+    snapshot.SetProperty("old_stack_path", identity.oldPath);
+  }
+  snapshot.GetVideoInfoTag()->m_streamDetails.SetVideoDuration(
+      0, static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(state.m_stackTotalTime)
+                              .count()));
+  const bool keepDetails = [&]() -> bool {
+    const std::shared_ptr<CAdvancedSettings> advancedSettings{
+        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
+
+    // Define finished as all parts have been played to end and overall stack has been played to within
+    // videoIgnorePercentAtEnd of the end (if defined)
+    const bool finished{
+        [&]
+        {
+          if (partNumber != static_cast<int>(state.m_stackPaths.size()) - 1)
+            return false; // Not finished if not playing last part
+          if (!state.m_seekingParts &&
+              !file.GetProperty("stopped_before_end").asBoolean(false))
+            return true; // For disc stacks, if not flagged then we have not stopped early (decision made in InputStream unless seeking cross-parts)
+          if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd))
+            return true; // Within videoIgnorePercentAtEnd of the end so consider watched
+          return false;
+        }()};
+
+    const bool currentPartFinished{!file.GetProperty("stopped_before_end").asBoolean(false)};
+    const bool allStackPartsPlayed{partNumber == static_cast<int>(state.m_stackPaths.size()) - 1};
+    const bool noMainTitle{file.GetProperty("no_main_title").asBoolean(false)};
+
+    bookmark.partNumber = partNumber;
+    if (partNumber == state.m_currentStackPosition)
+      state.m_partFinished = currentPartFinished;
+    if (currentPartFinished)
+    {
+      if (noMainTitle)
+      {
+        if (partNumber > 0)
+        {
+          // Not played main title of this part yet
+          bookmark.timeInSeconds = bookmark.partNumber;
+          bookmark.totalTimeInSeconds = static_cast<int>(state.m_stackPaths.size());
+          bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", bookmark.partNumber);
+        }
+        else
+        {
+          // Not played anything yet
+          bookmark.timeInSeconds = bookmark.totalTimeInSeconds = 0;
+          return false;
+        }
+      }
+      else
+      {
+        if (finished)
+        {
+          // Finished entire stack
+          bookmark.timeInSeconds = -1.0;
+        }
+        else
+        {
+          // Ended in menu (or non-main title) with part(s) still to play
+          // Set the bookmark as a fraction
+          // (eg. played parts 1 and 2 of 4 = 2/4 - so the progress will show as 50% in the library)
+          bookmark.partNumber += 1;
+          bookmark.timeInSeconds = bookmark.partNumber;
+          bookmark.totalTimeInSeconds = static_cast<int>(state.m_stackPaths.size());
+          bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", bookmark.partNumber);
+        }
+      }
+    }
+    else
+    {
+      // Not finished current part
+      if (allStackPartsPlayed &&
+          WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd))
+        bookmark.timeInSeconds = -1.0;
+      else if (partNumber == 0 &&
+               bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart)
+        bookmark.timeInSeconds = 0.0;
+      else
+      {
+        bookmark.timeInSeconds += std::chrono::duration<double>(part->startTime).count();
+        bookmark.totalTimeInSeconds = std::chrono::duration<double>(state.m_stackTotalTime).count();
+      }
+    }
+    return true;
+  }();
+  if (!keepDetails)
+    snapshot.GetVideoInfoTag()->m_streamDetails.Reset();
+  return {CloseDisposition::PREPARED, identity, timeline};
 }
 
 bool CApplicationStackHelper::SetStackFileIds(const StackFileIdentity& identity, int fileId)

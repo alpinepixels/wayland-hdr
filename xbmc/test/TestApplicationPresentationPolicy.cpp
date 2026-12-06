@@ -837,7 +837,7 @@ TEST(TestPlaybackCloseContext, DiscNavigationRetainsLegacyCloseContract)
       {"/tmp/close-context-disc-a.iso", "/tmp/close-context-disc-b.iso"}, path));
   ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s}));
   const CFileItem first{helper.GetCurrentStackPart()};
-  EXPECT_FALSE(helper.CapturePlaybackCloseContext(first));
+  EXPECT_TRUE(helper.CapturePlaybackCloseContext(first));
   CFileItem snapshot{first};
   CBookmark bookmark;
   bookmark.timeInSeconds = 15;
@@ -878,4 +878,125 @@ TEST(TestPlaybackCloseContext, OptionsRetainOriginAndLegacyCallbackStillReceives
   base.OnPlayerCloseFile(file, CBookmark{}, queued.closeContext);
   EXPECT_EQ(callback.calls, 1);
   EXPECT_EQ(callback.path, file.GetPath());
+}
+
+TEST(TestPlaybackCloseContext, DiscPredecessorRetainsMeasuredTimelineAfterClear)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-disc-old-a.iso", "/tmp/close-disc-old-b.iso"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s}));
+  CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto context{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(context) << "DISC_CLOSE_ORIGIN";
+  helper.IncreaseKnownStackParts();
+  helper.SetStackPartOffsets(part, 100s, 200s);
+  helper.SetStackTotalTime(200s);
+  helper.Clear();
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {300s}));
+  helper.SetStackPartAsCurrent(1);
+  part.SetProperty("stopped_before_end", true);
+  CFileItem snapshot{part};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 40;
+  bookmark.totalTimeInSeconds = 100;
+  const auto close{helper.PreparePlaybackClose(context.get(), part, snapshot, bookmark, false)};
+  EXPECT_EQ(close.disposition, CApplicationStackHelper::CloseDisposition::PREPARED);
+  EXPECT_EQ(snapshot.GetDynPath(), path);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 140);
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, 200);
+  EXPECT_EQ(bookmark.partNumber, 1);
+  ASSERT_TRUE(close.timeline);
+  EXPECT_EQ(close.timeline->path, path);
+  EXPECT_EQ(close.timeline->times, (std::vector<std::chrono::milliseconds>{100s, 200s}));
+  EXPECT_EQ(helper.GetStackTotalTime(), 300s);
+  EXPECT_FALSE(helper.IsCurrentPartFinished());
+  EXPECT_FALSE(helper.SetStackFileIds(close.identity, 42));
+}
+
+TEST(TestPlaybackCloseContext, DiscPredecessorCannotInheritOrdinarySuccessor)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-disc-menu-a.iso", "/tmp/close-disc-menu-b.iso"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s}));
+  const CFileItem part{helper.GetCurrentStackPart()};
+  const auto context{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(context) << "DISC_CLOSE_ORIGIN";
+  helper.Clear();
+  CFileItem snapshot{part};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 100;
+  bookmark.totalTimeInSeconds = 100;
+  const auto close{helper.PreparePlaybackClose(context.get(), part, snapshot, bookmark, true)};
+  EXPECT_EQ(close.disposition, CApplicationStackHelper::CloseDisposition::PREPARED);
+  EXPECT_EQ(snapshot.GetDynPath(), path);
+  EXPECT_EQ(bookmark.partNumber, 1);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 1);
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, 2);
+  EXPECT_EQ(bookmark.playerState, "<nextpart>1</nextpart>");
+  EXPECT_FALSE(helper.IsPlayingStack());
+  EXPECT_FALSE(helper.IsCurrentPartFinished());
+  helper.ClearPendingTimelines();
+  EXPECT_EQ(helper.PreparePlaybackClose(context.get(), part, snapshot, bookmark, true).disposition,
+            CApplicationStackHelper::CloseDisposition::RETIRED);
+}
+
+TEST(TestPlaybackCloseContext, DiscActiveClosePublishesCurrentMeasuredState)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-disc-live-a.iso", "/tmp/close-disc-live-b.iso"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s}));
+  CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto context{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(context);
+  helper.IncreaseKnownStackParts();
+  helper.SetStackPartOffsets(part, 100s, 180s);
+  helper.SetStackTotalTime(180s);
+  part.SetProperty("stopped_before_end", true);
+  CFileItem snapshot{part};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 40;
+  bookmark.totalTimeInSeconds = 80;
+  const auto close{helper.PreparePlaybackClose(context.get(), part, snapshot, bookmark, false)};
+  ASSERT_TRUE(close.timeline);
+  EXPECT_EQ(close.timeline->times, (std::vector<std::chrono::milliseconds>{100s, 180s}));
+  EXPECT_EQ(helper.GetStackTotalTime(), 180s);
+  EXPECT_DOUBLE_EQ(bookmark.timeInSeconds, 140);
+  EXPECT_DOUBLE_EQ(bookmark.totalTimeInSeconds, 180);
+  EXPECT_TRUE(helper.SetStackFileIds(close.identity, 42));
+}
+
+TEST(TestPlaybackCloseContext, DiscRetirementKeepsResolvedPathAndPublicationLease)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/close-disc-path-a.iso", "/tmp/close-disc-path-b.iso"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s}));
+  CFileItem part{helper.GetCurrentStackPart()};
+  const auto context{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(context);
+  // A playlist selection changes the dynamic path after admission.
+  part.SetDynPath("/tmp/close-disc-path-a-resolved.m2ts");
+  helper.SetStackPartPath(part);
+  const auto resolvedPath{helper.GetStackDynPath()};
+  ASSERT_NE(resolvedPath, path);
+  helper.Clear();
+  part.SetProperty("stopped_before_end", true);
+  CFileItem snapshot{part};
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 40;
+  bookmark.totalTimeInSeconds = 100;
+  const auto close{helper.PreparePlaybackClose(context.get(), part, snapshot, bookmark, false)};
+  ASSERT_TRUE(close.timeline);
+  EXPECT_EQ(close.timeline->path, resolvedPath);
+  EXPECT_EQ(close.identity.oldPath, path);
+  EXPECT_EQ(snapshot.GetDynPath(), resolvedPath);
+  EXPECT_TRUE(snapshot.GetProperty("new_stack_path").asBoolean());
+  EXPECT_FALSE(helper.SetStackFileIds(close.identity, 42));
 }

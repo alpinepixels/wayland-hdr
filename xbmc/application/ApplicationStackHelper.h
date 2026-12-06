@@ -205,8 +205,9 @@ public:
   {
     CloseDisposition disposition{CloseDisposition::PREPARED};
     StackFileIdentity identity;
+    Timeline timeline{};
   };
-  // A null context preserves the legacy close contract (including disc navigation).
+  // A null context preserves the legacy close contract for unqualified callers.
   std::shared_ptr<const CPlaybackCloseContext> CapturePlaybackCloseContext(
       const CFileItem& file) const;
   PreparedClose PreparePlaybackClose(const CPlaybackCloseContext* context,
@@ -215,6 +216,10 @@ public:
                                      CBookmark& bookmark,
                                      bool finished);
 
+
+  PreparedClose PrepareLegacyDiscClose(const CFileItem& file,
+                                       CFileItem& snapshot,
+                                       CBookmark& bookmark);
 
   /*!
   \brief Sets the stream details of the VideoInfoTag of the given part of the stack.
@@ -323,6 +328,40 @@ private:
   };
 
   using StackMap = std::map<std::string, std::shared_ptr<StackPartInformation>, std::less<>>;
+  // Only disc close requests retain this lease. The active helper remains the sole
+  // mutable source until Clear() retires the stack; no additional GUI reader locks.
+  struct DiscCloseState
+  {
+    StackMap m_stackMap;
+    std::vector<std::string> m_stackPaths;
+    std::chrono::milliseconds m_stackTotalTime{0};
+    int m_currentStackPosition{0};
+    int m_knownStackParts{0};
+    std::string m_oldStackPath;
+    uint64_t m_stackPathGeneration{0};
+    bool m_timelineDirty{false};
+    bool m_partFinished{false};
+    bool m_seekingParts{false};
+  };
+  struct DiscCloseLease
+  {
+    std::unique_ptr<DiscCloseState> retired;
+  };
+  friend struct CPlaybackCloseContext;
+  mutable std::shared_ptr<DiscCloseLease> m_discCloseLease;
+  DiscCloseState CaptureDiscCloseState() const;
+  void ApplyDiscCloseState(const DiscCloseState& state);
+  PreparedClose PrepareDiscClose(DiscCloseState& state,
+                                 int partNumber,
+                                 const CFileItem& file,
+                                 CFileItem& snapshot,
+                                 CBookmark& bookmark,
+                                 bool& changed);
+  static Timeline CaptureDiscTimeline(DiscCloseState& state,
+                                      const std::shared_ptr<StackPartInformation>& part,
+                                      const CFileItem& file,
+                                      bool& changed);
+
   StackMap m_stackMap;
   // Pending durable intent survives Clear() and is only visible to the same database/path.
   // Exact shared identity prevents an older completion from retiring a replacement.
@@ -347,6 +386,7 @@ private:
 };
 
 // Immutable admission-time evidence for ordinary files and measured regular stacks.
+// Disc contexts additionally retain an originating stack retirement lease.
 // The identity is a publication lease, not a source of mutable timing or item metadata.
 struct CPlaybackCloseContext
 {
@@ -356,4 +396,5 @@ struct CPlaybackCloseContext
   std::chrono::milliseconds start{0};
   std::chrono::milliseconds total{0};
   int part{-1};
+  std::shared_ptr<CApplicationStackHelper::DiscCloseLease> discLease;
 };

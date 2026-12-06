@@ -33,7 +33,6 @@
 #include "settings/SettingsComponent.h"
 #include "storage/MediaManager.h"
 #include "utils/SaveFileStateJob.h"
-#include "utils/StringUtils.h"
 #include "utils/GpuTelemetryService.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
@@ -198,140 +197,11 @@ bool WithinPercentOfEnd(const CBookmark& bookmark, float ignorePercentAtEnd)
              (static_cast<double>(ignorePercentAtEnd) * bookmark.totalTimeInSeconds / 100.0);
 }
 
-void ConvertRelativeStackTimesToAbsolute(
-    CBookmark& bookmark,
-    const CFileItem& file,
-    const std::shared_ptr<CApplicationStackHelper>& stackHelper)
-{
-  // The bookmark from player is relative; needs to be corrected for absolute position within stack
-  bookmark.timeInSeconds +=
-      static_cast<double>(stackHelper->GetStackPartStartTime(file).count()) / 1000.0;
-  bookmark.totalTimeInSeconds =
-      static_cast<double>(stackHelper->GetStackTotalTime().count()) / 1000.0;
-}
-
-bool UpdateDiscStackBookmark(CBookmark& bookmark,
-                             const CFileItem& file,
-                             const std::shared_ptr<CApplicationStackHelper>& stackHelper)
-{
-  const std::shared_ptr<CAdvancedSettings> advancedSettings{
-      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
-
-  // Define finished as all parts have been played to end and overall stack has been played to within
-  // videoIgnorePercentAtEnd of the end (if defined)
-  const bool finished{
-      [&]
-      {
-        if (!stackHelper->IsPlayingLastStackPart())
-          return false; // Not finished if not playing last part
-        if (!stackHelper->IsSeekingParts() &&
-            !file.GetProperty("stopped_before_end").asBoolean(false))
-          return true; // For disc stacks, if not flagged then we have not stopped early (decision made in InputStream unless seeking cross-parts)
-        if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd))
-          return true; // Within videoIgnorePercentAtEnd of the end so consider watched
-        return false;
-      }()};
-
-  const bool currentPartFinished{!file.GetProperty("stopped_before_end").asBoolean(false)};
-  const bool allStackPartsPlayed{stackHelper->IsPlayingLastStackPart()};
-  const bool noMainTitle{file.GetProperty("no_main_title").asBoolean(false)};
-
-  bookmark.partNumber = stackHelper->GetStackPartNumber(file);
-  stackHelper->SetCurrentPartFinished(currentPartFinished);
-  if (currentPartFinished)
-  {
-    if (noMainTitle)
-    {
-      if (stackHelper->GetCurrentPartNumber() > 0)
-      {
-        // Not played main title of this part yet
-        bookmark.timeInSeconds = bookmark.partNumber;
-        bookmark.totalTimeInSeconds = stackHelper->GetTotalPartNumbers();
-        bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", bookmark.partNumber);
-      }
-      else
-      {
-        // Not played anything yet
-        bookmark.timeInSeconds = bookmark.totalTimeInSeconds = 0;
-        return false;
-      }
-    }
-    else
-    {
-      if (finished)
-      {
-        // Finished entire stack
-        bookmark.timeInSeconds = -1.0;
-      }
-      else
-      {
-        // Ended in menu (or non-main title) with part(s) still to play
-        // Set the bookmark as a fraction
-        // (eg. played parts 1 and 2 of 4 = 2/4 - so the progress will show as 50% in the library)
-        bookmark.partNumber += 1;
-        bookmark.timeInSeconds = bookmark.partNumber;
-        bookmark.totalTimeInSeconds = stackHelper->GetTotalPartNumbers();
-        bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", bookmark.partNumber);
-      }
-    }
-  }
-  else
-  {
-    // Not finished current part
-    if (allStackPartsPlayed &&
-        WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd))
-      bookmark.timeInSeconds = -1.0;
-    else if (stackHelper->GetCurrentPartNumber() == 0 &&
-             bookmark.timeInSeconds < advancedSettings->m_videoIgnoreSecondsAtStart)
-      bookmark.timeInSeconds = 0.0;
-    else
-      ConvertRelativeStackTimesToAbsolute(bookmark, file, stackHelper);
-  }
-  return true;
-}
-
 bool IsFinished(double timeInSeconds, double totalTimeInSeconds)
 {
   // If the total time is unknown then we can't determine if finished
   constexpr double FINISH_THRESHOLD{1.0}; // 1 second from end is considered finished
   return totalTimeInSeconds > 0.0 && (totalTimeInSeconds - timeInSeconds) <= FINISH_THRESHOLD;
-}
-
-void UpdateStackAndItem(const CFileItem& file,
-                        CFileItem& fileItem,
-                        CBookmark& bookmark,
-                        const std::shared_ptr<CApplicationStackHelper>& stackHelper,
-                        const CApplicationStackHelper::StackFileIdentity& identity,
-                        CApplicationStackHelper::Timeline& timeline)
-{
-  if (stackHelper->WasPlayingDiscStack())
-  {
-    timeline = stackHelper->CaptureDiscStackTimeline(file);
-
-    if (file.GetProperty("update_stream_details").asBoolean(false))
-    {
-      fileItem.GetVideoInfoTag()->m_streamDetails =
-          file.GetVideoInfoTag()->m_streamDetails; // Update streamdetails
-    }
-
-    const std::string& oldStackPath{identity.oldPath};
-    if (!oldStackPath.empty())
-    {
-      fileItem.SetProperty("new_stack_path", true);
-      fileItem.SetProperty("old_stack_path", oldStackPath);
-    }
-
-    // Also update video info tag with total time of the stack (as this is read for the library display)
-    fileItem.GetVideoInfoTag()->m_streamDetails.SetVideoDuration(
-        0, static_cast<int>(
-               std::chrono::duration_cast<std::chrono::seconds>(stackHelper->GetStackTotalTime())
-                   .count()));
-
-    // Update bookmark
-    if (!UpdateDiscStackBookmark(bookmark, file, stackHelper))
-      fileItem.GetVideoInfoTag()
-          ->m_streamDetails.Reset(); // Don't save streamdetails as nothing played
-  }
 }
 
 bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
@@ -396,18 +266,15 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(
 #endif
 
     // Resolve stack persistence before the asynchronous lane owns the payload.
-    const auto prepared{stackHelper->PreparePlaybackClose(
+    auto prepared{stackHelper->PreparePlaybackClose(
         context.get(), file, fileItem, bookmark,
         IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))};
+    if (prepared.disposition == CApplicationStackHelper::CloseDisposition::LEGACY_DISC)
+      prepared = stackHelper->PrepareLegacyDiscClose(file, fileItem, bookmark);
     if (prepared.disposition == CApplicationStackHelper::CloseDisposition::RETIRED)
       return;
     stackIdentity = prepared.identity;
-    if (prepared.disposition == CApplicationStackHelper::CloseDisposition::LEGACY_DISC)
-    {
-      stackIdentity = stackHelper->CaptureStackFileIdentity(file, fileItem);
-      if (stackIdentity.stackItem)
-        UpdateStackAndItem(file, fileItem, bookmark, stackHelper, stackIdentity, timeline);
-    }
+    timeline = prepared.timeline;
 
     if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
         IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
