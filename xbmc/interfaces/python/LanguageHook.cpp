@@ -84,6 +84,50 @@ namespace XBMCAddon
       }
     }
 
+    bool PythonLanguageHook::WaitForSleep(std::chrono::milliseconds timeout)
+    {
+      auto* state = PyThreadState_Get();
+      const auto owner = GetIfExists(state->interp);
+      if (owner->m_interp != state->interp)
+        return false;
+
+      using Clock = std::chrono::steady_clock;
+      const auto start = Clock::now();
+      const auto maximum =
+          std::chrono::duration_cast<std::chrono::milliseconds>(Clock::time_point::max() - start);
+      const auto deadline = timeout >= maximum ? Clock::time_point::max() : start + timeout;
+      const auto live = [&] {
+        return owner->IsCallbackAdmissionOpen() && !owner->m_modalTermination.Signaled();
+      };
+      if (timeout <= std::chrono::milliseconds::zero() || !live())
+        return true;
+
+      // Register once for this exact interpreter and thread state. Registration
+      // and callback publication share a lock, including already queued work.
+      RetardedAsyncCallbackHandler::CallbackWait wake(owner.get(), state);
+      XbmcThreads::CEventGroup events{&wake.GetEvent(), &owner->m_modalTermination};
+      while (live())
+      {
+        const auto now = Clock::now();
+        if (now >= deadline)
+          break;
+
+        const auto remaining = deadline == Clock::time_point::max()
+                                   ? std::chrono::milliseconds::max()
+                                   : std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+        {
+          DelayedCallGuard guard(this);
+          events.wait(remaining);
+        }
+
+        // Termination is latched and published after the stop exception.
+        // Never dispatch more callbacks once interpreter admission is closed.
+        if (live())
+          MakePendingCalls();
+      }
+      return true;
+    }
+
     bool PythonLanguageHook::WaitForModal(CEvent& action,
                                           CEvent& shutdown,
                                           const std::function<bool()>& active)

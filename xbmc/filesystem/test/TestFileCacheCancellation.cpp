@@ -594,6 +594,9 @@ TEST(TestFileCacheCancellation, StaleSourceSeekCannotCommitAfterGenerationRevoke
   auto state = std::make_shared<SourceState>();
   constexpr int64_t seekPosition = 600000;
   state->sourceLength = 4 * 1024 * 1024;
+  // Start at EOF so read-ahead cannot satisfy the target from the cache.
+  // This test requires a physical source seek before revoking its generation.
+  state->openPosition = state->sourceLength;
   state->sourceSeekable = true;
   state->sourceData.resize(state->sourceLength, 'A');
   state->blockSeek = true;

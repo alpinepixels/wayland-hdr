@@ -74,6 +74,10 @@ namespace XBMCAddon
       return std::nullopt;
     }
 
+    // A managed language can sleep until one deadline while servicing callbacks
+    // and interpreter termination. False retains the compatibility path.
+    virtual bool WaitForSleep(std::chrono::milliseconds) { return false; }
+
     // A supported hook owns the complete modal wait, including callback
     // dispatch with the language lock held. False leaves the legacy path in
     // control (e.g. an interpreter not managed by Kodi).
