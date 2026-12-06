@@ -10,9 +10,14 @@
 #include "URL.h"
 #include "filesystem/CurlFile.h"
 #include "filesystem/FileCache.h"
+#include "cores/VideoPlayer/DVDInputStreams/DVDInputStreamFile.h"
+#include "cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h"
+#include "cores/VideoPlayer/Interface/DemuxPacket.h"
+#include "cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "test/TestUtils.h"
 
 #include <gtest/gtest.h>
 
@@ -35,6 +40,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <fstream>
+#include <iterator>
 
 #include <netinet/in.h>
 #include <poll.h>
@@ -54,6 +61,10 @@ struct Request
   std::string method;
   std::string path;
   std::string range;
+  std::chrono::steady_clock::time_point receivedAt{};
+  std::chrono::steady_clock::time_point responseStartedAt{};
+  std::chrono::steady_clock::time_point responseCompletedAt{};
+  std::size_t bodyBytes{0};
 };
 
 class CControlledHttpServer
@@ -63,6 +74,12 @@ public:
   {
     for (std::size_t i = 0; i < m_content.size(); ++i)
       m_content[i] = static_cast<char>((i * 37 + (i >> 12) * 101) & 0xff);
+  }
+
+  explicit CControlledHttpServer(std::vector<char> content,
+                                 std::chrono::milliseconds rangeResponseDelay = 0ms)
+    : m_content(std::move(content)), m_rangeResponseDelay(rangeResponseDelay)
+  {
   }
 
   ~CControlledHttpServer() { Stop(); }
@@ -229,6 +246,12 @@ public:
     return m_bodyBytesSent;
   }
 
+  [[nodiscard]] std::vector<Request> GetRequests() const
+  {
+    std::lock_guard lock(m_mutex);
+    return m_requests;
+  }
+
   [[nodiscard]] bool WaitForBodyBytesAtLeast(std::size_t count)
   {
     std::unique_lock lock(m_mutex);
@@ -319,7 +342,11 @@ private:
     return result;
   }
 
-  bool SendResponse(int fd, const Request& request, std::size_t pathCount, std::size_t getCount)
+  bool SendResponse(int fd,
+                    const Request& request,
+                    std::size_t pathCount,
+                    std::size_t getCount,
+                    std::size_t requestIndex)
   {
     if (request.path == "/metadata" && pathCount == 1)
     {
@@ -355,6 +382,16 @@ private:
     if (!SendAll(fd, header.data(), header.size()) || request.method == "HEAD")
       return true;
 
+    {
+      std::lock_guard lock(m_mutex);
+      m_requests[requestIndex].responseStartedAt = std::chrono::steady_clock::now();
+    }
+    if (!request.range.empty() && m_rangeResponseDelay > 0ms)
+    {
+      std::unique_lock lock(m_mutex);
+      m_condition.wait_for(lock, m_rangeResponseDelay, [this] { return m_stopping.load(); });
+    }
+
     const bool stall =
         request.method == "GET" &&
         (request.path == "/stall" ||
@@ -367,6 +404,7 @@ private:
       {
         std::lock_guard lock(m_mutex);
         ++m_bodyBytesSent;
+        ++m_requests[requestIndex].bodyBytes;
         m_stallReady = true;
       }
       m_condition.notify_all();
@@ -402,6 +440,7 @@ private:
       {
         std::lock_guard lock(m_mutex);
         ++m_bodyBytesSent;
+        ++m_requests[requestIndex].bodyBytes;
       }
       m_condition.notify_all();
       std::unique_lock lock(m_mutex);
@@ -421,6 +460,7 @@ private:
     {
       std::lock_guard lock(m_mutex);
       m_bodyBytesSent += bytesToSend;
+      m_requests[requestIndex].bodyBytes += bytesToSend;
     }
     m_condition.notify_all();
     return request.path != "/disconnect" || getCount != 1;
@@ -434,9 +474,13 @@ private:
     const Request request = ParseRequest(raw);
     std::size_t pathCount;
     std::size_t getCount;
+    std::size_t requestIndex;
     {
       std::lock_guard lock(m_mutex);
-      m_requests.push_back(request);
+      Request observed = request;
+      observed.receivedAt = std::chrono::steady_clock::now();
+      m_requests.push_back(std::move(observed));
+      requestIndex = m_requests.size() - 1;
       pathCount = static_cast<std::size_t>(std::count_if(m_requests.begin(), m_requests.end(),
                                                          [&](const Request& item)
                                                          { return item.path == request.path; }));
@@ -445,7 +489,12 @@ private:
                         { return item.path == request.path && item.method == "GET"; }));
     }
     m_condition.notify_all();
-    SendResponse(fd, request, pathCount, getCount);
+    SendResponse(fd, request, pathCount, getCount, requestIndex);
+    {
+      std::lock_guard lock(m_mutex);
+      m_requests[requestIndex].responseCompletedAt = std::chrono::steady_clock::now();
+    }
+    m_condition.notify_all();
   }
 
   void Run()
@@ -488,7 +537,132 @@ private:
   std::vector<Request> m_requests;
   std::vector<char> m_content;
   std::size_t m_bodyBytesSent{0};
+  std::chrono::milliseconds m_rangeResponseDelay{0ms};
 };
+
+struct InputOperation
+{
+  enum class Type
+  {
+    READ,
+    SEEK
+  };
+  Type type;
+  std::chrono::steady_clock::time_point begin;
+  std::chrono::steady_clock::time_point end;
+  int64_t argument;
+  int64_t result;
+};
+
+class CTracingDVDInputStreamFile final : public CDVDInputStreamFile
+{
+public:
+  using CDVDInputStreamFile::CDVDInputStreamFile;
+
+  int Read(uint8_t* buffer, int size) override
+  {
+    InputOperation operation{InputOperation::Type::READ, std::chrono::steady_clock::now(), {},
+                             size, 0};
+    operation.result = CDVDInputStreamFile::Read(buffer, size);
+    operation.end = std::chrono::steady_clock::now();
+    m_operations.emplace_back(operation);
+    return static_cast<int>(operation.result);
+  }
+
+  int64_t Seek(int64_t offset, int whence) override
+  {
+    const auto begin = std::chrono::steady_clock::now();
+    const int64_t result = CDVDInputStreamFile::Seek(offset, whence);
+    if (whence != DVDSTREAM_SEEK_POSSIBLE)
+    {
+      m_operations.push_back(
+          {InputOperation::Type::SEEK, begin, std::chrono::steady_clock::now(), offset, result});
+    }
+    return result;
+  }
+
+  std::size_t ReadCallbacks() const
+  {
+    return static_cast<std::size_t>(std::count_if(
+        m_operations.begin(), m_operations.end(), [](const InputOperation& operation)
+        { return operation.type == InputOperation::Type::READ; }));
+  }
+
+  std::size_t SeekCallbacks() const
+  {
+    return static_cast<std::size_t>(std::count_if(
+        m_operations.begin(), m_operations.end(), [](const InputOperation& operation)
+        { return operation.type == InputOperation::Type::SEEK; }));
+  }
+
+  std::size_t BytesReturned() const
+  {
+    std::size_t bytes = 0;
+    for (const auto& operation : m_operations)
+    {
+      if (operation.type == InputOperation::Type::READ && operation.result > 0)
+        bytes += static_cast<std::size_t>(operation.result);
+    }
+    return bytes;
+  }
+
+  const std::vector<InputOperation>& Operations() const { return m_operations; }
+
+private:
+  std::vector<InputOperation> m_operations;
+};
+
+class CTracingDemux final : public CDVDDemuxFFmpeg
+{
+public:
+  double CurrentPts() const { return m_currentPts; }
+};
+
+std::vector<char> LoadMediaFixture(std::string_view relativePath)
+{
+  std::ifstream input(XBMC_REF_FILE_PATH(relativePath.data()), std::ios::binary);
+  return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+bool AppendMatroskaVoid(std::vector<char>& bytes, std::size_t payloadSize)
+{
+  const std::array<uint8_t, 4> segmentId{0x18, 0x53, 0x80, 0x67};
+  const auto segment = std::search(bytes.begin(), bytes.end(), segmentId.begin(), segmentId.end(),
+                                   [](char lhs, uint8_t rhs)
+                                   { return static_cast<uint8_t>(lhs) == rhs; });
+  if (segment == bytes.end())
+    return false;
+
+  const std::size_t sizeOffset = static_cast<std::size_t>(segment - bytes.begin()) + segmentId.size();
+  const uint8_t first = static_cast<uint8_t>(bytes[sizeOffset]);
+  std::size_t width = 1;
+  for (uint8_t mask = 0x80; width <= 8 && (first & mask) == 0; ++width, mask >>= 1)
+  {
+  }
+  if (width > 8 || sizeOffset + width > bytes.size())
+    return false;
+
+  const unsigned int payloadBits = 8 - static_cast<unsigned int>(width);
+  uint64_t segmentSize = first & ((1U << payloadBits) - 1U);
+  for (std::size_t i = 1; i < width; ++i)
+    segmentSize = (segmentSize << 8) | static_cast<uint8_t>(bytes[sizeOffset + i]);
+
+  constexpr std::size_t voidSizeWidth = 4;
+  const std::size_t voidElementSize = 1 + voidSizeWidth + payloadSize;
+  const uint64_t marker = uint64_t{1} << (7 * width);
+  if (segmentSize + voidElementSize >= marker || payloadSize >= (uint64_t{1} << 28))
+    return false;
+  const uint64_t encodedSegmentSize = marker | (segmentSize + voidElementSize);
+  for (std::size_t i = 0; i < width; ++i)
+    bytes[sizeOffset + width - i - 1] = static_cast<char>(encodedSegmentSize >> (8 * i));
+
+  const uint32_t encodedVoidSize = (uint32_t{1} << 28) | static_cast<uint32_t>(payloadSize);
+  bytes.push_back(static_cast<char>(0xec));
+  for (std::size_t i = 0; i < voidSizeWidth; ++i)
+    bytes.push_back(static_cast<char>(encodedVoidSize >> (8 * (voidSizeWidth - i - 1))));
+  bytes.resize(bytes.size() + payloadSize, 0);
+  return true;
+}
 
 TEST(TestControlledHttpTransport, CancelledBufferedReadRetiresSocketBeforeClose)
 {
@@ -707,6 +881,240 @@ TEST(TestControlledHttpTransport, RetainedFileCacheReadDoesNotIssueAnotherRangeR
   RecordProperty("http_body_bytes_after_retained_read",
                  std::to_string(server.GetBodyBytesSent()));
   cache.Close();
+}
+
+TEST(TestControlledHttpTransport, DemuxSeekAndHttpRangeTimelineForMultistreamMatroska)
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  ASSERT_TRUE(settings);
+  const int previousCacheMemory = settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE);
+  struct RestoreCacheMemory
+  {
+    std::shared_ptr<CSettings> settings;
+    int value;
+    ~RestoreCacheMemory()
+    {
+      settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, value);
+    }
+  } restore{settings, previousCacheMemory};
+  ASSERT_TRUE(settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, 2));
+
+  for (const auto& [codec, relativeFixture] :
+       {std::pair{"h264", "xbmc/cores/VideoPlayer/test/testdata/controlled_multistream_h264.mkv"},
+        std::pair{"hevc", "xbmc/cores/VideoPlayer/test/testdata/controlled_multistream_hevc.mkv"}})
+  {
+    SCOPED_TRACE(codec);
+    auto content = LoadMediaFixture(relativeFixture);
+    ASSERT_FALSE(content.empty());
+    constexpr std::size_t voidPaddingBytes = 3 * 1024 * 1024;
+    ASSERT_TRUE(AppendMatroskaVoid(content, voidPaddingBytes));
+    const std::size_t servedBytes = content.size();
+
+    CControlledHttpServer server(std::move(content), 5ms);
+    ASSERT_TRUE(server.Start());
+    const std::string path = std::string("/demux-") + codec;
+    const auto rangeStats = [&server, &path]()
+    {
+      std::pair<std::size_t, std::size_t> stats{};
+      for (const auto& request : server.GetRequests())
+      {
+        if (request.path == path && request.method == "GET" && !request.range.empty())
+        {
+          ++stats.first;
+          stats.second += request.bodyBytes;
+        }
+      }
+      return stats;
+    };
+    CFileItem item(server.Url(path), false);
+    item.SetMimeType("video/x-matroska");
+    auto input = std::make_shared<CTracingDVDInputStreamFile>(item, XFILE::READ_CACHED);
+    const auto workloadBegin = std::chrono::steady_clock::now();
+    const auto rangeGetsBeforeInputOpen = rangeStats().first;
+    const auto inputOpenBegin = std::chrono::steady_clock::now();
+    ASSERT_TRUE(input->Open());
+    const auto inputOpenEnd = std::chrono::steady_clock::now();
+    const auto rangeGetsAfterInputOpen = rangeStats().first;
+
+    CTracingDemux demux;
+    const std::size_t readsBeforeOpen = input->ReadCallbacks();
+    const std::size_t seeksBeforeOpen = input->SeekCallbacks();
+    const std::size_t bytesBeforeOpen = input->BytesReturned();
+    const auto openBegin = std::chrono::steady_clock::now();
+    ASSERT_TRUE(demux.Open(input, false));
+    const auto openEnd = std::chrono::steady_clock::now();
+    const auto rangeGetsAfterDemuxOpen = rangeStats().first;
+    ASSERT_EQ(2, demux.GetNrOfStreams());
+    bool foundVideo = false;
+    bool foundAudio = false;
+    for (int streamId = 0; streamId < demux.GetNrOfStreams(); ++streamId)
+    {
+      const CDemuxStream* stream = demux.GetStream(streamId);
+      ASSERT_NE(stream, nullptr);
+      if (stream->type == StreamType::VIDEO)
+      {
+        foundVideo = true;
+        EXPECT_EQ(stream->codec, codec == std::string_view("h264") ? AV_CODEC_ID_H264
+                                                                    : AV_CODEC_ID_HEVC);
+      }
+      else if (stream->type == StreamType::AUDIO)
+      {
+        foundAudio = true;
+        EXPECT_EQ(stream->codec, AV_CODEC_ID_AAC);
+      }
+    }
+    ASSERT_TRUE(foundVideo);
+    ASSERT_TRUE(foundAudio);
+
+    const auto readUsablePacket = [&demux]() -> DemuxPacket*
+    {
+      for (int attempt = 0; attempt < 8; ++attempt)
+      {
+        DemuxPacket* packet = demux.Read();
+        if (!packet || packet->iStreamId != DMX_SPECIALID_STREAMCHANGE)
+          return packet;
+        CDVDDemuxUtils::FreeDemuxPacket(packet);
+      }
+      return nullptr;
+    };
+
+    const auto firstPacketBegin = std::chrono::steady_clock::now();
+    DemuxPacket* first = readUsablePacket();
+    const auto firstPacketEnd = std::chrono::steady_clock::now();
+    ASSERT_NE(first, nullptr);
+    ASSERT_TRUE(first->pts != DVD_NOPTS_VALUE || first->dts != DVD_NOPTS_VALUE);
+    const auto rangeGetsAfterFirstPacket = rangeStats().first;
+    RecordProperty(std::string(codec) + "_first_packet_pts",
+                   std::to_string(first->pts != DVD_NOPTS_VALUE ? first->pts : first->dts));
+    CDVDDemuxUtils::FreeDemuxPacket(first);
+
+    struct SeekObservation
+    {
+      const char* name;
+      double requestedMs;
+    };
+    const std::array seekObservations{
+        SeekObservation{"early", 1000.0}, SeekObservation{"near_end", 19000.0},
+        SeekObservation{"backward", 3000.0}, SeekObservation{"resume", 12000.0}};
+    for (const auto& seek : seekObservations)
+    {
+      const std::size_t readsBefore = input->ReadCallbacks();
+      const std::size_t seeksBefore = input->SeekCallbacks();
+      const std::size_t bytesBefore = input->BytesReturned();
+      const auto rangeStatsBeforeSeek = rangeStats();
+      const std::size_t requestsBefore = rangeStatsBeforeSeek.first;
+      const std::size_t bodyBytesBefore = server.GetBodyBytesSent();
+      const auto seekBegin = std::chrono::steady_clock::now();
+      double startPts = DVD_NOPTS_VALUE;
+      const bool seekSucceeded = demux.SeekTime(seek.requestedMs, true, &startPts);
+      const auto seekEnd = std::chrono::steady_clock::now();
+      const std::size_t readsAtSeekReturn = input->ReadCallbacks();
+      const std::size_t seeksAtSeekReturn = input->SeekCallbacks();
+      ASSERT_TRUE(seekSucceeded) << seek.name;
+      EXPECT_DOUBLE_EQ(DVD_MSEC_TO_TIME(seek.requestedMs), startPts);
+      EXPECT_NE(demux.CurrentPts(), DVD_NOPTS_VALUE);
+
+      const auto recoveredReadBegin = std::chrono::steady_clock::now();
+      DemuxPacket* recovered = readUsablePacket();
+      const auto recoveredReadEnd = std::chrono::steady_clock::now();
+      const auto rangeStatsAfterSeek = rangeStats();
+      ASSERT_NE(recovered, nullptr) << seek.name;
+      const double recoveredPts = recovered->dts != DVD_NOPTS_VALUE ? recovered->dts
+                                                                    : recovered->pts;
+      EXPECT_NE(recoveredPts, DVD_NOPTS_VALUE);
+      EXPECT_DOUBLE_EQ(demux.CurrentPts(), recoveredPts);
+      CDVDDemuxUtils::FreeDemuxPacket(recovered);
+
+      XFILE::SCacheStatus cacheStatus{};
+      ASSERT_TRUE(input->GetCacheStatus(&cacheStatus));
+      const std::string prefix = std::string(codec) + "_" + seek.name;
+      RecordProperty(prefix + "_ffmpeg_seek_wall_us",
+                     std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+                                        seekEnd - seekBegin)
+                                        .count()));
+      RecordProperty(prefix + "_avio_read_callback_delta",
+                     std::to_string(input->ReadCallbacks() - readsBefore));
+      RecordProperty(prefix + "_avio_seek_callback_delta",
+                     std::to_string(input->SeekCallbacks() - seeksBefore));
+      RecordProperty(prefix + "_seek_return_avio_read_delta",
+                     std::to_string(readsAtSeekReturn - readsBefore));
+      RecordProperty(prefix + "_seek_return_avio_seek_delta",
+                     std::to_string(seeksAtSeekReturn - seeksBefore));
+      RecordProperty(prefix + "_handoff_read_avio_read_delta",
+                     std::to_string(input->ReadCallbacks() - readsAtSeekReturn));
+      RecordProperty(prefix + "_handoff_read_avio_seek_delta",
+                     std::to_string(input->SeekCallbacks() - seeksAtSeekReturn));
+      RecordProperty(prefix + "_handoff_read_wall_us",
+                     std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+                                        recoveredReadEnd - recoveredReadBegin)
+                                        .count()));
+      RecordProperty(prefix + "_input_bytes_delta",
+                     std::to_string(input->BytesReturned() - bytesBefore));
+      RecordProperty(prefix + "_http_range_get_delta",
+                     std::to_string(rangeStatsAfterSeek.first - requestsBefore));
+      RecordProperty(prefix + "_http_range_body_bytes_delta",
+                     std::to_string(rangeStatsAfterSeek.second - rangeStatsBeforeSeek.second));
+      RecordProperty(prefix + "_http_body_bytes_delta",
+                     std::to_string(server.GetBodyBytesSent() - bodyBytesBefore));
+      RecordProperty(prefix + "_cache_forward_bytes", std::to_string(cacheStatus.forward));
+      RecordProperty(prefix + "_landed_pts", std::to_string(recoveredPts));
+    }
+
+    demux.Dispose();
+    input->Close();
+    const auto requests = server.GetRequests();
+    const auto toMicros = [](std::chrono::steady_clock::duration duration)
+    {
+      return std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
+    };
+    std::string httpTimeline;
+    std::size_t rangeCount = 0;
+    std::size_t rangeBodyBytes = 0;
+    for (const auto& request : requests)
+    {
+      if (request.path != path)
+        continue;
+      if (!httpTimeline.empty())
+        httpTimeline += ";";
+      const auto startUs = toMicros(request.receivedAt - workloadBegin);
+      const auto responseUs = request.responseStartedAt == std::chrono::steady_clock::time_point{}
+                                  ? 0
+                                  : toMicros(request.responseStartedAt - request.receivedAt);
+      const auto completeUs = request.responseCompletedAt == std::chrono::steady_clock::time_point{}
+                                  ? 0
+                                  : toMicros(request.responseCompletedAt - request.receivedAt);
+      httpTimeline += request.method + "," + request.range + ",t=" + std::to_string(startUs) +
+                      ",headers_us=" + std::to_string(responseUs) + ",complete_us=" +
+                      std::to_string(completeUs) + ",body=" + std::to_string(request.bodyBytes);
+      if (request.method == "GET" && !request.range.empty())
+      {
+        ++rangeCount;
+        rangeBodyBytes += request.bodyBytes;
+      }
+    }
+    const std::string prefix = std::string(codec);
+    RecordProperty(std::string(codec) + "_input_open_wall_us",
+                   std::to_string(toMicros(inputOpenEnd - inputOpenBegin)));
+    RecordProperty(prefix + "_demux_open_wall_us",
+                   std::to_string(toMicros(openEnd - openBegin)));
+    RecordProperty(std::string(codec) + "_first_usable_packet_wall_us",
+                   std::to_string(toMicros(firstPacketEnd - firstPacketBegin)));
+    RecordProperty(prefix + "_input_open_http_range_get_delta",
+                   std::to_string(rangeGetsAfterInputOpen - rangeGetsBeforeInputOpen));
+    RecordProperty(prefix + "_demux_open_http_range_get_delta",
+                   std::to_string(rangeGetsAfterDemuxOpen - rangeGetsAfterInputOpen));
+    RecordProperty(prefix + "_first_packet_http_range_get_delta",
+                   std::to_string(rangeGetsAfterFirstPacket - rangeGetsAfterDemuxOpen));
+    RecordProperty(prefix + "_demux_open_avio_read_callbacks", std::to_string(readsBeforeOpen));
+    RecordProperty(prefix + "_demux_open_avio_seek_callbacks", std::to_string(seeksBeforeOpen));
+    RecordProperty(prefix + "_demux_open_avio_bytes_returned", std::to_string(bytesBeforeOpen));
+    RecordProperty(prefix + "_served_representation_bytes", std::to_string(servedBytes));
+    RecordProperty(prefix + "_total_http_range_gets", std::to_string(rangeCount));
+    RecordProperty(prefix + "_total_http_range_body_bytes", std::to_string(rangeBodyBytes));
+    RecordProperty(prefix + "_http_timeline", httpTimeline);
+    EXPECT_GT(rangeCount, 0U)
+        << "the padded indexed representation should exercise HTTP Range transport";
+  }
 }
 
 TEST(TestControlledHttpTransport, CurlRangeRejectionUsesBoundedFallback)

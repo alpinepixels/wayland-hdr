@@ -57,6 +57,8 @@ xbmc/playlists/test/test.wpl
 xbmc/playlists/test/test.xspf
 xbmc/settings/test/test-MediaSources.xml
 xbmc/cores/VideoPlayer/test/testdata/av1_10bit_320x240.mkv
+xbmc/cores/VideoPlayer/test/testdata/controlled_multistream_h264.mkv
+xbmc/cores/VideoPlayer/test/testdata/controlled_multistream_hevc.mkv
 xbmc/cores/VideoPlayer/test/testdata/h264_8bit_320x240.mkv
 xbmc/cores/VideoPlayer/test/testdata/seek_h264_160x90_10fps.mkv
 xbmc/cores/VideoPlayer/test/testdata/seek_h264_raw_no_timestamps.h264
