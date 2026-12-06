@@ -1000,3 +1000,99 @@ TEST(TestPlaybackCloseContext, DiscRetirementKeepsResolvedPathAndPublicationLeas
   EXPECT_TRUE(snapshot.GetProperty("new_stack_path").asBoolean());
   EXPECT_FALSE(helper.SetStackFileIds(close.identity, 42));
 }
+
+
+namespace
+{
+void SeedDiscNavigation(CApplicationStackHelper& helper, std::string& path)
+{
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/navigation-authority-a.iso", "/tmp/navigation-authority-b.iso"}, path));
+  ASSERT_NO_FATAL_FAILURE(SeedRegularCloseStack(helper, path, {100s}));
+}
+} // namespace
+
+TEST(TestPlaybackCloseContext, DiscNavigationRejectsRetiredSamePath)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CFileItem oldPart{helper.SetStackPartAsCurrent(1)};
+  const auto old{helper.CapturePlaybackCloseContext(oldPart)};
+  ASSERT_TRUE(old);
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CFileItem next{helper.SetStackPartAsCurrent(1)};
+  const auto current{helper.CapturePlaybackCloseContext(next)};
+  ASSERT_TRUE(current);
+  oldPart.SetDynPath("bluray://navigation-authority-b/BDMV/PLAYLIST/00002.mpls");
+  helper.UpdateDiscStack(old.get(), oldPart, 90s);
+  EXPECT_EQ(1, helper.GetKnownStackParts()) << "DISC_MUTATION_AUTHORITY";
+  EXPECT_EQ(100s, helper.GetStackTotalTime());
+  EXPECT_EQ(path, helper.GetStackDynPath());
+}
+
+TEST(TestPlaybackCloseContext, DiscNavigationRejectsSupersededSamePart)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto old{helper.CapturePlaybackCloseContext(part)};
+  const auto current{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(old && current && old != current);
+  helper.UpdateDiscStack(old.get(), part, 0ms);
+  EXPECT_EQ(1, helper.GetKnownStackParts()) << "DISC_MUTATION_AUTHORITY";
+  helper.UpdateDiscStack(current.get(), part, 0ms);
+  EXPECT_EQ(2, helper.GetKnownStackParts());
+}
+
+TEST(TestPlaybackCloseContext, DiscNavigationAcceptsCurrentContextOnce)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto current{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(current);
+  part.SetDynPath("bluray://navigation-authority-b/BDMV/PLAYLIST/00001.mpls");
+  helper.UpdateDiscStack(current.get(), part, 80s);
+  EXPECT_EQ(2, helper.GetKnownStackParts());
+  EXPECT_EQ(180s, helper.GetStackTotalTime());
+  EXPECT_EQ(100s, helper.GetStackPartStartTime(1));
+  EXPECT_EQ(180s, helper.GetStackPartEndTime(1));
+  EXPECT_NE(path, helper.GetStackDynPath());
+  EXPECT_EQ(100000, part.GetStartOffset());
+  EXPECT_EQ(180000, part.GetEndOffset());
+  helper.UpdateDiscStack(current.get(), part, 90s);
+  EXPECT_EQ(180s, helper.GetStackTotalTime());
+  EXPECT_EQ(2, helper.GetKnownStackParts());
+}
+
+TEST(TestPlaybackCloseContext, DiscNavigationRejectsCrossPartAndUnknownContext)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CFileItem second{helper.SetStackPartAsCurrent(1)};
+  const auto current{helper.CapturePlaybackCloseContext(second)};
+  ASSERT_TRUE(current);
+  helper.SetStackPartAsCurrent(0);
+  helper.UpdateDiscStack(current.get(), second, 0ms);
+  EXPECT_EQ(1, helper.GetKnownStackParts());
+  helper.SetStackPartAsCurrent(1);
+  helper.UpdateDiscStack(nullptr, second, 0ms);
+  EXPECT_EQ(1, helper.GetKnownStackParts());
+}
+
+TEST(TestPlaybackCloseContext, DiscNavigationRejectsRetiredProfile)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto current{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(current);
+  helper.ClearPendingTimelines();
+  helper.UpdateDiscStack(current.get(), part, 0ms);
+  EXPECT_EQ(1, helper.GetKnownStackParts());
+}

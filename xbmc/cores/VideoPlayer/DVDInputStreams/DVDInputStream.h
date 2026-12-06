@@ -51,6 +51,7 @@ struct DemuxPacket;
 class CDemuxStream;
 class CStreamDetails;
 struct SPlayerState;
+struct CPlaybackCloseContext;
 
 class CDVDInputStream
 {
@@ -276,9 +277,11 @@ public:
       double time,
       bool& closed);
 
-  virtual void UpdateStack(CFileItem& item) {}
+  virtual void UpdateStack(CFileItem& item, const CPlaybackCloseContext* context) {}
 
-  static void UpdateStackItem(CFileItem& item, std::chrono::milliseconds length);
+  static void UpdateStackItem(CFileItem& item,
+                              std::chrono::milliseconds length,
+                              const CPlaybackCloseContext* context);
 
 protected:
   DVDStreamType m_streamType;

@@ -2100,7 +2100,7 @@ void CVideoPlayer::Prepare()
     OpenDefaultStreams();
 
   // Update stack and offsets in fileItem (for Blurays/DVDs)
-  m_pInputStream->UpdateStack(fileItem);
+  m_pInputStream->UpdateStack(fileItem, m_playerOptions.closeContext.get());
 
   /*
    * Check to see if the demuxer should start at something other than time 0. This will be the case

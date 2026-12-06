@@ -240,6 +240,11 @@ public:
   */
   void SetStackPartPath(const CFileItem& item);
 
+  // Publish one disc-navigation observation belonging to the playback preparation.
+  void UpdateDiscStack(const CPlaybackCloseContext* context,
+                       CFileItem& item,
+                       std::chrono::milliseconds length);
+
   /*!
   \brief Returns the stack:// path of the stack.
   */
@@ -349,6 +354,9 @@ private:
   };
   friend struct CPlaybackCloseContext;
   mutable std::shared_ptr<DiscCloseLease> m_discCloseLease;
+  // Latest captured disc preparation; same-part replacements have distinct authority.
+  mutable std::weak_ptr<const CPlaybackCloseContext> m_discMutationContext;
+  bool SetStackPartPathLocked(const CFileItem& item);
   DiscCloseState CaptureDiscCloseState() const;
   void ApplyDiscCloseState(const DiscCloseState& state);
   PreparedClose PrepareDiscClose(DiscCloseState& state,

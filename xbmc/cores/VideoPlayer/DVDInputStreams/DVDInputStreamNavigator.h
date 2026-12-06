@@ -147,7 +147,7 @@ public:
 
   void SaveCurrentState(const CStreamDetails& details) override;
   UpdateState UpdateItemFromSavedStates(CFileItem& item, double time, bool& closed) override;
-  void UpdateStack(CFileItem& item) override;
+  void UpdateStack(CFileItem& item, const CPlaybackCloseContext* context) override;
 
 protected:
 

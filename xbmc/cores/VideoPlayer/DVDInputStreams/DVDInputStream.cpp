@@ -266,41 +266,13 @@ CDVDInputStream::UpdateState CDVDInputStream::UpdateItemFromPlaylistDetails(
   return stoppedBeforeEnd ? NONE : FINISHED;
 }
 
-void CDVDInputStream::UpdateStackItem(CFileItem& item, std::chrono::milliseconds length)
+void CDVDInputStream::UpdateStackItem(CFileItem& item,
+                                      std::chrono::milliseconds length,
+                                      const CPlaybackCloseContext* context)
 {
   auto& components{CServiceBroker::GetAppComponents()};
   const auto& stackHelper{components.GetComponent<CApplicationStackHelper>()};
-  if (stackHelper->GetStack(item) != nullptr &&
-      stackHelper->GetStackPartNumber(item) >= stackHelper->GetKnownStackParts())
-  {
-    stackHelper->IncreaseKnownStackParts();
-    CLog::LogF(LOGDEBUG, "Playing new stack part");
-
-    // Dynamically update stack for bluray://
-    if (URIUtils::IsProtocol(item.GetDynPath(), "bluray"))
-    {
-      std::chrono::milliseconds time{stackHelper->GetStackTotalTime()};
-      stackHelper->SetStackTotalTime(time + length);
-      stackHelper->SetStackPartStartTime(item, time);
-      stackHelper->SetStackPartOffsets(item, time, time + length);
-      CLog::LogF(LOGDEBUG, "Updated stack times");
-
-      const std::chrono::milliseconds end{time.count() + length.count()};
-      item.SetStartOffset(time.count());
-      item.SetEndOffset(end.count());
-
-      const int part{stackHelper->GetCurrentPartNumber()};
-      item.SetStartPartNumber(part);
-      CLog::LogF(LOGDEBUG, "Playing part {} - absolute stack offsets {}ms - {}ms", part,
-                 time.count(), end.count());
-
-      // Update streamdetails in stack part if they aren't updated from the stream in VideoPlayer (ie. already in item)
-      if (!item.GetProperty("update_stream_details").asBoolean(false))
-        stackHelper->SetStackPartStreamDetails(item);
-
-      stackHelper->SetStackPartPath(item);
-    }
-  }
+  stackHelper->UpdateDiscStack(context, item, length);
 }
 
 bool CDVDInputStream::IsStreaming() const

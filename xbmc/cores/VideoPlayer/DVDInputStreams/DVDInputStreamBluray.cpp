@@ -1546,8 +1546,10 @@ CDVDInputStream::UpdateState CDVDInputStreamBluray::UpdateItemFromSavedStates(CF
                                        closed);
 }
 
-void CDVDInputStreamBluray::UpdateStack(CFileItem& item)
+void CDVDInputStreamBluray::UpdateStack(CFileItem& item,
+                                     const CPlaybackCloseContext* context)
 {
   return UpdateStackItem(item,
-                         m_titleInfo ? std::chrono::milliseconds(m_titleInfo->duration / 90) : 0ms);
+                         m_titleInfo ? std::chrono::milliseconds(m_titleInfo->duration / 90) : 0ms,
+                         context);
 }

@@ -50,6 +50,7 @@ void CApplicationStackHelper::Clear()
                        m_stackTotalTime != 0ms || m_currentStackPosition != 0 ||
                        m_knownStackParts != 0 || m_wasDiscStack || m_partFinished ||
                        m_seekingParts;
+  m_discMutationContext.reset();
   if (m_discCloseLease)
   {
     m_discCloseLease->retired = std::make_unique<DiscCloseState>(CaptureDiscCloseState());
@@ -621,7 +622,10 @@ std::shared_ptr<const CPlaybackCloseContext> CApplicationStackHelper::CapturePla
     context.total = m_stackTotalTime;
     context.part = part->partNumber;
   }
-  return std::make_shared<const CPlaybackCloseContext>(std::move(context));
+  auto captured = std::make_shared<const CPlaybackCloseContext>(std::move(context));
+  if (captured->discLease)
+    m_discMutationContext = captured;
+  return captured;
 }
 
 CApplicationStackHelper::PreparedClose CApplicationStackHelper::PreparePlaybackClose(
@@ -882,9 +886,17 @@ void CApplicationStackHelper::SetStackDynPaths(const std::string& newPath)
 void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
 {
   std::unique_lock stackLock(m_critSection);
+  const bool changed = SetStackPartPathLocked(item);
+  stackLock.unlock();
+  if (changed)
+    NotifyGuiStateChanged();
+}
+
+bool CApplicationStackHelper::SetStackPartPathLocked(const CFileItem& item)
+{
 
   if (m_stackMap.empty())
-    return;
+    return false;
 
   // Get the current stack:// path and separate into individual paths
   std::vector<std::string> paths{};
@@ -896,16 +908,16 @@ void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
   if (it == paths.end())
   {
     CLog::LogF(LOGERROR, "Item {} not found in stack {}", item.GetPath(), stackedPath);
-    return;
+    return false;
   }
   const int partNumber{static_cast<int>(std::ranges::distance(paths.begin(), it))};
 
   const std::string& newPath{item.GetDynPath()};
   const std::string oldPath{m_stackPaths[partNumber]};
   if (newPath == oldPath)
-    return;
+    return false;
   if (m_stackMap.contains(newPath))
-    return; // Do not collapse two distinct parts into one map entry.
+    return false; // Do not collapse two distinct parts into one map entry.
 
   // Save current (old) stack:// path
   m_oldStackPath = stackedPath;
@@ -926,8 +938,7 @@ void CApplicationStackHelper::SetStackPartPath(const CFileItem& item)
   CStackDirectory::ConstructStackPath(paths, stackedPath);
   SetStackDynPaths(stackedPath);
   m_timelineDirty = true;
-  stackLock.unlock();
-  NotifyGuiStateChanged();
+  return true;
 }
 
 std::string CApplicationStackHelper::GetStackDynPath() const
@@ -1008,4 +1019,52 @@ std::shared_ptr<CApplicationStackHelper::StackPartInformation> CApplicationStack
     it = m_stackMap.find(item.GetDynPath());
 
   return (it != m_stackMap.end() && it->second) ? it->second : nullptr;
+}
+
+void CApplicationStackHelper::UpdateDiscStack(const CPlaybackCloseContext* context,
+                                             CFileItem& item,
+                                             std::chrono::milliseconds length)
+{
+  std::unique_lock stackLock(m_critSection);
+  const auto authority = m_discMutationContext.lock();
+  if (!context || !authority || context != authority.get() ||
+      context->profile != m_closeProfileAuthority || !context->discLease ||
+      context->discLease != m_discCloseLease || context->discLease->retired ||
+      context->part != m_currentStackPosition)
+    return;
+
+  const auto part = GetStackPartInformation(item);
+  if (!part || part->stackItem != context->identity.stackItem ||
+      part->partNumber != context->part || part->partNumber < m_knownStackParts)
+    return;
+
+  const bool bluray = URIUtils::IsProtocol(item.GetDynPath(), "bluray");
+  if (bluray && (length < 0ms ||
+                 m_stackTotalTime.count() > std::numeric_limits<int64_t>::max() - length.count()))
+    return;
+
+  ++m_knownStackParts;
+  m_oldStackPath.clear();
+  if (bluray)
+  {
+    const auto time = m_stackTotalTime;
+    const auto end = time + length;
+    m_stackTotalTime = end;
+    part->startTime = time;
+    part->endTime = end;
+    part->stackItem->SetStartOffset(time.count());
+    part->stackItem->SetEndOffset(end.count());
+    m_timelineDirty = true;
+    item.SetStartOffset(time.count());
+    item.SetEndOffset(end.count());
+    item.SetStartPartNumber(context->part);
+    if (!item.GetProperty("update_stream_details").asBoolean(false) && item.HasVideoInfoTag())
+    {
+      if (auto* tag = part->stackItem->GetVideoInfoTag(); tag)
+        tag->m_streamDetails = item.GetVideoInfoTag()->m_streamDetails;
+    }
+    SetStackPartPathLocked(item);
+  }
+  stackLock.unlock();
+  NotifyGuiStateChanged();
 }
