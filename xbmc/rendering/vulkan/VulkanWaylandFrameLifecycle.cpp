@@ -369,16 +369,22 @@ bool VulkanWaylandFrameLifecycle::CanCancelExactUnsubmittedAcquire(
       if (!acquired.IsValid() || foundExactAcquire || record.index != acquired.index ||
           record.swapchainGeneration != acquired.swapchainGeneration ||
           record.imageGeneration != acquired.imageGeneration ||
-          acquired.swapchainGeneration != m_generation)
+          acquired.swapchainGeneration != m_generation ||
+          acquired.acquireSemaphore != record.acquireSemaphore ||
+          acquired.acquireFence != record.acquireFence ||
+          acquired.acquireFenceIndex != record.acquireFenceIndex)
         return false;
       foundExactAcquire = true;
       continue;
     }
 
-    // A previous present still owned by the presentation engine, a second acquire, or an
-    // uncertain queue-present result must be resolved by its normal release path.
+    // A different, known queued present has its own release authority. It may remain
+    // owned by the retained predecessor after this exact unsubmitted acquire is abandoned.
+    // Requiring that release here creates a cycle with physical successor activation.
+    // Submitted, uncertain or unqualified native ownership remains fail-closed.
     if (record.state != VulkanWaylandImageState::FREE &&
-        record.state != VulkanWaylandImageState::PRESENT_RELEASED)
+        record.state != VulkanWaylandImageState::PRESENT_RELEASED &&
+        !IsKnownQueuedPresentRelease(record, m_generation))
       return false;
   }
   return acquired.IsValid() == foundExactAcquire;

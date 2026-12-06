@@ -128,9 +128,10 @@ public:
   [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleases(
       VulkanWaylandSwapchain& swapchain) noexcept;
   [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
-  //! True only when any outstanding WSI ownership is the exact ACQUIRED image named by the
-  //! caller. Such an acquire may be abandoned before queue submission; submitted or uncertain
-  //! presents and any unrelated acquired image keep this false.
+  //! Qualify the exact unsubmitted acquire (or a request with no acquired image).
+  //! Independent, known queued presents retain their own release obligations and do not
+  //! prevent cancellation. Submitted or uncertain work and unrelated acquired images do.
+  //! This predicate does not release any image or qualify destructive retirement.
   [[nodiscard]] bool CanCancelExactUnsubmittedAcquire(
       const VulkanWaylandAcquiredImage& acquired) const noexcept;
   // Predicate over one immutable native record; reusable in fail-closed tests.

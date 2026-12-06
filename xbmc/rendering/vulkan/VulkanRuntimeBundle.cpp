@@ -1288,6 +1288,12 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   if (m_state != VulkanRuntimeState::QUIESCING)
     return false;
 
+  // The PQ mailbox is a single-consumer publication: anything taken by native presentation
+  // already has a separate lease. Retire its exact unpresented output before reconciling a
+  // pending fused transaction, even when an independent native acquire/release is outstanding.
+  if (m_native.pqOutput)
+    static_cast<void>(m_native.pqOutput->RetireUnpresentedCompletedOutputForQuiesce());
+
   ProgressNativeFrame(NativeFrameProgressMode::DRAIN);
 
   // Final shutdown can begin after RenderManager has revoked queued VIDEO_GUI work but before
@@ -1357,16 +1363,19 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   }
   if (m_native.wayland && m_native.wayland->Target().IsReady())
     static_cast<void>(m_native.wayland->ProgressPresentedReleasesForQuiesce());
-  if (m_state == VulkanRuntimeState::QUIESCING && m_native.pqOutput &&
-      m_native.pqPresentation && !m_native.pqPresentation->HasOutstandingOwnership())
+  // Reconciliation may have published another exact completed output during DRAIN.
+  // Its independent mailbox lease can retire without waiting for the presentation graph.
+  if (m_state == VulkanRuntimeState::QUIESCING && m_native.pqOutput)
   {
     const bool retired = m_native.pqOutput->RetireUnpresentedCompletedOutputForQuiesce();
     if (retired)
       KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
                                 "VULKAN-CANDIDATE-OUTPUT-QUIESCE owner={} runtimeGeneration={} "
                                 "retiredUnpresentedCompletedOutput=true publicationCurrent=false "
-                                "presentationOwnership=false",
-                                m_ownerInstanceIdentity.value, m_generation);
+                                "presentationOwnership={}",
+                                m_ownerInstanceIdentity.value, m_generation,
+                                m_native.pqPresentation &&
+                                    m_native.pqPresentation->HasOutstandingOwnership());
   }
   auto certificate = ObserveLocalQuiescenceCertificate();
   if (!certificate)
@@ -3359,15 +3368,16 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
          static_cast<uint64_t>(videoDiagnosticMode)});
     m_videoDiagnosticModeRecorded = true;
   }
-  // Shutdown consumes completion for an already-submitted PQ presentation-copy before GUI
-  // materialization/cleanup can return early. This progresses only accepted GPU work; it never
-  // admits a new acquire, copy or native presentation.
-  bool pqPresentationReconciledBeforeGui = false;
-  if (mode == NativeFrameProgressMode::DRAIN && m_native.pqPresentation &&
-      m_native.pqPresentation->HasSubmittedPresentationWork())
+  // Quiescence withdraws native issue authority. Drain a submitted copy or advance the
+  // exact cancellation before GUI work can return early. In particular, a refused or
+  // pending cancellation must never enter ordinary Reconcile(), which can resume an
+  // acquire and submit another native present.
+  if (mode == NativeFrameProgressMode::DRAIN && m_native.pqPresentation)
   {
-    static_cast<void>(m_native.pqPresentation->Reconcile());
-    pqPresentationReconciledBeforeGui = true;
+    if (m_native.pqPresentation->HasSubmittedPresentationWork())
+      static_cast<void>(m_native.pqPresentation->Reconcile());
+    else
+      static_cast<void>(m_native.pqPresentation->CancelPendingAcquire());
   }
   // Poll is lifetime reconciliation, not new GUI rendering. Keep draining any GUI work
   // admitted before the VIDEO_ONLY boundary so its completion/read leases cannot be stranded.
@@ -3796,7 +3806,7 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
         m_native.video->HasPendingSubmission(), m_native.video->ProducerTransactionMayBeActive());
   }
 
-  if (!pqPresentationReconciledBeforeGui && m_native.pqPresentation &&
+  if (mode != NativeFrameProgressMode::DRAIN && m_native.pqPresentation &&
       m_native.pqPresentation->IsPending())
     ReconcilePendingPqPresentation();
   // Reconcile PQ completion before checking whether a completed GUI_ONLY publication can yield
@@ -5035,13 +5045,10 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
         recordOwnerGate(3); // required PQ/WSI graph absent
       return result;
     }
-    // DRAIN reconciles submitted PQ copies in ProgressNativeFrameWork. Unsubmitted
-    // execution has been revoked; only its exact cancellation may advance here. A refused
-    // or release-blocked cancellation must never fall through to another native issue.
+    // DRAIN already reconciled submitted work or progressed exact acquire cancellation
+    // in ProgressNativeFrameWork. Never re-enter native issue on this route.
     if (mode == NativeFrameProgressMode::DRAIN)
     {
-      if (!m_native.pqPresentation->HasSubmittedPresentationWork())
-        static_cast<void>(m_native.pqPresentation->CancelPendingAcquire());
       recordOwnerGate(4);
       return result;
     }

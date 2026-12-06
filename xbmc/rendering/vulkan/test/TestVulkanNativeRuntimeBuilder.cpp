@@ -4406,6 +4406,131 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(bundle.PqPresentationGraph()->SubmittedOutput()->view.handle, outputHandle);
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, PqReplacementDrainsMailboxAndAcquireIndependentlyOfQueuedPresent)
+{
+  using GraphStatus = VulkanRuntimePqPresentationGraphStatus;
+  TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
+  KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
+  auto built = BuildGuiOnlyPqRuntime(state, system, nullptr, 2);
+  ASSERT_TRUE(built.Succeeded());
+  auto& bundle = *built.bundle;
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  auto& pq = *bundle.PqOutputGraph();
+  auto& present = *bundle.PqPresentationGraph();
+  auto& coordinator = *bundle.FrameCoordinator();
+  auto& target = bundle.WaylandTarget()->Target();
+  auto& lifecycle = *target.Lifecycle();
+  ASSERT_TRUE(target.Swapchain()->PresentFenceEnabled());
+  ASSERT_TRUE(target.Swapchain()->HostObservableAcquireEnabled());
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  state.autoComplete = false;
+  auto input = GuiOnlyFrameInput(bundle);
+  ASSERT_EQ(coordinator.Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  CompleteTimeline(state);
+  ASSERT_EQ(coordinator.Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(pq.Publication().HasCurrent());
+  ASSERT_EQ(present.PresentCompletedOutput(), GraphStatus::SUBMITTED);
+  ASSERT_EQ(state.presents, 1U);
+  CompleteTimeline(state);
+  ASSERT_EQ(present.Reconcile(), GraphStatus::COMPLETE);
+  ASSERT_FALSE(present.HasOutstandingOwnership());
+  ASSERT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
+  ASSERT_TRUE(lifecycle.HasOnlyKnownQueuedPresentReleases());
+
+  // A is still queued in the WSI. B owns a different, host-observable acquire.
+  ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff204060));
+  ASSERT_EQ(coordinator.Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  CompleteTimeline(state);
+  ASSERT_EQ(coordinator.Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(pq.Publication().Current());
+  const auto handleB = pq.Publication().Current()->view.handle;
+  state.acquireFenceStatus = VK_NOT_READY;
+  ASSERT_EQ(present.PresentCompletedOutput(), GraphStatus::WAITING_FOR_ACQUIRE);
+  ASSERT_TRUE(present.HasPendingAcquire());
+  ASSERT_TRUE(present.HasOutstandingOwnership());
+  ASSERT_FALSE(pq.Publication().HasCurrent());
+  ASSERT_EQ(state.acquisitions, 2U);
+  ASSERT_EQ(lifecycle.State(1), VulkanWaylandImageState::ACQUIRED);
+  const auto* record = lifecycle.Record(1);
+  ASSERT_NE(record, nullptr);
+  const VulkanWaylandAcquiredImage acquireB{
+      record->index, record->acquireSemaphore, record->swapchainGeneration,
+      record->imageGeneration, record->acquireFence, record->acquireFenceIndex};
+  ASSERT_TRUE(acquireB.IsValid());
+  auto stale = acquireB;
+  ++stale.imageGeneration;
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(stale));
+  stale = acquireB;
+  ++stale.acquireFenceIndex;
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(stale));
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire({}));
+  EXPECT_TRUE(lifecycle.CanCancelExactUnsubmittedAcquire(acquireB))
+      << "PQ_QUIESCE_INDEPENDENT_ACQUIRE";
+
+  // C never entered presentation. Keep it in the independent publication mailbox.
+  ASSERT_NO_FATAL_FAILURE(PublishChangedGuiContent(bundle, state, 0xff406020));
+  ASSERT_EQ(coordinator.Advance(input), VulkanRuntimeFrameCoordinatorStatus::PENDING);
+  CompleteTimeline(state);
+  ASSERT_EQ(coordinator.Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  ASSERT_TRUE(pq.Publication().Current());
+  const auto handleC = pq.Publication().Current()->view.handle;
+  ASSERT_NE(handleB, handleC);
+  const auto submissions = state.submissions.size();
+  const auto copies = state.copyImageCalls;
+  const auto releases = state.releasedSwapchainImages;
+  const KODI::VIDEO::PhysicalActivationRuntimeIdentity predecessor{
+      bundle.OwnerInstanceIdentity(), bundle.Generation()};
+  const KODI::VIDEO::PresentationTargetUseCorrelation correlation{
+      KODI::VIDEO::PresentationTargetGeneration{bundle.OutputPresentationTargetGeneration()},
+      bundle.OutputPresentationTargetIdentity()};
+  ASSERT_TRUE(TEST::VulkanRuntimeBundleTestAccess::BeginQuiesceForPhysicalReplacement(
+      bundle, predecessor, correlation));
+  EXPECT_FALSE(bundle.ProgressQuiesce());
+  ASSERT_FALSE(pq.Publication().HasCurrent()) << "PQ_QUIESCE_INDEPENDENT_MAILBOX";
+  EXPECT_EQ(pq.Targets().State(handleC.slot), VulkanOutputTargetState::FREE);
+  EXPECT_EQ(pq.Targets().State(handleB.slot), VulkanOutputTargetState::COMPLETE);
+  EXPECT_TRUE(present.HasOutstandingOwnership());
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
+  EXPECT_EQ(lifecycle.State(1), VulkanWaylandImageState::ACQUIRED);
+  EXPECT_EQ(state.releasedSwapchainImages, releases);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_EQ(state.copyImageCalls, copies);
+  EXPECT_EQ(state.acquisitions, 2U);
+
+  // B's exact acquire fence is ready. Cancel B, without waiting for A's unrelated present.
+  // This must not re-enter the normal presenter even though the acquire is now usable.
+  state.acquireFenceStatus = VK_SUCCESS;
+  ASSERT_TRUE(bundle.ProgressQuiesce());
+  EXPECT_TRUE(bundle.IsLocallyQuiescent());
+  ASSERT_TRUE(bundle.LocalQuiescenceCertificate());
+  EXPECT_TRUE(bundle.LocalQuiescenceCertificate()->deferredNativePresentRelease);
+  EXPECT_FALSE(present.HasOutstandingOwnership());
+  EXPECT_FALSE(pq.HasOutstandingOwnership());
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
+  EXPECT_EQ(lifecycle.State(1), VulkanWaylandImageState::FREE);
+  EXPECT_EQ(state.releasedSwapchainImages, releases + 1);
+  EXPECT_EQ(state.presents, 1U);
+  EXPECT_EQ(state.copyImageCalls, copies);
+  EXPECT_EQ(state.acquisitions, 2U);
+  EXPECT_EQ(state.submissions.size(), submissions);
+  // Local handoff and shared command quiescence do not certify native WSI retirement.
+  EXPECT_TRUE(bundle.HasOutstandingPresentationOwnership());
+  EXPECT_TRUE(bundle.ObserveOutstandingOwnership().presentation);
+  EXPECT_FALSE(bundle.LocalQuiescenceCertificate()->IsComplete());
+  EXPECT_TRUE(bundle.LocalQuiescenceCertificate()->IsCompleteForSuccessorHandoff());
+
+  // Only A's exact release fence retires the retained native presentation.
+  state.presentFenceStatus = VK_SUCCESS;
+  EXPECT_TRUE(bundle.ProgressQuiesce());
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_RELEASED);
+  EXPECT_FALSE(bundle.WaylandTarget()->HasOutstandingPresentationOwnership());
+  EXPECT_EQ(state.releasedSwapchainImages, releases + 1);
+  EXPECT_EQ(state.presents, 1U);
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
      RuntimeOwnerProgressesBobFieldPairFromOneSourceWithoutRenderUpdate)
 {

@@ -93,8 +93,9 @@ public:
   //! to the WSI. The executor is then an inert terminal record; its graph owner must drop it so a
   //! later publication can be presented. A failed image release keeps this false (fail-closed).
   [[nodiscard]] bool HasReleasedOwnership() const noexcept { return m_ownershipReleased; }
-  //! Safe only before queue submission and while the lifecycle contains no unrelated or
-  //! submitted WSI ownership. The owned output/permit remain alive until cancellation completes.
+  //! Safe only before queue submission and with exact lifecycle qualification. Independent
+  //! known queued presents retain their own release authority. The owned output/permit remain
+  //! alive until cancellation completes.
   [[nodiscard]] bool CanCancelBeforeNativeSubmission() const noexcept;
   //! Revoke an unsubmitted request; acquired WSI state remains owned until exact release.
   [[nodiscard]] VulkanWaylandPresentationStatus CancelAcquireRequest() noexcept;
