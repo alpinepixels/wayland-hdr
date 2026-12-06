@@ -374,6 +374,8 @@ class ConnectivityInfo : public CSysInfo
 public:
   explicit ConnectivityInfo(ConnectivityWork& work) : m_work(work) {}
 
+  using CSysInfo::InternetStateLabel;
+
   void Seed(CSysData::INTERNET_STATE state)
   {
     ConnectivityJob job(m_work);
@@ -488,4 +490,51 @@ TEST_F(TestSystemInfoConnectivity, RejectedSubmissionDoesNotStrandRefresh)
   m_work.release.Set();
   ASSERT_TRUE(WaitForCompletion());
   EXPECT_TRUE(m_info.HasInternet());
+}
+
+
+TEST_F(TestSystemInfoConnectivity, UnknownStatusHasDistinctLabel)
+{
+  EXPECT_EQ(ConnectivityInfo::InternetStateLabel(CSysData::UNKNOWN), 13205);
+  EXPECT_EQ(ConnectivityInfo::InternetStateLabel(CSysData::CONNECTED), 13296);
+  EXPECT_EQ(ConnectivityInfo::InternetStateLabel(CSysData::DISCONNECTED), 13297);
+}
+
+TEST_F(TestSystemInfoConnectivity, ColdStateRemainsUnknownUntilPositiveProbeCompletes)
+{
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::UNKNOWN);
+  ASSERT_TRUE(m_work.entered.Wait(std::chrono::seconds(5)));
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::UNKNOWN);
+  EXPECT_FALSE(m_info.HasInternet());
+  EXPECT_EQ(m_work.submitted.load(), 1u);
+  m_work.release.Set();
+  ASSERT_TRUE(WaitForCompletion());
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::CONNECTED);
+  EXPECT_TRUE(m_info.HasInternet());
+}
+
+TEST_F(TestSystemInfoConnectivity, ColdStateBecomesDisconnectedOnlyAfterNegativeProbe)
+{
+  m_work.result = CSysData::DISCONNECTED;
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::UNKNOWN);
+  ASSERT_TRUE(m_work.entered.Wait(std::chrono::seconds(5)));
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::UNKNOWN);
+  m_work.release.Set();
+  ASSERT_TRUE(WaitForCompletion());
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::DISCONNECTED);
+  EXPECT_FALSE(m_info.HasInternet());
+  EXPECT_EQ(m_work.submitted.load(), 1u);
+}
+
+TEST_F(TestSystemInfoConnectivity, FailedColdProbeDoesNotPublishDisconnected)
+{
+  m_work.result = CSysData::DISCONNECTED;
+  m_work.success = false;
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::UNKNOWN);
+  ASSERT_TRUE(m_work.entered.Wait(std::chrono::seconds(5)));
+  m_work.release.Set();
+  ASSERT_TRUE(WaitForCompletion());
+  EXPECT_EQ(m_info.GetInternetState(), CSysData::UNKNOWN);
+  EXPECT_FALSE(m_info.HasInternet());
+  EXPECT_EQ(m_work.submitted.load(), 1u);
 }
