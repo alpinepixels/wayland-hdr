@@ -53,10 +53,16 @@ CApplicationPlayerCallback::~CApplicationPlayerCallback()
 
 void CApplicationPlayerCallback::OnPlayBackEnded()
 {
-  CLog::LogF(LOGDEBUG, "call");
+  OnPlayBackEndedForRequest({});
+}
+
+void CApplicationPlayerCallback::OnPlayBackEndedForRequest(const PlaybackRequestIdentity& request)
+{
+  CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnPlayBackEnded(request): call");
   KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StopPlaybackSession();
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_ENDED, 0, 0);
+  msg.SetPlaybackRequestIdentity(request);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
@@ -91,7 +97,12 @@ bool ShouldUpdateStreamDetails(const CFileItem& file)
 
 void CApplicationPlayerCallback::OnPlayBackStarted(const CFileItem& file)
 {
-  CLog::LogF(LOGDEBUG, "call");
+  OnPlayBackStartedForRequest(file, {});
+}
+
+void CApplicationPlayerCallback::OnPlayBackStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request)
+{
+  CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnPlayBackStarted(request): call");
   static_cast<void>(KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StartPlaybackSession());
   std::shared_ptr<CFileItem> itemCurrentFile;
 
@@ -131,6 +142,7 @@ void CApplicationPlayerCallback::OnPlayBackStarted(const CFileItem& file)
   stackHelper->OnPlayBackStarted();
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_STARTED, 0, 0, 0, 0, itemCurrentFile);
+  msg.SetPlaybackRequestIdentity(request);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
@@ -474,20 +486,32 @@ void CApplicationPlayerCallback::OnPlayBackBuffering(bool buffering)
 
 void CApplicationPlayerCallback::OnPlayBackStopped()
 {
-  CLog::LogF(LOGDEBUG, "call");
+  OnPlayBackStoppedForRequest({});
+}
+
+void CApplicationPlayerCallback::OnPlayBackStoppedForRequest(const PlaybackRequestIdentity& request)
+{
+  CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnPlayBackStopped(request): call");
   KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StopPlaybackSession();
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_STOPPED, 0, 0);
+  msg.SetPlaybackRequestIdentity(request);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
 void CApplicationPlayerCallback::OnPlayBackError()
 {
+  OnPlayBackErrorForRequest({});
+}
+
+void CApplicationPlayerCallback::OnPlayBackErrorForRequest(const PlaybackRequestIdentity& request)
+{
   //@todo Playlists can be continued by calling OnPlaybackEnded instead
   // open error dialog
   CGUIMessage msg(GUI_MSG_PLAYBACK_ERROR, 0, 0);
+  msg.SetPlaybackRequestIdentity(request);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
-  OnPlayBackStopped();
+  OnPlayBackStoppedForRequest(request);
 }
 
 void CApplicationPlayerCallback::OnQueueNextItem()
@@ -534,19 +558,31 @@ void CApplicationPlayerCallback::OnPlayBackSpeedChanged(int iSpeed)
 
 void CApplicationPlayerCallback::OnAVChange()
 {
-  CLog::LogF(LOGDEBUG, "call");
+  OnAVChangeForRequest({});
+}
+
+void CApplicationPlayerCallback::OnAVChangeForRequest(const PlaybackRequestIdentity& request)
+{
+  CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnAVChange(request): call");
 
   CServiceBroker::GetGUI()->GetStereoscopicsManager().OnStreamChange();
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_AVCHANGE, 0, 0);
+  msg.SetPlaybackRequestIdentity(request);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 
 void CApplicationPlayerCallback::OnAVStarted(const CFileItem& file)
 {
-  CLog::LogF(LOGDEBUG, "call");
+  OnAVStartedForRequest(file, {});
+}
+
+void CApplicationPlayerCallback::OnAVStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request)
+{
+  CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnAVStarted(request): call");
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_AVSTARTED, 0, 0);
+  msg.SetPlaybackRequestIdentity(request);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);
 }
 

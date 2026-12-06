@@ -485,6 +485,11 @@ protected:
   // The initial owner-side start notification must precede worker preparation.
   void BeginInitialPlaybackPublication();
   void CompleteInitialPlaybackPublication(const CFileItem& file);
+  // The outbound queue may execute after another request has replaced m_playerOptions.
+  void QueuePlaybackStarted();
+  void QueuePlaybackReady();
+  void QueuePlaybackAVChange();
+  void QueuePlaybackTerminal(bool close, bool error);
   void ReconcileInputStreamExitState(CFileItem& file);
 
   void OnStartup() override;

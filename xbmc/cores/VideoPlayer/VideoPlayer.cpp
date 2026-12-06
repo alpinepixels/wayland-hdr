@@ -1482,7 +1482,8 @@ void CVideoPlayer::CompleteInitialPlaybackPublication(const CFileItem& file)
 {
   try
   {
-    m_callback.OnPlayBackStarted(file);
+    const auto request = m_playerOptions.requestIdentity;
+    m_callback.OnPlayBackStartedForRequest(file, request);
   }
   catch (...)
   {
@@ -1493,6 +1494,41 @@ void CVideoPlayer::CompleteInitialPlaybackPublication(const CFileItem& file)
     throw;
   }
   m_initialPlaybackPublished.Set();
+}
+
+void CVideoPlayer::QueuePlaybackStarted()
+{
+  IPlayerCallback* cb = &m_callback;
+  m_outboundEvents->Submit([cb, item = m_item, request = m_playerOptions.requestIdentity]()
+                           { cb->OnPlayBackStartedForRequest(item, request); });
+}
+
+void CVideoPlayer::QueuePlaybackReady()
+{
+  IPlayerCallback* cb = &m_callback;
+  m_outboundEvents->Submit([cb, item = m_item, request = m_playerOptions.requestIdentity]()
+                           { cb->OnAVStartedForRequest(item, request); });
+}
+
+void CVideoPlayer::QueuePlaybackAVChange()
+{
+  IPlayerCallback* cb = &m_callback;
+  m_outboundEvents->Submit([cb, request = m_playerOptions.requestIdentity]()
+                           { cb->OnAVChangeForRequest(request); });
+}
+
+void CVideoPlayer::QueuePlaybackTerminal(bool close, bool error)
+{
+  IPlayerCallback* cb = &m_callback;
+  m_outboundEvents->Submit([cb, close, error, request = m_playerOptions.requestIdentity]()
+                           {
+                             if (close)
+                               cb->OnPlayBackStoppedForRequest(request);
+                             else if (error)
+                               cb->OnPlayBackErrorForRequest(request);
+                             else
+                               cb->OnPlayBackEndedForRequest(request);
+                           });
 }
 
 void CVideoPlayer::OnStartup()
@@ -3123,9 +3159,7 @@ void CVideoPlayer::HandlePlaySpeed()
           CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
         }
 
-        IPlayerCallback* cb = &m_callback;
-        CFileItem fileItem = m_item;
-        m_outboundEvents->Submit([=]() { cb->OnAVStarted(fileItem); });
+        QueuePlaybackReady();
         m_State.streamsReady = true;
       }
     }
@@ -3783,18 +3817,7 @@ void CVideoPlayer::OnExit()
       port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
 
-  bool error = m_error;
-  bool close = m_bCloseRequest;
-  m_outboundEvents->Submit(
-      [=]()
-      {
-        if (close)
-          cb->OnPlayBackStopped();
-        else if (error)
-          cb->OnPlayBackError();
-        else
-          cb->OnPlayBackEnded();
-      });
+  QueuePlaybackTerminal(m_bCloseRequest, m_error);
 
   PublishDisplayAdaptationEvidence(nullptr, false, true);
 }
@@ -3839,7 +3862,7 @@ void CVideoPlayer::HandleMessages()
 
       // The job can run after another replacement has changed m_item. Publish the
       // item belonging to this notification, not the player's later mutable state.
-      m_outboundEvents->Submit([cb, item = m_item]() { cb->OnPlayBackStarted(item); });
+      QueuePlaybackStarted();
 
       FlushBuffers(DVD_NOPTS_VALUE, true, true);
       m_renderManager.Flush(false, {RenderFlushReason::RECONFIGURE});
@@ -4502,8 +4525,7 @@ void CVideoPlayer::HandleMessages()
         PublishDisplayAdaptationEvidence(&m_CurrentVideo.hint, false, false, true,
                                          decodedSourceScan, executionScan,
                                          presentation.configuredPresentationCadence);
-      IPlayerCallback* cb = &m_callback;
-      m_outboundEvents->Submit([=]() { cb->OnAVChange(); });
+      QueuePlaybackAVChange();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_ABORT))
     {

@@ -19,6 +19,7 @@
 // forwards
 class CGUIListItem;
 class CFileItemList;
+struct CPlaybackRequestIdentity;
 
 /*!
  \ingroup winmsg
@@ -61,6 +62,16 @@ public:
   size_t GetNumStringParams() const;
   void SetItem(std::shared_ptr<CGUIListItem> item);
 
+  // Optional originating playback identity; ordinary GUI messages remain unqualified.
+  void SetPlaybackRequestIdentity(const std::shared_ptr<const CPlaybackRequestIdentity>& request)
+  {
+    m_playbackRequestIdentity = request;
+  }
+  const std::shared_ptr<const CPlaybackRequestIdentity>& GetPlaybackRequestIdentity() const
+  {
+    return m_playbackRequestIdentity;
+  }
+
 private:
   std::string m_strLabel;
   std::vector<std::string> m_params;
@@ -71,6 +82,7 @@ private:
   int64_t m_param1;
   int64_t m_param2;
   std::shared_ptr<CGUIListItem> m_item;
+  std::shared_ptr<const CPlaybackRequestIdentity> m_playbackRequestIdentity;
 
   static std::string empty_string;
 };

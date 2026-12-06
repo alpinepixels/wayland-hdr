@@ -6041,6 +6041,7 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   }
   CPlayerOptions options{appPlay.GetPlayerOptions()};
   options.closeContext = stackHelper->CapturePlaybackCloseContext(resolvedItem);
+  options.requestIdentity = std::make_shared<const CPlaybackRequestIdentity>();
 
   // Reset VideoStartWindowed as it's a temp setting
   CMediaSettings::GetInstance().SetMediaStartWindowed(false);

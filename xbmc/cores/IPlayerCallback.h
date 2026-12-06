@@ -18,6 +18,11 @@ class CFileItem;
 class CBookmark;
 struct CPlaybackCloseContext;
 
+// Identity of one admitted-to-preparation playback attempt, not a media path or a core.
+// Copies retain identity across queueing; a fresh request receives a distinct allocation.
+struct CPlaybackRequestIdentity final {};
+using PlaybackRequestIdentity = std::shared_ptr<const CPlaybackRequestIdentity>;
+
 class IPlayerCallback
 {
 public:
@@ -42,6 +47,33 @@ public:
   virtual void OnPlayBackSpeedChanged(int iSpeed) {}
   virtual void OnAVChange() {}
   virtual void OnAVStarted(const CFileItem& file) {}
+  // Request-aware lifecycle notifications. Legacy cores and callback recipients retain
+  // their existing contract until they are migrated. Identity is captured at production,
+  // not inferred by the recipient from the current item or player.
+  virtual void OnPlayBackStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request)
+  {
+    OnPlayBackStarted(file);
+  }
+  virtual void OnAVStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request)
+  {
+    OnAVStarted(file);
+  }
+  virtual void OnPlayBackEndedForRequest(const PlaybackRequestIdentity& request)
+  {
+    OnPlayBackEnded();
+  }
+  virtual void OnPlayBackStoppedForRequest(const PlaybackRequestIdentity& request)
+  {
+    OnPlayBackStopped();
+  }
+  virtual void OnPlayBackErrorForRequest(const PlaybackRequestIdentity& request)
+  {
+    OnPlayBackError();
+  }
+  virtual void OnAVChangeForRequest(const PlaybackRequestIdentity& request)
+  {
+    OnAVChange();
+  }
   virtual void RequestVideoSettings(const CFileItem& fileItem) {}
   virtual void StoreVideoSettings(const CFileItem& fileItem, const CVideoSettings& vs) {}
   //! Thread-safe value notification. The application owner performs all policy and native work.

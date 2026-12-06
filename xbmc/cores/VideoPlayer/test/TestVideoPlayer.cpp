@@ -7,6 +7,9 @@
  */
 
 #include "FileItem.h"
+#include "GUIUserMessages.h"
+#include "guilib/GUIMessage.h"
+#include "jobs/JobQueue.h"
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
@@ -132,6 +135,19 @@ public:
   void BeginInitialStart() { BeginInitialPlaybackPublication(); }
   void CompleteInitialStart(const CFileItem& file) { CompleteInitialPlaybackPublication(file); }
   bool InitialStartPublished() { return m_initialPlaybackPublished.Signaled(); }
+  void SetRequestIdentity(const PlaybackRequestIdentity& request)
+  {
+    m_playerOptions.requestIdentity = request;
+  }
+  void BlockOutbound(CEvent& release)
+  {
+    m_outboundEvents->Submit([&release]() { release.Wait(); });
+  }
+  void PublishQueuedStart() { QueuePlaybackStarted(); }
+  void PublishQueuedReady() { QueuePlaybackReady(); }
+  void PublishQueuedAVChange() { QueuePlaybackAVChange(); }
+  void PublishQueuedTerminal(bool close, bool error) { QueuePlaybackTerminal(close, error); }
+  bool DrainOutbound() { return m_outboundEvents->WaitForCompletion(5s); }
   bool StartupAborted() const { return m_bAbortRequest && m_error; }
   void SetExitTimes(double time, double total)
   {
@@ -255,6 +271,147 @@ TEST_F(TestVideoPlayer, ReplacementAdmissionRetainsOriginatingCloseContext)
   EXPECT_EQ(std::static_pointer_cast<CDVDMsgOpenFile>(message)->GetOptions().closeContext,
             bIdentity);
   player.EndReplacementQueue();
+}
+
+namespace
+{
+class CRequestRecordingCallback : public CTestPlayerCallback
+{
+public:
+  struct Observation
+  {
+    std::string event;
+    PlaybackRequestIdentity request;
+    std::string path;
+  };
+  std::vector<Observation> observations;
+
+  void OnPlayBackStartedForRequest(const CFileItem& file,
+                                   const PlaybackRequestIdentity& request) override
+  {
+    observations.push_back({"started", request, file.GetPath()});
+  }
+  void OnAVStartedForRequest(const CFileItem& file,
+                             const PlaybackRequestIdentity& request) override
+  {
+    observations.push_back({"ready", request, file.GetPath()});
+  }
+  void OnAVChangeForRequest(const PlaybackRequestIdentity& request) override
+  {
+    observations.push_back({"changed", request, {}});
+  }
+  void OnPlayBackStoppedForRequest(const PlaybackRequestIdentity& request) override
+  {
+    observations.push_back({"stopped", request, {}});
+  }
+  void OnPlayBackErrorForRequest(const PlaybackRequestIdentity& request) override
+  {
+    observations.push_back({"error", request, {}});
+  }
+  void OnPlayBackEndedForRequest(const PlaybackRequestIdentity& request) override
+  {
+    observations.push_back({"ended", request, {}});
+  }
+};
+} // namespace
+
+TEST_F(TestVideoPlayer, PlaybackRequestIdentitySurvivesSamePathReplacementQueue)
+{
+  CTestPlayerCallback callback;
+  CTestVideoPlayer player(callback);
+  const CFileItem file("/video/same-path.mkv", false);
+  CPlayerOptions a, b;
+  a.requestIdentity = std::make_shared<const CPlaybackRequestIdentity>();
+  b.requestIdentity = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto first = a.requestIdentity;
+  const auto second = b.requestIdentity;
+  ASSERT_NE(first, second);
+  player.InitReplacementQueue();
+  ASSERT_EQ(MSGQ_OK, player.QueueReplacement(file, a));
+  ASSERT_EQ(MSGQ_OK, player.QueueReplacement(file, b));
+  a = {};
+  b = {};
+  std::shared_ptr<CDVDMsg> message;
+  ASSERT_EQ(MSGQ_OK, player.TakeReplacement(message));
+  EXPECT_EQ(first, std::static_pointer_cast<CDVDMsgOpenFile>(message)->GetOptions().requestIdentity);
+  ASSERT_EQ(MSGQ_OK, player.TakeReplacement(message));
+  EXPECT_EQ(second, std::static_pointer_cast<CDVDMsgOpenFile>(message)->GetOptions().requestIdentity);
+  player.EndReplacementQueue();
+}
+
+TEST_F(TestVideoPlayer, InitialStartNotificationCarriesExactRequestIdentity)
+{
+  CRequestRecordingCallback callback;
+  CTestVideoPlayer player(callback);
+  const CFileItem file("/video/initial.mkv", false);
+  const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+  player.SetRequestIdentity(request);
+  player.BeginInitialStart();
+  player.CompleteInitialStart(file);
+  ASSERT_EQ(1u, callback.observations.size());
+  EXPECT_EQ("started", callback.observations[0].event);
+  EXPECT_EQ(request, callback.observations[0].request);
+  EXPECT_EQ(file.GetPath(), callback.observations[0].path);
+  EXPECT_TRUE(player.InitialStartPublished());
+  player.EndReplacementQueue();
+}
+
+TEST_F(TestVideoPlayer, DeferredLifecycleNotificationsRetainProducerAcrossReplacement)
+{
+  CEvent release{true, false};
+  CRequestRecordingCallback callback;
+  CTestVideoPlayer player(callback);
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  player.SetItem(CFileItem("/video/a.mkv", false));
+  player.SetRequestIdentity(a);
+  player.BlockOutbound(release);
+  player.PublishQueuedStart();
+  player.PublishQueuedReady();
+  player.PublishQueuedAVChange();
+  player.PublishQueuedTerminal(false, true);
+  player.SetItem(CFileItem("/video/b.mkv", false));
+  player.SetRequestIdentity(b);
+  player.PublishQueuedStart();
+  player.PublishQueuedReady();
+  player.PublishQueuedTerminal(true, false);
+  player.PublishQueuedTerminal(false, false);
+  release.Set();
+  ASSERT_TRUE(player.DrainOutbound());
+  ASSERT_EQ(8u, callback.observations.size());
+  const std::vector<std::string> expected{"started", "ready", "changed", "error",
+                                          "started", "ready", "stopped", "ended"};
+  for (size_t i = 0; i < expected.size(); ++i)
+  {
+    EXPECT_EQ(expected[i], callback.observations[i].event) << i;
+    EXPECT_EQ(i < 4 ? a : b, callback.observations[i].request) << i;
+  }
+  EXPECT_EQ("/video/a.mkv", callback.observations[0].path);
+  EXPECT_EQ("/video/a.mkv", callback.observations[1].path);
+  EXPECT_EQ("/video/b.mkv", callback.observations[4].path);
+  EXPECT_EQ("/video/b.mkv", callback.observations[5].path);
+}
+
+TEST_F(TestVideoPlayer, PlaybackRequestIdentitySurvivesGuiMessageCopies)
+{
+  auto request = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto other = std::make_shared<const CPlaybackRequestIdentity>();
+  const std::weak_ptr<const CPlaybackRequestIdentity> lifetime{request};
+  auto item = std::make_shared<CFileItem>("/video/a.mkv", false);
+  CGUIMessage original(GUI_MSG_PLAYBACK_STARTED, 0, 0, 0, 0, item);
+  original.SetPlaybackRequestIdentity(request);
+  CGUIMessage copy(original);
+  CGUIMessage assigned(GUI_MSG_PLAYBACK_ENDED, 0, 0);
+  assigned = original;
+  original.SetPlaybackRequestIdentity(other);
+  request.reset();
+  ASSERT_FALSE(lifetime.expired());
+  EXPECT_EQ(lifetime.lock(), copy.GetPlaybackRequestIdentity());
+  EXPECT_EQ(lifetime.lock(), assigned.GetPlaybackRequestIdentity());
+  EXPECT_EQ(item, copy.GetItem());
+  EXPECT_EQ(other, original.GetPlaybackRequestIdentity());
+  const CGUIMessage unrelated(GUI_MSG_PLAYBACK_ENDED, 0, 0);
+  EXPECT_FALSE(unrelated.GetPlaybackRequestIdentity());
 }
 
 TEST_F(TestVideoPlayer, InitialStartPublicationQualifiesQueueBeforeReleasingWorker)
