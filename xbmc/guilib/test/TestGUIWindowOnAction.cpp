@@ -13106,6 +13106,11 @@ TEST(TestGUIProcessingObservation, IndexedContainerGeometryPublishesEffectiveCha
   condition(CONTAINER_HAS_PREVIOUS, 0, false, true);
   condition(CONTAINER_SCROLLING, 0, false, true);
   label(CONTAINER_NUM_ITEMS, "50", false);
+  // A mutable first-row parent predicate changes NumItems without changing
+  // membership. Keep the nonempty route conservative in both states.
+  items.Get(0)->SetLabel("..");
+  label(CONTAINER_NUM_ITEMS, "49", false);
+  label(CONTAINER_NUM_ALL_ITEMS, "50", true);
 
   // Recalculate with the same selection but a different column count.
   panel->SetWidth(40);
@@ -13152,6 +13157,7 @@ TEST(TestGUIProcessingObservation, IndexedContainerGeometryPublishesEffectiveCha
       new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
   window->AddControl(list);
   label(CONTAINER_NUM_ALL_ITEMS, "0", true);
+  label(CONTAINER_NUM_ITEMS, "0", true);
   label(CONTAINER_NUM_PAGES, "0", true);
   ASSERT_TRUE(window->RemoveControl(list));
   delete list;

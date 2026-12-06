@@ -77,6 +77,8 @@ public:
 
   bool GetCondition(int condition, int data) const override;
   std::optional<bool> TryIsUpdating() const;
+  std::optional<bool> TryObserveUpdating() const;
+  bool HasPublishedItemCount() const { return m_items.empty(); }
   bool HasQuiescentScrollingInformation() const;
   bool OwnsConstantXmlProperty(const CGUIListItem& item, const std::string& name) const;
   std::string GetLabel(int info) const override;

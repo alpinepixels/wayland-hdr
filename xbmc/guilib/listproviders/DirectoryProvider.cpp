@@ -446,7 +446,7 @@ CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other)
 
 CDirectoryProvider::~CDirectoryProvider()
 {
-  Reset();
+  ResetInternal(false);
   // Reset revoked every timer. Drain callbacks outside the provider section
   // before the provider and its shared state can be destroyed.
   for (auto& timer : m_retiringRefreshTimers)
@@ -568,6 +568,7 @@ bool CDirectoryProvider::Update(bool forceRefresh)
   bool fireJob = false;
 
   std::unique_lock lock(*m_section);
+  const bool wasUpdating = HasPendingUpdateLocked();
   m_itemPropertiesChanged = false;
   const auto url = m_url.GetLabel(GetParentId(), false);
   const bool urlChanged = url != m_currentUrl;
@@ -671,6 +672,13 @@ bool CDirectoryProvider::Update(bool forceRefresh)
       m_observedMetadataRevisions[index++] = revision;
     }
   }
+  // Owner-side admission/adoption can change the updating predicate even
+  // when no rows were replaced. Publish that transition for earlier reads.
+  if (wasUpdating != HasPendingUpdateLocked())
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
   return changed;
 }
 
@@ -693,8 +701,14 @@ void CDirectoryProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items
 
 void CDirectoryProvider::Reset()
 {
+  ResetInternal(true);
+}
+
+void CDirectoryProvider::ResetInternal(bool publish)
+{
   {
     std::unique_lock lock(*m_section);
+    const bool wasUpdating = HasPendingUpdateLocked();
     const auto jobID = m_jobID;
     const auto registration = m_jobCallback;
     RevokeJobCallback();
@@ -723,6 +737,11 @@ void CDirectoryProvider::Reset()
     m_currentLimit = 0;
     m_currentBrowse = BrowseMode::AUTO;
     m_updateState = UpdateState::OK;
+    if (publish && wasUpdating)
+    {
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+    }
   }
 
   {
@@ -1000,6 +1019,32 @@ std::optional<bool> CDirectoryProvider::TryIsUpdating() const
   if (!subscriptionLock.owns_lock())
     return std::nullopt;
   return m_subscriber && !m_subscriber->IsReadyToUse();
+}
+
+std::optional<bool> CDirectoryProvider::TryObserveUpdating() const
+{
+  if (typeid(*this) != typeid(CDirectoryProvider))
+    return std::nullopt;
+
+  // Return the value and its authority from the same protected observation.
+  // Never wait for the subscription lock while holding the request lock:
+  // subscription retirement can drain a callback that needs m_section.
+  std::unique_lock lock(*m_section, std::try_to_lock);
+  if (!lock.owns_lock())
+    return std::nullopt;
+  std::unique_lock subscriptionLock(m_subscriptionSection, std::try_to_lock);
+  if (!subscriptionLock.owns_lock())
+    return std::nullopt;
+
+  // PVR readiness changes independently of directory invalidation. A pending
+  // request does not confer authority over the later readiness transition.
+  if (URIUtils::IsProtocol(m_currentUrl, "pvr") ||
+      (m_subscriber && typeid(*m_subscriber) != typeid(CSubscriber) &&
+       typeid(*m_subscriber) != typeid(CAddonsSubscriber) &&
+       typeid(*m_subscriber) != typeid(CFavouritesSubscriber)))
+    return std::nullopt;
+
+  return HasPendingUpdateLocked();
 }
 
 bool CDirectoryProvider::UpdateLimit()

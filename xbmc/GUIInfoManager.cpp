@@ -12331,6 +12331,19 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
       info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
     return GetMultiInfoValue(info.GetData2()) == INTEGER_VALUEOF;
 
+  // The integer operator owns only the comparison. The native count label
+  // and the unanswered integer probe must independently establish authority.
+  if ((id == INTEGER_IS_EQUAL || id == INTEGER_GREATER_THAN ||
+       id == INTEGER_GREATER_OR_EQUAL || id == INTEGER_LESS_THAN || id == INTEGER_LESS_OR_EQUAL) &&
+      info.GetData1() >= MULTI_INFO_START && info.GetData1() <= MULTI_INFO_END &&
+      info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
+  {
+    const auto& operand = GetMultiInfo(info.GetData1());
+    if (operand.GetInfo() == CONTAINER_NUM_ITEMS && operand.GetData1() &&
+        GetMultiInfoValue(info.GetData2()) == INTEGER_VALUEOF)
+      return true;
+  }
+
   // Literal window-property and skin-string comparisons may enter dependency
   // observation. The actual label provider must still qualify the read.
   // Dynamic operands retain their conservative dependency contract.
@@ -12357,6 +12370,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
            info.GetInfo() == SKIN_BOOL || info.GetInfo() == SKIN_STRING ||
            info.GetInfo() == SKIN_STRING_IS_EQUAL ||
            info.GetInfo() == CONTAINER_CONTENT ||
+           (info.GetInfo() == CONTAINER_ISUPDATING && info.GetData1()) ||
            info.GetInfo() == SYSTEM_HAS_RESOURCE_STATISTIC ||
            info.GetInfo() == SYSTEM_HAS_ALARM ||
            info.GetInfo() == CONTROL_IS_VISIBLE || info.GetInfo() == CONTROL_IS_ENABLED ||

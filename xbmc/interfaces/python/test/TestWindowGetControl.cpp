@@ -1576,6 +1576,11 @@ public:
     // Build the fixture without starting a directory job or subscribing to services.
     container.m_listProvider = std::move(provider);
   }
+  static void SeedPvrRoute(CDirectoryProvider& provider)
+  {
+    std::unique_lock lock(*provider.m_section);
+    provider.m_currentUrl = "pvr://channels/";
+  }
   static CCriticalSection& Section(CDirectoryProvider& provider, bool subscription)
   {
     return subscription ? provider.m_subscriptionSection : *provider.m_section;
@@ -1675,6 +1680,111 @@ public:
     return registration;
   }
 };
+
+TEST_F(TestWindowGetControl, IndexedDirectoryConsumersRequirePublishedObservation)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  ScopedPropertyWakePort port;
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 64;
+  constexpr int controlId = 55;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, controlId, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, id);
+  auto* directory = provider.get();
+  CContainerUpdatingTestAccess::Install(*control, std::move(provider));
+  dialog->AddControl(control);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    int id;
+    ~Cleanup() { manager.RemoveDialog(id); manager.Remove(id); }
+  } cleanup{manager, id};
+
+  auto updating = info.Register("Container(55).IsUpdating", 0);
+  auto count = info.Register("Integer.IsGreater(Container(55).NumItems,0)", 0);
+  ASSERT_TRUE(updating);
+  ASSERT_TRUE(count);
+  auto check = [&](const INFO::InfoPtr& expression, bool value, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(0), value);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto generation = [&]()
+  { return port.current->WorkAvailable().ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation; };
+  check(updating, false, true);
+  check(count, false, true);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    std::string value;
+    ASSERT_TRUE(info.GetInfoProviders().GetLabel(value, nullptr, 0,
+        CGUIInfo(CONTAINER_NUM_ITEMS, controlId), nullptr));
+    EXPECT_EQ(value, "0");
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+
+  const auto beforeInvalidation = generation();
+  ASSERT_TRUE(directory->OnEventPublished());
+  EXPECT_GT(generation(), beforeInvalidation);
+  check(updating, true, true);
+  const auto beforeUpdate = generation();
+  // Empty URL consumes invalidation without a job or row replacement.
+  EXPECT_FALSE(directory->Update(false));
+  EXPECT_GT(generation(), beforeUpdate);
+  check(updating, false, true);
+
+  constexpr unsigned int jobId = 0xfffffff7u;
+  auto retired = CContainerUpdatingTestAccess::AdmitRequest(*directory, jobId);
+  directory->Reset();
+  auto current = CContainerUpdatingTestAccess::AdmitRequest(*directory, jobId);
+  check(updating, true, true);
+  const auto beforeCompletion = generation();
+  retired->OnJobComplete(jobId, false, nullptr);
+  EXPECT_EQ(generation(), beforeCompletion);
+  check(updating, true, true);
+  std::thread worker([current]() { current->OnJobComplete(jobId, false, nullptr); });
+  worker.join();
+  EXPECT_GT(generation(), beforeCompletion);
+  check(updating, false, true);
+
+  // A contended observation must decline without waiting or claiming authority.
+  std::promise<void> ready, release;
+  auto released = release.get_future();
+  std::thread holder([&]()
+  {
+    std::unique_lock lock(CContainerUpdatingTestAccess::Section(*directory, true));
+    ready.set_value();
+    released.wait();
+  });
+  ready.get_future().wait();
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(info.GetInfoProviders().GetGUIControlsInfoProvider()
+        .TryObserveIndexedContainerUpdating(0, CGUIInfo(CONTAINER_ISUPDATING, controlId)).has_value());
+  }
+  release.set_value();
+  holder.join();
+
+  CContainerUpdatingTestAccess::SeedPvrRoute(*directory);
+  check(updating, false, false);
+  directory->Reset();
+  auto* duplicate = new CGUIListContainer(id, controlId, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  dialog->AddControl(duplicate);
+  check(updating, false, false);
+  check(count, false, false);
+  ASSERT_TRUE(dialog->RemoveControl(duplicate));
+  delete duplicate;
+  check(updating, false, true);
+  check(count, false, true);
+}
 
 TEST_F(TestWindowGetControl, DirectoryCompletionRequiresCurrentRegistrationAndJobId)
 {
@@ -1785,6 +1895,9 @@ TEST_F(TestWindowGetControl, DirectoryPendingRefreshRetainsDeadlineAfterTimerRej
   }
 
   provider.Reset();
+  const auto afterReset = port.current->WorkAvailable()
+                              .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation;
+  EXPECT_EQ(afterReset, before + 1);
   CContainerUpdatingTestAccess::DeliverTimeout(provider);
   EXPECT_FALSE(provider.IsUpdating());
   {
@@ -1793,7 +1906,7 @@ TEST_F(TestWindowGetControl, DirectoryPendingRefreshRetainsDeadlineAfterTimerRej
     EXPECT_FALSE(scope.GetObservation().earliestDeadline.has_value());
   }
   EXPECT_EQ(port.current->WorkAvailable()
-                .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation, before);
+                .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation, afterReset);
 }
 
 TEST_F(TestWindowGetControl, DirectoryHiddenRefreshReplacesRunningTimerAuthority)

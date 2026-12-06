@@ -17,6 +17,7 @@
 #include "ServiceBroker.h"
 #include "guilib/GUIListItem.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "guilib/listproviders/DirectoryProvider.h"
 #include "guilib/listproviders/IListProvider.h"
 #include "guilib/listproviders/StaticProvider.h"
 #include "input/actions/Action.h"
@@ -1570,10 +1571,13 @@ void CGUIBaseContainer::BindStaticMetadataWake()
 
 void CGUIBaseContainer::LoadListProvider(TiXmlElement *content, int defaultItem, bool defaultAlways)
 {
+  const bool hadProvider = static_cast<bool>(m_listProvider);
   m_listProvider = IListProvider::Create(content, GetParentID());
   BindStaticMetadataWake();
   if (m_listProvider)
     m_listProvider->SetDefaultItem(defaultItem, defaultAlways);
+  if (hadProvider || m_listProvider)
+    NotifyControlInformationChanged();
 }
 
 void CGUIBaseContainer::SetListProvider(std::unique_ptr<IListProvider> provider)
@@ -1581,9 +1585,12 @@ void CGUIBaseContainer::SetListProvider(std::unique_ptr<IListProvider> provider)
   if (provider && m_listProvider)
     provider->OnReplace(*m_listProvider);
 
+  const bool routeChanged = m_listProvider || provider;
   m_listProvider = std::move(provider);
   BindStaticMetadataWake();
   UpdateListProvider(true);
+  if (routeChanged)
+    NotifyControlInformationChanged();
 }
 
 void CGUIBaseContainer::SetRenderOffset(const CPoint &offset)
@@ -1768,6 +1775,15 @@ bool CGUIBaseContainer::GetCondition(int condition, int data) const
 std::optional<bool> CGUIBaseContainer::TryIsUpdating() const
 {
   return m_listProvider ? m_listProvider->TryIsUpdating() : std::optional<bool>{false};
+}
+
+std::optional<bool> CGUIBaseContainer::TryObserveUpdating() const
+{
+  if (!m_listProvider || typeid(*m_listProvider) == typeid(CStaticListProvider))
+    return false;
+  if (typeid(*m_listProvider) == typeid(CDirectoryProvider))
+    return static_cast<const CDirectoryProvider*>(m_listProvider.get())->TryObserveUpdating();
+  return std::nullopt;
 }
 
 bool CGUIBaseContainer::OwnsConstantXmlProperty(const CGUIListItem& item,

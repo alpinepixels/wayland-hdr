@@ -91,6 +91,25 @@ std::optional<bool> CGUIControlsGUIInfo::TryGetContainerUpdating(int contextWind
   return static_cast<const CGUIBaseContainer*>(control)->TryIsUpdating();
 }
 
+std::optional<bool> CGUIControlsGUIInfo::TryObserveIndexedContainerUpdating(
+    int contextWindow, const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || !info.GetData1() ||
+      info.GetInfo() != CONTAINER_ISUPDATING)
+    return std::nullopt;
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  const auto* control = window ? window->GetControl(info.GetData1()) : nullptr;
+  if (!control || !window->HasUniqueIndexedControl(*control) ||
+      ResolveContainerConditionControl(contextWindow, info) != control)
+    return std::nullopt;
+  const auto& type = typeid(*control);
+  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer) &&
+      type != typeid(CGUIWrappingListContainer) && type != typeid(CGUIPanelContainer))
+    return std::nullopt;
+  return static_cast<const CGUIBaseContainer*>(control)->TryObserveUpdating();
+}
+
 void CGUIControlsGUIInfo::SetContainerMoving(int id, bool next, bool scrolling)
 {
   // magnitude 2 indicates a scroll, sign indicates direction
@@ -181,7 +200,7 @@ bool CGUIControlsGUIInfo::CanObserveIndexedContainerGeometry(int contextWindow,
   const auto id = info.GetInfo();
   if (!GUIProcessingObservationScope::IsInformationCandidate() || !info.GetData1() ||
       (id != CONTAINER_NUM_PAGES && id != CONTAINER_CURRENT_PAGE &&
-       id != CONTAINER_NUM_ALL_ITEMS && id != CONTAINER_HAS_NEXT &&
+       id != CONTAINER_NUM_ALL_ITEMS && id != CONTAINER_NUM_ITEMS && id != CONTAINER_HAS_NEXT &&
        id != CONTAINER_HAS_PREVIOUS && id != CONTAINER_ROW && id != CONTAINER_COLUMN))
     return false;
 
@@ -207,6 +226,10 @@ bool CGUIControlsGUIInfo::CanObserveIndexedContainerGeometry(int contextWindow,
     case CONTAINER_CURRENT_PAGE:
     case CONTAINER_NUM_ALL_ITEMS:
       return label;
+    case CONTAINER_NUM_ITEMS:
+      // An empty list has no independently mutable parent-folder predicate.
+      // Nonempty rows remain conservative until that predicate has authority.
+      return label && static_cast<const CGUIBaseContainer*>(control)->HasPublishedItemCount();
     case CONTAINER_HAS_NEXT:
     case CONTAINER_HAS_PREVIOUS:
       return !label;
@@ -284,7 +307,8 @@ bool CGUIControlsGUIInfo::CanObserveImplicitMediaView(int contextWindow,
                                                       const CGUIInfo& info,
                                                       bool label) const
 {
-  if (!GUIProcessingObservationScope::IsInformationCandidate() || info.GetData1())
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || info.GetData1() ||
+      info.GetInfo() == CONTAINER_NUM_ITEMS)
     return false;
 
   const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();

@@ -43,6 +43,8 @@ public:
   // Caller owns the graphics and FrameMove guards. Unanswered or unqualified
   // routes must run the ordinary provider chain.
   std::optional<bool> TryGetContainerUpdating(int contextWindow, const CGUIInfo& info) const;
+  std::optional<bool> TryObserveIndexedContainerUpdating(int contextWindow,
+                                                         const CGUIInfo& info) const;
 
   void SetNextWindow(int windowID) { m_nextWindowID = windowID; }
   void SetPreviousWindow(int windowID) { m_prevWindowID = windowID; }

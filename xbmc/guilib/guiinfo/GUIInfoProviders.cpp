@@ -285,8 +285,12 @@ bool CGUIInfoProviders::GetInt(int& value,
   const auto id = info.GetInfo();
   const bool absentPvrInteger = !HasPvrProvider() &&
       (id == PVR_EPG_EVENT_PROGRESS || id == PVR_TIMESHIFT_SEEKBAR);
+  // NumItems is a label in the native controls provider. Preserve the
+  // unanswered integer result; an authoritative label fallback is sufficient.
+  const bool publishedCount = id == CONTAINER_NUM_ITEMS && info.GetData1() &&
+      m_guiControlsGUIInfo.CanObserveIndexedContainerGeometry(contextWindow, info, true);
   if (!HasOnlyKnownProviders() ||
-      !(IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
+      !(publishedCount || IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
         info.GetInfo() == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE || absentPvrInteger))
     unknown();
   return false;
@@ -315,6 +319,18 @@ bool CGUIInfoProviders::GetBool(bool& value,
       item && item->IsFileItem() && IsObservableCurrentItem(static_cast<const CFileItem*>(item));
   for (const auto& provider : m_providers)
   {
+    // Use the actual qualified sample at the normal provider position, not
+    // a second read of mutable worker state after the ordinary result.
+    if (provider == &m_guiControlsGUIInfo && info.GetInfo() == CONTAINER_ISUPDATING &&
+        HasOnlyKnownProviders())
+    {
+      if (const auto observed =
+              m_guiControlsGUIInfo.TryObserveIndexedContainerUpdating(contextWindow, info))
+      {
+        value = *observed;
+        return true;
+      }
+    }
     if (provider->GetBool(value, item, contextWindow, info))
     {
       const auto id = info.GetInfo();
