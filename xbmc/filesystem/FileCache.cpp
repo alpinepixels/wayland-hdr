@@ -442,6 +442,7 @@ bool CFileCache::Open(const CURL& url)
     {
       m_sourceOperationState = SourceOperationState::READY;
       m_pendingSourceSeek.reset();
+      m_pendingSourceAlignment.reset();
       m_seekCompletion.reset();
     }
   }
@@ -527,11 +528,10 @@ void CFileCache::Process()
           m_transportCancellation->Reset();
           m_source->SetTransportCancellation(m_transportCancellation);
           m_sourceOperationState = SourceOperationState::SEEKING;
+          // EOF belongs to the old source position. A pending seek creates a new
+          // source position and must make the cache readable again first.
+          m_pCache->ClearEndOfInput();
         }
-
-        // EOF belongs to the old source position. A pending seek creates a new
-        // source position and must make the cache readable again first.
-        m_pCache->ClearEndOfInput();
 
         CLog::Log(LOGDEBUG,
                   "NETN3 SEEK dispatch operationGeneration={} target={} sourcePosition={} "
@@ -547,6 +547,7 @@ void CFileCache::Process()
 
         int64_t sourceSeekResult = plan.physicalSourcePosition;
         bool sourceSeekFailed = false;
+        int sourceSeekError = 0;
         if (plan.sourceSeekRequired)
         {
           unsigned int sourceSeekAttempt{0};
@@ -615,49 +616,46 @@ void CFileCache::Process()
           }
           if (sourceSeekResult != plan.physicalSourcePosition)
           {
-            int sourceSeekError = sourceStatus.transportCode != 0 ? sourceStatus.transportCode
-                                                                  : GetLastError();
+            sourceSeekError = sourceStatus.transportCode != 0 ? sourceStatus.transportCode
+                                                              : GetLastError();
             if (sourceSeekError == 0)
               sourceSeekError = EIO;
-            SetLastError(sourceSeekError);
-            CLog::Log(LOGERROR, "CFileCache::{} - <{}> error {} seeking. Seek returned {}",
-                      __FUNCTION__, m_sourcePath, sourceSeekError, sourceSeekResult);
-            m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, NULL);
-            m_seekError = sourceSeekError;
-            m_sourcePositionValid = false;
             sourceSeekFailed = true;
           }
         }
 
         if (sourceSeekFailed)
         {
+          std::lock_guard generationLock(m_generationSync);
+          if (!generation.IsCurrent() || !m_pendingSourceSeek ||
+              m_pendingSourceSeek->plan.operation.sequence != seekOperation)
+            continue;
+
           // A failed physical seek makes the source cursor uncertain. Restore
           // the cache cursor to the last reader-visible position, allow already
           // cached bytes to drain, and prevent any ordinary source read until a
           // later explicit seek re-establishes the physical position.
-          if (m_pCache->Seek(m_readPos) != m_readPos)
+          const bool completeReset = m_pCache->Reset(m_readPos);
+          m_writePos = m_pCache->CachedDataEndPos();
+          average.Reset(m_writePos, completeReset);
+          limiter.Reset(m_writePos);
+          if (completeReset)
           {
-            const bool completeReset = m_pCache->Reset(m_readPos);
-            m_writePos = m_pCache->CachedDataEndPos();
-            average.Reset(m_writePos, completeReset);
-            limiter.Reset(m_writePos);
-            if (completeReset)
-            {
-              m_bFilling = true;
-              m_writeRateLowSpeed = 0;
-            }
+            m_bFilling = true;
+            m_writeRateLowSpeed = 0;
           }
+          SetLastError(sourceSeekError);
+          CLog::Log(LOGERROR, "CFileCache::{} - <{}> error {} seeking. Seek returned {}",
+                    __FUNCTION__, m_sourcePath, sourceSeekError, sourceSeekResult);
+          m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, nullptr);
+          m_seekError = sourceSeekError;
+          m_sourcePositionValid = false;
           m_pCache->EndOfInput();
 
-          std::lock_guard generationLock(m_generationSync);
-          if (generation.IsCurrent() && m_pendingSourceSeek &&
-              m_pendingSourceSeek->plan.generation.Value() == generation.Value())
-          {
-            m_sourceOperationState = SourceOperationState::READY;
-            m_pendingSourceSeek.reset();
-            m_seekCompletion = SourceSeekCompletion{generation.Value(), -1};
-            m_seekEnded.Set();
-          }
+          m_sourceOperationState = SourceOperationState::READY;
+          m_pendingSourceSeek.reset();
+          m_seekCompletion = SourceSeekCompletion{generation.Value(), -1};
+          m_seekEnded.Set();
           continue;
         }
 
@@ -738,6 +736,117 @@ void CFileCache::Process()
         m_seekEnded.Set();
     }
 
+    std::optional<PendingSourceAlignment> pendingAlignment;
+    bool waitForAlignment = false;
+    {
+      std::lock_guard generationLock(m_generationSync);
+      if (m_pendingSourceAlignment)
+      {
+        if (m_pendingSourceAlignment->required && m_pendingSourceAlignment->requested)
+        {
+          pendingAlignment = m_pendingSourceAlignment;
+          m_seekEvent.Reset();
+          m_transportCancellation->Reset();
+          m_source->SetTransportCancellation(m_transportCancellation);
+          m_sourceOperationState = SourceOperationState::SEEKING;
+        }
+        else
+        {
+          // A retained cache can satisfy reads without moving the source. Park the
+          // sole producer until a reader reaches the exact cached frontier or a new
+          // seek/close wakes it.
+          m_seekEvent.Reset();
+          waitForAlignment = true;
+        }
+      }
+    }
+
+    if (waitForAlignment)
+    {
+      if (!m_bStop)
+        m_seekEvent.Wait();
+      continue;
+    }
+
+    if (pendingAlignment)
+    {
+      const auto generation = pendingAlignment->generation;
+      const int64_t sourcePosition = pendingAlignment->sourcePosition;
+      SourceOperationIdentity attemptOperation = pendingAlignment->operation;
+      unsigned int sourceSeekAttempt{0};
+      FileOperationResult sourceResult;
+      int64_t sourceSeekResult{-1};
+      FileOperationStatus sourceStatus{FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE, 0, 0};
+      while (true)
+      {
+        sourceSeekResult = m_source->Seek(sourcePosition, SEEK_SET, attemptOperation, sourceResult);
+        sourceStatus = sourceResult.operation.Matches(attemptOperation)
+                           ? sourceResult.status
+                           : FileOperationStatus{FileOperationStatusCode::TERMINAL_TRANSPORT_FAILURE,
+                                                 0, 0};
+        if (sourceSeekResult == sourcePosition ||
+            sourceStatus.code != FileOperationStatusCode::RETRYABLE_TRANSPORT_FAILURE ||
+            sourceSeekAttempt >= m_sourceReadRetryLimit || !generation.IsCurrent() ||
+            (m_transportCancellation && m_transportCancellation->IsCancelled()))
+          break;
+
+        ++sourceSeekAttempt;
+        const auto retryOperation =
+            m_operationSequence.Next(generation, SourceOperationKind::RETRY,
+                                     attemptOperation.sequence);
+        const auto retrySeekOperation =
+            m_operationSequence.Next(generation, SourceOperationKind::SEEK,
+                                     retryOperation.sequence);
+        CLog::Log(LOGWARNING,
+                  "NETN4 RETRY generation={} operation={} parent={} kind=SEEK attempt={} "
+                  "classification={} transportCode={} httpResponse={} owner=SOURCE_ALIGNMENT "
+                  "decision=RETRY backoffMs=0 authority=current source=<{}>",
+                  generation.Value(), retryOperation.sequence, attemptOperation.sequence,
+                  sourceSeekAttempt, FileOperationStatusCodeName(sourceStatus.code),
+                  sourceStatus.transportCode, sourceStatus.httpResponse, m_sourcePath);
+        attemptOperation = retrySeekOperation;
+      }
+
+      if (!generation.IsCurrent())
+        continue;
+
+      std::lock_guard generationLock(m_generationSync);
+      if (!generation.IsCurrent() || !m_pendingSourceAlignment ||
+          m_pendingSourceAlignment->operation.sequence != pendingAlignment->operation.sequence)
+        continue;
+
+      if (sourceSeekResult != sourcePosition)
+      {
+        int sourceSeekError = sourceStatus.transportCode != 0 ? sourceStatus.transportCode
+                                                              : GetLastError();
+        if (sourceSeekError == 0)
+          sourceSeekError = EIO;
+        SetLastError(sourceSeekError);
+        m_seekPossible = m_source->IoControl(IOControl::SEEK_POSSIBLE, nullptr);
+        m_seekError = sourceSeekError;
+        m_sourcePositionValid = false;
+        m_pCache->EndOfInput();
+        m_pendingSourceAlignment.reset();
+        m_sourceOperationState = SourceOperationState::READY;
+        CLog::Log(LOGERROR,
+                  "CFileCache::{} - <{}> error {} aligning source to cached frontier {} "
+                  "(returned {})",
+                  __FUNCTION__, m_sourcePath, sourceSeekError, sourcePosition, sourceSeekResult);
+        continue;
+      }
+
+      m_sourcePositionValid = true;
+      m_seekError = 0;
+      m_pendingSourceAlignment.reset();
+      m_sourceOperationState = SourceOperationState::READY;
+      CLog::Log(LOGDEBUG,
+                "NETN8 ALIGNMENT completion generation={} operation={} sourcePosition={} "
+                "classification=SUCCESS source=<{}>",
+                generation.Value(), pendingAlignment->operation.sequence, sourcePosition,
+                m_sourcePath);
+      continue;
+    }
+
     if (!m_sourcePositionValid.load())
     {
       // Cached data remains readable to clients, but the worker must never
@@ -774,7 +883,11 @@ void CFileCache::Process()
       }
     }
 
-    const int64_t maxWrite = m_pCache->GetMaxWriteSize(m_chunkSize);
+    int64_t maxWrite;
+    {
+      std::lock_guard generationLock(m_generationSync);
+      maxWrite = m_pCache->GetMaxWriteSize(m_chunkSize);
+    }
     int64_t maxSourceRead = m_chunkSize;
     // Cap source read size by space available between current write position and EOF
     if (m_fileSize != 0)
@@ -968,7 +1081,12 @@ void CFileCache::Process()
         CLog::Log(LOGDEBUG, "CFileCache::{} - <{}> source read hit eof", __FUNCTION__,
                   m_sourcePath);
 
-      m_pCache->EndOfInput();
+      {
+        std::lock_guard generationLock(m_generationSync);
+        if (!generation.IsCurrent())
+          continue;
+        m_pCache->EndOfInput();
+      }
 
         // Keep the worker alive at EOF. EOF belongs to this source position and
         // must not terminate a seekable producer for its entire lifetime.
@@ -1008,6 +1126,9 @@ void CFileCache::Process()
                 resumeFromSeek = true;
               }
             }
+            if (resumeFromSeek && m_pendingSourceSeek &&
+                m_pendingSourceSeek->plan.generation.IsCurrent())
+              m_pCache->ClearEndOfInput();
             if (!seekPending)
               m_seekEvent.Reset();
           }
@@ -1019,7 +1140,6 @@ void CFileCache::Process()
                       "source=<{}>",
                       m_sourceGeneration.Current().Value(),
                       pendingSeekGeneration, m_sourcePath);
-            m_pCache->ClearEndOfInput();
             m_seekEvent.Set();
             break;
           }
@@ -1080,7 +1200,11 @@ void CFileCache::Process()
     */
     if (m_bFilling && m_forwardCacheSize != 0)
     {
-      const int64_t forward = m_pCache->WaitForData(0, 0ms);
+      int64_t forward;
+      {
+        std::lock_guard generationLock(m_generationSync);
+        forward = m_pCache->WaitForData(0, 0ms);
+      }
       if (forward + m_chunkSize >= m_forwardCacheSize)
       {
         if (m_writeRateActual < m_writeRate)
@@ -1135,15 +1259,37 @@ retry:
   if (iRc > 0)
   {
     m_readPos += iRc;
+    {
+      std::lock_guard generationLock(m_generationSync);
+      if (m_pendingSourceAlignment && m_pendingSourceAlignment->generation.IsCurrent() &&
+          m_pendingSourceAlignment->required && !m_pendingSourceAlignment->requested &&
+          m_readPos >= m_writePos)
+      {
+        m_pendingSourceAlignment->requested = true;
+        m_seekEvent.Set();
+      }
+    }
     return (int)iRc;
   }
 
   if (iRc == CACHE_RC_WOULD_BLOCK)
   {
-    if (!m_sourcePositionValid.load())
+    bool alignmentPending = false;
+    if (!m_sourcePositionValid.load() && !alignmentPending)
     {
-      SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
-      return -1;
+      std::lock_guard generationLock(m_generationSync);
+      if (m_pendingSourceAlignment && m_pendingSourceAlignment->generation.IsCurrent() &&
+          m_pendingSourceAlignment->required)
+      {
+        m_pendingSourceAlignment->requested = true;
+        alignmentPending = true;
+        m_seekEvent.Set();
+      }
+      else
+      {
+        SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
+        return -1;
+      }
     }
 
     // just wait for some data to show up
@@ -1167,6 +1313,8 @@ retry:
 
   if (iRc == 0)
   {
+    if (m_pCache->IsEndOfInput() && m_fileSize > 0 && m_readPos >= m_fileSize)
+      return 0;
     if (!m_sourcePositionValid.load())
     {
       SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
@@ -1223,16 +1371,22 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
     uint64_t oldGeneration;
     uint64_t seekOperationId{0};
     SourceSeekMode seekMode{SourceSeekMode::EXACT};
+    bool retainedCacheSeek{false};
     {
       std::lock_guard generationLock(m_generationSync);
       if (m_sourceOperationState == SourceOperationState::CLOSED)
         return -1;
       oldGeneration = m_sourceGeneration.Current().Value();
+      const bool sourcePositionInvalidNow = !m_sourcePositionValid.load();
 
       // The cache strategy participates in planning, but the resulting plan is
       // published as a complete value. The worker must not recalculate this
       // physical source target after publication.
       const int64_t cacheEndPosition = m_pCache->CachedDataEndPosIfSeekTo(seekPos);
+      const int64_t retainedCacheEnd = m_pCache->CachedDataEndPosIfSeekTo(iTarget);
+      const SourceSeekMode retainedMode =
+          (m_fileSize != 0 && retainedCacheEnd == m_fileSize) ? SourceSeekMode::CACHE_SWAP
+                                                               : SourceSeekMode::CACHE_REUSE;
       const SourceSeekMode mode =
           (m_fileSize != 0 && cacheEndPosition == m_fileSize)
               ? SourceSeekMode::CACHE_SWAP
@@ -1250,21 +1404,72 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
       const auto seekOperation = m_operationSequence.Next(generation, SourceOperationKind::SEEK);
       seekOperationId = seekOperation.sequence;
 
-      m_pendingSourceSeek = PendingSourceSeek{
-          SourceSeekPlan{generation, seekOperation, iTarget, cacheEndPosition, seekPos,
-                         cacheEndPosition, permittedPreroll, mode,
-                         sourcePositionInvalid || mode != SourceSeekMode::CACHE_SWAP},
-          false};
-      m_seekCompletion.reset();
-      m_seekEnded.Reset();
-
       // Generation invalidation prevents stale commit, while cancellation makes the old
-      // blocking transport operation actually return. Cancel inside the same critical section
-      // that publishes the plan: the worker resets the cancellation authority under this lock
-      // when it takes the plan, so the reset can only follow this cancel. Cancelling after
-      // the lock was released let an idle worker take the plan and reset first, and the late
-      // cancel then aborted the new seek's own connect.
-      RequestCancel();
+      // blocking transport operation actually return. The worker resets cancellation only
+      // after taking the current generation's operation under this same lock.
+      const bool hasDeferredAlignment = m_pendingSourceAlignment.has_value();
+      const bool reusableMode = retainedMode == SourceSeekMode::CACHE_REUSE ||
+                                retainedMode == SourceSeekMode::CACHE_SWAP;
+      const bool retainedCoverage = retainedCacheEnd > iTarget ||
+                                    (m_fileSize > 0 && retainedCacheEnd == m_fileSize &&
+                                     iTarget == m_fileSize);
+      if ((m_flags & READ_MULTI_STREAM) &&
+          (cacheSeekResult != iTarget || (sourcePositionInvalidNow && hasDeferredAlignment)) &&
+          reusableMode && retainedCoverage && m_pCache->IsCachedPosition(iTarget) &&
+          (!sourcePositionInvalidNow || hasDeferredAlignment) && CThread::IsRunning() &&
+          m_pCache->ActivateCachedPosition(iTarget))
+      {
+        m_pendingSourceSeek.reset();
+        m_pendingSourceAlignment.reset();
+        m_seekCompletion.reset();
+        m_readPos = iTarget;
+        m_writePos = m_pCache->CachedDataEndPos();
+        if (m_writePos != retainedCacheEnd)
+        {
+          CLog::Log(LOGERROR,
+                    "CFileCache::{} - <{}> retained cache frontier changed during activation: "
+                    "planned={} actual={}",
+                    __FUNCTION__, m_sourcePath, retainedCacheEnd, m_writePos);
+          m_sourceOperationState = SourceOperationState::READY;
+          return -1;
+        }
+
+        const bool reachedKnownEof = m_fileSize > 0 && m_writePos == m_fileSize;
+        if (reachedKnownEof)
+          m_pCache->EndOfInput();
+        else
+          m_pCache->ClearEndOfInput();
+
+        const bool alignmentRequired = retainedMode != SourceSeekMode::CACHE_SWAP;
+        const auto alignmentOperation =
+            m_operationSequence.Next(generation, SourceOperationKind::SEEK,
+                                     seekOperation.sequence);
+        m_pendingSourceAlignment = PendingSourceAlignment{
+            generation, alignmentOperation, m_writePos, alignmentRequired, false};
+        m_sourcePositionValid = false;
+        m_seekError = 0;
+        m_sourceOperationState = SourceOperationState::ALIGNMENT_PENDING;
+        RequestCancel();
+        retainedCacheSeek = true;
+        CLog::Log(LOGDEBUG,
+                  "NETN8 CACHE_REUSE publish generation={} operation={} alignmentOperation={} "
+                  "requestedPosition={} retainedFrontier={} alignmentRequired={} "
+                  "source=<{}>",
+                  generation.Value(), seekOperation.sequence, alignmentOperation.sequence,
+                  iTarget, m_writePos, alignmentRequired, m_sourcePath);
+      }
+      else
+      {
+        m_pendingSourceAlignment.reset();
+        m_pendingSourceSeek = PendingSourceSeek{
+            SourceSeekPlan{generation, seekOperation, iTarget, cacheEndPosition, seekPos,
+                           cacheEndPosition, permittedPreroll, mode,
+                           sourcePositionInvalidNow || mode != SourceSeekMode::CACHE_SWAP},
+            false};
+        m_seekCompletion.reset();
+        m_seekEnded.Reset();
+        RequestCancel();
+      }
 
       CLog::Log(LOGDEBUG,
                 "NETN8 SEEK plan generation={} operation={} requestedPosition={} "
@@ -1282,6 +1487,9 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
               generation.Value(), seekOperationId, iTarget, SourceSeekModeName(seekMode), m_sourcePath);
 
     m_seekEvent.Set();
+    if (retainedCacheSeek)
+      return iTarget;
+
     while (true)
     {
       if (m_seekEnded.Wait(100ms))
@@ -1334,6 +1542,7 @@ void CFileCache::Close()
     revokedGeneration = m_sourceGeneration.Current().Value();
     m_sourceOperationState = SourceOperationState::CLOSED;
     m_pendingSourceSeek.reset();
+    m_pendingSourceAlignment.reset();
     m_seekCompletion.reset();
     m_sourceGeneration.Revoke();
   }
@@ -1394,7 +1603,10 @@ int CFileCache::IoControl(IOControl request, void* param)
   {
     SCacheStatus* status = (SCacheStatus*)param;
     status->maxforward = m_maxForward;
-    status->forward = m_pCache->WaitForData(0, 0ms);
+    {
+      std::lock_guard generationLock(m_generationSync);
+      status->forward = m_pCache->WaitForData(0, 0ms);
+    }
     status->maxrate = m_writeRate;
     status->currate = m_writeRateActual;
     status->lowrate = m_writeRateLowSpeed;

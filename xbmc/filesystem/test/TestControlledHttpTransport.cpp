@@ -11,6 +11,7 @@
 #include "filesystem/CurlFile.h"
 #include "filesystem/FileCache.h"
 #include "settings/AdvancedSettings.h"
+#include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
 
 #include <gtest/gtest.h>
@@ -58,10 +59,10 @@ struct Request
 class CControlledHttpServer
 {
 public:
-  CControlledHttpServer() : m_content(CONTENT_SIZE)
+  explicit CControlledHttpServer(std::size_t contentSize = CONTENT_SIZE) : m_content(contentSize)
   {
     for (std::size_t i = 0; i < m_content.size(); ++i)
-      m_content[i] = static_cast<char>((i * 37 + 11) & 0xff);
+      m_content[i] = static_cast<char>((i * 37 + (i >> 12) * 101) & 0xff);
   }
 
   ~CControlledHttpServer() { Stop(); }
@@ -201,6 +202,39 @@ public:
                       { return request.path == path && request.method == "GET"; }));
   }
 
+  [[nodiscard]] std::size_t GetRangeGetCount(std::string_view path) const
+  {
+    std::lock_guard lock(m_mutex);
+    return static_cast<std::size_t>(
+        std::count_if(m_requests.begin(), m_requests.end(), [&](const Request& request)
+                      { return request.path == path && request.method == "GET" &&
+                               !request.range.empty(); }));
+  }
+
+  [[nodiscard]] std::vector<std::string> GetRanges(std::string_view path) const
+  {
+    std::lock_guard lock(m_mutex);
+    std::vector<std::string> ranges;
+    for (const auto& request : m_requests)
+    {
+      if (request.path == path && request.method == "GET" && !request.range.empty())
+        ranges.emplace_back(request.range);
+    }
+    return ranges;
+  }
+
+  [[nodiscard]] std::size_t GetBodyBytesSent() const
+  {
+    std::lock_guard lock(m_mutex);
+    return m_bodyBytesSent;
+  }
+
+  [[nodiscard]] bool WaitForBodyBytesAtLeast(std::size_t count)
+  {
+    std::unique_lock lock(m_mutex);
+    return m_condition.wait_for(lock, 1s, [this, count] { return m_bodyBytesSent >= count; });
+  }
+
   [[nodiscard]] const std::vector<char>& Content() const { return m_content; }
 
 private:
@@ -332,6 +366,7 @@ private:
         return false;
       {
         std::lock_guard lock(m_mutex);
+        ++m_bodyBytesSent;
         m_stallReady = true;
       }
       m_condition.notify_all();
@@ -366,6 +401,7 @@ private:
         return false;
       {
         std::lock_guard lock(m_mutex);
+        ++m_bodyBytesSent;
       }
       m_condition.notify_all();
       std::unique_lock lock(m_mutex);
@@ -382,6 +418,11 @@ private:
     }
     if (!SendAll(fd, m_content.data() + dataOffset, bytesToSend))
       return false;
+    {
+      std::lock_guard lock(m_mutex);
+      m_bodyBytesSent += bytesToSend;
+    }
+    m_condition.notify_all();
     return request.path != "/disconnect" || getCount != 1;
   }
 
@@ -446,6 +487,7 @@ private:
   bool m_releaseDisconnect{false};
   std::vector<Request> m_requests;
   std::vector<char> m_content;
+  std::size_t m_bodyBytesSent{0};
 };
 
 TEST(TestControlledHttpTransport, CancelledBufferedReadRetiresSocketBeforeClose)
@@ -611,6 +653,59 @@ TEST(TestControlledHttpTransport, NormalReadAndSeekThroughFileCache)
   ASSERT_GT(read, 0);
   EXPECT_EQ(server.Content()[target], buffer[0]);
   EXPECT_GE(server.GetGetCount("/seek"), 2U);
+  cache.Close();
+}
+
+TEST(TestControlledHttpTransport, RetainedFileCacheReadDoesNotIssueAnotherRangeRequest)
+{
+  CControlledHttpServer server;
+  ASSERT_TRUE(server.Start());
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  ASSERT_TRUE(settings);
+  const int previousCacheMemory = settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE);
+  struct RestoreCacheMemory
+  {
+    std::shared_ptr<CSettings> settings;
+    int value;
+    ~RestoreCacheMemory()
+    {
+      settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, value);
+    }
+  } restore{settings, previousCacheMemory};
+  ASSERT_TRUE(settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, 2));
+
+  constexpr std::string_view path = "/retained-cache";
+  CFileCache cache(XFILE::READ_MULTI_STREAM);
+  ASSERT_TRUE(cache.Open(CURL{server.Url(path)}));
+  std::array<char, 1> initial{};
+  ASSERT_EQ(1, cache.Read(initial.data(), initial.size()));
+  EXPECT_EQ(server.Content()[0], initial[0]);
+  ASSERT_TRUE(server.WaitForGetRequest(path));
+
+  constexpr int64_t target = 4 * 1024 * 1024;
+  ASSERT_EQ(target, cache.Seek(target, SEEK_SET));
+  std::array<char, 4096> atTarget{};
+  ASSERT_GT(cache.Read(atTarget.data(), atTarget.size()), 0);
+  EXPECT_EQ(server.Content()[target], atTarget[0]);
+  ASSERT_TRUE(server.WaitForGetRequest(path, 2));
+  ASSERT_TRUE(server.SawRange(path, target));
+  ASSERT_TRUE(server.WaitForBodyBytesAtLeast(1));
+
+  const std::size_t rangeGetsBefore = server.GetRangeGetCount(path);
+  const std::size_t bodyBytesBefore = server.GetBodyBytesSent();
+  ASSERT_EQ(0, cache.Seek(0, SEEK_SET));
+  std::array<char, 4096> retained{};
+  ASSERT_EQ(static_cast<ssize_t>(retained.size()), cache.Read(retained.data(), retained.size()));
+  EXPECT_TRUE(std::equal(retained.begin(), retained.end(), server.Content().begin()));
+  EXPECT_EQ(rangeGetsBefore, server.GetRangeGetCount(path))
+      << "a retained read must not initiate a physical HTTP range GET";
+  RecordProperty("http_range_gets_before_retained_read", std::to_string(rangeGetsBefore));
+  RecordProperty("http_range_gets_after_retained_read",
+                 std::to_string(server.GetRangeGetCount(path)));
+  RecordProperty("http_body_bytes_before_retained_read", std::to_string(bodyBytesBefore));
+  RecordProperty("http_body_bytes_after_retained_read",
+                 std::to_string(server.GetBodyBytesSent()));
   cache.Close();
 }
 
