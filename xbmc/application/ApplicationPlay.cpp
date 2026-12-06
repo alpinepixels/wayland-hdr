@@ -426,7 +426,5 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoPreferStereoStream &&
       CServiceBroker::GetActiveAE()->HasStereoAudioChannelCount();
 
-  // Capture only after path resolution and all option resets, before admission.
-  m_options.closeContext = m_stackHelper.CapturePlaybackCloseContext(m_item);
   return GatherPlaybackDetailsResult::RESULT_SUCCESS;
 }

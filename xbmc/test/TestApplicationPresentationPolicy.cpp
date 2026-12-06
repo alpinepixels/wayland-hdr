@@ -1096,3 +1096,87 @@ TEST(TestPlaybackCloseContext, DiscNavigationRejectsRetiredProfile)
   helper.UpdateDiscStack(current.get(), part, 0ms);
   EXPECT_EQ(1, helper.GetKnownStackParts());
 }
+
+
+TEST(TestPlaybackCloseContext, AbandonedPreparationPreservesActiveStack)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CFileItem part{helper.SetStackPartAsCurrent(1)};
+  const auto context{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(context);
+  {
+    const auto prepared{helper.BeginPreparation()};
+    ASSERT_TRUE(prepared);
+    EXPECT_FALSE(prepared->IsPlayingStack());
+    EXPECT_EQ(path, helper.GetStackDynPath());
+    EXPECT_EQ(1, helper.GetCurrentPartNumber());
+    EXPECT_FALSE(prepared->CapturePlaybackCloseContext(part));
+  }
+  part.SetDynPath("bluray://navigation-authority-b/BDMV/PLAYLIST/00001.mpls");
+  helper.UpdateDiscStack(context.get(), part, 80s);
+  EXPECT_EQ(2, helper.GetKnownStackParts());
+  EXPECT_EQ(180s, helper.GetStackTotalTime());
+}
+
+TEST(TestPlaybackCloseContext, PreparedStackUsesPendingTimelineAndPromotesOnce)
+{
+  CApplicationStackHelper helper;
+  std::string oldPath;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, oldPath));
+  std::string path;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(
+      {"/tmp/preparation-a.iso", "/tmp/preparation-b.iso"}, path));
+  const auto folder{CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetDatabaseFolder()};
+  const auto timeline{std::make_shared<const CApplicationStackHelper::DiscStackTimeline>(
+      CApplicationStackHelper::DiscStackTimeline{path, {120s}})};
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, timeline));
+  const auto prepared{helper.BeginPreparation()};
+  ASSERT_TRUE(prepared->InitializeStack(CFileItem(path, false)));
+  CFileItem part{prepared->SetStackPartAsCurrent(1)};
+  EXPECT_EQ(oldPath, helper.GetStackDynPath());
+  EXPECT_EQ(120s, prepared->GetStackTotalTime());
+  ASSERT_TRUE(helper.PromotePreparation(*prepared));
+  EXPECT_EQ(path, helper.GetStackDynPath());
+  EXPECT_EQ(1, helper.GetCurrentPartNumber());
+  EXPECT_EQ(120s, helper.GetStackTotalTime());
+  EXPECT_EQ(timeline, helper.GetPendingTimeline(folder, path));
+  EXPECT_FALSE(helper.PromotePreparation(*prepared));
+  const auto context{helper.CapturePlaybackCloseContext(part)};
+  ASSERT_TRUE(context);
+  part.SetDynPath("bluray://preparation-b/BDMV/PLAYLIST/00001.mpls");
+  helper.UpdateDiscStack(context.get(), part, 60s);
+  EXPECT_EQ(180s, helper.GetStackTotalTime());
+}
+
+TEST(TestPlaybackCloseContext, SupersededPreparationCannotReplaceActiveStack)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  const auto first{helper.BeginPreparation()};
+  const auto second{helper.BeginPreparation()};
+  EXPECT_FALSE(helper.PromotePreparation(*first));
+  EXPECT_EQ(path, helper.GetStackDynPath());
+  helper.SupersedePreparation();
+  EXPECT_FALSE(helper.PromotePreparation(*second));
+  EXPECT_EQ(path, helper.GetStackDynPath());
+  const auto third{helper.BeginPreparation()};
+  EXPECT_TRUE(helper.PromotePreparation(*third));
+  EXPECT_FALSE(helper.IsPlayingStack());
+}
+
+TEST(TestPlaybackCloseContext, PreparedStackRejectsForeignAndRetiredProfile)
+{
+  CApplicationStackHelper helper;
+  std::string path;
+  ASSERT_NO_FATAL_FAILURE(SeedDiscNavigation(helper, path));
+  CApplicationStackHelper other;
+  const auto foreign{other.BeginPreparation()};
+  EXPECT_FALSE(helper.PromotePreparation(*foreign));
+  const auto prepared{helper.BeginPreparation()};
+  helper.ClearPendingTimelines();
+  EXPECT_FALSE(helper.PromotePreparation(*prepared));
+  EXPECT_EQ(path, helper.GetStackDynPath());
+}

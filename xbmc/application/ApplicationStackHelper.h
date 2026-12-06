@@ -30,6 +30,12 @@ class CApplicationStackHelper : public IApplicationComponent
 public:
   void Clear();
 
+  // A fresh playback attempt prepares its stack without changing the active helper.
+  // The caller retains this helper on the application owner until publication or discard.
+  std::unique_ptr<CApplicationStackHelper> BeginPreparation();
+  bool PromotePreparation(CApplicationStackHelper& prepared);
+  void SupersedePreparation();
+
   void OnPlayBackStarted();
 
   /*!
@@ -320,6 +326,13 @@ private:
       std::make_shared<const CloseProfileAuthority>()};
 
   void NotifyGuiStateChanged() const;
+  bool ClearStackLocked();
+
+  struct PreparationAuthority {};
+  // Non-owning only for the synchronous, owner-local preparation lifetime.
+  CApplicationStackHelper* m_preparationOwner{nullptr};
+  std::shared_ptr<const PreparationAuthority> m_preparationAuthority;
+  std::weak_ptr<const PreparationAuthority> m_latestPreparation;
 
   bool ProcessNextPartInBookmark(CFileItem& item, CBookmark& bookmark);
 
@@ -378,7 +391,7 @@ private:
   std::shared_ptr<StackPartInformation> GetStackPartInformation(const std::string& key) const;
   std::shared_ptr<StackPartInformation> GetStackPartInformation(const CFileItem& item) const;
 
-  CFileItemList m_originalStackItems;
+  std::unique_ptr<CFileItemList> m_originalStackItems{std::make_unique<CFileItemList>()};
   std::vector<std::string> m_stackPaths;
 
   std::chrono::milliseconds m_stackTotalTime{std::chrono::milliseconds(0)};

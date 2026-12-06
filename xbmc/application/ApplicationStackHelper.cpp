@@ -45,8 +45,16 @@ using namespace std::chrono_literals;
 void CApplicationStackHelper::Clear()
 {
   std::unique_lock stackLock(m_critSection);
+  const bool changed = ClearStackLocked();
+  stackLock.unlock();
+  if (changed)
+    NotifyGuiStateChanged();
+}
+
+bool CApplicationStackHelper::ClearStackLocked()
+{
   const bool changed = !m_stackMap.empty() || !m_stackPaths.empty() ||
-                       !m_originalStackItems.IsEmpty() || !m_oldStackPath.empty() ||
+                       !m_originalStackItems->IsEmpty() || !m_oldStackPath.empty() ||
                        m_stackTotalTime != 0ms || m_currentStackPosition != 0 ||
                        m_knownStackParts != 0 || m_wasDiscStack || m_partFinished ||
                        m_seekingParts;
@@ -60,7 +68,7 @@ void CApplicationStackHelper::Clear()
   m_stackTotalTime = 0ms;
   m_knownStackParts = 0;
   m_stackPaths.clear();
-  m_originalStackItems.Clear();
+  m_originalStackItems->Clear();
   m_oldStackPath.clear();
   ++m_stackPathGeneration;
   m_stackMap.clear();
@@ -68,13 +76,61 @@ void CApplicationStackHelper::Clear()
   m_wasDiscStack = false;
   m_partFinished = false;
   m_seekingParts = false;
+  return changed;
+}
+
+std::unique_ptr<CApplicationStackHelper> CApplicationStackHelper::BeginPreparation()
+{
+  auto prepared = std::make_unique<CApplicationStackHelper>();
+  std::unique_lock stackLock(m_critSection);
+  prepared->m_preparationOwner = this;
+  prepared->m_closeProfileAuthority = m_closeProfileAuthority;
+  prepared->m_preparationAuthority = std::make_shared<const PreparationAuthority>();
+  m_latestPreparation = prepared->m_preparationAuthority;
+  return prepared;
+}
+
+void CApplicationStackHelper::SupersedePreparation()
+{
+  std::unique_lock stackLock(m_critSection);
+  m_latestPreparation.reset();
+}
+
+bool CApplicationStackHelper::PromotePreparation(CApplicationStackHelper& prepared)
+{
+  // Preparation is owned exclusively by the calling application operation. No worker
+  // may consume it before this handoff. Pending durable intents remain with this helper.
+  std::unique_lock stackLock(m_critSection);
+  if (prepared.m_preparationOwner != this || !prepared.m_preparationAuthority ||
+      m_latestPreparation.lock() != prepared.m_preparationAuthority ||
+      prepared.m_closeProfileAuthority != m_closeProfileAuthority ||
+      prepared.m_discCloseLease)
+    return false;
+
+  const bool changed = ClearStackLocked() || !prepared.m_stackMap.empty();
+  m_stackMap = std::move(prepared.m_stackMap);
+  m_stackPaths = std::move(prepared.m_stackPaths);
+  m_originalStackItems.swap(prepared.m_originalStackItems);
+  m_stackTotalTime = prepared.m_stackTotalTime;
+  m_currentStackPosition = prepared.m_currentStackPosition;
+  m_knownStackParts = prepared.m_knownStackParts;
+  m_oldStackPath = std::move(prepared.m_oldStackPath);
+  m_timelineDirty = prepared.m_timelineDirty;
+  m_wasDiscStack = prepared.m_wasDiscStack;
+  m_partFinished = prepared.m_partFinished;
+  m_seekingParts = prepared.m_seekingParts;
+  m_latestPreparation.reset();
+  prepared.m_preparationAuthority.reset();
   stackLock.unlock();
   if (changed)
     NotifyGuiStateChanged();
+  return true;
 }
 
 void CApplicationStackHelper::NotifyGuiStateChanged() const
 {
+  if (m_preparationOwner)
+    return;
   if (auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
@@ -96,13 +152,13 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
   // Assumes item.GetDynPath() is the stack:// path
   CStackDirectory dir;
   CURL stackPath{item.GetDynPath()};
-  if (!dir.GetDirectory(stackPath, m_originalStackItems) || m_originalStackItems.IsEmpty())
+  if (!dir.GetDirectory(stackPath, *m_originalStackItems) || m_originalStackItems->IsEmpty())
     return false;
 
   // Populate stack map
   // Key is the path of each part (derived from stack:// above)
   const auto stack{std::make_shared<CFileItem>(item)};
-  for (int i = 0; const auto& file : m_originalStackItems)
+  for (int i = 0; const auto& file : *m_originalStackItems)
   {
     const std::string& path{file->GetPath()};
     const auto& part{GetOrCreateStackPartInformation(path)};
@@ -130,9 +186,9 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
     haveTimes = db.GetStackTimes(item.GetDynPath(), times);
 
   // Partial timelines are valid only for disc stacks with unresolved parts.
-  if (haveTimes && (times.size() > static_cast<size_t>(m_originalStackItems.Size()) ||
+  if (haveTimes && (times.size() > static_cast<size_t>(m_originalStackItems->Size()) ||
                     (!IsPlayingDiscStack() &&
-                     times.size() != static_cast<size_t>(m_originalStackItems.Size()))))
+                     times.size() != static_cast<size_t>(m_originalStackItems->Size()))))
   {
     times.clear();
     haveTimes = false;
@@ -147,9 +203,9 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
   if (!haveTimes && !IsPlayingDiscStack())
   {
     std::chrono::milliseconds totalTime{0ms};
-    for (int i = 0; i < m_originalStackItems.Size(); ++i)
+    for (int i = 0; i < m_originalStackItems->Size(); ++i)
     {
-      const auto& part{m_originalStackItems.Get(i)};
+      const auto& part{m_originalStackItems->Get(i)};
       const std::string& partPath{part->GetDynPath()};
 
       std::chrono::milliseconds partTime{0ms};
@@ -186,7 +242,7 @@ bool CApplicationStackHelper::InitializeStack(const CFileItem& item)
     const std::chrono::milliseconds totalTime{times.back()};
     for (int i = 0; i < static_cast<int>(times.size()); ++i)
     {
-      const auto& part{GetStackPartInformation(*m_originalStackItems.Get(i))};
+      const auto& part{GetStackPartInformation(*m_originalStackItems->Get(i))};
       part->stackItem->SetEndOffset(times[i].count());
       part->endTime = times[i];
       part->startTime = i == 0 ? 0ms : times[i - 1];
@@ -275,7 +331,7 @@ void CApplicationStackHelper::GetStackPartAndOptions(CFileItem& item,
   if (!updated)
   {
     m_currentStackPosition = GetStackPartNumberAtTime(start);
-    item = *m_originalStackItems.Get(m_currentStackPosition);
+    item = *m_originalStackItems->Get(m_currentStackPosition);
     options.starttime =
         std::chrono::duration<double>(start - GetStackPartStartTime(m_currentStackPosition))
             .count(); // Relative time in seconds
@@ -396,6 +452,8 @@ CApplicationStackHelper::Timeline CApplicationStackHelper::GetPendingTimeline(
     const std::string& databaseFolder, const std::string& path) const
 {
   std::unique_lock stackLock(m_critSection);
+  if (m_preparationOwner)
+    return m_preparationOwner->GetPendingTimeline(databaseFolder, path);
   const auto it{m_pendingTimelines.find({databaseFolder, path})};
   return it == m_pendingTimelines.end() ? Timeline{} : it->second;
 }
@@ -506,7 +564,7 @@ CFileItem& CApplicationStackHelper::SetStackPartAsCurrent(int partNumber)
 
 CFileItem& CApplicationStackHelper::GetCurrentStackPart() const
 {
-  return *m_originalStackItems.Get(m_currentStackPosition);
+  return *m_originalStackItems->Get(m_currentStackPosition);
 }
 
 std::chrono::milliseconds CApplicationStackHelper::GetStackPartEndTime(int partNumber) const
@@ -603,6 +661,8 @@ std::shared_ptr<const CPlaybackCloseContext> CApplicationStackHelper::CapturePla
     const CFileItem& file) const
 {
   std::unique_lock stackLock(m_critSection);
+  if (m_preparationOwner)
+    return {};
   CPlaybackCloseContext context;
   context.profile = m_closeProfileAuthority;
   if (!m_stackMap.empty())
@@ -931,7 +991,7 @@ bool CApplicationStackHelper::SetStackPartPathLocked(const CFileItem& item)
 
   // Update stack paths and file item
   m_stackPaths[partNumber] = newPath;
-  m_originalStackItems[partNumber]->SetPath(newPath);
+  (*m_originalStackItems)[partNumber]->SetPath(newPath);
 
   // Generate new stack:// path
   paths[partNumber] = newPath;

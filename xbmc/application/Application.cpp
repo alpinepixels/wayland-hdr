@@ -5995,20 +5995,21 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   const auto appPlayer{GetComponent<CApplicationPlayer>()};
   const auto stackHelper{GetComponent<CApplicationStackHelper>()};
 
+  // New items prepare privately. Restarts (including stack-part navigation) keep the
+  // existing active-stack contract until those requests have their own admission authority.
+  std::unique_ptr<CApplicationStackHelper> preparedStack;
   if (!bRestart)
   {
-    appPlayer->SetPlaySpeed(1);
-
-    m_nextPlaylistItem = -1;
-    stackHelper->Clear();
-
+    preparedStack = stackHelper->BeginPreparation();
     if (VIDEO::IsVideo(item))
       CUtil::ClearSubtitles();
   }
+  else
+    stackHelper->SupersedePreparation();
 
   using enum CApplicationPlay::GatherPlaybackDetailsResult;
 
-  CApplicationPlay appPlay{*stackHelper, *appPlayer};
+  CApplicationPlay appPlay{preparedStack ? *preparedStack : *stackHelper, *appPlayer};
 
   const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart)};
 
@@ -6025,6 +6026,21 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   const CFileItem& resolvedItem{appPlay.GetResolvedItem()};
   if (VIDEO::IsDiscStub(resolvedItem))
     return CServiceBroker::GetMediaManager().playStubFile(resolvedItem);
+
+  // OpenFile may publish callbacks before returning, and a successful return can mean
+  // a deferred cross-core successor. Keep the existing pre-open handoff, but do not
+  // mutate the active stack while resolution or playlist selection is still pending.
+  if (!appPlayer->IsPlaybackAdmissionOpen())
+    return false;
+  if (preparedStack)
+  {
+    if (!stackHelper->PromotePreparation(*preparedStack))
+      return false;
+    appPlayer->SetPlaySpeed(1);
+    m_nextPlaylistItem = -1;
+  }
+  CPlayerOptions options{appPlay.GetPlayerOptions()};
+  options.closeContext = stackHelper->CapturePlaybackCloseContext(resolvedItem);
 
   // Reset VideoStartWindowed as it's a temp setting
   CMediaSettings::GetInstance().SetMediaStartWindowed(false);
@@ -6051,7 +6067,7 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   if (!appPlayer->IsPlaybackAdmissionOpen())
     return false;
 
-  if (!appPlayer->OpenFile(resolvedItem, appPlay.GetPlayerOptions(),
+  if (!appPlayer->OpenFile(resolvedItem, options,
                            m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(),
                            *this))
     return false;
