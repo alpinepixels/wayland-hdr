@@ -926,6 +926,31 @@ TEST(TestFullscreenGuiMaintenance, AttributionDoesNotChangeInformationRefreshAut
   EXPECT_FALSE(GUIProcessingObservationScope::IsInformationCandidate());
 }
 
+TEST(TestFullscreenGuiMaintenance, HomeAttributionCannotRetireMaintenanceDeadline)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  GUIProcessingObservationScope scope(std::nullopt, true, false);
+  EXPECT_TRUE(GUIProcessingObservationScope::IsInformationCandidate());
+  EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  {
+    GUIProcessingObservationScope::InformationReadScope read(true);
+    GUIProcessingObservationScope::ObserveDeadline(now + 1s);
+    const auto dependency = read.GetDependency();
+    EXPECT_TRUE(dependency.complete);
+    EXPECT_EQ(dependency.deadline, now + 1s);
+  }
+  const auto deadline = FullscreenGuiMaintenanceDeadline(scope.GetObservation(), now);
+  EXPECT_EQ(deadline, now + 32ms);
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(scope.GetObservation(), std::nullopt, now,
+                                                 true, 4, 4));
+  GUIProcessingObservationScope::ObserveDeadline(now + 5ms);
+  EXPECT_EQ(FullscreenGuiMaintenanceDeadline(scope.GetObservation(), now), now + 5ms);
+  GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  EXPECT_TRUE(GUIProcessingObservationScope::IsInformationCandidate());
+  EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+}
+
 TEST(TestFullscreenGuiMaintenance, CachedQualifiedReadReplaysExactDeadline)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

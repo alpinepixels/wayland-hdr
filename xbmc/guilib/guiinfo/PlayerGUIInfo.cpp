@@ -952,8 +952,13 @@ bool CPlayerGUIInfo::GetBool(bool& value,
                m_appVolume->GetVolumeRatio() <= CApplicationVolumeHandling::VOLUME_MINIMUM);
       return true;
     case PLAYER_HAS_MEDIA:
-      value = m_appPlayer->IsPlaying();
+    {
+      bool qualified = false;
+      value = m_appPlayer->IsPlaying(&qualified);
+      if (!qualified)
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return true;
+    }
     case PLAYER_HAS_AUDIO:
     case PLAYER_HAS_VIDEO:
     {

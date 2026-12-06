@@ -430,6 +430,7 @@ private:
                                    ownerMaintenanceDeadline = std::nullopt,
                                bool scopedRenderLoop = false);
   bool CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer);
+  bool CanMaintainIdleHomeGuiProcessing(const CApplicationPlayer& appPlayer) const;
   void RetireGraphicsSessionAuthority();
   void PrintStartupLog();
   void ResetCurrentItem();

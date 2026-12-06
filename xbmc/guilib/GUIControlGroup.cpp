@@ -8,12 +8,17 @@
 
 #include "GUIControlGroup.h"
 
+#include "GUIComponent.h"
 #include "GUIListItemLayout.h"
+#include "GUIWindow.h"
+#include "GUIWindowManager.h"
+#include "application/AppInboundProtocol.h"
 #include "GUIMessage.h"
 #include "ServiceBroker.h"
 #include "input/mouse/MouseEvent.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
 #include <cassert>
 #include <utility>
 #include "utils/log.h"
@@ -191,7 +196,7 @@ bool CGUIControlGroup::OnMessage(CGUIMessage& message)
     {
       if (message.GetControlId() == GetID())
       {
-        m_focusedControl = message.GetParam1();
+        SetFocusedControlID(message.GetParam1());
         return true;
       }
       break;
@@ -207,7 +212,7 @@ bool CGUIControlGroup::OnMessage(CGUIMessage& message)
     }
   case GUI_MSG_FOCUSED:
     { // a control has been focused
-      m_focusedControl = message.GetControlId();
+      SetFocusedControlID(message.GetControlId());
       SetFocus(true);
       // tell our parent thatwe have focus
       if (m_parentControl)
@@ -451,6 +456,43 @@ void CGUIControlGroup::UnfocusFromPoint(const CPoint &point)
   CGUIControl::UnfocusFromPoint(point);
 }
 
+void CGUIControlGroup::SetFocusedControlID(int id)
+{
+  if (m_focusedControl == id)
+    return;
+  m_focusedControl = id;
+  NotifyGroupInformationChanged();
+}
+
+void CGUIControlGroup::NotifyGroupInformationChanged() const
+{
+  auto port = CServiceBroker::GetAppPort();
+  if (!port)
+    return;
+
+  // Structural membership, including anonymous groups, is authoritative.
+  // A cloned or detached layout may carry a parent pointer without belonging
+  // to that parent's control tree.
+  const CGUIControlGroup* group = this;
+  while (const auto* parent = group->GetParentControl())
+  {
+    const auto* parentGroup = dynamic_cast<const CGUIControlGroup*>(parent);
+    if (!parentGroup || std::find(parentGroup->m_children.begin(),
+                                  parentGroup->m_children.end(), group) ==
+                            parentGroup->m_children.end())
+      return;
+    group = parentGroup;
+  }
+
+  const auto* window = dynamic_cast<const CGUIWindow*>(group);
+  auto* gui = CServiceBroker::GetGUI();
+  if (!window || !gui || !CServiceBroker::GetWinSystem() ||
+      gui->GetWindowManager().GetWindow(window->GetID()) != window)
+    return;
+
+  port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
 int CGUIControlGroup::GetFocusedControlID() const
 {
   if (m_focusedControl) return m_focusedControl;
@@ -524,6 +566,7 @@ void CGUIControlGroup::AddControl(CGUIControl *control, int position /* = -1*/)
   AddLookup(control);
   CGUIListItemLayout::InvalidateRetentionTemplateCache();
   SetInvalid();
+  NotifyGroupInformationChanged();
 }
 
 bool CGUIControlGroup::InsertControl(CGUIControl *control, const CGUIControl *insertPoint)
@@ -568,6 +611,7 @@ bool CGUIControlGroup::RemoveControl(const CGUIControl *control)
       child->SetParentControl(nullptr);
       CGUIListItemLayout::InvalidateRetentionTemplateCache();
       SetInvalid();
+      NotifyGroupInformationChanged();
       return true;
     }
   }
@@ -576,6 +620,7 @@ bool CGUIControlGroup::RemoveControl(const CGUIControl *control)
 
 void CGUIControlGroup::ClearAll()
 {
+  const bool changed = !m_children.empty() || m_focusedControl != 0;
   // first remove from the lookup table
   RemoveLookup();
 
@@ -590,6 +635,8 @@ void CGUIControlGroup::ClearAll()
   m_children.clear();
   ClearLookup();
   SetInvalid();
+  if (changed)
+    NotifyGroupInformationChanged();
 }
 
 #ifdef _DEBUG

@@ -756,7 +756,7 @@ bool CGUIWindow::OnMessage(CGUIMessage& message)
     { // a control has been focused
       if (HasID(message.GetSenderId()))
       {
-        m_focusedControl = message.GetControlId();
+        SetFocusedControlID(message.GetControlId());
         // We ensure that all others childrens have focus disabled,
         // this can happen when one control overlap the other one in the same
         // coordinates with similar sizes and the mouse pointer is over them
@@ -1149,7 +1149,7 @@ void CGUIWindow::RestoreControlStates()
 void CGUIWindow::ResetControlStates()
 {
   m_lastControlID = 0;
-  m_focusedControl = 0;
+  SetFocusedControlID(0);
   m_controlStates.clear();
 }
 

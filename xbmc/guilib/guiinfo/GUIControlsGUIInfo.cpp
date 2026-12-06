@@ -21,6 +21,9 @@
 #include "guilib/GUIPanelContainer.h"
 #include "guilib/GUIWrappingListContainer.h"
 #include "guilib/GUIControlGroupList.h"
+#include "guilib/GUIButtonControl.h"
+#include "guilib/GUIImage.h"
+#include "guilib/GUILabelControl.h"
 #include "guilib/GUITextBox.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/GUIProcessingObservation.h"
@@ -87,6 +90,80 @@ void CGUIControlsGUIInfo::SetContainerMoving(int id, bool next, bool scrolling)
 void CGUIControlsGUIInfo::ResetContainerMovingCache()
 {
   m_containerMoves.clear();
+}
+
+bool CGUIControlsGUIInfo::CanObserveIndexedControlState(int contextWindow,
+                                                       const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || !info.GetData1() ||
+      (info.GetInfo() != CONTROL_IS_VISIBLE && info.GetInfo() != CONTROL_IS_ENABLED &&
+       info.GetInfo() != CONTROL_HAS_FOCUS && info.GetInfo() != CONTROL_GROUP_HAS_FOCUS))
+    return false;
+
+  // Only the explicitly registered context is covered. The ordinary query can
+  // fall back to a topmost dialog or active window; keep those routes opaque.
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindow(contextWindow);
+  if (!window || window->GetID() != contextWindow)
+    return false;
+
+  // This query compares the window's cached focus ID, not a particular
+  // control's focus flag. When no cached ID exists, GetFocusedControlID()
+  // recursively searches children, including potentially opaque controls.
+  // Keep that fallback unqualified.
+  if (info.GetInfo() == CONTROL_HAS_FOCUS)
+    return window->HasPublishedCachedFocusID();
+
+  const auto* control = window->GetControl(info.GetData1());
+  if (!control || !window->HasUniqueIndexedControl(*control))
+    return false;
+
+  if (info.GetInfo() == CONTROL_GROUP_HAS_FOCUS)
+  {
+    // With a child ID, ControlGroupHasFocus reads GUI_MSG_ITEM_SELECTED,
+    // which returns the published cached ID for an ordinary control group.
+    // Without a child ID it recursively evaluates HasFocus instead.
+    if (!info.GetData2() || info.GetData1() == static_cast<uint32_t>(window->GetID()) ||
+        typeid(*control) != typeid(CGUIControlGroup))
+      return false;
+    const auto* focusable = window->GetFirstFocusableControl(info.GetData1());
+    return !focusable || focusable == control;
+  }
+
+  // These concrete controls use the base visibility/enabled state and the
+  // indexed semantic publication contract. Page controls and foreign derived
+  // controls may compute visibility from independently changing state.
+  const auto& type = typeid(*control);
+  return type == typeid(CGUIControlGroup) || type == typeid(CGUIControlGroupList) ||
+         type == typeid(CGUIButtonControl) || type == typeid(CGUIImage) ||
+         type == typeid(CGUILabelControl);
+}
+
+bool CGUIControlsGUIInfo::CanObserveIndexedContainerCursor(int contextWindow,
+                                                          const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || !info.GetData1() ||
+      (info.GetInfo() != CONTAINER_POSITION && info.GetInfo() != CONTAINER_ROW &&
+       info.GetInfo() != CONTAINER_COLUMN))
+    return false;
+
+  // Require the exact explicit window and a unique indexed container. Do not
+  // grant authority to focused-container lookup or media-window fallbacks.
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindow(contextWindow);
+  if (!window || window->GetID() != contextWindow)
+    return false;
+
+  const auto* control = window->GetControl(info.GetData1());
+  if (!control || !window->HasUniqueIndexedControl(*control))
+    return false;
+
+  // These list implementations inherit the cursor/orientation predicates
+  // from CGUIBaseContainer. All cursor changes use its publishing setter.
+  // Panel row/column depend on independently calculated layout geometry.
+  const auto& type = typeid(*control);
+  return type == typeid(CGUIListContainer) || type == typeid(CGUIFixedListContainer) ||
+         type == typeid(CGUIWrappingListContainer);
 }
 
 bool CGUIControlsGUIInfo::CanObserveAbsentContainerContent(int contextWindow) const
@@ -817,6 +894,14 @@ bool CGUIControlsGUIInfo::GetBool(bool& value,
       }
       else if (info.GetData1())
         value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(info.GetData1());
+      else if (GUIProcessingObservationScope::IsInformationCandidate() && !info.GetData3().empty())
+      {
+        bool qualified = false;
+        value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(
+            info.GetData3(), true, &qualified);
+        if (!qualified)
+          GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      }
       else
         value = CServiceBroker::GetGUI()->GetWindowManager().IsWindowActive(info.GetData3());
       return true;
@@ -884,8 +969,20 @@ bool CGUIControlsGUIInfo::GetBool(bool& value,
     // SYSTEM_*
     ///////////////////////////////////////////////////////////////////////////////////////////////
     case SYSTEM_HAS_ACTIVE_MODAL_DIALOG:
-      value = CServiceBroker::GetGUI()->GetWindowManager().HasModalDialog(true);
+    {
+      const auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
+      value = windows.HasModalDialog(true);
+      if (GUIProcessingObservationScope::IsInformationCandidate())
+      {
+        // The existing window-condition publication covers registration, removal,
+        // modality and the effective close-animation state. Keep the ordinary
+        // query result; a missing or mismatched witness cannot authorize sleep.
+        const auto published = windows.ObserveActiveModalDialog();
+        if (!published || *published != value)
+          GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      }
       return true;
+    }
     case SYSTEM_HAS_VISIBLE_MODAL_DIALOG:
       value = CServiceBroker::GetGUI()->GetWindowManager().HasVisibleModalDialog();
       return true;

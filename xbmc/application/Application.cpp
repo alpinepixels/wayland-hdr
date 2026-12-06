@@ -2093,7 +2093,22 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
           !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingInvalidation() &&
           !windowManager.HasPendingGuiPublication() && !m_pInertialScrollingHandler->IsScrolling() &&
           !CGUIDialogKaiToast::HasPendingNotifications() && m_WaitingExternalCalls == 0)
-        until = now + 500ms;
+      {
+        if (windowManager.GetActiveWindow() == WINDOW_HOME)
+        {
+          // Home dependencies are not yet notification-complete. Extend the
+          // settled wait only to the already armed, absolute traversal deadline.
+          if (m_fullscreenGuiProcessDeadline &&
+              CanMaintainIdleHomeGuiProcessing(*GetComponent<CApplicationPlayer>()) &&
+              KODI::APPLICATION::CanReuseFullscreenGuiObservation(
+                  ownerObservation, m_fullscreenGuiProcessDeadline, now,
+                  !appWakePort->WorkAvailable().IsClosed(), m_fullscreenGuiWorkGeneration,
+                  appWakePort->WorkAvailable().SnapshotGuiWork()))
+            until = *m_fullscreenGuiProcessDeadline;
+        }
+        else
+          until = now + 500ms;
+      }
     }
     // Use the same absolute bounds for both initial admission and a late
     // promotion of a provisional selection retry to an exact scheduler deadline.
@@ -4624,6 +4639,32 @@ bool CApplication::CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPla
   return true;
 }
 
+bool CApplication::CanMaintainIdleHomeGuiProcessing(const CApplicationPlayer& appPlayer) const
+{
+  const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const auto power = GetComponent<CApplicationPowerHandling>();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+  // First qualify the ordinary built-in home scope. Unknown information still
+  // carries the existing bounded maintenance deadline; never infer completeness
+  // from a retained image. All window FrameMove obligations remain independent.
+  return m_pMsgHandling && !m_bStop && !m_bInitializing &&
+         CGUIWindowManager::IsRetainedVideoOsdEnabled() && skin && skin->ID() == "skin.estuary" &&
+         windowManager.GetActiveWindow() == WINDOW_HOME &&
+         m_lastProcessedActiveWindow == WINDOW_HOME && power->GetRenderGUI() &&
+         !power->IsInScreenSaver() && !power->IsDPMSActive() &&
+         winSystem->UsesNativeOwnerMediaExecution() && !winSystem->RequiresDisplayAdaptationPoll() &&
+         !winSystem->GetGfxContext().IsFullScreenVideo() &&
+         winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+         !winSystem->IsVideoOutputPresentationBlocked() && !settings->m_guiSmartRedraw &&
+         !settings->m_guiVisualizeDirtyRegions && !appPlayer.IsPlaying() &&
+         !appPlayer.IsRenderingVideo() && !appPlayer.IsRenderingVideoLayer() &&
+         !m_deferredStartupVideoPlayback && !m_pInertialScrollingHandler->IsScrolling() &&
+         m_WaitingExternalCalls == 0 && !CGUIDialogKaiToast::HasPendingNotifications() &&
+         windowManager.CanRetainGuiOnlyWindow();
+}
+
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
   // Modal/render-only callers share the service order without acquiring the
@@ -4709,6 +4750,9 @@ std::optional<KODI::GUILIB::GUIProcessingObservation> CApplication::CurrentOwner
   if (windowManager.IsNested() ||
       windowManager.GetActiveWindow() != m_lastProcessedActiveWindow ||
       windowManager.HasDirtyRegions() || windowManager.HasUnrenderedGuiChanges())
+    return std::nullopt;
+  if (m_lastProcessedActiveWindow == WINDOW_HOME &&
+      !CanMaintainIdleHomeGuiProcessing(*GetComponent<CApplicationPlayer>()))
     return std::nullopt;
   auto& work = m_pMsgHandling->WorkAvailable();
   if (!KODI::APPLICATION::CanReuseFullscreenGuiObservation(
@@ -4883,7 +4927,8 @@ void CApplication::DispatchOwnerGuiWork(bool processEvents,
       }
       const auto eligibleForMaintenance = [&]()
       {
-        return processEvents && CanMaintainFullscreenGuiProcessing(*appPlayer);
+        return processEvents && (CanMaintainFullscreenGuiProcessing(*appPlayer) ||
+                                 CanMaintainIdleHomeGuiProcessing(*appPlayer));
       };
       const bool observeWork = notificationDriven && processEvents && m_pMsgHandling &&
                                !m_pMsgHandling->WorkAvailable().IsClosed();

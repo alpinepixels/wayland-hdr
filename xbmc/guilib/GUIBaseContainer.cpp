@@ -653,6 +653,9 @@ bool CGUIBaseContainer::OnMessage(CGUIMessage& message)
         UpdateLayout(true); // true to refresh all items
         UpdateScrollByLetter();
         SelectItem(message.GetParam1());
+        // A new item at the same selected index is also an information change.
+        if (!m_items.empty())
+          NotifyControlInformationChanged();
         return true;
       }
       else if (message.GetMessage() == GUI_MSG_LABEL_RESET)
@@ -1305,6 +1308,8 @@ void CGUIBaseContainer::UpdateListProvider(bool forceRefresh /* = false */)
       if (!found && currentItem >= (int)m_items.size())
         SelectItem(m_items.size()-1);
       SetInvalid();
+      if (!m_items.empty())
+        NotifyControlInformationChanged();
     }
     // always update the scroll by letter, as the list provider may have altered labels
     // while not actually changing the list items.
@@ -1491,10 +1496,13 @@ void CGUIBaseContainer::Reset()
   InvalidateMaterializedItems();
   for (const auto& item : m_items)
     item->FreeMemory();
+  const bool hadItems = !m_items.empty();
   m_items.clear();
   m_lastItem.reset();
   ResetAutoScrolling();
   m_lastPageControlOffset.reset();
+  if (hadItems)
+    NotifyControlInformationChanged();
 }
 
 void CGUIBaseContainer::LoadLayout(TiXmlElement *layout)
@@ -1948,16 +1956,22 @@ void CGUIBaseContainer::GetCacheOffsets(int &cacheBefore, int &cacheAfter) const
 
 void CGUIBaseContainer::SetCursor(int cursor)
 {
-  if (m_cursor != cursor)
-    MarkDirtyRegion();
+  if (m_cursor == cursor)
+    return;
+
+  MarkDirtyRegion();
   m_cursor = cursor;
+  NotifyControlInformationChanged();
 }
 
 void CGUIBaseContainer::SetOffset(int offset)
 {
-  if (m_offset != offset)
-    MarkDirtyRegion();
+  if (m_offset == offset)
+    return;
+
+  MarkDirtyRegion();
   m_offset = offset;
+  NotifyControlInformationChanged();
 }
 
 bool CGUIBaseContainer::CanFocus() const

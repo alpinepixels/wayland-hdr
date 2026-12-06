@@ -350,6 +350,9 @@ protected:
   virtual bool CheckAnimation(ANIMATION_TYPE animType);
   void UpdateStates(ANIMATION_TYPE type, ANIMATION_PROCESS currentProcess, ANIMATION_STATE currentState);
   bool SendWindowMessage(CGUIMessage &message) const;
+  // Publish semantic state changes even when visual dirty work is already
+  // being serviced by the current traversal.
+  void NotifyControlInformationChanged() const;
 
   // navigation and actions
   ActionMap m_actions;

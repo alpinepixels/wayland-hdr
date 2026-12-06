@@ -193,6 +193,10 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
             id == PLAYER_EDITLIST || id == PLAYER_CUTS || id == PLAYER_SCENE_MARKERS ||
             id == PLAYER_CHAPTERS || id == PLAYER_BOOKMARKS ||
             (id == PLAYER_ITEM_ART && currentItemQuery && IsObservableCurrentItem(item)))) ||
+          (provider == &m_guiControlsGUIInfo && id == CONTAINER_POSITION &&
+           HasOnlyKnownProviders() &&
+           m_guiControlsGUIInfo.CanObserveIndexedContainerCursor(contextWindow, info)) ||
+          (provider == &m_skinGUIInfo && id == SKIN_STRING && HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && currentVideoMetadata) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
           (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo)) ||
@@ -261,6 +265,8 @@ bool CGUIInfoProviders::GetInt(int& value,
              ((info.GetInfo() == PLAYER_PROGRESS || info.GetInfo() == PLAYER_PROGRESS_CACHE) &&
               HasOnlyKnownProviders()))) &&
           !pvrProgressLabel &&
+          !(provider == &m_skinGUIInfo && info.GetInfo() == SKIN_INTEGER &&
+            HasOnlyKnownProviders()) &&
           !(provider == &m_systemGUIInfo &&
             (m_systemGUIInfo.ObserveResourceInformation(info) ||
              m_systemGUIInfo.ObserveClockInformation(info))))
@@ -315,7 +321,8 @@ bool CGUIInfoProviders::GetBool(bool& value,
             id == PLAYER_IS_TEMPO || id == PLAYER_CAN_SEEK || id == PLAYER_CAN_PAUSE ||
             id == PLAYER_SUPPORTS_TEMPO || id == PLAYER_HAS_GAME || id == PLAYER_IS_LIVE ||
             (id == PLAYER_MUTED && HasOnlyKnownProviders()) ||
-            ((id == PLAYER_HAS_AUDIO || id == PLAYER_HAS_VIDEO || id == PLAYER_HASDURATION) &&
+            ((id == PLAYER_HAS_MEDIA || id == PLAYER_HAS_AUDIO || id == PLAYER_HAS_VIDEO ||
+              id == PLAYER_HASDURATION) &&
              HasOnlyKnownProviders()) ||
             id == PLAYER_HAS_SCENE_MARKERS || id == PLAYER_HAS_BOOKMARKS ||
             (id >= static_cast<int>(PLAYER_REWINDING_2x) &&
@@ -324,6 +331,7 @@ bool CGUIInfoProviders::GetBool(bool& value,
              id <= static_cast<int>(PLAYER_FORWARDING_32x)))) ||
           (provider == &m_systemGUIInfo &&
            (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE ||
+            (id == SYSTEM_HAS_ALARM && HasOnlyKnownProviders()) ||
             m_systemGUIInfo.ObserveResourceInformation(info) ||
             m_systemGUIInfo.ObserveDisplayInformation(info) ||
             m_systemGUIInfo.ObserveClockInformation(info))) ||
@@ -332,11 +340,18 @@ bool CGUIInfoProviders::GetBool(bool& value,
           (provider == &m_guiControlsGUIInfo &&
            (((id == WINDOW_IS_ACTIVE || id == WINDOW_IS_VISIBLE) && info.GetData1() &&
              info.GetData1() != WINDOW_INVALID) ||
-            (id == WINDOW_IS_VISIBLE && !info.GetData1() && !info.GetData3().empty() &&
-             HasOnlyKnownProviders()))) ||
+            ((id == WINDOW_IS_ACTIVE || id == WINDOW_IS_VISIBLE) && !info.GetData1() &&
+             !info.GetData3().empty() && HasOnlyKnownProviders()))) ||
+          (provider == &m_guiControlsGUIInfo && HasOnlyKnownProviders() &&
+           (m_guiControlsGUIInfo.CanObserveIndexedControlState(contextWindow, info) ||
+            m_guiControlsGUIInfo.CanObserveIndexedContainerCursor(contextWindow, info))) ||
+          (provider == &m_guiControlsGUIInfo && id == SYSTEM_HAS_ACTIVE_MODAL_DIALOG &&
+           HasOnlyKnownProviders()) ||
           (provider == &m_guiControlsGUIInfo && id == CONTAINER_CONTENT &&
            HasOnlyKnownProviders() && m_guiControlsGUIInfo.CanObserveAbsentContainerContent(contextWindow)) ||
-          (provider == &m_skinGUIInfo && id == SKIN_BOOL && HasOnlyKnownProviders()) ||
+          (provider == &m_skinGUIInfo &&
+           (id == SKIN_BOOL || id == SKIN_STRING || id == SKIN_STRING_IS_EQUAL) &&
+           HasOnlyKnownProviders()) ||
           (typeid(*provider) == typeid(PVR::CPVRGUIInfo) &&
            (IsPublishedPvrPlaybackCondition(id) || id == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE) &&
            HasOnlyKnownProviders());

@@ -8,6 +8,8 @@
 
 #include "ServiceBroker.h"
 #include "addons/Skin.h"
+#include "addons/Repository.h"
+#include "addons/addoninfo/AddonInfoBuilder.h"
 #include "GUILargeTextureManager.h"
 #include "application/AppInboundProtocol.h"
 #include "application/Application.h"
@@ -30,6 +32,9 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIAudioManager.h"
 #include "guilib/GUIControl.h"
+#include "guilib/GUIBaseContainer.h"
+#include "guilib/GUIListContainer.h"
+#include "guilib/listproviders/IListProvider.h"
 #include "guilib/GUIControlGroup.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
@@ -55,6 +60,7 @@
 #include "input/actions/ActionIDs.h"
 #include "input/InputManager.h"
 #include "interfaces/AnnouncementManager.h"
+#include "interfaces/json-rpc/SettingsOperations.h"
 #include "jobs/JobManager.h"
 #include "messaging/ApplicationMessenger.h"
 #include "messaging/IMessageTarget.h"
@@ -80,8 +86,10 @@
 #include "windows/GUIWindowFileManager.h"
 #include "utils/Variant.h"
 #include "utils/XBMCTinyXML.h"
+#include "utils/XBMCTinyXML2.h"
 #include "utils/TimeFormat.h"
 #include "utils/GpuTelemetryStore.h"
+#include "utils/AlarmClock.h"
 #include "utils/ResourceTelemetry.h"
 #include "video/VideoInfoTag.h"
 #include "windows/GUIMediaWindow.h"
@@ -7707,6 +7715,8 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   } cleanup{manager, windowId};
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 
   auto* window = new CTestAnimatedWindow(windowId, eligible);
   auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
@@ -7719,6 +7729,8 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   // An unprocessed or newly activated window cannot qualify.
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 
   unsigned int currentTime = 1;
 
@@ -7742,6 +7754,9 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   settleWindow();
   ASSERT_EQ(manager.CanRetainGuiOnlyWindow(), eligible);
+  if (windowId == WINDOW_HOME)
+    EXPECT_EQ(manager.HasUnrenderedGuiChanges(), !eligible)
+        << "Home must qualify its own active composition without a fullscreen window";
   if (!eligible)
     return;
 
@@ -7752,23 +7767,35 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
   EXPECT_TRUE(osd->IsControlDirty());
+  if (windowId == WINDOW_HOME)
+    EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
 
   // Dirty state appearing after Process must reject reuse.
   window->MarkDirtyRegion();
   ASSERT_TRUE(window->IsControlDirty());
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 
   settleWindow();
   ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
 
   // SetInvalid may arrive after Process without setting the dirty-state bit.
   window->SetInvalid();
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
   settleWindow();
   ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
 
   window->SetCustom(true);
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
   window->SetCustom(false);
   EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
 
@@ -7776,20 +7803,28 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   manager.MarkDirty();
   EXPECT_TRUE(manager.HasPendingInvalidation());
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 
   settleWindow();
   ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
 
   // Dialog admission must invalidate the previous composition.
   manager.RegisterDialog(osd);
   osd->SetRunning(true);
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 
   osd->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 
   settleWindow();
   EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
@@ -7798,6 +7833,8 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   manager.Remove(windowId);
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
+  if (windowId == WINDOW_HOME)
+    EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
 }
 
 TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
@@ -9140,7 +9177,20 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   ASSERT_TRUE(visibility);
   auto namedVisibility = info.Register("Window.IsVisible(test-visibility.xml)", WINDOW_ID);
   ASSERT_TRUE(namedVisibility);
+  auto namedActivity = info.Register("Window.IsActive(test-visibility.xml)", WINDOW_ID);
+  ASSERT_TRUE(namedActivity);
+  const auto checkNamedActivity = [&](bool expected, bool complete)
+  {
+    info.ResetCache();
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_EQ(namedActivity->Get(WINDOW_ID), expected);
+      EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+    }
+  };
   dialog->SetProperty("xmlfile", "test-visibility.xml");
+  checkNamedActivity(false, true);
   const auto checkVisibility = [&](bool expected)
   {
     info.ResetCache();
@@ -9178,12 +9228,15 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
     }
   };
   checkNamed(true);
+  checkNamedActivity(true, false);
   const auto beforeRename = work.SnapshotGuiWork();
   dialog->SetProperty("xmlfile", "test-other.xml");
   EXPECT_GT(work.SnapshotGuiWork(), beforeRename);
   checkNamed(false);
+  checkNamedActivity(false, true);
   dialog->SetProperty("xmlfile", "test-visibility.xml");
   checkNamed(true);
+  checkNamedActivity(true, false);
   const auto afterRegister = work.SnapshotGuiWork();
   manager.RegisterDialog(dialog);
   EXPECT_EQ(work.SnapshotGuiWork(), afterRegister);
@@ -9192,15 +9245,19 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   check(false, true);
   checkVisibility(false);
   checkNamed(false);
+  checkNamedActivity(false, true);
   manager.Remove(WINDOW_DIALOG_SEEK_BAR);
   auto* ordinary = new CGUIDialog(WINDOW_DIALOG_SEEK_BAR, "", DialogModalityType::MODELESS);
   ASSERT_TRUE(manager.Add(ordinary));
+  ordinary->SetProperty("xmlfile", "test-visibility.xml");
   manager.RegisterDialog(ordinary);
   check(true, true);
   checkVisibility(true);
+  checkNamedActivity(true, true);
   manager.RemoveDialog(WINDOW_DIALOG_SEEK_BAR);
   check(false, true);
   checkVisibility(false);
+  checkNamedActivity(false, true);
   // Exercise the real history producer through ordinary window navigation,
   // not the window manager's private history helpers.
   ASSERT_TRUE(manager.Add(new CTestAnimatedWindow(WINDOW_HOME)));
@@ -9208,6 +9265,8 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   manager.ActivateWindow(WINDOW_HOME);
   ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
   EXPECT_FALSE(manager.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO));
+  manager.GetWindow(WINDOW_FULLSCREEN_VIDEO)->SetProperty("xmlfile", "test-visibility.xml");
+  checkNamedActivity(false, true);
   expression = info.Register("Window.IsActive(FullscreenVideo)", WINDOW_ID);
   ASSERT_TRUE(expression);
   check(false, true);
@@ -9219,6 +9278,8 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   EXPECT_TRUE(manager.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO));
   EXPECT_GT(work.SnapshotGuiWork(), beforeHistory);
   check(true, true);
+  manager.GetWindow(WINDOW_FULLSCREEN_VIDEO)->SetProperty("xmlfile", "test-visibility.xml");
+  checkNamedActivity(true, true);
   const auto afterHistory = work.SnapshotGuiWork();
   manager.PreviousWindow();
   manager.AfterRender();
@@ -9227,6 +9288,7 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   EXPECT_FALSE(manager.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO));
   EXPECT_GT(work.SnapshotGuiWork(), afterHistory);
   check(false, true);
+  checkNamedActivity(false, true);
 }
 
 TEST(TestGUIProcessingObservation, DialogCloseActivityPublishesEffectiveTransitions)
@@ -9269,6 +9331,101 @@ TEST(TestGUIProcessingObservation, DialogCloseActivityPublishesEffectiveTransiti
   dialog.SetWindowClosing(false);
   dialog.DisableAnimations();
   EXPECT_EQ(work.SnapshotGuiWork(), reopened);
+}
+
+TEST(TestGUIProcessingObservation, ActiveModalDependencyUsesPublishedLifecycleAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  class CModalDialog : public CGUIDialog
+  {
+  public:
+    CModalDialog() : CGUIDialog(5496, "") {}
+    using CGUIDialog::SetDialogModality;
+    using CGUIWindow::SetWindowClosing;
+    using CGUIWindow::SetWindowAnimationsEnabled;
+  };
+  class COpaqueDialog : public CGUIWindow
+  {
+  public:
+    COpaqueDialog() : CGUIWindow(5497, "") {}
+    bool IsDialog() const override { return true; }
+  };
+  auto expression = info.Register("System.HasActiveModalDialog", WINDOW_ID);
+  ASSERT_TRUE(expression);
+  const auto check = [&](bool expected, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(false, true);
+  auto* dialog = new CModalDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  auto generation = work.SnapshotGuiWork();
+  manager.RegisterDialog(dialog);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true, true);
+  generation = work.SnapshotGuiWork();
+  dialog->SetWindowClosing(true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false, true);
+  generation = work.SnapshotGuiWork();
+  dialog->SetWindowClosing(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  dialog->SetWindowAnimationsEnabled(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true, true);
+  generation = work.SnapshotGuiWork();
+  dialog->SetDialogModality(DialogModalityType::MODELESS);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false, true);
+  generation = work.SnapshotGuiWork();
+  dialog->SetDialogModality(DialogModalityType::MODAL);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true, true);
+  generation = work.SnapshotGuiWork();
+  manager.RemoveDialog(5496);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  manager.Remove(5496);
+  check(false, true);
+
+  auto* opaque = new COpaqueDialog;
+  ASSERT_TRUE(manager.Add(opaque));
+  manager.RegisterDialog(opaque);
+  EXPECT_FALSE(manager.ObserveActiveModalDialog().has_value());
+  check(false, false);
+  manager.RemoveDialog(5497);
+  manager.Remove(5497);
+  check(false, true);
+
+  class ForeignProvider : public KODI::GUILIB::GUIINFO::CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int,
+                  const KODI::GUILIB::GUIINFO::CGUIInfo&, std::string*) const override
+    { return false; }
+    bool GetInt(int&, const CGUIListItem*, int,
+                const KODI::GUILIB::GUIINFO::CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int,
+                 const KODI::GUILIB::GUIINFO::CGUIInfo&) const override { return false; }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  check(false, false);
+  providers.UnregisterProvider(&foreign);
+  check(false, true);
 }
 
 TEST(TestGUIProcessingObservation, ExplicitWindowPropertyComparisonTracksProducerChanges)
@@ -9382,6 +9539,15 @@ TEST(TestGUIProcessingObservation, PlayerStateNotificationsTrackActualTransition
   qualified = false;
   EXPECT_EQ(emptyPlayer.GetCacheLevel(&qualified), 0);
   EXPECT_TRUE(qualified);
+}
+
+TEST(TestGUIProcessingObservation, AbsentPlayerHasNoGuiPassObligation)
+{
+  CApplicationPlayer player;
+  ASSERT_FALSE(player.HasPlayer());
+  bool subtitleWork = true;
+  EXPECT_TRUE(player.CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork));
+  EXPECT_FALSE(subtitleWork);
 }
 
 TEST(TestGUIProcessingObservation, PlaybackRateAndSeekLabelsPublishEffectiveChanges)
@@ -9628,6 +9794,108 @@ TEST(TestGUIProcessingObservation, RealtimeStatePublishesOnlyEffectiveChanges)
   process.SetStateRealtime(false);
   EXPECT_FALSE(process.IsRealtimeStream());
   EXPECT_GT(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, AlarmPresencePublishesMembershipAndQualifiesKnownProvider)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CScopedImageWakePort port;
+  // A private alarm worker avoids modifying the application's shutdown timer.
+  class CTestAlarmClock : public CAlarmClock
+  {
+  public:
+    ~CTestAlarmClock() override { StopThread(); }
+  } alarm;
+  auto& work = port.current->WorkAvailable();
+  constexpr auto name = "qualification-presence-test";
+  EXPECT_FALSE(alarm.HasAlarm(name));
+  auto generation = work.SnapshotGuiWork();
+  alarm.Stop(name, true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  alarm.Start(name, 3600.f, "", true);
+  EXPECT_TRUE(alarm.HasAlarm(name));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  alarm.Stop(name, true);
+  EXPECT_FALSE(alarm.HasAlarm(name));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  alarm.Stop(name, true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  CGUIInfoManager info;
+  auto expression = info.Register("!System.HasAlarm(qualification-presence-test)", WINDOW_ID);
+  ASSERT_TRUE(expression);
+  const auto check = [&](bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(expression->Get(WINDOW_ID));
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(true);
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int, const CGUIInfo&, std::string*) const override
+    { return false; }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  check(false);
+  providers.UnregisterProvider(&foreign);
+  check(true);
+}
+
+TEST(TestGUIProcessingObservation, MediaPresenceUsesPublishedPlayerLifecycleAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CGUIInfoManager info;
+  CApplicationPlayer emptyPlayer;
+  bool qualified = false;
+  EXPECT_FALSE(emptyPlayer.IsPlaying(&qualified));
+  EXPECT_TRUE(qualified);
+  const auto positive = info.Register("Player.HasMedia", WINDOW_ID);
+  const auto negative = info.Register("!Player.HasMedia", WINDOW_ID);
+  ASSERT_TRUE(positive);
+  ASSERT_TRUE(negative);
+  const auto check = [&](bool complete)
+  {
+    info.ResetCache();
+    for (int pass = 0; pass < 2; ++pass)
+    {
+      {
+        GUIProcessingObservationScope scope(std::nullopt, true);
+        EXPECT_FALSE(positive->Get(WINDOW_ID));
+        EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+      }
+      {
+        GUIProcessingObservationScope scope(std::nullopt, true);
+        EXPECT_TRUE(negative->Get(WINDOW_ID));
+        EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+      }
+    }
+  };
+  check(true);
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int, const CGUIInfo&, std::string*) const override
+    { return false; }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  check(false);
+  providers.UnregisterProvider(&foreign);
+  check(true);
 }
 
 TEST(TestGUIProcessingObservation, CapabilityExpressionsRetainProducerAuthority)
@@ -10374,6 +10642,163 @@ TEST(TestGUIProcessingObservation, VideoMetadataLabelsAndSkinBooleanPublish)
   EXPECT_GT(work.SnapshotGuiWork(), generation);
 }
 
+
+TEST(TestGUIProcessingObservation, SkinStringPublishesOnlyEffectiveChanges)
+{
+  CScopedImageWakePort port;
+  ADDON::CSkinSettingString setting;
+  auto& work = port.current->WorkAvailable();
+  auto generation = work.SnapshotGuiWork();
+  setting.SetValue({});
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  setting.SetValue("first");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  const auto retained = setting.GetValue();
+  generation = work.SnapshotGuiWork();
+  setting.SetValue("first");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  setting.SetValue("second");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_EQ(retained, "first");
+  EXPECT_EQ(setting.GetValue(), "second");
+
+  CXBMCTinyXML xml;
+  ASSERT_TRUE(xml.Parse(std::string{R"(<setting id="test" type="string">third</setting>)"}));
+  ASSERT_NE(xml.RootElement(), nullptr);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(setting.Deserialize(xml.RootElement()));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_EQ(setting.GetValue(), "third");
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(setting.Deserialize(xml.RootElement()));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(setting.Deserialize(nullptr));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(setting.GetValue().empty());
+}
+
+TEST(TestGUIProcessingObservation, SkinStringReadsAndJsonRpcSharePublicationAuthority)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CScopedImageWakePort port;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+
+  class TestSkin : public ADDON::CSkinInfo
+  {
+  public:
+    using ADDON::CSkinInfo::CSkinInfo;
+    using ADDON::CSkinInfo::SettingsFromXML;
+  };
+  CXBMCTinyXML2 addonXml;
+  ASSERT_TRUE(addonXml.Parse(std::string{R"(<addon id="skin.test.notification" name="Skin notification test" version="1.0.0">
+    <extension point="xbmc.gui.skin"/>
+    <extension point="xbmc.addon.metadata"><platform>all</platform></extension>
+  </addon>)"}));
+  auto addon = ADDON::CAddonInfoBuilder::Generate(addonXml.RootElement(), ADDON::RepositoryDirInfo{});
+  ASSERT_NE(addon, nullptr);
+  auto skin = std::make_shared<TestSkin>(addon, RESOLUTION_INFO());
+  CXBMCTinyXML settings;
+  ASSERT_TRUE(settings.Parse(std::string{R"(<settings><setting id="test" type="string">17</setting></settings>)"}));
+  ASSERT_TRUE(skin->SettingsFromXML(settings, false));
+  gui.SetSkinInfo(skin);
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  const auto label = info.TranslateString("Skin.String(test)");
+  const auto numeric = info.TranslateString("Skin.Numeric(test)");
+  ASSERT_GT(label, 0);
+  ASSERT_GT(numeric, 0);
+  auto present = info.Register("Skin.String(test)", WINDOW_ID);
+  auto equal = info.Register("Skin.String(test,17)", WINDOW_ID);
+  ASSERT_TRUE(present);
+  ASSERT_TRUE(equal);
+  auto emptyWrapper = info.Register("String.IsEmpty(Skin.String(test))", WINDOW_ID);
+  auto equalWrapper = info.Register("String.IsEqual(Skin.String(test),17)", WINDOW_ID);
+  auto dynamicWrapper =
+      info.Register("String.IsEqual(Skin.String(test),Skin.String(test))", WINDOW_ID);
+  ASSERT_TRUE(emptyWrapper);
+  ASSERT_TRUE(equalWrapper);
+  ASSERT_TRUE(dynamicWrapper);
+  const auto check = [&](const std::string& expected, int expectedNumber, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(info.GetLabel(label, WINDOW_ID), expected);
+    int number = 0;
+    EXPECT_TRUE(info.GetInt(number, numeric, WINDOW_ID));
+    EXPECT_EQ(number, expectedNumber);
+    EXPECT_EQ(present->Get(WINDOW_ID), !expected.empty());
+    EXPECT_EQ(equal->Get(WINDOW_ID), expected == "17");
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto checkWrappers = [&](const std::string& expected, bool complete)
+  {
+    {
+      info.ResetCache();
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_EQ(emptyWrapper->Get(WINDOW_ID), expected.empty());
+      EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+    }
+    {
+      info.ResetCache();
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_EQ(equalWrapper->Get(WINDOW_ID), expected == "17");
+      EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+    }
+    {
+      info.ResetCache();
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_TRUE(dynamicWrapper->Get(WINDOW_ID));
+      EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+    }
+  };
+  check("17", 17, true);
+  checkWrappers("17", true);
+  auto generation = work.SnapshotGuiWork();
+  CVariant params(CVariant::VariantTypeObject);
+  CVariant result;
+  params["setting"] = "test";
+  params["value"] = "23";
+  ASSERT_EQ(JSONRPC::CSettingsOperations::SetSkinSettingValue("", nullptr, nullptr, params, result),
+            JSONRPC::OK);
+  EXPECT_EQ(result.asString(), "23");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("23", 23, true);
+  checkWrappers("23", true);
+  generation = work.SnapshotGuiWork();
+  ASSERT_EQ(JSONRPC::CSettingsOperations::SetSkinSettingValue("", nullptr, nullptr, params, result),
+            JSONRPC::OK);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int, const CGUIInfo&, std::string*) const override
+    {
+      return false;
+    }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  check("23", 23, false);
+  checkWrappers("23", false);
+  providers.UnregisterProvider(&foreign);
+  check("23", 23, true);
+  checkWrappers("23", true);
+  auto setting = std::dynamic_pointer_cast<ADDON::CSkinSettingString>(skin->GetSkinSetting("test"));
+  ASSERT_NE(setting, nullptr);
+  generation = work.SnapshotGuiWork();
+  setting->SetValue({});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("", -1, true);
+  checkWrappers("", true);
+}
 
 TEST(TestGUIProcessingObservation, ResourceSnapshotAcquisitionOwnsRacingPublication)
 {
@@ -11734,4 +12159,621 @@ TEST(TestGUIMediaWindow, RangePreparationRevocationRetainsWorkerSlotUntilComplet
   EXPECT_FALSE(state.Complete(old->token));
   EXPECT_EQ(latest, state.Start());
   EXPECT_EQ(latest, state.Complete(latest->token));
+}
+
+TEST(TestGUIProcessingObservation, IndexedControlStateChangesInvalidateInFlightObservation)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& work = port.current->WorkAvailable();
+
+  class CTestSemanticControl : public CGUIControl
+  {
+  public:
+    CTestSemanticControl() : CGUIControl(WINDOW_ID, CHILD_ID, 0, 0, 10, 10) {}
+    CGUIControl* Clone() const override { return new CTestSemanticControl(*this); }
+    void FinishHideAnimation()
+    {
+      UpdateStates(ANIM_TYPE_HIDDEN, ANIM_PROCESS_NORMAL, ANIM_STATE_APPLIED);
+    }
+  };
+
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* first = new CTestSemanticControl;
+  auto* second = new CTestSemanticControl;
+  window->AddControl(first);
+  window->AddControl(second); // duplicate IDs must not hide a producer's membership
+
+  GUIProcessingObservationScope scope(std::nullopt, true);
+  auto generation = work.SnapshotGuiWork();
+  second->SetFocus(true);
+  EXPECT_TRUE(second->HasFocus());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  second->SetFocus(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  second->SetVisible(false);
+  EXPECT_FALSE(second->IsVisible());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  second->SetVisible(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  second->SetEnabled(false);
+  EXPECT_TRUE(second->IsDisabled());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  second->SetEnabled(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  second->SetVisible(true, true);
+  EXPECT_TRUE(second->IsVisible());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  second->FinishHideAnimation();
+  EXPECT_FALSE(second->IsVisible());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  second->FinishHideAnimation();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  // A parent pointer alone is not membership (e.g. materialised layouts).
+  CTestSemanticControl detached;
+  detached.SetParentControl(window);
+  generation = work.SnapshotGuiWork();
+  detached.SetFocus(true);
+  detached.SetVisible(false);
+  detached.SetEnabled(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  detached.SetParentControl(nullptr);
+
+  // Observation collection is not permission to suppress real producer work.
+  generation = work.SnapshotGuiWork();
+  first->SetFocus(true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+}
+
+TEST(TestGUIProcessingObservation, IndexedGroupTopologyAndCachedFocusPublishSemanticChanges)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  GUIProcessingObservationScope scope(std::nullopt, true);
+  auto generation = work.SnapshotGuiWork();
+  auto* group = new CGUIControlGroup(WINDOW_ID, 0, 0, 0, 10, 10);
+  window->AddControl(group);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  auto* child = new CGUIControlGroup(WINDOW_ID, CHILD_ID, 0, 0, 10, 10);
+  group->AddControl(child);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  // A cached focus change can alter a query without changing a leaf flag.
+  CGUIMessage select(GUI_MSG_ITEM_SELECT, WINDOW_ID, 0, CHILD_ID);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(group->OnMessage(select));
+  EXPECT_EQ(CHILD_ID, group->GetFocusedControlID());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(group->OnMessage(select));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  CGUIMessage focused(GUI_MSG_FOCUSED, WINDOW_ID, CHILD_ID);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(window->OnMessage(focused));
+  EXPECT_EQ(CHILD_ID, window->GetFocusedControlID());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  window->ResetControlStates();
+  EXPECT_EQ(0, window->GetFocusedControlID());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(group->RemoveControl(child));
+  delete child;
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  group->ClearAll(); // clear cached focus even when the group is empty
+  EXPECT_EQ(0, group->GetFocusedControlID());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  group->ClearAll();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  CGUIControlGroup detached(WINDOW_ID, GROUP_ID, 0, 0, 10, 10);
+  detached.SetParentControl(window);
+  generation = work.SnapshotGuiWork();
+  auto* detachedChild = new CGUIControlGroup(WINDOW_ID, CHILD_ID, 0, 0, 10, 10);
+  detached.AddControl(detachedChild);
+  CGUIMessage detachedSelect(GUI_MSG_ITEM_SELECT, WINDOW_ID, GROUP_ID, CHILD_ID);
+  ASSERT_TRUE(detached.OnMessage(detachedSelect));
+  detached.ClearAll();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  detached.SetParentControl(nullptr);
+}
+
+TEST(TestGUIProcessingObservation, IndexedControlPredicatesRequireExactPublishedProducer)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* control = new CGUIControlGroup(WINDOW_ID, CHILD_ID, 0, 0, 10, 10);
+  window->AddControl(control);
+  auto visible = info.Register("Control.IsVisible(" + std::to_string(CHILD_ID) + ")", WINDOW_ID);
+  auto enabled = info.Register("Control.IsEnabled(" + std::to_string(CHILD_ID) + ")", WINDOW_ID);
+  ASSERT_TRUE(visible);
+  ASSERT_TRUE(enabled);
+  const auto check = [&](const auto& expression, bool expected, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(visible, true, true);
+  check(enabled, true, true);
+  auto generation = work.SnapshotGuiWork();
+  control->SetVisible(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(visible, false, true);
+  generation = work.SnapshotGuiWork();
+  control->SetEnabled(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(enabled, false, true);
+  control->SetVisible(true);
+  control->SetEnabled(true);
+  check(visible, true, true);
+  check(enabled, true, true);
+
+  // Duplicates may change which producer GetControl selects.
+  auto* duplicate = new CGUIControlGroup(WINDOW_ID, CHILD_ID, 0, 0, 10, 10);
+  window->AddControl(duplicate);
+  check(visible, true, false);
+  check(enabled, true, false);
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+  check(visible, true, true);
+
+  class ForeignProvider : public KODI::GUILIB::GUIINFO::CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int,
+                  const KODI::GUILIB::GUIINFO::CGUIInfo&, std::string*) const override
+    { return false; }
+    bool GetInt(int&, const CGUIListItem*, int,
+                const KODI::GUILIB::GUIINFO::CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int,
+                 const KODI::GUILIB::GUIINFO::CGUIInfo&) const override { return false; }
+  } foreign;
+  auto& providers = info.GetInfoProviders();
+  providers.RegisterProvider(&foreign, false);
+  check(visible, true, false);
+  providers.UnregisterProvider(&foreign);
+  check(visible, true, true);
+
+  ASSERT_TRUE(window->RemoveControl(control));
+  delete control;
+  check(visible, false, false);
+  class COpaqueControl : public CGUIControlGroup
+  {
+  public:
+    COpaqueControl() : CGUIControlGroup(WINDOW_ID, CHILD_ID, 0, 0, 10, 10) {}
+    bool IsVisible() const override { return true; }
+  };
+  window->AddControl(new COpaqueControl);
+  check(visible, true, false);
+  check(enabled, true, false);
+}
+
+TEST(TestGUIProcessingObservation, CachedWindowFocusDependencyRequiresPublishedIdentity)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  window->AddControl(new CGUIControlGroup(WINDOW_ID, CHILD_ID, 0, 0, 10, 10));
+  window->AddControl(new CGUIControlGroup(WINDOW_ID, GROUP_ID, 0, 0, 10, 10));
+  auto child = info.Register("Control.HasFocus(" + std::to_string(CHILD_ID) + ")", WINDOW_ID);
+  auto group = info.Register("Control.HasFocus(" + std::to_string(GROUP_ID) + ")", WINDOW_ID);
+  ASSERT_TRUE(child);
+  ASSERT_TRUE(group);
+
+  const auto check = [&](const auto& expression, bool expected, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  ASSERT_FALSE(window->HasPublishedCachedFocusID());
+  check(child, false, false);
+
+  CGUIMessage first(GUI_MSG_FOCUSED, WINDOW_ID, CHILD_ID);
+  auto generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(window->OnMessage(first));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  ASSERT_TRUE(window->HasPublishedCachedFocusID());
+  check(child, true, true);
+  check(group, false, true);
+
+  CGUIMessage second(GUI_MSG_FOCUSED, WINDOW_ID, GROUP_ID);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(window->OnMessage(second));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(child, false, true);
+  check(group, true, true);
+
+  generation = work.SnapshotGuiWork();
+  window->ResetControlStates();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  ASSERT_FALSE(window->HasPublishedCachedFocusID());
+  check(child, false, false);
+  check(group, false, false);
+}
+
+TEST(TestGUIProcessingObservation, IndexedGroupSelectedChildDependencyUsesPublishedIdentity)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* group = new CGUIControlGroup(WINDOW_ID, GROUP_ID, 0, 0, 10, 10);
+  window->AddControl(group);
+  group->AddControl(new CGUIControlGroup(WINDOW_ID, CHILD_ID, 0, 0, 10, 10));
+  const auto prefix = "ControlGroup(" + std::to_string(GROUP_ID) + ").HasFocus(";
+  auto selected = info.Register(prefix + std::to_string(CHILD_ID) + ")", WINDOW_ID);
+  auto recursive = info.Register(prefix + "0)", WINDOW_ID);
+  ASSERT_TRUE(selected);
+  ASSERT_TRUE(recursive);
+  const auto check = [&](const auto& expression, bool expected, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(selected, false, true);
+  check(recursive, false, false);
+
+  CGUIMessage select(GUI_MSG_ITEM_SELECT, WINDOW_ID, GROUP_ID, CHILD_ID);
+  auto generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(group->OnMessage(select));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(selected, true, true);
+  // Selecting a child does not itself grant recursive focus authority.
+  check(recursive, false, false);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(group->OnMessage(select));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  auto* duplicate = new CGUIControlGroup(WINDOW_ID, GROUP_ID, 0, 0, 10, 10);
+  ASSERT_TRUE(duplicate->OnMessage(select));
+  window->AddControl(duplicate);
+  check(selected, true, false);
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+  check(selected, true, true);
+
+  CGUIMessage reset(GUI_MSG_ITEM_SELECT, WINDOW_ID, GROUP_ID, 0);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(group->OnMessage(reset));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(selected, false, true);
+  ASSERT_TRUE(window->RemoveControl(group));
+  delete group;
+  check(selected, false, false);
+}
+
+TEST(TestGUIProcessingObservation, IndexedContainerSelectionAndContentPublishSemanticChanges)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& work = port.current->WorkAvailable();
+
+  class CTestContainer : public CGUIBaseContainer
+  {
+  public:
+    explicit CTestContainer(int id)
+      : CGUIBaseContainer(WINDOW_ID, id, 0, 0, 100, 100, VERTICAL, CScroller(0), 0)
+    {
+    }
+    CTestContainer* Clone() const override { return new CTestContainer(*this); }
+    void ChangeCursor(int cursor) { SetCursor(cursor); }
+    void ChangeOffset(int offset) { SetOffset(offset); }
+  };
+
+  class CTestProvider : public IListProvider
+  {
+  public:
+    CTestProvider() : IListProvider(WINDOW_ID) {}
+    std::unique_ptr<IListProvider> Clone() override
+    {
+      return std::make_unique<CTestProvider>(*this);
+    }
+    bool Update(bool forceRefresh) override
+    {
+      return std::exchange(changed, false) || forceRefresh;
+    }
+    void Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items) override
+    {
+      items = {std::make_shared<CFileItem>(label)};
+    }
+    bool OnClick(const std::shared_ptr<CGUIListItem>&) override { return false; }
+    bool changed{true};
+    std::string label{"First"};
+  };
+
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* container = new CTestContainer(CHILD_ID);
+  auto* provided = new CTestContainer(DEFAULT_CONTROL_ID);
+  window->AddControl(container);
+  window->AddControl(provided);
+  GUIProcessingObservationScope scope(std::nullopt, true);
+
+  auto generation = work.SnapshotGuiWork();
+  container->ChangeCursor(1);
+  EXPECT_EQ(1, container->GetSelectedItem());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  generation = work.SnapshotGuiWork();
+  container->ChangeCursor(1);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  container->ChangeOffset(2);
+  EXPECT_EQ(3, container->GetSelectedItem());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  container->ChangeOffset(2);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  container->ChangeCursor(0);
+  container->ChangeOffset(0);
+
+  CFileItemList first;
+  first.Add(std::make_shared<CFileItem>("First"));
+  CGUIMessage bind(GUI_MSG_LABEL_BIND, WINDOW_ID, CHILD_ID, 0, 0, &first);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(container->OnMessage(bind));
+  EXPECT_EQ(1u, container->GetRows());
+  EXPECT_EQ(0, container->GetSelectedItem());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  CFileItemList second;
+  second.Add(std::make_shared<CFileItem>("Second"));
+  CGUIMessage replace(GUI_MSG_LABEL_BIND, WINDOW_ID, CHILD_ID, 0, 0, &second);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(container->OnMessage(replace));
+  EXPECT_EQ(1u, container->GetRows());
+  EXPECT_EQ(0, container->GetSelectedItem());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  CGUIMessage reset(GUI_MSG_LABEL_RESET, WINDOW_ID, CHILD_ID);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(container->OnMessage(reset));
+  EXPECT_EQ(0u, container->GetRows());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(container->OnMessage(reset));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  auto provider = std::make_unique<CTestProvider>();
+  auto* providerState = provider.get();
+  generation = work.SnapshotGuiWork();
+  provided->SetListProvider(std::move(provider));
+  EXPECT_EQ(1u, provided->GetRows());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  provided->UpdateListProvider();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  providerState->label = "Replacement";
+  providerState->changed = true;
+  provided->UpdateListProvider();
+  EXPECT_EQ(1u, provided->GetRows());
+  EXPECT_EQ(0, provided->GetSelectedItem());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  CTestContainer detached(CHILD_ID);
+  detached.SetParentControl(window);
+  generation = work.SnapshotGuiWork();
+  detached.ChangeCursor(1);
+  detached.ChangeOffset(2);
+  ASSERT_TRUE(detached.OnMessage(bind));
+  ASSERT_TRUE(detached.OnMessage(reset));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  detached.SetParentControl(nullptr);
+}
+
+TEST(TestGUIProcessingObservation, IndexedContainerCursorDependencyRequiresPublishedIdentity)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& providers = gui.GetInfoManager().GetInfoProviders();
+  auto& work = port.current->WorkAvailable();
+
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* list =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  const CGUIInfo first(CONTAINER_POSITION, CHILD_ID, 0);
+  const CGUIInfo second(CONTAINER_POSITION, CHILD_ID, 1);
+  const CGUIInfo secondRow(CONTAINER_ROW, CHILD_ID, 1);
+  const CGUIInfo otherColumn(CONTAINER_COLUMN, CHILD_ID, 9);
+  const auto check = [&](const CGUIInfo& query, bool expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = !expected;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, WINDOW_ID, query));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto checkLabel = [&](const std::string& expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    std::string value;
+    ASSERT_TRUE(providers.GetLabel(value, nullptr, WINDOW_ID, first, nullptr));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+
+  check(first, true, true);
+  check(second, false, true);
+  check(secondRow, false, true);
+  check(otherColumn, true, true);
+  checkLabel("0", true);
+
+  auto* duplicate =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  check(first, true, false);
+  checkLabel("0", false);
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+
+  CFileItemList items;
+  items.Add(std::make_shared<CFileItem>("First"));
+  items.Add(std::make_shared<CFileItem>("Second"));
+  CGUIMessage bind(GUI_MSG_LABEL_BIND, WINDOW_ID, CHILD_ID, 1, 0, &items);
+  const auto generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(list->OnMessage(bind));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(first, false, true);
+  check(second, true, true);
+  check(secondRow, true, true);
+  checkLabel("1", true);
+
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    const auto& controlProvider = providers.GetGUIControlsInfoProvider();
+    EXPECT_FALSE(controlProvider.CanObserveIndexedContainerCursor(0, first));
+    EXPECT_FALSE(controlProvider.CanObserveIndexedContainerCursor(
+        WINDOW_ID, CGUIInfo(CONTAINER_POSITION, 0, 1)));
+    EXPECT_FALSE(controlProvider.CanObserveIndexedContainerCursor(
+        WINDOW_ID, CGUIInfo(CONTAINER_SCROLLING, CHILD_ID)));
+    EXPECT_FALSE(controlProvider.CanObserveIndexedContainerCursor(
+        WINDOW_ID, CGUIInfo(CONTAINER_HAS_NEXT, CHILD_ID)));
+  }
+  ASSERT_TRUE(window->RemoveControl(list));
+  delete list;
+
+  class COpaqueList : public CGUIListContainer
+  {
+  public:
+    COpaqueList()
+      : CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0)
+    {
+    }
+  };
+  window->AddControl(new COpaqueList);
+  check(first, true, false);
+  checkLabel("0", false);
 }

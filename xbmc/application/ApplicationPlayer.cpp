@@ -2258,7 +2258,9 @@ bool CApplicationPlayer::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork
   if (subtitleWork)
     *subtitleWork = false;
   const std::shared_ptr<const IPlayer> player = GetInternal();
-  return player && player->CanSkipPlayerGuiPassForRetainedVideo(subtitleWork);
+  // No player owns no player-side GUI obligation. This is not a video or
+  // presentation admission certificate; the caller still qualifies its scope.
+  return !player || player->CanSkipPlayerGuiPassForRetainedVideo(subtitleWork);
 }
 
 bool CApplicationPlayer::HasVisibleOverlay() const

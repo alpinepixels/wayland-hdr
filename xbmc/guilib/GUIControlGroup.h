@@ -55,6 +55,9 @@ public:
   void ResetAnimation(ANIMATION_TYPE anim) override;
   void ResetAnimations() override;
 
+  // A nonzero cached focus ID is published by SetFocusedControlID and ClearAll.
+  // A zero ID falls back to recursive child focus discovery.
+  bool HasPublishedCachedFocusID() const { return m_focusedControl != 0; }
   int GetFocusedControlID() const;
   CGUIControl *GetFocusedControl() const;
   virtual CGUIControl *GetFirstFocusableControl(int id);
@@ -89,6 +92,8 @@ protected:
   int  m_defaultControl;
   bool m_defaultAlways;
   int m_focusedControl;
+  void SetFocusedControlID(int id);
+  void NotifyGroupInformationChanged() const;
   bool m_renderFocusedLast;
 private:
   typedef std::vector< std::vector<CGUIControl *> * > COLLECTORTYPE;

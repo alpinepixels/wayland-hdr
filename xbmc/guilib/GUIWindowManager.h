@@ -306,7 +306,8 @@ public:
   // Context-independent numeric observations, published by the window owner.
   bool ObserveWindowVisible(int id) const;
   std::optional<bool> ObserveActiveModalDialog() const;
-  bool IsWindowActive(const std::string &xmlFile, bool ignoreClosing = true) const;
+  bool IsWindowActive(const std::string &xmlFile, bool ignoreClosing = true,
+                      bool* notificationQualified = nullptr) const;
   bool IsWindowVisible(const std::string &xmlFile) const;
   /*! \brief Checks if the given window is an addon window.
    *

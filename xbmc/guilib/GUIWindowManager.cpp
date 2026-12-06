@@ -1620,6 +1620,13 @@ bool CGUIWindowManager::IsRetainedVideoOsdEnabled()
 bool CGUIWindowManager::HasUnrenderedGuiChanges() const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  // The home composition has its own active control tree and publication gate.
+  // A dormant fullscreen window or OSD cannot certify or invalidate it.
+  // Keep the existing fullscreen diagnostic path for all other scopes.
+  if (GetActiveWindow() == WINDOW_HOME &&
+      !CServiceBroker::GetWinSystem()->GetGfxContext().IsFullScreenVideo())
+    return !CanRetainGuiOnlyWindow();
+
   constexpr uint64_t LATCH_EVALUATED = 1U << 0;
   constexpr uint64_t DIRTY_REGION_LIST_EVALUATED = 1U << 1;
   constexpr uint64_t PENDING_INVALIDATION_EVALUATED = 1U << 2;
@@ -1984,8 +1991,24 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
       winSystem->UsesNativeOwnerMediaExecution() &&
       GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
       dynamic_cast<CGUIWindowFullScreen*>(GetWindow(WINDOW_FULLSCREEN_VIDEO)) != nullptr;
+  // Audit the built-in home window through the same dependency collectors.
+  // Do not yet grant a home traversal authority to retire its maintenance
+  // deadline: the notification coverage of its providers is not qualified.
+  // Keep the attribution-only route off in ordinary, non-instrumented runs.
+  const bool observeHomeInformationDependencies = [&]()
+  {
+    if (!KODI::UTILS::CAUSAL::Enabled() || !winSystem->UsesNativeOwnerMediaExecution() ||
+        GetActiveWindow() != WINDOW_HOME)
+      return false;
+    const auto* home = GetWindow(WINDOW_HOME);
+    const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
+    return home && typeid(*home) == typeid(CGUIWindowHome) && skin &&
+           skin->ID() == "skin.estuary";
+  }();
   KODI::GUILIB::GUIProcessingObservationScope processingObservation(
-      nextAnimationDeadline, observeCompleteInformationDependencies);
+      nextAnimationDeadline,
+      observeCompleteInformationDependencies || observeHomeInformationDependencies,
+      observeCompleteInformationDependencies);
   m_dirtyregions.clear();
   const bool recordDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   uint64_t inactiveDialogCalls = 0;
@@ -3118,17 +3141,31 @@ bool CGUIWindowManager::IsWindowActive(int id, bool ignoreClosing /* = true */,
   return false; // window isn't active
 }
 
-bool CGUIWindowManager::IsWindowActive(const std::string &xmlFile, bool ignoreClosing /* = true */) const
+bool CGUIWindowManager::IsWindowActive(const std::string &xmlFile,
+                                       bool ignoreClosing /* = true */,
+                                       bool* notificationQualified) const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  // Window history, dialog membership and xmlfile property changes already
+  // publish GUI work. Closing animation authority must also be established
+  // for a matching dialog, just as for numeric activity queries.
+  if (notificationQualified)
+    *notificationQualified = true;
   CGUIWindow *window = GetWindow(GetActiveWindow());
   if (window && StringUtils::EqualsNoCase(URIUtils::GetFileName(window->GetProperty("xmlfile").asString()), xmlFile))
     return true;
   // run through the dialogs
   for (const auto& window : m_activeDialogs)
   {
-    if (StringUtils::EqualsNoCase(URIUtils::GetFileName(window->GetProperty("xmlfile").asString()), xmlFile) &&
-        (!ignoreClosing || !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE)))
+    if (!StringUtils::EqualsNoCase(
+            URIUtils::GetFileName(window->GetProperty("xmlfile").asString()), xmlFile))
+      continue;
+    if (notificationQualified && ignoreClosing &&
+        typeid(*window) != typeid(CGUIDialog) &&
+        typeid(*window) != typeid(CGUIDialogPlayerProcessInfo) &&
+        typeid(*window) != typeid(CGUIDialogSeekBar))
+      *notificationQualified = false;
+    if (!ignoreClosing || !window->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
       return true;
   }
   return false; // window isn't active

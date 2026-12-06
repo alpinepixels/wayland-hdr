@@ -116,15 +116,35 @@ bool CSkinSetting::Deserialize(const TiXmlElement* element)
 
 bool CSkinSettingString::Deserialize(const TiXmlElement* element)
 {
-  value.clear();
-
   if (!CSkinSetting::Deserialize(element))
+  {
+    SetValue({});
     return false;
+  }
 
-  if (element->FirstChild() != nullptr)
-    value = element->FirstChild()->Value();
-
+  SetValue(element->FirstChild() != nullptr ? element->FirstChild()->Value() : "");
   return true;
+}
+
+std::string CSkinSettingString::GetValue() const
+{
+  std::unique_lock lock(m_valueMutex);
+  return m_value;
+}
+
+void CSkinSettingString::SetValue(std::string_view value)
+{
+  {
+    std::unique_lock lock(m_valueMutex);
+    if (m_value == value)
+      return;
+    m_value = value;
+  }
+
+  // Publish only after the new value is visible to readers. All mutation
+  // routes, including JSON-RPC and resets, share this notification authority.
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 bool CSkinSettingString::SerializeSetting(TiXmlElement* element) const
@@ -132,7 +152,7 @@ bool CSkinSettingString::SerializeSetting(TiXmlElement* element) const
   if (element == nullptr)
     return false;
 
-  TiXmlText xmlValue(value);
+  TiXmlText xmlValue(GetValue());
   element->InsertEndChild(xmlValue);
 
   return true;
@@ -705,11 +725,11 @@ int CSkinInfo::GetInt(int setting) const
   return settingValueInt;
 }
 
-const std::string& CSkinInfo::GetString(int setting) const
+std::string CSkinInfo::GetString(int setting) const
 {
   const auto& it = m_strings.find(setting);
   if (it != m_strings.end())
-    return it->second->value;
+    return it->second->GetValue();
 
   return StringUtils::Empty;
 }
@@ -719,7 +739,7 @@ void CSkinInfo::SetString(int setting, std::string_view label)
   auto&& it = m_strings.find(setting);
   if (it != m_strings.end())
   {
-    it->second->value = label;
+    it->second->SetValue(label);
     m_settingsUpdateHandler->TriggerSave();
     return;
   }
@@ -807,7 +827,7 @@ void CSkinInfo::Reset(const std::string &setting)
   {
     if (StringUtils::EqualsNoCase(setting, settingstring->name))
     {
-      settingstring->value.clear();
+      settingstring->SetValue({});
       m_settingsUpdateHandler->TriggerSave();
       return;
     }
@@ -832,7 +852,7 @@ void CSkinInfo::Reset()
     settingbool->SetValue(false);
 
   for (const auto& [_, settingstring] : m_strings)
-    settingstring->value.clear();
+    settingstring->SetValue({});
 
   m_settingsUpdateHandler->TriggerSave();
 }

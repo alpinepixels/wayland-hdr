@@ -16,6 +16,7 @@
 #include <atomic>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string_view>
 #include <utility>
@@ -68,10 +69,15 @@ public:
 
   bool Deserialize(const TiXmlElement* element) override;
 
-  std::string value;
+  std::string GetValue() const;
+  void SetValue(std::string_view value);
 
 protected:
   bool SerializeSetting(TiXmlElement* element) const override;
+
+private:
+  mutable std::mutex m_valueMutex;
+  std::string m_value;
 };
 
 using CSkinSettingStringPtr = std::shared_ptr<CSkinSettingString>;
@@ -229,7 +235,7 @@ public:
   bool HasUserSettings(AddonInstanceId id = ADDON_SETTINGS_ID) override { return false; }
 
   int TranslateString(const std::string &setting);
-  const std::string& GetString(int setting) const;
+  std::string GetString(int setting) const;
   void SetString(int setting, std::string_view label);
 
   int TranslateBool(const std::string &setting);

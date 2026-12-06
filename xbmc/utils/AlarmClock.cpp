@@ -9,6 +9,7 @@
 #include "AlarmClock.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "events/EventLog.h"
 #include "events/NotificationEvent.h"
@@ -28,6 +29,16 @@ CAlarmClock::CAlarmClock() : CThread("AlarmClock")
 }
 
 CAlarmClock::~CAlarmClock() = default;
+
+void CAlarmClock::PublishAlarmPresence()
+{
+  auto names = std::make_shared<AlarmNames>();
+  for (const auto& event : m_event)
+    names->insert(event.first);
+  m_publishedAlarms.store(std::move(names), std::memory_order_release);
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
 
 void CAlarmClock::Start(const std::string& strName, float n_secs, const std::string& strCommand, bool bSilent /* false */, bool bLoop /* false */)
 {
@@ -76,7 +87,8 @@ void CAlarmClock::Start(const std::string& strName, float n_secs, const std::str
 
   event.watch.StartZero();
   std::unique_lock lock(m_events);
-  m_event.insert(make_pair(lowerName,event));
+  if (m_event.insert(make_pair(lowerName, event)).second)
+    PublishAlarmPresence();
   CLog::Log(LOGDEBUG, "started alarm with name: {}", lowerName);
 }
 
@@ -138,6 +150,7 @@ void CAlarmClock::Stop(const std::string& strName, bool bSilent /* false */)
 
   iter->second.watch.Stop();
   m_event.erase(iter);
+  PublishAlarmPresence();
 }
 
 void CAlarmClock::Process()

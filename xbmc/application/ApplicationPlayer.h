@@ -103,6 +103,8 @@ public:
   bool IsRenderingGuiLayer() const;
   bool IsRenderingVideoLayer() const;
   bool HasVisibleOverlay() const;
+  //! No player is a vacuous success: there is no player-side GUI work to service.
+  //! Does not qualify video playback or backend publication reuse.
   [[nodiscard]] bool CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork = nullptr) const;
   bool Supports(EINTERLACEMETHOD method) const;
   EINTERLACEMETHOD GetDeinterlacingMethodDefault() const;

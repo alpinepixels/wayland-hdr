@@ -48,7 +48,7 @@ int CSkinSettings::TranslateString(const std::string& setting) const
   return skin->TranslateString(setting);
 }
 
-const std::string& CSkinSettings::GetString(int setting) const
+std::string CSkinSettings::GetString(int setting) const
 {
   auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
   static const std::string empty;
@@ -202,7 +202,7 @@ void CSkinSettings::MigrateSettings(const std::shared_ptr<ADDON::CSkinInfo>& ski
     {
       int settingNumber = skin->TranslateString(settingName);
       if (settingNumber >= 0)
-        skin->SetString(settingNumber, std::dynamic_pointer_cast<ADDON::CSkinSettingString>(setting)->value);
+        skin->SetString(settingNumber, std::dynamic_pointer_cast<ADDON::CSkinSettingString>(setting)->GetValue());
     }
     else if (setting->GetType() == "bool")
     {

@@ -20,6 +20,29 @@ public:
   ~CGUIControlLookup(void) override = default;
 
   CGUIControl *GetControl(int id, std::vector<CGUIControl*> *idCollector = nullptr) override;
+
+  // Membership is independent of visibility and duplicate-ID lookup preference.
+  bool ContainsIndexedControl(const CGUIControl& control) const
+  {
+    if (!control.GetID())
+      return false;
+    const auto range = GetLookupControls(control.GetID());
+    for (auto it = range.first; it != range.second; ++it)
+    {
+      if (it->second == &control)
+        return true;
+    }
+    return false;
+  }
+  // A visibility-dependent duplicate-ID lookup is not a single producer.
+  bool HasUniqueIndexedControl(const CGUIControl& control) const
+  {
+    if (!control.GetID())
+      return false;
+    const auto range = GetLookupControls(control.GetID());
+    auto it = range.first;
+    return it != range.second && it->second == &control && ++it == range.second;
+  }
 protected:
   typedef std::multimap<int, CGUIControl *> LookupMap;
 

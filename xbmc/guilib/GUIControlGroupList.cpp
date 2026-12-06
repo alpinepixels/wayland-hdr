@@ -265,7 +265,7 @@ bool CGUIControlGroupList::OnMessage(CGUIMessage& message)
           continue;
         if (control->CanFocus() && IsControlOnScreen(offset, control))
         {
-          m_focusedControl = control->GetID();
+          SetFocusedControlID(control->GetID());
           break;
         }
         offset += Size(control) + m_itemGap;

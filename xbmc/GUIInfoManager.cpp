@@ -12252,8 +12252,11 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
     if (operand >= MULTI_INFO_START && operand <= MULTI_INFO_END)
     {
       const auto& label = GetMultiInfo(operand);
+      // The manager owns the string operation; the actual label read still
+      // has to establish provider authority through the observation scope.
       return observableSeekLabel(label.GetInfo()) || label.GetInfo() == PLAYER_ITEM_ART ||
-             label.GetInfo() == PLAYER_DURATION || observableScreenResolution(label);
+             label.GetInfo() == PLAYER_DURATION || label.GetInfo() == SKIN_STRING ||
+             observableScreenResolution(label);
     }
     return observableSeekLabel(operand) || operand == PVR_CHANNEL_NUMBER_INPUT ||
            operand == PLAYER_CHAPTERCOUNT || operand == PLAYER_CHAPTER ||
@@ -12268,14 +12271,15 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
       info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
     return GetMultiInfoValue(info.GetData2()) == INTEGER_VALUEOF;
 
-  // Literal window-property comparisons may enter dependency observation.
-  // The provider must still qualify the actual resolved window and context.
+  // Literal window-property and skin-string comparisons may enter dependency
+  // observation. The actual label provider must still qualify the read.
   // Dynamic operands retain their conservative dependency contract.
   if (info.GetInfo() != STRING_IS_EQUAL || info.GetData2() < 0 ||
       info.GetData1() < MULTI_INFO_START || info.GetData1() > MULTI_INFO_END)
     return false;
   const auto& operand = GetMultiInfo(info.GetData1());
-  return operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() != WINDOW_INVALID;
+  return (operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() != WINDOW_INVALID) ||
+         operand.GetInfo() == SKIN_STRING;
 }
 
 bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) const
@@ -12288,11 +12292,15 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
            info.GetInfo() == VIDEOPLAYER_CONTENT || info.GetInfo() == MUSICPLAYER_CONTENT ||
            ((info.GetInfo() == WINDOW_IS_ACTIVE || info.GetInfo() == WINDOW_IS_VISIBLE) &&
             info.GetData1() && info.GetData1() != WINDOW_INVALID) ||
-           (info.GetInfo() == WINDOW_IS_VISIBLE && !info.GetData1() &&
-            !info.GetData3().empty()) ||
-           info.GetInfo() == SKIN_BOOL ||
+           ((info.GetInfo() == WINDOW_IS_ACTIVE || info.GetInfo() == WINDOW_IS_VISIBLE) &&
+            !info.GetData1() && !info.GetData3().empty()) ||
+           info.GetInfo() == SKIN_BOOL || info.GetInfo() == SKIN_STRING ||
+           info.GetInfo() == SKIN_STRING_IS_EQUAL ||
            info.GetInfo() == CONTAINER_CONTENT ||
            info.GetInfo() == SYSTEM_HAS_RESOURCE_STATISTIC ||
+           info.GetInfo() == SYSTEM_HAS_ALARM ||
+           info.GetInfo() == CONTROL_IS_VISIBLE || info.GetInfo() == CONTROL_IS_ENABLED ||
+           info.GetInfo() == CONTROL_HAS_FOCUS || info.GetInfo() == CONTROL_GROUP_HAS_FOCUS ||
            CanObserveManagerBooleanDependency(info);
   }
   return IsPublishedPvrPlaybackCondition(condition) ||
@@ -12301,7 +12309,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
          condition == PLAYER_CAN_SEEK || condition == PLAYER_CAN_PAUSE ||
          condition == PLAYER_SUPPORTS_TEMPO || condition == PLAYER_HAS_GAME ||
          condition == PLAYER_IS_LIVE || condition == PLAYER_MUTED ||
-         condition == PLAYER_HAS_VIDEO ||
+         condition == PLAYER_HAS_MEDIA || condition == PLAYER_HAS_VIDEO ||
          condition == PLAYER_HAS_AUDIO || condition == PLAYER_HASDURATION ||
          condition == PLAYER_CHAPTERCOUNT ||
          condition == PLAYER_CHAPTER || condition == PLAYER_HAS_SCENE_MARKERS ||
@@ -12314,6 +12322,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
           condition <= static_cast<int>(PLAYER_REWINDING_32x)) ||
          (condition >= static_cast<int>(PLAYER_FORWARDING_2x) &&
           condition <= static_cast<int>(PLAYER_FORWARDING_32x)) ||
+         condition == SYSTEM_HAS_ACTIVE_MODAL_DIALOG ||
          condition == SYSTEM_ALWAYS_TRUE || condition == SYSTEM_ALWAYS_FALSE;
 }
 

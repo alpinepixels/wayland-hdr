@@ -12,7 +12,10 @@
 #include "threads/CriticalSection.h"
 #include "threads/Thread.h"
 
+#include <atomic>
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
 
 struct SAlarmClockEvent
@@ -40,7 +43,8 @@ public:
     //       No point checking it at the moment due to it only being called
     //       from GUIInfoManager (which is always lowercase)
     //    CLog::Log(LOGDEBUG,"checking for {}",strName);
-    return (m_event.contains(strName));
+    const auto names = m_publishedAlarms.load(std::memory_order_acquire);
+    return names && names->contains(strName);
   }
 
   double GetRemaining(const std::string& strName)
@@ -59,6 +63,11 @@ public:
   void Stop(const std::string& strName, bool bSilent = false);
   void Process() override;
 private:
+  // Presence is read by GUI expressions without taking the alarm worker lock.
+  // Publish only after a membership mutation under m_events.
+  using AlarmNames = std::set<std::string>;
+  void PublishAlarmPresence();
+  std::atomic<std::shared_ptr<const AlarmNames>> m_publishedAlarms{};
   std::map<std::string,SAlarmClockEvent> m_event;
   CCriticalSection m_events;
 

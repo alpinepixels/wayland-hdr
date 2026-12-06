@@ -420,7 +420,41 @@ void CGUIControl::SetFocus(bool focus)
     QueueAnimation(ANIM_TYPE_UNFOCUS);
   else if (!m_bHasFocus && focus)
     QueueAnimation(ANIM_TYPE_FOCUS);
-  m_bHasFocus = focus;
+  if (m_bHasFocus != focus)
+  {
+    m_bHasFocus = focus;
+    NotifyControlInformationChanged();
+  }
+}
+
+void CGUIControl::NotifyControlInformationChanged() const
+{
+  // GUI controls remain owned by the GUI thread / graphics-context contract.
+  // Materialised list layouts and detached clones can have parent pointers,
+  // but are not independent window-indexed information producers.
+  if (!GetID())
+    return;
+
+  auto port = CServiceBroker::GetAppPort();
+  if (!port)
+    return;
+
+  const CGUIControl* root = this;
+  while (root->GetParentControl())
+    root = root->GetParentControl();
+
+  const auto* window = dynamic_cast<const CGUIWindow*>(root);
+  if (!window || root == this || !window->ContainsIndexedControl(*this))
+    return;
+
+  auto* gui = CServiceBroker::GetGUI();
+  if (!gui || !CServiceBroker::GetWinSystem() ||
+      gui->GetWindowManager().GetWindow(window->GetID()) != window)
+    return;
+
+  // Unlike dirty-region propagation, a change discovered during Process
+  // invalidates a dependency read by an earlier control in that traversal.
+  port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 bool CGUIControl::OnMessage(CGUIMessage& message)
@@ -520,18 +554,24 @@ void CGUIControl::SetEnabled(bool bEnable)
   {
     m_enabled = bEnable;
     if (IsDisabled() != wasDisabled)
+    {
       SetInvalid();
+      NotifyControlInformationChanged();
+    }
   }
 }
 
 void CGUIControl::SetEnableCondition(const std::string &expression)
 {
+  const bool wasDisabled = IsDisabled();
   if (expression == "true")
     m_enabledFromSkinCondition = true;
   else if (expression == "false")
     m_enabledFromSkinCondition = false;
   else
     m_enableCondition = CServiceBroker::GetGUI()->GetInfoManager().Register(expression, GetParentID());
+  if (IsDisabled() != wasDisabled)
+    NotifyControlInformationChanged();
 }
 
 void CGUIControl::SetPosition(float posX, float posY)
@@ -661,6 +701,7 @@ void CGUIControl::SetHeight(float height)
 
 void CGUIControl::SetVisible(bool bVisible, bool setVisState)
 {
+  const bool wasVisible = CGUIControl::IsVisible();
   if (bVisible && setVisState)
   {  //! @todo currently we only update m_visible from GUI_MSG_VISIBLE (SET_CONTROL_VISIBLE)
      //!       otherwise we just set m_forceHidden
@@ -691,6 +732,8 @@ void CGUIControl::SetVisible(bool bVisible, bool setVisState)
       if (visibleAnim) visibleAnim->ResetAnimation();
     }
   }
+  if (CGUIControl::IsVisible() != wasVisible)
+    NotifyControlInformationChanged();
 }
 
 bool CGUIControl::HitTest(const CPoint &point) const
@@ -756,7 +799,10 @@ void CGUIControl::UpdateVisibility(const CGUIListItem *item)
     m_enabledFromSkinCondition = m_enableCondition->Get(INFO::DEFAULT_CONTEXT, item);
 
   if (IsDisabled() != disabled)
+  {
     MarkDirtyRegion();
+    NotifyControlInformationChanged();
+  }
 
   m_allowHiddenFocus.Update(INFO::DEFAULT_CONTEXT, item);
   if (UpdateColors(item))
@@ -773,6 +819,8 @@ bool CGUIControl::UpdateColors(const CGUIListItem* item)
 
 void CGUIControl::SetInitialVisibility()
 {
+  const bool wasVisible = CGUIControl::IsVisible();
+  const bool wasDisabled = IsDisabled();
   if (m_visibleCondition)
   {
     m_visibleFromSkinCondition = m_visibleCondition->Get(INFO::DEFAULT_CONTEXT);
@@ -795,10 +843,13 @@ void CGUIControl::SetInitialVisibility()
   UpdateColors(nullptr);
 
   MarkDirtyRegion();
+  if (CGUIControl::IsVisible() != wasVisible || IsDisabled() != wasDisabled)
+    NotifyControlInformationChanged();
 }
 
 void CGUIControl::SetVisibleCondition(const std::string &expression, const std::string &allowHiddenFocus)
 {
+  const bool wasVisible = CGUIControl::IsVisible();
   if (expression == "true")
     m_visible = VISIBLE;
   else if (expression == "false")
@@ -806,6 +857,8 @@ void CGUIControl::SetVisibleCondition(const std::string &expression, const std::
   else  // register with the infomanager for updates
     m_visibleCondition = CServiceBroker::GetGUI()->GetInfoManager().Register(expression, GetParentID());
   m_allowHiddenFocus.Parse(allowHiddenFocus, GetParentID());
+  if (CGUIControl::IsVisible() != wasVisible)
+    NotifyControlInformationChanged();
 }
 
 void CGUIControl::SetAnimations(const std::vector<CAnimation> &animations)
@@ -910,6 +963,7 @@ bool CGUIControl::HasAnimation(ANIMATION_TYPE type)
 
 void CGUIControl::UpdateStates(ANIMATION_TYPE type, ANIMATION_PROCESS currentProcess, ANIMATION_STATE currentState)
 {
+  const bool wasVisible = CGUIControl::IsVisible();
   // Make sure control is hidden or visible at the appropriate times
   // while processing a visible or hidden animation it needs to be visible,
   // but when finished a hidden operation it needs to be hidden
@@ -966,6 +1020,8 @@ void CGUIControl::UpdateStates(ANIMATION_TYPE type, ANIMATION_PROCESS currentPro
     if (currentProcess == ANIM_PROCESS_NORMAL && currentState == ANIM_STATE_APPLIED)
       OnUnFocus();
   }
+  if (CGUIControl::IsVisible() != wasVisible)
+    NotifyControlInformationChanged();
 }
 
 bool CGUIControl::Animate(unsigned int currentTime)

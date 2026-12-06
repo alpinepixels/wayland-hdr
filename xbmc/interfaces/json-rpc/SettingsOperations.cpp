@@ -848,7 +848,7 @@ JSONRPC_STATUS CSettingsOperations::GetSkinSettings(const std::string& method,
     }
     else if (setting->GetType() == "string")
     {
-      varSetting["value"] = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value;
+      varSetting["value"] = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->GetValue();
       varSetting["type"] = setting->GetType();
     }
     else
@@ -877,7 +877,7 @@ JSONRPC_STATUS CSettingsOperations::GetSkinSettingValue(const std::string& metho
 
   CVariant value;
   if (setting->GetType() == "string")
-    value = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value;
+    value = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->GetValue();
   else if (setting->GetType() == "bool")
     value = std::static_pointer_cast<ADDON::CSkinSettingBool>(setting)->GetValue();
   else
@@ -905,7 +905,8 @@ JSONRPC_STATUS CSettingsOperations::SetSkinSettingValue(const std::string& metho
     if (!value.isString())
       return InvalidParams;
 
-    result = std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->value = value.asString();
+    std::static_pointer_cast<ADDON::CSkinSettingString>(setting)->SetValue(value.asString());
+    result = value.asString();
   }
   else if (setting->GetType() == "bool")
   {

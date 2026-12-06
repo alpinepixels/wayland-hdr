@@ -63,12 +63,17 @@ class GUIProcessingObservationScope
 public:
   explicit GUIProcessingObservationScope(
       std::optional<GUIProcessingObservation::Clock::time_point> nextAnimationDeadline = std::nullopt,
-      bool observeCompleteInformationDependencies = false)
+      bool observeCompleteInformationDependencies = false,
+      bool permitCompleteInformationDependencies = true)
     : m_previous(m_current),
       m_nextAnimationDeadline(nextAnimationDeadline),
       m_informationCandidate(observeCompleteInformationDependencies)
   {
-    m_observation.informationDependenciesComplete = observeCompleteInformationDependencies;
+    // Candidate collection and permission to retire maintenance are independent.
+    // An attribution-only scope still collects every dependency witness, but
+    // cannot certify the traversal for extended sleep.
+    m_observation.informationDependenciesComplete =
+        observeCompleteInformationDependencies && permitCompleteInformationDependencies;
     if (m_previous)
     {
       m_previous->m_observation.skippedOrNestedTraversal = true;
