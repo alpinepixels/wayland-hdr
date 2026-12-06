@@ -220,6 +220,7 @@ protected:
 
   CScroller m_scroller;
 
+  void BindStaticMetadataWake();
   friend class CContainerUpdatingTestAccess;
   std::unique_ptr<IListProvider> m_listProvider;
 

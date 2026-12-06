@@ -400,6 +400,7 @@ void CGUIListItem::MetadataChanged()
 {
   SetInvalid();
   m_metadataRevision.fetch_add(1, std::memory_order_relaxed);
+  OnMetadataChanged();
 }
 
 void CGUIListItem::SetProperty(const std::string &strKey, const CVariant &value)

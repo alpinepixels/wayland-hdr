@@ -201,6 +201,7 @@ public:
 
 private:
   void MetadataChanged();
+  virtual void OnMetadataChanged() {}
   std::atomic<uint64_t> m_metadataRevision{0};
   bool m_bIsFolder{false}; ///< is item a folder or a file
   std::wstring m_sortLabel; // text for sorting. Need to be UTF16 for proper sorting

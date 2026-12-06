@@ -36,6 +36,8 @@ public:
   void SetDefaultItem(int item, bool always) override;
   int GetDefaultItem() const override;
   bool AlwaysFocusDefaultItem() const override;
+  // Bind only the exact native XML provider, before Fetch exposes its rows.
+  void BindMetadataWake(std::function<void()> wake);
   bool OwnsConstantXmlProperty(const CGUIListItem& item, const std::string& name) const;
 
 protected:
@@ -52,4 +54,7 @@ private:
   // Only XML-owned rows participate. Externally supplied shared rows retain
   // their existing conservative observation contract.
   std::vector<uint64_t> m_observedMetadataRevisions;
+  bool m_updatingMetadata{false};
+  // Declared last so the lease expires before provider members are destroyed.
+  std::shared_ptr<const std::function<void()>> m_metadataWake;
 };

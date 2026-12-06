@@ -137,6 +137,7 @@ CGUIBaseContainer::CGUIBaseContainer(const CGUIBaseContainer& other)
 {
   // Initialize CGUIControl
   m_bInvalidated = true;
+  BindStaticMetadataWake();
 
   for (const auto& item : other.m_items)
     m_items.emplace_back(std::make_shared<CGUIListItem>(*item));
@@ -1561,9 +1562,16 @@ void CGUIBaseContainer::LoadLayout(TiXmlElement *layout)
   }
 }
 
+void CGUIBaseContainer::BindStaticMetadataWake()
+{
+  if (auto* provider = dynamic_cast<CStaticListProvider*>(m_listProvider.get()))
+    provider->BindMetadataWake([this]() { NotifyControlInformationChanged(); });
+}
+
 void CGUIBaseContainer::LoadListProvider(TiXmlElement *content, int defaultItem, bool defaultAlways)
 {
   m_listProvider = IListProvider::Create(content, GetParentID());
+  BindStaticMetadataWake();
   if (m_listProvider)
     m_listProvider->SetDefaultItem(defaultItem, defaultAlways);
 }
@@ -1574,6 +1582,7 @@ void CGUIBaseContainer::SetListProvider(std::unique_ptr<IListProvider> provider)
     provider->OnReplace(*m_listProvider);
 
   m_listProvider = std::move(provider);
+  BindStaticMetadataWake();
   UpdateListProvider(true);
 }
 

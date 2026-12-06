@@ -19,6 +19,7 @@
 #include "interfaces/info/InfoBool.h"
 #include "utils/Variant.h"
 
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -85,6 +86,19 @@ public:
   const CGUIAction& GetClickActions() const { return m_clickActions; }
 
 private:
+  friend class CStaticListProvider;
+  void OnMetadataChanged() override;
+  // Bound once by the XML provider before rows are exposed. Copies do not
+  // inherit the publication lease.
+  struct MetadataWakeLease
+  {
+    MetadataWakeLease() = default;
+    MetadataWakeLease(const MetadataWakeLease&) {}
+    MetadataWakeLease& operator=(const MetadataWakeLease&) { return *this; }
+    std::weak_ptr<const std::function<void()>> callback;
+  };
+  MetadataWakeLease m_metadataWake;
+
   typedef std::vector< std::pair<KODI::GUILIB::GUIINFO::CGUIInfoLabel, std::string> > InfoVector;
   InfoVector m_info;
   std::vector<std::pair<std::string, CVariant>> m_constantXmlProperties;

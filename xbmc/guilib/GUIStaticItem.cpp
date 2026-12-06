@@ -12,6 +12,7 @@
 #include "GUIInfoManager.h"
 #include "ServiceBroker.h"
 #include "guilib/GUIComponent.h"
+#include "messaging/ApplicationMessenger.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 #include "utils/XMLUtils.h"
@@ -81,6 +82,20 @@ CGUIStaticItem::CGUIStaticItem(const CGUIStaticItem& other)
     m_visState(other.m_visState),
     m_clickActions(other.m_clickActions)
 {
+}
+
+void CGUIStaticItem::OnMetadataChanged()
+{
+  // Do not inspect GUI topology or invoke owner callbacks from a worker.
+  // The revision remains observable; worker mutation requires a separate
+  // owner handoff and is not certified by this route.
+  if (m_metadataWake.callback.expired())
+    return;
+  const auto messenger = CServiceBroker::GetAppMessenger();
+  if (!messenger || !messenger->IsProcessThread())
+    return;
+  if (const auto wake = m_metadataWake.callback.lock())
+    (*wake)();
 }
 
 bool CGUIStaticItem::HasConstantXmlProperty(const std::string& name) const

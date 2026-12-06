@@ -81,8 +81,29 @@ bool CStaticListProvider::Update(bool forceRefresh)
   return UpdateAt(forceRefresh, Clock::now());
 }
 
+void CStaticListProvider::BindMetadataWake(std::function<void()> wake)
+{
+  if (!m_xmlOwned || typeid(*this) != typeid(CStaticListProvider) || m_metadataWake)
+    return;
+  m_metadataWake = std::make_shared<const std::function<void()>>(
+      [this, wake = std::move(wake)]()
+      {
+        // UpdateAt already publishes through the container after traversal.
+        if (!m_updatingMetadata)
+          wake();
+      });
+  for (const auto& item : m_items)
+    item->m_metadataWake.callback = m_metadataWake;
+}
+
 bool CStaticListProvider::UpdateAt(bool forceRefresh, Clock::time_point now)
 {
+  struct UpdateGuard
+  {
+    bool& updating;
+    const bool previous;
+    ~UpdateGuard() { updating = previous; }
+  } guard{m_updatingMetadata, std::exchange(m_updatingMetadata, true)};
   bool changed = forceRefresh;
   m_itemPropertiesChanged = false;
   bool updatedProperties{false};

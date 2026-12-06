@@ -13662,6 +13662,92 @@ TEST(TestGUIProcessingObservation, OwnedStaticMetadataChangesPublishOnOwnerTrave
   delete list;
 }
 
+TEST(TestGUIProcessingObservation, OwnedStaticMetadataWakeFollowsProviderLifetime)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* list =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  list->LoadLayout(layout.RootElement());
+  list->AllocResources();
+  CXBMCTinyXML content;
+  ASSERT_TRUE(content.Parse(std::string{
+      R"(<content><item><label>Movies</label><property name="id">movies</property></item></content>)"}));
+  const auto install = [&]()
+  {
+    list->SetListProvider(std::make_unique<CStaticListProvider>(content.RootElement(), WINDOW_ID));
+  };
+  install();
+  constexpr unsigned int flags = INFOFLAG_LISTITEM_CONTAINER | INFOFLAG_LISTITEM_WRAP;
+  auto row = list->GetListItem(0, flags);
+  ASSERT_TRUE(row);
+  auto generation = work.SnapshotGuiWork();
+  row->SetProperty("id", CVariant("changed"));
+  EXPECT_GT(work.SnapshotGuiWork(), generation); // No provider traversal yet.
+  generation = work.SnapshotGuiWork();
+  row->SetProperty("id", CVariant("changed"));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  std::unique_ptr<CGUIListItem> clone(row->Clone());
+  ASSERT_TRUE(clone);
+  clone->SetLabel("Clone");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  ASSERT_TRUE(window->RemoveControl(list));
+  generation = work.SnapshotGuiWork();
+  row->SetLabel("Detached");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  window->AddControl(list);
+  generation = work.SnapshotGuiWork();
+  row->SetLabel("Attached");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  install();
+  const auto replacement = list->GetListItem(0, flags);
+  ASSERT_TRUE(replacement);
+  ASSERT_NE(replacement, row);
+  generation = work.SnapshotGuiWork();
+  row->SetProperty("id", CVariant("Retired"));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  replacement->SetArt("poster", "poster.png");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+
+  // Foreign shared rows never acquire an XML-owned publication lease.
+  auto foreign = std::make_shared<CGUIStaticItem>(CFileItem{});
+  list->SetListProvider(std::make_unique<CStaticListProvider>(
+      std::vector<CGUIStaticItemPtr>{foreign}));
+  generation = work.SnapshotGuiWork();
+  foreign->SetLabel("Foreign");
+  replacement->SetLabel("Retired replacement");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  install();
+  row = list->GetListItem(0, flags);
+  ASSERT_TRUE(row);
+  ASSERT_TRUE(window->RemoveControl(list));
+  delete list;
+  generation = work.SnapshotGuiWork();
+  row->SetLabel("After destruction");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+}
+
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;
