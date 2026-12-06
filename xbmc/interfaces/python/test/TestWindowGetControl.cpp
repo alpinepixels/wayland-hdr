@@ -1593,7 +1593,7 @@ public:
     provider.m_jobPending = true;
     provider.m_lastJobStartedAt = lastStart;
     // Model an earlier timer lifetime that has not retired yet.
-    return provider.m_nextJobTimer.Start(std::chrono::hours(1));
+    return provider.ArmRefreshTimerLocked(std::chrono::hours(1));
   }
   static void ObservePendingRefresh(CDirectoryProvider& provider,
                                     std::chrono::steady_clock::time_point now)
@@ -1601,7 +1601,30 @@ public:
     std::unique_lock lock(*provider.m_section);
     provider.ObservePendingRefreshLocked(now);
   }
-  static void DeliverTimeout(CDirectoryProvider& provider) { provider.OnTimeout(); }
+  static void DeliverTimeout(CDirectoryProvider& provider)
+  {
+    std::unique_lock lock(*provider.m_section);
+    provider.OnTimeout(provider.m_refreshTimerGeneration);
+  }
+  static std::uint64_t RefreshTimerGeneration(CDirectoryProvider& provider)
+  {
+    std::unique_lock lock(*provider.m_section);
+    return provider.m_refreshTimerGeneration;
+  }
+  static bool HasArmedRefreshTimer(CDirectoryProvider& provider)
+  {
+    std::unique_lock lock(*provider.m_section);
+    return provider.m_nextJobTimer && provider.m_nextJobTimer->IsRunning();
+  }
+  static void DeliverRetiredTimeoutAtDueDeadline(CDirectoryProvider& provider,
+                                                std::uint64_t generation)
+  {
+    std::unique_lock lock(*provider.m_section);
+    const auto start = provider.m_lastJobStartedAt;
+    provider.m_lastJobStartedAt = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    provider.OnTimeout(generation);
+    provider.m_lastJobStartedAt = start;
+  }
   static void ConfigureEventState(CDirectoryProvider& provider, bool completed)
   {
     std::unique_lock lock(*provider.m_section);
@@ -1709,13 +1732,13 @@ TEST_F(TestWindowGetControl, DirectoryPendingRefreshRetainsDeadlineAfterTimerRej
     EXPECT_FALSE(scope.GetObservation().earliestDeadline.has_value());
   }
 
-  // The accepted completion attempts to start a timer that is already running.
+  // The accepted completion replaces the previous running timer.
   current->OnJobComplete(id, false, nullptr);
   EXPECT_TRUE(provider.IsUpdating());
   const auto before = port.current->WorkAvailable()
                           .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation;
 
-  // A stale timeout must not admit the new request early or publish a wake.
+  // An early timeout must not admit the new request or publish a wake.
   CContainerUpdatingTestAccess::DeliverTimeout(provider);
   EXPECT_TRUE(provider.IsUpdating());
   EXPECT_EQ(port.current->WorkAvailable()
@@ -1737,6 +1760,39 @@ TEST_F(TestWindowGetControl, DirectoryPendingRefreshRetainsDeadlineAfterTimerRej
   }
   EXPECT_EQ(port.current->WorkAvailable()
                 .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation, before);
+}
+
+TEST_F(TestWindowGetControl, DirectoryHiddenRefreshReplacesRunningTimerAuthority)
+{
+  using namespace std::chrono_literals;
+  ScopedPropertyWakePort port;
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  constexpr unsigned int id = 0xfffffff4u;
+  auto current = CContainerUpdatingTestAccess::AdmitRequest(provider, id);
+  const auto start = std::chrono::steady_clock::now() + 1h;
+  ASSERT_TRUE(CContainerUpdatingTestAccess::SeedPendingRefresh(provider, start));
+  ASSERT_TRUE(CContainerUpdatingTestAccess::HasArmedRefreshTimer(provider));
+  const auto retired = CContainerUpdatingTestAccess::RefreshTimerGeneration(provider);
+
+  // Completion must arm a new lifetime without requiring a provider traversal
+  // or waiting for the previous timer to retire.
+  current->OnJobComplete(id, false, nullptr);
+  ASSERT_TRUE(provider.IsUpdating());
+  EXPECT_TRUE(CContainerUpdatingTestAccess::HasArmedRefreshTimer(provider));
+  EXPECT_NE(CContainerUpdatingTestAccess::RefreshTimerGeneration(provider), retired);
+  const auto before = port.current->WorkAvailable()
+                          .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation;
+
+  // Even a due replacement cannot be consumed by a retired timer callback.
+  CContainerUpdatingTestAccess::DeliverRetiredTimeoutAtDueDeadline(provider, retired);
+  EXPECT_TRUE(provider.IsUpdating());
+  EXPECT_TRUE(CContainerUpdatingTestAccess::HasArmedRefreshTimer(provider));
+  EXPECT_EQ(port.current->WorkAvailable()
+                .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation, before);
+  provider.Reset();
+  EXPECT_FALSE(CContainerUpdatingTestAccess::HasArmedRefreshTimer(provider));
+  EXPECT_FALSE(provider.IsUpdating());
 }
 
 TEST_F(TestWindowGetControl, DirectoryInvalidationPublishesEffectiveWorkerWake)

@@ -397,8 +397,7 @@ private:
 };
 
 CDirectoryProvider::CDirectoryProvider(const TiXmlElement* element, int parentID)
-  : IListProvider(parentID),
-    m_nextJobTimer(this)
+  : IListProvider(parentID)
 {
   assert(element);
   if (!element->NoChildren())
@@ -430,7 +429,6 @@ CDirectoryProvider::CDirectoryProvider(const TiXmlElement* element, int parentID
 CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other)
   : IListProvider(other),
     m_updateState(UpdateState::INVALIDATED),
-    m_nextJobTimer(this),
     m_url(other.m_url),
     m_target(other.m_target),
     m_sortMethod(other.m_sortMethod),
@@ -448,8 +446,10 @@ CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other)
 CDirectoryProvider::~CDirectoryProvider()
 {
   Reset();
-  // Drain the existing timer outside the provider section before members retire.
-  m_nextJobTimer.Stop(true);
+  // Reset revoked every timer. Drain callbacks outside the provider section
+  // before the provider and its shared state can be destroyed.
+  for (auto& timer : m_retiringRefreshTimers)
+    timer->Stop(true);
 }
 
 std::unique_ptr<IListProvider> CDirectoryProvider::Clone()
@@ -516,6 +516,30 @@ void CDirectoryProvider::ObservePendingRefreshLocked(RefreshClock::time_point no
   }
 }
 
+void CDirectoryProvider::RetireRefreshTimerLocked()
+{
+  if (m_nextJobTimer)
+  {
+    m_nextJobTimer->Stop(false);
+    m_retiringRefreshTimers.emplace_back(std::move(m_nextJobTimer));
+  }
+  // Only reclaim completed lifetimes here: a callback may still be waiting
+  // for the provider section, or may itself be executing this function.
+  std::erase_if(m_retiringRefreshTimers,
+                [](const auto& timer) { return !timer->IsRunning(); });
+}
+
+bool CDirectoryProvider::ArmRefreshTimerLocked(std::chrono::milliseconds delay)
+{
+  RetireRefreshTimerLocked();
+  const auto generation = ++m_refreshTimerGeneration;
+  auto timer = std::make_unique<CTimer>([this, generation]() { OnTimeout(generation); });
+  if (!timer->Start(delay))
+    return false;
+  m_nextJobTimer = std::move(timer);
+  return true;
+}
+
 void CDirectoryProvider::StartDirectoryJob()
 {
   std::unique_lock lock(*m_section);
@@ -523,7 +547,7 @@ void CDirectoryProvider::StartDirectoryJob()
     return;
   m_jobPending = false;
   m_lastJobStartedAt = RefreshClock::now();
-  m_nextJobTimer.Stop();
+  RetireRefreshTimerLocked();
 
   CLog::Log(LOGDEBUG, "CDirectoryProvider[{}]: refreshing...", m_currentUrl);
   auto registration = CreateJobCallback();
@@ -622,7 +646,7 @@ void CDirectoryProvider::Reset()
     }
     m_jobPending = false;
     m_lastJobStartedAt = {};
-    m_nextJobTimer.Stop();
+    RetireRefreshTimerLocked();
     m_items.clear();
     m_currentTarget.clear();
     m_currentUrl.clear();
@@ -695,10 +719,10 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
     }
     else
     {
-      // Preserve timer service for providers that are not being traversed.
-      // A rejected restart must not consume the provider's pending deadline;
-      // the accepted completion wake below lets the owner observe it.
-      m_nextJobTimer.Start(delay);
+      // Hidden providers need their own armed deadline even when a previous
+      // timer lifetime is still retiring. Never join it while holding the section.
+      if (!ArmRefreshTimerLocked(delay))
+        CLog::Log(LOGERROR, "CDirectoryProvider: failed to arm pending refresh timer");
     }
   }
 
@@ -710,12 +734,14 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
     port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
-void CDirectoryProvider::OnTimeout()
+void CDirectoryProvider::OnTimeout(std::uint64_t generation)
 {
   std::unique_lock lock(*m_section);
 
-  // A timeout extracted before reset or replacement may arrive late. It
-  // can only service the currently pending request at its own deadline.
+  // Retired timer lifetimes have no authority over a replacement request,
+  // even if its deadline has already arrived.
+  if (!m_nextJobTimer || generation != m_refreshTimerGeneration)
+    return;
   if (ServicePendingRefreshLocked(RefreshClock::now()) && !m_jobID)
   {
     // Admission failed; the observable updating state may have cleared.

@@ -15,6 +15,7 @@
 #include "threads/Timer.h"
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,8 +49,7 @@ public:
 };
 
 class CDirectoryProvider : public IListProvider,
-                           public ISubscriberCallback,
-                           private ITimerCallback
+                           public ISubscriberCallback
 {
 public:
   enum class BrowseMode
@@ -109,15 +109,20 @@ private:
   void ObservePendingRefreshLocked(RefreshClock::time_point now);
   void StartDirectoryJob();
 
-  // ITimerCallback implementation
-  void OnTimeout() override;
+  bool ArmRefreshTimerLocked(std::chrono::milliseconds delay);
+  void RetireRefreshTimerLocked();
+  void OnTimeout(std::uint64_t generation);
 
   UpdateState m_updateState{UpdateState::OK};
   unsigned int m_jobID = 0;
   std::shared_ptr<CRequestCallback> m_jobCallback;
   bool m_jobPending{false};
   RefreshClock::time_point m_lastJobStartedAt;
-  CTimer m_nextJobTimer;
+  // Each armed deadline owns a distinct one-shot timer lifetime. A retiring
+  // callback cannot consume a newer deadline, and must be drained before destruction.
+  std::uint64_t m_refreshTimerGeneration{0};
+  std::unique_ptr<CTimer> m_nextJobTimer;
+  std::vector<std::unique_ptr<CTimer>> m_retiringRefreshTimers;
 
   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_url;
   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_target;
