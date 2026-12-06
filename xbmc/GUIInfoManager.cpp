@@ -12157,7 +12157,7 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
     };
     if (operand >= MULTI_INFO_START && operand <= MULTI_INFO_END)
     {
-      const auto label = GetMultiInfo(operand);
+      const auto& label = GetMultiInfo(operand);
       return observableSeekLabel(label.GetInfo()) || label.GetInfo() == PLAYER_ITEM_ART ||
              label.GetInfo() == PLAYER_DURATION || observableScreenResolution(label);
     }
@@ -12172,7 +12172,7 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
          id == INTEGER_LESS_OR_EQUAL) &&
         (info.GetData1() == PLAYER_CHAPTERCOUNT || info.GetData1() == PLAYER_CHAPTER))) &&
       info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
-    return GetMultiInfo(info.GetData2()).GetInfo() == INTEGER_VALUEOF;
+    return GetMultiInfoValue(info.GetData2()) == INTEGER_VALUEOF;
 
   // Literal window-property comparisons may enter dependency observation.
   // The provider must still qualify the actual resolved window and context.
@@ -12180,7 +12180,7 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
   if (info.GetInfo() != STRING_IS_EQUAL || info.GetData2() < 0 ||
       info.GetData1() < MULTI_INFO_START || info.GetData1() > MULTI_INFO_END)
     return false;
-  const auto operand = GetMultiInfo(info.GetData1());
+  const auto& operand = GetMultiInfo(info.GetData1());
   return operand.GetInfo() == WINDOW_PROPERTY && operand.GetData1() != WINDOW_INVALID;
 }
 
@@ -12189,7 +12189,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
   condition = std::abs(condition);
   if (condition >= MULTI_INFO_START && condition <= MULTI_INFO_END)
   {
-    const auto info = GetMultiInfo(condition);
+    const auto& info = GetMultiInfo(condition);
     return info.GetInfo() == PLAYER_HASPERFORMEDSEEK ||
            info.GetInfo() == VIDEOPLAYER_CONTENT || info.GetInfo() == MUSICPLAYER_CONTENT ||
            ((info.GetInfo() == WINDOW_IS_ACTIVE || info.GetInfo() == WINDOW_IS_VISIBLE) &&
@@ -12314,7 +12314,7 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
             int iResolvedInfo2 = ResolveMultiInfo(info2);
             if (iResolvedInfo2 != 0)
             {
-              const GUIINFO::CGUIInfo resolvedInfo2 = GetMultiInfo(iResolvedInfo2);
+              const GUIINFO::CGUIInfo& resolvedInfo2 = GetMultiInfo(iResolvedInfo2);
               if (resolvedInfo2.GetInfoFlag() & INFOFLAG_LISTITEM_CONTAINER)
                 item2 = GUIINFO::GetCurrentListItem(
                     contextWindow, resolvedInfo2.GetData1()); // data1 contains the container id
@@ -12449,12 +12449,10 @@ bool CGUIInfoManager::GetMultiInfoInt(int& value,
   return m_infoProviders.GetInt(value, m_currentFile.get(), contextWindow, info);
 }
 
-std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& constinfo,
+std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& info,
                                                int contextWindow,
                                                std::string* fallback) const
 {
-  CGUIInfo info(constinfo);
-
   if (info.GetInfo() >= LISTITEM_START && info.GetInfo() <= LISTITEM_END)
   {
     const std::shared_ptr<CGUIListItem> item = GUIINFO::GetCurrentListItem(
@@ -12477,7 +12475,11 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& constinfo,
     {
       // resolve the addon id
       const std::string addonId = GetLabel(info.GetData1(), contextWindow);
-      info = CGUIInfo(info.GetInfo(), addonId);
+      const CGUIInfo resolved(info.GetInfo(), addonId);
+      std::string strValue;
+      m_infoProviders.GetLabel(strValue, m_currentFile.get(), contextWindow, resolved, fallback,
+                               true);
+      return strValue;
     }
   }
 
@@ -12621,14 +12623,15 @@ int CGUIInfoManager::GetMultiInfoValue(int id) const
   return m_multiInfo[index].GetInfo();
 }
 
-CGUIInfo CGUIInfoManager::GetMultiInfo(int id) const
+const CGUIInfo& CGUIInfoManager::GetMultiInfo(int id) const
 {
   std::unique_lock lock(m_critMultiInfo);
   const size_t index = static_cast<size_t>(id) - MULTI_INFO_START;
   // Guards an id AddMultiInfo never returned: the range is wider than the
   // vector, and ResolveMultiInfo() feeds a block's own data back in as an id.
+  static const CGUIInfo noInfo(0); // no info, which every provider declines
   if (index >= m_multiInfo.size())
-    return CGUIInfo(0); // no info, which every provider declines
+    return noInfo;
   return m_multiInfo[index];
 }
 

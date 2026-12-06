@@ -8,12 +8,14 @@
 
 #pragma once
 
+#include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoProviders.h"
 #include "interfaces/info/InfoBool.h"
 #include "interfaces/info/SkinVariable.h"
 #include "messaging/IMessageTarget.h"
 #include "threads/CriticalSection.h"
 
+#include <deque>
 #include <map>
 #include <memory>
 #include <set>
@@ -229,14 +231,14 @@ private:
   int AddMultiInfo(const KODI::GUILIB::GUIINFO::CGUIInfo& info);
 
   /*!
-   \brief One registered multi-info block, by value.
+   \brief One immutable registered multi-info block.
 
-   A reference into m_multiInfo cannot be held: any thread translating an info
-   string it has not seen before appends to the vector, and the reallocation
-   that follows frees what the reference points at. Callers get a copy taken
-   under the lock instead.
+   Registration is append-only and deque insertion at the end preserves references
+   to existing entries. The lock protects lookup and registration, not evaluation.
+   Clear() deliberately preserves the registry; references remain valid until
+   manager destruction (which must not overlap active evaluation).
    */
-  KODI::GUILIB::GUIINFO::CGUIInfo GetMultiInfo(int id) const;
+  const KODI::GUILIB::GUIINFO::CGUIInfo& GetMultiInfo(int id) const;
 
   /*!
    \brief The info number of one registered multi-info block.
@@ -253,8 +255,8 @@ private:
   void SetCurrentSongTag(const MUSIC_INFO::CMusicInfoTag& tag);
   void SetCurrentVideoTag(const CVideoInfoTag& tag);
 
-  // Vector of multiple information mapped to a single integer lookup
-  std::vector<KODI::GUILIB::GUIINFO::CGUIInfo> m_multiInfo;
+  // Append-only, immutable after registration; never erase or replace entries.
+  std::deque<KODI::GUILIB::GUIINFO::CGUIInfo> m_multiInfo;
   mutable CCriticalSection m_critMultiInfo;
 
   // Current playing stuff

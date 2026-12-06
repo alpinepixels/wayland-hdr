@@ -8,6 +8,7 @@
 
 #include "GUIInfoManager.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "guilib/guiinfo/GUIInfoProvider.h"
 #include "settings/DisplaySettings.h"
 #include "windowing/GraphicContext.h"
 
@@ -156,4 +157,110 @@ TEST(TestGraphicContextFPS, InvalidCatalogueLookupPreservesFallback)
     context.SetFPS(50.0f);
     EXPECT_FLOAT_EQ(context.GetFPS(), 50.0f);
   }
+}
+
+
+namespace
+{
+class MultiInfoTestProvider : public CGUIInfoProvider
+{
+public:
+  explicit MultiInfoTestProvider(CGUIInfoManager& manager) : m_manager(manager) {}
+
+  bool InitCurrentItem(CFileItem*) override { return false; }
+  bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+
+  bool GetLabel(std::string& value,
+                const CFileItem*,
+                int contextWindow,
+                const CGUIInfo& info,
+                std::string*) const override
+  {
+    if (info.GetInfo() == SYSTEM_ADDON_TITLE)
+    {
+      value = info.GetData3();
+      return true;
+    }
+    if (info.GetInfo() != MUSICPLAYER_PROPERTY)
+      return false;
+
+    if (m_checkReentry && !m_outer)
+    {
+      m_outer = &info;
+      const std::string property = info.GetData3();
+      // Grow the registry while the original definition is in use. Neither
+      // append nor nested evaluation may replace or invalidate that definition.
+      for (int i = 0; i < 512; ++i)
+        EXPECT_GT(m_manager.TranslateString("Integer.ValueOf(" + std::to_string(i) + ")"), 0);
+      EXPECT_EQ(m_manager.GetLabel(m_propertyId, contextWindow), m_value);
+      EXPECT_EQ(info.GetData3(), property);
+      m_outer = nullptr;
+    }
+    else if (m_outer)
+    {
+      EXPECT_EQ(&info, m_outer);
+      m_observedReentry = true;
+    }
+    value = m_value;
+    return true;
+  }
+
+  int m_propertyId{0};
+  bool m_checkReentry{false};
+  mutable bool m_observedReentry{false};
+  std::string m_value{"plugin.video.first"};
+
+private:
+  CGUIInfoManager& m_manager;
+  mutable const CGUIInfo* m_outer{nullptr};
+};
+} // namespace
+
+TEST(TestMultiInfoEvaluation, RegisteredDefinitionSurvivesAppendAndNestedLookup)
+{
+  CGUIInfoManager manager;
+  MultiInfoTestProvider provider(manager);
+  manager.GetInfoProviders().RegisterProvider(&provider, false);
+  const std::string expression = "MusicPlayer.Property(a-long-multi-info-property-name)";
+  provider.m_propertyId = manager.TranslateString(expression);
+  ASSERT_GE(provider.m_propertyId, MULTI_INFO_START);
+  provider.m_checkReentry = true;
+  EXPECT_EQ(manager.GetLabel(provider.m_propertyId, 0), provider.m_value);
+  EXPECT_TRUE(provider.m_observedReentry);
+  provider.m_checkReentry = false;
+  manager.Clear();
+  EXPECT_EQ(manager.TranslateString(expression), provider.m_propertyId);
+  EXPECT_EQ(manager.GetLabel(provider.m_propertyId, 0), provider.m_value);
+  manager.GetInfoProviders().UnregisterProvider(&provider);
+}
+
+TEST(TestMultiInfoEvaluation, DynamicAddonLabelResolvesWithoutChangingDefinition)
+{
+  CGUIInfoManager manager;
+  MultiInfoTestProvider provider(manager);
+  manager.GetInfoProviders().RegisterProvider(&provider, false);
+  const std::string expression = "System.AddonTitle(MusicPlayer.Property(addon-id))";
+  const int id = manager.TranslateString(expression);
+  ASSERT_GE(id, MULTI_INFO_START);
+  EXPECT_EQ(manager.GetLabel(id, 0), "plugin.video.first");
+  provider.m_value = "plugin.video.second";
+  EXPECT_EQ(manager.GetLabel(id, 0), "plugin.video.second");
+  EXPECT_EQ(manager.TranslateString(expression), id);
+  manager.GetInfoProviders().UnregisterProvider(&provider);
+}
+
+TEST(TestMultiInfoEvaluation, IntegerLookupAndRegistrationIdentityRemainStable)
+{
+  CGUIInfoManager manager;
+  const int id = manager.TranslateString("Integer.ValueOf(12345)");
+  ASSERT_GE(id, MULTI_INFO_START);
+  int value = 0;
+  ASSERT_TRUE(manager.GetInt(value, id, 0));
+  EXPECT_EQ(value, 12345);
+  for (int i = 0; i < 512; ++i)
+    EXPECT_NE(manager.TranslateString("Integer.ValueOf(" + std::to_string(i) + ")"), id);
+  EXPECT_EQ(manager.TranslateString("Integer.ValueOf(12345)"), id);
+  ASSERT_TRUE(manager.GetInt(value, id, 0));
+  EXPECT_EQ(value, 12345);
 }
