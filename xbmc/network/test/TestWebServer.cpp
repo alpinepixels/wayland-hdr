@@ -13,8 +13,11 @@
 #include "PasswordManager.h"
 #include "ServiceBroker.h"
 #include "URL.h"
+#include "cores/IPlayer.h"
+#include "cores/VideoPlayer/DVDMessage.h"
 #include "filesystem/CurlFile.h"
 #include "filesystem/File.h"
+#include "FileItem.h"
 #include "interfaces/json-rpc/JSONRPC.h"
 #include "network/DNSNameCache.h"
 #include "network/WebServer.h"
@@ -29,6 +32,7 @@
 
 #include <errno.h>
 #include <memory>
+#include <atomic>
 #include <stdlib.h>
 #include <string_view>
 
@@ -384,6 +388,87 @@ std::unique_ptr<CHTTPJsonRpcHandler> TestWebServer::s_jsonRpcHandler;
 std::unique_ptr<CHTTPVfsHandler> TestWebServer::s_vfsHandler;
 std::string TestWebServer::s_baseUrl;
 
+namespace
+{
+class CPlaybackMimeProbeHandler final : public IHTTPRequestHandler
+{
+public:
+  CPlaybackMimeProbeHandler(std::atomic<unsigned int>& headRequests,
+                            std::atomic<unsigned int>& fallbackGets,
+                            int status,
+                            std::string mimeType)
+    : m_headRequests(headRequests),
+      m_fallbackGets(fallbackGets),
+      m_status(status),
+      m_mimeType(std::move(mimeType))
+  {
+  }
+
+  IHTTPRequestHandler* Create(const HTTPRequest& request) const override
+  {
+    return new CPlaybackMimeProbeHandler(request, m_headRequests, m_fallbackGets, m_status,
+                                         m_mimeType);
+  }
+
+  bool CanHandleRequest(const HTTPRequest& request) const override
+  {
+    return request.pathUrl == "/playback-mime-probe";
+  }
+
+  MHD_RESULT HandleRequest() override
+  {
+    if (m_request.method == HEAD)
+      ++m_headRequests;
+    else if (m_request.method == GET)
+      ++m_fallbackGets;
+    m_response.type = HTTPMemoryDownloadNoFreeCopy;
+    m_response.status = m_status;
+    m_response.contentType = m_mimeType;
+    m_response.totalLength = m_data.size();
+    m_responseRange.SetData(m_data.c_str(), m_data.size());
+    return MHD_YES;
+  }
+
+  HttpResponseRanges GetResponseData() const override { return {m_responseRange}; }
+
+private:
+  CPlaybackMimeProbeHandler(const HTTPRequest& request,
+                            std::atomic<unsigned int>& headRequests,
+                            std::atomic<unsigned int>& fallbackGets,
+                            int status,
+                            std::string mimeType)
+    : IHTTPRequestHandler(request),
+      m_headRequests(headRequests),
+      m_fallbackGets(fallbackGets),
+      m_status(status),
+      m_mimeType(std::move(mimeType))
+  {
+  }
+
+  std::atomic<unsigned int>& m_headRequests;
+  std::atomic<unsigned int>& m_fallbackGets;
+  int m_status;
+  std::string m_mimeType;
+  const std::string m_data{"x"};
+  CHttpResponseRange m_responseRange;
+};
+
+class CScopedRequestHandlerRegistration
+{
+public:
+  CScopedRequestHandlerRegistration(CWebServer& server, IHTTPRequestHandler& handler)
+    : m_server(server), m_handler(handler)
+  {
+    m_server.RegisterRequestHandler(&m_handler);
+  }
+  ~CScopedRequestHandlerRegistration() { m_server.UnregisterRequestHandler(&m_handler); }
+
+private:
+  CWebServer& m_server;
+  IHTTPRequestHandler& m_handler;
+};
+} // namespace
+
 TEST(TestWebServerLifecycle, IsStarted)
 {
   CWebServer server;
@@ -417,6 +502,147 @@ TEST_F(TestWebServer, TwoServersDoNotShareAPort)
 
   other.Stop();
   EXPECT_EQ(0, other.GetPort());
+}
+
+TEST_F(TestWebServer, PlaybackMimeObservationReusesOnlySuccessfulSameSourceProbe)
+{
+  std::atomic<unsigned int> headRequests{0};
+  std::atomic<unsigned int> fallbackGets{0};
+  CPlaybackMimeProbeHandler handler(headRequests, fallbackGets, MHD_HTTP_OK, "video/mp4");
+  CScopedRequestHandlerRegistration registration(*s_webserver, handler);
+
+  CFileItem prepared(GetUrl("playback-mime-probe"), false);
+  CPlaybackMimeTypeObservation observation;
+  prepared.FillInMimeType(true, &observation);
+  ASSERT_EQ(1U, headRequests.load());
+  ASSERT_EQ("video/mp4", prepared.GetMimeType());
+  ASSERT_TRUE(observation.IsValid());
+
+  // This is the same operation used at VideoPlayer initial-open and replacement boundaries.
+  prepared.SetMimeTypeForInternetFile(&observation);
+  EXPECT_EQ(1U, headRequests.load());
+  EXPECT_EQ("video/mp4", prepared.GetMimeType());
+
+  // A later replay has no per-open observation and must perform its own MIME probe.
+  CFileItem replay(GetUrl("playback-mime-probe"), false);
+  replay.SetMimeTypeForInternetFile();
+  EXPECT_EQ(2U, headRequests.load());
+}
+
+TEST_F(TestWebServer, PlaybackMimeObservationMissesOnChangedSourceAndFailedLookup)
+{
+  {
+    std::atomic<unsigned int> headRequests{0};
+    std::atomic<unsigned int> fallbackGets{0};
+    CPlaybackMimeProbeHandler handler(headRequests, fallbackGets, MHD_HTTP_OK, "video/mp4");
+    CScopedRequestHandlerRegistration registration(*s_webserver, handler);
+    CFileItem prepared(GetUrl("playback-mime-probe"), false);
+    CPlaybackMimeTypeObservation observation;
+    prepared.FillInMimeType(true, &observation);
+    ASSERT_EQ(1U, headRequests.load());
+
+    CFileItem changed(GetUrl("playback-mime-probe?different=1"), false);
+    changed.SetMimeType(prepared.GetMimeType());
+    changed.SetMimeTypeForInternetFile(&observation);
+    EXPECT_EQ(2U, headRequests.load());
+
+    CFileItem changedMime = prepared;
+    changedMime.SetMimeType("video/webm");
+    EXPECT_FALSE(changedMime.MatchesPlaybackMimeTypeObservation(observation));
+    changedMime.SetMimeTypeForInternetFile(&observation);
+    EXPECT_EQ(3U, headRequests.load());
+
+    CFileItem lookupDisabled = prepared;
+    lookupDisabled.SetContentLookup(false);
+    EXPECT_FALSE(lookupDisabled.MatchesPlaybackMimeTypeObservation(observation));
+    lookupDisabled.SetMimeTypeForInternetFile(&observation);
+    EXPECT_EQ(3U, headRequests.load());
+  }
+
+  std::atomic<unsigned int> failedHeadRequests{0};
+  std::atomic<unsigned int> failedFallbackGets{0};
+  CPlaybackMimeProbeHandler missing(failedHeadRequests, failedFallbackGets, MHD_HTTP_NOT_FOUND,
+                                    "video/mp4");
+  CScopedRequestHandlerRegistration failedRegistration(*s_webserver, missing);
+  CFileItem failed(GetUrl("playback-mime-probe"), false);
+  CPlaybackMimeTypeObservation failedObservation;
+  failed.FillInMimeType(true, &failedObservation);
+  EXPECT_EQ("application/octet-stream", failed.GetMimeType());
+  EXPECT_FALSE(failedObservation.IsValid());
+  failed.SetMimeTypeForInternetFile(&failedObservation);
+  EXPECT_EQ(2U, failedHeadRequests.load());
+  EXPECT_EQ(0U, failedFallbackGets.load());
+}
+
+TEST_F(TestWebServer, PlaybackMimeObservationTravelsOnlyWithItsPlayerOptionsValue)
+{
+  std::atomic<unsigned int> headRequests{0};
+  std::atomic<unsigned int> fallbackGets{0};
+  CPlaybackMimeProbeHandler handler(headRequests, fallbackGets, MHD_HTTP_OK, "video/mp4");
+  CScopedRequestHandlerRegistration registration(*s_webserver, handler);
+
+  CFileItem initial(GetUrl("playback-mime-probe"), false);
+  CPlayerOptions initialOptions;
+  initial.FillInMimeType(true, &initialOptions.mimeTypeObservation);
+  CDVDMsgOpenFile::FileParams params;
+  params.m_item = initial;
+  params.m_options = initialOptions;
+  CDVDMsgOpenFile queued(params);
+  queued.GetItem().SetMimeTypeForInternetFile(&queued.GetOptions().mimeTypeObservation);
+  EXPECT_EQ(1U, headRequests.load());
+
+  CPlayerOptions unrelatedOptions;
+  CFileItem later = initial;
+  later.SetMimeTypeForInternetFile(&unrelatedOptions.mimeTypeObservation);
+  EXPECT_EQ(2U, headRequests.load());
+}
+
+TEST_F(TestWebServer, PlaybackMimeObservationAcceptsARealOctetStreamResponse)
+{
+  std::atomic<unsigned int> headRequests{0};
+  std::atomic<unsigned int> fallbackGets{0};
+  CPlaybackMimeProbeHandler handler(headRequests, fallbackGets, MHD_HTTP_OK,
+                                    "application/octet-stream");
+  CScopedRequestHandlerRegistration registration(*s_webserver, handler);
+  CFileItem item(GetUrl("playback-mime-probe"), false);
+  CPlaybackMimeTypeObservation observation;
+  item.FillInMimeType(true, &observation);
+  ASSERT_EQ(1U, headRequests.load());
+  ASSERT_TRUE(observation.IsValid());
+  EXPECT_EQ("application/octet-stream", observation.mimeType);
+  item.SetMimeTypeForInternetFile(&observation);
+  EXPECT_EQ(1U, headRequests.load());
+}
+
+TEST_F(TestWebServer, PlaybackMimeObservationPreservesWindowsMediaRetry)
+{
+  std::atomic<unsigned int> headRequests{0};
+  std::atomic<unsigned int> fallbackGets{0};
+  CPlaybackMimeProbeHandler handler(headRequests, fallbackGets, MHD_HTTP_OK, "video/x-ms-asf");
+  CScopedRequestHandlerRegistration registration(*s_webserver, handler);
+  CFileItem item(GetUrl("playback-mime-probe"), false);
+  CPlaybackMimeTypeObservation observation;
+  item.FillInMimeType(true, &observation);
+  EXPECT_EQ(2U, headRequests.load()); // original User-Agent and required NSPlayer retry
+  ASSERT_TRUE(observation.IsValid());
+  item.SetMimeTypeForInternetFile(&observation);
+  EXPECT_EQ(2U, headRequests.load());
+}
+
+TEST_F(TestWebServer, PlaybackMimeObservationDoesNotSurviveMmsPathRewrite)
+{
+  std::atomic<unsigned int> headRequests{0};
+  std::atomic<unsigned int> fallbackGets{0};
+  CPlaybackMimeProbeHandler handler(headRequests, fallbackGets, MHD_HTTP_OK,
+                                    "application/x-mms-framed");
+  CScopedRequestHandlerRegistration registration(*s_webserver, handler);
+  CFileItem item(GetUrl("playback-mime-probe"), false);
+  CPlaybackMimeTypeObservation observation;
+  item.FillInMimeType(true, &observation);
+  EXPECT_EQ(1U, headRequests.load());
+  EXPECT_EQ("mms", item.GetDynURL().GetProtocol());
+  EXPECT_TRUE(observation.IsValid());
+  EXPECT_FALSE(item.MatchesPlaybackMimeTypeObservation(observation));
 }
 
 TEST_F(TestWebServer, CanGetJsonRpcApiDescriptionWithHttpGet)

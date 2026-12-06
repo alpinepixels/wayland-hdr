@@ -16,6 +16,7 @@
 #include "SourceType.h"
 #include "URL.h"
 #include "XBDateTime.h"
+#include "filesystem/PlaybackMimeTypeObservation.h"
 #include "guilib/GUIListItem.h"
 #include "utils/IArchivable.h"
 #include "utils/ISerializable.h"
@@ -458,7 +459,8 @@ public:
    http:// and shout:// streams, this will query the stream (blocking operation).
    Set lookup=false to skip any internet lookups and always return immediately.
    */
-  void FillInMimeType(bool lookup = true);
+  void FillInMimeType(bool lookup = true,
+                      CPlaybackMimeTypeObservation* observation = nullptr);
 
   /*!
   \brief Some sources do not support HTTP HEAD request to determine i.e. mime type
@@ -470,7 +472,11 @@ public:
    \brief (Re)set the mime-type for internet files if allowed (m_doContentLookup)
    Some sources do not support HTTP HEAD request to determine i.e. mime type
    */
-  void SetMimeTypeForInternetFile();
+  void SetMimeTypeForInternetFile(
+      const CPlaybackMimeTypeObservation* observation = nullptr);
+
+  bool MatchesPlaybackMimeTypeObservation(
+      const CPlaybackMimeTypeObservation& observation) const;
 
   /*!
    *\brief Lookup via HTTP HEAD request might not be needed, use this setter to

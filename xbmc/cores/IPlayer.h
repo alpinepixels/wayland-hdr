@@ -16,6 +16,7 @@
 #include "MenuType.h"
 #include "VideoSettings.h"
 #include "VideoPlayer/VideoRenderers/RenderFlushRequest.h"
+#include "filesystem/PlaybackMimeTypeObservation.h"
 
 #include <chrono>
 #include <cstdint>
@@ -56,6 +57,7 @@ public:
   bool fullscreen; /* player is allowed to switch to fullscreen */
   bool videoOnly; /* player is not allowed to play audio streams, video streams only */
   bool preferStereo; /* prefer stereo streams when selecting initial audio stream*/
+  CPlaybackMimeTypeObservation mimeTypeObservation;
 };
 
 class CFileItem;

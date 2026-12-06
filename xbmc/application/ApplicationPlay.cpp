@@ -349,6 +349,8 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
   if (!m_admissionOwner.IsPlaybackAdmissionOpen())
     return GatherPlaybackDetailsResult::RESULT_ERROR;
 
+  // A MIME observation belongs to one GatherPlaybackDetails attempt, including stack opens.
+  m_options.mimeTypeObservation.Reset();
   m_item = item;
   m_player = std::move(player);
 
@@ -371,8 +373,9 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
     return GatherPlaybackDetailsResult::RESULT_ERROR;
 
   // Ensure the MIME type has been retrieved for http:// and shout:// streams
+  CPlaybackMimeTypeObservation mimeTypeObservation;
   if (m_item.GetMimeType().empty())
-    m_item.FillInMimeType();
+    m_item.FillInMimeType(true, &mimeTypeObservation);
 
   if (!m_admissionOwner.IsPlaybackAdmissionOpen())
     return GatherPlaybackDetailsResult::RESULT_ERROR;
@@ -394,6 +397,11 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
 
     GetOptionsAndUpdateItem();
   }
+
+  // ResolvePath and option initialization may replace the source or MIME context. Reattach the
+  // observation only when the resolved item still exactly matches the successful lookup.
+  if (m_item.MatchesPlaybackMimeTypeObservation(mimeTypeObservation))
+    m_options.mimeTypeObservation = std::move(mimeTypeObservation);
 
   if (!m_admissionOwner.IsPlaybackAdmissionOpen())
     return GatherPlaybackDetailsResult::RESULT_ERROR;

@@ -1221,7 +1221,7 @@ MsgQueueReturnCode CVideoPlayer::QueuePlaybackReplacement(const CFileItem& file,
   CDVDMsgOpenFile::FileParams params;
   params.m_item = file;
   params.m_options = options;
-  params.m_item.SetMimeTypeForInternetFile();
+  params.m_item.SetMimeTypeForInternetFile(&params.m_options.mimeTypeObservation);
   return m_messenger.PutIfInitialized(std::make_shared<CDVDMsgOpenFile>(params), 1);
 }
 
@@ -2220,7 +2220,7 @@ void CVideoPlayer::Process()
   // item is located at a slow/not reachable remote source. So, do mime type detection in vp worker
   // thread, not directly when initializing the player to keep GUI responsible.
   if (!m_bAbortRequest)
-    m_item.SetMimeTypeForInternetFile();
+    m_item.SetMimeTypeForInternetFile(&m_playerOptions.mimeTypeObservation);
 
   CServiceBroker::GetWinSystem()->RegisterRenderLoop(this);
   if (m_bAbortRequest)
