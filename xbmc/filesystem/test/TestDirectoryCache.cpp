@@ -569,3 +569,166 @@ TEST_F(TestDirectoryCache, NewerCachePublicationRejectsOlderPreparedWrite)
   ASSERT_EQ(observed.Size(), 1);
   EXPECT_EQ(observed.Get(0)->GetPath(), newItems.Get(0)->GetPath());
 }
+
+
+TEST_F(TestDirectoryCache, IndependentPendingWritesBothPublish)
+{
+  const CURL a("ftp://test/a/"), b("ftp://test/b/");
+  CFileItemList items;
+  CDirectoryCache::PendingWrite first, second;
+  cache->BeginWrite(a, first);
+  cache->BeginWrite(b, second);
+  cache->PrepareWrite(first, items, CacheType::ALWAYS);
+  cache->PrepareWrite(second, items, CacheType::ALWAYS);
+  ASSERT_TRUE(cache->PublishWrite(first));
+  EXPECT_TRUE(cache->PublishWrite(second));
+  EXPECT_TRUE(ExistsInCache(*cache, a.Get()));
+  EXPECT_TRUE(ExistsInCache(*cache, b.Get()));
+}
+
+TEST_F(TestDirectoryCache, UnrelatedCacheMutationsPreservePendingWrite)
+{
+  const CURL target("ftp://test/target/"), other("ftp://test/other/");
+  const CURL file("ftp://test/other/file.txt");
+  CFileItemList items;
+  CDirectoryCache::PendingWrite write;
+  cache->BeginWrite(target, write);
+  cache->SetDirectory(other, items, CacheType::ALWAYS);
+  cache->AddFile(file);
+  cache->ClearFile(file);
+  cache->ClearDirectory(other);
+  cache->ClearSubPaths(other);
+  cache->PrepareWrite(write, items, CacheType::ALWAYS);
+  EXPECT_TRUE(cache->PublishWrite(write));
+  EXPECT_TRUE(ExistsInCache(*cache, target.Get()));
+}
+
+TEST_F(TestDirectoryCache, SamePathDirectReplacementRevokesPendingWrite)
+{
+  const CURL target("ftp://test/target/");
+  CFileItemList stale, replacement, observed;
+  AddFile(replacement, CURL("ftp://test/target/replacement.txt"));
+  CDirectoryCache::PendingWrite write;
+  cache->BeginWrite(target, write);
+  cache->PrepareWrite(write, stale, CacheType::ALWAYS);
+  cache->SetDirectory(CURL("ftp://test/target"), replacement, CacheType::ALWAYS);
+  EXPECT_FALSE(cache->PublishWrite(write));
+  ASSERT_TRUE(cache->GetDirectory(target, observed, true));
+  ASSERT_EQ(1, observed.Size());
+  EXPECT_EQ(replacement.Get(0)->GetPath(), observed.Get(0)->GetPath());
+}
+
+TEST_F(TestDirectoryCache, SubtreeInvalidationRevokesUncachedPendingDescendantsOnly)
+{
+  const CURL parent("ftp://test/parent/"), child("ftp://test/parent/child/"),
+      unrelated("ftp://test/unrelated/");
+  CFileItemList items;
+  CDirectoryCache::PendingWrite parentWrite, childWrite, otherWrite;
+  cache->BeginWrite(parent, parentWrite);
+  cache->BeginWrite(child, childWrite);
+  cache->BeginWrite(unrelated, otherWrite);
+  cache->ClearSubPaths(parent);
+  cache->PrepareWrite(parentWrite, items, CacheType::ALWAYS);
+  cache->PrepareWrite(childWrite, items, CacheType::ALWAYS);
+  cache->PrepareWrite(otherWrite, items, CacheType::ALWAYS);
+  EXPECT_FALSE(cache->PublishWrite(parentWrite));
+  EXPECT_FALSE(cache->PublishWrite(childWrite));
+  EXPECT_TRUE(cache->PublishWrite(otherWrite));
+}
+
+TEST_F(TestDirectoryCache, FileMutationsRevokePendingParentEvenWhenUncached)
+{
+  const CURL dir("ftp://test/parent/"), file("ftp://test/parent/file.txt");
+  CFileItemList items;
+  CDirectoryCache::PendingWrite write;
+  cache->BeginWrite(dir, write);
+  cache->AddFile(file);
+  cache->PrepareWrite(write, items, CacheType::ALWAYS);
+  EXPECT_FALSE(cache->PublishWrite(write));
+  cache->BeginWrite(dir, write);
+  cache->ClearFile(file);
+  cache->PrepareWrite(write, items, CacheType::ALWAYS);
+  EXPECT_FALSE(cache->PublishWrite(write));
+}
+
+TEST_F(TestDirectoryCache, ClearRevokesAllPendingGenerationsWithoutRevokingFutureWrites)
+{
+  const CURL a("ftp://test/a/"), b("ftp://test/b/");
+  CFileItemList items;
+  CDirectoryCache::PendingWrite first, second, fresh;
+  cache->BeginWrite(a, first);
+  cache->BeginWrite(b, second);
+  cache->Clear();
+  cache->BeginWrite(a, fresh);
+  cache->PrepareWrite(first, items, CacheType::ALWAYS);
+  cache->PrepareWrite(second, items, CacheType::ALWAYS);
+  cache->PrepareWrite(fresh, items, CacheType::ALWAYS);
+  EXPECT_FALSE(cache->PublishWrite(first));
+  EXPECT_FALSE(cache->PublishWrite(second));
+  EXPECT_TRUE(cache->PublishWrite(fresh));
+}
+
+TEST_F(TestDirectoryCache, EvictionRevokesOnlyEvictedPath)
+{
+  const CURL oldest("ftp://test/oldest/"), unrelated("ftp://test/unrelated/");
+  CFileItemList items;
+  cache->SetDirectory(oldest, items, CacheType::ONCE);
+  CDirectoryCache::PendingWrite evicted, other;
+  cache->BeginWrite(oldest, evicted);
+  cache->BeginWrite(unrelated, other);
+  for (int i = 0; i < 50; ++i)
+    cache->SetDirectory(CURL("ftp://test/fill" + std::to_string(i) + "/"), items,
+                        CacheType::ONCE);
+  ASSERT_FALSE(ExistsInCache(*cache, oldest.Get()));
+  cache->PrepareWrite(evicted, items, CacheType::ONCE);
+  cache->PrepareWrite(other, items, CacheType::ALWAYS);
+  EXPECT_FALSE(cache->PublishWrite(evicted));
+  EXPECT_TRUE(cache->PublishWrite(other));
+}
+
+TEST_F(TestDirectoryCache, AbandonedWriteDoesNotRevokeOtherPendingWrite)
+{
+  const CURL target("ftp://test/target/");
+  CFileItemList items;
+  CDirectoryCache::PendingWrite surviving;
+  cache->BeginWrite(target, surviving);
+  {
+    CDirectoryCache::PendingWrite abandoned;
+    cache->BeginWrite(target, abandoned);
+    cache->PrepareWrite(abandoned, items, CacheType::ALWAYS);
+  }
+  cache->PrepareWrite(surviving, items, CacheType::ALWAYS);
+  EXPECT_TRUE(cache->PublishWrite(surviving));
+}
+
+TEST_F(TestDirectoryCache, AbandonedPathsDoNotPreventFreshAdmission)
+{
+  CFileItemList items;
+  for (int i = 0; i < 100; ++i)
+  {
+    CDirectoryCache::PendingWrite abandoned;
+    cache->BeginWrite(CURL("ftp://test/path" + std::to_string(i) + "/"), abandoned);
+  }
+  CDirectoryCache::PendingWrite fresh;
+  cache->BeginWrite(CURL("ftp://test/path0/"), fresh);
+  cache->PrepareWrite(fresh, items, CacheType::ALWAYS);
+  EXPECT_TRUE(cache->PublishWrite(fresh));
+}
+
+TEST_F(TestDirectoryCache, NeverCachePublicationRevokesSamePathOnly)
+{
+  const CURL target("ftp://test/target/"), unrelated("ftp://test/unrelated/");
+  CFileItemList items;
+  CDirectoryCache::PendingWrite never, stale, other;
+  cache->SetDirectory(target, items, CacheType::ALWAYS);
+  cache->BeginWrite(target, never);
+  cache->BeginWrite(target, stale);
+  cache->BeginWrite(unrelated, other);
+  cache->PrepareWrite(never, items, CacheType::NEVER);
+  cache->PrepareWrite(stale, items, CacheType::ALWAYS);
+  cache->PrepareWrite(other, items, CacheType::ALWAYS);
+  ASSERT_TRUE(cache->PublishWrite(never));
+  EXPECT_FALSE(cache->PublishWrite(stale));
+  EXPECT_FALSE(ExistsInCache(*cache, target.Get()));
+  EXPECT_TRUE(cache->PublishWrite(other));
+}

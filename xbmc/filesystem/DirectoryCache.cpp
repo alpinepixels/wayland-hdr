@@ -100,9 +100,18 @@ void CDirectoryCache::BeginWrite(const CURL& url, PendingWrite& write)
   write.m_ready = false;
   write.m_directory.reset();
   write.m_key = getKey(url);
+  write.m_authority.reset();
   std::unique_lock lock(m_cs);
+  // Retired and abandoned requests leave no persistent path tombstones.
+  std::erase_if(m_pendingWrites, [](const auto& entry) { return entry.second.expired(); });
+  auto& authority = m_pendingWrites[write.m_key];
+  write.m_authority = authority.lock();
+  if (!write.m_authority)
+  {
+    write.m_authority = std::make_shared<const WriteAuthority>();
+    authority = write.m_authority;
+  }
   write.m_owner = this;
-  write.m_revision = m_revision;
 }
 
 void CDirectoryCache::PrepareWrite(PendingWrite& write,
@@ -117,7 +126,7 @@ void CDirectoryCache::PrepareWrite(PendingWrite& write,
     write.m_directory = std::make_unique<CDir>(cacheType);
     write.m_directory->m_Items->Copy(items);
   }
-  write.m_ready = write.m_owner == this;
+  write.m_ready = write.m_owner == this && static_cast<bool>(write.m_authority);
 }
 
 bool CDirectoryCache::PublishWrite(PendingWrite& write)
@@ -128,11 +137,15 @@ bool CDirectoryCache::PublishWrite(PendingWrite& write)
   write.m_ready = false;
   write.m_owner = nullptr;
   auto directory = std::move(write.m_directory);
+  auto authority = std::move(write.m_authority);
   std::unique_lock lock(m_cs);
-  if (write.m_revision != m_revision)
+  const auto pending = m_pendingWrites.find(write.m_key);
+  if (!authority || pending == m_pendingWrites.end() || pending->second.lock() != authority)
     return false;
 
-  ++m_revision;
+  // First accepted publication consumes this path generation. Other pending
+  // writes for the same path can no longer overwrite it.
+  m_pendingWrites.erase(pending);
   m_cache.erase(write.m_key);
   if (directory)
   {
@@ -161,8 +174,8 @@ void CDirectoryCache::SetDirectory(const CURL& url, const CFileItemList& items, 
   // this is the best solution for now.
   std::unique_lock lock(m_cs);
 
-  ++m_revision;
   const std::string storedPath = getKey(url);
+  m_pendingWrites.erase(storedPath);
   m_cache.erase(storedPath);
 
   CheckIfFull();
@@ -176,36 +189,37 @@ void CDirectoryCache::SetDirectory(const CURL& url, const CFileItemList& items, 
 void CDirectoryCache::ClearFile(const CURL& url)
 {
   std::unique_lock lock(m_cs);
-  ++m_revision;
   const std::string dirPath = getDirKey(url);
+  m_pendingWrites.erase(dirPath);
   m_cache.erase(dirPath);
 }
 
 void CDirectoryCache::ClearDirectory(const CURL& url)
 {
   std::unique_lock lock(m_cs);
-  ++m_revision;
 
   const std::string storedPath = getKey(url);
+  m_pendingWrites.erase(storedPath);
   m_cache.erase(storedPath);
 }
 
 void CDirectoryCache::ClearSubPaths(const CURL& url)
 {
   std::unique_lock lock(m_cs);
-  ++m_revision;
 
   const std::string storedPath = getKey(url);
-  std::erase_if(m_cache, [&storedPath](const auto& i)
-                { return URIUtils::PathHasParent(i.first, storedPath); });
+  const auto affected = [&storedPath](const auto& i)
+  { return URIUtils::PathHasParent(i.first, storedPath); };
+  std::erase_if(m_pendingWrites, affected);
+  std::erase_if(m_cache, affected);
 }
 
 void CDirectoryCache::AddFile(const CURL& url)
 {
   std::unique_lock lock(m_cs);
-  ++m_revision;
 
   const std::string dirPath = getDirKey(url);
+  m_pendingWrites.erase(dirPath);
 
   const auto i{m_cache.find(dirPath)};
   if (i != m_cache.cend())
@@ -245,7 +259,7 @@ void CDirectoryCache::Clear()
 {
   // this routine clears everything
   std::unique_lock lock(m_cs);
-  ++m_revision;
+  m_pendingWrites.clear();
   m_cache.clear();
 }
 
@@ -262,8 +276,9 @@ void CDirectoryCache::InitCache(const std::set<std::string>& dirs)
 void CDirectoryCache::ClearCache(std::set<std::string>& dirs)
 {
   std::unique_lock lock(m_cs);
-  ++m_revision;
-  std::erase_if(m_cache, [&dirs](const auto& i) { return dirs.contains(i.first); });
+  const auto affected = [&dirs](const auto& i) { return dirs.contains(i.first); };
+  std::erase_if(m_pendingWrites, affected);
+  std::erase_if(m_cache, affected);
 }
 
 void CDirectoryCache::CheckIfFull()
@@ -285,7 +300,10 @@ void CDirectoryCache::CheckIfFull()
     }
   }
   if (lastAccessed != end && numCached >= MAX_CACHED_DIRS)
+  {
+    m_pendingWrites.erase(lastAccessed->first);
     m_cache.erase(lastAccessed);
+  }
 }
 
 #ifdef _DEBUG

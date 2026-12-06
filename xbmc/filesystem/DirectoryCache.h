@@ -11,7 +11,6 @@
 #include "IDirectory.h"
 #include "threads/CriticalSection.h"
 
-#include <cstdint>
 #include <functional>
 #include <memory>
 #include <set>
@@ -42,6 +41,11 @@ namespace XFILE
       CDir& operator=(const CDir&) = delete;
       unsigned int m_lastAccess;
     };
+    // Identity of one path generation, shared only by its pending writes.
+    struct WriteAuthority
+    {
+    };
+
   public:
     // A request-private raw directory cache update. Preparing or discarding it
     // never changes shared cache contents. Only the accepting owner publishes it.
@@ -56,7 +60,7 @@ namespace XFILE
       friend class CDirectoryCache;
       std::string m_key;
       const CDirectoryCache* m_owner{nullptr};
-      uint64_t m_revision{0};
+      std::shared_ptr<const WriteAuthority> m_authority;
       bool m_ready{false};
       std::unique_ptr<CDir> m_directory;
     };
@@ -99,9 +103,12 @@ namespace XFILE
     mutable CCriticalSection m_cs;
 
     unsigned int m_accessCounter;
-    // A conservative cache-wide mutation revision avoids unbounded per-path
-    // tombstones. Read/access accounting does not revoke publication authority.
-    uint64_t m_revision{0};
+    // Weak entries never keep a retired request alive. Expired entries are
+    // removed on admission, so storage is bounded by pending work rather than
+    // the history of paths visited. All registry operations use m_cs.
+    std::unordered_map<std::string, std::weak_ptr<const WriteAuthority>, StringHash,
+                       std::equal_to<>>
+        m_pendingWrites;
 
 #ifdef _DEBUG
     unsigned int m_cacheHits;
