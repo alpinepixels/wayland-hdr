@@ -6,11 +6,14 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "ServiceBroker.h"
 #include "URL.h"
 #include "filesystem/FileCache.h"
 #include "filesystem/FileOperationStatus.h"
 #include "filesystem/SourceGeneration.h"
 #include "filesystem/TransportCancellation.h"
+#include "settings/Settings.h"
+#include "settings/SettingsComponent.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1225,6 +1228,153 @@ TEST(TestFileCacheCancellation, CacheSwapAtEofDoesNotReadFromUnrelatedSourcePosi
     EXPECT_EQ(seeksBeforeEofSwap, state->seekPositions.size());
     EXPECT_EQ(readsBeforeEofSwap, state->readPositions.size());
   }
+  cache->Close();
+}
+
+TEST(TestFileCacheCancellation, PhysicalEofDoesNotStrandRetainedCacheContinuation)
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  ASSERT_TRUE(settings);
+  struct RestoreCacheMemory
+  {
+    std::shared_ptr<CSettings> settings;
+    int value;
+    ~RestoreCacheMemory() { settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, value); }
+  } restore{settings, settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE)};
+  ASSERT_TRUE(settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, 2));
+
+  auto state = std::make_shared<SourceState>();
+  constexpr int64_t sourceLength = 16 * 1024 * 1024;
+  constexpr int64_t tail = sourceLength - 4096;
+  state->sourceLength = sourceLength;
+  state->sourceData.resize(sourceLength);
+  for (int64_t i = 0; i < sourceLength; ++i)
+    state->sourceData[i] = static_cast<char>((i * 37 + (i >> 12) * 101) & 0xff);
+  state->sourceSeekable = true;
+  auto cache = MakeCache(state, false, XFILE::READ_MULTI_STREAM);
+  ASSERT_TRUE(cache->Open(CURL("n5://eof-retained-continuation")));
+  char byte{};
+  ASSERT_EQ(1, cache->Read(&byte, 1));
+  ASSERT_EQ(tail, cache->Seek(tail, SEEK_SET));
+  std::vector<char> buffer(8191);
+  int64_t position = tail;
+  while (position < sourceLength)
+  {
+    const ssize_t count = cache->Read(buffer.data(), buffer.size());
+    ASSERT_GT(count, 0);
+    ASSERT_LE(count, sourceLength - position);
+    ASSERT_TRUE(std::equal(buffer.begin(), buffer.begin() + count,
+                           state->sourceData.begin() + position));
+    position += count;
+  }
+  ASSERT_EQ(0, cache->Read(&byte, 1)); // Proves cache EOF was published, not just cursor-at-end.
+  std::size_t seeksBefore;
+  {
+    std::lock_guard lock(state->mutex);
+    seeksBefore = state->seekPositions.size();
+  }
+  ASSERT_EQ(0, cache->Seek(0, SEEK_SET));
+  XFILE::SCacheStatus status{};
+  ASSERT_EQ(0, cache->IoControl(XFILE::IOControl::CACHE_STATUS, &status));
+  const int64_t frontier = status.forward;
+  ASSERT_GT(frontier, 1);
+  ASSERT_LT(frontier, tail);
+  position = 0;
+  while (position < frontier)
+  {
+    const auto request = static_cast<size_t>(std::min<int64_t>(buffer.size(), frontier - position));
+    const ssize_t count = cache->Read(buffer.data(), request);
+    ASSERT_GT(count, 0);
+    ASSERT_LE(count, frontier - position);
+    ASSERT_TRUE(std::equal(buffer.begin(), buffer.begin() + count,
+                           state->sourceData.begin() + position));
+    position += count;
+    if (position < frontier)
+    {
+      std::lock_guard lock(state->mutex);
+      EXPECT_EQ(seeksBefore, state->seekPositions.size());
+    }
+  }
+  {
+    std::unique_lock lock(state->mutex);
+    ASSERT_TRUE(state->condition.wait_for(lock, 1s, [&] {
+      return state->seekPositions.size() > seeksBefore;
+    })) << "physical EOF must not strand a requested retained-cache alignment";
+    ASSERT_EQ(seeksBefore + 1, state->seekPositions.size());
+    EXPECT_EQ(frontier, state->seekPositions.back());
+  }
+  ASSERT_EQ(1, cache->Read(&byte, 1));
+  EXPECT_EQ(state->sourceData[frontier], byte);
+  cache->Close();
+}
+
+TEST(TestFileCacheCancellation, SourceSeekResetsEofOnNewlyActivatedCache)
+{
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  ASSERT_TRUE(settings);
+  struct RestoreCacheMemory
+  {
+    std::shared_ptr<CSettings> settings;
+    int value;
+    ~RestoreCacheMemory() { settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, value); }
+  } restore{settings, settings->GetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE)};
+  ASSERT_TRUE(settings->SetInt(CSettings::SETTING_FILECACHE_MEMORYSIZE, 2));
+
+  auto state = std::make_shared<SourceState>();
+  constexpr int64_t sourceLength = 16 * 1024 * 1024;
+  constexpr int64_t tail = sourceLength - 4096;
+  constexpr int64_t resume = 8 * 1024 * 1024;
+  state->sourceLength = sourceLength;
+  state->sourceData.assign(sourceLength, 'R');
+  state->sourceData[resume] = 'X';
+  state->sourceSeekable = true;
+  auto cache = MakeCache(state, false, XFILE::READ_MULTI_STREAM);
+  ASSERT_TRUE(cache->Open(CURL("n5://cache-swap-stale-eof")));
+  char byte{};
+  ASSERT_EQ(1, cache->Read(&byte, 1));
+  ASSERT_EQ(tail, cache->Seek(tail, SEEK_SET));
+  std::vector<char> buffer(8191);
+  int64_t position = tail;
+  while (position < sourceLength)
+  {
+    const ssize_t count = cache->Read(buffer.data(), buffer.size());
+    ASSERT_GT(count, 0);
+    ASSERT_LE(count, sourceLength - position);
+    position += count;
+  }
+  ASSERT_EQ(0, cache->Read(&byte, 1));
+  // Switch to the retained beginning without exhausting it. The inactive tail
+  // cache still carries EOF, and the next uncached seek will reuse that cache.
+  ASSERT_EQ(0, cache->Seek(0, SEEK_SET));
+  std::size_t readStarts;
+  {
+    std::lock_guard lock(state->mutex);
+    readStarts = state->readStarts;
+    state->blockRead = true;
+    state->releaseRead = false;
+  }
+  ASSERT_EQ(resume, cache->Seek(resume, SEEK_SET));
+  ASSERT_TRUE(WaitForReadCount(state, readStarts + 1));
+  std::promise<void> readEntering;
+  auto entered = readEntering.get_future();
+  auto consumer = std::async(std::launch::async, [&] {
+    char value{};
+    readEntering.set_value();
+    const ssize_t count = cache->Read(&value, 1);
+    return std::pair{count, value};
+  });
+  entered.wait();
+  const auto pending = consumer.wait_for(100ms);
+  {
+    std::lock_guard lock(state->mutex);
+    state->releaseRead = true;
+    state->condition.notify_all();
+  }
+  const auto [count, value] = consumer.get();
+  EXPECT_EQ(std::future_status::timeout, pending)
+      << "EOF from the retired tail must not resolve the new generation's read";
+  EXPECT_EQ(1, count);
+  EXPECT_EQ('X', value);
   cache->Close();
 }
 

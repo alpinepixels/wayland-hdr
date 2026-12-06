@@ -667,6 +667,10 @@ void CFileCache::Process()
         const bool bCompleteReset = m_pCache->Reset(plan.cachePosition);
         m_readPos = plan.cachePosition;
         m_writePos = m_pCache->CachedDataEndPos();
+        // Reset may activate the other cache, whose EOF belongs to its old
+        // source position. Clear EOF on the selected cache, not just the
+        // cache that was active before the seek.
+        m_pCache->ClearEndOfInput();
 
         const bool sourcePositionAligned =
             (!plan.sourceSeekRequired || m_writePos == plan.physicalSourcePosition) &&
@@ -1094,6 +1098,7 @@ void CFileCache::Process()
         {
           bool seekPending{false};
           bool resumeFromSeek{false};
+          bool alignmentPending{false};
           uint64_t pendingSeekGeneration{0};
           {
             std::lock_guard generationLock(m_generationSync);
@@ -1129,9 +1134,17 @@ void CFileCache::Process()
             if (resumeFromSeek && m_pendingSourceSeek &&
                 m_pendingSourceSeek->plan.generation.IsCurrent())
               m_pCache->ClearEndOfInput();
-            if (!seekPending)
+            // Retained-cache activation has its own source authority. Return
+            // to the producer dispatcher even when alignment is not requested
+            // yet: that dispatcher parks until the retained frontier is needed.
+            alignmentPending = m_pendingSourceAlignment &&
+                               m_pendingSourceAlignment->generation.IsCurrent();
+            if (!seekPending && !alignmentPending)
               m_seekEvent.Reset();
           }
+
+          if (alignmentPending)
+            break;
 
           if (resumeFromSeek)
           {
@@ -1274,19 +1287,18 @@ retry:
 
   if (iRc == CACHE_RC_WOULD_BLOCK)
   {
-    bool alignmentPending = false;
-    if (!m_sourcePositionValid.load() && !alignmentPending)
+    if (!m_sourcePositionValid.load())
     {
       std::lock_guard generationLock(m_generationSync);
       if (m_pendingSourceAlignment && m_pendingSourceAlignment->generation.IsCurrent() &&
           m_pendingSourceAlignment->required)
       {
         m_pendingSourceAlignment->requested = true;
-        alignmentPending = true;
         m_seekEvent.Set();
       }
-      else
+      else if (!m_sourcePositionValid.load())
       {
+        // Alignment may have completed while this reader acquired the lock.
         SetLastError(m_seekError.load() != 0 ? m_seekError.load() : EIO);
         return -1;
       }
