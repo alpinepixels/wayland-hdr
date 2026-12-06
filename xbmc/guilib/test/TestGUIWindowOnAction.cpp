@@ -28,6 +28,7 @@
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "filesystem/DirectoryCache.h"
+#include "filesystem/SpecialProtocol.h"
 #include "filesystem/VirtualDirectory.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIAudioManager.h"
@@ -53,6 +54,7 @@
 #include "pvr/guilib/guiinfo/PVRGUIInfo.h"
 #include "pvr/addons/PVRClient.h"
 #include "peripherals/Peripherals.h"
+#include "profiles/ProfileManager.h"
 #include "guilib/GUITexture.h"
 #include "guilib/Texture.h"
 #include "guilib/IDirtyRegionSolver.h"
@@ -105,6 +107,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <functional>
 #include <future>
 #include <memory>
@@ -11146,6 +11150,87 @@ TEST(TestGUIProcessingObservation, NativeGpuTemperatureUsesResourcePublicationAu
     });
     EXPECT_FALSE(system.ObserveResourceInformation(query));
   }
+}
+
+TEST(TestGUIProcessingObservation, ProfileCountAndStereoUsePublishedState)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace XFILE;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedImageWakePort port;
+  auto& work = port.current->WorkAvailable();
+  auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+  // Never write the real profile database (or the shared test profile database).
+  const auto temporary = std::filesystem::temp_directory_path() /
+      ("kodi-profile-observation-" + std::to_string(
+          std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(temporary));
+  struct ProfilePathCleanup
+  {
+    std::filesystem::path temporary;
+    std::string master{CSpecialProtocol::TranslatePath("special://masterprofile/")};
+    std::string profile{CSpecialProtocol::TranslatePath("special://profile/")};
+    ~ProfilePathCleanup()
+    {
+      CSpecialProtocol::SetMasterProfilePath(master);
+      CSpecialProtocol::SetProfilePath(profile);
+      std::error_code error;
+      std::filesystem::remove_all(temporary, error);
+    }
+  } profilePath{temporary};
+  CSpecialProtocol::SetMasterProfilePath(temporary.string());
+  CGUIInfoManager info;
+  const auto check = [&](const char* text, bool expected)
+  {
+    SCOPED_TRACE(text);
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression);
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  };
+  check("Integer.IsGreater(System.ProfileCount,1)", false);
+  auto generation = work.SnapshotGuiWork();
+  profiles->AddProfile(CProfile(temporary.string(), "Master", 0));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("Integer.IsGreater(System.ProfileCount,1)", false);
+  generation = work.SnapshotGuiWork();
+  profiles->AddProfile(CProfile("second", "Second", 1));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("Integer.IsGreater(System.ProfileCount,1)", true);
+  generation = work.SnapshotGuiWork();
+  profiles->Clear();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("Integer.IsGreater(System.ProfileCount,1)", false);
+
+  auto& cache = CServiceBroker::GetDataCacheCore();
+  struct RestoreStereo
+  {
+    CDataCacheCore& cache;
+    std::string mode;
+    ~RestoreStereo() { cache.SetVideoStereoMode(mode); }
+  } restore{cache, cache.GetVideoStereoMode()};
+  cache.SetVideoStereoMode("");
+  check("VideoPlayer.IsStereoscopic", false);
+  generation = work.SnapshotGuiWork();
+  cache.SetVideoStereoMode("left_right");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("VideoPlayer.IsStereoscopic", true);
+  generation = work.SnapshotGuiWork();
+  cache.SetVideoStereoMode("top_bottom");
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  check("VideoPlayer.IsStereoscopic", true);
+  cache.SetVideoStereoMode("");
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("VideoPlayer.IsStereoscopic", false);
+
+  CDataCacheCore local;
+  local.SetVideoStereoMode("left_right");
+  generation = work.SnapshotGuiWork();
+  local.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(local.GetVideoStereoMode().empty());
 }
 
 TEST(TestGUIProcessingObservation, ObservedPlaybackTimingWakesOnlyForVisibleChanges)

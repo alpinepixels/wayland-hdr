@@ -12446,6 +12446,12 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
            operand == PLAYER_CHAPTERNAME || operand == PLAYER_DURATION ||
            observableScreenResolution(CGUIInfo(operand));
   }
+  if ((id == INTEGER_IS_EQUAL || id == INTEGER_GREATER_THAN ||
+       id == INTEGER_GREATER_OR_EQUAL || id == INTEGER_LESS_THAN || id == INTEGER_LESS_OR_EQUAL) &&
+      info.GetData1() == SYSTEM_PROFILECOUNT && m_infoProviders.HasOnlyKnownProviders() &&
+      info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
+    return GetMultiInfoValue(info.GetData2()) == INTEGER_VALUEOF;
+
   if (((id == INTEGER_GREATER_THAN && info.GetData1() == PLAYER_CACHELEVEL) ||
        ((id == INTEGER_IS_EQUAL || id == INTEGER_GREATER_THAN ||
          id == INTEGER_GREATER_OR_EQUAL || id == INTEGER_LESS_THAN ||
@@ -12504,7 +12510,8 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
   return IsPublishedPvrPlaybackCondition(condition) ||
          condition == CONTAINER_FILTERED || condition == CONTAINER_SCROLLING ||
          condition == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE ||
-         condition == VIDEOPLAYER_HAS_EPG || condition == PLAYER_SHOWINFO ||
+         condition == VIDEOPLAYER_HAS_EPG || condition == VIDEOPLAYER_IS_STEREOSCOPIC ||
+         condition == PLAYER_SHOWINFO ||
          condition == PLAYER_CAN_SEEK || condition == PLAYER_CAN_PAUSE ||
          condition == PLAYER_SUPPORTS_TEMPO || condition == PLAYER_HAS_GAME ||
          condition == PLAYER_IS_LIVE || condition == PLAYER_MUTED ||

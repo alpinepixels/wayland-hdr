@@ -95,6 +95,7 @@ void CDataCacheCore::Reset()
   }
   {
     std::unique_lock lock(m_videoPlayerSection);
+    hadGuiState = hadGuiState || !m_playerVideoInfo.stereoMode.empty();
     m_playerVideoInfo = {};
   }
   m_hasAVInfoChanges = false;
@@ -206,9 +207,15 @@ std::string CDataCacheCore::GetVideoPixelFormat()
 
 void CDataCacheCore::SetVideoStereoMode(std::string mode)
 {
-  std::unique_lock lock(m_videoPlayerSection);
-
-  m_playerVideoInfo.stereoMode = std::move(mode);
+  bool changed;
+  {
+    std::unique_lock lock(m_videoPlayerSection);
+    // IsStereoscopic observes presence, not the particular stereo mode.
+    changed = m_playerVideoInfo.stereoMode.empty() != mode.empty();
+    m_playerVideoInfo.stereoMode = std::move(mode);
+  }
+  if (changed)
+    NotifyTimelineGuiChange();
 }
 
 std::string CDataCacheCore::GetVideoStereoMode()

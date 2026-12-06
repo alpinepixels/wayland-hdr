@@ -13,6 +13,7 @@
 #include "settings/lib/ISettingsHandler.h"
 #include "threads/CriticalSection.h"
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <stdint.h>
@@ -93,7 +94,7 @@ public:
   /*! \brief Retrieve the number of profiles
     \return number of profiles
     */
-  size_t GetNumberOfProfiles() const { return m_profiles.size(); }
+  size_t GetNumberOfProfiles() const { return m_publishedProfileCount.load(); }
 
   /*! \brief Add a new profile
     \param profile CProfile to add
@@ -205,7 +206,9 @@ private:
   // Construction parameters
   std::shared_ptr<CSettings> m_settings;
 
+  void PublishProfileCount();
   std::vector<CProfile> m_profiles;
+  std::atomic<size_t> m_publishedProfileCount{0};
   bool m_usingLoginScreen = false;
   bool m_profileLoadedForLogin = false;
   bool m_previousProfileLoadedForLogin = false;

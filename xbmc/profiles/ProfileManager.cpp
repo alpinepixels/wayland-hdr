@@ -22,6 +22,7 @@
 #include "addons/Service.h" //! @todo Remove me
 #include "addons/Skin.h"
 #include "application/Application.h" //! @todo Remove me
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
 #include "dialogs/GUIDialogKaiToast.h"
@@ -82,6 +83,18 @@ using namespace XFILE;
 
 static CProfile EmptyProfile;
 
+void CProfileManager::PublishProfileCount()
+{
+  // Called under m_critical. Readers need not wait for profile persistence
+  // or a modal profile operation holding that lock.
+  const auto count = m_profiles.size();
+  if (m_publishedProfileCount.exchange(count) != count)
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+
 CProfileManager::CProfileManager() : m_eventLogs(new CEventLogManager)
 {
 }
@@ -140,7 +153,11 @@ bool CProfileManager::Load()
   std::unique_lock lock(m_critical);
 
   // clear out our profiles
-  m_profiles.clear();
+  if (!m_profiles.empty())
+  {
+    m_profiles.clear();
+    PublishProfileCount();
+  }
 
   if (CFile::Exists(file))
   {
@@ -186,7 +203,11 @@ bool CProfileManager::Load()
   {
     CLog::Log(LOGERROR,
               "Failed to load profile - might be corrupted - falling back to master profile");
-    m_profiles.clear();
+    if (!m_profiles.empty())
+    {
+      m_profiles.clear();
+      PublishProfileCount();
+    }
     CFile::Delete(file);
 
     ret = true;
@@ -252,7 +273,11 @@ void CProfileManager::Clear()
   m_lastUsedProfile = MASTER_PROFILE_ID;
   m_nextProfileId = MASTER_PROFILE_ID;
   SetCurrentProfileId(MASTER_PROFILE_ID);
-  m_profiles.clear();
+  if (!m_profiles.empty())
+  {
+    m_profiles.clear();
+    PublishProfileCount();
+  }
 }
 
 void CProfileManager::PrepareLoadProfile(unsigned int profileIndex)
@@ -569,6 +594,7 @@ bool CProfileManager::DeleteProfile(unsigned int index)
     --m_lastUsedProfile;
 
   m_profiles.erase(m_profiles.begin() + index);
+  PublishProfileCount();
 
   if (index < m_currentProfile)
   {
@@ -661,6 +687,7 @@ void CProfileManager::AddProfile(const CProfile &profile)
     m_nextProfileId = std::max(m_nextProfileId, profile.getId() + 1);
 
     m_profiles.push_back(profile);
+    PublishProfileCount();
   }
   Save();
 }

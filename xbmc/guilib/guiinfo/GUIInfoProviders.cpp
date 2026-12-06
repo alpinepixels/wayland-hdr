@@ -205,6 +205,7 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
            m_guiControlsGUIInfo.CanObserveIndexedControlState(contextWindow, info)) ||
           (provider == &m_skinGUIInfo && id == SKIN_STRING && HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && currentVideoMetadata) ||
+          (provider == &m_systemGUIInfo && id == SYSTEM_PROFILECOUNT && HasOnlyKnownProviders()) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
           (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo)) ||
           (pvrClockLabel) ||
@@ -301,7 +302,8 @@ bool CGUIInfoProviders::GetInt(int& value,
   const bool absentDirectoryFilter = id == CONTAINER_FILTERED &&
       m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
   if (!HasOnlyKnownProviders() ||
-      !(publishedCount || absentDirectoryFilter || IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
+      !(publishedCount || absentDirectoryFilter || id == SYSTEM_PROFILECOUNT ||
+        IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
         info.GetInfo() == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE || absentPvrInteger))
     unknown();
   return false;
@@ -367,6 +369,8 @@ bool CGUIInfoProviders::GetBool(bool& value,
             m_systemGUIInfo.ObserveResourceInformation(info) ||
             m_systemGUIInfo.ObserveDisplayInformation(info) ||
             m_systemGUIInfo.ObserveClockInformation(info))) ||
+          (provider == &m_videoGUIInfo && id == VIDEOPLAYER_IS_STEREOSCOPIC &&
+           HasOnlyKnownProviders()) ||
           (currentItemMetadata && provider == &m_videoGUIInfo && id == VIDEOPLAYER_CONTENT) ||
           (currentItemMetadata && provider == &m_musicGUIInfo && id == MUSICPLAYER_CONTENT) ||
           (provider == &m_guiControlsGUIInfo &&
