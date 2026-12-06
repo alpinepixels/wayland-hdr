@@ -106,7 +106,8 @@ private:
     std::vector<CGUIStaticItemPtr> items;
     std::string target;
   };
-  void StageCompletedResultLocked(const std::vector<CGUIStaticItemPtr>& items,
+  bool StageCompletedResultLocked(std::uint64_t configurationGeneration,
+                                  const std::vector<CGUIStaticItemPtr>& items,
                                   const std::string& target,
                                   bool shared);
   std::optional<CompletedResult> m_completedResult;
@@ -125,6 +126,9 @@ private:
 
   UpdateState m_updateState{UpdateState::OK};
   unsigned int m_jobID = 0;
+  // A registration owns the configuration installed at job admission.
+  std::uint64_t m_configurationGeneration{0};
+  std::uint64_t m_jobConfigurationGeneration{0};
   std::shared_ptr<CRequestCallback> m_jobCallback;
   bool m_jobPending{false};
   RefreshClock::time_point m_lastJobStartedAt;
@@ -142,6 +146,7 @@ private:
   KODI::GUILIB::GUIINFO::CGUIInfoLabel m_browse;
   std::string m_currentUrl;
   std::string m_currentTarget; ///< \brief node.target property on the list as a whole
+  std::string m_requestedTarget; // Owner-evaluated target for the next job.
   SortDescription m_currentSort;
   unsigned int m_currentLimit{0};
   BrowseMode m_currentBrowse{BrowseMode::AUTO};
@@ -151,7 +156,7 @@ private:
   // extracted callbacks retire; the same lock serializes provider state and revocation.
   const std::shared_ptr<CCriticalSection> m_section{std::make_shared<CCriticalSection>()};
 
-  bool UpdateURL();
+  // All request input updates are serialized by m_section in Update().
   bool UpdateLimit();
   bool UpdateSort();
   bool UpdateBrowse();

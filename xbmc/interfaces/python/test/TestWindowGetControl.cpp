@@ -1644,7 +1644,24 @@ public:
     // Empty XML input: do not change the configured sort during Update().
     provider.m_currentSort.sortBy = SortBy::NONE;
     provider.m_currentSort.sortOrder = SortOrder::ASCENDING;
-    provider.StageCompletedResultLocked(rows, target, shared);
+    provider.StageCompletedResultLocked(provider.m_configurationGeneration, rows, target, shared);
+  }
+  static std::uint64_t ConfigurationGeneration(CDirectoryProvider& provider)
+  {
+    std::unique_lock lock(*provider.m_section);
+    return provider.m_configurationGeneration;
+  }
+  static void SetRequestLabels(CDirectoryProvider& provider)
+  {
+    provider.m_target.SetLabel("new-target", "", provider.GetParentId());
+    provider.m_limit.SetLabel("2", "", provider.GetParentId());
+  }
+  static bool StageForConfiguration(CDirectoryProvider& provider,
+                                    std::uint64_t generation,
+                                    const std::vector<CGUIStaticItemPtr>& rows)
+  {
+    std::unique_lock lock(*provider.m_section);
+    return provider.StageCompletedResultLocked(generation, rows, "result-target", false);
   }
   static std::string Target(const CDirectoryProvider& provider, const CFileItem& item)
   {
@@ -1903,6 +1920,54 @@ TEST_F(TestWindowGetControl, DirectoryCompletedRowsRequireOwnerAdoption)
   provider.Fetch(rows);
   EXPECT_TRUE(rows.empty());
   EXPECT_FALSE(provider.IsUpdating());
+}
+
+TEST_F(TestWindowGetControl, DirectoryResultRequiresCurrentRequestConfiguration)
+{
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  CFileItem firstItem;
+  firstItem.SetLabel("adopted");
+  auto first = std::make_shared<CGUIStaticItem>(firstItem);
+  CFileItem secondItem;
+  secondItem.SetLabel("replacement");
+  auto second = std::make_shared<CGUIStaticItem>(secondItem);
+  std::vector<std::shared_ptr<CGUIListItem>> rows;
+
+  CContainerUpdatingTestAccess::StageResult(provider, {first}, "old-target", false);
+  ASSERT_TRUE(provider.Update(false));
+  const auto original = CContainerUpdatingTestAccess::ConfigurationGeneration(provider);
+  ASSERT_TRUE(CContainerUpdatingTestAccess::StageForConfiguration(provider, original, {second}));
+
+  // Changing multiple inputs is one owner transaction. Empty URL avoids
+  // launching a real directory job in this fixture.
+  CContainerUpdatingTestAccess::SetRequestLabels(provider);
+  EXPECT_FALSE(provider.Update(false));
+  const auto current = CContainerUpdatingTestAccess::ConfigurationGeneration(provider);
+  EXPECT_EQ(current, original + 1);
+  EXPECT_FALSE(provider.IsUpdating());
+  provider.Fetch(rows);
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.front(), first);
+
+  // A later completion from the old configuration cannot replace the rows.
+  bool accepted = true;
+  std::thread worker([&]()
+  {
+    accepted = CContainerUpdatingTestAccess::StageForConfiguration(provider, original, {second});
+  });
+  worker.join();
+  EXPECT_FALSE(accepted);
+  EXPECT_FALSE(provider.IsUpdating());
+  EXPECT_FALSE(provider.Update(false));
+  EXPECT_EQ(CContainerUpdatingTestAccess::ConfigurationGeneration(provider), current);
+
+  ASSERT_TRUE(CContainerUpdatingTestAccess::StageForConfiguration(provider, current, {second}));
+  ASSERT_TRUE(provider.Update(false));
+  provider.Fetch(rows);
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.front(), second);
+  EXPECT_EQ(CContainerUpdatingTestAccess::Target(provider, *second), "result-target");
 }
 
 TEST_F(TestWindowGetControl, DirectoryExtractedCallbackCannotAccessDestroyedProvider)

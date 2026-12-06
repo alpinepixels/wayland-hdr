@@ -437,6 +437,7 @@ CDirectoryProvider::CDirectoryProvider(const CDirectoryProvider& other)
     m_browse(other.m_browse),
     m_currentUrl(other.m_currentUrl),
     m_currentTarget(other.m_currentTarget),
+    m_requestedTarget(other.m_requestedTarget),
     m_currentSort(other.m_currentSort),
     m_currentLimit(other.m_currentLimit),
     m_currentBrowse(other.m_currentBrowse)
@@ -461,6 +462,7 @@ std::shared_ptr<IJobCallback> CDirectoryProvider::CreateJobCallback()
 {
   // The caller holds the shared provider section until the returned job ID is
   // installed. A fast completion therefore cannot observe a partially admitted request.
+  m_jobConfigurationGeneration = m_configurationGeneration;
   m_jobCallback = std::make_shared<CRequestCallback>(*this, m_section);
   return m_jobCallback;
 }
@@ -552,7 +554,7 @@ void CDirectoryProvider::StartDirectoryJob()
   CLog::Log(LOGDEBUG, "CDirectoryProvider[{}]: refreshing...", m_currentUrl);
   auto registration = CreateJobCallback();
   m_jobID = CServiceBroker::GetJobManager()->AddOwnedJob(
-      new CDirectoryJob(m_currentUrl, m_target.GetLabel(GetParentId(), false), m_currentSort,
+      new CDirectoryJob(m_currentUrl, m_requestedTarget, m_currentSort,
                         m_currentLimit, m_currentBrowse, GetParentId()),
       std::move(registration));
   if (!m_jobID)
@@ -565,16 +567,49 @@ bool CDirectoryProvider::Update(bool forceRefresh)
   bool changed = false;
   bool fireJob = false;
 
-  // update the URL & limit and fire off a new job if needed
-  fireJob |= UpdateURL();
-  fireJob |= UpdateSort();
-  fireJob |= UpdateLimit();
-  fireJob |= UpdateBrowse();
-  fireJob &= !m_currentUrl.empty();
-
   std::unique_lock lock(*m_section);
+  const auto url = m_url.GetLabel(GetParentId(), false);
+  const bool urlChanged = url != m_currentUrl;
+  if (urlChanged)
+  {
+    // Subscription destruction can drain a callback taking m_section.
+    // Keep the old configuration intact until the replacement is installed.
+    lock.unlock();
+    {
+      std::unique_lock subscriptionLock(m_subscriptionSection);
+      m_subscriber = GetSubscriber(url, *this);
+    }
+    lock.lock();
+    m_currentUrl = url;
+  }
+
+  // Publish all effective request inputs under one section. Timer and job
+  // callbacks cannot observe a partially updated URL/sort/limit/browse tuple.
+  bool configurationChanged = urlChanged;
+  configurationChanged |= UpdateSort();
+  configurationChanged |= UpdateLimit();
+  configurationChanged |= UpdateBrowse();
+  auto target = m_target.GetLabel(GetParentId(), false);
+  if (target != m_requestedTarget)
+  {
+    m_requestedTarget = std::move(target);
+    configurationChanged = true;
+  }
+  if (configurationChanged)
+  {
+    ++m_configurationGeneration;
+    m_completedResult.reset();
+    if (m_currentUrl.empty())
+    {
+      m_jobPending = false;
+      RetireRefreshTimerLocked();
+    }
+    else
+      fireJob = true;
+  }
+
   if (m_updateState == UpdateState::INVALIDATED)
-    fireJob = true;
+    fireJob = !m_currentUrl.empty();
   else if (m_completedResult)
     changed = true;
 
@@ -658,6 +693,8 @@ void CDirectoryProvider::Reset()
     m_completedResult.reset();
     m_items.clear();
     m_currentTarget.clear();
+    m_requestedTarget.clear();
+    ++m_configurationGeneration;
     m_currentUrl.clear();
     m_itemTypes.clear();
     m_currentSort.sortBy = SortBy::NONE;
@@ -680,9 +717,15 @@ void CDirectoryProvider::FreeResources(bool immediately)
     item->FreeMemory(immediately);
 }
 
-void CDirectoryProvider::StageCompletedResultLocked(
-    const std::vector<CGUIStaticItemPtr>& items, const std::string& target, bool shared)
+bool CDirectoryProvider::StageCompletedResultLocked(
+    std::uint64_t configurationGeneration,
+    const std::vector<CGUIStaticItemPtr>& items,
+    const std::string& target,
+    bool shared)
 {
+  if (configurationGeneration != m_configurationGeneration)
+    return false;
+
   CompletedResult completed;
   completed.target = target;
   if (shared)
@@ -695,6 +738,7 @@ void CDirectoryProvider::StageCompletedResultLocked(
   else
     completed.items = items;
   m_completedResult = std::move(completed);
+  return true;
 }
 
 void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registration,
@@ -711,9 +755,9 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
   if (success)
   {
     auto* directoryJob = static_cast<CDirectoryJob*>(job);
-    StageCompletedResultLocked(directoryJob->GetItems(), directoryJob->GetTarget(),
-                               job->GetPendingCallbackCount() > 1);
-    directoryJob->GetItemTypes(m_itemTypes);
+    if (StageCompletedResultLocked(m_jobConfigurationGeneration, directoryJob->GetItems(),
+                                   directoryJob->GetTarget(), job->GetPendingCallbackCount() > 1))
+      directoryJob->GetItemTypes(m_itemTypes);
   }
   m_jobID = 0;
 
@@ -937,26 +981,8 @@ std::optional<bool> CDirectoryProvider::TryIsUpdating() const
   return m_subscriber && !m_subscriber->IsReadyToUse();
 }
 
-bool CDirectoryProvider::UpdateURL()
-{
-  std::string value;
-  {
-    std::unique_lock lock(*m_section);
-    value = m_url.GetLabel(GetParentId(), false);
-    if (value == m_currentUrl)
-      return false;
-
-    m_currentUrl = value;
-  }
-
-  std::unique_lock subscriptionLock(m_subscriptionSection);
-  m_subscriber = GetSubscriber(value, *this);
-  return true;
-}
-
 bool CDirectoryProvider::UpdateLimit()
 {
-  std::unique_lock lock(*m_section);
   unsigned int value = m_limit.GetIntValue(GetParentId());
   if (value == m_currentLimit)
     return false;
@@ -967,7 +993,6 @@ bool CDirectoryProvider::UpdateLimit()
 
 bool CDirectoryProvider::UpdateBrowse()
 {
-  std::unique_lock lock(*m_section);
   const std::string stringValue{m_browse.GetLabel(GetParentId(), false)};
   BrowseMode value{m_currentBrowse};
   if (StringUtils::EqualsNoCase(stringValue, "always"))
@@ -986,7 +1011,6 @@ bool CDirectoryProvider::UpdateBrowse()
 
 bool CDirectoryProvider::UpdateSort()
 {
-  std::unique_lock lock(*m_section);
   SortBy sortMethod(SortUtils::SortMethodFromString(m_sortMethod.GetLabel(GetParentId(), false)));
   SortOrder sortOrder(SortUtils::SortOrderFromString(m_sortOrder.GetLabel(GetParentId(), false)));
   if (sortOrder == SortOrder::NONE)
