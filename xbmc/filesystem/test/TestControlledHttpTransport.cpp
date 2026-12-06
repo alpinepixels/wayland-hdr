@@ -944,6 +944,9 @@ TEST(TestControlledHttpTransport, DemuxSeekAndHttpRangeTimelineForMultistreamMat
     ASSERT_TRUE(demux.Open(input, false));
     const auto openEnd = std::chrono::steady_clock::now();
     const auto rangeGetsAfterDemuxOpen = rangeStats().first;
+    const std::size_t readsAfterDemuxOpen = input->ReadCallbacks();
+    const std::size_t seeksAfterDemuxOpen = input->SeekCallbacks();
+    const std::size_t bytesAfterDemuxOpen = input->BytesReturned();
     ASSERT_EQ(2, demux.GetNrOfStreams());
     bool foundVideo = false;
     bool foundAudio = false;
@@ -1105,9 +1108,12 @@ TEST(TestControlledHttpTransport, DemuxSeekAndHttpRangeTimelineForMultistreamMat
                    std::to_string(rangeGetsAfterDemuxOpen - rangeGetsAfterInputOpen));
     RecordProperty(prefix + "_first_packet_http_range_get_delta",
                    std::to_string(rangeGetsAfterFirstPacket - rangeGetsAfterDemuxOpen));
-    RecordProperty(prefix + "_demux_open_avio_read_callbacks", std::to_string(readsBeforeOpen));
-    RecordProperty(prefix + "_demux_open_avio_seek_callbacks", std::to_string(seeksBeforeOpen));
-    RecordProperty(prefix + "_demux_open_avio_bytes_returned", std::to_string(bytesBeforeOpen));
+    RecordProperty(prefix + "_demux_open_avio_read_callbacks",
+                   std::to_string(readsAfterDemuxOpen - readsBeforeOpen));
+    RecordProperty(prefix + "_demux_open_avio_seek_callbacks",
+                   std::to_string(seeksAfterDemuxOpen - seeksBeforeOpen));
+    RecordProperty(prefix + "_demux_open_avio_bytes_returned",
+                   std::to_string(bytesAfterDemuxOpen - bytesBeforeOpen));
     RecordProperty(prefix + "_served_representation_bytes", std::to_string(servedBytes));
     RecordProperty(prefix + "_total_http_range_gets", std::to_string(rangeCount));
     RecordProperty(prefix + "_total_http_range_body_bytes", std::to_string(rangeBodyBytes));
