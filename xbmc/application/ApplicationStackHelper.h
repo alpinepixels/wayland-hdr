@@ -53,9 +53,9 @@ public:
   /*!
   \brief If a disc stack is stopped between parts when the next part has not been determined (ie. playlist not selected),
   then we need to save the bookmark for the next part before exiting playback.
-  \param path the stack:// path
+  \param bookmark receives the captured next-part intent
   */
-  void SetNextPartBookmark(const std::string& path);
+  bool GetNextPartBookmark(CBookmark& bookmark) const;
 
   /*!
   \brief returns the current part number

@@ -32,7 +32,14 @@ class CPlaybackStatePersistence
 public:
   ~CPlaybackStatePersistence() { Drain(); }
 
-  void Submit(const std::string& trackingPath, std::function<bool()> work)
+  // All stack aliases share one lane, including paths rewritten by disc selection.
+  static std::string LaneKey(const std::string& trackingPath, bool stack)
+  {
+    return stack ? "stack://" : trackingPath;
+  }
+
+  void Submit(const std::string& trackingPath, std::function<bool()> work,
+              bool synchronous = false)
   {
     Lane& lane{m_lanes[std::hash<std::string>{}(trackingPath) % m_lanes.size()]};
     std::unique_lock submissionLock(lane.submissionMutex);
@@ -79,6 +86,13 @@ public:
     }
     state->pending.emplace_back(std::move(execute));
     ++state->outstanding;
+    if (synchronous)
+    {
+      // The caller must observe completion, but may not bypass earlier accepted writes.
+      lock.unlock();
+      DrainLane(state);
+      return;
+    }
     if (state->owner != 0)
       return;
 

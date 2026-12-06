@@ -315,25 +315,18 @@ bool CApplicationStackHelper::UpdateDiscStackAndTimes(const CFileItem& playedFil
   return true;
 }
 
-void CApplicationStackHelper::SetNextPartBookmark(const std::string& path)
+bool CApplicationStackHelper::GetNextPartBookmark(CBookmark& bookmark) const
 {
   std::unique_lock stackLock(m_critSection);
+  if (GetCurrentPartNumber() <= 0 || GetCurrentPartNumber() >= GetTotalPartNumbers())
+    return false;
 
-  // When parts are played completely but the size of subsequent parts is not known (ie. blurays)
-  //  then setting the time and total time as the parts played and total parts will show progress as a fraction
-  //  in the library (ie. 1 of 2 parts played will show a progress bar of 50%)
-  CBookmark bookmark;
+  // Capture the unresolved next part without holding the stack lock during persistence.
+  bookmark = CBookmark{};
   bookmark.timeInSeconds = GetCurrentPartNumber();
   bookmark.totalTimeInSeconds = GetTotalPartNumbers();
-
   bookmark.playerState = StringUtils::Format("<nextpart>{}</nextpart>", GetCurrentPartNumber());
-
-  CVideoDatabase db;
-  if (db.Open())
-  {
-    db.AddBookMarkToFile(path, bookmark, CBookmark::RESUME);
-    db.Close();
-  }
+  return true;
 }
 
 bool CApplicationStackHelper::IsPlayingStack() const

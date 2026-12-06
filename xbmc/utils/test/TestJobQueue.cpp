@@ -352,3 +352,57 @@ TEST_F(TestJobQueue, PersistenceAdmissionFailedWorkDoesNotStrandLane)
   persistence.Drain();
   EXPECT_EQ((std::vector<int>{1, 2, 3}), completed);
 }
+
+
+TEST_F(TestJobQueue, StackPersistenceAliasesShareLane)
+{
+  const auto first = CPlaybackStatePersistence::LaneKey("stack://first", true);
+  const auto second = CPlaybackStatePersistence::LaneKey("stack://resolved", true);
+  EXPECT_EQ(first, second);
+  EXPECT_NE(first, CPlaybackStatePersistence::LaneKey("video://ordinary", false));
+  EXPECT_EQ("video://ordinary", CPlaybackStatePersistence::LaneKey("video://ordinary", false));
+
+  CPlaybackStatePersistence persistence;
+  std::vector<int> completed;
+  persistence.Submit(first, [&] { completed.push_back(1); return true; });
+  persistence.Submit(second, [&] { completed.push_back(2); return true; }, true);
+  EXPECT_EQ((std::vector<int>{1, 2}), completed);
+}
+
+TEST_F(TestJobQueue, SynchronousPersistenceFallbackWaitsForPriorAcceptedWork)
+{
+  CPlaybackStatePersistence persistence;
+  BlockingJob::Shared shared;
+  std::vector<int> completed;
+  persistence.Submit("video://fallback", [&] {
+    ++shared.started;
+    while (!shared.release)
+      std::this_thread::sleep_for(1ms);
+    completed.push_back(1);
+    return false;
+  });
+  const bool started = poll([&shared] { return shared.started == 1; });
+  auto fallback = std::async(std::launch::async, [&] {
+    persistence.Submit("video://fallback", [&] { completed.push_back(2); return true; }, true);
+  });
+  EXPECT_TRUE(started);
+  EXPECT_EQ(std::future_status::timeout, fallback.wait_for(20ms));
+  shared.release = true;
+  fallback.get();
+  EXPECT_EQ((std::vector<int>{1, 2}), completed);
+}
+
+TEST_F(TestJobQueue, SynchronousPersistenceFallbackDrainsCancelledWorker)
+{
+  auto manager{CServiceBroker::GetJobManager()};
+  BlockingJob::Shared shared;
+  std::vector<int> completed;
+  CPlaybackStatePersistence persistence;
+  const Releaser releaser{shared};
+  ASSERT_TRUE(OccupyNormalWorkerBudget(manager, shared));
+  persistence.Submit("video://sync-cancel", [&] { completed.push_back(1); return true; });
+  EXPECT_TRUE(StopWithBlockedWorkers(manager, shared));
+  EXPECT_TRUE(completed.empty());
+  persistence.Submit("video://sync-cancel", [&] { completed.push_back(2); return true; }, true);
+  EXPECT_EQ((std::vector<int>{1, 2}), completed);
+}
