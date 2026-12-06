@@ -77,6 +77,7 @@ public:
 
   bool GetCondition(int condition, int data) const override;
   std::optional<bool> TryIsUpdating() const;
+  bool HasQuiescentScrollingInformation() const;
   bool OwnsConstantXmlProperty(const CGUIListItem& item, const std::string& name) const;
   std::string GetLabel(int info) const override;
 
@@ -289,6 +290,7 @@ protected:
 private:
   bool OnContextMenu();
   void ResetHeldNavigation();
+  void SetScrollTimerRunning(bool running);
 
   int m_cursor;
   int m_offset;

@@ -2664,6 +2664,30 @@ CGUIWindow* CGUIWindowManager::GetWindow(int id) const
   return nullptr;
 }
 
+CGUIWindow* CGUIWindowManager::GetWindowForInformationObservation(int contextWindow) const
+{
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  // Match GUIINFO::GetWindow (the unfiltered GetWindowWithCondition route).
+  // An existing explicit context takes precedence over any active dialog.
+  if (auto* window = GetWindow(contextWindow))
+    return window->GetID() == contextWindow ? window : nullptr;
+
+  // Native CGUIDialog modality is final and changes through its publishing
+  // setter. Foreign dialogs can change modality independently of registration.
+  // Even a currently modeless foreign dialog could intercept a later query.
+  if (std::any_of(m_activeDialogs.begin(), m_activeDialogs.end(), [](const auto& dialog)
+                  { return !dynamic_cast<const CGUIDialog*>(dialog.get()); }))
+    return nullptr;
+
+  const int modalId = GetTopmostModalDialog();
+  if (auto* window = GetWindow(modalId))
+    return window->GetID() == modalId ? window : nullptr;
+
+  const int activeId = GetActiveWindow();
+  auto* window = GetWindow(activeId);
+  return window && window->GetID() == activeId ? window : nullptr;
+}
+
 std::shared_ptr<CGUIWindow> CGUIWindowManager::GetWindowShared(int id) const
 {
   if (id == 0 || id == WINDOW_INVALID)

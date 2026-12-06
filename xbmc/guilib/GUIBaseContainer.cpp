@@ -160,7 +160,10 @@ void CGUIBaseContainer::DoProcess(unsigned int currentTime, CDirtyRegionList &di
   CGUIControl::DoProcess(currentTime, dirtyregions);
 
   if (m_pageChangeTimer.IsRunning() && m_pageChangeTimer.GetElapsedMilliseconds() > 200)
+  {
     m_pageChangeTimer.Stop();
+    NotifyControlInformationChanged();
+  }
   KODI::GUILIB::GUIProcessingObservationScope::ObserveTimer(
       m_pageChangeTimer, std::chrono::milliseconds(200));
   m_wasReset = false;
@@ -984,7 +987,7 @@ EVENT_RESULT CGUIBaseContainer::OnMouseEvent(const CPoint& point, const MOUSE::C
     float size = (m_layout) ? m_layout->Size(m_orientation) : 10.0f;
     int offset = MathUtils::round_int(static_cast<double>(m_scroller.GetValue() / size));
     m_lastScrollStartTimer.Stop();
-    m_scrollTimer.Start();
+    SetScrollTimerRunning(true);
     const int absCursor = CorrectOffset(GetOffset(), GetCursor());
     SetOffset(offset);
     ValidateOffset();
@@ -1009,7 +1012,7 @@ EVENT_RESULT CGUIBaseContainer::OnMouseEvent(const CPoint& point, const MOUSE::C
   { // release exclusive access
     CGUIMessage msg(GUI_MSG_EXCLUSIVE_MOUSE, 0, GetParentID());
     SendWindowMessage(msg);
-    m_scrollTimer.Stop();
+    SetScrollTimerRunning(false);
     // and compute the nearest offset from this and scroll there
     float size = (m_layout) ? m_layout->Size(m_orientation) : 10.0f;
     float offset = m_scroller.GetValue() / size;
@@ -1189,6 +1192,26 @@ void CGUIBaseContainer::UpdatePageControl(int offset)
 void CGUIBaseContainer::StartPageChangeTimer()
 {
   m_pageChangeTimer.StartZero();
+  // Restarting also changes the processing deadline, even while the value is true.
+  NotifyControlInformationChanged();
+}
+
+void CGUIBaseContainer::SetScrollTimerRunning(bool running)
+{
+  if (m_scrollTimer.IsRunning() == running)
+    return;
+  if (running)
+    m_scrollTimer.Start();
+  else
+    m_scrollTimer.Stop();
+  NotifyControlInformationChanged();
+}
+
+bool CGUIBaseContainer::HasQuiescentScrollingInformation() const
+{
+  // A running scroll timer has a time-dependent threshold; page expiry still
+  // depends on the container receiving DoProcess. Do not certify either here.
+  return !m_scrollTimer.IsRunning() && !m_pageChangeTimer.IsRunning();
 }
 
 void CGUIBaseContainer::UpdateVisibility(const CGUIListItem *item)
@@ -1343,10 +1366,13 @@ void CGUIBaseContainer::CalculateLayout()
                                 m_layout->Size(m_orientation)) +
                    1,
                1);
+  const bool slotsChanged = m_itemsPerPage != itemsPerPage;
   const bool layoutChanged = oldLayout != m_layout || oldFocusedLayout != m_focusedLayout ||
-                             m_itemsPerPage != itemsPerPage;
+                             slotsChanged;
   m_itemsPerPage = itemsPerPage;
-  CalculatePageSize();
+  // Page-size publication also covers a simultaneous slot-count change.
+  if (!CalculatePageSize() && slotsChanged)
+    NotifyControlInformationChanged();
 
   if (!layoutChanged)
     return;
@@ -1420,13 +1446,13 @@ void CGUIBaseContainer::ScrollToOffset(int offset)
   {
     SetContainerMoving(offset - GetOffset());
     if (m_scroller.IsScrolling())
-      m_scrollTimer.Start();
+      SetScrollTimerRunning(true);
     else
-      m_scrollTimer.Stop();
+      SetScrollTimerRunning(false);
   }
   else
   {
-    m_scrollTimer.Stop();
+    SetScrollTimerRunning(false);
     m_scroller.Update(~0U);
   }
   SetOffset(offset);
@@ -1480,7 +1506,7 @@ void CGUIBaseContainer::UpdateScrollOffset(unsigned int currentTime)
     MarkDirtyRegion();
   else if (m_lastScrollStartTimer.IsRunning() && m_lastScrollStartTimer.GetElapsedMilliseconds() >= SCROLLING_GAP)
   {
-    m_scrollTimer.Stop();
+    SetScrollTimerRunning(false);
     m_lastScrollStartTimer.Stop();
     SetCursor(GetCursor());
   }
@@ -1851,8 +1877,15 @@ bool CGUIBaseContainer::CalculatePageSize(bool force)
   const bool hadScreenRange = m_hasScreenRange;
   const float previousScreenStart = m_screenStart;
   const float previousScreenEnd = m_screenEnd;
-  const int previousPageSize = m_pageSize;
   const int pageSizeCursor = GetCursor();
+  const auto publishPageSize = [this](int pageSize)
+  {
+    if (m_pageSize == pageSize)
+      return false;
+    m_pageSize = pageSize;
+    NotifyControlInformationChanged();
+    return true;
+  };
 
   CalculateScreenRange();
 
@@ -1864,8 +1897,7 @@ bool CGUIBaseContainer::CalculatePageSize(bool force)
 
   if (!m_layout || !m_focusedLayout)
   {
-    m_pageSize = std::max(m_itemsPerPage, 1);
-    return previousPageSize != m_pageSize;
+    return publishPageSize(std::max(m_itemsPerPage, 1));
   }
 
   const float listStart = (m_orientation == HORIZONTAL) ? m_posX : m_posY;
@@ -1874,16 +1906,14 @@ bool CGUIBaseContainer::CalculatePageSize(bool force)
   const float focusedItemSize = m_focusedLayout->Size(m_orientation);
   if (itemSize <= 0.0f || focusedItemSize <= 0.0f)
   {
-    m_pageSize = 1;
-    return previousPageSize != m_pageSize;
+    return publishPageSize(1);
   }
 
   float screenStart = 0.0f;
   float screenEnd = 0.0f;
   if (!GetScreenRange(screenStart, screenEnd))
   {
-    m_pageSize = std::max(m_itemsPerPage, 1);
-    return previousPageSize != m_pageSize;
+    return publishPageSize(std::max(m_itemsPerPage, 1));
   }
 
   const float visibleStart = std::max(0.0f, screenStart - listStart);
@@ -1903,8 +1933,7 @@ bool CGUIBaseContainer::CalculatePageSize(bool force)
     itemStart = itemEnd;
   }
 
-  m_pageSize = std::max(pageSize, 1);
-  return previousPageSize != m_pageSize;
+  return publishPageSize(std::max(pageSize, 1));
 }
 
 bool CGUIBaseContainer::CalculateScreenRange()

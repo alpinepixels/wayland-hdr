@@ -442,6 +442,9 @@ void CGUIPanelContainer::CalculateLayout()
   GetCurrentLayouts();
 
   if (!m_layout || !m_focusedLayout) return;
+  const int previousItemsPerRow = m_itemsPerRow;
+  const int previousItemsPerPage = m_itemsPerPage;
+  const int previousPageSize = m_pageSize;
   // calculate the number of items to display
   if (m_orientation == HORIZONTAL)
   {
@@ -458,6 +461,9 @@ void CGUIPanelContainer::CalculateLayout()
   if (m_itemsPerPage < 1)
     m_itemsPerPage = 1;
   m_pageSize = m_itemsPerPage;
+  if (previousItemsPerRow != m_itemsPerRow || previousItemsPerPage != m_itemsPerPage ||
+      previousPageSize != m_pageSize)
+    NotifyControlInformationChanged();
 
   // ensure that the scroll offset is a multiple of our size
   m_scroller.SetValue(GetOffset() * m_layout->Size(m_orientation));

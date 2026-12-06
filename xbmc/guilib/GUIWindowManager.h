@@ -227,6 +227,10 @@ public:
    */
   CGUIWindow* GetWindow(int id) const;
 
+  // The unfiltered information lookup route, provided all routing producers
+  // are covered by window lifecycle notifications. Null means unqualified.
+  CGUIWindow* GetWindowForInformationObservation(int contextWindow) const;
+
   // Retain a registered window across a reentrant application-thread callback.
   std::shared_ptr<CGUIWindow> GetWindowShared(int id) const;
   bool IsWindowRegistered(const std::shared_ptr<CGUIWindow>& window) const;

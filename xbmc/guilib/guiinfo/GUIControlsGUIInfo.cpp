@@ -100,11 +100,9 @@ bool CGUIControlsGUIInfo::CanObserveIndexedControlState(int contextWindow,
        info.GetInfo() != CONTROL_HAS_FOCUS && info.GetInfo() != CONTROL_GROUP_HAS_FOCUS))
     return false;
 
-  // Only the explicitly registered context is covered. The ordinary query can
-  // fall back to a topmost dialog or active window; keep those routes opaque.
   const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
-  auto* window = manager.GetWindow(contextWindow);
-  if (!window || window->GetID() != contextWindow)
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  if (!window)
     return false;
 
   // This query compares the window's cached focus ID, not a particular
@@ -147,11 +145,11 @@ bool CGUIControlsGUIInfo::CanObserveIndexedContainerCursor(int contextWindow,
        info.GetInfo() != CONTAINER_COLUMN))
     return false;
 
-  // Require the exact explicit window and a unique indexed container. Do not
+  // Require a published window route and unique indexed container. Do not
   // grant authority to focused-container lookup or media-window fallbacks.
   const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
-  auto* window = manager.GetWindow(contextWindow);
-  if (!window || window->GetID() != contextWindow)
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  if (!window)
     return false;
 
   const auto* control = window->GetControl(info.GetData1());
@@ -164,6 +162,112 @@ bool CGUIControlsGUIInfo::CanObserveIndexedContainerCursor(int contextWindow,
   const auto& type = typeid(*control);
   return type == typeid(CGUIListContainer) || type == typeid(CGUIFixedListContainer) ||
          type == typeid(CGUIWrappingListContainer);
+}
+
+bool CGUIControlsGUIInfo::CanObserveIndexedContainerGeometry(int contextWindow,
+                                                             const CGUIInfo& info,
+                                                             bool label) const
+{
+  const auto id = info.GetInfo();
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || !info.GetData1() ||
+      (id != CONTAINER_NUM_PAGES && id != CONTAINER_CURRENT_PAGE &&
+       id != CONTAINER_NUM_ALL_ITEMS && id != CONTAINER_HAS_NEXT &&
+       id != CONTAINER_HAS_PREVIOUS && id != CONTAINER_ROW && id != CONTAINER_COLUMN))
+    return false;
+
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  if (!window)
+    return false;
+  const auto* control = window->GetControl(info.GetData1());
+  if (!control || !window->HasUniqueIndexedControl(*control))
+    return false;
+
+  // Wrapping lists mutate their render-copy topology independently of list
+  // replacement. Foreign containers, group lists and text boxes have other
+  // geometry producers. Do not certify those routes here.
+  const auto& type = typeid(*control);
+  const bool panel = type == typeid(CGUIPanelContainer);
+  if (!panel && type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer))
+    return false;
+
+  switch (info.GetInfo())
+  {
+    case CONTAINER_NUM_PAGES:
+    case CONTAINER_CURRENT_PAGE:
+    case CONTAINER_NUM_ALL_ITEMS:
+      return label;
+    case CONTAINER_HAS_NEXT:
+    case CONTAINER_HAS_PREVIOUS:
+      return !label;
+    case CONTAINER_ROW:
+    case CONTAINER_COLUMN:
+      return panel;
+    default:
+      // Scrolling timers and mutable item predicates need separate authority.
+      return false;
+  }
+}
+
+bool CGUIControlsGUIInfo::CanObserveIndexedContainerScrolling(int contextWindow,
+                                                              const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || !info.GetData1() ||
+      info.GetInfo() != CONTAINER_SCROLLING)
+    return false;
+
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  if (!window)
+    return false;
+  const auto* control = window->GetControl(info.GetData1());
+  if (!control || !window->HasUniqueIndexedControl(*control))
+    return false;
+
+  const auto& type = typeid(*control);
+  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer) &&
+      type != typeid(CGUIWrappingListContainer) && type != typeid(CGUIPanelContainer))
+    return false;
+
+  // Both timer starts publish semantic work, so a stationary false result
+  // cannot become time-dependent without invalidating the observation.
+  return static_cast<const CGUIBaseContainer*>(control)->HasQuiescentScrollingInformation();
+}
+
+bool CGUIControlsGUIInfo::CanObserveImplicitFocusedContainerCondition(
+    int contextWindow, const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || info.GetData1())
+    return false;
+
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  // Only the concrete native window has a fixed non-media resolution route.
+  // A media window selects its current view; foreign derived windows can
+  // change IsMediaWindow independently. Neither is certified here.
+  if (!window || typeid(*window) != typeid(CGUIWindow) ||
+      !window->HasPublishedCachedFocusID())
+    return false;
+
+  const int id = window->GetFocusedControlID();
+  const auto* control = window->GetControl(id);
+  if (!control || !window->HasUniqueIndexedControl(*control) || !control->IsContainer())
+    return false;
+
+  // Check the cached lookup itself is authoritative, rather than admitting a
+  // recursive fallback that happens to return the same ID. Known concrete
+  // containers publish focus loss through CGUIControl::SetFocus.
+  const auto& type = typeid(*control);
+  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer) &&
+      type != typeid(CGUIWrappingListContainer) && type != typeid(CGUIPanelContainer))
+    return false;
+  if (!control->HasFocus() || window->GetFocusedControl() != control)
+    return false;
+
+  const CGUIInfo indexed(info.GetInfo(), id, info.GetData2());
+  return CanObserveIndexedContainerCursor(contextWindow, indexed) ||
+         CanObserveIndexedContainerGeometry(contextWindow, indexed, false) ||
+         CanObserveIndexedContainerScrolling(contextWindow, indexed);
 }
 
 bool CGUIControlsGUIInfo::CanObserveAbsentContainerContent(int contextWindow) const

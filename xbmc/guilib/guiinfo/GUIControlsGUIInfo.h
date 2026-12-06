@@ -62,6 +62,9 @@ public:
   bool CanObserveAbsentContainerContent(int contextWindow) const;
   bool CanObserveIndexedControlState(int contextWindow, const CGUIInfo& info) const;
   bool CanObserveIndexedContainerCursor(int contextWindow, const CGUIInfo& info) const;
+  bool CanObserveIndexedContainerGeometry(int contextWindow, const CGUIInfo& info, bool label) const;
+  bool CanObserveIndexedContainerScrolling(int contextWindow, const CGUIInfo& info) const;
+  bool CanObserveImplicitFocusedContainerCondition(int contextWindow, const CGUIInfo& info) const;
 
 private:
   int m_nextWindowID = WINDOW_INVALID;

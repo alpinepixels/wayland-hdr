@@ -34,6 +34,9 @@
 #include "guilib/GUIControl.h"
 #include "guilib/GUIBaseContainer.h"
 #include "guilib/GUIListContainer.h"
+#include "guilib/GUIFixedListContainer.h"
+#include "guilib/GUIPanelContainer.h"
+#include "guilib/GUIWrappingListContainer.h"
 #include "guilib/listproviders/IListProvider.h"
 #include "guilib/listproviders/StaticProvider.h"
 #include "guilib/GUIStaticItem.h"
@@ -12769,6 +12772,142 @@ TEST(TestGUIProcessingObservation, IndexedContainerSelectionAndContentPublishSem
   detached.SetParentControl(nullptr);
 }
 
+TEST(TestGUIProcessingObservation, ImplicitIndexedWindowContextUsesPublishedLifecycle)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& providers = gui.GetInfoManager().GetInfoProviders();
+  auto& work = port.current->WorkAvailable();
+
+  constexpr int dialogId = WINDOW_DIALOG_SEEK_BAR;
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup()
+    {
+      manager.RemoveDialog(WINDOW_DIALOG_SEEK_BAR);
+      for (int id : {WINDOW_DIALOG_SEEK_BAR, WINDOW_HOME, WINDOW_FULLSCREEN_VIDEO})
+      {
+        if (manager.GetWindow(id))
+          manager.Remove(id);
+      }
+    }
+  } cleanup{manager};
+
+  auto* home = new CTestAnimatedWindow(WINDOW_HOME);
+  auto* video = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  home->SetLoadType(CGUIWindow::KEEP_IN_MEMORY);
+  video->SetLoadType(CGUIWindow::KEEP_IN_MEMORY);
+  ASSERT_TRUE(manager.Add(home));
+  ASSERT_TRUE(manager.Add(video));
+  auto* homeControl = new CGUIControlGroup(WINDOW_HOME, CHILD_ID, 0, 0, 10, 10);
+  auto* videoControl =
+      new CGUIControlGroup(WINDOW_FULLSCREEN_VIDEO, CHILD_ID, 0, 0, 10, 10);
+  home->AddControl(homeControl);
+  video->AddControl(videoControl);
+  videoControl->SetEnabled(false);
+
+  const CGUIInfo query(CONTROL_IS_ENABLED, CHILD_ID);
+  const auto check = [&](int context, bool expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = !expected;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, context, query));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  manager.ActivateWindow(WINDOW_HOME);
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
+  check(0, true, true);
+  check(WINDOW_INVALID, true, true);
+  auto generation = work.SnapshotGuiWork();
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  manager.AfterRender();
+  manager.FrameMove();
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  // Restore the intended semantic value after the real window transition.
+  videoControl->SetEnabled(false);
+  check(0, false, true);
+  check(WINDOW_HOME, true, true);
+
+  class CRouteDialog : public CGUIDialog
+  {
+  public:
+    CRouteDialog() : CGUIDialog(WINDOW_DIALOG_SEEK_BAR, "", DialogModalityType::MODELESS) {}
+    using CGUIDialog::SetDialogModality;
+  };
+  auto* dialog = new CRouteDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  dialog->AddControl(new CGUIControlGroup(dialogId, CHILD_ID, 0, 0, 10, 10));
+  generation = work.SnapshotGuiWork();
+  manager.RegisterDialog(dialog);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(0, false, true);
+  generation = work.SnapshotGuiWork();
+  dialog->SetDialogModality(DialogModalityType::MODAL);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(0, true, true);
+  check(WINDOW_FULLSCREEN_VIDEO, false, true);
+  generation = work.SnapshotGuiWork();
+  dialog->SetDialogModality(DialogModalityType::MODELESS);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(0, false, true);
+  dialog->SetDialogModality(DialogModalityType::MODAL);
+  generation = work.SnapshotGuiWork();
+  manager.RemoveDialog(dialogId);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(0, false, true);
+  manager.Remove(dialogId);
+
+  class CForeignDialog : public CGUIWindow
+  {
+  public:
+    CForeignDialog() : CGUIWindow(WINDOW_DIALOG_SEEK_BAR, "") {}
+    bool IsModalDialog() const override { return modal; }
+    bool modal{false};
+  };
+  auto* foreign = new CForeignDialog;
+  ASSERT_TRUE(manager.Add(foreign));
+  foreign->AddControl(new CGUIControlGroup(dialogId, CHILD_ID, 0, 0, 10, 10));
+  manager.RegisterDialog(foreign);
+  check(0, false, false);
+  foreign->modal = true;
+  check(0, true, false);
+  check(WINDOW_FULLSCREEN_VIDEO, false, true);
+  manager.RemoveDialog(dialogId);
+  manager.Remove(dialogId);
+  check(0, false, true);
+
+  generation = work.SnapshotGuiWork();
+  manager.PreviousWindow();
+  manager.AfterRender();
+  manager.FrameMove();
+  ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(0, true, true);
+
+  // Cursor reads use the same unfiltered window route with their existing
+  // concrete-container and indexed-identity admission requirements.
+  home->AddControl(
+      new CGUIListContainer(WINDOW_HOME, GROUP_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0));
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = false;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, 0, CGUIInfo(CONTAINER_POSITION, GROUP_ID, 0)));
+    EXPECT_TRUE(value);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+}
+
 TEST(TestGUIProcessingObservation, IndexedContainerCursorDependencyRequiresPublishedIdentity)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;
@@ -12867,6 +13006,349 @@ TEST(TestGUIProcessingObservation, IndexedContainerCursorDependencyRequiresPubli
   window->AddControl(new COpaqueList);
   check(first, true, false);
   checkLabel("0", false);
+}
+
+TEST(TestGUIProcessingObservation, IndexedContainerGeometryPublishesEffectiveChanges)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& providers = gui.GetInfoManager().GetInfoProviders();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  class CGeometryList : public CGUIListContainer
+  {
+  public:
+    CGeometryList()
+      : CGUIListContainer(WINDOW_ID, DEFAULT_CONTROL_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0)
+    {
+    }
+    bool CalculateScreenRange() override
+    {
+      m_screenStart = 0.0f;
+      m_screenEnd = screenEnd;
+      m_hasScreenRange = true;
+      return true;
+    }
+    void RefreshPageSize() { CalculatePageSize(false); }
+    float screenEnd{100.0f};
+  };
+  auto* ordinary = new CGeometryList;
+  window->AddControl(ordinary);
+  CXBMCTinyXML ordinaryLayout;
+  ASSERT_TRUE(ordinaryLayout.Parse(std::string{
+      R"(<control><itemlayout width="20" height="20"/><focusedlayout width="20" height="20"/></control>)"}));
+  ordinary->LoadLayout(ordinaryLayout.RootElement());
+  ordinary->AllocResources();
+  auto pageGeneration = work.SnapshotGuiWork();
+  ordinary->screenEnd = 40.0f;
+  ordinary->RefreshPageSize();
+  EXPECT_GT(work.SnapshotGuiWork(), pageGeneration);
+  pageGeneration = work.SnapshotGuiWork();
+  ordinary->RefreshPageSize();
+  EXPECT_EQ(work.SnapshotGuiWork(), pageGeneration);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveIndexedContainerGeometry(
+        WINDOW_ID, CGUIInfo(CONTAINER_NUM_PAGES, DEFAULT_CONTROL_ID), true));
+  }
+
+  auto* panel =
+      new CGUIPanelContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(panel);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="20" height="20"/><focusedlayout width="20" height="20"/></control>)"}));
+  panel->LoadLayout(layout.RootElement());
+  panel->AllocResources();
+  CFileItemList items;
+  for (int i = 0; i < 50; ++i)
+    items.Add(std::make_shared<CFileItem>(std::to_string(i)));
+  CGUIMessage bind(GUI_MSG_LABEL_BIND, WINDOW_ID, CHILD_ID, 3, 0, &items);
+  ASSERT_TRUE(panel->OnMessage(bind));
+  ASSERT_EQ(panel->GetSelectedItem(), 3);
+
+  const auto label = [&](int id, const std::string& expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    std::string value;
+    ASSERT_TRUE(providers.GetLabel(value, nullptr, WINDOW_ID, CGUIInfo(id, CHILD_ID), nullptr));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto condition = [&](int id, int data, bool expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = !expected;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, WINDOW_ID, CGUIInfo(id, CHILD_ID, data)));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  label(CONTAINER_NUM_PAGES, "2", true);
+  label(CONTAINER_NUM_ALL_ITEMS, "50", true);
+  label(CONTAINER_ROW, "0", true);
+  condition(CONTAINER_COLUMN, 3, true, true);
+  condition(CONTAINER_HAS_NEXT, 0, true, true);
+  condition(CONTAINER_HAS_PREVIOUS, 0, false, true);
+  condition(CONTAINER_SCROLLING, 0, false, true);
+  label(CONTAINER_NUM_ITEMS, "50", false);
+
+  // Recalculate with the same selection but a different column count.
+  panel->SetWidth(40);
+  auto generation = work.SnapshotGuiWork();
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    panel->AllocResources();
+  }
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_EQ(panel->GetSelectedItem(), 3);
+  label(CONTAINER_NUM_PAGES, "5", true);
+  label(CONTAINER_ROW, "1", true);
+  condition(CONTAINER_COLUMN, 1, true, true);
+
+  generation = work.SnapshotGuiWork();
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    panel->AllocResources();
+  }
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  auto* duplicate =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveIndexedContainerGeometry(
+        WINDOW_ID, CGUIInfo(CONTAINER_NUM_PAGES, CHILD_ID), true));
+    EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveIndexedContainerGeometry(
+        WINDOW_ID, CGUIInfo(CONTAINER_NUM_PAGES, 0), true));
+  }
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+  ASSERT_TRUE(window->RemoveControl(panel));
+  generation = work.SnapshotGuiWork();
+  panel->SetWidth(100);
+  panel->AllocResources();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  delete panel;
+
+  // The known list implementations also own their cached geometry, but
+  // wrapping lists may change the render-copy topology independently.
+  auto* list =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  label(CONTAINER_NUM_ALL_ITEMS, "0", true);
+  label(CONTAINER_NUM_PAGES, "0", true);
+  ASSERT_TRUE(window->RemoveControl(list));
+  delete list;
+
+  auto* fixed = new CGUIFixedListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL,
+                                           CScroller(0), 0, 0, 0, 0, FixedListAlignY::CENTER);
+  window->AddControl(fixed);
+  label(CONTAINER_NUM_ALL_ITEMS, "0", true);
+  label(CONTAINER_NUM_PAGES, "0", true);
+  ASSERT_TRUE(window->RemoveControl(fixed));
+  delete fixed;
+
+  auto* wrapping = new CGUIWrappingListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                                 VERTICAL, CScroller(0), 0, 0);
+  window->AddControl(wrapping);
+  label(CONTAINER_NUM_ALL_ITEMS, "0", false);
+  label(CONTAINER_NUM_PAGES, "0", false);
+}
+
+TEST(TestGUIProcessingObservation, IndexedQuiescentScrollingRequiresPublishedTimerTransitions)
+{
+  using namespace std::chrono_literals;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& providers = gui.GetInfoManager().GetInfoProviders();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* list =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  list->SetPageControl(DEFAULT_CONTROL_ID);
+  list->SetVisible(true, true);
+  const CGUIInfo query(CONTAINER_SCROLLING, CHILD_ID);
+  const auto check = [&](bool expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = !expected;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, WINDOW_ID, query));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(false, true);
+
+  // An empty list clamps the page request back to offset zero. The page
+  // timer must publish even though neither the cursor nor offset changes.
+  const int selected = list->GetSelectedItem();
+  auto generation = work.SnapshotGuiWork();
+  CGUIMessage page(GUI_MSG_PAGE_CHANGE, DEFAULT_CONTROL_ID, CHILD_ID, 1);
+  ASSERT_TRUE(list->OnMessage(page));
+  EXPECT_EQ(list->GetSelectedItem(), selected);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true, false);
+
+  // Page timer processing is outside the visible-control Process branch.
+  // Hide the list so the test does not need to render or lay out its items.
+  list->SetVisible(false);
+  CDirtyRegionList dirty;
+  std::optional<KODI::GUILIB::GUIProcessingObservation::Clock::time_point> deadline;
+  {
+    GUIProcessingObservationScope scope;
+    list->DoProcess(1, dirty);
+    deadline = scope.GetObservation().earliestDeadline;
+  }
+  ASSERT_TRUE(deadline);
+  std::this_thread::sleep_until(*deadline + 5ms);
+  generation = work.SnapshotGuiWork();
+  {
+    GUIProcessingObservationScope scope;
+    list->DoProcess(2, dirty);
+    EXPECT_FALSE(scope.GetObservation().earliestDeadline);
+  }
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false, true);
+  generation = work.SnapshotGuiWork();
+  list->DoProcess(3, dirty);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  auto* duplicate =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  check(false, false);
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveIndexedContainerScrolling(
+        WINDOW_ID, CGUIInfo(CONTAINER_SCROLLING, 0)));
+  }
+  ASSERT_TRUE(window->RemoveControl(list));
+  delete list;
+}
+
+TEST(TestGUIProcessingObservation, ImplicitFocusedContainerConditionRequiresPublishedCachedFocus)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& providers = gui.GetInfoManager().GetInfoProviders();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* first = new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                      VERTICAL, CScroller(0), 0);
+  auto* second = new CGUIListContainer(WINDOW_ID, DEFAULT_CONTROL_ID, 0, 0, 100, 100,
+                                       VERTICAL, CScroller(0), 0);
+  window->AddControl(first);
+  window->AddControl(second);
+  CFileItemList items;
+  items.Add(std::make_shared<CFileItem>("First"));
+  items.Add(std::make_shared<CFileItem>("Second"));
+  CGUIMessage bind(GUI_MSG_LABEL_BIND, WINDOW_ID, DEFAULT_CONTROL_ID, 1, 0, &items);
+  ASSERT_TRUE(second->OnMessage(bind));
+
+  const CGUIInfo position(CONTAINER_POSITION, 0, 0);
+  const CGUIInfo scrolling(CONTAINER_SCROLLING, 0);
+  const auto check = [&](const CGUIInfo& query, bool expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = !expected;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, WINDOW_ID, query));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto publishFocus = [&](CGUIControl* control)
+  {
+    control->SetFocus(true);
+    CGUIMessage focused(GUI_MSG_FOCUSED, WINDOW_ID, control->GetID());
+    ASSERT_TRUE(window->OnMessage(focused));
+  };
+
+  // Recursive discovery alone does not establish authority.
+  first->SetFocus(true);
+  ASSERT_FALSE(window->HasPublishedCachedFocusID());
+  check(position, true, false);
+  auto generation = work.SnapshotGuiWork();
+  publishFocus(first);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(position, true, true);
+  check(scrolling, false, true);
+
+  generation = work.SnapshotGuiWork();
+  publishFocus(second);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(position, false, true);
+  check(scrolling, false, true);
+
+  // Focus loss invalidates the qualified route before recursive discovery.
+  generation = work.SnapshotGuiWork();
+  second->SetFocus(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  first->SetFocus(true);
+  check(position, true, false);
+  publishFocus(first);
+  check(position, true, true);
+
+  auto* duplicate = new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                          VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  check(position, true, false);
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+  check(position, true, true);
+
+  // The implicit label route is media-view selection, not focused control.
+  GUIProcessingObservationScope scope(std::nullopt, true);
+  EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveIndexedContainerCursor(
+      WINDOW_ID, position));
+  EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveImplicitFocusedContainerCondition(
+      WINDOW_ID, CGUIInfo(CONTAINER_SUBITEM, 0)));
 }
 
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
