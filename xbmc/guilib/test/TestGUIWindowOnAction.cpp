@@ -13754,6 +13754,99 @@ TEST(TestGUIProcessingObservation, OwnedStaticMetadataWakeFollowsProviderLifetim
   EXPECT_EQ(work.SnapshotGuiWork(), generation);
 }
 
+
+TEST(TestGUIProcessingObservation, SelectedMetadataAbsenceRequiresPublishedSelection)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* list = new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                     VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  list->LoadLayout(layout.RootElement());
+  list->AllocResources();
+  auto indexed = info.Register("String.IsEmpty(Container(" + std::to_string(CHILD_ID) +
+                                   ").ListItem.Art(fanart))", WINDOW_ID);
+  auto implicit = info.Register("String.IsEmpty(Container.ListItem.Property(fanartcode))", WINDOW_ID);
+  auto plain = info.Register("String.IsEqual(ListItem.Property(hdrtype.2),dolbyvision)", WINDOW_ID);
+  auto duration = info.Register("String.IsEmpty(ListItem.Duration)", WINDOW_ID);
+  auto stereo = info.Register("ListItem.IsStereoscopic", WINDOW_ID);
+  auto relative = info.Register("String.IsEmpty(Container.ListItem(1).Art(fanart))", WINDOW_ID);
+  ASSERT_TRUE(indexed && implicit && plain && duration && stereo && relative);
+  const auto check = [&](const INFO::InfoPtr& expression, bool value, bool complete,
+                         const CGUIListItem* supplied = nullptr)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID, supplied), value);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(indexed, true, true);
+  list->SetFocus(true);
+  ASSERT_FALSE(window->HasPublishedCachedFocusID());
+  check(implicit, true, false);
+  CGUIMessage focused(GUI_MSG_FOCUSED, WINDOW_ID, CHILD_ID);
+  ASSERT_TRUE(window->OnMessage(focused));
+  check(implicit, true, true);
+  check(plain, false, true);
+  check(duration, true, true);
+  check(stereo, false, true);
+  check(relative, true, false);
+
+  CFileItem supplied("External");
+  supplied.SetProperty("hdrtype.2", CVariant("dolbyvision"));
+  check(plain, true, false, &supplied);
+  check(plain, false, true);
+
+  auto generation = port.current->WorkAvailable().SnapshotGuiWork();
+  CFileItemList items;
+  auto item = std::make_shared<CFileItem>("Populated");
+  item->SetArt("fanart", "image.jpg");
+  item->SetProperty("hdrtype.2", CVariant("dolbyvision"));
+  items.Add(item);
+  CGUIMessage bind(GUI_MSG_LABEL_BIND, WINDOW_ID, CHILD_ID, 0, 0, &items);
+  ASSERT_TRUE(list->OnMessage(bind));
+  ASSERT_TRUE(list->GetListItem(0));
+  EXPECT_GT(port.current->WorkAvailable().SnapshotGuiWork(), generation);
+  check(indexed, false, false);
+  check(plain, true, false);
+  check(stereo, false, false);
+  generation = port.current->WorkAvailable().SnapshotGuiWork();
+  CGUIMessage reset(GUI_MSG_LABEL_RESET, WINDOW_ID, CHILD_ID);
+  ASSERT_TRUE(list->OnMessage(reset));
+  EXPECT_GT(port.current->WorkAvailable().SnapshotGuiWork(), generation);
+  check(indexed, true, true);
+  check(plain, false, true);
+
+  auto* duplicate = new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                          VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  check(indexed, true, false);
+  check(implicit, true, false);
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+  check(indexed, true, true);
+}
+
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

@@ -157,8 +157,11 @@ public:
     return m_windowConditionRoute.load(std::memory_order_acquire);
   }
 
-private:
+  // The information manager owns literal comparison operations only after
+  // the known provider chain has declined them.
   bool HasOnlyKnownProviders() const;
+
+private:
   bool HasPvrProvider() const;
   bool IsObservableCurrentItem(const CFileItem* item) const;
 

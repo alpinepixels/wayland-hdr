@@ -19,6 +19,7 @@
 #include "filesystem/File.h"
 #include "games/tags/GameInfoTag.h"
 #include "guilib/GUIBaseContainer.h"
+#include "guilib/GUIButtonControl.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIFixedListContainer.h"
 #include "guilib/GUIListContainer.h"
@@ -40,6 +41,7 @@
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
+#include "windows/GUIWindowHome.h"
 
 #include <algorithm>
 #include <array>
@@ -12241,6 +12243,95 @@ std::optional<bool> CGUIInfoManager::TryGetContainerUpdating(int condition, int 
 
 namespace
 {
+// This admits only the current selected row, not absolute, relative or
+// scrolling-position reads. It does not certify any populated item metadata.
+bool IsSelectedMetadataRead(const CGUIInfo& info)
+{
+  const auto flags = info.GetInfoFlag();
+  const auto position = flags & ~INFOFLAG_LISTITEM_CONTAINER;
+  if (info.GetData2() != 0 ||
+      (position != INFOFLAG_LISTITEM_WRAP && position != INFOFLAG_LISTITEM_NOWRAP) ||
+      (info.GetData1() && !(flags & INFOFLAG_LISTITEM_CONTAINER)))
+    return false;
+  switch (info.GetInfo())
+  {
+    case LISTITEM_PROPERTY:
+    case LISTITEM_ART:
+    case LISTITEM_PREMIERED:
+    case LISTITEM_YEAR:
+    case LISTITEM_DURATION:
+    case LISTITEM_VIDEO_CODEC:
+    case LISTITEM_AUDIO_CODEC:
+    case LISTITEM_AUDIO_LANGUAGE:
+    case LISTITEM_SUBTITLE_LANGUAGE:
+    case LISTITEM_STUDIO:
+    case LISTITEM_IS_STEREOSCOPIC:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsNativeNonListWindow(const CGUIWindow& window)
+{
+  return typeid(window) == typeid(CGUIWindow) || typeid(window) == typeid(CGUIWindowHome);
+}
+
+bool CanObserveAbsentSelectedMetadata(int contextWindow, const CGUIInfo& info)
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || !IsSelectedMetadataRead(info))
+    return false;
+
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  if (!window)
+    return false;
+
+  // Plain ListItem first tries a list-bearing window, unlike Container.ListItem.
+  // Certify that earlier route only when the explicit/active candidates are
+  // known native non-list windows and no modal (including a foreign one) can
+  // intercept it. Preserve the ordinary filtered lookup and its fallback.
+  if (!(info.GetInfoFlag() & INFOFLAG_LISTITEM_CONTAINER))
+  {
+    if (!IsNativeNonListWindow(*window) ||
+        manager.ObserveActiveModalDialog() != std::optional<bool>{false} ||
+        manager.GetTopmostModalDialog() != WINDOW_INVALID)
+      return false;
+    auto* active = manager.GetWindow(manager.GetActiveWindow());
+    if ((active && active != window) || (!active && manager.GetActiveWindow() != WINDOW_INVALID))
+      return false;
+    if (auto* explicitWindow = manager.GetWindow(contextWindow);
+        explicitWindow && explicitWindow != window)
+      return false;
+  }
+
+  const CGUIControl* control = nullptr;
+  if (info.GetData1())
+    control = window->GetControl(info.GetData1());
+  else
+  {
+    // Resolve only the cached native focus route. An opaque window, media
+    // view, recursive focus search or duplicate identity cannot prove absence.
+    if (!IsNativeNonListWindow(*window) || !window->HasPublishedCachedFocusID())
+      return false;
+    control = window->GetControl(window->GetFocusedControlID());
+    if (!control || !control->HasFocus() || window->GetFocusedControl() != control)
+      return false;
+  }
+  if (!control || !window->HasUniqueIndexedControl(*control))
+    return false;
+
+  const auto& type = typeid(*control);
+  if (!info.GetData1() && type == typeid(CGUIButtonControl))
+    return !GUIINFO::GetActiveContainer(0, contextWindow);
+  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer))
+    return false;
+  // A null selected item in a populated list might instead mean an
+  // uninitialised layout or another incomplete selection path.
+  return GUIINFO::GetActiveContainer(info.GetData1(), contextWindow) == control &&
+         static_cast<const CGUIBaseContainer*>(control)->HasPublishedItemCount();
+}
+
 bool IsExplicitSelectedProperty(const CGUIInfo& info)
 {
   const auto flags = info.GetInfoFlag();
@@ -12291,9 +12382,29 @@ bool CGUIInfoManager::CanObserveExplicitContainerPropertyCondition(int condition
          CanObserveExplicitContainerPropertyOperation(GetMultiInfo(condition));
 }
 
+bool CGUIInfoManager::CanObserveSelectedMetadataOperation(const CGUIInfo& info) const
+{
+  const auto id = info.GetInfo();
+  if ((id != STRING_IS_EMPTY && (id != STRING_IS_EQUAL || info.GetData2() < 0)) ||
+      info.GetData1() < MULTI_INFO_START || info.GetData1() > MULTI_INFO_END)
+    return false;
+  return IsSelectedMetadataRead(GetMultiInfo(info.GetData1()));
+}
+
+bool CGUIInfoManager::CanObserveSelectedMetadataCondition(int condition) const
+{
+  condition = std::abs(condition);
+  if (condition < MULTI_INFO_START || condition > MULTI_INFO_END)
+    return false;
+  const auto& info = GetMultiInfo(condition);
+  return IsSelectedMetadataRead(info) || CanObserveSelectedMetadataOperation(info);
+}
+
 bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) const
 {
   if (CanObserveExplicitContainerPropertyOperation(info))
+    return true;
+  if (CanObserveSelectedMetadataOperation(info) && m_infoProviders.HasOnlyKnownProviders())
     return true;
   const auto id = info.GetInfo();
   if (id == STRING_IS_EMPTY)
@@ -12375,7 +12486,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
            info.GetInfo() == SYSTEM_HAS_ALARM ||
            info.GetInfo() == CONTROL_IS_VISIBLE || info.GetInfo() == CONTROL_IS_ENABLED ||
            info.GetInfo() == CONTROL_HAS_FOCUS || info.GetInfo() == CONTROL_GROUP_HAS_FOCUS ||
-           CanObserveManagerBooleanDependency(info);
+           IsSelectedMetadataRead(info) || CanObserveManagerBooleanDependency(info);
   }
   return IsPublishedPvrPlaybackCondition(condition) ||
          condition == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE ||
@@ -12439,6 +12550,9 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
   bool bReturn = false;
   int condition = std::abs(info.GetInfo());
 
+  if (item && CanObserveSelectedMetadataOperation(info))
+    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+
   if (condition >= LISTITEM_START && condition <= LISTITEM_END)
   {
     std::shared_ptr<CGUIListItem> itemPtr;
@@ -12450,6 +12564,8 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
     }
     if (item)
     {
+      if (IsSelectedMetadataRead(info))
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       if (condition == LISTITEM_PROPERTY)
       {
         if (item->HasProperty(info.GetData3()))
@@ -12460,6 +12576,8 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
     }
     else
     {
+      if (IsSelectedMetadataRead(info) && !CanObserveAbsentSelectedMetadata(contextWindow, info))
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       bReturn = false;
     }
   }
@@ -12646,14 +12764,17 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& info,
           return value;
         return file->GetProperty(info.GetData3()).asString();
       }
+      if (IsSelectedMetadataRead(info))
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       // Image prioritizes images over labels (in the case of music item ratings for instance)
       return GetMultiInfoItemImage(dynamic_cast<CFileItem*>(item.get()), contextWindow, info,
                                    fallback);
     }
     else
     {
-      if (info.GetInfo() == LISTITEM_PROPERTY)
-        KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      if ((info.GetInfo() == LISTITEM_PROPERTY || IsSelectedMetadataRead(info)) &&
+          !CanObserveAbsentSelectedMetadata(contextWindow, info))
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return std::string();
     }
   }

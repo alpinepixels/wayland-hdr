@@ -27,7 +27,8 @@ bool InfoSingle::CanObserveInformationDependencies() const
 {
   return m_infoMgr &&
          (!m_listItemDependent ||
-          m_infoMgr->CanObserveExplicitContainerPropertyCondition(m_condition)) &&
+          m_infoMgr->CanObserveExplicitContainerPropertyCondition(m_condition) ||
+          m_infoMgr->CanObserveSelectedMetadataCondition(m_condition)) &&
          m_infoMgr->CanObserveBooleanInformationDependency(m_condition);
 }
 
