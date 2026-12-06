@@ -436,7 +436,18 @@ void CPeripheralCecAdapter::Process(void)
       ProcessStandbyDevices();
 
     if (!m_bStop)
-      CThread::Sleep(5ms);
+    {
+      // Wait for queued work or stop. A held volume key adds its exact refresh/release deadline.
+      if (const auto deadline = NextVolumeDeadline())
+      {
+        const auto now = std::chrono::steady_clock::now();
+        if (*deadline > now)
+          AbortableWait(m_cecWorkEvent,
+                        std::chrono::ceil<std::chrono::milliseconds>(*deadline - now));
+      }
+      else
+        AbortableWait(m_cecWorkEvent);
+    }
   }
 
   m_queryThread->StopThread(true);
@@ -575,6 +586,18 @@ void CPeripheralCecAdapter::SetAmpMuted(bool bSetTo)
   }
 }
 
+std::optional<std::chrono::steady_clock::time_point> CPeripheralCecAdapter::NextVolumeDeadline()
+{
+  std::unique_lock lock(m_critSection);
+  if (!m_volumeChangeQueue.empty())
+    return std::chrono::steady_clock::now();
+  if (m_lastKeypress.time_since_epoch().count() <= 0)
+    return std::nullopt;
+  // A held key is refreshed after VOLUME_REFRESH_TIMEOUT while changes keep arriving, and
+  // released once VOLUME_CHANGE_TIMEOUT passes without one; ProcessVolumeChange() decides which.
+  return m_lastKeypress + std::chrono::milliseconds(VOLUME_CHANGE_TIMEOUT + 1);
+}
+
 void CPeripheralCecAdapter::ProcessVolumeChange(void)
 {
   bool bSendRelease(false);
@@ -657,6 +680,7 @@ void CPeripheralCecAdapter::VolumeUp(void)
   {
     std::unique_lock lock(m_critSection);
     m_volumeChangeQueue.push(VOLUME_CHANGE_UP);
+    m_cecWorkEvent.Set();
   }
 }
 
@@ -666,6 +690,7 @@ void CPeripheralCecAdapter::VolumeDown(void)
   {
     std::unique_lock lock(m_critSection);
     m_volumeChangeQueue.push(VOLUME_CHANGE_DOWN);
+    m_cecWorkEvent.Set();
   }
 }
 
@@ -675,6 +700,7 @@ void CPeripheralCecAdapter::ToggleMute(void)
   {
     std::unique_lock lock(m_critSection);
     m_volumeChangeQueue.push(VOLUME_CHANGE_MUTE);
+    m_cecWorkEvent.Set();
   }
 }
 
@@ -1996,6 +2022,7 @@ void CPeripheralCecAdapter::ActivateSource(void)
 {
   std::unique_lock lock(m_critSection);
   m_bActiveSourcePending = true;
+  m_cecWorkEvent.Set();
 }
 
 void CPeripheralCecAdapter::ProcessActivateSource(void)
@@ -2016,6 +2043,7 @@ void CPeripheralCecAdapter::StandbyDevices(void)
 {
   std::unique_lock lock(m_critSection);
   m_bStandbyPending = true;
+  m_cecWorkEvent.Set();
 }
 
 void CPeripheralCecAdapter::ProcessStandbyDevices(void)

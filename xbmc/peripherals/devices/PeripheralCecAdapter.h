@@ -50,6 +50,7 @@ public:
 
 #include <chrono>
 #include <queue>
+#include <optional>
 #include <vector>
 
 // undefine macro isset, it collides with function in cectypes.h
@@ -209,6 +210,10 @@ private:
   std::vector<CecButtonPress> m_buttonQueue;
   CecButtonPress m_currentButton;
   std::queue<CecVolumeChange> m_volumeChangeQueue;
+  // Set by every producer of adapter-thread work (volume changes, active source, standby).
+  CEvent m_cecWorkEvent;
+  //! The adapter thread's next volume keypress refresh or release deadline, if one is due.
+  std::optional<std::chrono::steady_clock::time_point> NextVolumeDeadline();
   std::chrono::time_point<std::chrono::steady_clock> m_lastKeypress;
   CecVolumeChange m_lastChange;
   int m_iExitCode;
