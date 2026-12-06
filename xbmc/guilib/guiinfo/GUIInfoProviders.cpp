@@ -234,7 +234,13 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       HasOnlyKnownProviders();
   const bool absentPvrFinishTime = info.GetInfo() == PVR_EPG_EVENT_FINISH_TIME &&
                                    value.empty() && HasOnlyKnownProviders() && !HasPvrProvider();
-  if (!knownEmptyInput && !absentPvrFinishTime && !(currentVideoMetadata && value.empty()) &&
+  const auto id = info.GetInfo();
+  const bool absentDirectoryLabel =
+      (id == CONTAINER_SHOWTITLE || id == CONTAINER_PLUGINCATEGORY ||
+       id == CONTAINER_FOLDERNAME) && value.empty() && HasOnlyKnownProviders() &&
+      m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
+  if (!knownEmptyInput && !absentPvrFinishTime && !absentDirectoryLabel &&
+      !(currentVideoMetadata && value.empty()) &&
       !(managerOwnsUnansweredQuery && info.GetInfo() == LISTITEM_PROPERTY && HasOnlyKnownProviders()))
     unknown();
   return false;
@@ -289,8 +295,10 @@ bool CGUIInfoProviders::GetInt(int& value,
   // unanswered integer result; an authoritative label fallback is sufficient.
   const bool publishedCount = id == CONTAINER_NUM_ITEMS && info.GetData1() &&
       m_guiControlsGUIInfo.CanObserveIndexedContainerGeometry(contextWindow, info, true);
+  const bool absentDirectoryFilter = id == CONTAINER_FILTERED &&
+      m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
   if (!HasOnlyKnownProviders() ||
-      !(publishedCount || IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
+      !(publishedCount || absentDirectoryFilter || IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
         info.GetInfo() == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE || absentPvrInteger))
     unknown();
   return false;
@@ -401,7 +409,10 @@ bool CGUIInfoProviders::GetBool(bool& value,
     value = false;
     return true;
   }
-  if (!managerOwnsUnansweredQuery)
+  const bool absentDirectoryCondition =
+      (id == CONTAINER_FILTERED || id == CONTAINER_SORT_METHOD) && HasOnlyKnownProviders() &&
+      m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
+  if (!managerOwnsUnansweredQuery && !absentDirectoryCondition)
     unknown();
   return false;
 }

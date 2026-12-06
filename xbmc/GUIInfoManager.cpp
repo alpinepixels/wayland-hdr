@@ -12407,6 +12407,17 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
   if (CanObserveSelectedMetadataOperation(info) && m_infoProviders.HasOnlyKnownProviders())
     return true;
   const auto id = info.GetInfo();
+  const auto directoryLabel = [this](int operand)
+  {
+    if (operand >= MULTI_INFO_START && operand <= MULTI_INFO_END)
+      operand = GetMultiInfo(operand).GetInfo();
+    return operand == CONTAINER_SHOWTITLE || operand == CONTAINER_PLUGINCATEGORY ||
+           operand == CONTAINER_FOLDERNAME;
+  };
+  if ((id == STRING_IS_EMPTY || id == STRING_IS_EQUAL) &&
+      m_infoProviders.HasOnlyKnownProviders() && directoryLabel(info.GetData1()) &&
+      (id == STRING_IS_EMPTY || info.GetData2() >= 0 || directoryLabel(-info.GetData2())))
+    return true;
   if (id == STRING_IS_EMPTY)
   {
     const int operand = info.GetData1();
@@ -12480,7 +12491,8 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
             !info.GetData1() && !info.GetData3().empty()) ||
            info.GetInfo() == SKIN_BOOL || info.GetInfo() == SKIN_STRING ||
            info.GetInfo() == SKIN_STRING_IS_EQUAL ||
-           info.GetInfo() == CONTAINER_CONTENT ||
+           info.GetInfo() == CONTAINER_CONTENT || info.GetInfo() == CONTAINER_FILTERED ||
+           info.GetInfo() == CONTAINER_SORT_METHOD || info.GetInfo() == CONTAINER_SCROLLING ||
            (info.GetInfo() == CONTAINER_ISUPDATING && info.GetData1()) ||
            info.GetInfo() == SYSTEM_HAS_RESOURCE_STATISTIC ||
            info.GetInfo() == SYSTEM_HAS_ALARM ||
@@ -12489,6 +12501,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
            IsSelectedMetadataRead(info) || CanObserveManagerBooleanDependency(info);
   }
   return IsPublishedPvrPlaybackCondition(condition) ||
+         condition == CONTAINER_FILTERED || condition == CONTAINER_SCROLLING ||
          condition == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE ||
          condition == VIDEOPLAYER_HAS_EPG || condition == PLAYER_SHOWINFO ||
          condition == PLAYER_CAN_SEEK || condition == PLAYER_CAN_PAUSE ||

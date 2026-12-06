@@ -98,6 +98,7 @@
 #include "utils/ResourceTelemetry.h"
 #include "video/VideoInfoTag.h"
 #include "windows/GUIMediaWindow.h"
+#include "windows/GUIWindowHome.h"
 #include "windows/GUIWindowPointer.h"
 
 #include <algorithm>
@@ -10908,6 +10909,96 @@ TEST(TestGUIProcessingObservation, ResourceSnapshotAcquisitionOwnsRacingPublicat
               store.GetSnapshot());
     EXPECT_EQ(acquisitions, 3);
   }
+}
+
+TEST(TestGUIProcessingObservation, NativeHomeDirectoryAbsenceUsesPublishedWindowRoutes)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  struct AnnouncementRegistration
+  {
+    std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> previous =
+        CServiceBroker::GetAnnouncementManager();
+    AnnouncementRegistration()
+    {
+      CServiceBroker::RegisterAnnouncementManager(
+          std::make_shared<ANNOUNCEMENT::CAnnouncementManager>());
+    }
+    ~AnnouncementRegistration()
+    {
+      if (previous)
+        CServiceBroker::RegisterAnnouncementManager(previous);
+      else
+        CServiceBroker::UnregisterAnnouncementManager();
+    }
+  } announcementRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& providers = info.GetInfoProviders();
+  auto& work = port.current->WorkAvailable();
+  constexpr int mediaId = 5102;
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup()
+    {
+      for (int id : {WINDOW_HOME, 5102})
+        if (manager.GetWindow(id))
+          manager.Remove(id);
+    }
+  } cleanup{manager};
+  auto* home = new CGUIWindowHome;
+  ASSERT_TRUE(manager.Add(home));
+  const auto check = [&](const std::string& text, int context, bool expected, bool complete)
+  {
+    auto expression = info.Register(text, context);
+    ASSERT_TRUE(expression);
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(context), expected) << text;
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete) << text;
+  };
+  check("String.IsEmpty(Container.ShowTitle)", WINDOW_HOME, true, true);
+  check("String.IsEmpty(Container.PluginCategory)", WINDOW_HOME, true, true);
+  check("String.IsEqual(Container.ShowTitle,Container.FolderName)", WINDOW_HOME, true, true);
+  check("Container.Filtered", WINDOW_HOME, false, true);
+  check("Container.SortMethod(1)", WINDOW_HOME, false, true);
+
+  auto* list = new CGUIListContainer(WINDOW_HOME, CHILD_ID, 0, 0, 100, 100,
+                                     VERTICAL, CScroller(0), 0);
+  home->AddControl(list);
+  list->SetFocus(true);
+  CGUIMessage focused(GUI_MSG_FOCUSED, WINDOW_HOME, CHILD_ID);
+  ASSERT_TRUE(home->OnMessage(focused));
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = true;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, WINDOW_HOME, CGUIInfo(CONTAINER_SCROLLING)));
+    EXPECT_FALSE(value);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  const auto generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(manager.Add(new CEmptyParentMediaWindow(1)));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check("String.IsEmpty(Container.ShowTitle)", mediaId, true, false);
+  check("String.IsEmpty(Container.PluginCategory)", mediaId, true, false);
+  manager.Remove(mediaId);
+  check("String.IsEmpty(Container.ShowTitle)", mediaId, true, true);
+
+  class ForeignWindow : public CGUIWindow
+  {
+  public:
+    ForeignWindow() : CGUIWindow(5102, "") {}
+  };
+  ASSERT_TRUE(manager.Add(new ForeignWindow));
+  check("String.IsEmpty(Container.ShowTitle)", mediaId, true, false);
 }
 
 TEST(TestGUIProcessingObservation, AbsentContainerContentUsesWindowAuthority)

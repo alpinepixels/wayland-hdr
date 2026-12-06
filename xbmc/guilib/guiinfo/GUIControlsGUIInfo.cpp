@@ -45,6 +45,7 @@
 #include "video/dialogs/GUIDialogVideoInfo.h"
 #include "view/GUIViewState.h"
 #include "windows/GUIMediaWindow.h"
+#include "windows/GUIWindowHome.h"
 #include "music/windows/GUIWindowMusicNav.h"
 #include "music/windows/GUIWindowMusicPlaylist.h"
 #include "music/windows/GUIWindowMusicPlaylistEditor.h"
@@ -275,10 +276,10 @@ bool CGUIControlsGUIInfo::CanObserveImplicitFocusedContainerCondition(
 
   const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
   auto* window = manager.GetWindowForInformationObservation(contextWindow);
-  // Only the concrete native window has a fixed non-media resolution route.
-  // A media window selects its current view; foreign derived windows can
-  // change IsMediaWindow independently. Neither is certified here.
-  if (!window || typeid(*window) != typeid(CGUIWindow) ||
+  // The native base and Home windows inherit the fixed non-media route.
+  // Other derived windows may select a view or change media classification.
+  if (!window || (typeid(*window) != typeid(CGUIWindow) &&
+                  typeid(*window) != typeid(CGUIWindowHome)) ||
       !window->HasPublishedCachedFocusID())
     return false;
 
@@ -353,6 +354,28 @@ bool CGUIControlsGUIInfo::CanObserveImplicitMediaView(int contextWindow,
   return CanObserveIndexedContainerCursor(contextWindow, indexed) ||
          CanObserveIndexedContainerGeometry(contextWindow, indexed, false) ||
          CanObserveIndexedContainerScrolling(contextWindow, indexed);
+}
+
+bool CGUIControlsGUIInfo::CanObserveAbsentMediaWindow(int contextWindow) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate())
+    return false;
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  // Media-filtered lookup tries explicit context, topmost modal and active
+  // window, even when the unfiltered lookup already found a window. Do not
+  // infer absence merely from the currently selected unfiltered window.
+  if (manager.ObserveActiveModalDialog() != std::optional<bool>{false} ||
+      manager.GetTopmostModalDialog() != WINDOW_INVALID)
+    return false;
+  const auto nativeOrAbsent = [&](int id)
+  {
+    const auto* window = manager.GetWindow(id);
+    return !window || (window->GetID() == id &&
+                       (typeid(*window) == typeid(CGUIWindow) ||
+                        typeid(*window) == typeid(CGUIWindowHome)));
+  };
+  return nativeOrAbsent(contextWindow) && nativeOrAbsent(manager.GetActiveWindow()) &&
+         GUIINFO::GetMediaWindow(contextWindow) == nullptr;
 }
 
 bool CGUIControlsGUIInfo::CanObserveAbsentContainerContent(int contextWindow) const
