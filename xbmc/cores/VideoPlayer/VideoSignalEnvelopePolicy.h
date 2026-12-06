@@ -1149,10 +1149,13 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   auto& diagnostics = decision.diagnostics;
 
   diagnostics.routeEligibilityEvaluated = true;
+  const bool p81 = source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 &&
+                   source.dolbyVision && source.dolbyVision->profile == 8;
+  const bool p10 = source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10 &&
+                   source.dolbyVision && source.dolbyVision->profile == 10;
   diagnostics.routeDolbyVisionCompatibleBase =
-      source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 &&
-      source.dolbyVision && source.dolbyVision->profile == 8 &&
-      source.dolbyVision->compatibilityId == 1 && source.dolbyVision->baseLayerPresent &&
+      (p81 || p10) && source.dolbyVision->compatibilityId == 1 &&
+      source.dolbyVision->baseLayerPresent &&
       source.dolbyVision->baseLayerCompatibility ==
           DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
   diagnostics.routeDirectSafeFallback =
@@ -1173,9 +1176,11 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
       request.processing.colorMap.peakDetection == VideoPeakDetectionMode::DISABLED &&
       request.processing.fallback.mode == VideoColorFallbackMode::NONE &&
       request.processing.fallback.allowedTriggers == VideoColorFallbackTrigger::NONE;
+  const bool p10NoReshape =
+      p10 && request.processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE;
   diagnostics.routeEligible = diagnostics.routeDolbyVisionCompatibleBase &&
                               diagnostics.routeDirectSafeFallback &&
-                              diagnostics.routeOptionalReshapeSkipped &&
+                              ((p81 && diagnostics.routeOptionalReshapeSkipped) || p10NoReshape) &&
                               diagnostics.routeNoAppliedDynamicMetadata;
   if (!diagnostics.routeEligible)
     return unknown(VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
@@ -1261,7 +1266,7 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   diagnostics.targetDomainQualified = true;
 
   const auto& layout = source.layout;
-  // The compatible-base route has already established P8.1 profile 8,
+  // The compatible-base route has already established P8.1 or P10,
   // compatibility ID 1 and HDR10-compatible base authority. Validate the
   // physical imported P010 topology directly here: the ordinary HDR10 wrapper
   // intentionally rejects a source that retains its Dolby Vision class.
@@ -1297,7 +1302,7 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
   if (!reconstruction.IsValid())
     return unknown(VideoSignalEnvelopeQualificationFailure::GAIN_INVALID);
 
-  // HDR10-compatible P8.1 base samples use the standard PQ signal domain and the direct source
+  // HDR10-compatible P8.1 and P10 base samples use the standard PQ signal domain and the direct source
   // builder performs the same PQ-to-linear conversion in nits as the ordinary HDR10 path. The
   // full normative PQ range is used, not the display peak or RPU luminance statistics; the RPU
   // remains source metadata and cannot narrow or transform this envelope.
@@ -1377,7 +1382,8 @@ ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
         source, request, outputDomainContainment, producerOperationGeneration,
         targetGeneration, std::move(decision));
 
-  if (source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1)
+  if (source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_8_1 ||
+      source.classification == VideoSourceClassification::DOLBY_VISION_PROFILE_10)
     return ResolveDolbyVisionCompatibleBaseSignalEnvelopePolicy(
         source, request, reconstruction, targetWidth, targetHeight, fullFrame, targetGeneration,
         std::move(decision));

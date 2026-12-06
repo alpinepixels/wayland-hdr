@@ -448,6 +448,75 @@ TEST(TestVulkanSignalEnvelopePolicy,
             KODI::RENDERING::VULKAN::VulkanPqEnvelopeQualificationStatus::VALID);
 }
 
+TEST(TestVulkanSignalEnvelopePolicy, P10Hdr10CompatibleBaseWithoutRpuGetsExactPqEnvelope)
+{
+  auto source = CompatibleDv81BaseSource();
+  source.classification = VideoSourceClassification::DOLBY_VISION_PROFILE_10;
+  source.dolbyVision->profile = 10;
+  source.dolbyVision->level = 8;
+  source.dynamicMetadata.dolbyVisionRpu = {};
+  ASSERT_TRUE(source.IsStructurallyValid());
+  ASSERT_FALSE(source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata());
+  auto request = CompatibleDv81BaseRequest(source);
+  // Profile 10 compatibility ID 1 selects NONE, not the P8.1 OPTIONAL_SKIP route.
+  request.processing.dolbyVisionReshape = DolbyVisionReshapeMode::NONE;
+  ASSERT_TRUE(request.IsGenerationQualified());
+  const auto resolve = [](const VideoSourceColorState& candidate,
+                          const VideoColorRenderRequest& route) {
+    return ResolveVideoSignalEnvelopePolicy(candidate, route, GainEvidence, 3840, 2160,
+                                            true, 19);
+  };
+  const auto decision = resolve(source, request);
+  ASSERT_TRUE(decision.IsQualified())
+      << "P10_COMPATIBLE_BASE_ENVELOPE: "
+      << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+  EXPECT_EQ(decision.identity.kind,
+            LinearSignalEnvelopePolicyKind::DOLBY_VISION_COMPATIBLE_BASE_PQ_DIRECT);
+  EXPECT_TRUE(decision.envelope.IsAssociatedWith(19));
+  EXPECT_FLOAT_EQ(decision.envelope.minimumLinearComponent, 0.0F);
+  EXPECT_FLOAT_EQ(decision.envelope.maximumLinearComponent,
+                  HdrLinearWorkingScale::NitsToWorkingUnits(
+                      static_cast<float>(HDR10_PQ_OUTPUT_MAX_NITS)));
+  EXPECT_TRUE(KODI::RENDERING::VULKAN::QualifyVulkanPqInputEnvelope(
+                  PqOutputContract(), decision.envelope, 19, 23).IsValid());
+
+  auto wrong = request;
+  wrong.processing.dolbyVisionReshape = DolbyVisionReshapeMode::REQUIRED;
+  EXPECT_FALSE(resolve(source, wrong).IsQualified());
+  wrong = request;
+  wrong.processing.dynamicMetadata = DynamicMetadataMode::PROCESS;
+  EXPECT_FALSE(resolve(source, wrong).IsQualified());
+  wrong = request;
+  wrong.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  EXPECT_FALSE(resolve(source, wrong).IsQualified());
+  for (const auto id : {0, 4, 9})
+  {
+    auto incompatible = source;
+    incompatible.dolbyVision->compatibilityId = id;
+    incompatible.dolbyVision->baseLayerCompatibility =
+        DolbyVisionBaseLayerCompatibility::UNPROVEN;
+    wrong = request;
+    wrong.source = incompatible;
+    EXPECT_FALSE(resolve(incompatible, wrong).IsQualified());
+  }
+  auto incompatible = source;
+  incompatible.dolbyVision->enhancementLayerPresent = true;
+  wrong = request;
+  wrong.source = incompatible;
+  EXPECT_FALSE(resolve(incompatible, wrong).IsQualified());
+  incompatible = source;
+  incompatible.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+  wrong = request;
+  wrong.source = incompatible;
+  EXPECT_FALSE(resolve(incompatible, wrong).IsQualified());
+  incompatible = source;
+  incompatible.dolbyVision->baseLayerPresent = false;
+  wrong = request;
+  wrong.source = incompatible;
+  EXPECT_FALSE(resolve(incompatible, wrong).IsQualified());
+  EXPECT_FALSE(resolve(source, wrong).IsQualified());
+}
+
 TEST(TestVulkanSignalEnvelopePolicy, EquivalentHdr10AndP81BaseIntervalsUseTheSamePqLinearEnvelope)
 {
   const auto hdr10Source = HostShapeHdr10YuvSource();
