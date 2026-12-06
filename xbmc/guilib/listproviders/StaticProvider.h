@@ -49,4 +49,7 @@ private:
   std::optional<Clock::time_point> m_nextPropertyRefresh;
   bool m_itemPropertiesChanged{false};
   std::vector<CGUIStaticItemPtr> m_items;
+  // Only XML-owned rows participate. Externally supplied shared rows retain
+  // their existing conservative observation contract.
+  std::vector<uint64_t> m_observedMetadataRevisions;
 };

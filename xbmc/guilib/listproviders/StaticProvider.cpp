@@ -24,7 +24,10 @@ CStaticListProvider::CStaticListProvider(const TiXmlElement* element, int parent
   while (item)
   {
     if (item->FirstChild())
+    {
       m_items.emplace_back(std::make_shared<CGUIStaticItem>(item, parentID));
+      m_observedMetadataRevisions.push_back(m_items.back()->GetMetadataRevision());
+    }
 
     item = item->NextSiblingElement("item");
   }
@@ -61,6 +64,8 @@ CStaticListProvider::CStaticListProvider(const CStaticListProvider& other)
       continue;
 
     m_items.emplace_back(std::move(newItem));
+    if (m_xmlOwned)
+      m_observedMetadataRevisions.push_back(m_items.back()->GetMetadataRevision());
   }
 }
 
@@ -98,6 +103,7 @@ bool CStaticListProvider::UpdateAt(bool forceRefresh, Clock::time_point now)
   }
 
   bool visibilityChanged{false};
+  size_t itemIndex = 0;
   for (const auto& i : m_items)
   {
     if (i->UpdateVisibility(GetParentId()))
@@ -106,6 +112,16 @@ bool CStaticListProvider::UpdateAt(bool forceRefresh, Clock::time_point now)
       if (!updatedProperties)
         m_itemPropertiesChanged |= i->UpdateProperties(GetParentId());
     }
+    // Detect direct mutations during the existing owner traversal, without
+    // resetting selection, adding a traversal, or introducing another clock.
+    if (m_xmlOwned)
+    {
+      auto& observed = m_observedMetadataRevisions[itemIndex];
+      const auto revision = i->GetMetadataRevision();
+      m_itemPropertiesChanged |= observed != revision;
+      observed = revision;
+    }
+    ++itemIndex;
   }
 
   if (visibilityChanged && hasDynamicProperties)

@@ -13555,6 +13555,113 @@ TEST(TestGUIProcessingObservation, ImplicitMediaViewRequiresPublishedSelection)
   view.Reset();
 }
 
+TEST(TestGUIProcessingObservation, OwnedStaticMetadataChangesPublishOnOwnerTraversal)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* list =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  list->LoadLayout(layout.RootElement());
+  list->AllocResources();
+  CXBMCTinyXML content;
+  ASSERT_TRUE(content.Parse(std::string{
+      R"(<content><item><label>Movies</label><property name="id">movies</property></item></content>)"}));
+  list->SetListProvider(std::make_unique<CStaticListProvider>(content.RootElement(), WINDOW_ID));
+  constexpr unsigned int flags = INFOFLAG_LISTITEM_CONTAINER | INFOFLAG_LISTITEM_WRAP;
+  const auto row = list->GetListItem(0, flags);
+  ASSERT_TRUE(row);
+  const auto verify = [&](bool changed)
+  {
+    const auto generation = work.SnapshotGuiWork();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    list->UpdateListProvider();
+    if (changed)
+      EXPECT_GT(work.SnapshotGuiWork(), generation);
+    else
+      EXPECT_EQ(work.SnapshotGuiWork(), generation);
+    EXPECT_EQ(list->GetListItem(0, flags), row);
+    EXPECT_EQ(list->GetSelectedItem(), 0);
+    EXPECT_FALSE(scope.GetObservation().earliestDeadline);
+  };
+  verify(false);
+  row->SetProperty("id", CVariant("changed"));
+  verify(true);
+  verify(false);
+  row->SetProperty("id", CVariant("changed"));
+  verify(false);
+  auto props = row->GetProperties();
+  props["id"] = CVariant("replacement");
+  row->SetProperties(props);
+  verify(true);
+  row->SetProperties(props);
+  verify(false);
+  row->ClearProperty("id");
+  verify(true);
+  row->ClearProperty("id");
+  verify(false);
+  row->SetProperty("id", CVariant("new"));
+  verify(true);
+  row->ClearProperties();
+  verify(true);
+  row->ClearProperties();
+  verify(false);
+  row->SetArt("poster", "poster.png");
+  verify(true);
+  row->SetArtFallback("fanart", "poster");
+  EXPECT_EQ(row->GetArt("fanart"), "poster.png");
+  verify(true);
+  row->SetArtFallback("fanart", "poster");
+  verify(false);
+  row->ClearArt();
+  EXPECT_TRUE(row->GetArt("fanart").empty());
+  verify(true);
+  row->ClearArt();
+  verify(false);
+  row->SetLabel("New label");
+  verify(true);
+  row->SetLabel("New label");
+  verify(false);
+
+  std::unique_ptr<CGUIListItem> clone(row->Clone());
+  ASSERT_TRUE(clone);
+  clone->SetProperty("id", CVariant("clone"));
+  verify(false);
+
+  // A removed row no longer participates in this provider's publication.
+  CXBMCTinyXML replacement;
+  ASSERT_TRUE(replacement.Parse(std::string{
+      R"(<content><item><label>Replacement</label></item></content>)"}));
+  list->SetListProvider(
+      std::make_unique<CStaticListProvider>(replacement.RootElement(), WINDOW_ID));
+  const auto generation = work.SnapshotGuiWork();
+  row->SetProperty("id", CVariant("retired"));
+  list->UpdateListProvider();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  EXPECT_NE(list->GetListItem(0, flags), row);
+  ASSERT_TRUE(window->RemoveControl(list));
+  delete list;
+}
+
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

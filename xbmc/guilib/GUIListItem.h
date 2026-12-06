@@ -15,6 +15,7 @@
 
 #include "utils/Artwork.h"
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -142,6 +143,13 @@ public:
   void FreeMemory(bool immediately = false);
   void SetInvalid();
 
+  // Identity-local revision of label, property and artwork changes. This is
+  // an observation aid, not a cross-thread metadata access or wake contract.
+  uint64_t GetMetadataRevision() const noexcept
+  {
+    return m_metadataRevision.load(std::memory_order_relaxed);
+  }
+
   void SetProperty(const std::string &strKey, const CVariant &value);
 
   void IncrementProperty(const std::string &strKey, int nVal);
@@ -192,6 +200,8 @@ public:
   unsigned int GetCurrentItem() const;
 
 private:
+  void MetadataChanged();
+  std::atomic<uint64_t> m_metadataRevision{0};
   bool m_bIsFolder{false}; ///< is item a folder or a file
   std::wstring m_sortLabel; // text for sorting. Need to be UTF16 for proper sorting
   std::string m_strLabel; // text of column1

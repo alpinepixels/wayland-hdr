@@ -53,7 +53,7 @@ void CGUIListItem::SetLabel(const std::string& strLabel)
   m_strLabel = strLabel;
   if (m_sortLabel.empty())
     SetSortLabel(strLabel);
-  SetInvalid();
+  MetadataChanged();
 }
 
 const std::string& CGUIListItem::GetLabel() const
@@ -66,7 +66,7 @@ void CGUIListItem::SetLabel2(std::string_view strLabel2)
   if (m_strLabel2 == strLabel2)
     return;
   m_strLabel2 = strLabel2;
-  SetInvalid();
+  MetadataChanged();
 }
 
 const std::string& CGUIListItem::GetLabel2() const
@@ -96,25 +96,39 @@ void CGUIListItem::SetArt(const std::string& type, std::string_view url)
   if (i == m_art.end() || i->second != url)
   {
     m_art[type] = url;
-    SetInvalid();
+    MetadataChanged();
   }
 }
 
 void CGUIListItem::SetArt(const KODI::ART::Artwork& art)
 {
-  m_art = art;
-  SetInvalid();
+  if (m_art != art)
+  {
+    m_art = art;
+    MetadataChanged();
+  }
+  else
+    SetInvalid();
 }
 
 void CGUIListItem::SetArtFallback(const std::string& from, std::string_view to)
 {
-  m_artFallbacks[from] = to;
+  const auto i = m_artFallbacks.find(from);
+  if (i == m_artFallbacks.end() || i->second != to)
+  {
+    m_artFallbacks[from] = to;
+    MetadataChanged();
+  }
 }
 
 void CGUIListItem::ClearArt()
 {
-  m_art.clear();
-  m_artFallbacks.clear();
+  if (!m_art.empty() || !m_artFallbacks.empty())
+  {
+    m_art.clear();
+    m_artFallbacks.clear();
+    MetadataChanged();
+  }
   SetProperty("libraryartfilled", false);
 }
 
@@ -200,6 +214,10 @@ CGUIListItem& CGUIListItem::operator =(const CGUIListItem& item)
   if (&item == this)
     return *this;
 
+  const bool metadataChanged = m_strLabel != item.m_strLabel ||
+                               m_strLabel2 != item.m_strLabel2 ||
+                               m_mapProperties != item.m_mapProperties || m_art != item.m_art ||
+                               m_artFallbacks != item.m_artFallbacks;
   m_strLabel2 = item.m_strLabel2;
   m_strLabel = item.m_strLabel;
   m_sortLabel = item.m_sortLabel;
@@ -211,7 +229,10 @@ CGUIListItem& CGUIListItem::operator =(const CGUIListItem& item)
   m_art = item.m_art;
   m_artFallbacks = item.m_artFallbacks;
   m_currentItem = item.m_currentItem;
-  SetInvalid();
+  if (metadataChanged)
+    MetadataChanged();
+  else
+    SetInvalid();
   return *this;
 }
 
@@ -247,6 +268,10 @@ void CGUIListItem::Archive(CArchive &ar)
   }
   else
   {
+    const auto oldLabel = m_strLabel;
+    const auto oldLabel2 = m_strLabel2;
+    const auto oldArt = m_art;
+    const auto oldFallbacks = m_artFallbacks;
     ar >> m_bIsFolder;
     ar >> m_strLabel;
     ar >> m_strLabel2;
@@ -286,7 +311,11 @@ void CGUIListItem::Archive(CArchive &ar)
       m_artFallbacks.try_emplace(key, value);
     }
     ar >> m_currentItem;
-    SetInvalid();
+    if (oldLabel != m_strLabel || oldLabel2 != m_strLabel2 || oldArt != m_art ||
+        oldFallbacks != m_artFallbacks)
+      MetadataChanged();
+    else
+      SetInvalid();
   }
 }
 void CGUIListItem::Serialize(CVariant& value) const
@@ -367,18 +396,24 @@ void CGUIListItem::SetInvalid()
     m_focusedLayout->SetInvalid();
 }
 
+void CGUIListItem::MetadataChanged()
+{
+  SetInvalid();
+  m_metadataRevision.fetch_add(1, std::memory_order_relaxed);
+}
+
 void CGUIListItem::SetProperty(const std::string &strKey, const CVariant &value)
 {
   const auto iter = m_mapProperties.find(strKey);
   if (iter == m_mapProperties.end())
   {
     m_mapProperties.try_emplace(strKey, value);
-    SetInvalid();
+    MetadataChanged();
   }
   else if (iter->second != value)
   {
     iter->second = value;
-    SetInvalid();
+    MetadataChanged();
   }
 }
 
@@ -404,7 +439,7 @@ void CGUIListItem::ClearProperty(const std::string &strKey)
   if (iter != m_mapProperties.end())
   {
     m_mapProperties.erase(iter);
-    SetInvalid();
+    MetadataChanged();
   }
 }
 
@@ -413,7 +448,7 @@ void CGUIListItem::ClearProperties()
   if (!m_mapProperties.empty())
   {
     m_mapProperties.clear();
-    SetInvalid();
+    MetadataChanged();
   }
 }
 
@@ -446,7 +481,11 @@ void CGUIListItem::AppendProperties(const CGUIListItem &item)
 
 void CGUIListItem::SetProperties(const PropertyMap& props)
 {
-  m_mapProperties = props;
+  if (m_mapProperties != props)
+  {
+    m_mapProperties = props;
+    MetadataChanged();
+  }
 }
 
 void CGUIListItem::SetCurrentItem(unsigned int position)
