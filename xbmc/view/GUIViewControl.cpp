@@ -289,6 +289,14 @@ int CGUIViewControl::GetCurrentControl() const
   return m_visibleViews[m_currentView]->GetID();
 }
 
+bool CGUIViewControl::HasPublishedSelection(const CGUIWindow& window,
+                                           const CGUIControl& control) const
+{
+  return m_informationOwner == &window && m_parentWindow == window.GetID() &&
+         m_currentView >= 0 && m_currentView < static_cast<int>(m_visibleViews.size()) &&
+         m_visibleViews[m_currentView] == &control;
+}
+
 // returns the number-th view's viewmode (type and id)
 int CGUIViewControl::GetViewModeNumber(int number) const
 {

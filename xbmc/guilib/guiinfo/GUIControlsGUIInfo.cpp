@@ -45,6 +45,16 @@
 #include "video/dialogs/GUIDialogVideoInfo.h"
 #include "view/GUIViewState.h"
 #include "windows/GUIMediaWindow.h"
+#include "music/windows/GUIWindowMusicNav.h"
+#include "music/windows/GUIWindowMusicPlaylist.h"
+#include "music/windows/GUIWindowMusicPlaylistEditor.h"
+#include "video/windows/GUIWindowVideoNav.h"
+#include "video/windows/GUIWindowVideoPlaylist.h"
+#include "pictures/GUIWindowPictures.h"
+#include "favourites/GUIWindowFavourites.h"
+#include "addons/gui/GUIWindowAddonBrowser.h"
+#include "events/windows/GUIWindowEventLog.h"
+#include "games/windows/GUIWindowGames.h"
 
 #include <typeinfo>
 
@@ -265,6 +275,57 @@ bool CGUIControlsGUIInfo::CanObserveImplicitFocusedContainerCondition(
     return false;
 
   const CGUIInfo indexed(info.GetInfo(), id, info.GetData2());
+  return CanObserveIndexedContainerCursor(contextWindow, indexed) ||
+         CanObserveIndexedContainerGeometry(contextWindow, indexed, false) ||
+         CanObserveIndexedContainerScrolling(contextWindow, indexed);
+}
+
+bool CGUIControlsGUIInfo::CanObserveImplicitMediaView(int contextWindow,
+                                                      const CGUIInfo& info,
+                                                      bool label) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || info.GetData1())
+    return false;
+
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindowForInformationObservation(contextWindow);
+  if (!window)
+    return false;
+
+  // Only audited native implementations inherit the stable media-window
+  // discriminator and the publishing view selection route. Foreign windows
+  // can change their media classification independently of that route.
+  const auto& type = typeid(*window);
+  if (type != typeid(CGUIMediaWindow) && type != typeid(CGUIWindowVideoNav) &&
+      type != typeid(CGUIWindowVideoPlaylist) && type != typeid(CGUIWindowMusicNav) &&
+      type != typeid(CGUIWindowMusicPlayList) && type != typeid(CGUIWindowMusicPlaylistEditor) &&
+      type != typeid(CGUIWindowPictures) && type != typeid(CGUIWindowFavourites) &&
+      type != typeid(CGUIWindowAddonBrowser) && type != typeid(CGUIWindowEventLog) &&
+      type != typeid(KODI::GAME::CGUIWindowGames))
+    return false;
+
+  // Labels use a media-filtered lookup while conditions use the unfiltered
+  // window and its active container. Admit labels only when the qualified
+  // unfiltered route is itself the media window. Do not certify a filtered
+  // fallback through an intervening non-media context or modal dialog.
+  auto* media = static_cast<CGUIMediaWindow*>(window);
+  if (label && GUIINFO::GetMediaWindow(contextWindow) != media)
+    return false;
+  const int id = media->GetViewContainerID();
+  if (id <= 0)
+    return false;
+  const auto* control = media->GetControl(id);
+  if (!control || !control->IsContainer() || !media->HasUniqueIndexedControl(*control) ||
+      !media->HasPublishedViewSelection(*control))
+    return false;
+  if (!label && ResolveContainerConditionControl(contextWindow, info) != control)
+    return false;
+
+  const CGUIInfo indexed(info.GetInfo(), id, info.GetData2());
+  if (label)
+    return (info.GetInfo() == CONTAINER_POSITION &&
+            CanObserveIndexedContainerCursor(contextWindow, indexed)) ||
+           CanObserveIndexedContainerGeometry(contextWindow, indexed, true);
   return CanObserveIndexedContainerCursor(contextWindow, indexed) ||
          CanObserveIndexedContainerGeometry(contextWindow, indexed, false) ||
          CanObserveIndexedContainerScrolling(contextWindow, indexed);

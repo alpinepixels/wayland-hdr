@@ -58,6 +58,10 @@ public:
   bool IsMediaWindow() const  override { return true; }
   int GetViewContainerID() const  override { return m_viewControl.GetCurrentControl(); }
   int GetViewCount() const override { return m_viewControl.GetViewModeCount(); }
+  bool HasPublishedViewSelection(const CGUIControl& control) const
+  {
+    return m_viewControl.HasPublishedSelection(*this, control);
+  }
   bool HasListItems() const  override { return true; }
   CFileItemPtr GetCurrentListItem(int offset = 0) override;
 

@@ -47,6 +47,7 @@ public:
   int GetViewModeByID(int id) const;
 
   int GetCurrentControl() const;
+  bool HasPublishedSelection(const CGUIWindow& window, const CGUIControl& control) const;
 
   void Clear();
 

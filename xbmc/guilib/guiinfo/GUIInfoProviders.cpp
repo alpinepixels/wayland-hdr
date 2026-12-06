@@ -198,7 +198,8 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
            HasOnlyKnownProviders() &&
            m_guiControlsGUIInfo.CanObserveIndexedContainerCursor(contextWindow, info)) ||
           (provider == &m_guiControlsGUIInfo && HasOnlyKnownProviders() &&
-           m_guiControlsGUIInfo.CanObserveIndexedContainerGeometry(contextWindow, info, true)) ||
+           (m_guiControlsGUIInfo.CanObserveIndexedContainerGeometry(contextWindow, info, true) ||
+            m_guiControlsGUIInfo.CanObserveImplicitMediaView(contextWindow, info, true))) ||
           (provider == &m_skinGUIInfo && id == SKIN_STRING && HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && currentVideoMetadata) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
@@ -351,7 +352,8 @@ bool CGUIInfoProviders::GetBool(bool& value,
             m_guiControlsGUIInfo.CanObserveIndexedContainerCursor(contextWindow, info) ||
             m_guiControlsGUIInfo.CanObserveIndexedContainerGeometry(contextWindow, info, false) ||
             m_guiControlsGUIInfo.CanObserveIndexedContainerScrolling(contextWindow, info) ||
-            m_guiControlsGUIInfo.CanObserveImplicitFocusedContainerCondition(contextWindow, info))) ||
+            m_guiControlsGUIInfo.CanObserveImplicitFocusedContainerCondition(contextWindow, info) ||
+            m_guiControlsGUIInfo.CanObserveImplicitMediaView(contextWindow, info, false))) ||
           (provider == &m_guiControlsGUIInfo && id == SYSTEM_HAS_ACTIVE_MODAL_DIALOG &&
            HasOnlyKnownProviders()) ||
           (provider == &m_guiControlsGUIInfo && id == CONTAINER_CONTENT &&

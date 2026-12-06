@@ -13444,6 +13444,117 @@ TEST(TestGUIProcessingObservation, MediaViewSelectionPublishesEffectiveRouteChan
   EXPECT_EQ(work.SnapshotGuiWork(), generation);
 }
 
+TEST(TestGUIProcessingObservation, ImplicitMediaViewRequiresPublishedSelection)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& providers = gui.GetInfoManager().GetInfoProviders();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIMediaWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* first = new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                      VERTICAL, CScroller(0), 0);
+  auto* second = new CGUIListContainer(WINDOW_ID, CHILD_ID + 10, 0, 0, 100, 100,
+                                       VERTICAL, CScroller(0), 0);
+  window->AddControl(first);
+  window->AddControl(second);
+  CFileItemList items;
+  items.Add(std::make_shared<CFileItem>("First"));
+  items.Add(std::make_shared<CFileItem>("Second"));
+  CGUIMessage bind(GUI_MSG_LABEL_BIND, WINDOW_ID, second->GetID(), 0, 0, &items);
+  ASSERT_TRUE(second->OnMessage(bind));
+
+  // Seed an established native media view without calling localisation or
+  // the directory loader. Pointer-to-member access preserves the actual
+  // concrete media-window type; it does not add production test APIs.
+  class CMediaAccess : public CGUIMediaWindow
+  {
+  public:
+    static auto ViewMember() { return &CMediaAccess::m_viewControl; }
+  };
+  class CViewAccess : public CGUIViewControl
+  {
+  public:
+    static auto VisibleMember() { return &CViewAccess::m_visibleViews; }
+    static auto IndexMember() { return &CViewAccess::m_currentView; }
+  };
+  auto& view = window->*CMediaAccess::ViewMember();
+  const auto seed = [&](int index)
+  {
+    view.Reset();
+    view.AddView(first);
+    view.AddView(second);
+    view.*CViewAccess::VisibleMember() = {first, second};
+    view.*CViewAccess::IndexMember() = index;
+  };
+  const CGUIInfo count(CONTAINER_NUM_ALL_ITEMS, 0);
+  const CGUIInfo scrolling(CONTAINER_SCROLLING, 0);
+  const auto checkLabel = [&](const CGUIInfo& query, const std::string& expected, bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    std::string value;
+    ASSERT_TRUE(providers.GetLabel(value, nullptr, WINDOW_ID, query, nullptr));
+    EXPECT_EQ(value, expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto checkScrolling = [&](bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    bool value = true;
+    ASSERT_TRUE(providers.GetBool(value, nullptr, WINDOW_ID, scrolling));
+    EXPECT_FALSE(value);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  view.SetParentWindow(WINDOW_ID);
+  seed(0);
+  ASSERT_EQ(window->GetViewContainerID(), first->GetID());
+  checkLabel(count, "0", false);
+  checkScrolling(false);
+
+  view.SetParentWindow(*window);
+  checkLabel(count, "0", true);
+  checkScrolling(true);
+  auto generation = work.SnapshotGuiWork();
+  view.Reset();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveImplicitMediaView(
+        WINDOW_ID, count, true));
+  }
+  seed(1);
+  checkLabel(count, "2", true);
+  checkScrolling(true);
+  checkLabel(CGUIInfo(CONTAINER_NUM_ITEMS, 0), "2", false);
+
+  auto* duplicate = new CGUIListContainer(WINDOW_ID, second->GetID(), 0, 0, 100, 100,
+                                          VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(providers.GetGUIControlsInfoProvider().CanObserveImplicitMediaView(
+        WINDOW_ID, count, true));
+  }
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+  checkLabel(count, "2", true);
+  view.Reset();
+}
+
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;
