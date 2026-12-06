@@ -7,10 +7,18 @@
  */
 
 #include "FileItem.h"
+#include "ServiceBroker.h"
+#include "application/ApplicationStackHelper.h"
+#include "filesystem/StackDirectory.h"
+#include "profiles/ProfileManager.h"
+#include "settings/SettingsComponent.h"
+#include "utils/StreamDetails.h"
 #include "utils/SaveFileStateJob.h"
 #include "video/Bookmark.h"
 #include "video/VideoDatabase.h"
 
+#include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -165,4 +173,122 @@ TEST(TestSaveFileStateJob, CapacityReclaimsOnlyFailedIntent)
   ASSERT_TRUE(CSaveFileState::PublishPendingResume(CFileItem{path(1), false}, intent,
                                                   generations[1]));
   CSaveFileState::CompletePendingResume(path(1), generations[1], true);
+}
+
+namespace
+{
+using namespace std::chrono_literals;
+using StackTimeline = CApplicationStackHelper::DiscStackTimeline;
+
+std::string TimelineDatabaseFolder()
+{
+  return CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetDatabaseFolder();
+}
+} // namespace
+
+TEST(TestSaveFileStateJob, DiscStackCapturesExactIndependentPartOffsets)
+{
+  CApplicationStackHelper helper;
+  const std::vector<std::string> paths{"/tmp/stack-timing-disc1.iso", "/tmp/stack-timing-disc2.iso"};
+  std::string stackPath;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(paths, stackPath));
+  const std::string folder{TimelineDatabaseFolder()};
+  const auto seed = std::make_shared<const StackTimeline>(StackTimeline{stackPath, {1234ms}});
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, seed));
+  ASSERT_TRUE(helper.InitializeStack(CFileItem(stackPath, false)));
+  helper.RetirePendingTimeline(folder, seed);
+  ASSERT_EQ(1, helper.GetKnownStackParts());
+  CFileItem second{helper.SetStackPartAsCurrent(1)};
+  helper.IncreaseKnownStackParts();
+  helper.SetStackPartOffsets(second, 1234ms, 5678ms);
+  helper.SetStackTotalTime(5678ms);
+
+  EXPECT_EQ(1234ms, helper.GetStackPartEndTime(0));
+  EXPECT_EQ(5678ms, helper.GetStackPartEndTime(1));
+  EXPECT_EQ(1234ms, helper.GetStackPartStartTime(1));
+  EXPECT_EQ(0ms, helper.GetStackPartEndTime(-1));
+  EXPECT_EQ(0, helper.GetStackPartNumberAtTime(1233ms));
+  EXPECT_EQ(1, helper.GetStackPartNumberAtTime(1234ms));
+  const auto captured{helper.CaptureDiscStackTimeline(second)};
+  ASSERT_TRUE(captured);
+  EXPECT_EQ(stackPath, captured->path);
+  EXPECT_EQ((std::vector<std::chrono::milliseconds>{1234ms, 5678ms}), captured->times);
+  helper.Clear();
+  EXPECT_EQ((std::vector<std::chrono::milliseconds>{1234ms, 5678ms}), captured->times);
+}
+
+TEST(TestSaveFileStateJob, DiscStackUsesDurationOnlyForNextUnmeasuredPart)
+{
+  CApplicationStackHelper helper;
+  const std::vector<std::string> paths{"/tmp/stack-dvd-disc1.iso", "/tmp/stack-dvd-disc2.iso"};
+  std::string stackPath;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(paths, stackPath));
+  const std::string folder{TimelineDatabaseFolder()};
+  const auto seed = std::make_shared<const StackTimeline>(StackTimeline{stackPath, {1250ms}});
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, seed));
+  ASSERT_TRUE(helper.InitializeStack(CFileItem(stackPath, false)));
+  helper.RetirePendingTimeline(folder, seed);
+  CFileItem second{helper.SetStackPartAsCurrent(1)};
+  helper.IncreaseKnownStackParts();
+  const auto unknown{helper.CaptureDiscStackTimeline(second)};
+  ASSERT_TRUE(unknown);
+  EXPECT_EQ(seed->times, unknown->times);
+  auto* stream = new CStreamDetailVideo;
+  stream->m_iDuration = 7;
+  second.GetVideoInfoTag()->m_streamDetails.AddStream(stream);
+  second.GetVideoInfoTag()->m_streamDetails.DetermineBestStreams();
+  second.SetProperty("no_main_title", true);
+  const auto menu{helper.CaptureDiscStackTimeline(second)};
+  ASSERT_TRUE(menu);
+  EXPECT_EQ(seed->times, menu->times);
+  second.SetProperty("no_main_title", false);
+  const auto captured{helper.CaptureDiscStackTimeline(second)};
+  ASSERT_TRUE(captured);
+  EXPECT_EQ((std::vector<std::chrono::milliseconds>{1250ms, 8250ms}), captured->times);
+  EXPECT_EQ(8250ms, helper.GetStackTotalTime());
+  EXPECT_EQ(1250ms, helper.GetStackPartStartTime(1));
+  EXPECT_EQ(8250ms, helper.GetStackPartEndTime(1));
+  EXPECT_FALSE(helper.CaptureDiscStackTimeline(CFileItem(paths[0], false)));
+}
+
+TEST(TestSaveFileStateJob, PendingDiscStackTimelineSurvivesClearAndRejectsOlderRetirement)
+{
+  CApplicationStackHelper helper;
+  const auto first = std::make_shared<const StackTimeline>(StackTimeline{"stack://one", {1000ms}});
+  const auto latest = std::make_shared<const StackTimeline>(StackTimeline{"stack://one", {1000ms, 2000ms}});
+  const auto malformed = std::make_shared<const StackTimeline>(
+      StackTimeline{"stack://one", {1000ms, 1000ms}});
+  EXPECT_FALSE(helper.PublishPendingTimeline("database-a", malformed));
+  ASSERT_TRUE(helper.PublishPendingTimeline("database-a", first));
+  ASSERT_TRUE(helper.PublishPendingTimeline("database-a", latest));
+  helper.Clear();
+  helper.RetirePendingTimeline("database-a", first);
+  EXPECT_EQ(latest, helper.GetPendingTimeline("database-a", latest->path));
+  EXPECT_FALSE(helper.GetPendingTimeline("database-b", latest->path));
+  EXPECT_FALSE(helper.GetPendingTimeline("database-a", "stack://different"));
+  helper.RetirePendingTimeline("database-a", latest);
+  EXPECT_FALSE(helper.GetPendingTimeline("database-a", latest->path));
+}
+
+TEST(TestSaveFileStateJob, DiscStackDoesNotInventTimingAcrossUnmeasuredDisc)
+{
+  CApplicationStackHelper helper;
+  const std::vector<std::string> paths{"/tmp/stack-gap-disc1.iso", "/tmp/stack-gap-disc2.iso",
+                                       "/tmp/stack-gap-disc3.iso"};
+  std::string stackPath;
+  ASSERT_TRUE(XFILE::CStackDirectory::ConstructStackPath(paths, stackPath));
+  const std::string folder{TimelineDatabaseFolder()};
+  const auto seed = std::make_shared<const StackTimeline>(StackTimeline{stackPath, {1000ms}});
+  ASSERT_TRUE(helper.PublishPendingTimeline(folder, seed));
+  ASSERT_TRUE(helper.InitializeStack(CFileItem(stackPath, false)));
+  helper.RetirePendingTimeline(folder, seed);
+  CFileItem third{helper.SetStackPartAsCurrent(2)};
+  helper.IncreaseKnownStackParts();
+  helper.IncreaseKnownStackParts();
+  helper.SetStackPartOffsets(third, 1000ms, 2000ms);
+  const auto captured{helper.CaptureDiscStackTimeline(third)};
+  ASSERT_TRUE(captured);
+  EXPECT_EQ(seed->times, captured->times);
+  EXPECT_EQ(0ms, helper.GetStackPartEndTime(1));
+  EXPECT_EQ(0, helper.GetStackPartNumberAtTime(1500ms));
 }
