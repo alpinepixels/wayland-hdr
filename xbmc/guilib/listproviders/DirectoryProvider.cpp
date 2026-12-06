@@ -697,7 +697,14 @@ bool CDirectoryProvider::OnEventPublished(Topic topic /*= Topic::UNSPECIFIED*/)
       // We don't need to do anything if there are no fitting items.
       return std::ranges::find(m_itemTypes, InfoTagType::AUDIO) == m_itemTypes.cend();
   }
-  m_updateState = UpdateState::INVALIDATED;
+  if (m_updateState != UpdateState::INVALIDATED)
+  {
+    m_updateState = UpdateState::INVALIDATED;
+    // Install the invalidation before waking the owner. Further events are
+    // coalesced until Update consumes this state under the same section.
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
   return true;
 }
 

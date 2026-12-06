@@ -1579,6 +1579,14 @@ public:
   {
     return subscription ? provider.m_subscriptionSection : *provider.m_section;
   }
+  static void ConfigureEventState(CDirectoryProvider& provider, bool completed)
+  {
+    std::unique_lock lock(*provider.m_section);
+    provider.m_currentSort.sortBy = SortBy::NONE;
+    provider.m_itemTypes = {InfoTagType::VIDEO};
+    provider.m_updateState = completed ? CDirectoryProvider::UpdateState::DONE
+                                       : CDirectoryProvider::UpdateState::OK;
+  }
   static std::shared_ptr<IJobCallback> AdmitRequest(CDirectoryProvider& provider, unsigned int id)
   {
     std::unique_lock lock(*provider.m_section);
@@ -1642,6 +1650,46 @@ TEST_F(TestWindowGetControl, DirectoryAcceptedCompletionPublishesWorkerWake)
 
   current->OnJobComplete(id, false, nullptr);
   EXPECT_EQ(generation(), before + 1);
+}
+
+TEST_F(TestWindowGetControl, DirectoryInvalidationPublishesEffectiveWorkerWake)
+{
+  ScopedPropertyWakePort port;
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  CContainerUpdatingTestAccess::ConfigureEventState(provider, false);
+  auto& signal = port.current->WorkAvailable();
+  const auto generation = [&]
+  { return signal.ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation; };
+  const auto before = generation();
+  using Topic = ISubscriberCallback::Topic;
+
+  // Library topics are relevance probes, not invalidations. Preserve their
+  // existing return contract for both matching and nonmatching item types.
+  EXPECT_FALSE(provider.OnEventPublished(Topic::VIDEO_LIBRARY));
+  EXPECT_TRUE(provider.OnEventPublished(Topic::AUDIO_LIBRARY));
+  EXPECT_FALSE(provider.IsUpdating());
+  EXPECT_EQ(generation(), before);
+
+  std::thread worker([&provider]()
+  {
+    provider.OnEventPublished(Topic::UNSPECIFIED);
+    provider.OnEventPublished(Topic::UNSPECIFIED);
+  });
+  worker.join();
+  EXPECT_TRUE(provider.IsUpdating());
+  EXPECT_EQ(generation(), before + 1);
+  EXPECT_TRUE(provider.OnEventPublished(Topic::PLAYER));
+  EXPECT_EQ(generation(), before + 1);
+
+  // A new invalidation must also supersede DONE and publish even when the
+  // observable pending boolean was already true.
+  CContainerUpdatingTestAccess::ConfigureEventState(provider, true);
+  EXPECT_TRUE(provider.IsUpdating());
+  EXPECT_TRUE(provider.OnEventPublished(Topic::PLAYER));
+  EXPECT_EQ(generation(), before + 2);
+  EXPECT_TRUE(provider.OnEventPublished(Topic::UNSPECIFIED));
+  EXPECT_EQ(generation(), before + 2);
 }
 
 TEST_F(TestWindowGetControl, DirectoryExtractedCallbackCannotAccessDestroyedProvider)
