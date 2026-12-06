@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,10 @@ private:
   using RefreshClock = std::chrono::steady_clock;
   static std::chrono::milliseconds RefreshDelay(RefreshClock::time_point lastStart,
                                                 RefreshClock::time_point now);
+  static constexpr std::chrono::seconds REFRESH_INTERVAL{1};
+  std::optional<RefreshClock::time_point> PendingRefreshDeadlineLocked() const;
+  bool ServicePendingRefreshLocked(RefreshClock::time_point now);
+  void ObservePendingRefreshLocked(RefreshClock::time_point now);
   void StartDirectoryJob();
 
   // ITimerCallback implementation

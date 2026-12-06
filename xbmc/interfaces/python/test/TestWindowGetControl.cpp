@@ -16,6 +16,7 @@
 #include "dialogs/GUIDialogSlider.h"
 #include "guilib/GUILabel.h"
 #include "guilib/GUIListContainer.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "guilib/listproviders/DirectoryProvider.h"
 #include "guilib/listproviders/MultiProvider.h"
 #include "guilib/listproviders/StaticProvider.h"
@@ -1585,6 +1586,22 @@ public:
   {
     return CDirectoryProvider::RefreshDelay(lastStart, now);
   }
+  static bool SeedPendingRefresh(CDirectoryProvider& provider,
+                                 std::chrono::steady_clock::time_point lastStart)
+  {
+    std::unique_lock lock(*provider.m_section);
+    provider.m_jobPending = true;
+    provider.m_lastJobStartedAt = lastStart;
+    // Model an earlier timer lifetime that has not retired yet.
+    return provider.m_nextJobTimer.Start(std::chrono::hours(1));
+  }
+  static void ObservePendingRefresh(CDirectoryProvider& provider,
+                                    std::chrono::steady_clock::time_point now)
+  {
+    std::unique_lock lock(*provider.m_section);
+    provider.ObservePendingRefreshLocked(now);
+  }
+  static void DeliverTimeout(CDirectoryProvider& provider) { provider.OnTimeout(); }
   static void ConfigureEventState(CDirectoryProvider& provider, bool completed)
   {
     std::unique_lock lock(*provider.m_section);
@@ -1671,6 +1688,55 @@ TEST_F(TestWindowGetControl, DirectoryRefreshRateLimitUsesMonotonicDeadline)
   EXPECT_EQ(delay(999500us), 1ms);
   EXPECT_EQ(delay(1s), 0ms);
   EXPECT_EQ(delay(2s), 0ms);
+}
+
+TEST_F(TestWindowGetControl, DirectoryPendingRefreshRetainsDeadlineAfterTimerRejection)
+{
+  using namespace std::chrono_literals;
+  ScopedPropertyWakePort port;
+  TiXmlElement content("content");
+  CDirectoryProvider provider(&content, WINDOW_ID);
+  constexpr unsigned int id = 0xfffffff3u;
+  auto current = CContainerUpdatingTestAccess::AdmitRequest(provider, id);
+  // Synthetic future start keeps this test independent of host scheduling.
+  const auto start = std::chrono::steady_clock::now() + 1h;
+  ASSERT_TRUE(CContainerUpdatingTestAccess::SeedPendingRefresh(provider, start));
+
+  // An active job owns the request; no separate refresh deadline is admitted.
+  {
+    KODI::GUILIB::GUIProcessingObservationScope scope;
+    CContainerUpdatingTestAccess::ObservePendingRefresh(provider, start);
+    EXPECT_FALSE(scope.GetObservation().earliestDeadline.has_value());
+  }
+
+  // The accepted completion attempts to start a timer that is already running.
+  current->OnJobComplete(id, false, nullptr);
+  EXPECT_TRUE(provider.IsUpdating());
+  const auto before = port.current->WorkAvailable()
+                          .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation;
+
+  // A stale timeout must not admit the new request early or publish a wake.
+  CContainerUpdatingTestAccess::DeliverTimeout(provider);
+  EXPECT_TRUE(provider.IsUpdating());
+  EXPECT_EQ(port.current->WorkAvailable()
+                .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation, before);
+  {
+    KODI::GUILIB::GUIProcessingObservationScope scope;
+    CContainerUpdatingTestAccess::ObservePendingRefresh(provider, start + 999ms);
+    EXPECT_EQ(scope.GetObservation().earliestDeadline,
+              std::optional<std::chrono::steady_clock::time_point>{start + 1s});
+  }
+
+  provider.Reset();
+  CContainerUpdatingTestAccess::DeliverTimeout(provider);
+  EXPECT_FALSE(provider.IsUpdating());
+  {
+    KODI::GUILIB::GUIProcessingObservationScope scope;
+    CContainerUpdatingTestAccess::ObservePendingRefresh(provider, start + 1s);
+    EXPECT_FALSE(scope.GetObservation().earliestDeadline.has_value());
+  }
+  EXPECT_EQ(port.current->WorkAvailable()
+                .ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation, before);
 }
 
 TEST_F(TestWindowGetControl, DirectoryInvalidationPublishesEffectiveWorkerWake)

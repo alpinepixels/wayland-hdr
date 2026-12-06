@@ -17,6 +17,7 @@
 #include "application/AppInboundProtocol.h"
 #include "favourites/FavouritesService.h"
 #include "filesystem/Directory.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "interfaces/AnnouncementManager.h"
 #include "interfaces/IAnnouncer.h"
 #include "jobs/JobManager.h"
@@ -477,13 +478,42 @@ std::chrono::milliseconds CDirectoryProvider::RefreshDelay(RefreshClock::time_po
                                                           RefreshClock::time_point now)
 {
   using namespace std::chrono_literals;
-  const auto deadline = lastStart + 1s;
+  const auto deadline = lastStart + REFRESH_INTERVAL;
   if (now >= deadline)
     return 0ms;
 
   // CTimer rejects zero-length starts. Round up rather than launching early
   // or losing the pending refresh in the final fractional millisecond.
   return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+}
+
+std::optional<CDirectoryProvider::RefreshClock::time_point>
+CDirectoryProvider::PendingRefreshDeadlineLocked() const
+{
+  if (!m_jobPending || m_jobID)
+    return std::nullopt;
+  return m_lastJobStartedAt + REFRESH_INTERVAL;
+}
+
+bool CDirectoryProvider::ServicePendingRefreshLocked(RefreshClock::time_point now)
+{
+  const auto deadline = PendingRefreshDeadlineLocked();
+  if (!deadline || now < *deadline)
+    return false;
+
+  // The provider state, not a particular timer callback, owns admission.
+  // Both owner processing and the existing timer serialize on this section.
+  StartDirectoryJob();
+  return true;
+}
+
+void CDirectoryProvider::ObservePendingRefreshLocked(RefreshClock::time_point now)
+{
+  if (!ServicePendingRefreshLocked(now))
+  {
+    if (const auto deadline = PendingRefreshDeadlineLocked())
+      KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*deadline);
+  }
 }
 
 void CDirectoryProvider::StartDirectoryJob()
@@ -550,6 +580,11 @@ bool CDirectoryProvider::Update(bool forceRefresh)
       }
     }
   }
+
+  // The deadline remains authoritative even if CTimer::Start rejected a
+  // restart while the old timer thread was retiring. A processed provider
+  // can service the same pending request without waiting for periodic polling.
+  ObservePendingRefreshLocked(RefreshClock::now());
 
   if (!changed)
   {
@@ -660,7 +695,9 @@ void CDirectoryProvider::OnDirectoryJobComplete(const CRequestCallback* registra
     }
     else
     {
-      // Finished job ended before job schedule timeslice was over. Start a new update job delayed.
+      // Preserve timer service for providers that are not being traversed.
+      // A rejected restart must not consume the provider's pending deadline;
+      // the accepted completion wake below lets the owner observe it.
       m_nextJobTimer.Start(delay);
     }
   }
@@ -677,10 +714,13 @@ void CDirectoryProvider::OnTimeout()
 {
   std::unique_lock lock(*m_section);
 
-  if (m_jobPending)
+  // A timeout extracted before reset or replacement may arrive late. It
+  // can only service the currently pending request at its own deadline.
+  if (ServicePendingRefreshLocked(RefreshClock::now()) && !m_jobID)
   {
-    // Start a new update job.
-    StartDirectoryJob();
+    // Admission failed; the observable updating state may have cleared.
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
 }
 
