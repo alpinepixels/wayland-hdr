@@ -33,6 +33,120 @@ CVirtualDirectory::CVirtualDirectory(void)
 
 CVirtualDirectory::~CVirtualDirectory(void) = default;
 
+CGetDirectoryItems::CGetDirectoryItems(const CVirtualDirectory& dir,
+                                       const CURL& url,
+                                       bool useDir,
+                                       bool keepImpl,
+                                       bool deferCache)
+  : CGetDirectoryItems(dir.CreateRequest(), url, useDir, keepImpl, deferCache)
+{
+}
+
+CGetDirectoryItems::CGetDirectoryItems(std::unique_ptr<CVirtualDirectory> request,
+                                       const CURL& url,
+                                       bool useDir,
+                                       bool keepImpl,
+                                       bool deferCache)
+  : m_dir(std::move(request)),
+    m_url(url),
+    m_items(std::make_unique<CFileItemList>()),
+    m_cacheWrite(deferCache ? std::make_unique<CDirectoryCache::PendingWrite>() : nullptr),
+    m_useDir(useDir),
+    m_keepImpl(keepImpl)
+{
+}
+
+CGetDirectoryItems::~CGetDirectoryItems() = default;
+
+void CGetDirectoryItems::Run()
+{
+  {
+    std::lock_guard lock(m_stateMutex);
+    if (m_state != State::READY && m_state != State::FAILED)
+      return;
+    m_state = State::RUNNING;
+  }
+
+  // Only the admitted worker touches the private listing. A failed attempt can
+  // retry interactive requirements with the same backend; success is terminal.
+  bool result = false;
+  try
+  {
+    result = m_dir->GetDirectory(m_url, *m_items, m_useDir, m_keepImpl, m_cacheWrite.get());
+  }
+  catch (...)
+  {
+    std::lock_guard lock(m_stateMutex);
+    if (m_state == State::RUNNING)
+      m_state = State::FAILED;
+    throw;
+  }
+  std::lock_guard lock(m_stateMutex);
+  if (m_state == State::RUNNING)
+    m_state = result ? State::SUCCEEDED : State::FAILED;
+}
+
+void CGetDirectoryItems::Cancel()
+{
+  bool notifyBackend = false;
+  {
+    std::lock_guard lock(m_stateMutex);
+    if (m_state == State::CANCELLED || m_state == State::TAKEN)
+      return;
+    notifyBackend = m_state != State::SUCCEEDED;
+    m_state = State::CANCELLED;
+  }
+  // Backend cancellation may block or call other subsystems. Never retain
+  // result-transfer authority while invoking it.
+  if (notifyBackend)
+    m_dir->CancelDirectory();
+}
+
+bool CGetDirectoryItems::WasCancelled() const
+{
+  std::lock_guard lock(m_stateMutex);
+  return m_state == State::CANCELLED;
+}
+
+bool CGetDirectoryItems::GetResult() const
+{
+  std::lock_guard lock(m_stateMutex);
+  return m_state == State::SUCCEEDED;
+}
+
+std::shared_ptr<IDirectory> CGetDirectoryItems::GetDirImpl() const
+{
+  std::lock_guard lock(m_stateMutex);
+  return m_state == State::FAILED ? m_dir->GetDirImpl() : nullptr;
+}
+
+std::unique_ptr<CFileItemList> CGetDirectoryItems::TakeResult(
+    std::unique_ptr<CDirectoryCache::PendingWrite>* cacheWrite)
+{
+  std::lock_guard lock(m_stateMutex);
+  if (m_state != State::SUCCEEDED)
+    return {};
+
+  m_state = State::TAKEN;
+  if (cacheWrite)
+    *cacheWrite = std::move(m_cacheWrite);
+  else
+    m_cacheWrite.reset();
+  return std::move(m_items);
+}
+
+std::unique_ptr<CVirtualDirectory> CVirtualDirectory::CreateRequest(bool backgroundRefresh) const
+{
+  auto request = std::make_unique<CVirtualDirectory>();
+  request->m_sources = m_sources;
+  request->m_allowNonLocalSources = m_allowNonLocalSources;
+  request->m_strFileMask = m_strFileMask;
+  request->m_flags = m_flags & ~DIR_FLAG_BACKGROUND_REFRESH;
+  if (backgroundRefresh)
+    request->m_flags |= DIR_FLAG_NO_ADDON_INSTALL | DIR_FLAG_BACKGROUND_REFRESH;
+  return request;
+}
+
 /*!
  \brief Add shares to the virtual directory
  \param std::vector<CMediaSource> Shares to add
@@ -57,8 +171,15 @@ bool CVirtualDirectory::GetDirectory(const CURL& url, CFileItemList &items)
   return GetDirectory(url, items, true, false);
 }
 
-bool CVirtualDirectory::GetDirectory(const CURL& url, CFileItemList &items, bool bUseFileDirectories, bool keepImpl)
+bool CVirtualDirectory::GetDirectory(const CURL& url,
+                                     CFileItemList& items,
+                                     bool bUseFileDirectories,
+                                     bool keepImpl,
+                                     CDirectoryCache::PendingWrite* cacheWrite)
 {
+  if (IsCancelled())
+    return false;
+
   std::string strPath = url.Get();
   int flags = m_flags;
   if (!bUseFileDirectories)
@@ -66,12 +187,21 @@ bool CVirtualDirectory::GetDirectory(const CURL& url, CFileItemList &items, bool
   if (!strPath.empty() && strPath != "files://")
   {
     CURL realURL = URIUtils::SubstitutePath(url);
-    if (!m_pDir)
-      m_pDir.reset(CDirectoryFactory::Create(realURL));
-    bool ret = CDirectory::GetDirectory(strPath, m_pDir, items, m_strFileMask, flags);
+    auto directory = GetDirImpl();
+    if (!directory)
+    {
+      directory.reset(CDirectoryFactory::Create(realURL));
+      if (!PublishDirImpl(directory))
+        return false;
+    }
+    CDirectory::CHints hints;
+    hints.mask = m_strFileMask;
+    hints.flags = flags;
+    hints.cacheWrite = cacheWrite;
+    bool ret = CDirectory::GetDirectory(url, directory, items, hints);
     if (!keepImpl)
-      m_pDir.reset();
-    return ret;
+      ReleaseDirImpl();
+    return ret && !IsCancelled();
   }
 
   // if strPath is blank, clear the list (to avoid parent items showing up)
@@ -85,13 +215,36 @@ bool CVirtualDirectory::GetDirectory(const CURL& url, CFileItemList &items, bool
   std::vector<CMediaSource> shares;
   GetSources(shares);
   CSourcesDirectory dir;
-  return dir.GetDirectory(shares, items);
+  return dir.GetDirectory(shares, items) && !IsCancelled();
 }
 
 void CVirtualDirectory::CancelDirectory()
 {
-  if (m_pDir)
-    m_pDir->CancelDirectory();
+  std::shared_ptr<IDirectory> directory;
+  {
+    std::lock_guard lock(m_cancelMutex);
+    if (m_cancelRequested)
+      return;
+    m_cancelRequested = true;
+    directory = m_pDir.load();
+  }
+  if (directory)
+    directory->CancelDirectory();
+}
+
+bool CVirtualDirectory::IsCancelled() const
+{
+  std::lock_guard lock(m_cancelMutex);
+  return m_cancelRequested;
+}
+
+bool CVirtualDirectory::PublishDirImpl(const std::shared_ptr<IDirectory>& directory)
+{
+  std::lock_guard lock(m_cancelMutex);
+  if (m_cancelRequested)
+    return false;
+  m_pDir.store(directory);
+  return true;
 }
 
 /*!

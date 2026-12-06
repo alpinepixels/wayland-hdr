@@ -1,0 +1,21 @@
+# SWIG 4.5 generated public wrapper entry scopes; run after ownership rewrites.
+file(READ "${FILE}" content)
+set(pattern "(SWIGINTERN (PyObject \\*|int )(_wrap_[A-Za-z0-9_]+)\\([^\n]*\\) \\{)")
+string(REGEX MATCHALL "${pattern}" wrappers "${content}")
+list(LENGTH wrappers count)
+if(count EQUAL 0)
+  message(FATAL_ERROR "No supported SWIG wrapper entries in ${FILE}")
+endif()
+string(FIND "${content}" "kodiApiScope" already)
+if(NOT already EQUAL -1)
+  message(FATAL_ERROR "Duplicate API attribution rewrite in ${FILE}")
+endif()
+string(REGEX REPLACE "${pattern}"
+  "\\1\n  KODI::PYTHON::FLIGHT::ApiScope kodiApiScope(KODI::PYTHON::FLIGHT::ApiId(\"${MODULE}.\\3\"));"
+  content "${content}")
+string(REGEX MATCHALL "ApiScope kodiApiScope" probes "${content}")
+list(LENGTH probes probeCount)
+if(NOT probeCount EQUAL count)
+  message(FATAL_ERROR "Incomplete API attribution rewrite in ${FILE}")
+endif()
+file(WRITE "${FILE}" "${content}")

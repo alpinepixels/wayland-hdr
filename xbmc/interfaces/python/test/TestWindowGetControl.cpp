@@ -8,24 +8,89 @@
 
 #include "GUIInfoManager.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
+#include "application/Application.h"
 #include "guilib/GUIButtonControl.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIDialog.h"
+#include "dialogs/GUIDialogSlider.h"
 #include "guilib/GUILabel.h"
+#include "guilib/GUIListContainer.h"
+#include "guilib/listproviders/DirectoryProvider.h"
+#include "guilib/listproviders/MultiProvider.h"
+#include "guilib/listproviders/StaticProvider.h"
+#include "utils/XBMCTinyXML.h"
 #include "guilib/GUITexture.h"
 #include "guilib/GUIToggleButtonControl.h"
 #include "guilib/GUIWindow.h"
 #include "guilib/GUIWindowManager.h"
+#include "guilib/guiinfo/GUIInfo.h"
+#include "guilib/guiinfo/GUIInfoLabels.h"
 #include "interfaces/legacy/Control.h"
+#include "interfaces/legacy/LanguageHook.h"
+#include "interfaces/legacy/ModuleXbmc.h"
+#include "interfaces/legacy/ModuleXbmcgui.h"
+#include "interfaces/legacy/ListItem.h"
 #include "interfaces/legacy/Window.h"
+#include "interfaces/legacy/WindowException.h"
+#include "messaging/ApplicationMessenger.h"
 #include "rendering/RenderSystem.h"
+#include "utils/Variant.h"
+#include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#include <chrono>
+#include <future>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 #include <gtest/gtest.h>
 
 namespace
 {
+
+class DisposalProbeHook final : public XBMCAddon::LanguageHook
+{
+public:
+  void DelayedCallOpen() override
+  {
+    ++opens;
+    if (onOpen)
+      onOpen();
+  }
+  void DelayedCallClose() override { ++closes; }
+  void RegisterPlayerCallback(IPlayerCallback*) override {}
+  void UnregisterPlayerCallback(IPlayerCallback*) override {}
+  void RegisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  void UnregisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  bool WaitForEvent(CEvent&, unsigned int) override
+  {
+    ++waits;
+    return waitResult;
+  }
+  void MakePendingCalls() override
+  {
+    if (onPending)
+      onPending();
+  }
+
+  bool WaitForModal(CEvent& action,
+                    CEvent& shutdown,
+                    const std::function<bool()>& active) override
+  {
+    return onModal ? onModal(action, shutdown, active) : false;
+  }
+
+  std::function<bool(CEvent&, CEvent&, const std::function<bool()>&)> onModal;
+  std::function<void()> onPending;
+  unsigned int waits{0};
+  bool waitResult{false};
+  std::function<void()> onOpen;
+  unsigned int opens{0};
+  unsigned int closes{0};
+};
 
 constexpr int WINDOW_ID = 5000;
 constexpr int BUTTON_ID = 5001;
@@ -220,4 +285,1650 @@ TEST_F(TestWindowGetControl, ExistingWindowProxyPreservesBorrowedWindow)
   }
 
   EXPECT_EQ(manager.GetWindow(WINDOW_ID), original);
+}
+
+// Run off the GUI process thread, as ordinary Python invokers do.
+TEST_F(TestWindowGetControl, BorrowedWindowWithoutControlsDisposesLocally)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* original = manager.GetWindow(WINDOW_ID);
+  ASSERT_NE(original, nullptr);
+  std::thread worker([]
+  {
+    ASSERT_FALSE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+    XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+    {
+      XBMCAddon::SetLanguageHookGuard language(hook.get());
+      XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+      wrapper.setProperty("proxyownership", "preserved");
+      EXPECT_EQ("preserved", wrapper.getProperty("proxyownership"));
+      hook->opens = hook->closes = 0;
+      wrapper.dispose();
+      wrapper.dispose();
+    }
+    EXPECT_EQ(hook->opens, 0u);
+    EXPECT_EQ(hook->closes, 0u);
+  });
+  worker.join();
+  ASSERT_EQ(manager.GetWindow(WINDOW_ID), original);
+  EXPECT_NE(original->GetControl(BUTTON_ID), nullptr);
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  EXPECT_EQ("preserved", wrapper.getProperty("proxyownership"));
+}
+
+TEST_F(TestWindowGetControl, BorrowedWindowWithControlsStillInvalidatesThem)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* original = manager.GetWindow(WINDOW_ID);
+  ASSERT_NE(original, nullptr);
+  std::thread worker([]
+  {
+    ASSERT_FALSE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+    XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+    {
+      XBMCAddon::SetLanguageHookGuard language(hook.get());
+      XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+      XBMCAddon::AddonClass::Ref<XBMCAddon::xbmcgui::Control> control(
+          wrapper.getControl(BUTTON_ID));
+      ASSERT_TRUE(control.isNotNull());
+      EXPECT_EQ(control->getId(), BUTTON_ID);
+      hook->opens = hook->closes = 0;
+      wrapper.dispose();
+      EXPECT_EQ(control->getId(), 0);
+      EXPECT_EQ(hook->opens, 1u);
+      EXPECT_EQ(hook->closes, 1u);
+      wrapper.dispose();
+    }
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  });
+  worker.join();
+  ASSERT_EQ(manager.GetWindow(WINDOW_ID), original);
+  EXPECT_NE(original->GetControl(BUTTON_ID), nullptr);
+}
+
+
+TEST(TestListItemBatch, PropertiesUseOneBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (bool exposed : {false, true})
+  {
+    SCOPED_TRACE(exposed ? "native exposure" : "private preparation");
+    XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+    XBMCAddon::xbmcgui::ListItem batch("", "", "", true);
+    XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+    XBMCAddon::xbmcgui::ListItem scalar("", "", "", true);
+    ASSERT_EQ(batch.GetLanguageHook(), hook.get());
+    ASSERT_EQ(scalar.GetLanguageHook(), hook.get());
+    XBMCAddon::Properties values;
+    values["MixedCase"] = "value";
+    values["StartOffset"] = "2.5";
+    values["fanart_image"] = "fanart.jpg";
+    CFileItemPtr nativeBatch;
+    CFileItemPtr nativeScalar;
+    if (exposed)
+    {
+      nativeBatch = batch.GetItemForNativeUse();
+      nativeScalar = scalar.GetItemForNativeUse();
+      ASSERT_NE(nativeBatch, nullptr);
+      ASSERT_NE(nativeScalar, nullptr);
+    }
+    hook->opens = hook->closes = 0;
+    batch.setProperties(values);
+    EXPECT_EQ(hook->opens, exposed ? 1u : 0u);
+    EXPECT_EQ(hook->closes, exposed ? 1u : 0u);
+    for (const auto& entry : values)
+      scalar.setProperty(entry.first.c_str(), entry.second);
+    for (const auto& entry : values)
+      EXPECT_EQ(batch.getProperty(entry.first.c_str()), scalar.getProperty(entry.first.c_str()));
+    EXPECT_EQ(batch.getProperty("mixedcase"), "value");
+    EXPECT_EQ(batch.getArt("fanart"), "fanart.jpg");
+  }
+}
+
+TEST(TestListItemBatch, ContextMenuUsesOneBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (bool exposed : {false, true})
+  {
+    SCOPED_TRACE(exposed ? "native exposure" : "private preparation");
+    XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+    XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+    ASSERT_EQ(item.GetLanguageHook(), hook.get());
+    using Entry = XBMCAddon::Tuple<XBMCAddon::String, XBMCAddon::String>;
+    const std::vector<Entry> entries{{"one", "action1"}, {"two", "action2"},
+                                     {"three", "action3"}};
+    CFileItemPtr native;
+    if (exposed)
+    {
+      native = item.GetItemForNativeUse();
+      ASSERT_NE(native, nullptr);
+    }
+    hook->opens = hook->closes = 0;
+    item.addContextMenuItems(entries);
+    EXPECT_EQ(hook->opens, exposed ? 1u : 0u);
+    EXPECT_EQ(hook->closes, exposed ? 1u : 0u);
+    EXPECT_EQ(item.getProperty("contextmenulabel(0)"), "one");
+    EXPECT_EQ(item.getProperty("contextmenuaction(1)"), "action2");
+    EXPECT_EQ(item.getProperty("contextmenuaction(2)"), "action3");
+  }
+}
+
+TEST(TestListItemBatch, EmptyAndInvalidBatchesPreserveSemantics)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  hook->opens = hook->closes = 0;
+  item.setProperties({});
+  item.addContextMenuItems({});
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  using Entry = XBMCAddon::Tuple<XBMCAddon::String, XBMCAddon::String>;
+  const std::vector<Entry> entries{Entry("valid", "action"), Entry("invalid"),
+                                   Entry("unreachable", "action3")};
+  EXPECT_THROW(item.addContextMenuItems(entries), XBMCAddon::xbmcgui::ListItemException);
+  EXPECT_EQ(hook->opens, hook->closes);
+  EXPECT_EQ(item.getProperty("contextmenulabel(0)"), "valid");
+  EXPECT_EQ(item.getProperty("contextmenulabel(1)"), "");
+  EXPECT_EQ(item.getProperty("contextmenulabel(2)"), "");
+}
+
+TEST_F(TestWindowGetControl, BorrowedPropertyReadsAvoidLanguageTransitions)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  wrapper.setProperty("MiXeD", "first");
+  hook->opens = hook->closes = 0;
+  EXPECT_EQ(wrapper.getProperty("mixed"), "first");
+  EXPECT_EQ(wrapper.getProperty("MIXED"), "first");
+  EXPECT_EQ(wrapper.getProperty("notpresent"), "");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  wrapper.setProperty("mixed", "second");
+  EXPECT_EQ(wrapper.getProperty("mixed"), "second");
+}
+
+TEST_F(TestWindowGetControl, BorrowedPropertyReadRejectsReplacedRegistration)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  XBMCAddon::xbmcgui::Window old(WINDOW_ID);
+  old.setProperty("identity", "old");
+  manager.Remove(WINDOW_ID);
+  EXPECT_THROW(old.getProperty("identity"), XBMCAddon::xbmcgui::WindowException);
+  ASSERT_TRUE(manager.Add(new CGUIWindow(WINDOW_ID, "")));
+  XBMCAddon::xbmcgui::Window replacement(WINDOW_ID);
+  replacement.setProperty("identity", "new");
+  EXPECT_EQ(replacement.getProperty("identity"), "new");
+  EXPECT_THROW(old.getProperty("identity"), XBMCAddon::xbmcgui::WindowException);
+}
+
+namespace
+{
+class PropertyLockTestWindow : public CGUIWindow
+{
+public:
+  explicit PropertyLockTestWindow(int id) : CGUIWindow(id, "") {}
+
+  void HoldPropertyLock(std::promise<void>& ready, std::future<void>& released)
+  {
+    std::unique_lock<CCriticalSection> lock(*this);
+    ready.set_value();
+    released.wait_for(std::chrono::seconds(5));
+  }
+};
+} // namespace
+
+TEST_F(TestWindowGetControl, ContendedBorrowedPropertyReadUsesExistingBoundary)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 10;
+  auto* native = new PropertyLockTestWindow(id);
+  ASSERT_TRUE(manager.Add(native));
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(id);
+  wrapper.setProperty("key", "value");
+  std::promise<void> ready;
+  std::promise<void> release;
+  auto readyFuture = ready.get_future();
+  auto released = release.get_future();
+  std::thread holder([&] { native->HoldPropertyLock(ready, released); });
+  readyFuture.wait();
+  hook->opens = hook->closes = 0;
+  hook->onOpen = [&] { release.set_value(); };
+  EXPECT_EQ(wrapper.getProperty("key"), "value");
+  holder.join();
+  hook->onOpen = {};
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  manager.Remove(id);
+}
+
+
+TEST_F(TestWindowGetControl, BorrowedConstructionAvoidsLanguageTransitions)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* native = manager.GetWindow(WINDOW_ID);
+  ASSERT_NE(native, nullptr);
+  native->SetProperty("identity", "original");
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  EXPECT_EQ(wrapper.getProperty("identity"), "original");
+  EXPECT_EQ(manager.GetWindow(WINDOW_ID), native);
+}
+
+TEST_F(TestWindowGetControl, ContendedBorrowedConstructionResolvesReplacement)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
+  constexpr int id = WINDOW_ID + 20;
+  ASSERT_TRUE(manager.Add(new CGUIWindow(id, "")));
+  std::promise<void> fallback;
+  auto fallbackReady = fallback.get_future();
+  std::thread worker;
+  {
+    std::unique_lock lock(graphics);
+    worker = std::thread([&]
+    {
+      XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+      XBMCAddon::SetLanguageHookGuard language(hook.get());
+      hook->onOpen = [&] { fallback.set_value(); };
+      EXPECT_NO_THROW({
+        XBMCAddon::xbmcgui::Window wrapper(id);
+        hook->onOpen = {};
+        EXPECT_EQ(hook->opens, 1u);
+        EXPECT_EQ(hook->closes, 1u);
+        EXPECT_EQ(wrapper.getProperty("identity"), "replacement");
+      });
+    });
+    // The worker must open the language boundary before waiting for graphics.
+    // Keep this wait bounded even if a regression blocks before opening it.
+    const auto status = fallbackReady.wait_for(std::chrono::seconds(5));
+    EXPECT_EQ(status, std::future_status::ready);
+    if (status == std::future_status::ready)
+    {
+      manager.Remove(id);
+      auto* replacement = new CGUIWindow(id, "");
+      replacement->SetProperty("identity", "replacement");
+      EXPECT_TRUE(manager.Add(replacement));
+    }
+  }
+  worker.join();
+  manager.Remove(id);
+}
+
+namespace
+{
+class DestructionProbeWindow : public CGUIWindow
+{
+public:
+  DestructionProbeWindow(int id, std::shared_ptr<std::thread::id> destroyedOn)
+    : CGUIWindow(id, ""), m_destroyedOn(std::move(destroyedOn))
+  {
+  }
+  ~DestructionProbeWindow() override { *m_destroyedOn = std::this_thread::get_id(); }
+
+private:
+  std::shared_ptr<std::thread::id> m_destroyedOn;
+};
+} // namespace
+
+TEST_F(TestWindowGetControl, BorrowedConstructionDoesNotRetainNativeWindow)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 21;
+  auto destroyedOn = std::make_shared<std::thread::id>();
+  ASSERT_TRUE(manager.Add(new DestructionProbeWindow(id, destroyedOn)));
+  XBMCAddon::xbmcgui::Window wrapper(id);
+  manager.Remove(id);
+  EXPECT_EQ(*destroyedOn, std::this_thread::get_id());
+  EXPECT_THROW(wrapper.getProperty("identity"), XBMCAddon::xbmcgui::WindowException);
+  ASSERT_TRUE(manager.Add(new CGUIWindow(id, "")));
+  EXPECT_THROW(wrapper.getProperty("identity"), XBMCAddon::xbmcgui::WindowException);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, MissingBorrowedWindowStillThrows)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 22;
+  ASSERT_EQ(manager.GetWindow(id), nullptr);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_THROW((void)XBMCAddon::xbmcgui::Window(id), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, CreatedWindowExhaustionRetainsLanguageBoundary)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  ASSERT_TRUE(manager.Add(new CGUIWindow(WINDOW_PYTHON_END, "")));
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  // Exercise the existing Window(-1) path without creating an owning
+  // interceptor in this borrowed-window fixture.
+  EXPECT_THROW((void)XBMCAddon::xbmcgui::Window(-1), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  manager.Remove(WINDOW_PYTHON_END);
+}
+
+TEST_F(TestWindowGetControl, PrivateListItemPreparationAvoidsLanguageTransitions)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  XBMCAddon::Properties properties;
+  properties["MiXeD"] = "value";
+  properties["startoffset"] = "2.5";
+  properties["fanart_image"] = "fanart.jpg";
+  hook->opens = hook->closes = 0;
+  item.setProperties(properties);
+  item.setProperty("other", "second");
+  item.setLabel2("label2");
+  EXPECT_EQ(item.getLabel2(), "label2");
+  EXPECT_EQ(item.getProperty("mixed"), "value");
+  EXPECT_EQ(item.getProperty("other"), "second");
+  EXPECT_EQ(item.getArt("fanart"), "fanart.jpg");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, NativeListItemExposurePermanentlyRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  item.setProperty("key", "before");
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetProperty("key").asString(), "before");
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "published");
+  EXPECT_EQ(native->GetProperty("key").asString(), "published");
+  native.reset();
+  EXPECT_EQ(item.getProperty("key"), "published");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, BorrowedListItemRetainsLegacySynchronization)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  auto native = std::make_shared<CFileItem>();
+  XBMCAddon::xbmcgui::ListItem item(native);
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "borrowed");
+  EXPECT_EQ(item.getProperty("key"), "borrowed");
+  EXPECT_EQ(native->GetProperty("key").asString(), "borrowed");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ListItemInfoTagAliasRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagMusic> tag(item.getMusicInfoTag());
+  ASSERT_NE(tag, nullptr);
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "after alias");
+  EXPECT_EQ(item.getProperty("key"), "after alias");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ListItemUnknownOperationRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  hook->opens = hook->closes = 0;
+  item.getDateTime(); // Still outside the audited local preparation operations.
+  EXPECT_EQ(item.getLabel(), "");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ListItemNativeExposureSynchronizesPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  std::promise<void> started;
+  auto ready = started.get_future();
+  std::thread worker([&] {
+    item.setProperty("key", "first");
+    started.set_value();
+    for (int i = 0; i < 100; ++i)
+      item.setProperty("key", "final");
+  });
+  ready.wait();
+  auto native = item.GetItemForNativeUse();
+  worker.join();
+  EXPECT_EQ(native->GetProperty("key").asString(), "final");
+  hook->opens = hook->closes = 0;
+  EXPECT_EQ(item.getProperty("key"), "final");
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+}
+
+TEST_F(TestWindowGetControl, OffscreenListItemAdmitsPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::Properties properties;
+  properties["MiXeD"] = "value";
+  hook->opens = hook->closes = 0;
+  item.setProperties(properties);
+  item.setLabel2("secondary");
+  EXPECT_EQ(item.getProperty("mixed"), "value");
+  EXPECT_EQ(item.getLabel2(), "secondary");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, PrivateListItemLabelPreservesNativeSemantics)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item;
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  XBMCAddon::xbmcgui::ListItem parent("", "", "", true);
+  ASSERT_EQ(item.GetLanguageHook(), hook.get());
+  ASSERT_EQ(parent.GetLanguageHook(), hook.get());
+  hook->opens = hook->closes = 0;
+  item.setLabel("Caf\xc3\xa9");
+  item.setProperty("key", "value");
+  EXPECT_EQ(item.getLabel(), "Caf\xc3\xa9");
+  parent.setLabel("..");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetSortLabel(), L"Caf\u00e9");
+  auto folder = parent.GetItemForNativeUse();
+  EXPECT_TRUE(folder->IsParentFolder());
+  EXPECT_TRUE(folder->IsFolder());
+  EXPECT_TRUE(folder->IsLabelPreformatted());
+  EXPECT_EQ(folder->GetLabel(), "..");
+}
+
+TEST_F(TestWindowGetControl, OffscreenListItemExposureRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  item.setLabel("private");
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetLabel(), "private");
+  native.reset();
+  hook->opens = hook->closes = 0;
+  item.setLabel("published");
+  EXPECT_EQ(item.getLabel(), "published");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, OffscreenListItemInfoTagAliasRetiresPrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  item.setLabel("private");
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagMusic> tag(item.getMusicInfoTag());
+  ASSERT_NE(tag, nullptr);
+  hook->opens = hook->closes = 0;
+  item.setProperty("key", "after alias");
+  EXPECT_EQ(item.getProperty("key"), "after alias");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagAliasesSharePrivatePreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> second(item.getVideoInfoTag());
+  ASSERT_EQ(item.GetLanguageHook(), hook.get());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  ASSERT_EQ(second->GetLanguageHook(), hook.get());
+  tag->setTitle(" Title ");
+  tag->setPlot("Plot");
+  tag->setYear(2026);
+  tag->setRating(8.5f, 42, "test", true);
+  tag->setUniqueID("id", "test", true);
+  tag->setGenres({"Drama"});
+  tag->setDuration(120);
+  item.setProperty("key", "value");
+  EXPECT_EQ(second->getTitle(), "Title");
+  EXPECT_EQ(second->getPlot(), "Plot");
+  EXPECT_EQ(second->getYear(), 2026);
+  EXPECT_DOUBLE_EQ(second->getRating("test"), 8.5);
+  EXPECT_EQ(second->getUniqueID("test"), "id");
+  EXPECT_EQ(second->getGenres(), std::vector<XBMCAddon::String>{"Drama"});
+  EXPECT_EQ(second->getDuration(), 120u);
+  EXPECT_EQ(item.getProperty("key"), "value");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagPublicationRetiresBothParticipants)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  tag->setTitle("before");
+  auto native = item.GetItemForNativeUse();
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "before");
+  hook->opens = hook->closes = 0;
+  tag->setTitle("after");
+  item.setProperty("key", "published");
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "after");
+  native.reset();
+  tag->setPlot("still published");
+  EXPECT_EQ(hook->opens, 3u);
+  EXPECT_EQ(hook->closes, 3u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagSurvivesPrivateParentWrapper)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  auto item = std::make_unique<XBMCAddon::xbmcgui::ListItem>("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item->getVideoInfoTag());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  tag->setTitle("before");
+  item.reset();
+  tag->setTitle("after");
+  EXPECT_EQ(tag->getTitle(), "after");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagResolvesReplacementAfterNativePublication)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  auto native = item.GetItemForNativeUse();
+  CFileItem replacement;
+  *native = replacement;
+  ASSERT_FALSE(native->HasVideoInfoTag());
+  tag->setTitle("replacement");
+  ASSERT_TRUE(native->HasVideoInfoTag());
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "replacement");
+}
+
+TEST_F(TestWindowGetControl, VideoTagUnknownOperationRetiresSharedPreparation)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::ListItem item("", "", "", true);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  hook->opens = hook->closes = 0;
+  tag->getPictureURL();
+  item.setProperty("key", "retired");
+  tag->setTitle("retired");
+  EXPECT_EQ(hook->opens, 3u);
+  EXPECT_EQ(hook->closes, 3u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagBorrowedAndStandaloneKeepLegacyBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  auto native = std::make_shared<CFileItem>();
+  XBMCAddon::xbmcgui::ListItem item(native);
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  std::unique_ptr<XBMCAddon::xbmc::InfoTagVideo> tag(item.getVideoInfoTag());
+  XBMCAddon::LanguageHook::SetLanguageHook(hook.get());
+  XBMCAddon::xbmc::InfoTagVideo standalone(true);
+  ASSERT_EQ(tag->GetLanguageHook(), hook.get());
+  ASSERT_EQ(standalone.GetLanguageHook(), hook.get());
+  hook->opens = hook->closes = 0;
+  tag->setTitle("borrowed");
+  standalone.setTitle("standalone");
+  EXPECT_EQ(native->GetVideoInfoTag()->GetTitle(), "borrowed");
+  EXPECT_EQ(standalone.getTitle(), "standalone");
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, VideoTagPreparationRetirementWaitsForActiveAccess)
+{
+  XBMCAddon::ListItemPreparation preparation(true);
+  auto access = preparation.Acquire(true);
+  ASSERT_TRUE(access.owns_lock());
+  std::promise<void> started;
+  std::promise<void> retired;
+  auto startedFuture = started.get_future();
+  auto retiredFuture = retired.get_future();
+  std::thread publisher([&] {
+    started.set_value();
+    preparation.Retire();
+    retired.set_value();
+  });
+  startedFuture.wait();
+  EXPECT_EQ(retiredFuture.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
+  access.unlock();
+  publisher.join();
+  EXPECT_EQ(retiredFuture.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+  EXPECT_FALSE(preparation.Acquire(true).owns_lock());
+}
+
+TEST_F(TestWindowGetControl, BorrowedPropertyMutationsAvoidLanguageTransitions)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  ASSERT_EQ(wrapper.GetLanguageHook(), hook.get());
+  hook->opens = hook->closes = 0;
+  wrapper.setProperty("MiXeD", "first");
+  EXPECT_EQ(wrapper.getProperty("mixed"), "first");
+  wrapper.setProperty("MIXED", "second");
+  EXPECT_EQ(wrapper.getProperty("mixed"), "second");
+  wrapper.clearProperty("mIxEd");
+  EXPECT_EQ(wrapper.getProperty("mixed"), "");
+  wrapper.setProperty("other", "value");
+  wrapper.clearProperties();
+  EXPECT_EQ(wrapper.getProperty("other"), "");
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+namespace
+{
+struct ScopedPropertyWakePort
+{
+  std::shared_ptr<CAppInboundProtocol> previous{CServiceBroker::GetAppPort()};
+  std::shared_ptr<CAppInboundProtocol> current{std::make_shared<CAppInboundProtocol>(g_application)};
+
+  ScopedPropertyWakePort() { CServiceBroker::RegisterAppPort(current); }
+  ~ScopedPropertyWakePort()
+  {
+    CServiceBroker::RegisterAppPort(std::move(previous));
+    current->Close();
+  }
+};
+} // namespace
+
+TEST_F(TestWindowGetControl, BorrowedPropertyMutationsPublishOnlyChanges)
+{
+  ScopedPropertyWakePort port;
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  auto& signal = port.current->WorkAvailable();
+  const auto generation = [&]
+  { return signal.ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation; };
+  const auto before = generation();
+  wrapper.setProperty("key", "first");
+  EXPECT_EQ(generation(), before + 1);
+  wrapper.setProperty("KEY", "first");
+  EXPECT_EQ(generation(), before + 1);
+  wrapper.clearProperty("key");
+  EXPECT_EQ(generation(), before + 2);
+  wrapper.clearProperty("KEY");
+  wrapper.clearProperty(nullptr);
+  EXPECT_EQ(generation(), before + 2);
+  // clearProperty stores an empty value, including when a key was absent.
+  wrapper.clearProperty("absent");
+  EXPECT_EQ(generation(), before + 3);
+  wrapper.clearProperties();
+  EXPECT_EQ(generation(), before + 4);
+  wrapper.clearProperties();
+  EXPECT_EQ(generation(), before + 4);
+}
+
+TEST_F(TestWindowGetControl, BorrowedPropertyMutationsDoNotWaitForGraphics)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(WINDOW_ID);
+  ASSERT_EQ(wrapper.GetLanguageHook(), hook.get());
+  auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
+  std::promise<void> ready;
+  std::promise<void> release;
+  auto readyFuture = ready.get_future();
+  auto released = release.get_future();
+  std::thread holder([&]
+  {
+    std::unique_lock lock(graphics);
+    ready.set_value();
+    released.wait_for(std::chrono::seconds(5));
+  });
+  readyFuture.wait();
+  hook->opens = hook->closes = 0;
+  EXPECT_NO_THROW({
+    wrapper.setProperty("key", "value");
+    EXPECT_EQ(wrapper.getProperty("key"), "value");
+    wrapper.clearProperty("key");
+    wrapper.clearProperties();
+  });
+  release.set_value();
+  holder.join();
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, ContendedBorrowedPropertyMutationsUseExistingBoundary)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 30;
+  auto* native = new PropertyLockTestWindow(id);
+  ASSERT_TRUE(manager.Add(native));
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(id);
+  ASSERT_EQ(wrapper.GetLanguageHook(), hook.get());
+  const auto contend = [&](auto mutation)
+  {
+    std::promise<void> ready;
+    std::promise<void> release;
+    auto readyFuture = ready.get_future();
+    auto released = release.get_future();
+    std::thread holder([&] { native->HoldPropertyLock(ready, released); });
+    readyFuture.wait();
+    hook->opens = hook->closes = 0;
+    hook->onOpen = [&] { release.set_value(); };
+    EXPECT_NO_THROW(mutation());
+    holder.join();
+    hook->onOpen = {};
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  };
+  contend([&] { wrapper.setProperty("key", "value"); });
+  EXPECT_EQ(wrapper.getProperty("key"), "value");
+  contend([&] { wrapper.clearProperty("key"); });
+  EXPECT_EQ(wrapper.getProperty("key"), "");
+  wrapper.setProperty("other", "value");
+  contend([&] { wrapper.clearProperties(); });
+  EXPECT_EQ(wrapper.getProperty("other"), "");
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, BorrowedPropertyMutationsRejectReplacedRegistration)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 31;
+  auto destroyedOn = std::make_shared<std::thread::id>();
+  ASSERT_TRUE(manager.Add(new DestructionProbeWindow(id, destroyedOn)));
+  XBMCAddon::xbmcgui::Window old(id);
+  old.setProperty("key", "old");
+  manager.Remove(id);
+  EXPECT_EQ(*destroyedOn, std::this_thread::get_id());
+  EXPECT_THROW(old.setProperty("key", "stale"), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_THROW(old.clearProperty("key"), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_THROW(old.clearProperties(), XBMCAddon::xbmcgui::WindowException);
+  ASSERT_TRUE(manager.Add(new CGUIWindow(id, "")));
+  XBMCAddon::xbmcgui::Window replacement(id);
+  replacement.setProperty("key", "replacement");
+  EXPECT_THROW(old.setProperty("key", "stale"), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_THROW(old.clearProperty("key"), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_THROW(old.clearProperties(), XBMCAddon::xbmcgui::WindowException);
+  EXPECT_EQ(replacement.getProperty("key"), "replacement");
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, ContendedBorrowedPropertyMutationRejectsReplacement)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int id = WINDOW_ID + 32;
+  auto* native = new PropertyLockTestWindow(id);
+  ASSERT_TRUE(manager.Add(native));
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  XBMCAddon::xbmcgui::Window wrapper(id);
+  ASSERT_EQ(wrapper.GetLanguageHook(), hook.get());
+  std::promise<void> ready;
+  std::promise<void> release;
+  auto readyFuture = ready.get_future();
+  auto released = release.get_future();
+  std::thread holder([&] { native->HoldPropertyLock(ready, released); });
+  readyFuture.wait();
+  hook->opens = hook->closes = 0;
+  // Replace the registration exactly when contention opens the language
+  // boundary, before the original graphics-locked fallback can resolve it.
+  hook->onOpen = [&]
+  {
+    release.set_value();
+    holder.join();
+    manager.Remove(id);
+    auto* replacement = new CGUIWindow(id, "");
+    replacement->SetProperty("key", "replacement");
+    EXPECT_TRUE(manager.Add(replacement));
+  };
+  EXPECT_THROW(wrapper.setProperty("key", "stale"), XBMCAddon::xbmcgui::WindowException);
+  hook->onOpen = {};
+  if (holder.joinable())
+  {
+    release.set_value();
+    holder.join();
+  }
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  EXPECT_EQ(manager.GetWindow(id)->GetProperty("key").asString(), "replacement");
+  manager.Remove(id);
+}
+
+
+TEST_F(TestWindowGetControl, UncontendedWindowIdObservationsAvoidLanguageTransitions)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_EQ(XBMCAddon::LanguageHook::GetLanguageHook(), hook.get());
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowId(), manager.GetActiveWindow());
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), WINDOW_INVALID);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, WindowDialogObservationPreservesModalOrdering)
+{
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  constexpr int firstId = WINDOW_ID + 40;
+  constexpr int secondId = WINDOW_ID + 41;
+  constexpr int modelessId = WINDOW_ID + 42;
+  auto* first = new CGUIDialog(firstId, "");
+  auto* second = new CGUIDialog(secondId, "");
+  auto* modeless = new CGUIDialog(modelessId, "", DialogModalityType::MODELESS);
+  ASSERT_TRUE(manager.Add(first));
+  ASSERT_TRUE(manager.Add(second));
+  ASSERT_TRUE(manager.Add(modeless));
+  manager.RegisterDialog(first);
+  manager.RegisterDialog(second);
+  manager.RegisterDialog(modeless);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), secondId);
+  manager.RemoveDialog(secondId);
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), firstId);
+  manager.RemoveDialog(firstId);
+  EXPECT_EQ(XBMCAddon::xbmcgui::getCurrentWindowDialogId(), WINDOW_INVALID);
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  manager.Remove(modelessId);
+  manager.Remove(secondId);
+  manager.Remove(firstId);
+}
+
+TEST_F(TestWindowGetControl, ContendedWindowIdObservationsPreserveLanguageBoundary)
+{
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  using Query = long (*)();
+  const Query queries[] = {XBMCAddon::xbmcgui::getCurrentWindowId,
+                           XBMCAddon::xbmcgui::getCurrentWindowDialogId};
+  const long expected[] = {manager.GetActiveWindow(), manager.GetTopmostModalDialog()};
+  for (unsigned int i = 0; i < 2; ++i)
+  {
+    std::promise<void> ready;
+    std::promise<void> release;
+    auto readyFuture = ready.get_future();
+    auto released = release.get_future();
+    std::thread holder([&]
+    {
+      std::unique_lock lock(gfx);
+      ready.set_value();
+      // A bounded wait prevents a broken fast path from hanging the test.
+      released.wait_for(std::chrono::seconds(2));
+    });
+    readyFuture.wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      release.set_value();
+      signalled = true;
+    };
+    EXPECT_EQ(queries[i](), expected[i]);
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  }
+}
+
+
+TEST_F(TestWindowGetControl, UncontendedWindowConditionsAvoidLanguageTransitions)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+  auto* dialog = new CGUIDialog(WINDOW_ID + 50, "");
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.RemoveDialog(WINDOW_ID + 50);
+  manager.Remove(WINDOW_ID + 50);
+  auto* visible = new CGUIDialog(WINDOW_FULLSCREEN_VIDEO, "", DialogModalityType::MODELESS);
+  ASSERT_TRUE(manager.Add(visible));
+  manager.RegisterDialog(visible);
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+  manager.RemoveDialog(WINDOW_FULLSCREEN_VIDEO);
+  manager.Remove(WINDOW_FULLSCREEN_VIDEO);
+  info.ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("system.hasactivemodaldialog"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+}
+
+TEST_F(TestWindowGetControl, WindowConditionPreservesClosingDialogAndRefresh)
+{
+  class ClosingDialog : public CGUIDialog
+  {
+  public:
+    ClosingDialog(int id) : CGUIDialog(id, "") {}
+    void SetClosing(bool closing)
+    {
+      SetWindowAnimationsEnabled(true);
+      SetWindowClosing(closing);
+    }
+  };
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 51;
+  auto* dialog = new ClosingDialog(id);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  dialog->SetClosing(true);
+  // The direct observation follows the producer, even within a skin refresh epoch.
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_TRUE(manager.IsWindowVisible(id));
+  info.ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  dialog->SetClosing(false);
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, UnknownWindowConditionsRetainLanguageBoundary)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("true"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog + true"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(MyVideoNav.xml)"));
+  EXPECT_EQ(hook->opens, 3u);
+  EXPECT_EQ(hook->closes, 3u);
+}
+
+TEST_F(TestWindowGetControl, WindowConditionPreservesExternalProviderPrecedence)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  class ExternalProvider : public CGUIControlsGUIInfo
+  {
+  public:
+    bool GetBool(bool& value, const CGUIListItem*, int, const CGUIInfo& info) const override
+    {
+      if (info.GetInfo() != SYSTEM_HAS_ACTIVE_MODAL_DIALOG)
+        return false;
+      value = true;
+      return true;
+    }
+  } provider;
+  auto& info = CServiceBroker::GetGUI()->GetInfoManager();
+  info.RegisterInfoProvider(&provider);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  info.UnregisterInfoProvider(&provider);
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+}
+
+TEST_F(TestWindowGetControl, ContendedWindowConditionRetainsLanguageBoundary)
+{
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  class ExternalDialog : public CGUIWindow
+  {
+  public:
+    ExternalDialog() : CGUIWindow(WINDOW_ID + 56, "") {}
+    bool IsDialog() const override { return true; }
+    bool IsModalDialog() const override { return true; }
+  };
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new ExternalDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (const bool frameContention : {false, true})
+  {
+    std::promise<void> ready;
+    std::promise<void> release;
+    auto released = release.get_future();
+    std::thread holder([&]
+    {
+      if (frameContention)
+      {
+        g_application.LockFrameMoveGuard(true);
+        ready.set_value();
+        released.wait_for(std::chrono::seconds(2));
+        g_application.UnlockFrameMoveGuard();
+      }
+      else
+      {
+        std::unique_lock lock(gfx);
+        ready.set_value();
+        released.wait_for(std::chrono::seconds(2));
+      }
+    });
+    ready.get_future().wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      release.set_value();
+      signalled = true;
+    };
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  }
+  manager.RemoveDialog(WINDOW_ID + 56);
+  manager.Remove(WINDOW_ID + 56);
+}
+
+
+TEST_F(TestWindowGetControl, PublishedWindowConditionsDoNotAcquireOwnerGuards)
+{
+  auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new CGUIDialog(WINDOW_DIALOG_OK, "");
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (const bool frameContention : {false, true})
+  {
+    std::promise<void> ready;
+    std::promise<void> release;
+    auto released = release.get_future();
+    bool watchdogExpired = false;
+    std::thread holder([&]
+    {
+      if (frameContention)
+      {
+        g_application.LockFrameMoveGuard(true);
+        ready.set_value();
+        watchdogExpired = released.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
+        g_application.UnlockFrameMoveGuard();
+      }
+      else
+      {
+        std::unique_lock lock(gfx);
+        ready.set_value();
+        watchdogExpired = released.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
+      }
+    });
+    ready.get_future().wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      if (!signalled)
+        release.set_value();
+      signalled = true;
+    };
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(fullscreenvideo)"));
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_FALSE(watchdogExpired);
+    EXPECT_EQ(hook->opens, 0u);
+    EXPECT_EQ(hook->closes, 0u);
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+    EXPECT_EQ(hook->opens, 0u);
+    EXPECT_EQ(hook->closes, 0u);
+  }
+  manager.RemoveDialog(WINDOW_DIALOG_OK);
+  manager.Remove(WINDOW_DIALOG_OK);
+}
+
+
+TEST_F(TestWindowGetControl, PublishedWindowVisibilityPreservesClosingAndReplacement)
+{
+  class ClosingDialog : public CGUIDialog
+  {
+  public:
+    ClosingDialog() : CGUIDialog(WINDOW_DIALOG_OK, "") {}
+    using CGUIWindow::SetWindowClosing;
+  };
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new ClosingDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  manager.RegisterDialog(dialog);
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  dialog->SetWindowClosing(true);
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.Remove(WINDOW_DIALOG_OK);
+  auto* replacement = new ClosingDialog;
+  ASSERT_TRUE(manager.Add(replacement));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  manager.RegisterDialog(replacement);
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.RemoveDialog(WINDOW_DIALOG_OK);
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Window.IsVisible(okdialog)"));
+  manager.Remove(WINDOW_DIALOG_OK);
+}
+
+TEST_F(TestWindowGetControl, PublishedModalStateTracksModalityAndAnimationEnablement)
+{
+  class Slider : public CGUIDialogSlider
+  {
+  public:
+    using CGUIWindow::SetWindowClosing;
+    using CGUIWindow::SetWindowAnimationsEnabled;
+  };
+  auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* dialog = new Slider;
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  const auto check = [&](bool expected)
+  {
+    EXPECT_EQ(manager.HasModalDialog(true), expected);
+    EXPECT_EQ(manager.ObserveActiveModalDialog(), std::optional<bool>{expected});
+    EXPECT_EQ(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"), expected);
+  };
+  check(true);
+  dialog->SetWindowClosing(true);
+  check(false);
+  dialog->SetWindowAnimationsEnabled(false);
+  check(true);
+  dialog->SetModalityType(DialogModalityType::MODELESS);
+  check(false);
+  dialog->SetModalityType(DialogModalityType::MODAL);
+  check(true);
+  dialog->SetWindowAnimationsEnabled(true);
+  check(false);
+  dialog->SetWindowClosing(false);
+  check(true);
+  manager.RemoveDialog(WINDOW_DIALOG_SLIDER);
+  check(false);
+  manager.Remove(WINDOW_DIALOG_SLIDER);
+}
+
+TEST_F(TestWindowGetControl, PublishedModalStateDeclinesUnqualifiedDialog)
+{
+  class ExternalDialog : public CGUIWindow
+  {
+  public:
+    ExternalDialog() : CGUIWindow(WINDOW_ID + 55, "") {}
+    bool IsDialog() const override { return true; }
+    bool IsModalDialog() const override { return true; }
+  };
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto* dialog = new ExternalDialog;
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  EXPECT_FALSE(manager.ObserveActiveModalDialog().has_value());
+  EXPECT_FALSE(CServiceBroker::TryObserveGUIWindowCondition(
+      "System.HasActiveModalDialog").has_value());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("System.HasActiveModalDialog"));
+  manager.RemoveDialog(WINDOW_ID + 55);
+  manager.Remove(WINDOW_ID + 55);
+  EXPECT_EQ(manager.ObserveActiveModalDialog(), std::optional<bool>{false});
+}
+
+TEST_F(TestWindowGetControl, PublishedWindowConditionRevokedOnGUIUnregistration)
+{
+  auto* gui = CServiceBroker::GetGUI();
+  ASSERT_TRUE(gui);
+  EXPECT_EQ(CServiceBroker::TryObserveGUIWindowCondition("System.HasActiveModalDialog"),
+            std::optional<bool>{false});
+  CServiceBroker::UnregisterGUI();
+  EXPECT_FALSE(CServiceBroker::TryObserveGUIWindowCondition(
+      "Window.IsVisible(okdialog)").has_value());
+  CServiceBroker::RegisterGUI(gui);
+  EXPECT_EQ(CServiceBroker::TryObserveGUIWindowCondition("Window.IsVisible(okdialog)"),
+            std::optional<bool>{false});
+}
+
+TEST_F(TestWindowGetControl, UncontendedContainerConditionAvoidsLanguageTransitions)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = WINDOW_ID + 60;
+  constexpr int controlId = 55;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, controlId, 0, 0, 100, 100, VERTICAL,
+                                        CScroller{}, 0);
+  dialog->AddControl(control);
+  control->SetFocus(true);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  gui.GetInfoManager().ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container.IsUpdating"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+class CContainerUpdatingTestAccess
+{
+public:
+  static void Install(CGUIBaseContainer& container, std::unique_ptr<IListProvider> provider)
+  {
+    // Build the fixture without starting a directory job or subscribing to services.
+    container.m_listProvider = std::move(provider);
+  }
+  static CCriticalSection& Section(CDirectoryProvider& provider, bool subscription)
+  {
+    return subscription ? provider.m_subscriptionSection : provider.m_section;
+  }
+};
+
+TEST_F(TestWindowGetControl, ContainerConditionPreservesProviderStateAndRefresh)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 61;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, id);
+  auto* directory = provider.get();
+  CContainerUpdatingTestAccess::Install(*control, std::move(provider));
+  dialog->AddControl(control);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  info.ResetCache();
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_TRUE(directory->OnEventPublished());
+  // A newly invalidated provider must not bypass the existing expression epoch.
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  info.ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 0u);
+  EXPECT_EQ(hook->closes, 0u);
+  EXPECT_TRUE(info.EvaluateBool("Container(55).IsUpdating", id));
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, ContendedContainerProviderDoesNotPublishFailedObservation)
+{
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 62;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, id);
+  auto* directory = provider.get();
+  CContainerUpdatingTestAccess::Install(*control, std::move(provider));
+  dialog->AddControl(control);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  for (bool subscription : {false, true})
+  {
+    directory->Reset();
+    info.ResetCache();
+    EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+    info.ResetCache();
+    std::promise<void> ready, release;
+    auto released = release.get_future();
+    std::thread holder([&]
+    {
+      std::unique_lock lock(CContainerUpdatingTestAccess::Section(*directory, subscription));
+      ready.set_value();
+      released.wait_for(std::chrono::seconds(3));
+    });
+    ready.get_future().wait();
+    hook->opens = hook->closes = 0;
+    bool signalled = false;
+    hook->onOpen = [&]
+    {
+      release.set_value();
+      signalled = true;
+      directory->OnEventPublished();
+    };
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+    hook->onOpen = {};
+    if (!signalled)
+      release.set_value();
+    holder.join();
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+    EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+    EXPECT_EQ(hook->opens, 1u);
+    EXPECT_EQ(hook->closes, 1u);
+  }
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, UnknownContainerProviderRetainsLanguageBoundary)
+{
+  class UnknownProvider final : public IListProvider
+  {
+  public:
+    UnknownProvider() : IListProvider(0) {}
+    std::unique_ptr<IListProvider> Clone() override { return std::make_unique<UnknownProvider>(); }
+    bool Update(bool) override { return false; }
+    void Fetch(std::vector<std::shared_ptr<CGUIListItem>>&) override {}
+    bool IsUpdating() const override { return true; }
+    bool OnClick(const std::shared_ptr<CGUIListItem>&) override { return false; }
+  };
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = WINDOW_ID + 63;
+  auto* dialog = new CGUIDialog(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  CContainerUpdatingTestAccess::Install(*control, std::make_unique<UnknownProvider>());
+  dialog->AddControl(control);
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.RegisterDialog(dialog);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  gui.GetInfoManager().ResetCache();
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  manager.RemoveDialog(id);
+  manager.Remove(id);
+}
+
+TEST_F(TestWindowGetControl, ContainerConditionPreservesExternalProviderPrecedence)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  class ExternalProvider : public CGUIControlsGUIInfo
+  {
+  public:
+    bool GetBool(bool& value, const CGUIListItem*, int, const CGUIInfo& info) const override
+    {
+      if (info.GetInfo() != CONTAINER_ISUPDATING)
+        return false;
+      value = true;
+      return true;
+    }
+  } provider;
+  auto& info = CServiceBroker::GetGUI()->GetInfoManager();
+  info.RegisterInfoProvider(&provider);
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  EXPECT_TRUE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 1u);
+  EXPECT_EQ(hook->closes, 1u);
+  info.UnregisterInfoProvider(&provider);
+  // No control is present; even a negative answer needs the regular chain.
+  EXPECT_FALSE(XBMCAddon::xbmc::getCondVisibility("Container(55).IsUpdating"));
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->closes, 2u);
+}
+
+TEST_F(TestWindowGetControl, ContainerProviderObservationPreservesStaticAndCompositeSemantics)
+{
+  TiXmlElement content("content");
+  CDirectoryProvider directory(&content, WINDOW_ID);
+  EXPECT_EQ(directory.TryIsUpdating(), std::optional<bool>{false});
+  EXPECT_TRUE(directory.OnEventPublished());
+  EXPECT_EQ(directory.TryIsUpdating(), std::optional<bool>{true});
+  CStaticListProvider staticProvider(std::vector<CGUIStaticItemPtr>{});
+  EXPECT_EQ(staticProvider.TryIsUpdating(), std::optional<bool>{false});
+  class Composite final : public CMultiProvider
+  {
+  public:
+    Composite() : CMultiProvider(nullptr, WINDOW_ID) {}
+    bool IsUpdating() const override { return true; }
+  } custom;
+  EXPECT_FALSE(custom.TryIsUpdating().has_value());
+  CMultiProvider empty(nullptr, WINDOW_ID);
+  EXPECT_EQ(empty.TryIsUpdating(), std::optional<bool>{false});
+
+  TiXmlElement parent("root");
+  auto* dynamic = new TiXmlElement("content");
+  dynamic->LinkEndChild(new TiXmlText("plugin://test/"));
+  parent.LinkEndChild(dynamic);
+  auto* fixed = new TiXmlElement("content");
+  fixed->LinkEndChild(new TiXmlElement("item"));
+  parent.LinkEndChild(fixed);
+  CMultiProvider mixed(dynamic, WINDOW_ID);
+  EXPECT_EQ(mixed.TryIsUpdating(), std::optional<bool>{false});
+  // A cloned directory provider has INVALIDATED state. Its static sibling
+  // remains idle; the composite must report the pending directory update.
+  auto cloned = mixed.Clone();
+  EXPECT_EQ(cloned->TryIsUpdating(), std::optional<bool>{true});
+}
+
+namespace
+{
+using XBMCAddon::xbmcgui::ModalWindowLifetime;
+
+// Exercise the production modal loop without opening a native window or
+// sending synchronous GUI messages from the headless fixture.
+class ModalLoopProbe : public XBMCAddon::xbmcgui::Window
+{
+public:
+  ModalLoopProbe() : Window(WINDOW_ID) { existingWindow = false; }
+  ~ModalLoopProbe() override { existingWindow = true; }
+  void show() override { ++shows; }
+  void close() override
+  {
+    ++closes;
+    m_modalLifetime.Close();
+  }
+  unsigned int shows{0};
+  unsigned int closes{0};
+};
+} // namespace
+
+TEST_F(TestWindowGetControl, ModalLifetimeCloseBeforeWaitIsLatched)
+{
+  ModalWindowLifetime lifetime;
+  ModalWindowLifetime::Session session(lifetime);
+  ASSERT_TRUE(static_cast<bool>(session));
+  ASSERT_TRUE(lifetime.IsActive());
+  lifetime.Close();
+  EXPECT_FALSE(lifetime.IsActive());
+  EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  EXPECT_FALSE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeActionNotificationRearmsWithoutManualReset)
+{
+  ModalWindowLifetime lifetime;
+  ModalWindowLifetime::Session session(lifetime);
+  ASSERT_TRUE(static_cast<bool>(session));
+  lifetime.Notify();
+  EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  // A second publication after consuming the first notification must survive.
+  lifetime.Notify();
+  EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  EXPECT_FALSE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  EXPECT_TRUE(lifetime.IsActive());
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeExternalCloseWakesBlockedWait)
+{
+  ModalWindowLifetime lifetime;
+  ModalWindowLifetime::Session session(lifetime);
+  ASSERT_TRUE(static_cast<bool>(session));
+  auto result = std::async(std::launch::async, [&]
+  {
+    return lifetime.GetEvent().Wait(std::chrono::seconds(2));
+  });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (lifetime.GetEvent().getNumWaits() == 0 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::yield();
+  EXPECT_GT(lifetime.GetEvent().getNumWaits(), 0);
+  lifetime.Close();
+  EXPECT_TRUE(result.get());
+  EXPECT_FALSE(lifetime.IsActive());
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeCannotReopenUntilPriorSessionUnwinds)
+{
+  ModalWindowLifetime lifetime;
+  {
+    ModalWindowLifetime::Session session(lifetime);
+    ASSERT_TRUE(static_cast<bool>(session));
+    ModalWindowLifetime::Session nested(lifetime);
+    EXPECT_FALSE(static_cast<bool>(nested));
+    lifetime.Close();
+    ModalWindowLifetime::Session closing(lifetime);
+    EXPECT_FALSE(static_cast<bool>(closing));
+    EXPECT_FALSE(lifetime.IsActive());
+  }
+  lifetime.Notify();
+  ModalWindowLifetime::Session next(lifetime);
+  EXPECT_TRUE(static_cast<bool>(next));
+  EXPECT_TRUE(lifetime.IsActive());
+  EXPECT_FALSE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeRetirementRevokesAndPreventsReadmission)
+{
+  ModalWindowLifetime lifetime;
+  {
+    ModalWindowLifetime::Session session(lifetime);
+    ASSERT_TRUE(static_cast<bool>(session));
+    lifetime.Retire();
+    EXPECT_FALSE(lifetime.IsActive());
+    EXPECT_TRUE(lifetime.GetEvent().Wait(std::chrono::milliseconds(0)));
+  }
+  ModalWindowLifetime::Session rejected(lifetime);
+  EXPECT_FALSE(static_cast<bool>(rejected));
+  EXPECT_FALSE(lifetime.IsActive());
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeCallbackCloseSkipsAnotherLanguageWait)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  hook->waitResult = true;
+  unsigned int callbacks = 0;
+  hook->onPending = [&]
+  {
+    ++callbacks;
+    window.close();
+  };
+  window.doModal();
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onPending = {};
+}
+
+TEST_F(TestWindowGetControl, ModalLifetimeNestedModalCallCannotStealOwner)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  hook->waitResult = true;
+  unsigned int callbacks = 0;
+  hook->onPending = [&]
+  {
+    if (++callbacks == 1)
+      window.doModal();
+    window.close();
+  };
+  window.doModal();
+  EXPECT_EQ(callbacks, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onPending = {};
+}
+
+TEST_F(TestWindowGetControl, ModalEventWindowUsesSupportedHookWithoutPolling)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  unsigned int handled = 0;
+  hook->onModal = [&](CEvent&, CEvent&, const std::function<bool()>& active) {
+    ++handled;
+    EXPECT_TRUE(active());
+    window.close();
+    EXPECT_FALSE(active());
+    return true;
+  };
+  window.doModal();
+  EXPECT_EQ(handled, 1u);
+  EXPECT_EQ(window.closes, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onModal = {};
+}
+
+TEST_F(TestWindowGetControl, ModalEventWindowClosesOnTerminalNotification)
+{
+  XBMCAddon::AddonClass::Ref<DisposalProbeHook> hook(new DisposalProbeHook);
+  XBMCAddon::SetLanguageHookGuard language(hook.get());
+  ModalLoopProbe window;
+  hook->onModal = [](CEvent&, CEvent&, const std::function<bool()>& active) {
+    EXPECT_TRUE(active());
+    return true;
+  };
+  window.doModal();
+  EXPECT_EQ(window.closes, 1u);
+  EXPECT_EQ(hook->waits, 0u);
+  hook->onModal = {};
 }

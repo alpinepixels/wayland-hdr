@@ -331,6 +331,20 @@ void CGUIDialogFileBrowser::ClearFileItems()
   m_vecItems->Clear(); // will clean up everything
 }
 
+std::unique_ptr<CFileItemList> CGUIDialogFileBrowser::GetDirectoryItems(const std::string& path,
+                                                                        bool& cancelled)
+{
+  cancelled = false;
+  CGetDirectoryItems runnable(m_rootDir, CURL(path), m_useFileDirectories, false);
+  if (!CGUIDialogBusy::Wait(&runnable, 100, true,
+                            CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS))
+  {
+    cancelled = runnable.WasCancelled();
+    return {};
+  }
+  return runnable.TakeResult();
+}
+
 void CGUIDialogFileBrowser::OnSort()
 {
   if (!m_singleList)
@@ -339,6 +353,14 @@ void CGUIDialogFileBrowser::OnSort()
 
 void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
 {
+  CGUIWindow::ScopedDispatch dispatch(*this);
+  const uint64_t requestGeneration = ++m_directoryRequestGeneration;
+  auto registeredWindow = CServiceBroker::GetGUI()->GetWindowManager().GetWindowShared(GetID());
+  const auto isCurrent = [&]
+  {
+    return requestGeneration == m_directoryRequestGeneration &&
+           CServiceBroker::GetGUI()->GetWindowManager().IsWindowRegistered(registeredWindow);
+  };
   const CURL pathToUrl(strDirectory);
 
   if (m_browsingForImages && m_thumbLoader.IsLoading())
@@ -361,16 +383,15 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
 
   if (!m_singleList)
   {
-    CFileItemList items;
     std::string strParentPath;
 
-    CGetDirectoryItems runnable(m_rootDir, pathToUrl, items, m_useFileDirectories, false);
-    if (!CGUIDialogBusy::Wait(&runnable, 100, true))
-    {
-      // cancelled
+    bool cancelled = false;
+    auto result = GetDirectoryItems(strDirectory, cancelled);
+    if (!isCurrent())
       return;
-    }
-    else if (!runnable.GetResult())
+    if (cancelled)
+      return;
+    if (!result)
     {
       CLog::Log(LOGERROR, "CGUIDialogFileBrowser::GetDirectory({}) failed",
                 pathToUrl.GetRedacted());
@@ -383,6 +404,10 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
       return;
     }
 
+    if (!isCurrent())
+      return;
+
+    CFileItemList& items = *result;
     // check if current directory is a root share
     if (!m_rootDir.IsSource(strDirectory))
     {
@@ -459,6 +484,8 @@ void CGUIDialogFileBrowser::Update(const std::string &strDirectory)
   }
 
   m_viewControl.SetItems(*m_vecItems);
+  if (!isCurrent())
+    return;
   m_viewControl.SetCurrentView((m_browsingForImages && CAutoSwitch::ByFileCount(*m_vecItems)) ? CONTROL_THUMBS : CONTROL_LIST);
 
   std::string strPath2 = m_Directory->GetPath();
@@ -624,6 +651,12 @@ void CGUIDialogFileBrowser::OnWindowUnload()
 {
   CGUIDialog::OnWindowUnload();
   m_viewControl.Reset();
+}
+
+void CGUIDialogFileBrowser::OnDeinitWindow(int nextWindowID)
+{
+  ++m_directoryRequestGeneration;
+  CGUIDialog::OnDeinitWindow(nextWindowID);
 }
 
 namespace
@@ -925,6 +958,7 @@ bool CGUIDialogFileBrowser::ShowAndGetSource(
 
 void CGUIDialogFileBrowser::SetSources(const std::vector<CMediaSource>& shares)
 {
+  ++m_directoryRequestGeneration;
   m_shares = shares;
   if (m_shares.empty() && m_addSourceType.empty())
     CServiceBroker::GetMediaManager().GetLocalDrives(m_shares);

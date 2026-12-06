@@ -12,6 +12,8 @@
 #include "utils/TimeUtils.h"
 #include "utils/XMLUtils.h"
 
+#include <typeinfo>
+
 CStaticListProvider::CStaticListProvider(const TiXmlElement* element, int parentID)
   : IListProvider(parentID)
 {
@@ -100,6 +102,13 @@ bool CStaticListProvider::Update(bool forceRefresh)
 
   changed |= visibilityChanged;
   return changed; //! @todo Also returned changed if properties are changed (if so, need to update scroll to letter).
+}
+
+std::optional<bool> CStaticListProvider::TryIsUpdating() const
+{
+  if (typeid(*this) != typeid(CStaticListProvider))
+    return std::nullopt;
+  return false;
 }
 
 void CStaticListProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items)

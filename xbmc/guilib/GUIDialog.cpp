@@ -21,6 +21,8 @@
 #include "utils/log.h"
 #include "windowing/WinSystem.h"
 
+#include <mutex>
+
 CGUIDialog::CGUIDialog(int id, const std::string &xmlFile, DialogModalityType modalityType /* = DialogModalityType::MODAL */)
     : CGUIWindow(id, xmlFile)
 {
@@ -35,6 +37,19 @@ CGUIDialog::CGUIDialog(int id, const std::string &xmlFile, DialogModalityType mo
 }
 
 CGUIDialog::~CGUIDialog(void) = default;
+
+void CGUIDialog::SetDialogModality(DialogModalityType type)
+{
+  std::unique_lock<CCriticalSection> lock;
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+    lock = std::unique_lock<CCriticalSection>(winSystem->GetGfxContext());
+  if (m_modalityType == type)
+    return;
+  m_modalityType = type;
+  PublishRegisteredDialogCondition();
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
 
 bool CGUIDialog::Load(TiXmlElement* pRootElement)
 {
@@ -115,13 +130,13 @@ bool CGUIDialog::NeedsDialogProcessing() const
 {
   // A closed dialog still owes one pass to invalidate its previous render
   // region. Visibility conditions and auto-close timers also require polling.
-  return m_active || IsDialogRunning() || m_wasRunning || m_closing || m_autoClosing ||
+  return m_active || IsDialogRunning() || m_wasRunning || IsWindowClosing() || m_autoClosing ||
          static_cast<bool>(m_visibleCondition);
 }
 
 bool CGUIDialog::HasDormantVisibilityOnlyState() const
 {
-  return !m_active && !IsDialogRunning() && !m_wasRunning && !m_closing && !m_autoClosing &&
+  return !m_active && !IsDialogRunning() && !m_wasRunning && !IsWindowClosing() && !m_autoClosing &&
          static_cast<bool>(m_visibleCondition);
 }
 
@@ -129,7 +144,7 @@ bool CGUIDialog::HasSettledVisibilityProcessingState() const
 {
   // The ordinary control traversal observes its own dependencies. Only a
   // stable active base dialog without a separate timer qualifies here.
-  return m_active && m_wasRunning && !m_closing && !m_autoClosing && HasProcessed();
+  return m_active && m_wasRunning && !IsWindowClosing() && !m_autoClosing && HasProcessed();
 }
 
 void CGUIDialog::DoProcess(unsigned int currentTime, CDirtyRegionList &dirtyregions)
@@ -169,7 +184,7 @@ void CGUIDialog::UpdateVisibility()
     }
     else
     {
-      if (m_showStartTime + m_showDuration < CTimeUtils::GetFrameTime() && !m_closing)
+      if (m_showStartTime + m_showDuration < CTimeUtils::GetFrameTime() && !IsWindowClosing())
       {
         m_bAutoClosed = true;
         Close();
@@ -181,7 +196,7 @@ void CGUIDialog::UpdateVisibility()
 void CGUIDialog::Open_Internal(bool bProcessRenderLoop, const std::string &param /* = "" */)
 {
   if (!CServiceBroker::GetGUI()->GetWindowManager().Initialized() ||
-      (m_active && !m_closing && !IsAnimating(ANIM_TYPE_WINDOW_CLOSE)))
+      (m_active && !IsWindowClosing() && !IsAnimating(ANIM_TYPE_WINDOW_CLOSE)))
     return;
 
   // set running before it's added to the window manager, else the auto-show code

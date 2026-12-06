@@ -34,6 +34,7 @@
 #include "resources/ResourcesComponent.h"
 #include "utils/FileUtils.h"
 #include "utils/StringUtils.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/URIUtils.h"
 #include "utils/XBMCTinyXML2.h"
 #include "utils/XMLUtils.h"
@@ -629,7 +630,27 @@ bool CAddonMgr::GetAddon(const std::string& str,
                          AddonType type,
                          OnlyEnabled onlyEnabled) const
 {
+  using namespace KODI::UTILS;
+  const bool trace = CAUSAL::ApplicationLatencyEnabled();
+  const auto requestNs = trace ? FlightRecorderMonotonicNowNs() : 0;
+  const auto cpuStart = trace ? CAUSAL::CpuNs() : 0;
   std::unique_lock lock(m_critSection);
+  const auto acquiredNs = trace ? FlightRecorderMonotonicNowNs() : 0;
+
+  const auto finish = [&](bool result) {
+    const auto cpuEnd = trace ? CAUSAL::CpuNs() : 0;
+    const auto endNs = trace ? FlightRecorderMonotonicNowNs() : 0;
+    lock.unlock();
+    if (trace && endNs >= requestNs &&
+        (acquiredNs - requestNs >= 5000000 || endNs - acquiredNs >= 5000000))
+    {
+      const auto identity = NextFlightDiagnosticIdentity();
+      CAUSAL::Record(CAUSAL::ADDON_MANAGER, FlightEvent::STATE, result ? 1 : 0,
+                     {identity, 1, requestNs, acquiredNs, endNs, cpuStart, cpuEnd,
+                      acquiredNs - requestNs, endNs - acquiredNs, 0, 0, 0});
+    }
+    return result;
+  };
 
   AddonInfoPtr addonInfo = GetAddonInfo(str, type);
   if (addonInfo)
@@ -638,17 +659,17 @@ bool CAddonMgr::GetAddon(const std::string& str,
     if (addon)
     {
       if (onlyEnabled == OnlyEnabled::CHOICE_YES && IsAddonDisabled(addonInfo->ID()))
-        return false;
+        return finish(false);
 
       // if the addon has a running instance, grab that
       AddonPtr runningAddon = addon->GetRunningInstance();
       if (runningAddon)
         addon = runningAddon;
     }
-    return nullptr != addon.get();
+    return finish(nullptr != addon.get());
   }
 
-  return false;
+  return finish(false);
 }
 
 bool CAddonMgr::GetAddon(const std::string& str, AddonPtr& addon, OnlyEnabled onlyEnabled) const
@@ -982,8 +1003,21 @@ bool CAddonMgr::CanAddonBeEnabled(const std::string& id) const
 
 bool CAddonMgr::IsAddonInstalled(const std::string& ID) const
 {
-  AddonPtr tmp;
-  return GetAddon(ID, tmp, AddonType::UNKNOWN, OnlyEnabled::CHOICE_NO);
+  std::unique_lock lock(m_critSection);
+  const auto it = m_installedAddons.find(ID);
+  // Installed registry entries are created from validated addon.xml metadata. For UNKNOWN,
+  // CAddonBuilder::Generate only rejects a missing entry or an empty ID, and otherwise creates
+  // the base CAddon. This preserves IsAddonInstalled's existence semantics without constructing
+  // an addon or selecting a running instance.
+  return it != m_installedAddons.end() && it->second && !it->second->ID().empty();
+}
+
+bool CAddonMgr::IsAddonEnabled(const std::string& ID) const
+{
+  std::unique_lock lock(m_critSection);
+  const auto it = m_installedAddons.find(ID);
+  return it != m_installedAddons.end() && it->second && !it->second->ID().empty() &&
+         !m_disabled.contains(ID);
 }
 
 bool CAddonMgr::IsAddonInstalled(const std::string& ID, const std::string& origin) const

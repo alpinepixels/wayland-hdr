@@ -8,10 +8,13 @@
 
 #include "interfaces/legacy/CallbackHandler.h"
 #include "interfaces/legacy/AddonCallback.h"
+#include "interfaces/legacy/ModuleXbmc.h"
+#include "interfaces/legacy/Monitor.h"
 #include "interfaces/python/LanguageHook.h"
 
 #include <atomic>
 #include <barrier>
+#include <chrono>
 #include <thread>
 
 #include <cstdio>
@@ -28,6 +31,120 @@ namespace
 using XBMCAddon::AddonClass;
 using XBMCAddon::Callback;
 using XBMCAddon::RetardedAsyncCallbackHandler;
+
+// Exercise the native waiting methods without a Python runtime or global
+// callback registrations. Each delayed boundary corresponds to the language
+// hook's release/reacquire pair in Python.
+class WaitProbeHook final : public XBMCAddon::LanguageHook
+{
+public:
+  void DelayedCallOpen() override
+  {
+    EXPECT_EQ(depth, 0);
+    ++depth;
+    ++opens;
+  }
+
+  void DelayedCallClose() override
+  {
+    EXPECT_EQ(depth, 1);
+    --depth;
+    ++closes;
+  }
+
+  void MakePendingCalls() override
+  {
+    EXPECT_EQ(depth, 0);
+    ++callbacks;
+    if (abortOnCallback)
+      abortOnCallback->AbortNotify();
+  }
+
+  void RegisterPlayerCallback(IPlayerCallback*) override {}
+  void UnregisterPlayerCallback(IPlayerCallback*) override {}
+  void RegisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  void UnregisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  bool WaitForEvent(CEvent&, unsigned int) override { return false; }
+
+  void ResetCounts() { opens = closes = callbacks = 0; }
+
+  unsigned int opens{0};
+  unsigned int closes{0};
+  unsigned int callbacks{0};
+  int depth{0};
+  XBMCAddon::xbmc::Monitor* abortOnCallback{nullptr};
+};
+
+TEST(TestPythonWait, SleepDoesNotSpinAtDeadline)
+{
+  using namespace std::chrono_literals;
+  AddonClass::Ref<WaitProbeHook> hook(new WaitProbeHook);
+  XBMCAddon::SetLanguageHookGuard guard(hook.get());
+  XBMCAddon::xbmc::sleep(0);
+  EXPECT_EQ(hook->opens, 0u);
+  for (int i = 0; i < 12; ++i)
+  {
+    hook->ResetCounts();
+    const auto start = std::chrono::steady_clock::now();
+    XBMCAddon::xbmc::sleep(5);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 5ms);
+    EXPECT_LE(hook->opens, 2u);
+    EXPECT_EQ(hook->opens, hook->closes);
+    EXPECT_EQ(hook->closes, hook->callbacks);
+  }
+}
+
+TEST(TestPythonWait, MonitorDoesNotSpinAtDeadline)
+{
+  using namespace std::chrono_literals;
+  AddonClass::Ref<WaitProbeHook> hook(new WaitProbeHook);
+  XBMCAddon::SetLanguageHookGuard guard(hook.get());
+  AddonClass::Ref<XBMCAddon::xbmc::Monitor> monitor(new XBMCAddon::xbmc::Monitor);
+  for (int i = 0; i < 12; ++i)
+  {
+    hook->ResetCounts();
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_FALSE(monitor->waitForAbort(0.005));
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 5ms);
+    EXPECT_LE(hook->opens, 2u);
+    EXPECT_EQ(hook->opens, hook->closes);
+    EXPECT_EQ(hook->closes, hook->callbacks);
+  }
+}
+
+TEST(TestPythonWait, MonitorServicesCallbacksBeforeDeadline)
+{
+  AddonClass::Ref<WaitProbeHook> hook(new WaitProbeHook);
+  XBMCAddon::SetLanguageHookGuard guard(hook.get());
+  AddonClass::Ref<XBMCAddon::xbmc::Monitor> monitor(new XBMCAddon::xbmc::Monitor);
+  hook->abortOnCallback = monitor.get();
+  EXPECT_TRUE(monitor->waitForAbort(2.0));
+  hook->abortOnCallback = nullptr;
+  EXPECT_EQ(hook->callbacks, 1u);
+  EXPECT_EQ(hook->opens, 2u);
+  EXPECT_EQ(hook->opens, hook->closes);
+  EXPECT_TRUE(monitor->abortRequested());
+  // An already signaled abort must also satisfy an infinite wait.
+  EXPECT_TRUE(monitor->waitForAbort(-1));
+  EXPECT_EQ(hook->callbacks, 1u);
+}
+
+TEST(TestPythonWait, MonitorAbortWakesBlockedWait)
+{
+  using namespace std::chrono_literals;
+  AddonClass::Ref<WaitProbeHook> hook(new WaitProbeHook);
+  XBMCAddon::SetLanguageHookGuard guard(hook.get());
+  AddonClass::Ref<XBMCAddon::xbmc::Monitor> monitor(new XBMCAddon::xbmc::Monitor);
+  std::thread notifier([&monitor] {
+    std::this_thread::sleep_for(5ms);
+    monitor->AbortNotify();
+  });
+  const bool aborted = monitor->waitForAbort(2.0);
+  notifier.join();
+  EXPECT_TRUE(aborted);
+  EXPECT_TRUE(monitor->abortRequested());
+  EXPECT_EQ(hook->opens, hook->closes);
+}
 
 struct RetirementCounts
 {

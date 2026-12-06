@@ -9,6 +9,8 @@
 #include "InfoTagVideo.h"
 
 #include "AddonUtils.h"
+#include "FileItem.h"
+#include "ListItem.h"
 #include "ServiceBroker.h"
 #include "interfaces/legacy/Exception.h"
 #include "settings/AdvancedSettings.h"
@@ -17,6 +19,7 @@
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
+#include <optional>
 #include <utility>
 
 namespace XBMCAddon
@@ -113,6 +116,44 @@ namespace XBMCAddon
       return streamDetail;
     }
 
+    class InfoTagVideo::Access
+    {
+    public:
+      Access(const InfoTagVideo& owner,
+             bool local,
+             bool legacyLock,
+             std::source_location publisher = std::source_location::current())
+      {
+        if (owner.m_preparation)
+          m_privateLock = owner.m_preparation->Acquire(local);
+        if (!m_privateLock.owns_lock() && (owner.m_item || legacyLock))
+          m_guiLock.emplace(owner.languageHook, owner.offscreen,
+                            XBMCAddonUtils::GuiLockAccess::MAY_MUTATE, publisher);
+
+        // Resolve within the admitted boundary. CFileItem assignment can delete
+        // or replace its video tag even while the CFileItem itself survives.
+        m_tag = owner.m_item ? owner.m_item->GetVideoInfoTag() : owner.infoTag;
+      }
+
+      CVideoInfoTag* Get() const { return m_tag; }
+
+    private:
+      std::unique_lock<std::mutex> m_privateLock;
+      std::optional<XBMCAddonUtils::GuiLock> m_guiLock;
+      CVideoInfoTag* m_tag{nullptr};
+    };
+
+    InfoTagVideo::InfoTagVideo(std::shared_ptr<CFileItem> item,
+                               std::shared_ptr<ListItemPreparation> preparation,
+                               bool offscreen)
+      : infoTag(nullptr),
+        offscreen(offscreen),
+        owned(false),
+        m_item(std::move(item)),
+        m_preparation(std::move(preparation))
+    {
+    }
+
     InfoTagVideo::InfoTagVideo(bool offscreen /* = false */)
       : infoTag(new CVideoInfoTag), offscreen(offscreen), owned(true)
     {
@@ -136,74 +177,87 @@ namespace XBMCAddon
 
     int InfoTagVideo::getDbId()
     {
-      return infoTag->m_iDbId;
+      Access lock(*this, true, false);
+      return lock.Get()->m_iDbId;
     }
 
     String InfoTagVideo::getDirector()
     {
-      return StringUtils::Join(infoTag->m_director, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator);
+      Access lock(*this, false, false);
+      return StringUtils::Join(lock.Get()->m_director, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator);
     }
 
     std::vector<String> InfoTagVideo::getDirectors()
     {
-      return infoTag->m_director;
+      Access lock(*this, true, false);
+      return lock.Get()->m_director;
     }
 
     String InfoTagVideo::getWritingCredits()
     {
-      return StringUtils::Join(infoTag->m_writingCredits, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator);
+      Access lock(*this, false, false);
+      return StringUtils::Join(lock.Get()->m_writingCredits, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator);
     }
 
     std::vector<String> InfoTagVideo::getWriters()
     {
-      return infoTag->m_writingCredits;
+      Access lock(*this, true, false);
+      return lock.Get()->m_writingCredits;
     }
 
     String InfoTagVideo::getGenre()
     {
-      return StringUtils::Join(infoTag->m_genre, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator);
+      Access lock(*this, false, false);
+      return StringUtils::Join(lock.Get()->m_genre, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoItemSeparator);
     }
 
     std::vector<String> InfoTagVideo::getGenres()
     {
-      return infoTag->m_genre;
+      Access lock(*this, true, false);
+      return lock.Get()->m_genre;
     }
 
     String InfoTagVideo::getTagLine()
     {
-      return infoTag->m_strTagLine;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strTagLine;
     }
 
     String InfoTagVideo::getPlotOutline()
     {
-      return infoTag->m_strPlotOutline;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strPlotOutline;
     }
 
     String InfoTagVideo::getPlot()
     {
-      return infoTag->m_strPlot;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strPlot;
     }
 
     String InfoTagVideo::getPictureURL()
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      infoTag->m_strPictureURL.Parse();
-      return infoTag->m_strPictureURL.GetFirstThumbUrl();
+      Access lock(*this, false, true);
+      lock.Get()->m_strPictureURL.Parse();
+      return lock.Get()->m_strPictureURL.GetFirstThumbUrl();
     }
 
     String InfoTagVideo::getTVShowTitle()
     {
-      return infoTag->m_strShowTitle;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strShowTitle;
     }
 
     String InfoTagVideo::getTitle()
     {
-      return infoTag->m_strTitle;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strTitle;
     }
 
     String InfoTagVideo::getMediaType()
     {
-      return infoTag->m_type;
+      Access lock(*this, true, false);
+      return lock.Get()->m_type;
     }
 
     String InfoTagVideo::getVotes()
@@ -218,20 +272,23 @@ namespace XBMCAddon
 
     int InfoTagVideo::getVotesAsInt(const String& type /* = "" */)
     {
-      return infoTag->GetRating(type).votes;
+      Access lock(*this, true, false);
+      return lock.Get()->GetRating(type).votes;
     }
 
     String InfoTagVideo::getCast()
     {
-      return infoTag->GetCast("\n", true);
+      Access lock(*this, false, false);
+      return lock.Get()->GetCast("\n", true);
     }
 
     std::vector<Actor*> InfoTagVideo::getActors()
     {
+      Access lock(*this, false, false);
       std::vector<Actor*> actors;
-      actors.reserve(infoTag->m_cast.size());
+      actors.reserve(lock.Get()->m_cast.size());
 
-      for (const auto& cast : infoTag->m_cast)
+      for (const auto& cast : lock.Get()->m_cast)
         actors.push_back(new Actor(cast.strName, cast.strRole, cast.order, cast.thumbUrl.GetFirstUrlByType().m_url));
 
       return actors;
@@ -239,52 +296,62 @@ namespace XBMCAddon
 
     String InfoTagVideo::getFile()
     {
-      return infoTag->m_strFile;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strFile;
     }
 
     String InfoTagVideo::getPath()
     {
-      return infoTag->m_strPath;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strPath;
     }
 
     String InfoTagVideo::getFilenameAndPath()
     {
-      return infoTag->m_strFileNameAndPath;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strFileNameAndPath;
     }
 
     String InfoTagVideo::getIMDBNumber()
     {
-      return infoTag->GetUniqueID();
+      Access lock(*this, true, false);
+      return lock.Get()->GetUniqueID();
     }
 
     int InfoTagVideo::getSeason()
     {
-      return infoTag->m_iSeason;
+      Access lock(*this, true, false);
+      return lock.Get()->m_iSeason;
     }
 
     int InfoTagVideo::getEpisode()
     {
-      return infoTag->m_iEpisode;
+      Access lock(*this, true, false);
+      return lock.Get()->m_iEpisode;
     }
 
     int InfoTagVideo::getYear()
     {
-      return infoTag->GetYear();
+      Access lock(*this, true, false);
+      return lock.Get()->GetYear();
     }
 
     double InfoTagVideo::getRating(const String& type /* = "" */)
     {
-      return static_cast<double>(infoTag->GetRating(type).rating);
+      Access lock(*this, true, false);
+      return static_cast<double>(lock.Get()->GetRating(type).rating);
     }
 
     int InfoTagVideo::getUserRating()
     {
-      return infoTag->m_iUserRating;
+      Access lock(*this, true, false);
+      return lock.Get()->m_iUserRating;
     }
 
     int InfoTagVideo::getPlayCount()
     {
-      return infoTag->GetPlayCount();
+      Access lock(*this, true, false);
+      return lock.Get()->GetPlayCount();
     }
 
     String InfoTagVideo::getLastPlayed()
@@ -292,22 +359,26 @@ namespace XBMCAddon
       CLog::Log(LOGWARNING, "InfoTagVideo.getLastPlayed() is deprecated and might be removed in "
                             "future Kodi versions. Please use InfoTagVideo.getLastPlayedAsW3C().");
 
-      return infoTag->m_lastPlayed.GetAsLocalizedDateTime();
+      Access lock(*this, false, false);
+      return lock.Get()->m_lastPlayed.GetAsLocalizedDateTime();
     }
 
     String InfoTagVideo::getLastPlayedAsW3C()
     {
-      return infoTag->m_lastPlayed.GetAsW3CDateTime();
+      Access lock(*this, false, false);
+      return lock.Get()->m_lastPlayed.GetAsW3CDateTime();
     }
 
     String InfoTagVideo::getOriginalTitle()
     {
-      return infoTag->m_strOriginalTitle;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strOriginalTitle;
     }
 
     String InfoTagVideo::getOriginalLanguage()
     {
-      return infoTag->GetOriginalLanguage();
+      Access lock(*this, true, false);
+      return lock.Get()->GetOriginalLanguage();
     }
 
     String InfoTagVideo::getPremiered()
@@ -315,12 +386,14 @@ namespace XBMCAddon
       CLog::Log(LOGWARNING, "InfoTagVideo.getPremiered() is deprecated and might be removed in "
                             "future Kodi versions. Please use InfoTagVideo.getPremieredAsW3C().");
 
-      return infoTag->GetPremiered().GetAsLocalizedDate();
+      Access lock(*this, false, false);
+      return lock.Get()->GetPremiered().GetAsLocalizedDate();
     }
 
     String InfoTagVideo::getPremieredAsW3C()
     {
-      return infoTag->GetPremiered().GetAsW3CDate();
+      Access lock(*this, true, false);
+      return lock.Get()->GetPremiered().GetAsW3CDate();
     }
 
     String InfoTagVideo::getFirstAired()
@@ -328,127 +401,137 @@ namespace XBMCAddon
       CLog::Log(LOGWARNING, "InfoTagVideo.getFirstAired() is deprecated and might be removed in "
                             "future Kodi versions. Please use InfoTagVideo.getFirstAiredAsW3C().");
 
-      return infoTag->m_firstAired.GetAsLocalizedDate();
+      Access lock(*this, false, false);
+      return lock.Get()->m_firstAired.GetAsLocalizedDate();
     }
 
     String InfoTagVideo::getFirstAiredAsW3C()
     {
-      return infoTag->m_firstAired.GetAsW3CDate();
+      Access lock(*this, true, false);
+      return lock.Get()->m_firstAired.GetAsW3CDate();
     }
 
     String InfoTagVideo::getTrailer()
     {
-      return infoTag->m_strTrailer;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strTrailer;
     }
 
     std::vector<std::string> InfoTagVideo::getArtist()
     {
-      return infoTag->m_artist;
+      Access lock(*this, true, false);
+      return lock.Get()->m_artist;
     }
 
     String InfoTagVideo::getAlbum()
     {
-      return infoTag->m_strAlbum;
+      Access lock(*this, true, false);
+      return lock.Get()->m_strAlbum;
     }
 
     int InfoTagVideo::getTrack()
     {
-      return infoTag->m_iTrack;
+      Access lock(*this, true, false);
+      return lock.Get()->m_iTrack;
     }
 
     unsigned int InfoTagVideo::getDuration()
     {
-      return infoTag->GetDuration();
+      Access lock(*this, true, false);
+      return lock.Get()->GetDuration();
     }
 
     double InfoTagVideo::getResumeTime()
     {
-      return infoTag->GetResumePoint().timeInSeconds;
+      Access lock(*this, true, false);
+      return lock.Get()->GetResumePoint().timeInSeconds;
     }
 
     double InfoTagVideo::getResumeTimeTotal()
     {
-      return infoTag->GetResumePoint().totalTimeInSeconds;
+      Access lock(*this, true, false);
+      return lock.Get()->GetResumePoint().totalTimeInSeconds;
     }
 
     String InfoTagVideo::getUniqueID(const char* key)
     {
-      return infoTag->GetUniqueID(key);
+      Access lock(*this, true, false);
+      return lock.Get()->GetUniqueID(key);
     }
 
     void InfoTagVideo::setUniqueID(const String& uniqueID,
                                    const String& type /* = "" */,
                                    bool isDefault /* = false */)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setUniqueIDRaw(infoTag, uniqueID, type, isDefault);
+      Access lock(*this, true, true);
+      setUniqueIDRaw(lock.Get(), uniqueID, type, isDefault);
     }
 
     void InfoTagVideo::setUniqueIDs(const std::map<String, String, std::less<>>& uniqueIDs,
                                     const String& defaultUniqueID /* = "" */)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setUniqueIDsRaw(infoTag, uniqueIDs, defaultUniqueID);
+      Access lock(*this, true, true);
+      setUniqueIDsRaw(lock.Get(), uniqueIDs, defaultUniqueID);
     }
 
     void InfoTagVideo::setDbId(int dbId)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setDbIdRaw(infoTag, dbId);
+      Access lock(*this, true, true);
+      setDbIdRaw(lock.Get(), dbId);
     }
 
     void InfoTagVideo::setYear(int year)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setYearRaw(infoTag, year);
+      Access lock(*this, true, true);
+      setYearRaw(lock.Get(), year);
     }
 
     void InfoTagVideo::setEpisode(int episode)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setEpisodeRaw(infoTag, episode);
+      Access lock(*this, true, true);
+      setEpisodeRaw(lock.Get(), episode);
     }
 
     void InfoTagVideo::setSeason(int season)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setSeasonRaw(infoTag, season);
+      Access lock(*this, true, true);
+      setSeasonRaw(lock.Get(), season);
     }
 
     void InfoTagVideo::setSortEpisode(int sortEpisode)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setSortEpisodeRaw(infoTag, sortEpisode);
+      Access lock(*this, true, true);
+      setSortEpisodeRaw(lock.Get(), sortEpisode);
     }
 
     void InfoTagVideo::setSortSeason(int sortSeason)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setSortSeasonRaw(infoTag, sortSeason);
+      Access lock(*this, true, true);
+      setSortSeasonRaw(lock.Get(), sortSeason);
     }
 
     void InfoTagVideo::setEpisodeGuide(const String& episodeGuide)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setEpisodeGuideRaw(infoTag, episodeGuide);
+      Access lock(*this, true, true);
+      setEpisodeGuideRaw(lock.Get(), episodeGuide);
     }
 
     void InfoTagVideo::setTop250(int top250)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTop250Raw(infoTag, top250);
+      Access lock(*this, true, true);
+      setTop250Raw(lock.Get(), top250);
     }
 
     void InfoTagVideo::setSetId(int setId)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setSetIdRaw(infoTag, setId);
+      Access lock(*this, true, true);
+      setSetIdRaw(lock.Get(), setId);
     }
 
     void InfoTagVideo::setTrackNumber(int trackNumber)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTrackNumberRaw(infoTag, trackNumber);
+      Access lock(*this, true, true);
+      setTrackNumberRaw(lock.Get(), trackNumber);
     }
 
     void InfoTagVideo::setRating(float rating,
@@ -456,229 +539,231 @@ namespace XBMCAddon
                                  const String& type /* = "" */,
                                  bool isDefault /* = false */)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setRatingRaw(infoTag, rating, votes, type, isDefault);
+      Access lock(*this, true, true);
+      setRatingRaw(lock.Get(), rating, votes, type, isDefault);
     }
 
     void InfoTagVideo::setRatings(const std::map<String, Tuple<float, int>>& ratings,
                                   const String& defaultRating /* = "" */)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setRatingsRaw(infoTag, ratings, defaultRating);
+      Access lock(*this, true, true);
+      setRatingsRaw(lock.Get(), ratings, defaultRating);
     }
 
     void InfoTagVideo::setUserRating(int userRating)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setUserRatingRaw(infoTag, userRating);
+      Access lock(*this, true, true);
+      setUserRatingRaw(lock.Get(), userRating);
     }
 
     void InfoTagVideo::setPlaycount(int playcount)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setPlaycountRaw(infoTag, playcount);
+      Access lock(*this, true, true);
+      setPlaycountRaw(lock.Get(), playcount);
     }
 
     void InfoTagVideo::setMpaa(const String& mpaa)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setMpaaRaw(infoTag, mpaa);
+      Access lock(*this, true, true);
+      setMpaaRaw(lock.Get(), mpaa);
     }
 
     void InfoTagVideo::setPlot(const String& plot)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setPlotRaw(infoTag, plot);
+      Access lock(*this, true, true);
+      setPlotRaw(lock.Get(), plot);
     }
 
     void InfoTagVideo::setPlotOutline(const String& plotOutline)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setPlotOutlineRaw(infoTag, plotOutline);
+      Access lock(*this, true, true);
+      setPlotOutlineRaw(lock.Get(), plotOutline);
     }
 
     void InfoTagVideo::setTitle(const String& title)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTitleRaw(infoTag, title);
+      Access lock(*this, true, true);
+      setTitleRaw(lock.Get(), title);
     }
 
     void InfoTagVideo::setOriginalTitle(const String& originalTitle)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setOriginalTitleRaw(infoTag, originalTitle);
+      Access lock(*this, true, true);
+      setOriginalTitleRaw(lock.Get(), originalTitle);
     }
 
     bool InfoTagVideo::setOriginalLanguage(const String& language)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      return setOriginalLanguageRaw(infoTag, language);
+      Access lock(*this, false, true);
+      return setOriginalLanguageRaw(lock.Get(), language);
     }
 
     void InfoTagVideo::setSortTitle(const String& sortTitle)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setSortTitleRaw(infoTag, sortTitle);
+      Access lock(*this, true, true);
+      setSortTitleRaw(lock.Get(), sortTitle);
     }
 
     void InfoTagVideo::setTagLine(const String& tagLine)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTagLineRaw(infoTag, tagLine);
+      Access lock(*this, true, true);
+      setTagLineRaw(lock.Get(), tagLine);
     }
 
     void InfoTagVideo::setTvShowTitle(const String& tvshowTitle)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTvShowTitleRaw(infoTag, tvshowTitle);
+      Access lock(*this, true, true);
+      setTvShowTitleRaw(lock.Get(), tvshowTitle);
     }
 
     void InfoTagVideo::setTvShowStatus(const String& tvshowStatus)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTvShowStatusRaw(infoTag, tvshowStatus);
+      Access lock(*this, true, true);
+      setTvShowStatusRaw(lock.Get(), tvshowStatus);
     }
 
     void InfoTagVideo::setGenres(std::vector<String> genre)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setGenresRaw(infoTag, std::move(genre));
+      Access lock(*this, true, true);
+      setGenresRaw(lock.Get(), std::move(genre));
     }
 
     void InfoTagVideo::setCountries(std::vector<String> countries)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setCountriesRaw(infoTag, std::move(countries));
+      Access lock(*this, true, true);
+      setCountriesRaw(lock.Get(), std::move(countries));
     }
 
     void InfoTagVideo::setDirectors(std::vector<String> directors)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setDirectorsRaw(infoTag, std::move(directors));
+      Access lock(*this, true, true);
+      setDirectorsRaw(lock.Get(), std::move(directors));
     }
 
     void InfoTagVideo::setStudios(std::vector<String> studios)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setStudiosRaw(infoTag, std::move(studios));
+      Access lock(*this, true, true);
+      setStudiosRaw(lock.Get(), std::move(studios));
     }
 
     void InfoTagVideo::setWriters(std::vector<String> writers)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setWritersRaw(infoTag, std::move(writers));
+      Access lock(*this, true, true);
+      setWritersRaw(lock.Get(), std::move(writers));
     }
 
     void InfoTagVideo::setDuration(int duration)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setDurationRaw(infoTag, duration);
+      Access lock(*this, true, true);
+      setDurationRaw(lock.Get(), duration);
     }
 
     void InfoTagVideo::setPremiered(const String& premiered)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setPremieredRaw(infoTag, premiered);
+      Access lock(*this, true, true);
+      setPremieredRaw(lock.Get(), premiered);
     }
 
     void InfoTagVideo::setSet(const String& set)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setSetRaw(infoTag, set);
+      Access lock(*this, true, true);
+      setSetRaw(lock.Get(), set);
     }
 
     void InfoTagVideo::setSetOverview(const String& setOverview)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setSetOverviewRaw(infoTag, setOverview);
+      Access lock(*this, true, true);
+      setSetOverviewRaw(lock.Get(), setOverview);
     }
 
     void InfoTagVideo::setTags(std::vector<String> tags)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTagsRaw(infoTag, std::move(tags));
+      Access lock(*this, true, true);
+      setTagsRaw(lock.Get(), std::move(tags));
     }
 
     void InfoTagVideo::setVideoAssetTitle(const String& videoAssetTitle)
     {
-      setVideoAssetTitleRaw(infoTag, videoAssetTitle);
+      Access lock(*this, true, false);
+      setVideoAssetTitleRaw(lock.Get(), videoAssetTitle);
     }
 
     void InfoTagVideo::setProductionCode(const String& productionCode)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setProductionCodeRaw(infoTag, productionCode);
+      Access lock(*this, true, true);
+      setProductionCodeRaw(lock.Get(), productionCode);
     }
 
     void InfoTagVideo::setFirstAired(const String& firstAired)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setFirstAiredRaw(infoTag, firstAired);
+      Access lock(*this, true, true);
+      setFirstAiredRaw(lock.Get(), firstAired);
     }
 
     void InfoTagVideo::setLastPlayed(const String& lastPlayed)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setLastPlayedRaw(infoTag, lastPlayed);
+      Access lock(*this, true, true);
+      setLastPlayedRaw(lock.Get(), lastPlayed);
     }
 
     void InfoTagVideo::setAlbum(const String& album)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setAlbumRaw(infoTag, album);
+      Access lock(*this, true, true);
+      setAlbumRaw(lock.Get(), album);
     }
 
     void InfoTagVideo::setVotes(int votes)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setVotesRaw(infoTag, votes);
+      Access lock(*this, true, true);
+      setVotesRaw(lock.Get(), votes);
     }
 
     void InfoTagVideo::setTrailer(const String& trailer)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setTrailerRaw(infoTag, trailer);
+      Access lock(*this, true, true);
+      setTrailerRaw(lock.Get(), trailer);
     }
 
     void InfoTagVideo::setPath(const String& path)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setPathRaw(infoTag, path);
+      Access lock(*this, true, true);
+      setPathRaw(lock.Get(), path);
     }
 
     void InfoTagVideo::setFilenameAndPath(const String& filenameAndPath)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setFilenameAndPathRaw(infoTag, filenameAndPath);
+      Access lock(*this, true, true);
+      setFilenameAndPathRaw(lock.Get(), filenameAndPath);
     }
 
     void InfoTagVideo::setIMDBNumber(const String& imdbNumber)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setIMDBNumberRaw(infoTag, imdbNumber);
+      Access lock(*this, true, true);
+      setIMDBNumberRaw(lock.Get(), imdbNumber);
     }
 
     void InfoTagVideo::setDateAdded(const String& dateAdded)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setDateAddedRaw(infoTag, dateAdded);
+      Access lock(*this, true, true);
+      setDateAddedRaw(lock.Get(), dateAdded);
     }
 
     void InfoTagVideo::setMediaType(const String& mediaType)
     {
-      setMediaTypeRaw(infoTag, mediaType);
+      Access lock(*this, true, false);
+      setMediaTypeRaw(lock.Get(), mediaType);
     }
 
     void InfoTagVideo::setShowLinks(std::vector<String> showLinks)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setShowLinksRaw(infoTag, std::move(showLinks));
+      Access lock(*this, true, true);
+      setShowLinksRaw(lock.Get(), std::move(showLinks));
     }
 
     void InfoTagVideo::setArtists(std::vector<String> artists)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setArtistsRaw(infoTag, std::move(artists));
+      Access lock(*this, true, true);
+      setArtistsRaw(lock.Get(), std::move(artists));
     }
 
     void InfoTagVideo::setCast(const std::vector<const Actor*>& actors)
@@ -689,29 +774,29 @@ namespace XBMCAddon
         cast.push_back(actor->ToActorInfo());
 
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-        setCastRaw(infoTag, std::move(cast));
+        Access lock(*this, true, true);
+        setCastRaw(lock.Get(), std::move(cast));
       }
     }
 
     void InfoTagVideo::setResumePoint(double time, double totalTime /* = 0.0 */)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setResumePointRaw(infoTag, time, totalTime);
+      Access lock(*this, true, true);
+      setResumePointRaw(lock.Get(), time, totalTime);
     }
 
     void InfoTagVideo::addSeason(int number,
                                  std::string name /* = "" */,
                                  std::string plot /* = "" */)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      addSeasonRaw(infoTag, number, std::move(name), std::move(plot));
+      Access lock(*this, true, true);
+      addSeasonRaw(lock.Get(), number, std::move(name), std::move(plot));
     }
 
     void InfoTagVideo::addSeasons(const std::vector<Tuple<int, std::string, std::string>>& seasons)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      addSeasonsRaw(infoTag, seasons);
+      Access lock(*this, true, true);
+      addSeasonsRaw(lock.Get(), seasons);
     }
 
     void InfoTagVideo::addVideoStream(const VideoStreamDetail* stream)
@@ -721,9 +806,9 @@ namespace XBMCAddon
 
       auto streamDetail = stream->ToStreamDetailVideo();
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-        addStreamRaw(infoTag, streamDetail);
-        finalizeStreamsRaw(infoTag);
+        Access lock(*this, false, true);
+        addStreamRaw(lock.Get(), streamDetail);
+        finalizeStreamsRaw(lock.Get());
       }
     }
 
@@ -734,9 +819,9 @@ namespace XBMCAddon
 
       auto streamDetail = stream->ToStreamDetailAudio();
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-        addStreamRaw(infoTag, streamDetail);
-        finalizeStreamsRaw(infoTag);
+        Access lock(*this, false, true);
+        addStreamRaw(lock.Get(), streamDetail);
+        finalizeStreamsRaw(lock.Get());
       }
     }
 
@@ -747,9 +832,9 @@ namespace XBMCAddon
 
       auto streamDetail = stream->ToStreamDetailSubtitle();
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-        addStreamRaw(infoTag, streamDetail);
-        finalizeStreamsRaw(infoTag);
+        Access lock(*this, false, true);
+        addStreamRaw(lock.Get(), streamDetail);
+        finalizeStreamsRaw(lock.Get());
       }
     }
 
@@ -762,14 +847,14 @@ namespace XBMCAddon
                                            bool isgz,
                                            int season)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      addAvailableArtworkRaw(infoTag, url, art_type, preview, referrer, cache, post, isgz, season);
+      Access lock(*this, false, true);
+      addAvailableArtworkRaw(lock.Get(), url, art_type, preview, referrer, cache, post, isgz, season);
     }
 
     void InfoTagVideo::setAvailableFanart(const std::vector<Properties>& images)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, offscreen);
-      setAvailableFanartRaw(infoTag, images);
+      Access lock(*this, false, true);
+      setAvailableFanartRaw(lock.Get(), images);
     }
 
     void InfoTagVideo::setDbIdRaw(CVideoInfoTag* infoTag, int dbId)

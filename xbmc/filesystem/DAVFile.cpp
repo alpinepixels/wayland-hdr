@@ -34,10 +34,7 @@ bool CDAVFile::Execute(const CURL& url)
 
   assert(!(!m_state->m_easyHandle ^ !m_state->m_multiHandle));
   if( m_state->m_easyHandle == NULL )
-    g_curlInterface.easy_acquire(url2.GetProtocol().c_str(),
-                                url2.GetHostName().c_str(),
-                                &m_state->m_easyHandle,
-                                &m_state->m_multiHandle);
+    m_state->AcquireHandles(url2.GetProtocol().c_str(), url2.GetHostName().c_str());
 
   // setup common curl options
   SetCommonOptions(m_state);

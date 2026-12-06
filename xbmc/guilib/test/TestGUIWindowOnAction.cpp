@@ -20,9 +20,13 @@
 #include "commons/ilog.h"
 #include "dialogs/GUIDialogPlayerProcessInfo.h"
 #include "dialogs/GUIDialogBusyNoCancel.h"
+#include "dialogs/GUIDialogMediaFilter.h"
+#include "dialogs/GUIDialogFileBrowser.h"
 #include "dialogs/GUIDialogSeekBar.h"
 #include "FileItem.h"
 #include "FileItemList.h"
+#include "filesystem/DirectoryCache.h"
+#include "filesystem/VirtualDirectory.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIAudioManager.h"
 #include "guilib/GUIControl.h"
@@ -34,6 +38,7 @@
 #include "guilib/guiinfo/GUIInfoProvider.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
+#include "playlists/SmartPlayList.h"
 #include "pvr/guilib/guiinfo/PVRGUIInfo.h"
 #include "pvr/addons/PVRClient.h"
 #include "peripherals/Peripherals.h"
@@ -42,6 +47,7 @@
 #include "guilib/IDirtyRegionSolver.h"
 #include "guilib/IWindowManagerCallback.h"
 #include "GUIInfoManager.h"
+#include "GUIUserMessages.h"
 #include "guilib/GUIWindow.h"
 #include "guilib/WindowIDs.h"
 #include "games/controllers/ControllerManager.h"
@@ -51,8 +57,13 @@
 #include "interfaces/AnnouncementManager.h"
 #include "jobs/JobManager.h"
 #include "messaging/ApplicationMessenger.h"
+#include "messaging/IMessageTarget.h"
 #include "rendering/RenderSystem.h"
 #include "settings/AdvancedSettings.h"
+#include "settings/MediaSettings.h"
+#include "settings/SettingControl.h"
+#include "settings/lib/Setting.h"
+#include "settings/lib/SettingDefinitions.h"
 #include "settings/dialogs/GUIDialogSettingsBase.h"
 #include "cores/DataCacheCore.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
@@ -62,8 +73,11 @@
 #include "guilib/GUIWindowManager.h"
 #include "resources/ResourcesComponent.h"
 #include "threads/Thread.h"
+#include "threads/Event.h"
 #include "video/windows/GUIWindowFullScreen.h"
+#include "video/windows/GUIWindowVideoNav.h"
 #include "windowing/WinSystem.h"
+#include "windows/GUIWindowFileManager.h"
 #include "utils/Variant.h"
 #include "utils/XBMCTinyXML.h"
 #include "utils/TimeFormat.h"
@@ -73,8 +87,11 @@
 #include "windows/GUIMediaWindow.h"
 #include "windows/GUIWindowPointer.h"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -300,6 +317,127 @@ private:
   bool m_requiresFrameMove{true};
 };
 
+class CTestActionWindow : public CGUIWindow
+{
+public:
+  explicit CTestActionWindow(int id) : CGUIWindow(id, "") {}
+  bool OnAction(const CAction&) override
+  {
+    ++actions;
+    return true;
+  }
+  int actions{0};
+};
+
+class CResourceRetirementWindow : public CGUIWindow
+{
+public:
+  explicit CResourceRetirementWindow(int id) : CGUIWindow(id, "") {}
+
+  bool OnMessage(CGUIMessage&) override
+  {
+    FreeResources(true);
+    resourcesStillAvailableDuringCallback = m_windowLoaded;
+    return true;
+  }
+
+  void SetLoaded() { m_windowLoaded = true; }
+  bool IsLoaded() const { return m_windowLoaded; }
+
+  bool resourcesStillAvailableDuringCallback{false};
+};
+
+class CNotifyTestWindow : public CGUIWindow
+{
+public:
+  explicit CNotifyTestWindow(int id) : CGUIWindow(id, "") {}
+  bool OnMessage(CGUIMessage& message) override
+  {
+    if (message.GetMessage() == GUI_MSG_NOTIFY_ALL)
+    {
+      ++notifyCount;
+      if (onNotify)
+        onNotify();
+    }
+    return false;
+  }
+
+  std::function<void()> onNotify;
+  int notifyCount{0};
+};
+
+class CDispatchMutationWindow : public CGUIWindow
+{
+public:
+  explicit CDispatchMutationWindow(int id) : CGUIWindow(id, "") {}
+  bool OnMessage(CGUIMessage& message) override
+  {
+    if (message.GetMessage() == GUI_MSG_REFRESH_TIMER)
+    {
+      ++calls;
+      if (onRefresh)
+        onRefresh();
+    }
+    return false;
+  }
+
+  std::function<void()> onRefresh;
+  int calls{0};
+};
+
+class CAliasNotifyTestWindow : public CNotifyTestWindow
+{
+public:
+  CAliasNotifyTestWindow(int id, int alias) : CNotifyTestWindow(id) { m_idRange.push_back(alias); }
+};
+
+class CReplaceDestinationOnCloseWindow : public CTestAnimatedWindow
+{
+public:
+  CReplaceDestinationOnCloseWindow(int id, CGUIWindowManager& manager, int targetId)
+    : CTestAnimatedWindow(id), m_manager(manager), m_targetId(targetId)
+  {
+  }
+
+  void OnDeinitWindow(int nextWindowID) override
+  {
+    ++deinitCalls;
+    m_manager.Remove(m_targetId);
+    auto* replacement = new CTestAnimatedWindow(m_targetId);
+    m_manager.Add(replacement);
+    CGUIWindow::OnDeinitWindow(nextWindowID);
+  }
+
+  int deinitCalls{0};
+
+private:
+  CGUIWindowManager& m_manager;
+  int m_targetId;
+};
+
+class CActionTransitionDialog : public CGUIDialog
+{
+public:
+  CActionTransitionDialog(CGUIWindowManager& manager, int destinationId)
+    : CGUIDialog(WINDOW_DIALOG_FULLSCREEN_INFO, ""),
+      m_manager(manager),
+      m_destinationId(destinationId)
+  {
+  }
+
+  bool OnAction(const CAction&) override
+  {
+    ++actions;
+    m_manager.ForceActivateWindow(m_destinationId);
+    return false;
+  }
+  int actions{0};
+
+private:
+  CGUIWindowManager& m_manager;
+  int m_destinationId;
+};
+
 class CTestNestedRenderCallback : public IWindowManagerCallback
 {
 public:
@@ -495,6 +633,730 @@ private:
   int m_updateCount{0};
 };
 
+class CPublicationTestMediaWindow : public CGUIMediaWindow
+{
+public:
+  explicit CPublicationTestMediaWindow(int id) : CGUIMediaWindow(id, "") {}
+
+  std::string GetRootPath() override { return "memory://root/"; }
+  bool UpdatePath(const std::string& path) { return CGUIMediaWindow::Update(path); }
+  void FilterForTest(const std::string& filter) { OnFilterItems(filter); }
+  void DeinitForTest() { CGUIMediaWindow::OnDeinitWindow(WINDOW_INVALID); }
+  std::string PublishedPath() const { return m_vecItems->GetPath(); }
+  unsigned int CloseRequests() const { return m_closeRequests; }
+  unsigned int Deinitializations() const { return m_deinitializations; }
+  std::vector<std::string> PublishedLabels() const
+  {
+    std::vector<std::string> labels;
+    for (const auto& item : *m_vecItems)
+      labels.emplace_back(item->GetLabel());
+    return labels;
+  }
+
+  std::function<bool(const std::string&, CFileItemList&)> fetch;
+  std::vector<std::string> requestedPaths;
+
+  bool GetDirectory(const std::string& path, CFileItemList& items) override
+  {
+    requestedPaths.emplace_back(path);
+    return fetch ? fetch(path, items) : false;
+  }
+
+  void UpdateButtons() override {}
+  void OnPrepareFileItems(CFileItemList&) override {}
+  void OnCacheFileItems(CFileItemList&) override {}
+
+protected:
+  void OnWindowCloseRequested(int nextWindowID) override
+  {
+    ++m_closeRequests;
+    CGUIMediaWindow::OnWindowCloseRequested(nextWindowID);
+  }
+  void OnDeinitWindow(int nextWindowID) override
+  {
+    ++m_deinitializations;
+    CGUIMediaWindow::OnDeinitWindow(nextWindowID);
+  }
+
+private:
+  unsigned int m_closeRequests{0};
+  unsigned int m_deinitializations{0};
+};
+
+class CRawDirectoryTestMediaWindow : public CPublicationTestMediaWindow
+{
+public:
+  explicit CRawDirectoryTestMediaWindow(int id) : CPublicationTestMediaWindow(id) {}
+
+  bool GetDirectory(const std::string& path, CFileItemList& items) override
+  {
+    return CGUIMediaWindow::GetDirectory(path, items);
+  }
+
+  std::vector<std::string> finalizedPaths;
+
+protected:
+  bool RetrieveDirectoryItems(const std::string& path, CFileItemList& items) override
+  {
+    requestedPaths.emplace_back(path);
+    return fetch ? fetch(path, items) : false;
+  }
+
+  bool FinalizeRetrievedDirectory(const std::string& path,
+                                  CFileItemList& items,
+                                  const std::string*) override
+  {
+    finalizedPaths.emplace_back(path);
+    // Use a value-only marker to test the owner finalization boundary without a skin.
+    items.SetLabel("finalized");
+    return true;
+  }
+};
+
+class CPlaybackReturnTestMediaWindow : public CPublicationTestMediaWindow
+{
+public:
+  CPlaybackReturnTestMediaWindow() : CPublicationTestMediaWindow(WINDOW_VIDEO_NAV) {}
+  // These tests drive real init/deinit messages without creating a skin or
+  // invoking password/profile activation policy in the window manager.
+  bool IsActive() const override { return m_active; }
+  void LeaveForTest(int destination)
+  {
+    OnWindowCloseRequested(destination);
+    CGUIMessage msg(GUI_MSG_WINDOW_DEINIT, 0, 0, destination);
+    OnMessage(msg);
+  }
+  void ReturnForTest(int previous)
+  {
+    auto& info = CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetGUIControlsInfoProvider();
+    info.SetPreviousWindow(previous);
+    CGUIMessage msg(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_INVALID, GetID());
+    OnMessage(msg);
+    info.SetPreviousWindow(WINDOW_INVALID);
+  }
+  int UnfilteredCount() const { return m_unfilteredItems->Size(); }
+};
+
+class CColdPluginTestMediaWindow : public CPlaybackReturnTestMediaWindow
+{
+public:
+  void SetupShares() override
+  {
+    m_rootDir.AllowNonLocalSources(false);
+    m_rootDir.SetSources({});
+  }
+};
+
+class CControlledIndependentRefreshBackend : public XFILE::IDirectory
+{
+public:
+  bool GetDirectory(const CURL& url, CFileItemList& items) override
+  {
+    ++calls;
+    entered.Set();
+    if (!finish.Wait(std::chrono::seconds(5)) || !succeed)
+      return false;
+    if (empty)
+      return true;
+    auto item = std::make_shared<CFileItem>("refreshed");
+    item->SetPath(url.Get() + "refreshed");
+    item->SetLabelPreformatted(true);
+    items.Add(item);
+    return true; // intentionally allow late success after cancellation
+  }
+  bool AllowAll() const override { return true; }
+  XFILE::CacheType GetCacheType(const CURL&) const override { return XFILE::CacheType::ALWAYS; }
+  void CancelDirectory() override { ++cancellations; }
+
+  CEvent entered;
+  CEvent finish{true};
+  std::atomic_int calls{0};
+  std::atomic_int cancellations{0};
+  bool succeed{true};
+  bool empty{false};
+};
+
+class CIndependentRefreshRequestSource : public XFILE::CVirtualDirectory
+{
+public:
+  explicit CIndependentRefreshRequestSource(
+      const std::shared_ptr<CControlledIndependentRefreshBackend>& backend)
+  {
+    AllowNonLocalSources(false);
+    SetFlags(XFILE::DIR_FLAG_DEFAULTS);
+    EXPECT_TRUE(PublishDirImpl(backend));
+  }
+};
+
+class CIndependentRefreshTestMediaWindow : public CPlaybackReturnTestMediaWindow
+{
+public:
+  CIndependentRefreshTestMediaWindow()
+  {
+    fetch = [](const std::string& requested, CFileItemList& items)
+    {
+      items.SetPath(requested);
+      auto item = std::make_shared<CFileItem>("retained");
+      item->SetPath(requested + "retained");
+      item->SetLabelPreformatted(true);
+      items.Add(item);
+      return true;
+    };
+  }
+  std::shared_ptr<CControlledIndependentRefreshBackend> backend =
+      std::make_shared<CControlledIndependentRefreshBackend>();
+  std::function<void()> TakeWork() { return std::move(m_work); }
+  bool HasWork() const { return static_cast<bool>(m_work); }
+  bool UseFileDirectories() override { return false; }
+  int finalizations{0};
+  std::string FilterPathForTest() const { return m_strFilterPath; }
+
+protected:
+  std::unique_ptr<XFILE::CVirtualDirectory> CreateIndependentPluginRequest(const CURL&) override
+  {
+    return std::make_unique<CIndependentRefreshRequestSource>(backend);
+  }
+  bool QueueDirectoryPreparation(std::function<void()> work) override
+  {
+    EXPECT_FALSE(m_work);
+    m_work = std::move(work);
+    return true;
+  }
+  bool FinalizeRetrievedDirectory(const std::string&, CFileItemList&, const std::string*) override
+  {
+    ++finalizations;
+    return true;
+  }
+
+private:
+  std::function<void()> m_work;
+};
+
+class CForegroundDirectoryTestMediaWindow : public CPublicationTestMediaWindow
+{
+public:
+  explicit CForegroundDirectoryTestMediaWindow(int id = 5161) : CPublicationTestMediaWindow(id)
+  {
+    m_backgroundLoad = true;
+  }
+
+  std::shared_ptr<CControlledIndependentRefreshBackend> backend =
+      std::make_shared<CControlledIndependentRefreshBackend>();
+  std::function<bool(CEvent&)> wait;
+  std::function<void()> TakeWork() { return std::move(m_work); }
+  std::unique_ptr<CFileItemList> Fetch(const std::string& path, bool& cancelled)
+  {
+    return GetDirectoryItems(CURL(path), false, &cancelled);
+  }
+
+protected:
+  std::unique_ptr<XFILE::CVirtualDirectory> CreateForegroundDirectoryRequest() override
+  {
+    return std::make_unique<CIndependentRefreshRequestSource>(backend);
+  }
+  bool QueueDirectoryPreparation(std::function<void()> work) override
+  {
+    EXPECT_FALSE(m_work);
+    m_work = std::move(work);
+    return true;
+  }
+  bool WaitForForegroundDirectoryPreparation(CEvent& completed) override
+  {
+    return wait(completed);
+  }
+
+private:
+  std::function<void()> m_work;
+};
+
+class CAsyncColdForegroundTestMediaWindow : public CIndependentRefreshTestMediaWindow
+{
+public:
+  std::shared_ptr<CControlledIndependentRefreshBackend> rootBackend =
+      std::make_shared<CControlledIndependentRefreshBackend>();
+  void SetupShares() override
+  {
+    m_rootDir.AllowNonLocalSources(false);
+    m_rootDir.SetSources({});
+  }
+
+protected:
+  std::unique_ptr<XFILE::CVirtualDirectory> CreateForegroundNavigationRequest(const CURL& url) override
+  {
+    return std::make_unique<CIndependentRefreshRequestSource>(
+        url.Get() == GetRootPath() ? rootBackend : backend);
+  }
+  bool BeginForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>&,
+                                         std::function<void()>) override
+  {
+    return true;
+  }
+  void EndForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>&) override {}
+};
+
+class CAsyncColdRootSharesTestMediaWindow : public CAsyncColdForegroundTestMediaWindow
+{
+public:
+  std::string GetRootPath() override { return ""; }
+  void SetupShares() override
+  {
+    CMediaSource source;
+    source.strPath = "plugin://test.async.failure.actual-root/";
+    source.strName = "recovery root source";
+    m_rootDir.AllowNonLocalSources(false);
+    m_rootDir.SetSources({source});
+  }
+
+protected:
+  std::unique_ptr<XFILE::CVirtualDirectory> CreateForegroundNavigationRequest(const CURL& url) override
+  {
+    if (url.Get().empty())
+      return m_rootDir.CreateRequest();
+    return CAsyncColdForegroundTestMediaWindow::CreateForegroundNavigationRequest(url);
+  }
+};
+
+class CAsyncForegroundTestMediaWindow : public CForegroundDirectoryTestMediaWindow
+{
+public:
+  explicit CAsyncForegroundTestMediaWindow(int id = 5161) : CForegroundDirectoryTestMediaWindow(id)
+  {
+    m_active = true;
+    fetch = [](const std::string& path, CFileItemList& items)
+    {
+      items.SetPath(path);
+      auto item = std::make_shared<CFileItem>("original");
+      item->SetPath(path + "original");
+      item->SetLabelPreformatted(true);
+      items.Add(item);
+      return true;
+    };
+  }
+  bool Admit(const std::string& path) { return BeginForegroundNavigation(path, true, false); }
+  bool NavigateParent() { return GoParentFolder(); }
+  std::string HistoryAt(std::size_t skip = 0) const { return m_history.GetParentPathAfter(skip); }
+  std::string FilterPath() const { return m_strFilterPath; }
+  void SetFilterPathForTest(const std::string& path) { m_strFilterPath = path; }
+  void SetParentHistory(const std::string& grandparent,
+                        const std::string& parent,
+                        const std::string& parentFilter,
+                        const std::string& child)
+  {
+    m_history.ClearPathHistory();
+    m_history.AddPath(GetRootPath());
+    m_history.AddPath(grandparent);
+    m_history.AddPath(parent, parentFilter);
+    m_history.AddPath("special://test/node.xml/");
+    m_history.AddPath(child.substr(0, child.size() - 1));
+    m_history.AddPath(child, child);
+    m_strFilterPath = child;
+  }
+  std::string finalizedParentItemPath;
+  std::string emptyPublishedPath;
+  bool finalizeSuccess{true};
+  void CancelProgress()
+  {
+    auto callback = std::move(cancel);
+    cancel = {};
+    if (callback)
+      callback();
+  }
+  int finalizations{0};
+  int publications{0};
+  std::function<void()> cancel;
+
+protected:
+  bool IsActive() const override { return m_active; }
+  bool UseFileDirectories() override { return false; }
+  std::unique_ptr<XFILE::CVirtualDirectory> CreateForegroundNavigationRequest(const CURL&) override
+  {
+    return CreateForegroundDirectoryRequest();
+  }
+  bool BeginForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>&,
+                                         std::function<void()> callback) override
+  {
+    cancel = std::move(callback);
+    return true;
+  }
+  void EndForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>&) override
+  {
+    cancel = {};
+  }
+  bool FinalizeRetrievedDirectory(const std::string&,
+                                  CFileItemList&,
+                                  const std::string* parentItemPath) override
+  {
+    ++finalizations;
+    finalizedParentItemPath = parentItemPath ? *parentItemPath : "";
+    return finalizeSuccess;
+  }
+  void AfterIndependentDirectoryPublication() override
+  {
+    ++publications;
+    // Exercise the existing empty-publication rule independently of the skin's
+    // fallback parent item, which ordinarily makes an empty view focusable.
+    if (!emptyPublishedPath.empty() && m_vecItems->GetPath() == emptyPublishedPath)
+      m_vecItems->ClearItems();
+  }
+};
+
+class CAdvancedFilterTestMediaWindow : public CAsyncForegroundTestMediaWindow
+{
+public:
+  explicit CAdvancedFilterTestMediaWindow(int id) : CAsyncForegroundTestMediaWindow(id)
+  {
+    fetch = [](const std::string& path, CFileItemList& items)
+    {
+      items.SetPath(path);
+      items.SetContent("movies");
+      for (const auto* label : {"original", "second"})
+      {
+        auto item = std::make_shared<CFileItem>(label);
+        item->SetPath(path + label);
+        item->SetLabelPreformatted(true);
+        items.Add(item);
+      }
+      return true;
+    };
+  }
+
+  struct QueryState
+  {
+    std::vector<unsigned int> calls;
+    bool success{true};
+    bool empty{false};
+    std::function<void()> duringQuery;
+  };
+  std::shared_ptr<QueryState> queries = std::make_shared<QueryState>();
+  bool queueSuccess{true};
+  unsigned int PublishedFilter() const { return m_filter.GetLimit(); }
+  static std::string InheritedPath(const std::string& path, unsigned int number)
+  {
+    KODI::PLAYLIST::CSmartPlaylist filter;
+    if (!filter.LoadFromJson(R"({"type":"movies","rules":{"and":[{"field":"title","operator":"contains","value":["example"]}]}})"))
+      return {};
+    filter.SetLimit(number);
+    std::string json;
+    if (!filter.SaveAsJson(json))
+      return {};
+    CURL url(path);
+    url.SetOption("filter", json);
+    return url.Get();
+  }
+  std::vector<std::string> UnfilteredLabels() const
+  {
+    std::vector<std::string> labels;
+    for (const auto& item : *m_unfilteredItems)
+      labels.emplace_back(item->GetLabel());
+    return labels;
+  }
+  bool Edit(unsigned int number)
+  {
+    KODI::PLAYLIST::CSmartPlaylist draft;
+    if (number != 0 &&
+        !draft.LoadFromJson(R"({"type":"movies","rules":{"and":[{"field":"title","operator":"contains","value":["example"]}]}})"))
+      return false;
+    draft.SetType("movies");
+    draft.SetLimit(number);
+    std::string json;
+    return draft.SaveAsJson(json) && BeginAdvancedFilterPreparation(json);
+  }
+
+protected:
+  bool CheckFilterAdvanced(const CFileItemList&, const std::string&) const override { return true; }
+  bool CanContainFilter(const std::string& path) const override
+  {
+    return CURL(path).IsProtocol("videodb");
+  }
+  AdvancedFilterQuery CreateAdvancedFilterQuery() override
+  {
+    auto state = queries;
+    return [state](const KODI::PLAYLIST::CSmartPlaylist& filter, CFileItemList& result,
+                   const std::string& path)
+    {
+      state->calls.push_back(filter.GetLimit());
+      if (auto callback = std::move(state->duringQuery))
+        callback();
+      const auto base = CURL(path).GetWithoutOptions();
+      result.SetPath(base);
+      result.SetProperty("path.db", filter.IsEmpty()
+                                        ? base
+                                        : base + "?filter=" + std::to_string(filter.GetLimit()));
+      if (!state->empty)
+      {
+        const auto add = [&](const std::string& label)
+        {
+          auto item = std::make_shared<CFileItem>("matched");
+          item->SetPath(base + label);
+          result.Add(item);
+        };
+        if (filter.IsEmpty() || filter.GetLimit() == 1)
+          add("original");
+        if (filter.IsEmpty() || filter.GetLimit() != 1)
+          add("second");
+      }
+      // Failed queries deliberately return partial data as well.
+      return state->success;
+    };
+  }
+  bool QueueDirectoryPreparation(std::function<void()> work) override
+  {
+    return queueSuccess && CForegroundDirectoryTestMediaWindow::QueueDirectoryPreparation(
+                               std::move(work));
+  }
+};
+
+// The actual foreground lifecycle, with a deterministic directory backend and
+// query. Worker execution is explicitly separated from owner message dispatch.
+class CInheritedFilterContinuationTestWindow : public CAdvancedFilterTestMediaWindow
+{
+public:
+  CInheritedFilterContinuationTestWindow() : CAdvancedFilterTestMediaWindow(5161) {}
+  std::string metadataFilter;
+  std::string finalizedPath;
+  std::vector<std::string> selections;
+  std::vector<std::string> acceptedPaths;
+  bool AdmitFolder(const std::string& path)
+  {
+    CFileItem folder(path, true);
+    return BeginForegroundNavigation(path, true, false, &folder);
+  }
+  bool AdmitSearch(const std::string& path, const CFileItem& result)
+  {
+    return BeginForegroundSearchResult(path, result, false);
+  }
+  std::string HistoryFilterAt(std::size_t skip = 0) const
+  {
+    return m_history.GetParentPathAfter(skip, "", true);
+  }
+
+protected:
+  bool FinalizeRetrievedDirectory(const std::string& path,
+                                  CFileItemList& items,
+                                  const std::string* parentItemPath) override
+  {
+    finalizedPath = path;
+    if (!CAsyncForegroundTestMediaWindow::FinalizeRetrievedDirectory(path, items, parentItemPath))
+      return false;
+    items.ClearItems();
+    if (!fetch(path, items))
+      return false;
+    if (!metadataFilter.empty())
+      items.SetProperty("path.db", metadataFilter);
+    return true;
+  }
+  void ApplyAcceptedDirectoryState(const CFileItemList& items) override
+  {
+    acceptedPaths.emplace_back(items.GetPath());
+  }
+  void SelectPublishedSearchResult(const CFileItem& result) override
+  {
+    selections.emplace_back(result.GetPath());
+  }
+};
+
+class CHistoryResetTestMediaWindow : public CAsyncForegroundTestMediaWindow
+{
+public:
+  explicit CHistoryResetTestMediaWindow(int id = 5161) : CAsyncForegroundTestMediaWindow(id) {}
+  const std::string rootPath{"plugin://test.async.history.reset/"};
+  void SetupShares() override
+  {
+    CMediaSource source;
+    source.strPath = rootPath;
+    source.strName = "history reset root";
+    m_rootDir.AllowNonLocalSources(false);
+    m_rootDir.SetSources({source});
+  }
+};
+
+class CSearchResultTestMediaWindow : public CHistoryResetTestMediaWindow
+{
+public:
+  explicit CSearchResultTestMediaWindow(int id = 5161) : CHistoryResetTestMediaWindow(id) {}
+  void ExecuteContextAction(const std::string& action) { ExecutePluginContextMenuAction(action); }
+  bool BackgroundLoadForTest() const { return m_backgroundLoad; }
+  bool AdmitSearch(const std::string& path, const CFileItem& result, bool resetHistory)
+  {
+    return BeginForegroundSearchResult(path, result, resetHistory);
+  }
+  std::vector<std::string> selections;
+  std::vector<std::string> selectionListings;
+  bool supersedeSelection{false};
+
+protected:
+  void SelectPublishedSearchResult(const CFileItem& result) override
+  {
+    selections.emplace_back(result.GetPath());
+    selectionListings.emplace_back(PublishedPath());
+  }
+  void AfterIndependentDirectoryPublication() override
+  {
+    CAsyncForegroundTestMediaWindow::AfterIndependentDirectoryPublication();
+    if (supersedeSelection)
+      FilterForTest("refreshed");
+  }
+};
+
+class CSeasonContinuationTestMediaWindow : public CSearchResultTestMediaWindow
+{
+public:
+  std::string seasonPath;
+  std::string episodePath;
+  bool repeatContinuation{false};
+  bool rejectContinuationQueue{false};
+  std::shared_ptr<CGUIListItem> progressToken;
+  std::vector<std::string> finalizedPaths;
+  bool AdmitSeason()
+  {
+    CFileItem folder(seasonPath, true);
+    return BeginForegroundNavigation(seasonPath, true, false, &folder);
+  }
+
+protected:
+  bool BeginForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>& token,
+                                         std::function<void()> callback) override
+  {
+    progressToken = token;
+    return CSearchResultTestMediaWindow::BeginForegroundNavigationProgress(token,
+                                                                          std::move(callback));
+  }
+  bool CanPrepareSeasonNavigation(const std::string& path) const override
+  {
+    return path == seasonPath;
+  }
+  std::optional<std::string> GetDirectoryContinuation(const CFileItemList& items) override
+  {
+    if (items.GetPath() == seasonPath || (repeatContinuation && items.GetPath() == episodePath))
+      return episodePath;
+    return std::nullopt;
+  }
+  bool QueueDirectoryPreparation(std::function<void()> work) override
+  {
+    if (rejectContinuationQueue)
+      return false;
+    return CSearchResultTestMediaWindow::QueueDirectoryPreparation(std::move(work));
+  }
+  bool FinalizeRetrievedDirectory(const std::string& path,
+                                  CFileItemList& items,
+                                  const std::string* parentItemPath) override
+  {
+    finalizedPaths.emplace_back(path);
+    return CSearchResultTestMediaWindow::FinalizeRetrievedDirectory(path, items, parentItemPath);
+  }
+};
+
+class CSeasonFlatteningTestPolicy : public CGUIWindowVideoNav
+{
+public:
+  using CGUIWindowVideoNav::SeasonFlatteningPath;
+};
+
+class CLegacySeasonContinuationTestWindow : public CRawDirectoryTestMediaWindow
+{
+public:
+  CLegacySeasonContinuationTestWindow() : CRawDirectoryTestMediaWindow(5161) {}
+  const std::string seasonPath{"videodb://tvshows/titles/987654399/"};
+  const std::string episodePath{seasonPath + "-2/"};
+
+protected:
+  std::optional<std::string> GetDirectoryContinuation(const CFileItemList& items) override
+  {
+    if (items.GetPath() == seasonPath)
+      return episodePath;
+    return std::nullopt;
+  }
+};
+
+class CContextMenuBuiltinTestReceiver : public KODI::MESSAGING::IMessageTarget
+{
+public:
+  int GetMessageMask() override { return TMSG_MASK_APPLICATION; }
+  void OnApplicationMessage(KODI::MESSAGING::ThreadMessage* message) override
+  {
+    EXPECT_EQ(TMSG_EXECUTE_BUILT_IN, message->dwMessage);
+    ++calls;
+    if (execute)
+      execute(message->strParam);
+  }
+  std::function<void(const std::string&)> execute;
+  int calls{0};
+};
+
+class CPublicationTestFileManager : public CGUIWindowFileManager
+{
+public:
+  bool UpdatePane(int pane, const std::string& path) { return Update(pane, path); }
+  std::string PublishedPath(int pane) const { return m_Directory[pane]->GetPath(); }
+  std::vector<std::string> PublishedLabels(int pane) const
+  {
+    std::vector<std::string> labels;
+    for (int i = 0; i < m_vecItems[pane]->Size(); ++i)
+      labels.emplace_back(m_vecItems[pane]->Get(i)->GetLabel());
+    return labels;
+  }
+
+  std::function<std::unique_ptr<CFileItemList>(const std::string&, bool&)> fetch;
+  std::vector<std::string> requestedPaths;
+
+protected:
+  std::unique_ptr<CFileItemList> GetDirectory(const std::string& path, bool& cancelled) override
+  {
+    requestedPaths.emplace_back(path);
+    cancelled = false;
+    return fetch ? fetch(path, cancelled) : nullptr;
+  }
+  void UpdateButtons() override {}
+};
+
+class CPublicationTestFileBrowser : public CGUIDialogFileBrowser
+{
+public:
+  void UpdatePath(const std::string& path) { Update(path); }
+  std::string PublishedPath() const { return m_Directory->GetPath(); }
+  std::vector<std::string> PublishedLabels() const
+  {
+    std::vector<std::string> labels;
+    for (int i = 0; i < m_vecItems->Size(); ++i)
+      labels.emplace_back(m_vecItems->Get(i)->GetLabel());
+    return labels;
+  }
+
+  std::function<std::unique_ptr<CFileItemList>(const std::string&, bool&)> fetch;
+  std::vector<std::string> requestedPaths;
+
+  std::unique_ptr<CFileItemList> GetDirectoryItems(const std::string& path,
+                                                   bool& cancelled) override
+  {
+    requestedPaths.emplace_back(path);
+    cancelled = false;
+    return fetch ? fetch(path, cancelled) : nullptr;
+  }
+};
+
+class CTestMessageTarget : public IMsgTargetCallback
+{
+public:
+  explicit CTestMessageTarget(std::function<void()> onMessage = {})
+    : m_onMessage(std::move(onMessage))
+  {
+  }
+
+  bool OnMessage(CGUIMessage&) override
+  {
+    ++calls;
+    if (m_onMessage)
+      m_onMessage();
+    return false;
+  }
+
+  int calls{0};
+  void SetOnMessage(std::function<void()> onMessage) { m_onMessage = std::move(onMessage); }
+
+private:
+  std::function<void()> m_onMessage;
+};
+
 } // namespace
 
 TEST(TestGUIWindowOnAction, PropagatesToTheParentWhenTheControlsSurvive)
@@ -584,6 +1446,4785 @@ TEST(TestGUIMediaWindow, EmptyParentListingsDoNotConsumeTheCallStack)
   EXPECT_EQ(EMPTY_PARENT_COUNT, window.UpdateCount());
 }
 
+TEST(TestGUIMediaWindow, SupersededSuccessCannotPublishOverReentrantNavigation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5160;
+  auto* window = new CPublicationTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+
+  bool nested = false;
+  window->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    if (path == "memory://old/" && !nested)
+    {
+      nested = true;
+      EXPECT_TRUE(window->UpdatePath("memory://new/"));
+    }
+    items.SetPath(path);
+    items.Add(CFileItemPtr(new CFileItem(path == "memory://old/" ? "old result" : "new result")));
+    return true;
+  };
+
+  EXPECT_FALSE(window->UpdatePath("memory://old/"));
+  EXPECT_EQ("memory://new/", window->PublishedPath());
+  const auto labels = window->PublishedLabels();
+  EXPECT_NE(std::find(labels.begin(), labels.end(), "new result"), labels.end());
+  EXPECT_EQ(std::find(labels.begin(), labels.end(), "old result"), labels.end());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, RetrievedDirectoryFinalizesBeforePublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5160;
+  auto* window = new CRawDirectoryTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "memory://prepared/";
+  window->fetch = [&](const std::string& requested, CFileItemList& items)
+  {
+    EXPECT_TRUE(window->finalizedPaths.empty());
+    items.SetPath(requested);
+    items.Add(std::make_shared<CFileItem>("prepared item"));
+    return true;
+  };
+  EXPECT_TRUE(window->UpdatePath(path));
+  EXPECT_EQ((std::vector<std::string>{path}), window->finalizedPaths);
+  EXPECT_EQ(path, window->PublishedPath());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, FailedRetrievedDirectoryNeverFinalizes)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5160;
+  auto* window = new CRawDirectoryTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [](const std::string& requested, CFileItemList& items)
+  {
+    items.SetPath(requested);
+    items.Add(std::make_shared<CFileItem>("partial result"));
+    return false;
+  };
+  CFileItemList items;
+  EXPECT_FALSE(window->GetDirectory("memory://failed/", items));
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, SupersededRawDirectoryNeverFinalizesOrPublishes)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5160;
+  auto* window = new CRawDirectoryTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string older = "memory://old/";
+  const std::string newer = "memory://new/";
+  window->fetch = [&](const std::string& requested, CFileItemList& items)
+  {
+    if (requested == older)
+      EXPECT_TRUE(window->UpdatePath(newer));
+    items.SetPath(requested);
+    items.Add(std::make_shared<CFileItem>(requested));
+    return true;
+  };
+  EXPECT_FALSE(window->UpdatePath(older));
+  EXPECT_EQ((std::vector<std::string>{newer}), window->finalizedPaths);
+  EXPECT_EQ(newer, window->PublishedPath());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, ColdPluginActivationWithReturnPreparesHistoryBeforeRefresh)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CColdPluginTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.playback/";
+  window->fetch = [](const std::string& requested, CFileItemList& items)
+  {
+    items.SetPath(requested);
+    auto item = std::make_shared<CFileItem>("first listing");
+    item->SetPath(requested + "item");
+    item->SetLabelPreformatted(true);
+    items.Add(item);
+    return true;
+  };
+
+  // A real cold-entry message with the return parameter sets the start
+  // directory to the requested plugin, so OnInitWindow rebuilds its history.
+  // Unlike the playback-return tests, no Update has prepopulated the listing.
+  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, WINDOW_VIDEO_NAV);
+  init.SetStringParams({path, "return"});
+  ASSERT_TRUE(window->OnMessage(init));
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->UnfilteredCount());
+  EXPECT_TRUE(window->requestedPaths.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<std::string>{path}), window->requestedPaths);
+  EXPECT_EQ(1, window->UnfilteredCount());
+  const auto labels = window->PublishedLabels();
+  EXPECT_NE(std::find(labels.begin(), labels.end(), "first listing"), labels.end());
+  // There must not be a second refresh for the same activation.
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(WINDOW_VIDEO_NAV);
+}
+
+TEST(TestGUIMediaWindow, FullscreenReturnRetainsPublishedPluginListingBeforeRefresh)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CPlaybackReturnTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.playback/";
+  int fetches = 0;
+  window->fetch = [&](const std::string& requested, CFileItemList& items)
+  {
+    items.SetPath(requested);
+    auto item = std::make_shared<CFileItem>(++fetches == 1 ? "original" : "refreshed");
+    item->SetPath("memory://item/");
+    item->SetLabelPreformatted(true);
+    items.Add(item);
+    return true;
+  };
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(1, window->UnfilteredCount());
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->UnfilteredCount());
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1, fetches);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(2, fetches);
+  EXPECT_NE(original, window->PublishedLabels());
+  manager.Remove(WINDOW_VIDEO_NAV);
+}
+
+TEST(TestGUIMediaWindow, RetainedPluginListingAndRefreshCannotSurviveNewerNavigation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CPlaybackReturnTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.playback/";
+  const std::string newer = "plugin://test.playback/newer/";
+  window->fetch = [](const std::string& requested, CFileItemList& items)
+  {
+    items.SetPath(requested);
+    auto item = std::make_shared<CFileItem>(requested);
+    item->SetPath(requested + "item");
+    item->SetLabelPreformatted(true);
+    items.Add(item);
+    return true;
+  };
+  ASSERT_TRUE(window->UpdatePath(path));
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  ASSERT_TRUE(window->UpdatePath(newer));
+  const auto requested = window->requestedPaths;
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(requested, window->requestedPaths);
+  EXPECT_EQ(newer, window->PublishedPath());
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  window->ReturnForTest(WINDOW_HOME);
+  EXPECT_EQ(0, window->UnfilteredCount());
+  // Ordinary navigation still follows the existing deferred refresh path.
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(newer, window->PublishedPath());
+  window->LeaveForTest(WINDOW_HOME);
+  EXPECT_EQ(0, window->UnfilteredCount());
+  manager.Remove(WINDOW_VIDEO_NAV);
+}
+
+TEST(TestGUIMediaWindow, QueuedPluginRefreshCannotTransferToSameIdReplacement)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  const std::string path = "plugin://test.playback/";
+  auto fetch = [](const std::string& requested, CFileItemList& items)
+  {
+    items.SetPath(requested);
+    auto item = std::make_shared<CFileItem>("item");
+    item->SetPath(requested + "item");
+    item->SetLabelPreformatted(true);
+    items.Add(item);
+    return true;
+  };
+  auto* original = new CPlaybackReturnTestMediaWindow;
+  ASSERT_TRUE(manager.Add(original));
+  original->fetch = fetch;
+  ASSERT_TRUE(original->UpdatePath(path));
+  original->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  original->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  manager.Remove(WINDOW_VIDEO_NAV);
+
+  auto* replacement = new CPlaybackReturnTestMediaWindow;
+  ASSERT_TRUE(manager.Add(replacement));
+  replacement->fetch = fetch;
+  ASSERT_TRUE(replacement->UpdatePath(path));
+  replacement->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  replacement->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  // A queued message from the old registration must not run a second refresh.
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(2u, replacement->requestedPaths.size());
+  EXPECT_EQ(path, replacement->PublishedPath());
+  manager.Remove(WINDOW_VIDEO_NAV);
+}
+
+TEST(TestGUIMediaWindow, ForegroundCancellationDoesNotJoinPrivateWorker)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CForegroundDirectoryTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.foreground.cancel/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  auto backend = window->backend;
+  std::thread worker;
+  std::atomic_bool retired{false};
+  window->wait = [&](CEvent&)
+  {
+    worker = std::thread([work = window->TakeWork(), &retired]
+    {
+      work();
+      retired.store(true);
+    });
+    EXPECT_TRUE(backend->entered.Wait(std::chrono::seconds(5)));
+    return false; // Simulate the existing busy dialog's Back/cancel result.
+  };
+  bool cancelled = false;
+  EXPECT_FALSE(window->Fetch(path, cancelled));
+  EXPECT_TRUE(cancelled);
+  EXPECT_EQ(1, backend->cancellations.load());
+  EXPECT_FALSE(retired.load());
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), before, true));
+  // The worker has not been released. Removing the window cannot destroy its
+  // private request or grant its eventual result any cache authority.
+  manager.Remove(window->GetID());
+  backend->finish.Set();
+  if (worker.joinable())
+    worker.join();
+  CFileItemList after;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, ForegroundSupersessionCancelsOldRequestAndAcceptsNewResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CForegroundDirectoryTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string older = "plugin://test.foreground.older/";
+  const std::string newer = "plugin://test.foreground.newer/";
+  g_directoryCache.ClearDirectory(CURL(older));
+  g_directoryCache.ClearDirectory(CURL(newer));
+  auto oldBackend = window->backend;
+  auto newBackend = std::make_shared<CControlledIndependentRefreshBackend>();
+  newBackend->finish.Set();
+  std::thread oldWorker;
+  bool nested = false;
+  window->wait = [&](CEvent& completed)
+  {
+    auto work = window->TakeWork();
+    if (nested)
+    {
+      std::thread worker(std::move(work));
+      worker.join();
+      return completed.Wait(std::chrono::milliseconds(0));
+    }
+    oldWorker = std::thread(std::move(work));
+    EXPECT_TRUE(oldBackend->entered.Wait(std::chrono::seconds(5)));
+    nested = true;
+    window->backend = newBackend;
+    bool cancelled = false;
+    auto items = window->Fetch(newer, cancelled);
+    EXPECT_TRUE(items);
+    EXPECT_FALSE(cancelled);
+    if (items)
+      EXPECT_EQ(newer, items->GetPath());
+    return completed.Wait(std::chrono::milliseconds(0));
+  };
+  bool cancelled = false;
+  EXPECT_FALSE(window->Fetch(older, cancelled));
+  EXPECT_TRUE(cancelled);
+  EXPECT_EQ(1, oldBackend->cancellations.load());
+  EXPECT_EQ(0, newBackend->cancellations.load());
+  oldBackend->finish.Set();
+  if (oldWorker.joinable())
+    oldWorker.join();
+  CFileItemList oldItems;
+  CFileItemList newItems;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(older), oldItems, true));
+  EXPECT_TRUE(g_directoryCache.GetDirectory(CURL(newer), newItems, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(older));
+  g_directoryCache.ClearDirectory(CURL(newer));
+}
+
+TEST(TestGUIMediaWindow, ForegroundRetirementBoundsReplacementAdmission)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CForegroundDirectoryTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.foreground.bounded/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  std::vector<std::function<void()>> retiring;
+  window->wait = [&](CEvent&)
+  {
+    retiring.emplace_back(window->TakeWork());
+    return false;
+  };
+  for (int i = 0; i < 3; ++i)
+  {
+    bool cancelled = false;
+    EXPECT_FALSE(window->Fetch(path, cancelled));
+    EXPECT_TRUE(cancelled);
+  }
+  EXPECT_EQ(2u, retiring.size());
+  for (auto& work : retiring)
+    work();
+  retiring.clear();
+  bool cancelled = false;
+  EXPECT_FALSE(window->Fetch(path, cancelled));
+  EXPECT_TRUE(cancelled);
+  EXPECT_EQ(1u, retiring.size());
+  for (auto& work : retiring)
+    work();
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, ForegroundShutdownRevokesQueuedPreparationBeforeAdmission)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CForegroundDirectoryTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.foreground.shutdown/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  auto backend = window->backend;
+  window->wait = [&](CEvent& completed)
+  {
+    CGUIMediaWindow::CancelOutstandingDirectoryPreparation();
+    CGUIMediaWindow::CancelOutstandingDirectoryPreparation();
+    return completed.Wait(std::chrono::milliseconds(0));
+  };
+  bool cancelled = false;
+  EXPECT_FALSE(window->Fetch(path, cancelled));
+  EXPECT_TRUE(cancelled);
+  auto work = window->TakeWork();
+  manager.Remove(window->GetID());
+  backend->finish.Set();
+  ASSERT_TRUE(work);
+  work();
+  EXPECT_EQ(0, backend->calls.load());
+  EXPECT_EQ(1, backend->cancellations.load());
+  CFileItemList after;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncColdPluginActivationDefersSuccessfulPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncColdForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.foreground.cold/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, WINDOW_VIDEO_NAV);
+  init.SetStringParams({path, "return"});
+  ASSERT_TRUE(window->OnMessage(init));
+  EXPECT_EQ(0, window->UnfilteredCount());
+  manager.DispatchThreadMessages();
+  ASSERT_TRUE(window->HasWork());
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_EQ(0, window->UnfilteredCount());
+  auto work = window->TakeWork();
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(0, window->UnfilteredCount());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(1, window->UnfilteredCount());
+  EXPECT_EQ(1, window->finalizations);
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncForwardAcquisitionFailureRetainsListingWithoutFallback)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.failure.previous/acquire/";
+  const std::string next = "plugin://test.async.failure.next/acquire/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto labels = window->PublishedLabels();
+  const auto history = window->HistoryAt(1);
+  ASSERT_TRUE(window->Admit(next));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  if (auto retry = window->TakeWork())
+  {
+    retry();
+    manager.DispatchThreadMessages();
+  }
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(labels, window->PublishedLabels());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(history, window->HistoryAt(1));
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncForwardFinalizationFailureRetainsListingWithoutFallback)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.failure.previous/finalize/";
+  const std::string next = "plugin://test.async.failure.next/finalize/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto labels = window->PublishedLabels();
+  const auto history = window->HistoryAt(1);
+  ASSERT_TRUE(window->Admit(next));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->finalizeSuccess = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(labels, window->PublishedLabels());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(history, window->HistoryAt(1));
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncColdFailureAdmitsPrivateRootRecovery)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncColdForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.failure.cold/root-success/";
+  const std::string root = window->GetRootPath();
+  g_directoryCache.ClearDirectory(CURL(path));
+  g_directoryCache.ClearDirectory(CURL(root));
+  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, WINDOW_VIDEO_NAV);
+  init.SetStringParams({path, "return"});
+  ASSERT_TRUE(window->OnMessage(init));
+  manager.DispatchThreadMessages();
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->UnfilteredCount());
+  EXPECT_EQ(0, window->rootBackend->calls.load());
+  auto recovery = window->TakeWork();
+  ASSERT_TRUE(recovery);
+  window->rootBackend->finish.Set();
+  recovery();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->finalizations);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->rootBackend->calls.load());
+  EXPECT_EQ(root, window->PublishedPath());
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_FALSE(window->HasWork());
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+  g_directoryCache.ClearDirectory(CURL(root));
+}
+
+TEST(TestGUIMediaWindow, AsyncColdFailureRecoversActualVirtualRootShares)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncColdRootSharesTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.failure.cold/actual-root/";
+  const std::string root = window->GetRootPath();
+  g_directoryCache.ClearDirectory(CURL(path));
+  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, WINDOW_VIDEO_NAV);
+  init.SetStringParams({path, "return"});
+  ASSERT_TRUE(window->OnMessage(init));
+  manager.DispatchThreadMessages();
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->UnfilteredCount());
+  EXPECT_EQ(0, window->rootBackend->calls.load());
+  auto recovery = window->TakeWork();
+  ASSERT_TRUE(recovery);
+  recovery();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->finalizations);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(root, window->PublishedPath());
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(1, window->UnfilteredCount());
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_FALSE(window->HasWork());
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncColdRootRecoveryFailureIsTerminal)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncColdForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.failure.cold/root-failure/";
+  const std::string root = window->GetRootPath();
+  g_directoryCache.ClearDirectory(CURL(path));
+  g_directoryCache.ClearDirectory(CURL(root));
+  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, WINDOW_VIDEO_NAV);
+  init.SetStringParams({path, "return"});
+  ASSERT_TRUE(window->OnMessage(init));
+  manager.DispatchThreadMessages();
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->UnfilteredCount());
+  EXPECT_EQ(0, window->rootBackend->calls.load());
+  auto recovery = window->TakeWork();
+  ASSERT_TRUE(recovery);
+  window->rootBackend->succeed = false;
+  window->rootBackend->finish.Set();
+  recovery();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->rootBackend->calls.load());
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_FALSE(window->HasWork());
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+  g_directoryCache.ClearDirectory(CURL(root));
+}
+
+TEST(TestGUIMediaWindow, AsyncColdRootRecoveryCannotPublishAfterDeinitialization)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncColdForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.failure.cold/root-revoked/";
+  const std::string root = window->GetRootPath();
+  g_directoryCache.ClearDirectory(CURL(path));
+  g_directoryCache.ClearDirectory(CURL(root));
+  CGUIMessage init(GUI_MSG_WINDOW_INIT, 0, 0, WINDOW_HOME, WINDOW_VIDEO_NAV);
+  init.SetStringParams({path, "return"});
+  ASSERT_TRUE(window->OnMessage(init));
+  manager.DispatchThreadMessages();
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(0, window->UnfilteredCount());
+  EXPECT_EQ(0, window->rootBackend->calls.load());
+  auto recovery = window->TakeWork();
+  ASSERT_TRUE(recovery);
+  window->rootBackend->finish.Set();
+  recovery();
+  window->DeinitForTest();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->rootBackend->calls.load());
+  EXPECT_NE(root, window->PublishedPath());
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_TRUE(window->requestedPaths.empty());
+  EXPECT_FALSE(window->HasWork());
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+  g_directoryCache.ClearDirectory(CURL(root));
+}
+
+TEST(TestGUIMediaWindow, AsyncForegroundNavigationPublishesOnlyOnOwnerCompletion)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string oldPath = "memory://original/";
+  const std::string path = "plugin://test.async.foreground.accept/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(oldPath));
+  const auto original = window->PublishedLabels();
+  ASSERT_TRUE(window->Admit(path));
+  EXPECT_EQ(oldPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ(oldPath, window->PublishedPath());
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), before, true));
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(1, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList after;
+  EXPECT_TRUE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncForegroundCancellationRejectsLateCompletion)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string oldPath = "memory://original/";
+  const std::string path = "plugin://test.async.foreground.cancel/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(oldPath));
+  ASSERT_TRUE(window->Admit(path));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  auto backend = window->backend;
+  std::thread worker(std::move(work));
+  EXPECT_TRUE(backend->entered.Wait(std::chrono::seconds(5)));
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(oldPath, window->PublishedPath());
+  EXPECT_EQ(1, backend->cancellations.load());
+  backend->finish.Set();
+  worker.join();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(oldPath, window->PublishedPath());
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  CFileItemList after;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncForegroundSupersessionRejectsQueuedResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string older = "plugin://test.async.foreground.old/";
+  const std::string newer = "plugin://test.async.foreground.new/";
+  g_directoryCache.ClearDirectory(CURL(older));
+  g_directoryCache.ClearDirectory(CURL(newer));
+  ASSERT_TRUE(window->UpdatePath("memory://original/"));
+  ASSERT_TRUE(window->Admit(older));
+  const auto staleCancel = window->cancel;
+  auto oldWork = window->TakeWork();
+  ASSERT_TRUE(oldWork);
+  window->backend->finish.Set();
+  oldWork();
+  // The old success is queued but has no publication authority after admission.
+  ASSERT_TRUE(window->Admit(newer));
+  auto newWork = window->TakeWork();
+  ASSERT_TRUE(newWork);
+  staleCancel();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  newWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(newer, window->PublishedPath());
+  EXPECT_EQ(1, window->publications);
+  CFileItemList oldCache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(older), oldCache, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(older));
+  g_directoryCache.ClearDirectory(CURL(newer));
+}
+
+TEST(TestGUIMediaWindow, AsyncParentHistoryCommitsOnlyOnAcceptedPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string grandparent = "plugin://test.async.parent.commit/grand/";
+  const std::string parent = "plugin://test.async.parent.commit/parent/";
+  const std::string child = "plugin://test.async.parent.commit/child/";
+  const std::string parentFilter = "plugin://test.async.parent.commit/filter-context/";
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+  ASSERT_TRUE(window->UpdatePath(child));
+  window->SetParentHistory(grandparent, parent, parentFilter, child);
+  ASSERT_TRUE(window->NavigateParent());
+  EXPECT_EQ(child, window->PublishedPath());
+  EXPECT_EQ(child, window->HistoryAt());
+  EXPECT_EQ(child.substr(0, child.size() - 1), window->HistoryAt(1));
+  EXPECT_EQ("special://test/node.xml/", window->HistoryAt(2));
+  EXPECT_EQ(parent, window->HistoryAt(3));
+  EXPECT_EQ(child, window->FilterPath());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(child, window->PublishedPath());
+  EXPECT_EQ(child, window->HistoryAt());
+  EXPECT_EQ(child.substr(0, child.size() - 1), window->HistoryAt(1));
+  EXPECT_EQ("special://test/node.xml/", window->HistoryAt(2));
+  EXPECT_EQ(parent, window->HistoryAt(3));
+  EXPECT_EQ(child, window->FilterPath());
+  EXPECT_EQ(0, window->finalizations);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(parent, window->PublishedPath());
+  EXPECT_EQ(parent, window->HistoryAt());
+  EXPECT_EQ(grandparent, window->HistoryAt(1));
+  EXPECT_EQ(parentFilter, window->FilterPath());
+  EXPECT_EQ(grandparent, window->finalizedParentItemPath);
+  EXPECT_EQ(1, window->publications);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ(grandparent, window->HistoryAt(1));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+}
+
+TEST(TestGUIMediaWindow, AsyncParentCancellationPreservesHistoryAndFilter)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string grandparent = "plugin://test.async.parent.cancel/grand/";
+  const std::string parent = "plugin://test.async.parent.cancel/parent/";
+  const std::string child = "plugin://test.async.parent.cancel/child/";
+  const std::string parentFilter = "plugin://test.async.parent.cancel/filter-context/";
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+  ASSERT_TRUE(window->UpdatePath(child));
+  window->SetParentHistory(grandparent, parent, parentFilter, child);
+  ASSERT_TRUE(window->NavigateParent());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work(); // success is queued but not yet accepted
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(child, window->PublishedPath());
+  EXPECT_EQ(child, window->HistoryAt());
+  EXPECT_EQ(child.substr(0, child.size() - 1), window->HistoryAt(1));
+  EXPECT_EQ("special://test/node.xml/", window->HistoryAt(2));
+  EXPECT_EQ(parent, window->HistoryAt(3));
+  EXPECT_EQ(child, window->FilterPath());
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(parent), cached, true));
+  // Back again must request the same parent rather than skipping another level.
+  ASSERT_TRUE(window->NavigateParent());
+  auto retry = window->TakeWork();
+  ASSERT_TRUE(retry);
+  retry();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(parent, window->PublishedPath());
+  EXPECT_EQ(grandparent, window->HistoryAt(1));
+  EXPECT_EQ(parentFilter, window->FilterPath());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+}
+
+TEST(TestGUIMediaWindow, AsyncParentFailurePreservesPublishedHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string grandparent = "plugin://test.async.parent.failure/grand/";
+  const std::string parent = "plugin://test.async.parent.failure/parent/";
+  const std::string child = "plugin://test.async.parent.failure/child/";
+  const std::string parentFilter = "plugin://test.async.parent.failure/filter-context/";
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+  ASSERT_TRUE(window->UpdatePath(child));
+  window->SetParentHistory(grandparent, parent, parentFilter, child);
+  ASSERT_TRUE(window->NavigateParent());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(child, window->PublishedPath());
+  EXPECT_EQ(child, window->HistoryAt());
+  EXPECT_EQ(child.substr(0, child.size() - 1), window->HistoryAt(1));
+  EXPECT_EQ("special://test/node.xml/", window->HistoryAt(2));
+  EXPECT_EQ(parent, window->HistoryAt(3));
+  EXPECT_EQ(child, window->FilterPath());
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_FALSE(window->TakeWork());
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(parent), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+}
+
+TEST(TestGUIMediaWindow, AsyncParentFinalizationFailurePreservesPublishedHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string grandparent = "plugin://test.async.parent.finalization-failure/grand/";
+  const std::string parent = "plugin://test.async.parent.finalization-failure/parent/";
+  const std::string child = "plugin://test.async.parent.finalization-failure/child/";
+  const std::string parentFilter = "plugin://test.async.parent.finalization-failure/filter-context/";
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+  ASSERT_TRUE(window->UpdatePath(child));
+  window->SetParentHistory(grandparent, parent, parentFilter, child);
+  ASSERT_TRUE(window->NavigateParent());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->finalizeSuccess = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(child, window->PublishedPath());
+  EXPECT_EQ(child, window->HistoryAt());
+  EXPECT_EQ(child.substr(0, child.size() - 1), window->HistoryAt(1));
+  EXPECT_EQ("special://test/node.xml/", window->HistoryAt(2));
+  EXPECT_EQ(parent, window->HistoryAt(3));
+  EXPECT_EQ(child, window->FilterPath());
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_FALSE(window->TakeWork());
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(parent), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+}
+
+TEST(TestGUIMediaWindow, AsyncParentSupersessionCannotConsumeHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string grandparent = "plugin://test.async.parent.supersession/grand/";
+  const std::string parent = "plugin://test.async.parent.supersession/parent/";
+  const std::string child = "plugin://test.async.parent.supersession/child/";
+  const std::string parentFilter = "plugin://test.async.parent.supersession/filter-context/";
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+  ASSERT_TRUE(window->UpdatePath(child));
+  window->SetParentHistory(grandparent, parent, parentFilter, child);
+  const std::string replacement = "plugin://test.async.parent.supersession/replacement/";
+  g_directoryCache.ClearDirectory(CURL(replacement));
+  ASSERT_TRUE(window->NavigateParent());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  ASSERT_TRUE(window->Admit(replacement));
+  auto newWork = window->TakeWork();
+  ASSERT_TRUE(newWork);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(child, window->PublishedPath());
+  EXPECT_EQ(child, window->HistoryAt());
+  EXPECT_EQ(child.substr(0, child.size() - 1), window->HistoryAt(1));
+  EXPECT_EQ("special://test/node.xml/", window->HistoryAt(2));
+  EXPECT_EQ(parent, window->HistoryAt(3));
+  EXPECT_EQ(child, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  newWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(replacement, window->PublishedPath());
+  EXPECT_EQ(replacement, window->HistoryAt());
+  EXPECT_EQ(child, window->HistoryAt(1));
+  EXPECT_EQ(1, window->publications);
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(parent), cached, true));
+  g_directoryCache.ClearDirectory(CURL(replacement));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+}
+
+TEST(TestGUIMediaWindow, AsyncEmptyParentPublicationAdmitsNextParent)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string grandparent = "plugin://test.async.parent.empty/grand/";
+  const std::string parent = "plugin://test.async.parent.empty/parent/";
+  const std::string child = "plugin://test.async.parent.empty/child/";
+  const std::string parentFilter = "plugin://test.async.parent.empty/filter-context/";
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+  ASSERT_TRUE(window->UpdatePath(child));
+  window->SetParentHistory(grandparent, parent, parentFilter, child);
+  window->emptyPublishedPath = parent;
+  window->backend->empty = true;
+  ASSERT_TRUE(window->NavigateParent());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(child, window->PublishedPath());
+  manager.DispatchThreadMessages();
+  // The empty parent was accepted, but the next private worker has not run.
+  EXPECT_EQ(parent, window->PublishedPath());
+  EXPECT_EQ(parent, window->HistoryAt());
+  EXPECT_EQ(grandparent, window->HistoryAt(1));
+  EXPECT_EQ(1, window->publications);
+  auto next = window->TakeWork();
+  ASSERT_TRUE(next);
+  window->backend->empty = false;
+  next();
+  EXPECT_EQ(parent, window->PublishedPath());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(grandparent, window->PublishedPath());
+  EXPECT_EQ(grandparent, window->HistoryAt());
+  EXPECT_EQ(window->GetRootPath(), window->HistoryAt(1));
+  EXPECT_EQ(2, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(parent));
+  g_directoryCache.ClearDirectory(CURL(grandparent));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRefreshPublishesOnlyOnOwnerCompletion)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.message.refresh/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  window->OnMessage(refresh);
+  EXPECT_EQ(original, window->PublishedLabels());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0, window->publications);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_NE(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRefreshFinalizationFailurePreservesListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.message.failed-refresh/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  refresh.SetStringParam(path);
+  window->OnMessage(refresh);
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->finalizeSuccess = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRefreshAcquisitionFailurePreservesListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.message.acquire-failure/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  window->OnMessage(refresh);
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_FALSE(window->TakeWork());
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRefreshDoesNotSupersedeAdmittedNavigation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.message.current/";
+  const std::string next = "plugin://test.async.message.next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  ASSERT_TRUE(window->Admit(next));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  window->OnMessage(refresh);
+  CGUIMessage changed(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_PATH);
+  changed.SetStringParam(current);
+  window->OnMessage(changed);
+  CGUIMessage redirect(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  redirect.SetStringParam("plugin://test.async.message.nested-redirect/");
+  window->OnMessage(redirect);
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_EQ(0, window->backend->cancellations.load());
+  EXPECT_EQ(current, window->PublishedPath());
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(1, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessagePathRefreshPublishesThroughContinuation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.message.update-path/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE_PATH);
+  refresh.SetStringParam(path);
+  window->OnMessage(refresh);
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(original, window->PublishedLabels());
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_NE(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRedirectPublishesOnlyOnOwnerCompletion)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.redirect.success/current/";
+  const std::string next = "plugin://test.async.redirect.success/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto precedingHistory = window->HistoryAt(1);
+  CGUIMessage redirect(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  redirect.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(redirect));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous Update() fallback.
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(0, window->finalizations);
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), before, true));
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(next, window->HistoryAt());
+  EXPECT_EQ(current, window->HistoryAt(1));
+  EXPECT_EQ(precedingHistory, window->HistoryAt(2));
+  EXPECT_NE(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(1, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList after;
+  EXPECT_TRUE(g_directoryCache.GetDirectory(CURL(next), after, true));
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRedirectAcquisitionFailurePreservesHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.redirect.acquire-failure/current/";
+  const std::string next = "plugin://test.async.redirect.acquire-failure/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto precedingHistory = window->HistoryAt(1);
+  CGUIMessage redirect(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  redirect.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(redirect));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous Update() fallback.
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(precedingHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_FALSE(window->TakeWork());
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRedirectFinalizationFailurePreservesHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.redirect.finalize-failure/current/";
+  const std::string next = "plugin://test.async.redirect.finalize-failure/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto precedingHistory = window->HistoryAt(1);
+  CGUIMessage redirect(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  redirect.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(redirect));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous Update() fallback.
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->finalizeSuccess = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(precedingHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_FALSE(window->TakeWork());
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncMessageRedirectCancellationRejectsQueuedSuccess)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.redirect.cancel/current/";
+  const std::string next = "plugin://test.async.redirect.cancel/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto precedingHistory = window->HistoryAt(1);
+  CGUIMessage redirect(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  redirect.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(redirect));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous Update() fallback.
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work(); // Successful acquisition, but the owner has not accepted it yet.
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(precedingHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_FALSE(window->TakeWork());
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncHistoryResetPublishesProjectedHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CHistoryResetTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.history.previous/success/";
+  const std::string next = window->rootPath + "success/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto previousHistory = window->HistoryAt(1);
+  CGUIMessage reset(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE, 1);
+  reset.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(reset));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(0, window->finalizations);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(next, window->HistoryAt());
+  // The existing history algorithm strips the slash from a plugin host root.
+  const auto rootHistory = window->rootPath.substr(0, window->rootPath.size() - 1);
+  EXPECT_EQ(rootHistory, window->HistoryAt(1));
+  EXPECT_EQ(rootHistory, window->finalizedParentItemPath);
+  EXPECT_TRUE(window->HistoryAt(2).empty());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_FALSE(window->cancel);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncHistoryResetCancellationPreservesHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CHistoryResetTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.history.previous/cancel/";
+  const std::string next = window->rootPath + "cancel/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto previousHistory = window->HistoryAt(1);
+  CGUIMessage reset(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE, 1);
+  reset.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(reset));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncSearchResultPublishesOwnedSelectionAndHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.search-result.previous/owned/";
+  const std::string next = "videodb://movies/titles/987654321/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  CFileItem result(next + "refreshed", false);
+  const std::string selected = result.GetPath();
+  ASSERT_TRUE(window->AdmitSearch(next, result, true));
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  result.SetPath("plugin://test.search-result.changed/");
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(next, window->HistoryAt());
+  EXPECT_EQ((std::vector<std::string>{selected}), window->selections);
+  EXPECT_EQ((std::vector<std::string>{next}), window->selectionListings);
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncSearchResultClearsFlattenedHistoryAfterPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.search-result.previous/flatten/";
+  const std::string next = "videodb://movies/titles/987654322/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  CFileItem result(next + "refreshed", false);
+  const std::string selected = result.GetPath();
+  ASSERT_TRUE(window->AdmitSearch(next, result, false));
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_TRUE(window->HistoryAt().empty());
+  EXPECT_EQ((std::vector<std::string>{selected}), window->selections);
+  EXPECT_EQ((std::vector<std::string>{next}), window->selectionListings);
+  EXPECT_EQ(1, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncSearchResultCancellationRejectsPreparedSelection)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.search-result.previous/cancel/";
+  const std::string next = "plugin://test.search-result.cancel/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt(1);
+  CFileItem result(next + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(next, result, true));
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(history, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_FALSE(window->TakeWork());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncSearchResultFailurePreservesListingHistoryAndSelection)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.search-result.previous/failed/";
+  const std::string next = "plugin://test.search-result.failed/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt(1);
+  CFileItem result(next + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(next, result, true));
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  if (auto retry = window->TakeWork())
+  {
+    retry();
+    manager.DispatchThreadMessages();
+  }
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(history, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_FALSE(window->TakeWork());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncSearchResultFinalizationFailurePreservesListingHistoryAndSelection)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.search-result.previous/finalize/";
+  const std::string next = "plugin://test.search-result.finalize/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt(1);
+  CFileItem result(next + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(next, result, true));
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->finalizeSuccess = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(history, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_FALSE(window->TakeWork());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncSearchResultSupersededPublicationCannotSelect)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.search-result.previous/supersede/";
+  const std::string next = "plugin://test.search-result.supersede/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  CFileItem result(next + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(next, result, true));
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->supersedeSelection = true;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_TRUE(window->selections.empty());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncSearchResultRejectsActiveFilter)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.search-result.previous/filter/";
+  const std::string next = "plugin://test.search-result.filter/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  CFileItem result(next + "refreshed", false);
+  window->SetFilterPathForTest("videodb://movies/titles/?filter=active");
+  EXPECT_FALSE(window->AdmitSearch(next, result, true));
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncTextFilterMessageRefreshPublishesOnlyAtAcceptance)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.filtered.messagerefreshpublishesonlyatacceptance/current/";
+  const std::string next = "plugin://test.filtered.messagerefreshpublishesonlyatacceptance/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  window->FilterForTest("original");
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  ASSERT_EQ("original", window->GetProperty("filter").asString());
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  window->OnMessage(refresh);
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_TRUE(window->GetProperty("filter").asString().empty());
+  EXPECT_NE(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncTextFilterRedirectRetainsFilterOnFinalizationFailure)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.filtered.redirectretainsfilteronfinalizationfailure/current/";
+  const std::string next = "plugin://test.filtered.redirectretainsfilteronfinalizationfailure/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  window->FilterForTest("original");
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  ASSERT_EQ("original", window->GetProperty("filter").asString());
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  refresh.SetStringParam(next);
+  window->OnMessage(refresh);
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  window->finalizeSuccess = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncTextFilterRedirectClearsFilterAtAcceptedPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.filtered.redirectclearsfilteratacceptedpublication/current/";
+  const std::string next = "plugin://test.filtered.redirectclearsfilteratacceptedpublication/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  window->FilterForTest("original");
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  ASSERT_EQ("original", window->GetProperty("filter").asString());
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  refresh.SetStringParam(next);
+  window->OnMessage(refresh);
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_TRUE(window->GetProperty("filter").asString().empty());
+  EXPECT_NE(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncTextFilterSearchSelectsAfterAcceptedPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.filtered.searchselectsafteracceptedpublication/current/";
+  const std::string next = "plugin://test.filtered.searchselectsafteracceptedpublication/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  window->FilterForTest("original");
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  ASSERT_EQ("original", window->GetProperty("filter").asString());
+  CFileItem result(next + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(next, result, false));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_TRUE(window->GetProperty("filter").asString().empty());
+  EXPECT_NE(original, window->PublishedLabels());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ((std::vector<std::string>{result.GetPath()}), window->selections);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncTextFilterSearchCancellationRetainsFilterAndSelection)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.filtered.searchcancellationretainsfilterandselection/current/";
+  const std::string next = "plugin://test.filtered.searchcancellationretainsfilterandselection/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  window->FilterForTest("original");
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  ASSERT_EQ("original", window->GetProperty("filter").asString());
+  CFileItem result(next + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(next, result, false));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  window->CancelProgress();
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncTextFilterFilterEditRevokesPreparedRefresh)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSearchResultTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.filtered.filtereditrevokespreparedrefresh/current/";
+  const std::string next = "plugin://test.filtered.filtereditrevokespreparedrefresh/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  window->FilterForTest("original");
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  ASSERT_EQ("original", window->GetProperty("filter").asString());
+  CGUIMessage refresh(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+  window->OnMessage(refresh);
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ("original", window->GetProperty("filter").asString());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  window->backend->finish.Set();
+  work();
+  window->FilterForTest("different");
+  const auto filtered = window->PublishedLabels();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(filtered, window->PublishedLabels());
+  EXPECT_EQ("different", window->GetProperty("filter").asString());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncHistoryResetFinalizationFailurePreservesHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CHistoryResetTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.history.previous/finalize-failure/";
+  const std::string next = window->rootPath + "finalize-failure/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto previousHistory = window->HistoryAt(1);
+  CGUIMessage reset(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE, 1);
+  reset.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(reset));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->finalizeSuccess = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncHistoryResetAcquisitionFailurePreservesHistory)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CHistoryResetTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.history.previous/acquire-failure/";
+  const std::string next = window->rootPath + "acquire-failure/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto previousHistory = window->HistoryAt(1);
+  CGUIMessage reset(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE, 1);
+  reset.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(reset));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  // Interactive requirements may authorize one retry, with the same request.
+  if (auto retry = window->TakeWork())
+  {
+    retry();
+    manager.DispatchThreadMessages();
+  }
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncHistoryResetCancelledBeforeWorkerSkipsTarget)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CHistoryResetTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.async.history.previous/queued-cancel/";
+  const std::string next = window->rootPath + "queued-cancel/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto previousHistory = window->HistoryAt(1);
+  CGUIMessage reset(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE, 1);
+  reset.SetStringParam(next);
+  EXPECT_TRUE(window->OnMessage(reset));
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->CancelProgress();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, window->backend->calls.load());
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(current, window->HistoryAt());
+  EXPECT_EQ(previousHistory, window->HistoryAt(1));
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(next), cached, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, AsyncForegroundCompletionCannotTransferToReplacementRegistration)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* original = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(original));
+  const std::string older = "plugin://test.async.foreground.registration.old/";
+  const std::string newer = "plugin://test.async.foreground.registration.new/";
+  g_directoryCache.ClearDirectory(CURL(older));
+  g_directoryCache.ClearDirectory(CURL(newer));
+  ASSERT_TRUE(original->UpdatePath("memory://original/"));
+  ASSERT_TRUE(original->Admit(older));
+  auto oldWork = original->TakeWork();
+  ASSERT_TRUE(oldWork);
+  original->backend->finish.Set();
+  oldWork();
+  const int id = original->GetID();
+  manager.Remove(id);
+  auto* replacement = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(replacement));
+  ASSERT_TRUE(replacement->UpdatePath("memory://replacement/"));
+  ASSERT_TRUE(replacement->Admit(newer));
+  auto newWork = replacement->TakeWork();
+  ASSERT_TRUE(newWork);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ("memory://replacement/", replacement->PublishedPath());
+  EXPECT_EQ(0, replacement->publications);
+  replacement->backend->finish.Set();
+  newWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(newer, replacement->PublishedPath());
+  EXPECT_EQ(1, replacement->publications);
+  CFileItemList oldCache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(older), oldCache, true));
+  manager.Remove(id);
+  g_directoryCache.ClearDirectory(CURL(older));
+  g_directoryCache.ClearDirectory(CURL(newer));
+}
+
+TEST(TestGUIMediaWindow, AsyncForegroundShutdownRejectsQueuedPreparation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CAsyncForegroundTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.async.foreground.shutdown/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath("memory://original/"));
+  ASSERT_TRUE(window->Admit(path));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  auto backend = window->backend;
+  CGUIMediaWindow::CancelOutstandingDirectoryPreparation();
+  backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, backend->calls.load());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ("memory://original/", window->PublishedPath());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationSearchPublishesOnlyFinalEpisodes)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSeasonContinuationTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.season-continuation.previous/987654391/";
+  window->seasonPath = "videodb://tvshows/titles/987654391/";
+  window->episodePath = window->seasonPath + "-2/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  CFileItem result(window->episodePath + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(window->seasonPath, result, true));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_TRUE(window->cancel);
+  CFileItemList cache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), cache, true));
+  auto continuation = window->TakeWork();
+  ASSERT_TRUE(continuation);
+  const auto selected = result.GetPath();
+  result.SetPath("plugin://test.changed-selection/");
+  continuation();
+  // A duplicated completion for phase one must not accept phase two's result.
+  CGUIMessage stale(GUI_MSG_MEDIA_WINDOW_NAVIGATION_READY, window->GetID(), 0, 1, 0,
+                    window->progressToken);
+  window->OnMessage(stale);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(0, window->publications);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(window->episodePath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{window->episodePath}), window->finalizedPaths);
+  EXPECT_EQ((std::vector<std::string>{selected}), window->selections);
+  EXPECT_EQ((std::vector<std::string>{window->episodePath}), window->selectionListings);
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ(2, window->backend->calls.load());
+  EXPECT_FALSE(window->cancel);
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), cache, true));
+  EXPECT_TRUE(g_directoryCache.GetDirectory(CURL(window->episodePath), cache, true));
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous directory retrieval.
+  EXPECT_FALSE(window->TakeWork());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationOrdinaryFolderUsesSameAdmission)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSeasonContinuationTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.season-continuation.previous/987654392/";
+  window->seasonPath = "videodb://tvshows/titles/987654392/";
+  window->episodePath = window->seasonPath + "-2/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  ASSERT_TRUE(window->AdmitSeason());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_TRUE(window->cancel);
+  CFileItemList cache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), cache, true));
+  auto continuation = window->TakeWork();
+  ASSERT_TRUE(continuation);
+  continuation();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(window->episodePath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{window->episodePath}), window->finalizedPaths);
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ(2, window->backend->calls.load());
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous directory retrieval.
+  EXPECT_FALSE(window->TakeWork());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationCancelRejectsLateEpisodeResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSeasonContinuationTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.season-continuation.previous/987654393/";
+  window->seasonPath = "videodb://tvshows/titles/987654393/";
+  window->episodePath = window->seasonPath + "-2/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  CFileItem result(window->episodePath + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(window->seasonPath, result, true));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_TRUE(window->cancel);
+  CFileItemList cache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), cache, true));
+  auto continuation = window->TakeWork();
+  ASSERT_TRUE(continuation);
+  continuation();
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList unpublished;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), unpublished, true));
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->episodePath), unpublished, true));
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous directory retrieval.
+  EXPECT_FALSE(window->TakeWork());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationFailedEpisodesRetainListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSeasonContinuationTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.season-continuation.previous/987654394/";
+  window->seasonPath = "videodb://tvshows/titles/987654394/";
+  window->episodePath = window->seasonPath + "-2/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  CFileItem result(window->episodePath + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(window->seasonPath, result, true));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_TRUE(window->cancel);
+  CFileItemList cache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), cache, true));
+  auto continuation = window->TakeWork();
+  ASSERT_TRUE(continuation);
+  window->backend->succeed = false;
+  continuation();
+  manager.DispatchThreadMessages();
+  if (auto retry = window->TakeWork())
+  {
+    retry();
+    manager.DispatchThreadMessages();
+  }
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList unpublished;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), unpublished, true));
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->episodePath), unpublished, true));
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous directory retrieval.
+  EXPECT_FALSE(window->TakeWork());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationFilterEditRevokesContinuation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSeasonContinuationTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.season-continuation.previous/987654395/";
+  window->seasonPath = "videodb://tvshows/titles/987654395/";
+  window->episodePath = window->seasonPath + "-2/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  CFileItem result(window->episodePath + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(window->seasonPath, result, true));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_TRUE(window->cancel);
+  CFileItemList cache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), cache, true));
+  auto continuation = window->TakeWork();
+  ASSERT_TRUE(continuation);
+  window->FilterForTest("original");
+  continuation();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList unpublished;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), unpublished, true));
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->episodePath), unpublished, true));
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous directory retrieval.
+  EXPECT_FALSE(window->TakeWork());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationRejectsRepeatedContinuation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSeasonContinuationTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.season-continuation.previous/987654396/";
+  window->seasonPath = "videodb://tvshows/titles/987654396/";
+  window->episodePath = window->seasonPath + "-2/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  CFileItem result(window->episodePath + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(window->seasonPath, result, true));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_TRUE(window->cancel);
+  CFileItemList cache;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), cache, true));
+  auto continuation = window->TakeWork();
+  ASSERT_TRUE(continuation);
+  window->repeatContinuation = true;
+  continuation();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList unpublished;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), unpublished, true));
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->episodePath), unpublished, true));
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous directory retrieval.
+  EXPECT_FALSE(window->TakeWork());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationQueueFailureRetainsListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CSeasonContinuationTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.season-continuation.previous/987654397/";
+  window->seasonPath = "videodb://tvshows/titles/987654397/";
+  window->episodePath = window->seasonPath + "-2/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  const auto history = window->HistoryAt();
+  CFileItem result(window->episodePath + "refreshed", false);
+  ASSERT_TRUE(window->AdmitSearch(window->seasonPath, result, true));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->backend->finish.Set();
+  window->rejectContinuationQueue = true;
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(history, window->HistoryAt());
+  EXPECT_TRUE(window->finalizedPaths.empty());
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_FALSE(window->cancel);
+  CFileItemList unpublished;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->seasonPath), unpublished, true));
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(window->episodePath), unpublished, true));
+  EXPECT_EQ(1u, window->requestedPaths.size()); // No synchronous directory retrieval.
+  EXPECT_FALSE(window->TakeWork());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(window->seasonPath));
+  g_directoryCache.ClearDirectory(CURL(window->episodePath));
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationLegacyAcquiresBeforeFinalization)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CLegacySeasonContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    EXPECT_TRUE(window->finalizedPaths.empty());
+    items.SetPath(path);
+    items.Add(std::make_shared<CFileItem>("retrieved"));
+    return true;
+  };
+  CFileItemList items;
+  EXPECT_TRUE(window->GetDirectory(window->seasonPath, items));
+  EXPECT_EQ((std::vector<std::string>{window->seasonPath, window->episodePath}),
+            window->requestedPaths);
+  EXPECT_EQ((std::vector<std::string>{window->episodePath}), window->finalizedPaths);
+  EXPECT_EQ(window->episodePath, items.GetPath());
+  manager.Remove(window->GetID());
+}
+
+TEST(TestGUIMediaWindow, SeasonContinuationPolicyPreservesSettingsAndSpecials)
+{
+  const std::string path = "videodb://tvshows/titles/987654398/";
+  CFileItemList items(path);
+  const auto add = [&](int season, int unwatched)
+  {
+    auto item = std::make_shared<CFileItem>(path + std::to_string(season) + "/", true);
+    item->GetVideoInfoTag()->m_iSeason = season;
+    item->SetProperty("unwatchedepisodes", unwatched);
+    items.Add(item);
+  };
+  const auto flatten = [&](int setting, WatchedMode mode = WatchedMode::ALL)
+  { return CSeasonFlatteningTestPolicy::SeasonFlatteningPath(items, setting, mode); };
+  add(1, 1);
+  add(-1, 1); // All seasons is not an actual season.
+  EXPECT_FALSE(flatten(0));
+  const auto target = flatten(1);
+  ASSERT_TRUE(target);
+  EXPECT_EQ(path + "-2/", CURL(*target).GetWithoutOptions());
+  EXPECT_TRUE(CURL(*target).HasOption("tvshowid"));
+  items.ClearItems();
+  add(0, 1);
+  add(1, 1);
+  add(-1, 2);
+  EXPECT_EQ(target, flatten(1));
+  items.ClearItems();
+  add(1, 1);
+  add(2, 0);
+  add(-1, 1);
+  EXPECT_FALSE(flatten(1));
+  EXPECT_EQ(target, flatten(2));
+  EXPECT_EQ(target, flatten(1, WatchedMode::UNWATCHED));
+  items.ClearItems();
+  add(1, 1);
+  add(2, 1);
+  add(-1, 2);
+  EXPECT_FALSE(flatten(1, WatchedMode::UNWATCHED));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationPublishesOnlyAfterPrivateQuery)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(targetPath), before, true));
+  filterWork();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  CFileItemList after;
+  EXPECT_TRUE(g_directoryCache.GetDirectory(CURL(targetPath), after, true));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFailureRetainsListingHistoryAndCache)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->success = false;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(targetPath), before, true));
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationCancelBeforeQuerySkipsExecution)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->CancelProgress();
+  manager.DispatchThreadMessages();
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationCancelDuringQueryRejectsLateSuccess)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->duringQuery = [&] { window->CancelProgress(); };
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationEmptySuccessIsAccepted)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->empty = true;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  const auto published = window->PublishedLabels();
+  EXPECT_EQ(published.end(), std::find(published.begin(), published.end(), "original"));
+  EXPECT_EQ(published.end(), std::find(published.begin(), published.end(), "second"));
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationQueueFailureDoesNotFallBackToOwnerQuery)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  window->queueSuccess = false;
+  manager.DispatchThreadMessages();
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationDestinationMetadataUsesSameContinuation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  const std::string pluginPath = "plugin://test.inherited-filter.metadata/";
+  g_directoryCache.ClearDirectory(CURL(pluginPath));
+  window->metadataFilter = inherited;
+  ASSERT_TRUE(window->Admit(pluginPath));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->success = false;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  g_directoryCache.ClearDirectory(CURL(pluginPath));
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFilteredSearchOwnsSelectionUntilAcceptance)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  CFileItem selection(targetPath + "second", false);
+  ASSERT_TRUE(window->AdmitSearch(inherited, selection));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_TRUE(window->queries->calls.empty());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  filterWork();
+  EXPECT_TRUE(window->selections.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ((std::vector<std::string>{selection.GetPath()}), window->selections);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFilteredParentRetainsHistoryUntilAcceptance)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  const auto grandparent = std::string("videodb://movies/genres/");
+  window->SetParentHistory(grandparent, targetPath, inherited, originalPath);
+  // Model the active filter URL without a synchronous query on the child.
+  window->SetFilterPathForTest(window->InheritedPath(originalPath, 2));
+  const auto childHistory = window->HistoryAt();
+  ASSERT_TRUE(window->NavigateParent());
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(childHistory, window->HistoryAt());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(original, window->UnfilteredLabels());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  EXPECT_EQ(1, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath, targetPath}), window->acceptedPaths);
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_FALSE(window->cancel);
+  EXPECT_EQ(targetPath, window->HistoryAt());
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFilterEditRevokesPreparedResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  EXPECT_TRUE(window->queries->calls.empty());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(targetPath, window->finalizedPath);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->FilterForTest("original");
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"original"}), window->PublishedLabels());
+  EXPECT_EQ(0, window->publications);
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationMalformedFilterRejectsBeforeQuery)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  CURL invalid(targetPath);
+  invalid.SetOption("filter", "not-json");
+  ASSERT_TRUE(window->AdmitFolder(invalid.Get()));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(originalFilter, window->FilterPath());
+  EXPECT_EQ((std::vector<std::string>{originalPath}), window->acceptedPaths);
+  EXPECT_FALSE(window->cancel);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedFilterContinuationFailedChildPreservesFilteredOrigin)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CInheritedFilterContinuationTestWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/56789/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  [[maybe_unused]] const auto original = window->PublishedLabels();
+  [[maybe_unused]] const auto originalHistory = window->HistoryAt();
+  [[maybe_unused]] const auto originalFilter = window->FilterPath();
+  const auto filteredOrigin = window->InheritedPath(originalPath, 1);
+  ASSERT_TRUE(window->UpdatePath(filteredOrigin));
+  // The test query writes a simplified URL. Restore a real encoded filter so
+  // the forward admission exercises the production inherited-origin contract.
+  window->SetFilterPathForTest(filteredOrigin);
+  const auto filteredLabels = window->PublishedLabels();
+  const auto originHistory = window->HistoryFilterAt();
+  const auto originPathHistory = window->HistoryAt();
+  window->queries->calls.clear();
+  ASSERT_TRUE(window->AdmitFolder(inherited));
+  auto retrieval = window->TakeWork();
+  ASSERT_TRUE(retrieval);
+  window->backend->finish.Set();
+  retrieval();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(originHistory, window->HistoryFilterAt());
+  EXPECT_EQ(originPathHistory, window->HistoryAt());
+  EXPECT_EQ(filteredLabels, window->PublishedLabels());
+  auto filterWork = window->TakeWork();
+  ASSERT_TRUE(filterWork);
+  window->queries->success = false;
+  filterWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(filteredLabels, window->PublishedLabels());
+  EXPECT_EQ(filteredOrigin, window->FilterPath());
+  EXPECT_EQ(originHistory, window->HistoryFilterAt());
+  EXPECT_EQ(originPathHistory, window->HistoryAt());
+  EXPECT_EQ(1u, window->PublishedFilter());
+  EXPECT_EQ(0, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(targetPath));
+}
+
+TEST(TestGUIMediaWindow, InheritedDirectoryFilterFailureRetainsPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/1/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  const auto original = window->PublishedLabels();
+  const auto originalUnfiltered = window->UnfilteredLabels();
+  const auto originalFilterPath = window->FilterPath();
+  const auto originalHistory = window->HistoryAt();
+  ASSERT_EQ(2u, original.size());
+  window->queries->success = false;
+  EXPECT_FALSE(window->UpdatePath(inherited));
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalUnfiltered, window->UnfilteredLabels());
+  EXPECT_EQ(originalFilterPath, window->FilterPath());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, InheritedDirectoryFilterSuccessQueriesBeforePublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/1/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  const auto original = window->PublishedLabels();
+  const auto originalUnfiltered = window->UnfilteredLabels();
+  const auto originalFilterPath = window->FilterPath();
+  const auto originalHistory = window->HistoryAt();
+  ASSERT_EQ(2u, original.size());
+  window->queries->duringQuery = [&]
+  {
+    EXPECT_EQ(originalPath, window->PublishedPath());
+    EXPECT_EQ(original, window->PublishedLabels());
+    EXPECT_EQ(originalUnfiltered, window->UnfilteredLabels());
+    EXPECT_EQ(originalFilterPath, window->FilterPath());
+    EXPECT_EQ(originalHistory, window->HistoryAt());
+    EXPECT_EQ(0u, window->PublishedFilter());
+  };
+  ASSERT_TRUE(window->UpdatePath(inherited));
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(originalUnfiltered, window->UnfilteredLabels());
+  EXPECT_EQ(targetPath + "?filter=2", window->FilterPath());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, InheritedDirectoryFilterEmptySuccessIsNotFailure)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/1/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  const auto original = window->PublishedLabels();
+  const auto originalUnfiltered = window->UnfilteredLabels();
+  const auto originalFilterPath = window->FilterPath();
+  const auto originalHistory = window->HistoryAt();
+  ASSERT_EQ(2u, original.size());
+  window->queries->empty = true;
+  ASSERT_TRUE(window->UpdatePath(inherited));
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(targetPath, window->PublishedPath());
+  EXPECT_EQ(2u, window->PublishedFilter());
+  EXPECT_EQ(originalUnfiltered, window->UnfilteredLabels());
+  const auto published = window->PublishedLabels();
+  EXPECT_EQ(published.end(), std::find(published.begin(), published.end(), "original"));
+  EXPECT_EQ(published.end(), std::find(published.begin(), published.end(), "second"));
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, InheritedDirectoryFilterSupersessionRejectsPreparedResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/1/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  const auto original = window->PublishedLabels();
+  const auto originalUnfiltered = window->UnfilteredLabels();
+  const auto originalFilterPath = window->FilterPath();
+  const auto originalHistory = window->HistoryAt();
+  ASSERT_EQ(2u, original.size());
+  const std::string replacement = "videodb://movies/years/2026/";
+  window->queries->duringQuery = [&] { EXPECT_TRUE(window->UpdatePath(replacement)); };
+  EXPECT_FALSE(window->UpdatePath(inherited));
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(replacement, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(replacement, window->FilterPath());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, InheritedDirectoryFilterMalformedRuleRetainsPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/1/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  const auto original = window->PublishedLabels();
+  const auto originalUnfiltered = window->UnfilteredLabels();
+  const auto originalFilterPath = window->FilterPath();
+  const auto originalHistory = window->HistoryAt();
+  ASSERT_EQ(2u, original.size());
+  CURL invalid(targetPath);
+  invalid.SetOption("filter", "not-json");
+  EXPECT_FALSE(window->UpdatePath(invalid.Get()));
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalUnfiltered, window->UnfilteredLabels());
+  EXPECT_EQ(originalFilterPath, window->FilterPath());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, InheritedDirectoryFilterDestinationMetadataFilterFailureRetainsPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string originalPath = "videodb://movies/titles/";
+  const std::string targetPath = "videodb://movies/genres/1/";
+  const auto inherited = window->InheritedPath(targetPath, 2);
+  ASSERT_FALSE(inherited.empty());
+  ASSERT_TRUE(window->UpdatePath(originalPath));
+  const auto original = window->PublishedLabels();
+  const auto originalUnfiltered = window->UnfilteredLabels();
+  const auto originalFilterPath = window->FilterPath();
+  const auto originalHistory = window->HistoryAt();
+  ASSERT_EQ(2u, original.size());
+  auto fetch = window->fetch;
+  window->fetch = [fetch, inherited](const std::string& path, CFileItemList& items)
+  {
+    if (!fetch(path, items))
+      return false;
+    items.SetProperty("path.db", inherited);
+    return true;
+  };
+  window->queries->success = false;
+  EXPECT_FALSE(window->UpdatePath(targetPath));
+  EXPECT_EQ((std::vector<unsigned int>{2}), window->queries->calls);
+  EXPECT_EQ(originalPath, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(originalUnfiltered, window->UnfilteredLabels());
+  EXPECT_EQ(originalFilterPath, window->FilterPath());
+  EXPECT_EQ(originalHistory, window->HistoryAt());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationPublishesOnlyAtAcceptance)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  work();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<std::string>{"original"}), window->PublishedLabels());
+  EXPECT_EQ(1u, window->PublishedFilter());
+  EXPECT_EQ(path + "?filter=1", window->FilterPath());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationFailureRetainsPublishedFilter)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  work();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<std::string>{"original"}), window->PublishedLabels());
+  EXPECT_EQ(1u, window->PublishedFilter());
+  EXPECT_EQ(path + "?filter=1", window->FilterPath());
+  const auto accepted = window->PublishedLabels();
+  const auto acceptedPath = window->FilterPath();
+  window->queries->success = false;
+  ASSERT_TRUE(window->Edit(2));
+  work = window->TakeWork();
+  ASSERT_TRUE(work);
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(accepted, window->PublishedLabels());
+  EXPECT_EQ(acceptedPath, window->FilterPath());
+  EXPECT_EQ(1u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationCoalescesLatestDraft)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  ASSERT_TRUE(window->Edit(2));
+  ASSERT_TRUE(window->Edit(3));
+  EXPECT_FALSE(window->TakeWork());
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  EXPECT_EQ((std::vector<unsigned int>{1}), window->queries->calls);
+  work = window->TakeWork();
+  ASSERT_TRUE(work);
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<unsigned int>{1, 3}), window->queries->calls);
+  EXPECT_EQ((std::vector<std::string>{"second"}), window->PublishedLabels());
+  EXPECT_EQ(3u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationNavigationRevokesPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  const std::string next = "plugin://test.advanced-filter-next/";
+  ASSERT_TRUE(window->UpdatePath(next));
+  const auto nextItems = window->PublishedLabels();
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(nextItems, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  EXPECT_FALSE(window->TakeWork());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationTextEditRevokesPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  window->FilterForTest("second");
+  const auto textFiltered = window->PublishedLabels();
+  ASSERT_EQ((std::vector<std::string>{"second"}), textFiltered);
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(textFiltered, window->PublishedLabels());
+  EXPECT_EQ("second", window->GetProperty("filter").asString());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationEmptySuccessPublishes)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  window->queries->empty = true;
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  work();
+  manager.DispatchThreadMessages();
+  const auto labels = window->PublishedLabels();
+  EXPECT_EQ(labels.end(), std::find(labels.begin(), labels.end(), "original"));
+  EXPECT_EQ(labels.end(), std::find(labels.begin(), labels.end(), "second"));
+  EXPECT_EQ(1u, window->PublishedFilter());
+  EXPECT_EQ(path + "?filter=1", window->FilterPath());
+  EXPECT_TRUE(window->IsFiltered());
+  window->queries->empty = false;
+  ASSERT_TRUE(window->Edit(0));
+  work = window->TakeWork();
+  ASSERT_TRUE(work);
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(path, window->FilterPath());
+  EXPECT_FALSE(window->IsFiltered());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationQueueFailureRetainsListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  window->queueSuccess = false;
+  EXPECT_TRUE(window->Edit(1));
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  window->queueSuccess = true;
+  ASSERT_TRUE(window->Edit(2));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(2u, window->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationLegacyFailureRetainsListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_TRUE(window->queries->calls.empty());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  work();
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(0u, window->PublishedFilter());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ((std::vector<std::string>{"original"}), window->PublishedLabels());
+  EXPECT_EQ(1u, window->PublishedFilter());
+  EXPECT_EQ(path + "?filter=1", window->FilterPath());
+  const auto accepted = window->PublishedLabels();
+  const auto acceptedPath = window->FilterPath();
+  window->queries->success = false;
+  window->FilterForTest("second");
+  EXPECT_EQ(accepted, window->PublishedLabels());
+  EXPECT_EQ(acceptedPath, window->FilterPath());
+  EXPECT_EQ(1u, window->PublishedFilter());
+  EXPECT_TRUE(window->GetProperty("filter").asString().empty());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AdvancedFilterPreparationSameIdReplacementRejectsOldCompletion)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.advanced-filter/";
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto original = window->PublishedLabels();
+  ASSERT_EQ(2u, original.size());
+  ASSERT_TRUE(window->Edit(1));
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  manager.Remove(id);
+  auto* replacement = new CAdvancedFilterTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(replacement));
+  ASSERT_TRUE(replacement->UpdatePath(path));
+  ASSERT_TRUE(replacement->Edit(2));
+  auto replacementWork = replacement->TakeWork();
+  ASSERT_TRUE(replacementWork);
+  work();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(original, replacement->PublishedLabels());
+  EXPECT_EQ(0u, replacement->PublishedFilter());
+  replacementWork();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(2u, replacement->PublishedFilter());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, RetainedTextFilterRefreshAccepts)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.retained.textfilter.accepts/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  window->FilterForTest("re");
+  const auto retained = window->PublishedLabels();
+  const auto filterPath = window->FilterPathForTest();
+  ASSERT_EQ("re", window->GetProperty("filter").asString());
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(filterPath, window->FilterPathForTest());
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ((std::vector<std::string>{"refreshed"}), window->PublishedLabels());
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, RetainedTextFilterRefreshFailure)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.retained.textfilter.failure/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  window->FilterForTest("re");
+  const auto retained = window->PublishedLabels();
+  const auto filterPath = window->FilterPathForTest();
+  ASSERT_EQ("re", window->GetProperty("filter").asString());
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(filterPath, window->FilterPathForTest());
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  window->backend->succeed = false;
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, RetainedTextFilterRefreshFilterEdit)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.retained.textfilter.filteredit/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  window->FilterForTest("re");
+  const auto retained = window->PublishedLabels();
+  const auto filterPath = window->FilterPathForTest();
+  ASSERT_EQ("re", window->GetProperty("filter").asString());
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(filterPath, window->FilterPathForTest());
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  manager.DispatchThreadMessages();
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ("re", window->GetProperty("filter").asString());
+  window->FilterForTest("retained");
+  const auto edited = window->PublishedLabels();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(0, window->finalizations);
+  EXPECT_EQ(edited, window->PublishedLabels());
+  EXPECT_EQ("retained", window->GetProperty("filter").asString());
+  CFileItemList cached;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), cached, true));
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, ContextMenuMessageAdmitsPluginRedirect)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CContextMenuBuiltinTestReceiver receiver;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto messenger = CServiceBroker::GetAppMessenger();
+  messenger->SetGUIThread(CThread::GetCurrentThreadId());
+  messenger->RegisterReceiver(&receiver);
+  auto* window = new CSearchResultTestMediaWindow(WINDOW_VIDEO_NAV);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.contextmenu.admitspluginredirect/current/";
+  const std::string next = "plugin://test.contextmenu.admitspluginredirect/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  ASSERT_TRUE(window->BackgroundLoadForTest());
+  const std::string command = "Container.Update(" + next + ")";
+  receiver.execute = [&](const std::string& action)
+  {
+    EXPECT_EQ(command, action);
+    EXPECT_FALSE(window->BackgroundLoadForTest());
+    CGUIMessage update(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+    update.SetStringParam(next);
+    window->OnMessage(update);
+  };
+  window->ExecuteContextAction(command);
+  EXPECT_EQ(1, receiver.calls);
+  EXPECT_TRUE(window->BackgroundLoadForTest());
+  auto work = window->TakeWork();
+  ASSERT_TRUE(work);
+  EXPECT_EQ(current, window->PublishedPath());
+  EXPECT_EQ(original, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  window->backend->finish.Set();
+  work();
+  EXPECT_EQ(current, window->PublishedPath());
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(1, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, ContextMenuMessageKeepsLegacyNonPluginContract)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CContextMenuBuiltinTestReceiver receiver;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto messenger = CServiceBroker::GetAppMessenger();
+  messenger->SetGUIThread(CThread::GetCurrentThreadId());
+  messenger->RegisterReceiver(&receiver);
+  auto* window = new CSearchResultTestMediaWindow(WINDOW_VIDEO_NAV);
+  ASSERT_TRUE(manager.Add(window));
+  const std::string current = "plugin://test.contextmenu.keepslegacynonplugincontract/current/";
+  const std::string next = "memory://test.contextmenu/next/";
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+  ASSERT_TRUE(window->UpdatePath(current));
+  const auto original = window->PublishedLabels();
+  ASSERT_TRUE(window->BackgroundLoadForTest());
+  const std::string command = "Container.Update(" + next + ")";
+  receiver.execute = [&](const std::string& action)
+  {
+    EXPECT_EQ(command, action);
+    EXPECT_FALSE(window->BackgroundLoadForTest());
+    CGUIMessage update(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_UPDATE);
+    update.SetStringParam(next);
+    window->OnMessage(update);
+  };
+  window->ExecuteContextAction(command);
+  EXPECT_EQ(1, receiver.calls);
+  EXPECT_TRUE(window->BackgroundLoadForTest());
+  EXPECT_FALSE(window->TakeWork());
+  EXPECT_EQ(next, window->PublishedPath());
+  EXPECT_EQ(2u, window->requestedPaths.size());
+  EXPECT_EQ(0, window->publications);
+  manager.Remove(window->GetID());
+  g_directoryCache.ClearDirectory(CURL(current));
+  g_directoryCache.ClearDirectory(CURL(next));
+}
+
+TEST(TestGUIMediaWindow, IndependentRefreshPublishesOnlyOnOwnerCompletion)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.independent.refresh.accept/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto retained = window->PublishedLabels();
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  manager.DispatchThreadMessages();
+  ASSERT_TRUE(window->HasWork());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto backend = window->backend;
+  auto work = window->TakeWork();
+  std::thread worker(std::move(work));
+  EXPECT_TRUE(backend->entered.Wait(std::chrono::seconds(5)));
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(0, window->finalizations);
+  CFileItemList before;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), before, true));
+  backend->finish.Set();
+  worker.join();
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(0, window->finalizations);
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->finalizations);
+  EXPECT_EQ((std::vector<std::string>{"refreshed"}), window->PublishedLabels());
+  CFileItemList after;
+  EXPECT_TRUE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(1, window->finalizations);
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, IndependentRefreshCannotPublishAfterNewNavigation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.independent.refresh.cancel/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto retained = window->PublishedLabels();
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  manager.DispatchThreadMessages();
+  ASSERT_TRUE(window->HasWork());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto backend = window->backend;
+  auto work = window->TakeWork();
+  std::thread worker(std::move(work));
+  EXPECT_TRUE(backend->entered.Wait(std::chrono::seconds(5)));
+  const std::string newer = "plugin://test.independent.refresh.newer/";
+  EXPECT_TRUE(window->UpdatePath(newer));
+  EXPECT_EQ(1, backend->cancellations.load());
+  backend->finish.Set();
+  worker.join();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(newer, window->PublishedPath());
+  EXPECT_EQ(0, window->finalizations);
+  CFileItemList after;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, IndependentRefreshFailurePreservesListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.independent.refresh.failure/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto retained = window->PublishedLabels();
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  manager.DispatchThreadMessages();
+  ASSERT_TRUE(window->HasWork());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto backend = window->backend;
+  auto work = window->TakeWork();
+  backend->succeed = false;
+  backend->finish.Set();
+  std::thread worker(std::move(work));
+  worker.join();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(path, window->PublishedPath());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ(0, window->finalizations);
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, IndependentRefreshShutdownRevokesAndRejectsLateCompletion)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(window));
+  const std::string path = "plugin://test.independent.refresh.shutdown/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(window->UpdatePath(path));
+  const auto retained = window->PublishedLabels();
+  window->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  window->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  manager.DispatchThreadMessages();
+  ASSERT_TRUE(window->HasWork());
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  auto backend = window->backend;
+  auto work = window->TakeWork();
+  std::thread worker(std::move(work));
+  EXPECT_TRUE(backend->entered.Wait(std::chrono::seconds(5)));
+  CGUIMediaWindow::CancelOutstandingDirectoryPreparation();
+  CGUIMediaWindow::CancelOutstandingDirectoryPreparation();
+  EXPECT_EQ(1, backend->cancellations.load());
+  backend->finish.Set();
+  worker.join();
+  manager.DispatchThreadMessages();
+  EXPECT_EQ(retained, window->PublishedLabels());
+  EXPECT_EQ(0, window->finalizations);
+  CFileItemList after;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  manager.Remove(WINDOW_VIDEO_NAV);
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, IndependentRefreshCannotTransferToReplacementOrOverfillSlot)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* original = new CIndependentRefreshTestMediaWindow;
+  ASSERT_TRUE(manager.Add(original));
+  const std::string path = "plugin://test.independent.refresh.replacement/";
+  g_directoryCache.ClearDirectory(CURL(path));
+  ASSERT_TRUE(original->UpdatePath(path));
+  original->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+  original->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+  manager.DispatchThreadMessages();
+  ASSERT_TRUE(original->HasWork());
+  auto backend = original->backend;
+  auto work = original->TakeWork();
+  std::thread worker(std::move(work));
+  EXPECT_TRUE(backend->entered.Wait(std::chrono::seconds(5)));
+  manager.Remove(WINDOW_VIDEO_NAV);
+  auto* replacement = new CIndependentRefreshTestMediaWindow;
+  const bool added = manager.Add(replacement);
+  EXPECT_TRUE(added);
+  if (added)
+  {
+    EXPECT_TRUE(replacement->UpdatePath(path));
+    replacement->LeaveForTest(WINDOW_FULLSCREEN_VIDEO);
+    replacement->ReturnForTest(WINDOW_FULLSCREEN_VIDEO);
+    manager.DispatchThreadMessages();
+    // Neither a second independent job nor a blocking refresh may be admitted.
+    EXPECT_FALSE(replacement->HasWork());
+    EXPECT_EQ(1u, replacement->requestedPaths.size());
+  }
+  backend->finish.Set();
+  worker.join();
+  manager.DispatchThreadMessages();
+  if (added)
+  {
+    EXPECT_EQ(path, replacement->PublishedPath());
+    EXPECT_EQ((std::vector<std::string>{"retained"}), replacement->PublishedLabels());
+    EXPECT_EQ(0, replacement->finalizations);
+    manager.Remove(WINDOW_VIDEO_NAV);
+  }
+  CFileItemList after;
+  EXPECT_FALSE(g_directoryCache.GetDirectory(CURL(path), after, true));
+  g_directoryCache.ClearDirectory(CURL(path));
+}
+
+TEST(TestGUIMediaWindow, SupersededFailureDoesNotStartObsoleteFallback)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5161;
+  auto* window = new CPublicationTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+
+  bool nested = false;
+  window->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    if (path == "memory://failed/" && !nested)
+    {
+      nested = true;
+      EXPECT_TRUE(window->UpdatePath("memory://current/"));
+      return false;
+    }
+    items.SetPath(path);
+    items.Add(CFileItemPtr(new CFileItem("current result")));
+    return true;
+  };
+
+  EXPECT_FALSE(window->UpdatePath("memory://failed/"));
+  EXPECT_EQ("memory://current/", window->PublishedPath());
+  EXPECT_EQ(2u, window->requestedPaths.size());
+  EXPECT_EQ("memory://failed/", window->requestedPaths[0]);
+  EXPECT_EQ("memory://current/", window->requestedPaths[1]);
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, AuthoritativeOrdinaryFailureRetainsParentFallback)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5166;
+  auto* window = new CPublicationTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    if (path == "memory://missing/")
+      return false;
+    items.SetPath(path);
+    return true;
+  };
+
+  EXPECT_FALSE(window->UpdatePath("memory://missing/"));
+  ASSERT_EQ(2u, window->requestedPaths.size());
+  EXPECT_EQ("memory://missing/", window->requestedPaths[0]);
+  EXPECT_EQ(window->GetRootPath(), window->requestedPaths[1]);
+  EXPECT_EQ(window->GetRootPath(), window->PublishedPath());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, DeinitializationInvalidatesPreparedDirectoryResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5167;
+  auto* window = new CPublicationTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    if (path == "memory://pending/")
+      window->DeinitForTest();
+    items.SetPath(path);
+    return true;
+  };
+
+  EXPECT_FALSE(window->UpdatePath("memory://pending/"));
+  EXPECT_EQ("?", window->PublishedPath());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, FilterMutationInvalidatesPendingDirectoryPublication)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5168;
+  auto* window = new CPublicationTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    if (path == "memory://pending/")
+      window->FilterForTest("changed");
+    items.SetPath(path);
+    items.Add(CFileItemPtr(new CFileItem("obsolete result")));
+    return true;
+  };
+
+  EXPECT_FALSE(window->UpdatePath("memory://pending/"));
+  EXPECT_EQ("?", window->PublishedPath());
+  const auto labels = window->PublishedLabels();
+  EXPECT_EQ(std::find(labels.begin(), labels.end(), "obsolete result"), labels.end());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, SameIdReplacementRejectsPreparedDirectoryResult)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5162;
+  auto* original = new CPublicationTestMediaWindow(id);
+  auto* replacement = new CPublicationTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(original));
+  original->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    manager.Remove(id);
+    EXPECT_TRUE(manager.Add(replacement));
+    items.SetPath(path);
+    items.Add(CFileItemPtr(new CFileItem("retired result")));
+    return true;
+  };
+
+  EXPECT_FALSE(original->UpdatePath("memory://retired/"));
+  EXPECT_EQ("?", replacement->PublishedPath());
+  EXPECT_TRUE(replacement->PublishedLabels().empty());
+  manager.Remove(id);
+}
+
+TEST(TestGUIMediaWindow, ActivationInvalidatesDirectoryBeforeCloseContinuation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5164;
+  constexpr int nextId = 5165;
+  auto* window = new CPublicationTestMediaWindow(id);
+  auto* nextWindow = new CTestAnimatedWindow(nextId);
+  ASSERT_TRUE(manager.Add(window));
+  ASSERT_TRUE(manager.Add(nextWindow));
+  bool navigateAway = false;
+  window->fetch = [&](const std::string& path, CFileItemList& items)
+  {
+    if (navigateAway && path == "memory://pending/")
+      manager.ActivateWindow(nextId, {}, false, true);
+    items.SetPath(path.empty() ? window->GetRootPath() : path);
+    return true;
+  };
+  manager.ActivateWindow(id);
+  ASSERT_EQ(id, manager.GetActiveWindow());
+  const std::string publishedBeforeClose = window->PublishedPath();
+  navigateAway = true;
+
+  EXPECT_FALSE(window->UpdatePath("memory://pending/"));
+  EXPECT_GT(window->CloseRequests(), 0u);
+  EXPECT_GT(window->Deinitializations(), 0u);
+  EXPECT_EQ(publishedBeforeClose, window->PublishedPath());
+  manager.Remove(id);
+  manager.Remove(nextId);
+}
+
+TEST(TestGUIMediaWindow, SuccessfulEmptyListingPublishesItsRequestedPath)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int id = 5163;
+  auto* window = new CPublicationTestMediaWindow(id);
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [](const std::string& path, CFileItemList& items)
+  {
+    items.SetPath(path);
+    return true;
+  };
+
+  EXPECT_TRUE(window->UpdatePath(window->GetRootPath()));
+  EXPECT_EQ(window->GetRootPath(), window->PublishedPath());
+  manager.Remove(id);
+}
+
+TEST(TestGUIWindowFileManager, SupersededPaneResultCannotOverwriteNewerListing)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CPublicationTestFileManager();
+  ASSERT_TRUE(manager.Add(window));
+  bool nested = false;
+  window->fetch = [&](const std::string& path, bool& cancelled)
+  {
+    if (path == "memory://older/" && !nested)
+    {
+      nested = true;
+      EXPECT_TRUE(window->UpdatePane(0, "memory://newer/"));
+    }
+    auto items = std::make_unique<CFileItemList>();
+    items->SetPath(path);
+    items->Add(CFileItemPtr(new CFileItem(path == "memory://older/" ? "older" : "newer")));
+    return items;
+  };
+
+  EXPECT_FALSE(window->UpdatePane(0, "memory://older/"));
+  EXPECT_EQ("memory://newer/", window->PublishedPath(0));
+  const auto labels = window->PublishedLabels(0);
+  EXPECT_NE(std::find(labels.begin(), labels.end(), "newer"), labels.end());
+  EXPECT_EQ(std::find(labels.begin(), labels.end(), "older"), labels.end());
+  manager.Remove(WINDOW_FILES);
+}
+
+TEST(TestGUIWindowFileManager, CancellationDoesNotStartFallbackNavigation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CPublicationTestFileManager();
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [&](const std::string&, bool& cancelled)
+  {
+    cancelled = true;
+    return std::unique_ptr<CFileItemList>{};
+  };
+
+  EXPECT_FALSE(window->UpdatePane(0, "memory://cancelled/"));
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_EQ("?", window->PublishedPath(0));
+  manager.Remove(WINDOW_FILES);
+}
+
+TEST(TestGUIDialogFileBrowser, SupersededResultCannotOverwriteNewerNavigation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CPublicationTestFileBrowser();
+  const int id = window->GetID();
+  ASSERT_TRUE(manager.Add(window));
+  bool nested = false;
+  window->fetch = [&](const std::string& path, bool& cancelled)
+  {
+    if (path == "memory://older/" && !nested)
+    {
+      nested = true;
+      window->UpdatePath("memory://newer/");
+    }
+    auto items = std::make_unique<CFileItemList>();
+    items->SetPath(path);
+    items->Add(CFileItemPtr(new CFileItem(path == "memory://older/" ? "older" : "newer")));
+    return items;
+  };
+
+  window->UpdatePath("memory://older/");
+  EXPECT_EQ("memory://newer/", window->PublishedPath());
+  const auto labels = window->PublishedLabels();
+  EXPECT_NE(std::find(labels.begin(), labels.end(), "newer"), labels.end());
+  EXPECT_EQ(std::find(labels.begin(), labels.end(), "older"), labels.end());
+  manager.Remove(id);
+}
+
+TEST(TestGUIDialogFileBrowser, SupersededFailureDoesNotStartObsoleteFallback)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CPublicationTestFileBrowser();
+  const int id = window->GetID();
+  ASSERT_TRUE(manager.Add(window));
+  bool nested = false;
+  window->fetch = [&](const std::string& path, bool& cancelled)
+  {
+    if (path == "memory://failed/" && !nested)
+    {
+      nested = true;
+      window->UpdatePath("memory://current/");
+      return std::unique_ptr<CFileItemList>{};
+    }
+    auto items = std::make_unique<CFileItemList>();
+    items->SetPath(path);
+    items->Add(CFileItemPtr(new CFileItem("current")));
+    return items;
+  };
+
+  window->UpdatePath("memory://failed/");
+  ASSERT_EQ(2u, window->requestedPaths.size());
+  EXPECT_EQ("memory://failed/", window->requestedPaths[0]);
+  EXPECT_EQ("memory://current/", window->requestedPaths[1]);
+  EXPECT_EQ("memory://current/", window->PublishedPath());
+  manager.Remove(id);
+}
+
+TEST(TestGUIDialogFileBrowser, CancellationDoesNotStartFallbackNavigation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CPublicationTestFileBrowser();
+  const int id = window->GetID();
+  ASSERT_TRUE(manager.Add(window));
+  window->fetch = [](const std::string&, bool& cancelled)
+  {
+    cancelled = true;
+    return std::unique_ptr<CFileItemList>{};
+  };
+
+  window->UpdatePath("memory://cancelled/");
+  EXPECT_EQ(1u, window->requestedPaths.size());
+  EXPECT_TRUE(window->PublishedPath().empty());
+  manager.Remove(id);
+}
+
 TEST(TestGUIWindowOnAction, DoesNotRecoverFocusBeforeInitialization)
 {
   CTestWinSystem winSystem;
@@ -647,6 +6288,388 @@ TEST(TestGUIWindowTransition, ActivationDefersCloseContinuationToNormalOwnerProg
   EXPECT_EQ(target->Initializations(), 1);
   manager.Remove(5100);
   manager.Remove(5101);
+}
+
+TEST(TestGUIWindowDispatch, ResourceRetirementWaitsForTargetedCallbackExit)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* window = new CResourceRetirementWindow(5150);
+  ASSERT_TRUE(manager.Add(window));
+  window->SetLoaded();
+
+  CGUIMessage message(GUI_MSG_REFRESH_TIMER, 0, 5150);
+  EXPECT_TRUE(manager.SendMessage(message, 5150));
+  EXPECT_TRUE(window->resourcesStillAvailableDuringCallback);
+  EXPECT_FALSE(window->IsLoaded());
+  manager.Remove(5150);
+}
+
+TEST(TestGUIWindowDispatch, BroadcastUsesStrongRegistrationSnapshotDuringNestedMutation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto* recipient = new CNotifyTestWindow(5154);
+  ASSERT_TRUE(manager.Add(recipient));
+  CNotifyTestWindow* replacement = nullptr;
+  bool replaced = false;
+  CTestMessageTarget mutator([&]
+  {
+    if (replaced)
+      return;
+    replaced = true;
+    manager.Remove(5154);
+    replacement = new CNotifyTestWindow(5154);
+    ASSERT_TRUE(manager.Add(replacement));
+    CGUIMessage nested(GUI_MSG_NOTIFY_ALL, 0, 0);
+    manager.SendMessage(nested);
+  });
+  manager.AddMsgTarget(&mutator);
+
+  CGUIMessage broadcast(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(broadcast);
+  EXPECT_EQ(recipient->notifyCount, 0);
+  ASSERT_NE(replacement, nullptr);
+  // The replacement is eligible for nested dispatch only. It is not spliced
+  // into the outer traversal whose original registration was retired.
+  EXPECT_EQ(replacement->notifyCount, 1);
+  manager.RemoveMsgTarget(&mutator);
+  manager.Remove(5154);
+}
+
+TEST(TestGUIWindowDispatch, RemovedDialogRegistrationCannotReceiveOuterOrNestedContinuation)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int retiredId = 5161;
+  constexpr int mutatorId = 5162;
+  auto* retired = new CDispatchMutationWindow(retiredId);
+  auto* mutator = new CDispatchMutationWindow(mutatorId);
+  ASSERT_TRUE(manager.Add(retired));
+  ASSERT_TRUE(manager.Add(mutator));
+  manager.RegisterDialog(retired);
+  manager.RegisterDialog(mutator);
+  bool changed = false;
+  mutator->onRefresh = [&]
+  {
+    if (changed)
+      return;
+    changed = true;
+    manager.RemoveDialog(retiredId);
+    manager.RegisterDialog(retired);
+    CGUIMessage nested(GUI_MSG_REFRESH_TIMER, 0, 0);
+    manager.SendMessage(nested);
+  };
+
+  CGUIMessage outer(GUI_MSG_REFRESH_TIMER, 0, 0);
+  manager.SendMessage(outer);
+  EXPECT_EQ(retired->calls, 1);
+  EXPECT_EQ(mutator->calls, 2);
+  manager.RemoveDialog(mutatorId);
+  manager.RemoveDialog(retiredId);
+  manager.Remove(mutatorId);
+  manager.Remove(retiredId);
+}
+
+TEST(TestGUIWindowDispatch, DialogReplacementIsVisibleOnlyToNestedDispatch)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int targetId = 5165;
+  constexpr int mutatorId = 5166;
+  auto* retired = new CDispatchMutationWindow(targetId);
+  auto* mutator = new CDispatchMutationWindow(mutatorId);
+  ASSERT_TRUE(manager.Add(retired));
+  ASSERT_TRUE(manager.Add(mutator));
+  manager.RegisterDialog(retired);
+  manager.RegisterDialog(mutator);
+  CDispatchMutationWindow* replacement = nullptr;
+  bool changed = false;
+  mutator->onRefresh = [&]
+  {
+    if (changed)
+      return;
+    changed = true;
+    manager.Remove(targetId);
+    replacement = new CDispatchMutationWindow(targetId);
+    ASSERT_TRUE(manager.Add(replacement));
+    manager.RegisterDialog(replacement);
+    CGUIMessage nested(GUI_MSG_REFRESH_TIMER, 0, 0);
+    manager.SendMessage(nested);
+  };
+
+  CGUIMessage outer(GUI_MSG_REFRESH_TIMER, 0, 0);
+  manager.SendMessage(outer);
+  EXPECT_EQ(retired->calls, 0);
+  ASSERT_NE(replacement, nullptr);
+  EXPECT_EQ(replacement->calls, 1);
+  manager.RemoveDialog(mutatorId);
+  manager.Remove(mutatorId);
+  manager.Remove(targetId);
+}
+
+TEST(TestGUIWindowDispatch, WindowAliasRemovalRevokesOnlyThatBroadcastRecipient)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  constexpr int primaryId = 5163;
+  constexpr int aliasId = 5164;
+  auto* window = new CAliasNotifyTestWindow(primaryId, aliasId);
+  ASSERT_TRUE(manager.Add(window));
+  bool aliasRetired = false;
+  CTestMessageTarget retireAlias([&]
+  {
+    if (!aliasRetired)
+    {
+      aliasRetired = true;
+      manager.Remove(aliasId);
+    }
+  });
+  manager.AddMsgTarget(&retireAlias);
+
+  CGUIMessage broadcast(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(broadcast);
+  EXPECT_EQ(window->notifyCount, 1);
+  manager.RemoveMsgTarget(&retireAlias);
+  manager.Remove(primaryId);
+}
+
+TEST(TestGUIWindowTransition, ReplacedDestinationIsRejectedAfterCloseCallback)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+  constexpr int sourceId = 5151;
+  constexpr int destinationId = 5152;
+  auto* source = new CReplaceDestinationOnCloseWindow(sourceId, manager, destinationId);
+  auto* destination = new CTestAnimatedWindow(destinationId);
+  ASSERT_TRUE(manager.Add(source));
+  ASSERT_TRUE(manager.Add(destination));
+  const auto originalDestination = manager.GetWindowIdentity(destinationId);
+  manager.ActivateWindow(sourceId);
+  manager.ActivateWindow(destinationId);
+  for (int i = 0; i < 4; ++i)
+    manager.FrameMove();
+  manager.AfterRender();
+  manager.FrameMove();
+
+  EXPECT_EQ(source->deinitCalls, 1);
+  EXPECT_EQ(manager.GetActiveWindow(), sourceId);
+  const auto currentDestination = manager.GetWindowIdentity(destinationId);
+  EXPECT_TRUE(originalDestination.owner_before(currentDestination) ||
+              currentDestination.owner_before(originalDestination));
+  EXPECT_FALSE(static_cast<CTestAnimatedWindow*>(manager.GetWindow(destinationId))->Activated());
+  manager.Remove(sourceId);
+  manager.Remove(destinationId);
+}
+
+TEST(TestApplicationEventWait, PrivateOperationAdmitsExternalCallerAndRestoresRecursiveOwners)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedAppMessengerRegistration messengerRegistration;
+  g_application.LockFrameMoveGuard();
+  g_application.LockFrameMoveGuard();
+  CEvent admitted;
+  std::thread external([&]
+  {
+    g_application.LockFrameMoveGuard();
+    admitted.Set();
+    g_application.UnlockFrameMoveGuard();
+  });
+
+  const bool completed = g_application.RunWithExternalCalls(
+      [&] { return admitted.Wait(std::chrono::seconds(2)); });
+  external.join();
+  EXPECT_TRUE(completed);
+  g_application.UnlockFrameMoveGuard();
+  g_application.UnlockFrameMoveGuard();
+  // A fresh external acquisition after the operation proves both recursive
+  // ownership levels were restored to the original caller.
+  g_application.LockFrameMoveGuard();
+  g_application.UnlockFrameMoveGuard();
+}
+
+TEST(TestGUIWindowDispatch, ModalActionTransitionDoesNotRetargetUnderlyingAction)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  auto& manager = gui.GetWindowManager();
+  constexpr int oldWindowId = 5155;
+  constexpr int newWindowId = 5156;
+  auto* oldWindow = new CTestActionWindow(oldWindowId);
+  auto* newWindow = new CTestActionWindow(newWindowId);
+  auto* dialog = new CActionTransitionDialog(manager, newWindowId);
+  ASSERT_TRUE(manager.Add(oldWindow));
+  ASSERT_TRUE(manager.Add(newWindow));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(oldWindowId);
+  manager.RegisterDialog(dialog);
+  ASSERT_EQ(manager.GetTopmostModalDialog(), WINDOW_DIALOG_FULLSCREEN_INFO);
+
+  EXPECT_FALSE(manager.OnAction(CAction(ACTION_MOVE_LEFT)));
+  EXPECT_EQ(dialog->actions, 1);
+  EXPECT_EQ(manager.GetActiveWindow(), newWindowId);
+  EXPECT_EQ(oldWindow->actions, 0);
+  EXPECT_EQ(newWindow->actions, 0);
+  manager.RemoveDialog(dialog->GetID());
+  manager.Remove(oldWindowId);
+  manager.Remove(newWindowId);
+  manager.Remove(dialog->GetID());
+}
+
+TEST(TestGUIWindowDispatch, MessageTargetCanUnregisterItselfDuringBroadcast)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  CTestMessageTarget self;
+  CTestMessageTarget later;
+  self.SetOnMessage([&] { manager.RemoveMsgTarget(&self); });
+  manager.AddMsgTarget(&self);
+  manager.AddMsgTarget(&later);
+
+  CGUIMessage first(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(first);
+  CGUIMessage second(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(second);
+
+  EXPECT_EQ(self.calls, 1);
+  EXPECT_EQ(later.calls, 2);
+  manager.RemoveMsgTarget(&later);
+}
+
+TEST(TestGUIWindowDispatch, MessageTargetRemovalReplacementAndNestedBroadcastUseExactRegistration)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  std::vector<std::string> order;
+  CTestMessageTarget replacement([&] { order.emplace_back("B"); });
+  bool changed = false;
+  CTestMessageTarget first([&]
+  {
+    order.emplace_back("A");
+    if (changed)
+      return;
+    changed = true;
+    manager.RemoveMsgTarget(&replacement);
+    manager.AddMsgTarget(&replacement);
+    CGUIMessage nested(GUI_MSG_NOTIFY_ALL, 0, 0);
+    manager.SendMessage(nested);
+  });
+  manager.AddMsgTarget(&first);
+  manager.AddMsgTarget(&replacement);
+
+  CGUIMessage outer(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(outer);
+  EXPECT_EQ(order, (std::vector<std::string>{"A", "A", "B"}));
+
+  order.clear();
+  CGUIMessage next(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(next);
+  EXPECT_EQ(order, (std::vector<std::string>{"A", "B"}));
+  manager.RemoveMsgTarget(&first);
+  manager.RemoveMsgTarget(&replacement);
+}
+
+TEST(TestGUIWindowDispatch, DuplicateMessageTargetRegistrationsPreserveRecipientMultiplicity)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  CTestMessageTarget target;
+  manager.AddMsgTarget(&target);
+  manager.AddMsgTarget(&target);
+
+  CGUIMessage broadcast(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(broadcast);
+  EXPECT_EQ(2, target.calls);
+  manager.RemoveMsgTarget(&target);
+
+  CGUIMessage afterRemoval(GUI_MSG_NOTIFY_ALL, 0, 0);
+  manager.SendMessage(afterRemoval);
+  EXPECT_EQ(2, target.calls);
+}
+
+TEST(TestGUIWindowDispatch, RemovingMessageTargetWaitsForConcurrentCallbackRetirement)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  std::promise<void> entered;
+  std::promise<void> resume;
+  auto resumeFuture = resume.get_future().share();
+  std::atomic<int> calls{0};
+  auto target = std::make_unique<CTestMessageTarget>([&]
+  {
+    entered.set_value();
+    ++calls;
+    resumeFuture.wait();
+  });
+  manager.AddMsgTarget(target.get());
+
+  std::thread dispatch([&]
+  {
+    CGUIMessage message(GUI_MSG_NOTIFY_ALL, 0, 0);
+    manager.SendMessage(message);
+  });
+  auto enteredFuture = entered.get_future();
+  const bool callbackEntered =
+      enteredFuture.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+  if (!callbackEntered)
+  {
+    resume.set_value();
+    dispatch.join();
+    FAIL() << "message target callback did not begin";
+  }
+
+  std::promise<void> removed;
+  auto removedFuture = removed.get_future();
+  std::thread retirement([&]
+  {
+    manager.RemoveMsgTarget(target.get());
+    target.reset();
+    removed.set_value();
+  });
+  EXPECT_EQ(removedFuture.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+  resume.set_value();
+  dispatch.join();
+  retirement.join();
+  EXPECT_EQ(removedFuture.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+  EXPECT_EQ(calls.load(), 1);
+  EXPECT_FALSE(target);
 }
 
 TEST(TestGUIWindowTransition, PreviousWindowDefersHistoryMutationUntilCloseCompletes)
@@ -1190,7 +7213,7 @@ TEST(TestGUIWindowTransition, DormantDialogsDoNotProcessButCloseAndPollingObliga
 
     void SetPreviouslyRunning() { m_wasRunning = true; }
     void SetActiveForTest(bool active) { m_active = active; }
-    void SetClosingForTest(bool closing) { m_closing = closing; }
+    void SetClosingForTest(bool closing) { SetWindowClosing(closing); }
     void InstallVisibilityCondition(const std::string& expression = "true")
     {
       m_visibleCondition = CServiceBroker::GetGUI()->GetInfoManager().Register(expression, GetID());
@@ -2978,7 +9001,7 @@ TEST(TestGUIWindowTransition, BusyDialogRetainsOnlyActiveOrCleanupProcessing)
     void SetLastVisible(bool visible) { m_bLastVisible = visible; }
     void SetPreviouslyRunning(bool running) { m_wasRunning = running; }
     void SetActiveForTest(bool active) { m_active = active; }
-    void SetClosingForTest(bool closing) { m_closing = closing; }
+    void SetClosingForTest(bool closing) { SetWindowClosing(closing); }
   };
   CTestBusyDialog dialog;
   EXPECT_FALSE(dialog.NeedsDialogProcessing());
@@ -3005,7 +9028,7 @@ TEST(TestGUIWindowTransition, DormantSettingsDialogRetainsVisibilityAndCleanup)
     CTestSettingsDialog() : CGUIDialogSettingsBase(5493, "") {}
     void SetActiveForTest(bool value) { m_active = value; }
     void SetPreviouslyRunning(bool value) { m_wasRunning = value; }
-    void SetClosingForTest(bool value) { m_closing = value; }
+    void SetClosingForTest(bool value) { SetWindowClosing(value); }
   protected:
     std::shared_ptr<CSettingSection> GetSection() override { return {}; }
     std::shared_ptr<CSetting> GetSetting(const std::string&) override { return {}; }
@@ -3184,6 +9207,7 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   ASSERT_TRUE(manager.Add(new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO)));
   manager.ActivateWindow(WINDOW_HOME);
   ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
+  EXPECT_FALSE(manager.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO));
   expression = info.Register("Window.IsActive(FullscreenVideo)", WINDOW_ID);
   ASSERT_TRUE(expression);
   check(false, true);
@@ -3192,6 +9216,7 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   manager.AfterRender();
   manager.FrameMove();
   ASSERT_EQ(manager.GetActiveWindow(), WINDOW_FULLSCREEN_VIDEO);
+  EXPECT_TRUE(manager.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO));
   EXPECT_GT(work.SnapshotGuiWork(), beforeHistory);
   check(true, true);
   const auto afterHistory = work.SnapshotGuiWork();
@@ -3199,6 +9224,7 @@ TEST(TestGUIProcessingObservation, NumericWindowActivityRetainsOpaqueDialogFallb
   manager.AfterRender();
   manager.FrameMove();
   ASSERT_EQ(manager.GetActiveWindow(), WINDOW_HOME);
+  EXPECT_FALSE(manager.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO));
   EXPECT_GT(work.SnapshotGuiWork(), afterHistory);
   check(false, true);
 }
@@ -4197,7 +10223,7 @@ TEST(TestGUIProcessingObservation, SettledDialogTimerRevokesVisibilityOnlyAdmiss
       m_wasRunning = true;
       m_hasProcessed = true;
     }
-    void SetClosingForTest(bool value) { m_closing = value; }
+    void SetClosingForTest(bool value) { SetWindowClosing(value); }
     void SetPreviouslyRunning(bool value) { m_wasRunning = value; }
   } dialog;
   EXPECT_FALSE(dialog.HasSettledVisibilityProcessingState());
@@ -4954,6 +10980,115 @@ TEST(TestGUIProcessingObservation, NativePointerVisibilityPublishesDeadlineIntoT
 
 namespace
 {
+class FacetQueryDialog : public CGUIDialogMediaFilter
+{
+public:
+  using CGUIDialogMediaFilter::GetFacetOptions;
+  using CGUIDialogMediaFilter::GetItems;
+  bool success{true};
+  std::vector<CFileItemPtr> results;
+
+protected:
+  bool QueryFacetItems(const Filter&, CFileItemList& items, bool) override
+  {
+    for (const auto& item : results)
+      items.Add(item);
+    return success;
+  }
+};
+} // namespace
+
+TEST(TestGUIMediaWindow, FacetQueryFailureDiscardsPartialOptions)
+{
+  FacetQueryDialog dialog;
+  CGUIDialogMediaFilter::Filter filter{};
+  dialog.results.emplace_back(std::make_shared<CFileItem>("partial"));
+  dialog.success = false;
+  std::vector<std::string> options{"accepted"};
+  EXPECT_EQ(-1, dialog.GetItems(filter, options));
+  EXPECT_EQ((std::vector<std::string>{"accepted"}), options);
+}
+
+TEST(TestGUIMediaWindow, FacetQuerySuccessfulEmptyReplacesOptions)
+{
+  FacetQueryDialog dialog;
+  CGUIDialogMediaFilter::Filter filter{};
+  std::vector<std::string> options{"accepted"};
+  EXPECT_EQ(0, dialog.GetItems(filter, options));
+  EXPECT_TRUE(options.empty());
+}
+
+TEST(TestGUIMediaWindow, FacetQueryCountFailureIsNotZero)
+{
+  FacetQueryDialog dialog;
+  CGUIDialogMediaFilter::Filter filter{};
+  auto item = std::make_shared<CFileItem>();
+  item->SetProperty("total", 0);
+  dialog.results.emplace_back(item);
+  std::vector<std::string> options;
+  dialog.success = false;
+  EXPECT_EQ(-1, dialog.GetItems(filter, options, true));
+  dialog.success = true;
+  EXPECT_EQ(0, dialog.GetItems(filter, options, true));
+  item->SetProperty("total", 7);
+  EXPECT_EQ(7, dialog.GetItems(filter, options, true));
+}
+
+TEST(TestGUIMediaWindow, FacetQueryRejectsMalformedCounts)
+{
+  FacetQueryDialog dialog;
+  CGUIDialogMediaFilter::Filter filter{};
+  auto item = std::make_shared<CFileItem>();
+  dialog.results.emplace_back(item);
+  std::vector<std::string> options;
+  EXPECT_EQ(-1, dialog.GetItems(filter, options, true));
+  item->SetProperty("total", -1);
+  EXPECT_EQ(-1, dialog.GetItems(filter, options, true));
+  item->SetProperty("total", "not a count");
+  EXPECT_EQ(-1, dialog.GetItems(filter, options, true));
+  item->SetProperty("total", static_cast<uint64_t>(1) << 40);
+  EXPECT_EQ(-1, dialog.GetItems(filter, options, true));
+  dialog.results.emplace_back(std::make_shared<CFileItem>());
+  EXPECT_EQ(-1, dialog.GetItems(filter, options, true));
+}
+
+TEST(TestGUIMediaWindow, FacetQueryFailureRetainsAcceptedOptionsUntilEmptySuccess)
+{
+  FacetQueryDialog dialog;
+  CGUIDialogMediaFilter::Filter filter{};
+  dialog.results.emplace_back(std::make_shared<CFileItem>("accepted"));
+  dialog.results.back()->SetLabel("accepted");
+  std::vector<std::string> options;
+  dialog.GetFacetOptions(filter, options);
+  ASSERT_EQ((std::vector<std::string>{"accepted"}), options);
+  dialog.results.clear();
+  dialog.results.emplace_back(std::make_shared<CFileItem>("partial"));
+  dialog.success = false;
+  dialog.GetFacetOptions(filter, options);
+  EXPECT_EQ((std::vector<std::string>{"accepted"}), options);
+  dialog.results.clear();
+  dialog.success = true;
+  dialog.GetFacetOptions(filter, options);
+  EXPECT_TRUE(options.empty());
+}
+
+TEST(TestGUIMediaWindow, FacetQueryInitialFailureRetainsSelectedRuleValues)
+{
+  FacetQueryDialog dialog;
+  CGUIDialogMediaFilter::Filter filter{};
+  KODI::PLAYLIST::CSmartPlaylistRule rule;
+  rule.m_parameter = {"selected"};
+  filter.rule = &rule;
+  dialog.success = false;
+  std::vector<std::string> options;
+  dialog.GetFacetOptions(filter, options);
+  EXPECT_EQ((std::vector<std::string>{"selected"}), options);
+  EXPECT_EQ((std::vector<std::string>{"selected"}), rule.m_parameter);
+  EXPECT_TRUE(filter.facetOptions.empty());
+}
+
+namespace
+{
 int RegisterTestSkinVariable(CGUIInfoManager& manager, const char* xmlText, int context = 0)
 {
   CXBMCTinyXML xml;
@@ -5117,4 +11252,486 @@ TEST(TestSkinVariableEvaluation, EmptyMappedAndNonFileItemValuesMatchFreshLabels
   EXPECT_EQ(literal->GetValue(0), "constant");
   EXPECT_TRUE(literal->GetValue(0, false, &nonFile).empty());
   EXPECT_EQ(literal->GetValue(0, false, &item), "constant");
+}
+
+namespace
+{
+class RangeQueryDialog : public CGUIDialogMediaFilter
+{
+public:
+  using CGUIDialogMediaFilter::GetRange;
+  using CGUIDialogMediaFilter::ReadPreparedIntegerRange;
+  using CGUIDialogMediaFilter::IntegerRanges;
+  using CGUIDialogMediaFilter::IsDynamicRange;
+  bool GetRange(const Filter& filter, int& min, int& interval, int& max)
+  {
+    return ResolveIntegerRange(m_mediaType, filter.field, min, interval, max,
+      [this](const std::string&, const std::string&, int& low, int& high,
+             const CDatabase::Filter&)
+      {
+        ++queries;
+        low = lower;
+        high = upper;
+        return success;
+      });
+  }
+  void SetMediaType(const std::string& type) { m_mediaType = type; }
+  bool success{true};
+  int lower{1};
+  int upper{12};
+  int queries{0};
+
+};
+} // namespace
+
+TEST(TestGUIMediaWindow, RangeQueryFailureDoesNotChangeBoundsOrInterval)
+{
+  RangeQueryDialog dialog;
+  dialog.SetMediaType("songs");
+  dialog.success = false;
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::TIME;
+  int lower = 101, step = 102, upper = 103;
+  EXPECT_FALSE(dialog.GetRange(filter, lower, step, upper));
+  EXPECT_EQ(101, lower);
+  EXPECT_EQ(102, step);
+  EXPECT_EQ(103, upper);
+  EXPECT_EQ(1, dialog.queries);
+}
+
+TEST(TestGUIMediaWindow, RangeQuerySuccessPreservesFieldSpecificInterval)
+{
+  RangeQueryDialog dialog;
+  dialog.SetMediaType("episodes");
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::AIR_DATE;
+  int lower = 0, step = 0, upper = 0;
+  ASSERT_TRUE(dialog.GetRange(filter, lower, step, upper));
+  EXPECT_EQ(1, lower);
+  EXPECT_EQ(60 * 60 * 24 * 7, step);
+  EXPECT_EQ(12, upper);
+  EXPECT_EQ(1, dialog.queries);
+  dialog.SetMediaType("songs");
+  filter.field = Field::TIME;
+  ASSERT_TRUE(dialog.GetRange(filter, lower, step, upper));
+  EXPECT_EQ(10, step);
+  filter.field = Field::PLAYCOUNT;
+  ASSERT_TRUE(dialog.GetRange(filter, lower, step, upper));
+  EXPECT_EQ(1, step);
+  dialog.lower = 0;
+  dialog.upper = 0;
+  ASSERT_TRUE(dialog.GetRange(filter, lower, step, upper));
+  EXPECT_EQ(0, lower);
+  EXPECT_EQ(0, upper);
+  EXPECT_EQ(4, dialog.queries);
+}
+
+TEST(TestGUIMediaWindow, RangeQueryStaticRatingsDoNotAcquireDatabase)
+{
+  RangeQueryDialog dialog;
+  dialog.SetMediaType("movies");
+  dialog.success = false;
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::USER_RATING;
+  int lower = 1, step = 2, upper = 3;
+  ASSERT_TRUE(dialog.GetRange(filter, lower, step, upper));
+  EXPECT_EQ(0, lower);
+  EXPECT_EQ(1, step);
+  EXPECT_EQ(10, upper);
+  filter.field = Field::RATING;
+  float low = 1, interval = 2, high = 3;
+  ASSERT_TRUE(dialog.GetRange(filter, low, interval, high));
+  EXPECT_FLOAT_EQ(0.0f, low);
+  EXPECT_FLOAT_EQ(0.1f, interval);
+  EXPECT_FLOAT_EQ(10.0f, high);
+  EXPECT_EQ(0, dialog.queries);
+}
+
+TEST(TestGUIMediaWindow, RangeQueryRejectsInvertedBounds)
+{
+  RangeQueryDialog dialog;
+  dialog.SetMediaType("songs");
+  dialog.lower = 12;
+  dialog.upper = 1;
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::PLAYCOUNT;
+  int lower = 101, step = 102, upper = 103;
+  EXPECT_FALSE(dialog.GetRange(filter, lower, step, upper));
+  EXPECT_EQ(101, lower);
+  EXPECT_EQ(102, step);
+  EXPECT_EQ(103, upper);
+}
+
+namespace
+{
+class FacetCountPreparationDialog : public CGUIDialogMediaFilter
+{
+public:
+  using CGUIDialogMediaFilter::FacetCountPreparation;
+  using CGUIDialogMediaFilter::FacetCountRequest;
+  using CGUIDialogMediaFilter::ReadFacetCount;
+
+  static std::shared_ptr<FacetCountRequest> Request(const std::string& draft)
+  {
+    auto request = std::make_shared<FacetCountRequest>();
+    request->token = std::make_shared<CFileItem>();
+    request->draft = draft;
+    request->path = "videodb://movies/titles/";
+    request->mediaType = "movies";
+    request->fields.emplace("genre", Field::GENRE);
+    return request;
+  }
+};
+} // namespace
+
+TEST(TestGUIMediaWindow, FacetCountPreparationAdmitsOneBatch)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  EXPECT_EQ(first, state.Start());
+  EXPECT_FALSE(state.Start());
+  EXPECT_EQ(first, state.Complete(first->token));
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(first->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationCoalescesToNewestDraft)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  auto middle = FacetCountPreparationDialog::Request("middle");
+  auto latest = FacetCountPreparationDialog::Request("latest");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Submit(middle);
+  state.Submit(latest);
+  EXPECT_TRUE(first->cancelled.load());
+  EXPECT_TRUE(middle->cancelled.load());
+  EXPECT_FALSE(latest->cancelled.load());
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_EQ(latest, state.Start());
+  EXPECT_EQ(latest, state.Complete(latest->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationRejectsUnrelatedCompletion)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  auto unrelated = FacetCountPreparationDialog::Request("other");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  EXPECT_FALSE(state.Complete(unrelated->token));
+  EXPECT_FALSE(state.Complete({}));
+  EXPECT_FALSE(state.Start());
+  EXPECT_EQ(first, state.Complete(first->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationCloseRevokesPublication)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Invalidate();
+  EXPECT_TRUE(first->cancelled.load());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_FALSE(state.Start());
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationReopenWaitsForRetirement)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("same");
+  auto reopened = FacetCountPreparationDialog::Request("same");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Invalidate();
+  EXPECT_FALSE(state.Matches(*reopened));
+  state.Submit(reopened);
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_EQ(reopened, state.Start());
+  EXPECT_EQ(reopened, state.Complete(reopened->token));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationMatchesOnlyExactSnapshot)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  auto same = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  EXPECT_TRUE(state.Matches(*same));
+  same->path = "videodb://tvshows/titles/";
+  EXPECT_FALSE(state.Matches(*same));
+  same->path = first->path;
+  same->fields.emplace("actor", Field::ACTOR);
+  EXPECT_FALSE(state.Matches(*same));
+  same->fields = first->fields;
+  same->draft = "second";
+  EXPECT_FALSE(state.Matches(*same));
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationSubmissionFailureAllowsRetry)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto first = FacetCountPreparationDialog::Request("first");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  // The owner retires an unqueued request without publishing any counts.
+  ASSERT_EQ(first, state.Complete(first->token));
+  EXPECT_TRUE(first->counts.empty());
+  EXPECT_FALSE(state.Start());
+  auto retry = FacetCountPreparationDialog::Request("first");
+  state.Submit(retry);
+  EXPECT_EQ(retry, state.Start());
+}
+
+TEST(TestGUIMediaWindow, FacetCountPreparationUsesSharedCountValidation)
+{
+  CFileItemList items;
+  EXPECT_EQ(0, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+  auto item = std::make_shared<CFileItem>();
+  items.Add(item);
+  EXPECT_EQ(-1, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+  item->SetProperty("total", 13);
+  EXPECT_EQ(13, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+  item->SetProperty("total", -1);
+  EXPECT_EQ(-1, FacetCountPreparationDialog::ReadFacetCount(items, Field::GENRE));
+}
+
+namespace
+{
+class FacetPickerPreparationDialog : public FacetCountPreparationDialog
+{
+public:
+  using CGUIDialogMediaFilter::AcceptFacetPickerOptions;
+  using CGUIDialogMediaFilter::GetStringListOptions;
+  int queries{0};
+
+  void SeedOptions(const std::vector<std::string>& values)
+  {
+    Filter filter{};
+    filter.field = Field::GENRE;
+    filter.facetOptions = values;
+    m_filters["genre"] = std::move(filter);
+  }
+
+protected:
+  bool QueryFacetItems(const Filter&, CFileItemList&, bool) override
+  {
+    ++queries;
+    return false;
+  }
+};
+} // namespace
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationMatchesExactControlAndFocus)
+{
+  FacetPickerPreparationDialog::FacetCountPreparation state;
+  auto first = FacetPickerPreparationDialog::Request("draft");
+  auto next = FacetPickerPreparationDialog::Request("draft");
+  first->pickerControl = next->pickerControl = 50;
+  first->focusControl = next->focusControl = 50;
+  state.Submit(first);
+  EXPECT_TRUE(state.Matches(*next));
+  next->pickerControl = 51;
+  EXPECT_FALSE(state.Matches(*next));
+  next->pickerControl = 50;
+  next->focusControl = 51;
+  EXPECT_FALSE(state.Matches(*next));
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationSupersededResultCannotPublish)
+{
+  FacetPickerPreparationDialog::FacetCountPreparation state;
+  auto first = FacetPickerPreparationDialog::Request("first");
+  auto second = FacetPickerPreparationDialog::Request("second");
+  state.Submit(first);
+  ASSERT_EQ(first, state.Start());
+  state.Submit(second);
+  first->options.emplace("genre", std::vector<std::string>{"obsolete"});
+  EXPECT_TRUE(first->cancelled.load());
+  EXPECT_FALSE(state.Complete(first->token));
+  EXPECT_EQ(second, state.Start());
+  EXPECT_EQ(second, state.Complete(second->token));
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationFailureRetainsAcceptedOptions)
+{
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::GENRE;
+  filter.facetOptions = {"accepted"};
+  auto request = FacetPickerPreparationDialog::Request("draft");
+  EXPECT_FALSE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_EQ((std::vector<std::string>{"accepted"}), filter.facetOptions);
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationEmptySuccessReplacesAcceptedOptions)
+{
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::GENRE;
+  filter.facetOptions = {"accepted"};
+  auto request = FacetPickerPreparationDialog::Request("draft");
+  request->options.emplace("genre", std::vector<std::string>{});
+  EXPECT_TRUE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_TRUE(filter.facetOptions.empty());
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationWrongFieldAndCancelledResultsRejected)
+{
+  CGUIDialogMediaFilter::Filter filter{};
+  filter.field = Field::ACTOR;
+  filter.facetOptions = {"accepted"};
+  auto request = FacetPickerPreparationDialog::Request("draft");
+  request->options.emplace("genre", std::vector<std::string>{"prepared"});
+  EXPECT_FALSE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  filter.field = Field::GENRE;
+  request->cancelled.store(true);
+  EXPECT_FALSE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_EQ((std::vector<std::string>{"accepted"}), filter.facetOptions);
+  request->cancelled.store(false);
+  EXPECT_TRUE(FacetPickerPreparationDialog::AcceptFacetPickerOptions(filter, *request, "genre"));
+  EXPECT_EQ((std::vector<std::string>{"prepared"}), filter.facetOptions);
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationOptionFillerDoesNotQueryDatabase)
+{
+  FacetPickerPreparationDialog dialog;
+  auto setting = std::make_shared<CSettingString>("genre");
+  std::vector<StringSettingOption> options;
+  std::string current = "unchanged";
+  dialog.SeedOptions({"accepted", "second"});
+  dialog.GetStringListOptions(setting, options, current);
+  ASSERT_EQ(2u, options.size());
+  EXPECT_EQ("accepted", options[0].value);
+  EXPECT_EQ("second", options[1].label);
+  EXPECT_EQ("unchanged", current);
+  EXPECT_EQ(0, dialog.queries);
+  options.clear();
+  dialog.SeedOptions({});
+  dialog.GetStringListOptions(setting, options, current);
+  EXPECT_TRUE(options.empty());
+  EXPECT_EQ(0, dialog.queries);
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationDeferredOptionsAreExplicitOptIn)
+{
+  CSettingControlList ordinary;
+  CSettingControlList deferred;
+  EXPECT_FALSE(ordinary.HasDeferredOptions());
+  deferred.SetDeferredOptions(true);
+  EXPECT_TRUE(deferred.HasDeferredOptions());
+  EXPECT_FALSE(ordinary.HasDeferredOptions());
+}
+
+TEST(TestGUIMediaWindow, FacetPickerPreparationRetirementPreservesNewDialogRequest)
+{
+  FacetPickerPreparationDialog::FacetCountPreparation state;
+  auto oldRequest = FacetPickerPreparationDialog::Request("same");
+  auto newRequest = FacetPickerPreparationDialog::Request("same");
+  state.Submit(oldRequest);
+  ASSERT_EQ(oldRequest, state.Start());
+  state.Invalidate();
+  state.Submit(newRequest);
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(oldRequest->token));
+  ASSERT_EQ(newRequest, state.Start());
+  EXPECT_EQ(newRequest, state.Complete(newRequest->token));
+}
+
+TEST(TestGUIMediaWindow, RangePreparationMissingResultCannotFabricateBounds)
+{
+  int low = 11, step = 12, high = 13;
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::TIME, {},
+                                                          low, step, high));
+  EXPECT_EQ(11, low);
+  EXPECT_EQ(12, step);
+  EXPECT_EQ(13, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationReadsOnlyAcceptedField)
+{
+  const RangeQueryDialog::IntegerRanges ranges{{Field::TIME, {10, 10, 100}}};
+  int low = 0, step = 0, high = 0;
+  ASSERT_TRUE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::TIME, ranges,
+                                                         low, step, high));
+  EXPECT_EQ(10, low);
+  EXPECT_EQ(10, step);
+  EXPECT_EQ(100, high);
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::PLAYCOUNT, ranges,
+                                                          low, step, high));
+  EXPECT_EQ(100, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationRejectsInvalidPreparedBounds)
+{
+  const RangeQueryDialog::IntegerRanges ranges{{Field::TIME, {100, 10, 10}},
+                                               {Field::YEAR, {1980, 0, 2026}}};
+  int low = 11, step = 12, high = 13;
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::TIME, ranges,
+                                                          low, step, high));
+  EXPECT_FALSE(RangeQueryDialog::ReadPreparedIntegerRange("songs", Field::YEAR, ranges,
+                                                          low, step, high));
+  EXPECT_EQ(11, low);
+  EXPECT_EQ(12, step);
+  EXPECT_EQ(13, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationStaticRatingNeedsNoPreparedResult)
+{
+  int low = 0, step = 0, high = 0;
+  EXPECT_FALSE(RangeQueryDialog::IsDynamicRange(Field::USER_RATING));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::YEAR));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::AIR_DATE));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::TIME));
+  EXPECT_TRUE(RangeQueryDialog::IsDynamicRange(Field::PLAYCOUNT));
+  ASSERT_TRUE(RangeQueryDialog::ReadPreparedIntegerRange("movies", Field::USER_RATING, {},
+                                                         low, step, high));
+  EXPECT_EQ(0, low);
+  EXPECT_EQ(1, step);
+  EXPECT_EQ(10, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationSuccessfulEmptyIsNotFailure)
+{
+  const RangeQueryDialog::IntegerRanges ranges{{Field::YEAR, {0, 1, 0}}};
+  int low = 11, step = 12, high = 13;
+  ASSERT_TRUE(RangeQueryDialog::ReadPreparedIntegerRange("movies", Field::YEAR, ranges,
+                                                         low, step, high));
+  EXPECT_EQ(0, low);
+  EXPECT_EQ(1, step);
+  EXPECT_EQ(0, high);
+}
+
+TEST(TestGUIMediaWindow, RangePreparationSupersededOpenCannotPublish)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto old = FacetCountPreparationDialog::Request("old");
+  auto latest = FacetCountPreparationDialog::Request("latest");
+  state.Submit(old);
+  ASSERT_EQ(old, state.Start());
+  state.Submit(latest);
+  EXPECT_TRUE(old->cancelled.load());
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(old->token));
+  EXPECT_EQ(latest, state.Start());
+  EXPECT_EQ(latest, state.Complete(latest->token));
+}
+
+TEST(TestGUIMediaWindow, RangePreparationRevocationRetainsWorkerSlotUntilCompletion)
+{
+  FacetCountPreparationDialog::FacetCountPreparation state;
+  auto old = FacetCountPreparationDialog::Request("old");
+  auto latest = FacetCountPreparationDialog::Request("new");
+  state.Submit(old);
+  ASSERT_EQ(old, state.Start());
+  state.Invalidate();
+  state.Submit(latest);
+  EXPECT_FALSE(state.Start());
+  EXPECT_FALSE(state.Complete(latest->token));
+  EXPECT_FALSE(state.Complete(old->token));
+  EXPECT_EQ(latest, state.Start());
+  EXPECT_EQ(latest, state.Complete(latest->token));
 }

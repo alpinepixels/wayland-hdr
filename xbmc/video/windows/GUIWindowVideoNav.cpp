@@ -14,6 +14,7 @@
 #include "PartyModeManager.h"
 #include "ServiceBroker.h"
 #include "Util.h"
+#include "addons/AddonManager.h"
 #include "dialogs/GUIDialogMediaSource.h"
 #include "dialogs/GUIDialogYesNo.h"
 #include "filesystem/Directory.h"
@@ -390,6 +391,37 @@ void CGUIWindowVideoNav::SelectDefaultItem()
   }
 }
 
+std::unique_ptr<XFILE::CVirtualDirectory> CGUIWindowVideoNav::CreateIndependentPluginRequest(
+    const CURL& url)
+{
+  if (!url.GetHostName().empty())
+    CServiceBroker::GetAddonMgr().UpdateLastUsed(url.GetHostName());
+  return m_rootDir.CreateRequest(true);
+}
+
+std::unique_ptr<XFILE::CVirtualDirectory> CGUIWindowVideoNav::CreateForegroundNavigationRequest(
+    const CURL& url)
+{
+  if (url.IsProtocol("plugin") && !url.GetHostName().empty())
+    CServiceBroker::GetAddonMgr().UpdateLastUsed(url.GetHostName());
+  // Foreground navigation must keep installation and interactive requirements
+  // available. Do not apply the retained-refresh background dialog policy.
+  return CreateForegroundDirectoryRequest();
+}
+
+void CGUIWindowVideoNav::BeforeIndependentDirectoryPublication()
+{
+  if (m_thumbLoader.IsLoading())
+    m_thumbLoader.StopThread();
+}
+
+void CGUIWindowVideoNav::AfterIndependentDirectoryPublication()
+{
+  if (!m_thumbLoader.IsLoading())
+    m_thumbLoader.Load(*m_vecItems);
+  SelectDefaultItem();
+}
+
 bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItemList &items)
 {
   if (m_thumbLoader.IsLoading())
@@ -398,8 +430,83 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
   items.ClearArt();
   items.ClearProperties();
 
-  bool bResult = CGUIWindowVideoBase::GetDirectory(strDirectory, items);
-  if (bResult)
+  return CGUIWindowVideoBase::GetDirectory(strDirectory, items);
+}
+
+bool CGUIWindowVideoNav::CanPrepareSeasonNavigation(const std::string& path) const
+{
+  return URIUtils::IsVideoDb(path) &&
+         CVideoDatabaseDirectory::GetDirectoryChildType(path) == NodeType::SEASONS &&
+         CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+             CSettings::SETTING_VIDEOLIBRARY_FLATTENTVSHOWS) > 0;
+}
+
+std::optional<std::string> CGUIWindowVideoNav::GetDirectoryContinuation(const CFileItemList& items)
+{
+  if (!CanPrepareSeasonNavigation(items.GetPath()))
+    return std::nullopt;
+  const int flatten = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+      CSettings::SETTING_VIDEOLIBRARY_FLATTENTVSHOWS);
+  if (flatten <= 0)
+    return std::nullopt;
+  auto watched = CMediaSettings::GetInstance().GetWatchedMode(items.GetContent());
+  if (const auto prop = items.GetProperty(PROPERTY_WATCHED_MODE); prop.isInteger())
+  {
+    if (const auto mode = CMediaSettings::ToWatchedMode(prop.asInteger()); mode.has_value())
+      watched = *mode;
+  }
+  // Exclusion rules previously ran before flattening in owner finalization.
+  // Apply them to a private copy without adding or publishing a parent item.
+  CFileItemList eligible;
+  eligible.Copy(items);
+  ExcludeDirectoryItems(eligible);
+  return SeasonFlatteningPath(eligible, flatten, watched);
+}
+
+std::optional<std::string> CGUIWindowVideoNav::SeasonFlatteningPath(const CFileItemList& items,
+                                                                  int flatten,
+                                                                  WatchedMode watchedMode)
+{
+  if (flatten <= 0 || items.IsEmpty() || !VIDEO::IsVideoDb(items) ||
+      CVideoDatabaseDirectory::GetDirectoryChildType(items.GetPath()) != NodeType::SEASONS)
+    return std::nullopt;
+
+  int count = items.GetObjectCount();
+  const int first = items.Size() - count;
+  // Ignore the synthetic All seasons item at the end of the directory.
+  const auto last = items[items.Size() - 1];
+  if (count > 0 && (!last->HasVideoInfoTag() || last->GetVideoInfoTag()->m_iSeason < 0))
+    --count;
+  const auto isSpecial = [](const CFileItemPtr& item)
+  { return item->HasVideoInfoTag() && item->GetVideoInfoTag()->m_iSeason == 0; };
+  bool shouldFlatten = flatten == 2 || (flatten == 1 && count == 1) ||
+                       (flatten == 1 && count == 2 &&
+                        (isSpecial(items[first]) || isSpecial(items[first + 1])));
+  if (!shouldFlatten && watchedMode == WatchedMode::UNWATCHED)
+  {
+    int unwatched = 0;
+    for (const auto& item : items)
+    {
+      if (item->HasVideoInfoTag() && item->GetVideoInfoTag()->m_iSeason > 0 &&
+          item->GetProperty("unwatchedepisodes").asInteger() != 0)
+        ++unwatched;
+    }
+    shouldFlatten = unwatched < 2;
+  }
+  if (!shouldFlatten)
+    return std::nullopt;
+  CVideoDbUrl url;
+  if (!url.FromString(items.GetPath()))
+    return std::string{}; // invalid continuation is a failed preparation
+  url.AppendPath("-2/");
+  return url.ToString();
+}
+
+bool CGUIWindowVideoNav::FinalizeRetrievedDirectory(const std::string& strDirectory,
+                                                   CFileItemList& items,
+                                                   const std::string* parentItemPath)
+{
+  if (CGUIWindowVideoBase::FinalizeRetrievedDirectory(strDirectory, items, parentItemPath))
   {
     const bool isVideoDb = VIDEO::IsVideoDb(items);
     // The content is already set for videodb paths, set content for the other paths.
@@ -419,19 +526,6 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
       }
     }
 
-    m_persistWatchedMode = true;
-    if (const CVariant prop = items.GetProperty(PROPERTY_WATCHED_MODE); prop.isInteger())
-    {
-      if (const auto wm = CMediaSettings::ToWatchedMode(prop.asInteger()); wm.has_value())
-      {
-        m_watchedMode = wm.value();
-        m_persistWatchedMode = false;
-      }
-    }
-
-    if (m_persistWatchedMode)
-      m_watchedMode = CMediaSettings::GetInstance().GetWatchedMode(items.GetContent());
-
     if (isVideoDb)
     {
       XFILE::CVideoDatabaseDirectory dir;
@@ -442,42 +536,6 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
       int iFlatten = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_VIDEOLIBRARY_FLATTENTVSHOWS);
       int itemsSize = items.GetObjectCount();
       int firstIndex = items.Size() - itemsSize;
-
-      // perform the flattening logic for tvshows with a single (unwatched) season (+ optional special season)
-      if (node == NodeType::SEASONS && !items.IsEmpty())
-      {
-        // check if the last item is the "All seasons" item which should be ignored for flattening
-        if (!items[items.Size() - 1]->HasVideoInfoTag() || items[items.Size() - 1]->GetVideoInfoTag()->m_iSeason < 0)
-          itemsSize -= 1;
-
-        bool bFlatten = (itemsSize == 1 && iFlatten == 1) || iFlatten == 2 ||                              // flatten if one one season or if always flatten is enabled
-                        (itemsSize == 2 && iFlatten == 1 &&                                                // flatten if one season + specials
-                         (items[firstIndex]->GetVideoInfoTag()->m_iSeason == 0 || items[firstIndex + 1]->GetVideoInfoTag()->m_iSeason == 0));
-
-        if (iFlatten > 0 && !bFlatten && m_watchedMode == WatchedMode::UNWATCHED)
-        {
-          int count = 0;
-          for(int i = 0; i < items.Size(); i++)
-          {
-            const CFileItemPtr item = items.Get(i);
-            if (item->GetProperty("unwatchedepisodes").asInteger() != 0 && item->GetVideoInfoTag()->m_iSeason > 0)
-              count++;
-          }
-          bFlatten = (count < 2); // flatten if there is only 1 unwatched season (not counting specials)
-        }
-
-        if (bFlatten)
-        { // flatten if one season or flatten always
-          items.Clear();
-
-          CVideoDbUrl videoUrl;
-          if (!videoUrl.FromString(items.GetPath()))
-            return false;
-
-          videoUrl.AppendPath("-2/");
-          return GetDirectory(videoUrl.ToString(), items);
-        }
-      }
 
       if (node == NodeType::EPISODES || node == NodeType::SEASONS ||
           node == NodeType::RECENTLY_ADDED_EPISODES)
@@ -566,8 +624,26 @@ bool CGUIWindowVideoNav::GetDirectory(const std::string &strDirectory, CFileItem
         items.Add(newTag);
       }
     }
+    return true;
   }
-  return bResult;
+  return false;
+}
+
+void CGUIWindowVideoNav::ApplyAcceptedDirectoryState(const CFileItemList& items)
+{
+  // Finalization can precede an independent inherited-filter query. Keep the
+  // previous watched policy until the destination itself has been accepted.
+  m_persistWatchedMode = true;
+  if (const CVariant prop = items.GetProperty(PROPERTY_WATCHED_MODE); prop.isInteger())
+  {
+    if (const auto wm = CMediaSettings::ToWatchedMode(prop.asInteger()); wm.has_value())
+    {
+      m_watchedMode = wm.value();
+      m_persistWatchedMode = false;
+    }
+  }
+  if (m_persistWatchedMode)
+    m_watchedMode = CMediaSettings::GetInstance().GetWatchedMode(items.GetContent());
 }
 
 void CGUIWindowVideoNav::UpdateButtons()
@@ -631,9 +707,10 @@ void CGUIWindowVideoNav::UpdateButtons()
   CONTROL_ENABLE_ON_CONDITION(CONTROL_UPDATE_LIBRARY, !m_vecItems->IsAddonsPath() && !m_vecItems->IsPlugin() && !m_vecItems->IsScript());
 }
 
-bool CGUIWindowVideoNav::GetFilteredItems(const std::string &filter, CFileItemList &items)
+bool CGUIWindowVideoNav::GetFilteredItems(const std::string& filter, CFileItemList& items,
+                                           CFileItemList* advancedResult)
 {
-  bool listchanged = CGUIMediaWindow::GetFilteredItems(filter, items);
+  bool listchanged = CGUIMediaWindow::GetFilteredItems(filter, items, advancedResult);
   listchanged |= ApplyWatchedFilter(items);
 
   return listchanged;

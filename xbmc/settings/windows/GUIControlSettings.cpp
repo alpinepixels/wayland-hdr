@@ -798,9 +798,25 @@ void CGUIControlListSetting::Update(bool fromControl, bool updateDisplayOnly)
 
   CGUIControlBaseSetting::Update(fromControl, updateDisplayOnly);
 
-  CFileItemList options;
   std::shared_ptr<const CSettingControlList> control =
       std::static_pointer_cast<const CSettingControlList>(m_pSetting->GetControl());
+  if (control->HasDeferredOptions() && m_pSetting->GetType() == SettingType::List)
+  {
+    // Display the authoritative selected values, without acquiring or copying
+    // every available option. Availability belongs to the deferred control owner.
+    std::vector<std::string> labels;
+    if (!control->HideValue())
+    {
+      const auto values = CSettingUtils::GetList(
+          std::static_pointer_cast<const CSettingList>(m_pSetting));
+      for (const auto& value : values)
+        labels.push_back(value.asString());
+    }
+    m_pButton->SetLabel2(StringUtils::Join(labels, ", "));
+    return;
+  }
+
+  CFileItemList options;
   bool optionsValid = GetItems(m_pSetting, options, !updateDisplayOnly);
 
   bool bAllowNewOption = false;

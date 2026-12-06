@@ -204,6 +204,11 @@ public:
   const SettingControlListValueFormatter& GetFormatter() const { return m_formatter; }
   void SetFormatter(const SettingControlListValueFormatter& formatter) { m_formatter = formatter; }
 
+  // Programmatic controls may publish options on explicit admission instead of
+  // acquiring them during display updates. Default settings retain their contract.
+  bool HasDeferredOptions() const { return m_deferredOptions; }
+  void SetDeferredOptions(bool deferred) { m_deferredOptions = deferred; }
+
   bool UseDetails() const { return m_useDetails; }
   void SetUseDetails(bool useDetails) { m_useDetails = useDetails; }
 
@@ -214,6 +219,7 @@ private:
   int m_addButtonLabel = -1;
   SettingControlListValueFormatter m_formatter;
   bool m_useDetails{false};
+  bool m_deferredOptions{false};
 };
 
 class CSettingControlSlider;

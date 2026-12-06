@@ -27,15 +27,31 @@ namespace XBMCAddon
   {
     long getCurrentWindowId()
     {
+      auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+      // Preserve the authoritative graphics boundary, but do not release the
+      // language lock when the bounded native observation can run immediately.
+      {
+        std::unique_lock gl(gfx, std::try_to_lock);
+        if (gl.owns_lock())
+          return CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+      }
       DelayedCallGuard dg;
-      std::unique_lock gl(CServiceBroker::GetWinSystem()->GetGfxContext());
+      std::unique_lock gl(gfx);
       return CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
     }
 
     long getCurrentWindowDialogId()
     {
+      auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+      // Preserve the authoritative graphics boundary, but do not release the
+      // language lock when the bounded native observation can run immediately.
+      {
+        std::unique_lock gl(gfx, std::try_to_lock);
+        if (gl.owns_lock())
+          return CServiceBroker::GetGUI()->GetWindowManager().GetTopmostModalDialog();
+      }
       DelayedCallGuard dg;
-      std::unique_lock gl(CServiceBroker::GetWinSystem()->GetGfxContext());
+      std::unique_lock gl(gfx);
       return CServiceBroker::GetGUI()->GetWindowManager().GetTopmostModalDialog();
     }
 

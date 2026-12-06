@@ -1714,6 +1714,11 @@ bool CGUIBaseContainer::GetCondition(int condition, int data) const
   }
 }
 
+std::optional<bool> CGUIBaseContainer::TryIsUpdating() const
+{
+  return m_listProvider ? m_listProvider->TryIsUpdating() : std::optional<bool>{false};
+}
+
 void CGUIBaseContainer::GetCurrentLayouts()
 {
   m_layout = NULL;

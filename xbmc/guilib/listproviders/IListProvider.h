@@ -9,6 +9,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 class TiXmlNode;
@@ -62,6 +63,10 @@ public:
    \return true if in the processing of updating, false otherwise.
    */
   virtual bool IsUpdating() const { return false; }
+
+  // Immediate observation under the owning GUI context. Unknown providers
+  // decline rather than substituting a false answer for an unavailable read.
+  virtual std::optional<bool> TryIsUpdating() const { return std::nullopt; }
 
   /*! \brief Reset the current list of items.
    Derived classes may choose to ignore this.

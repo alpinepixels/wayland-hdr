@@ -13,6 +13,7 @@
 #include "utils/RingBuffer.h"
 
 #include <map>
+#include <mutex>
 #include <string>
 
 typedef void CURL_HANDLE;
@@ -61,11 +62,8 @@ namespace XFILE
       int64_t GetLength() override;
       int Stat(const CURL& url, struct __stat64* buffer) override;
       void Close() override;
-      ReadLineResult ReadLine(char* buffer, std::size_t bufferSize) override
-      {
-        return m_state->ReadLine(buffer, bufferSize);
-      }
-      ssize_t Read(void* lpBuf, size_t uiBufSize) override { return m_state->Read(lpBuf, uiBufSize); }
+      ReadLineResult ReadLine(char* buffer, std::size_t bufferSize) override;
+      ssize_t Read(void* lpBuf, size_t uiBufSize) override;
       ssize_t Read(void* lpBuf,
                    size_t uiBufSize,
                    const CSourceGeneration::Token& generation) override;
@@ -166,12 +164,22 @@ namespace XFILE
           long Connect(unsigned int size);
           long Connect(unsigned int size, FileOperationStatus& status, bool requireData = false);
           void Disconnect();
+          void AcquireHandles(const char* protocol, const char* hostname);
+          bool AttachTransfer(FileOperationStatus& status);
+          bool DetachTransfer();
+          bool HasAttachedTransfer() const noexcept { return m_attached; }
+          bool RetireCancelledTransfer();
           void SetTransportCancellation(
               const std::shared_ptr<CTransportCancellation>& cancellation);
           void BeginOperation();
           void CancelOperation();
           bool IsTransportCancellationRequested() const noexcept;
           void Wake();
+
+      private:
+          // The source owner alone attaches/detaches. Wake may run on a caller thread.
+          std::mutex m_handleMutex;
+          bool m_attached{false};
       };
 
     protected:
@@ -182,6 +190,8 @@ namespace XFILE
                            int iWhence,
                            const SourceOperationIdentity* operation,
                            FileOperationResult* result);
+      void RetireCancelledStandby();
+      void RetireRevokedTransfers();
       void ParseAndCorrectUrl(CURL &url);
       void SetCommonOptions(CReadState* state, bool failOnError = true);
       void SetRequestHeaders(CReadState* state);
@@ -190,6 +200,9 @@ namespace XFILE
       std::string GetInfoString(int infoType);
 
     protected:
+      // Serializes cancellation/wake with publication and destruction of read states.
+      // Never held across transport progress or blocking reads.
+      std::mutex m_stateMutex;
       CReadState* m_state;
       CReadState* m_oldState;
       std::shared_ptr<CTransportCancellation> m_transportCancellation;

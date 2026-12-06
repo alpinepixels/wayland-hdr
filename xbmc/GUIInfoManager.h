@@ -18,6 +18,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -27,6 +28,7 @@ class CFileItem;
 class CVideoInfoTag;
 
 class CGUIListItem;
+class CGUIWindowManager;
 
 namespace KODI::GAME
 {
@@ -96,6 +98,17 @@ public:
   bool EvaluateBool(const std::string& expression,
                     int context,
                     const std::shared_ptr<CGUIListItem>& item = nullptr);
+
+  // The caller must hold both the frame-move and graphics guards. A missing
+  // result means the ordinary evaluator must run after releasing those guards.
+  static bool IsBoundedWindowCondition(std::string_view expression);
+  std::optional<bool> TryEvaluateWindowCondition(const std::string& expression, int context);
+  // Context-independent literal observations; no application or graphics guard.
+  static bool IsPublishedWindowCondition(std::string_view expression);
+  std::optional<bool> TryObservePublishedWindowCondition(
+      std::string_view expression, const CGUIWindowManager& windows) const;
+  // Internal single-condition dispatch; requires the same guards as above.
+  std::optional<bool> TryGetContainerUpdating(int condition, int context);
 
   // Only boolean routes with an explicit producer contract may certify a cached read.
   bool CanObserveBooleanInformationDependency(int condition) const;

@@ -52,7 +52,9 @@ enum DIR_FLAG
   DIR_FLAG_GET_HIDDEN = (2 << 3), ///< Get hidden files
   DIR_FLAG_READ_CACHE = (2 << 4), ///< Force reading from the directory cache (if available)
   DIR_FLAG_BYPASS_CACHE =
-      (2 << 5) ///< Completely bypass the directory cache (no reading, no writing)
+      (2 << 5), ///< Completely bypass the directory cache (no reading, no writing)
+  DIR_FLAG_NO_ADDON_INSTALL = (2 << 6), ///< Do not launch modal installation for a refresh
+  DIR_FLAG_BACKGROUND_REFRESH = (2 << 7) ///< Existing listing remains interactive during refresh
 };
 /*!
  \ingroup filesystem

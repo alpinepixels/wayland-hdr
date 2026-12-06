@@ -12,6 +12,7 @@
 #include "filesystem/SpecialProtocol.h"
 #include "interfaces/python/AddonPythonInvoker.h"
 #include "interfaces/legacy/AddonCallback.h"
+#include "interfaces/legacy/Monitor.h"
 #include "interfaces/python/LanguageHook.h"
 
 #include <gtest/gtest.h>
@@ -344,6 +345,28 @@ tag.setCast([xbmc.Actor('a', 'lead'), xbmc.Actor('b')])
 )py"));
 }
 
+TEST_F(TestPythonBindings, VideoTagAliasOutlivesListItemWrapper)
+{
+  if (!s_pythonUp)
+    GTEST_SKIP() << "python runtime not initialized";
+  ASSERT_TRUE(s_mainImportOk);
+  EXPECT_TRUE(RunPy(R"py(
+import xbmcgui
+li = xbmcgui.ListItem('owner', offscreen=True)
+a = li.getVideoInfoTag()
+b = li.getVideoInfoTag()
+a.setTitle('first')
+assert b.getTitle() == 'first'
+del li
+a.setTitle('second')
+assert b.getTitle() == 'second'
+del a
+b.setPlot('still alive')
+assert b.getPlot() == 'still alive'
+del b
+)py"));
+}
+
 // python owns each object in a returned list
 TEST_F(TestPythonBindings, ListElementsAreOwned)
 {
@@ -665,6 +688,447 @@ TEST_F(TestPythonBindings, CallbackAdmissionClosesBeforeInterpreterDestruction)
   EXPECT_TRUE(RunPy("assert 1 + 1 == 2\n"));
 }
 
+
+namespace
+{
+class MonitorWaitHook final : public XBMCAddon::Python::PythonLanguageHook
+{
+public:
+  explicit MonitorWaitHook(PyInterpreterState* interpreter) : PythonLanguageHook(interpreter) {}
+
+  void RegisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+  void UnregisterMonitorCallback(XBMCAddon::xbmc::Monitor*) override {}
+
+  void DelayedCallOpen() override
+  {
+    ++opens;
+    PythonLanguageHook::DelayedCallOpen();
+    blocked.Set();
+  }
+
+  void DelayedCallClose() override
+  {
+    PythonLanguageHook::DelayedCallClose();
+    ++closes;
+  }
+
+  unsigned int opens{0};
+  unsigned int closes{0};
+  CEvent blocked{true};
+};
+
+class MonitorWaitTarget final : public XBMCAddon::xbmc::Monitor
+{
+public:
+  void onSettingsChanged() override
+  {
+    EXPECT_EQ(PyThreadState_Get(), expectedThread);
+    ++callbacks;
+    if (abortOnCallback)
+      AbortNotify();
+  }
+
+  PyThreadState* expectedThread{nullptr};
+  unsigned int callbacks{0};
+  bool abortOnCallback{true};
+};
+
+// All objects and their handlers are retired before ending the interpreter.
+class MonitorWaitContext
+{
+public:
+  MonitorWaitContext() : parent(PyThreadState_Get()), state(Py_NewInterpreter())
+  {
+    if (!state)
+      return;
+    hook = new MonitorWaitHook(state->interp);
+    hook->RegisterMe();
+    XBMCAddon::SetLanguageHookGuard guard(hook.get());
+    monitor = new MonitorWaitTarget;
+    monitor->expectedThread = state;
+    hook->RegisterAddonClassInstance(monitor.get());
+  }
+
+  ~MonitorWaitContext()
+  {
+    if (!state)
+      return;
+    hook->CloseCallbackAdmission();
+    hook->UnregisterAddonClassInstance(monitor.get());
+    monitor.reset();
+    Py_EndInterpreter(state);
+    hook->UnregisterMe();
+    PyThreadState_Swap(parent);
+    hook.reset();
+  }
+
+  PyThreadState* parent;
+  PyThreadState* state;
+  XBMCAddon::AddonClass::Ref<MonitorWaitHook> hook;
+  XBMCAddon::AddonClass::Ref<MonitorWaitTarget> monitor;
+};
+} // namespace
+
+TEST_F(TestPythonBindings, MonitorIdleWaitReleasesLanguageLockOnce)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(context.monitor->waitForAbort(0.25));
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(250));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+}
+
+TEST_F(TestPythonBindings, MonitorAlreadyAbortedDoesNotEnterLanguageWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.monitor->OnSettingsChanged();
+  context.monitor->AbortNotify();
+  EXPECT_TRUE(context.monitor->waitForAbort(-1));
+  EXPECT_EQ(context.hook->opens, 0u);
+  EXPECT_EQ(context.hook->closes, 0u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+}
+
+TEST_F(TestPythonBindings, MonitorQueuedCallbackServicesBeforeBlockingAgain)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.monitor->OnSettingsChanged();
+  EXPECT_TRUE(context.monitor->waitForAbort(2));
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+TEST_F(TestPythonBindings, MonitorPublicationWakesWaitOnOwningThread)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  std::thread producer([&context] {
+    if (context.hook->blocked.Wait(std::chrono::seconds(2)))
+      context.monitor->OnSettingsChanged();
+  });
+  const bool aborted = context.monitor->waitForAbort(2);
+  producer.join();
+  EXPECT_TRUE(aborted);
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+TEST_F(TestPythonBindings, MonitorAbortWakesWithoutCallbackPublication)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  std::thread producer([&context] {
+    if (context.hook->blocked.Wait(std::chrono::seconds(2)))
+      context.monitor->AbortNotify();
+  });
+  const bool aborted = context.monitor->waitForAbort(2);
+  producer.join();
+  EXPECT_TRUE(aborted);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+TEST_F(TestPythonBindings, MonitorIgnoresCallbacksForOtherThreadStates)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  auto* other = PyThreadState_New(context.state->interp);
+  ASSERT_NE(other, nullptr);
+  PyThreadState_Swap(other);
+  XBMCAddon::AddonClass::Ref<MonitorWaitTarget> target;
+  {
+    XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+    target = new MonitorWaitTarget;
+  }
+  target->expectedThread = other;
+  context.hook->RegisterAddonClassInstance(target.get());
+  target->OnSettingsChanged();
+  PyThreadState_Swap(context.state);
+  EXPECT_FALSE(context.monitor->waitForAbort(0.25));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+  EXPECT_EQ(target->callbacks, 0u);
+  PyThreadState_Swap(other);
+  context.hook->MakePendingCalls();
+  EXPECT_EQ(target->callbacks, 1u);
+  context.hook->UnregisterAddonClassInstance(target.get());
+  target.reset();
+  PyThreadState_Clear(other);
+  PyThreadState_Swap(context.state);
+  PyThreadState_Delete(other);
+}
+
+TEST_F(TestPythonBindings, MonitorStaleCallbackDoesNotRearmWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.hook->UnregisterAddonClassInstance(context.monitor.get());
+  context.monitor->OnSettingsChanged();
+  EXPECT_FALSE(context.monitor->waitForAbort(0.25));
+  EXPECT_EQ(context.hook->opens, 2u);
+  EXPECT_EQ(context.hook->closes, 2u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  context.hook->RegisterAddonClassInstance(context.monitor.get());
+}
+
+namespace
+{
+// Use the real Python hook, callback queue and GIL boundaries. A test-only
+// shutdown watchdog bounds failures without introducing production polling.
+class ModalEventProbe
+{
+public:
+  explicit ModalEventProbe(MonitorWaitContext& context) : m_context(context) {}
+
+  bool Run()
+  {
+    return m_context.hook->WaitForModal(action, shutdown, [this] {
+      return active.load() && !m_context.monitor->abortRequested();
+    });
+  }
+
+  template<typename Notify>
+  void RunWithNotification(Notify notify)
+  {
+    std::thread producer([&] {
+      XbmcThreads::CEventGroup ready{&m_context.hook->blocked, &finished};
+      if (ready.wait(std::chrono::seconds(2)) == &m_context.hook->blocked)
+        notify();
+      if (!finished.Wait(std::chrono::seconds(2)))
+      {
+        timedOut = true;
+        shutdown.Set();
+        action.Set();
+      }
+    });
+    const bool handled = Run();
+    finished.Set();
+    producer.join();
+    EXPECT_TRUE(handled);
+    EXPECT_FALSE(timedOut.load());
+    EXPECT_EQ(m_context.hook->opens, m_context.hook->closes);
+  }
+
+  void Close()
+  {
+    active = false;
+    action.Set();
+  }
+
+  CEvent action;
+  CEvent shutdown{true};
+  CEvent finished{true};
+  std::atomic<bool> active{true};
+  std::atomic<bool> timedOut{false};
+
+private:
+  MonitorWaitContext& m_context;
+};
+} // namespace
+
+TEST_F(TestPythonBindings, ModalEventQueuedCallbackClosesWithoutLanguageWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  context.monitor->OnSettingsChanged();
+  // Bound even a failure to dispatch a preexisting callback.
+  modal.RunWithNotification([] {});
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 0u);
+}
+
+TEST_F(TestPythonBindings, ModalEventCallbackPublicationWakesOwningThread)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  modal.RunWithNotification([&] { context.monitor->OnSettingsChanged(); });
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 1u);
+}
+
+TEST_F(TestPythonBindings, ModalEventIdleWaitDoesNotPoll)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  modal.RunWithNotification([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    modal.Close();
+  });
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 1u);
+}
+
+TEST_F(TestPythonBindings, ModalEventShutdownBeforeWaitIsLatched)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  context.monitor->OnSettingsChanged();
+  modal.shutdown.Set();
+  modal.RunWithNotification([] {});
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 0u);
+}
+
+TEST_F(TestPythonBindings, ModalEventShutdownWakesIdleWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  modal.RunWithNotification([&] { modal.shutdown.Set(); });
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_TRUE(modal.shutdown.Signaled());
+}
+
+TEST_F(TestPythonBindings, ModalEventTerminationBeforeWaitIsLatched)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  ASSERT_TRUE(XBMCAddon::Python::PythonLanguageHook::NotifyModalTermination(context.state->interp));
+  context.monitor->OnSettingsChanged();
+  modal.RunWithNotification([] {});
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 0u);
+}
+
+TEST_F(TestPythonBindings, ModalEventTerminationWakesRegisteredInterpreter)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  auto* interp = context.state->interp;
+  bool delivered = false;
+  modal.RunWithNotification([&] {
+    delivered = XBMCAddon::Python::PythonLanguageHook::NotifyModalTermination(interp);
+  });
+  EXPECT_TRUE(delivered);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 1u);
+}
+
+TEST_F(TestPythonBindings, ModalEventCallbackRetirementWakesIdleWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  modal.RunWithNotification([&] { context.hook->CloseCallbackAdmission(); });
+  EXPECT_FALSE(context.hook->IsCallbackAdmissionOpen());
+  EXPECT_EQ(context.hook->opens, 1u);
+}
+
+TEST_F(TestPythonBindings, ModalEventIgnoresOtherThreadAndInterpreterTermination)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  auto* other = PyThreadState_New(context.state->interp);
+  ASSERT_NE(other, nullptr);
+  PyThreadState_Swap(other);
+  XBMCAddon::AddonClass::Ref<MonitorWaitTarget> target;
+  {
+    XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+    target = new MonitorWaitTarget;
+  }
+  target->expectedThread = other;
+  context.hook->RegisterAddonClassInstance(target.get());
+  PyThreadState_Swap(context.state);
+
+  auto* foreign = Py_NewInterpreter();
+  // Restore the owning state even if interpreter creation fails.
+  if (!foreign)
+  {
+    PyThreadState_Swap(other);
+    context.hook->UnregisterAddonClassInstance(target.get());
+    target.reset();
+    PyThreadState_Clear(other);
+    PyThreadState_Swap(context.state);
+    PyThreadState_Delete(other);
+    FAIL() << "Could not create foreign interpreter";
+    return;
+  }
+  XBMCAddon::AddonClass::Ref<MonitorWaitHook> foreignHook(new MonitorWaitHook(foreign->interp));
+  foreignHook->RegisterMe();
+  auto* foreignInterp = foreign->interp;
+  PyThreadState_Swap(context.state);
+
+  ModalEventProbe modal(context);
+  bool delivered = false;
+  bool premature = false;
+  modal.RunWithNotification([&] {
+    target->OnSettingsChanged();
+    delivered = XBMCAddon::Python::PythonLanguageHook::NotifyModalTermination(foreignInterp);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    premature = modal.finished.Signaled();
+    modal.Close();
+  });
+  EXPECT_TRUE(delivered);
+  EXPECT_FALSE(premature);
+  EXPECT_FALSE(modal.active.load());
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(target->callbacks, 0u);
+
+  PyThreadState_Swap(other);
+  context.hook->MakePendingCalls();
+  EXPECT_EQ(target->callbacks, 1u);
+  context.hook->UnregisterAddonClassInstance(target.get());
+  target.reset();
+  PyThreadState_Clear(other);
+  PyThreadState_Swap(context.state);
+  PyThreadState_Delete(other);
+
+  PyThreadState_Swap(foreign);
+  foreignHook->CloseCallbackAdmission();
+  Py_EndInterpreter(foreign);
+  foreignHook->UnregisterMe();
+  PyThreadState_Swap(context.state);
+  foreignHook.reset();
+}
+
+TEST_F(TestPythonBindings, ModalEventStaleCallbackDoesNotRearmWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ModalEventProbe modal(context);
+  context.hook->UnregisterAddonClassInstance(context.monitor.get());
+  context.monitor->OnSettingsChanged();
+  modal.RunWithNotification([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    modal.Close();
+  });
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_LE(context.hook->opens, 2u);
+  EXPECT_GE(context.hook->opens, 1u);
+  context.hook->RegisterAddonClassInstance(context.monitor.get());
+}
 
 TEST_F(TestPythonBindings, StopRequestRecordsIntentAndRetiresTemporaryState)
 {

@@ -23,12 +23,38 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
 
 namespace XBMCAddon
 {
+#if !defined SWIG && !defined DOXYGEN_SHOULD_SKIP_THIS
+  // Shared by a ListItem and its video metadata aliases. Admission is monotonic;
+  // native publication and unaudited work retire the entire preparation domain.
+  class ListItemPreparation
+  {
+  public:
+    explicit ListItemPreparation(bool privateItem) : m_private(privateItem) {}
+
+    std::unique_lock<std::mutex> Acquire(bool local)
+    {
+      std::unique_lock lock(m_mutex);
+      if (m_private && local)
+        return lock;
+      m_private = false;
+      return {};
+    }
+
+    void Retire() { Acquire(false); }
+
+  private:
+    std::mutex m_mutex;
+    bool m_private;
+  };
+#endif
+
   namespace xbmcgui
   {
     XBMCCOMMONS_STANDARD_EXCEPTION(ListItemException);
@@ -54,8 +80,18 @@ namespace XBMCAddon
     {
     public:
 #if !defined SWIG && !defined DOXYGEN_SHOULD_SKIP_THIS
+      // Native access may retain either the item or a raw alias. Once exposed,
+      // never admit private preparation again, even if shared_ptr counts fall.
+      CFileItemPtr GetItemForNativeUse() const;
+
+    private:
+      class Access;
       CFileItemPtr item;
-      bool m_offscreen;
+      const bool m_offscreen;
+      const std::shared_ptr<ListItemPreparation> m_preparation =
+          std::make_shared<ListItemPreparation>(false);
+
+    public:
 #endif
 
 #ifdef DOXYGEN_SHOULD_USE_THIS
@@ -1357,6 +1393,8 @@ private:
       void setSpecialSortRaw(std::string specialSort);
       void setContentLookupRaw(bool enable);
       void addArtRaw(std::string type, const std::string& url);
+      // Caller must hold the same Access boundary as setProperty.
+      void setPropertyRaw(const char* key, const String& value);
       void addPropertyRaw(std::string type, const CVariant& value);
       void addSubtitlesRaw(const std::vector<std::string>& subtitles);
     };

@@ -294,6 +294,7 @@ public:
      \param ID id of the addon
     */
   bool IsAddonInstalled(const std::string& ID) const;
+  bool IsAddonEnabled(const std::string& ID) const;
 
   /* \brief Checks whether an addon is installed from a
      *        particular origin repo

@@ -790,6 +790,13 @@ struct VideoColorPolicyResult
   float toneMapPreferenceParameter{1.0F};
 };
 
+//! Owned parsed mapping is an alternative to raw RPU transport, not processing authority.
+[[nodiscard]] inline bool HasUsableParsedDolbyVisionMapping(const VideoSourceColorState& source)
+{
+  return source.dolbyVisionReshape.IsComplete() && source.dolbyVisionLuminance.present &&
+         source.dolbyVisionLuminance.IsStructurallyValid();
+}
+
 [[nodiscard]] VideoColorPolicyResult ResolveVideoColorPolicy(
     const VideoColorPolicyInput& input,
     const RendererColorCapabilities& renderer,

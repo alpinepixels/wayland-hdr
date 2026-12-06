@@ -7,6 +7,7 @@
  */
 
 #include "ScriptRunner.h"
+#include "application/Application.h"
 
 #include "ServiceBroker.h"
 #include "URL.h"
@@ -14,16 +15,44 @@
 #include "dialogs/GUIDialogProgress.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
+#include "input/WindowTranslator.h"
+#include "interfaces/generic/LanguageInvokerThread.h"
 #include "interfaces/generic/RunningScriptObserver.h"
 #include "interfaces/generic/ScriptInvocationManager.h"
 #include "messaging/ApplicationMessenger.h"
-#include "threads/SystemClock.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
 #include <vector>
 
 using namespace std::chrono_literals;
+
+bool CScriptRunner::IsProtectedBusyDialogBuiltin(const std::string& function,
+                                                 const std::vector<std::string>& params)
+{
+  return !params.empty() && !StringUtils::EqualsNoCase(params.front(), "all") &&
+         (StringUtils::EqualsNoCase(function, "activatewindow") ||
+          StringUtils::EqualsNoCase(function, "closedialog") ||
+          StringUtils::EqualsNoCase(function, "dialog.close")) &&
+         CWindowTranslator::TranslateWindow(params.front()) == WINDOW_DIALOG_BUSY;
+}
+
+bool CScriptRunner::SuppressBusyDialogBuiltin(const std::string& function,
+                                             const std::vector<std::string>& params)
+{
+  if (!CLanguageInvokerThread::CurrentExecutionIsBackgroundRefresh() || params.empty() ||
+      StringUtils::EqualsNoCase(params.front(), "all"))
+    return false;
+
+  // Suppress both ends of this presentation-only pair. A late background
+  // close must not close a busy dialog owned by a foreground operation.
+  if (!StringUtils::EqualsNoCase(function, "activatewindow") &&
+      !StringUtils::EqualsNoCase(function, "dialog.close") &&
+      !StringUtils::EqualsNoCase(function, "closedialog"))
+    return false;
+
+  return CWindowTranslator::TranslateWindow(params.front()) == WINDOW_DIALOG_BUSY_NOCANCEL;
+}
 
 ADDON::AddonPtr CScriptRunner::GetAddon() const
 {
@@ -36,12 +65,18 @@ CScriptRunner::CScriptRunner() : m_scriptDone(true)
 bool CScriptRunner::RunScript(const ADDON::AddonPtr& addon,
                               const CURL& url,
                               int handle,
-                              bool resume)
+                              bool resume,
+                              bool backgroundRefresh)
 {
-  return RunScriptInternal(addon, url, handle, resume, true);
+  return RunScriptInternal(addon, url, handle, resume, true, backgroundRefresh);
 }
 
 void CScriptRunner::SetDone()
+{
+  m_scriptDone.Set();
+}
+
+void CScriptRunner::NotifyCancellation()
 {
   m_scriptDone.Set();
 }
@@ -51,7 +86,11 @@ int CScriptRunner::ExecuteScript(const ADDON::AddonPtr& addon, const CURL& path,
   return ExecuteScript(addon, path, -1, resume);
 }
 
-int CScriptRunner::ExecuteScript(const ADDON::AddonPtr& addon, CURL url, int handle, bool resume)
+int CScriptRunner::ExecuteScript(const ADDON::AddonPtr& addon,
+                                 CURL url,
+                                 int handle,
+                                 bool resume,
+                                 bool backgroundRefresh)
 {
   if (addon == nullptr)
     return false;
@@ -75,7 +114,8 @@ int CScriptRunner::ExecuteScript(const ADDON::AddonPtr& addon, CURL url, int han
   CLog::Log(LOGDEBUG, "CScriptRunner: running add-on script {:s}('{:s}', '{:s}', '{:s}')",
             addon->Name(), argv[0], argv[1], argv[2]);
   int scriptId = CScriptInvocationManager::GetInstance().ExecuteAsync(addon->LibPath(), addon, argv,
-                                                                      reuseLanguageInvoker, handle);
+                                                                      reuseLanguageInvoker, handle,
+                                                                      backgroundRefresh);
   if (scriptId < 0)
     CLog::Log(LOGERROR, "CScriptRunner: unable to run add-on script {:s}", addon->Name());
 
@@ -83,18 +123,23 @@ int CScriptRunner::ExecuteScript(const ADDON::AddonPtr& addon, CURL url, int han
 }
 
 bool CScriptRunner::RunScriptInternal(
-    const ADDON::AddonPtr& addon, const CURL& url, int handle, bool resume, bool wait /* = true */)
+    const ADDON::AddonPtr& addon, const CURL& url, int handle, bool resume, bool wait,
+    bool backgroundRefresh)
 {
   if (addon == nullptr)
     return false;
 
   // reset our wait event
   m_scriptDone.Reset();
+  // Cancellation before reset is observed here; cancellation afterwards wakes
+  // the event. Never admit a known cancelled attempt.
+  if (IsCancelled())
+    return false;
 
   // store the add-on
   m_addon = addon;
 
-  int scriptId = ExecuteScript(addon, url, handle, resume);
+  int scriptId = ExecuteScript(addon, url, handle, resume, backgroundRefresh);
   if (scriptId < 0)
     return false;
 
@@ -111,17 +156,17 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
                                        const std::string& name)
 {
   bool cancelled = false;
+  // Register before either wait. Completion before registration is handled by
+  // the manager, and the observer is retired before this result event can die.
+  CRunningScriptObserver scriptObs(scriptId, m_scriptDone);
 
   // Add-on scripts can be called from the main and other threads. If called
   // form the main thread, we need to bring up the BusyDialog in order to
   // keep the render loop alive
   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
   {
-    if (!m_scriptDone.Wait(20ms))
+    if (!g_application.WaitForEventWithExternalCalls(m_scriptDone, 20ms))
     {
-      // observe the script until it's finished while showing the busy dialog
-      CRunningScriptObserver scriptObs(scriptId, m_scriptDone);
-
       auto& wm = CServiceBroker::GetGUI()->GetWindowManager();
       // A closing progress dialog stops pumping the render loop once it becomes inactive.
       if (wm.GetTopmostModalDialog(true) == WINDOW_DIALOG_PROGRESS)
@@ -130,34 +175,30 @@ bool CScriptRunner::WaitOnScriptResult(int scriptId,
         if (!progress->WaitOnEvent(m_scriptDone))
           cancelled = true;
       }
-      else if (!CGUIDialogBusy::WaitOnEvent(m_scriptDone, 200))
+      else if (!CGUIDialogBusy::WaitOnEvent(
+                   m_scriptDone, 200, true,
+                   CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS))
         cancelled = true;
-
-      scriptObs.Abort();
     }
   }
   else
   {
-    // wait for the script to finish or be cancelled
-    while (!IsCancelled() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
-           !m_scriptDone.Wait(20ms))
-      ;
-
-    // give the script 30 seconds to exit before we attempt to stop it
-    XbmcThreads::EndTime<> timer(30s);
-    while (!timer.IsTimePast() && CScriptInvocationManager::GetInstance().IsRunning(scriptId) &&
-           !m_scriptDone.Wait(20ms))
-      ;
+    // Result callback, exact script completion, or cancellation wakes this
+    // wait. A cancelled request proceeds directly to the existing stop path.
+    m_scriptDone.Wait();
   }
 
-  if (cancelled || IsCancelled())
+  const bool requestCancelled = IsCancelled();
+  if (cancelled || requestCancelled)
   {
+    CLog::Log(LOGDEBUG, "OWNERSHIP script_cancel execution={} waiter_cancel={} request_cancel={}",
+              scriptId, cancelled, requestCancelled);
     // cancel the script
     if (scriptId != -1 && CScriptInvocationManager::GetInstance().IsRunning(scriptId))
     {
       CLog::Log(LOGDEBUG, "CScriptRunner: cancelling add-on script {:s} (id = {:d})", name,
                 scriptId);
-      CScriptInvocationManager::GetInstance().Stop(scriptId);
+      CScriptInvocationManager::GetInstance().RetireAsync(scriptId);
     }
   }
 

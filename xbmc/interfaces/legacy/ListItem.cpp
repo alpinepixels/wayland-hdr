@@ -23,8 +23,10 @@
 #include "utils/log.h"
 #include "video/VideoInfoTag.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -32,11 +34,53 @@ namespace XBMCAddon
 {
   namespace xbmcgui
   {
+    namespace
+    {
+      // Resume properties use lazily created metadata and logging. Keep their
+      // established synchronization rather than admitting them as local work.
+      bool IsLocalProperty(const char* key)
+      {
+        return StringUtils::CompareNoCase(key, "totaltime") != 0 &&
+               StringUtils::CompareNoCase(key, "resumetime") != 0;
+      }
+    }
+
+    class ListItem::Access
+    {
+    public:
+      Access(const ListItem& owner,
+             bool localPreparation = false,
+             XBMCAddonUtils::GuiLockAccess access = XBMCAddonUtils::GuiLockAccess::MAY_MUTATE,
+             std::source_location publisher = std::source_location::current())
+        : m_preparationLock(owner.m_preparation->Acquire(localPreparation))
+      {
+        if (m_preparationLock.owns_lock())
+          return;
+
+        // Unknown work and raw aliases retire admission permanently. Release
+        // the private lock BEFORE entering the legacy language/GUI boundary.
+        m_guiLock.emplace(owner.languageHook, owner.m_offscreen, access, publisher);
+      }
+
+    private:
+      std::unique_lock<std::mutex> m_preparationLock;
+      std::optional<XBMCAddonUtils::GuiLock> m_guiLock;
+    };
+
+    CFileItemPtr ListItem::GetItemForNativeUse() const
+    {
+      // Publication waits for any in-progress private operation to complete.
+      // No private operation takes the frame-move or graphics guard.
+      m_preparation->Retire();
+      return item;
+    }
+
     ListItem::ListItem(const String& label,
                        const String& label2,
                        const String& path,
                        bool offscreen) :
-      m_offscreen(offscreen)
+      m_offscreen(offscreen),
+      m_preparation(std::make_shared<ListItemPreparation>(true))
     {
       item.reset();
 
@@ -64,7 +108,7 @@ namespace XBMCAddon
 
       String ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+        Access lock(*this, true,
                                      XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         ret = item->GetLabel();
       }
@@ -78,7 +122,7 @@ namespace XBMCAddon
 
       String ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+        Access lock(*this, true,
                                      XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         ret = item->GetLabel2();
       }
@@ -89,9 +133,10 @@ namespace XBMCAddon
     void ListItem::setLabel(const String& label)
     {
       if (!item) return;
-      // set label
+      // A private item has no materialized GUI layouts. Keep the native
+      // label, sort-label and parent-folder semantics unchanged.
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        Access lock(*this, true);
         item->SetLabel(label);
       }
     }
@@ -101,7 +146,7 @@ namespace XBMCAddon
       if (!item) return;
       // set label
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        Access lock(*this, true);
         item->SetLabel2(label);
       }
     }
@@ -113,7 +158,7 @@ namespace XBMCAddon
 
       String ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+        Access lock(*this, false,
                                      XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         const CDateTime& dateTime{item->GetDateTime()};
         if (dateTime.IsValid())
@@ -129,7 +174,7 @@ namespace XBMCAddon
         return;
       // set datetime
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        Access lock(*this);
         setDateTimeRaw(dateTime);
       }
     }
@@ -138,7 +183,7 @@ namespace XBMCAddon
     {
       if (!item) return;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        Access lock(*this, true);
         for (const auto& it : dictionary)
           addArtRaw(it.first, it.second);
       }
@@ -150,7 +195,7 @@ namespace XBMCAddon
         return;
 
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        Access lock(*this, true);
         setIsFolderRaw(isFolder);
       }
     }
@@ -170,7 +215,7 @@ namespace XBMCAddon
         uniqueIDs.emplace(it.first, it.second);
 
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        Access lock(*this);
         xbmc::InfoTagVideo::setUniqueIDsRaw(GetVideoInfoTag(), uniqueIDs, defaultrating);
       }
     }
@@ -186,7 +231,7 @@ namespace XBMCAddon
 
       if (!item) return;
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       xbmc::InfoTagVideo::setRatingRaw(GetVideoInfoTag(), rating, votes, type, defaultt);
     }
 
@@ -198,7 +243,7 @@ namespace XBMCAddon
 
       if (!item) return;
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       xbmc::InfoTagVideo::addSeasonRaw(GetVideoInfoTag(), number, std::move(name));
     }
 
@@ -206,7 +251,7 @@ namespace XBMCAddon
     {
       if (!item) return;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+        Access lock(*this, true);
         item->Select(selected);
       }
     }
@@ -218,7 +263,7 @@ namespace XBMCAddon
 
       bool ret;
       {
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+        Access lock(*this, true,
                                      XBMCAddonUtils::GuiLockAccess::READ_ONLY);
         ret = item->IsSelected();
       }
@@ -228,7 +273,12 @@ namespace XBMCAddon
 
     void ListItem::setProperty(const char * key, const String& value)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, IsLocalProperty(key));
+      setPropertyRaw(key, value);
+    }
+
+    void ListItem::setPropertyRaw(const char* key, const String& value)
+    {
       String lowerKey = key;
       StringUtils::ToLower(lowerKey);
       if (lowerKey == "startoffset")
@@ -269,13 +319,20 @@ namespace XBMCAddon
 
     void ListItem::setProperties(const Properties& dictionary)
     {
+      if (dictionary.empty())
+        return;
+
+      const bool local = std::all_of(dictionary.begin(), dictionary.end(), [](const auto& entry) {
+        return IsLocalProperty(entry.first.c_str());
+      });
+      Access lock(*this, local);
       for (const auto& it : dictionary)
-        setProperty(it.first.c_str(), it.second);
+        setPropertyRaw(it.first.c_str(), it.second);
     }
 
     String ListItem::getProperty(const char* key)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, IsLocalProperty(key));
       String lowerKey = key;
       StringUtils::ToLower(lowerKey);
       std::string value;
@@ -312,14 +369,14 @@ namespace XBMCAddon
 
     String ListItem::getArt(const char* key)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen,
+      Access lock(*this, true,
                                    XBMCAddonUtils::GuiLockAccess::READ_ONLY);
       return item->GetArt(key);
     }
 
     bool ListItem::isFolder() const
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       return item->IsFolder();
     }
 
@@ -330,7 +387,7 @@ namespace XBMCAddon
           "ListItem.getUniqueID() is deprecated and might be removed in future Kodi versions. "
           "Please use InfoTagVideo.getUniqueID().");
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       return GetVideoInfoTag()->GetUniqueID(key);
     }
 
@@ -340,7 +397,7 @@ namespace XBMCAddon
                 "ListItem.getRating() is deprecated and might be removed in future Kodi versions. "
                 "Please use InfoTagVideo.getRating().");
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       return GetVideoInfoTag()->GetRating(key).rating;
     }
 
@@ -350,43 +407,43 @@ namespace XBMCAddon
                 "ListItem.getVotes() is deprecated and might be removed in future Kodi versions. "
                 "Please use InfoTagVideo.getVotesAsInt().");
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       return GetVideoInfoTag()->GetRating(key).votes;
     }
 
     void ListItem::setPath(const String& path)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       setPathRaw(path);
     }
 
     void ListItem::setMimeType(const String& mimetype)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       setMimeTypeRaw(mimetype);
     }
 
     void ListItem::setContentLookup(bool enable)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       setContentLookupRaw(enable);
     }
 
     void ListItem::setFileTitle(const String& title)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       setTitleRaw(title);
     }
 
     void ListItem::setCount(int count)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       setCountRaw(count);
     }
 
     void ListItem::setSize(int64_t size)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       setSizeRaw(size);
     }
 
@@ -394,19 +451,19 @@ namespace XBMCAddon
     {
       if (overlay < 0 || overlay > 8)
         throw ListItemException("setOverlay: overlay must be in the range 0 to 8, not %d", overlay);
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       item->SetOverlayImage(static_cast<CGUIListItem::GUIIconOverlay>(overlay));
     }
 
     String ListItem::getPath()
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       return item->GetPath();
     }
 
     void ListItem::setInfo(const char* type, const InfoLabelDict& infoLabels)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
 
       bool hasDeprecatedInfoLabel = false;
       if (StringUtils::CompareNoCase(type, "video") == 0)
@@ -762,7 +819,7 @@ namespace XBMCAddon
                 "ListItem.setCast() is deprecated and might be removed in future Kodi versions. "
                 "Please use InfoTagVideo.setCast().");
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       std::vector<SActorInfo> cast;
       cast.reserve(actors.size());
       for (const auto& dictionary : actors)
@@ -796,7 +853,7 @@ namespace XBMCAddon
                 "ListItem.setAvailableFanart() is deprecated and might be removed in future Kodi "
                 "versions. Please use InfoTagVideo.setAvailableFanart().");
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       auto infoTag = GetVideoInfoTag();
       infoTag->m_fanart.Clear();
       for (const auto& dictionary : images)
@@ -832,7 +889,7 @@ namespace XBMCAddon
       CLog::Log(LOGWARNING, "ListItem.addAvailableArtwork() is deprecated and might be removed in "
                             "future Kodi versions. Please use InfoTagVideo.addAvailableArtwork().");
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       xbmc::InfoTagVideo::addAvailableArtworkRaw(GetVideoInfoTag(), url, art_type, preview,
                                                  referrer, cache, post, isgz, season);
     }
@@ -845,7 +902,7 @@ namespace XBMCAddon
           "Please use InfoTagVideo.addVideoStream(), InfoTagVideo.addAudioStream() and "
           "InfoTagVideo.addSubtitleStream().");
 
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
 
       auto infoTag = GetVideoInfoTag();
       if (StringUtils::CompareNoCase(cType, "video") == 0)
@@ -908,13 +965,17 @@ namespace XBMCAddon
 
     void ListItem::addContextMenuItems(const std::vector<Tuple<String,String> >& items, bool replaceItems /* = false */)
     {
+      if (items.empty())
+        return;
+
+      // Retain the existing entry order and partial updates on invalid input.
+      Access lock(*this, true);
       for (size_t i = 0; i < items.size(); ++i)
       {
         auto& tuple = items[i];
         if (tuple.GetNumValuesSet() != 2)
           throw ListItemException("Must pass in a list of tuples of pairs of strings. One entry in the list only has %d elements.",tuple.GetNumValuesSet());
 
-        XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
         item->SetProperty(StringUtils::Format("contextmenulabel({})", i), tuple.first());
         item->SetProperty(StringUtils::Format("contextmenuaction({})", i), tuple.second());
       }
@@ -922,31 +983,33 @@ namespace XBMCAddon
 
     void ListItem::setSubtitles(const std::vector<String>& paths)
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this, true);
       addSubtitlesRaw(paths);
     }
 
     xbmc::InfoTagVideo* ListItem::getVideoInfoTag()
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
-      return new xbmc::InfoTagVideo(GetVideoInfoTag(), m_offscreen);
+      Access lock(*this, true);
+      // Materialize the tag inside the same boundary as subsequent preparation.
+      GetVideoInfoTag();
+      return new xbmc::InfoTagVideo(item, m_preparation, m_offscreen);
     }
 
     xbmc::InfoTagMusic* ListItem::getMusicInfoTag()
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       return new xbmc::InfoTagMusic(GetMusicInfoTag(), m_offscreen);
     }
 
     xbmc::InfoTagPicture* ListItem::getPictureInfoTag()
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       return new xbmc::InfoTagPicture(item->GetPictureInfoTag(), m_offscreen);
     }
 
     xbmc::InfoTagGame* ListItem::getGameInfoTag()
     {
-      XBMCAddonUtils::GuiLock lock(languageHook, m_offscreen);
+      Access lock(*this);
       return new xbmc::InfoTagGame(item->GetGameInfoTag(), m_offscreen);
     }
 

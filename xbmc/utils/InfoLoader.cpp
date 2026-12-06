@@ -9,42 +9,59 @@
 #include "InfoLoader.h"
 
 #include "ServiceBroker.h"
-#include "TimeUtils.h"
 #include "jobs/JobManager.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 
-CInfoLoader::CInfoLoader(unsigned int timeToRefresh)
+CInfoLoader::CInfoLoader(unsigned int timeToRefresh) : m_timeToRefresh(timeToRefresh)
 {
-  m_refreshTime = 0;
-  m_timeToRefresh = timeToRefresh;
 }
 
 CInfoLoader::~CInfoLoader() = default;
 
 void CInfoLoader::OnJobComplete(unsigned int jobID, bool success, CJob *job)
 {
-  m_refreshTime = CTimeUtils::GetFrameTime() + m_timeToRefresh;
-  m_busy = false;
+  m_refreshTime.store(Clock::now() + m_timeToRefresh);
+  m_busy.store(false);
+}
+
+void CInfoLoader::OnJobAbort(unsigned int jobID, CJob* job)
+{
+  Refresh();
+  m_busy.store(false);
 }
 
 bool CInfoLoader::RefreshIfNeeded()
 {
-  if (m_refreshTime < CTimeUtils::GetFrameTime() && !m_busy)
+  if (Clock::now() < m_refreshTime.load())
+    return false;
+
+  bool idle = false;
+  if (!m_busy.compare_exchange_strong(idle, true))
+    return false;
+
+  // Completion may have advanced the deadline between our first observation
+  // and admission. Do not submit a second refresh in that case.
+  if (Clock::now() < m_refreshTime.load())
   {
-    // queue up data refresh job
-    m_busy = true;
-    CServiceBroker::GetJobManager()->AddJob(GetJob(), this);
-    return true;
+    m_busy.store(false);
+    return false;
   }
-  return false;
+
+  const auto jobs = CServiceBroker::GetJobManager();
+  if (!jobs || jobs->AddJob(GetJob(), this) == 0)
+  {
+    m_busy.store(false);
+    return false;
+  }
+  return true;
 }
 
 std::string CInfoLoader::GetInfo(int info)
 {
   RefreshIfNeeded();
 
-  if (m_busy && CTimeUtils::GetFrameTime() - m_refreshTime > 1000)
+  if (m_busy.load() && Clock::now() > m_refreshTime.load() + std::chrono::seconds(1))
   {
     return BusyInfo(info);
   }
@@ -63,6 +80,6 @@ std::string CInfoLoader::TranslateInfo(int info) const
 
 void CInfoLoader::Refresh()
 {
-  m_refreshTime = CTimeUtils::GetFrameTime();
+  m_refreshTime.store(Clock::now());
 }
 

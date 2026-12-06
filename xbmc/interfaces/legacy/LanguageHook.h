@@ -12,6 +12,10 @@
 #include "CallbackHandler.h"
 #include "threads/Event.h"
 
+#include <chrono>
+#include <functional>
+#include <optional>
+
 /**
  * This class is an interface that can be used to define programming language
  * specific hooks.
@@ -61,6 +65,25 @@ namespace XBMCAddon
     virtual void DelayedCallClose() { }
 
     virtual void MakePendingCalls() {}
+
+    // A language with callback publication notifications can service abort
+    // waits without periodic reacquisition of its interpreter lock. An
+    // unsupported hook leaves the original polling path in control.
+    virtual std::optional<bool> WaitForMonitorAbort(CEvent&, std::chrono::milliseconds)
+    {
+      return std::nullopt;
+    }
+
+    // A supported hook owns the complete modal wait, including callback
+    // dispatch with the language lock held. False leaves the legacy path in
+    // control (e.g. an interpreter not managed by Kodi).
+    virtual bool WaitForModal(CEvent&, CEvent&, const std::function<bool()>&)
+    {
+      return false;
+    }
+
+    // Application shutdown is a latched notification, not an action pulse.
+    static CEvent& ModalShutdownEvent();
 
     /**
      * For scripting languages that need a global callback handler, this

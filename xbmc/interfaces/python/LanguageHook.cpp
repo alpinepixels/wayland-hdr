@@ -44,6 +44,100 @@ namespace XBMCAddon
       PythonCallbackHandler::makePendingCalls();
     }
 
+    std::optional<bool> PythonLanguageHook::WaitForMonitorAbort(
+        CEvent& event, std::chrono::milliseconds timeout)
+    {
+      if (event.Signaled())
+        return true;
+
+      using Clock = std::chrono::steady_clock;
+      const bool infinite = timeout == std::chrono::milliseconds::max();
+      const auto deadline = infinite ? Clock::time_point::max() : Clock::now() + timeout;
+      auto* state = PyThreadState_Get();
+      // Match the same execution context as AcquireCallbackTarget, even
+      // when the calling thread did not construct this Monitor.
+      const auto owner = GetIfExists(state->interp);
+      RetardedAsyncCallbackHandler::CallbackWait wake(owner.get(), state);
+      XbmcThreads::CEventGroup events{&event, &wake.GetEvent()};
+
+      while (true)
+      {
+        if (event.Signaled())
+          return true;
+        const auto now = Clock::now();
+        if (!infinite && now >= deadline)
+          return false;
+
+        const auto remaining = infinite ? std::chrono::milliseconds::max()
+                                        : std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+        {
+          DelayedCallGuard guard(this);
+          events.wait(remaining);
+        }
+
+        if (event.Signaled())
+          return true;
+        // Dispatch only in the original Python thread with its GIL held.
+        // The registration persists across dispatch so arrivals cannot be
+        // lost. Undispatchable old queue entries do not re-arm the event.
+        MakePendingCalls();
+      }
+    }
+
+    bool PythonLanguageHook::WaitForModal(CEvent& action,
+                                          CEvent& shutdown,
+                                          const std::function<bool()>& active)
+    {
+      auto* state = PyThreadState_Get();
+      const auto owner = GetIfExists(state->interp);
+      // External interpreters share the compatibility hook. They do not
+      // have Kodi's exact interpreter termination contract.
+      if (owner->m_interp != state->interp)
+        return false;
+
+      const auto live = [&] {
+        return active() && !shutdown.Signaled() &&
+               owner->IsCallbackAdmissionOpen() && !owner->m_modalTermination.Signaled();
+      };
+      if (!live())
+        return true;
+
+      // Dispatch already available callbacks before releasing the GIL.
+      MakePendingCalls();
+      if (!live())
+        return true;
+
+      // Keep registration across all dispatches: an undeliverable queued
+      // callback can cause one initial wake, never continuous re-registration.
+      RetardedAsyncCallbackHandler::CallbackWait wake(owner.get(), state);
+      XbmcThreads::CEventGroup events{
+          &action, &wake.GetEvent(), &shutdown, &owner->m_modalTermination};
+      while (live())
+      {
+        {
+          DelayedCallGuard guard(this);
+          events.wait();
+        }
+        if (live())
+          MakePendingCalls();
+      }
+      return true;
+    }
+
+    bool PythonLanguageHook::NotifyModalTermination(PyInterpreterState* interp)
+    {
+      AddonClass::Ref<PythonLanguageHook> owner;
+      {
+        std::unique_lock lock(hooksMutex);
+        const auto it = hooks.find(interp);
+        if (it == hooks.end())
+          return false;
+        owner = it->second;
+      }
+      owner->m_modalTermination.Set();
+      return true;
+    }
+
     void PythonLanguageHook::DelayedCallOpen()
     {
       XBMC_TRACE;
@@ -78,6 +172,7 @@ namespace XBMCAddon
       // detach every pending message belonging to this hook.
       // No registered-object lock is held during queue cleanup.
       m_callbackAdmissionOpen.store(false);
+      m_modalTermination.Set();
       RetardedAsyncCallbackHandler::ClearPendingCallsForOwner(this);
     }
 

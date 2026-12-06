@@ -86,7 +86,7 @@ private:
   std::unique_ptr<CFileItem> m_fileResult;
 
   std::atomic<bool> m_cancelled;
-  bool m_success = false; // set by script in EndOfDirectory
+  std::atomic<bool> m_success{false}; // published by script callbacks
   int m_totalItems = 0; // set by script in AddDirectoryItem
 };
 }

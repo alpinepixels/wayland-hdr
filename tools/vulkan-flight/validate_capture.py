@@ -15,7 +15,8 @@ from qualification_contract import (AV_FAMILIES, AV_REQUIRED_WHEN_EXERCISED, VID
 
 PROFILES = {"FULL", "CLOCK_CADENCE", "VULKAN_PRESENTATION", "SHUTDOWN_OWNERSHIP",
             "SLOT_ADMISSION", "OWNER_PROGRESS", "RENDERER_COMPARISON", "GUI_NAVIGATION",
-            "VIDEO_QUALIFICATION", "AV_STARTUP_QUALIFICATION"}
+            "VIDEO_QUALIFICATION", "AV_STARTUP_QUALIFICATION", "GUI_CAUSALITY",
+            "APPLICATION_LATENCY"}
 COUNTERS = ("attempted", "recorded", "overwritten", "uncommitted", "write_failures", "dropped")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -336,7 +337,8 @@ def validate_archive(archive, expected_sha, expected_head, capture_mode="strict"
                              "SHUTDOWN_OWNERSHIP": 3, "SLOT_ADMISSION": 4,
                              "OWNER_PROGRESS": 5, "RENDERER_COMPARISON": 6,
                              "GUI_NAVIGATION": 7, "VIDEO_QUALIFICATION": 8,
-                             "AV_STARTUP_QUALIFICATION": 9}
+                             "AV_STARTUP_QUALIFICATION": 9, "GUI_CAUSALITY": 10,
+                             "APPLICATION_LATENCY": 11}
             expected_sidecar_bytes = 80 + sidecar_capacity * sidecar_header[2]
             if len(sidecar) != expected_sidecar_bytes:
                 errors.append("recorder sidecar byte length does not match capacity")

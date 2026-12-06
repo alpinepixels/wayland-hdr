@@ -22,6 +22,7 @@
 #include "addons/Service.h" //! @todo Remove me
 #include "addons/Skin.h"
 #include "application/Application.h" //! @todo Remove me
+#include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
 #include "dialogs/GUIDialogKaiToast.h"
 #include "events/EventLog.h"
@@ -274,14 +275,39 @@ void CProfileManager::PrepareLoadProfile(unsigned int profileIndex)
 
 bool CProfileManager::LoadProfile(unsigned int index)
 {
-  std::unique_lock lock(m_critical);
+  std::unique_lock transitionLock(m_profileTransitionMutex, std::try_to_lock);
+  if (!transitionLock.owns_lock())
+    return false;
 
-  // check if the index is valid or not
+  std::unique_lock lock(m_critical);
   if (index >= m_profiles.size())
   {
     CLog::LogF(LOGERROR, "Profile not loaded. Invalid profile id {}", index);
     return false;
   }
+  const int targetId{m_profiles.at(index).getId()};
+  lock.unlock();
+
+  // Stop while the old profile is still active, so the terminal callback can save progress.
+  // Refuse to change profiles if the player cannot complete its renderer/decoder handoff.
+  g_application.StopPlaying();
+  if (g_application.GetComponent<CApplicationPlayer>()->HasPlayer())
+  {
+    CLog::LogF(LOGERROR, "Profile not loaded: previous player has not retired");
+    return false;
+  }
+
+  CPlaybackStatePersistence::ProfileTransition persistenceTransition;
+  if (!g_application.RunWithExternalCalls([&] {
+        persistenceTransition = g_application.BeginPlaybackPersistenceProfileTransition();
+        return static_cast<bool>(persistenceTransition);
+      }))
+    return false;
+
+  // Workers may need m_critical and GUI ownership to finish. Only reacquire after the drain.
+  lock.lock();
+  if (index >= m_profiles.size() || m_profiles.at(index).getId() != targetId)
+    return false;
 
   PrepareLoadProfile(index);
 
@@ -306,6 +332,8 @@ bool CProfileManager::LoadProfile(unsigned int index)
   // @todo: why is m_settings not used here?
   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
 
+  // Do not reopen persistence against a partially initialized profile on failure.
+  persistenceTransition.get_deleter().reopen = false;
   // unload any old settings
   settings->Unload();
 
@@ -381,6 +409,7 @@ bool CProfileManager::LoadProfile(unsigned int index)
   FinalizeLoadProfile();
 
   m_profileLoadedForLogin = false;
+  persistenceTransition.get_deleter().reopen = true;
 
   return true;
 }
@@ -470,7 +499,8 @@ void CProfileManager::LogOff()
     networkManager.NetworkMessage(CNetworkBase::SERVICES_DOWN, 1);
   }
 
-  LoadMasterProfileForLogin();
+  if (!LoadMasterProfileForLogin())
+    return;
 
   g_passwordManager.bMasterUser = false;
 
@@ -511,6 +541,21 @@ bool CProfileManager::DeleteProfile(unsigned int index)
   CGUIComponent* gui = CServiceBroker::GetGUI();
   const bool deleteFiles = gui && gui->ConfirmDelete(item->GetPath());
 
+  // Switch away before erasing the active profile. Never wait for persistence under
+  // the recursive profile lock, and never let an old worker resolve a shifted index.
+  if (index == m_currentProfile)
+  {
+    const int deletingId{profile->getId()};
+    lock.unlock();
+    if (!LoadProfile(MASTER_PROFILE_ID))
+      return false;
+    lock.lock();
+    if (index >= m_profiles.size() || m_profiles.at(index).getId() != deletingId ||
+        index == m_currentProfile)
+      return false;
+    m_settings->Save();
+  }
+
   // Keep auto-login and last-used indices consistent with the vector after
   // the erase, regardless of which profile is being removed.
   if (static_cast<int>(index) == m_autoLoginProfile)
@@ -523,18 +568,9 @@ bool CProfileManager::DeleteProfile(unsigned int index)
   else if (index < m_lastUsedProfile)
     --m_lastUsedProfile;
 
-  const bool deletingCurrentProfile = (index == m_currentProfile);
-
   m_profiles.erase(m_profiles.begin() + index);
 
-  if (deletingCurrentProfile)
-  {
-    // Switch away from the deleted profile - this also releases open
-    // database and texture-cache handles so the folder can be removed.
-    LoadProfile(MASTER_PROFILE_ID);
-    m_settings->Save();
-  }
-  else if (index < m_currentProfile)
+  if (index < m_currentProfile)
   {
     // A profile before the current one was removed; the current index
     // shifted down, so keep it pointing at the same profile.
@@ -640,21 +676,24 @@ void CProfileManager::UpdateCurrentProfileDate()
   }
 }
 
-void CProfileManager::LoadMasterProfileForLogin()
+bool CProfileManager::LoadMasterProfileForLogin()
 {
   std::unique_lock lock(m_critical);
-  // save the previous user
   m_lastUsedProfile = m_currentProfile;
   if (m_currentProfile != MASTER_PROFILE_ID)
   {
-    // determines that the (master) profile has only been loaded for login
     m_profileLoadedForLogin = true;
-
-    LoadProfile(MASTER_PROFILE_ID);
-
-    // remember that the (master) profile has only been loaded for login
+    lock.unlock();
+    const bool loaded{LoadProfile(MASTER_PROFILE_ID)};
+    lock.lock();
+    if (!loaded)
+    {
+      m_profileLoadedForLogin = false;
+      return false;
+    }
     m_previousProfileLoadedForLogin = true;
   }
+  return true;
 }
 
 bool CProfileManager::GetProfileName(const unsigned int profileId, std::string& name) const

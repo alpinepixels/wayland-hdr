@@ -28,6 +28,15 @@ TEST_F(TestAddonBuilder, ShouldFailWhenEmpty)
   EXPECT_EQ(nullptr, CAddonBuilder::Generate(nullptr, AddonType::UNKNOWN));
 }
 
+TEST_F(TestAddonBuilder, UnknownTypeGeneratesBaseAddonForValidatedNonEmptyId)
+{
+  CAddonInfoBuilderFromDB builder;
+  builder.SetId("test.validated.addon");
+  const auto generated = CAddonBuilder::Generate(builder.get(), AddonType::UNKNOWN);
+  ASSERT_NE(nullptr, generated);
+  EXPECT_EQ("test.validated.addon", generated->ID());
+}
+
 TEST_F(TestAddonBuilder, ShouldBuildDependencyAddons)
 {
   std::vector<DependencyInfo> deps;

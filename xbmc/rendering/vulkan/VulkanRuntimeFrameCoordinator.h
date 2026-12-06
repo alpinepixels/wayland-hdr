@@ -264,6 +264,9 @@ struct VulkanRuntimeFrameInput
   // Exact ticket supplied only by the independently qualified selected progressive owner.
   // Compatibility, candidate, GUI refresh and drain admissions do not supply this witness.
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> selectedSdrDependencyContinuation;
+  // Ordinary ACTIVE progression alone may discard a pre-issue PQ signal rejection.
+  // Candidate first-present, preparation, diagnostic and drain admission remain conservative.
+  bool allowRejectedPqVideoRetirement{};
 };
 
 //! Immutable identity of the controller-owned candidate for first-present SDR completion.
@@ -583,7 +586,7 @@ public:
   [[nodiscard]] bool HasAcceptedVideoCompositionSource(const VideoPictureIdentity& source) const noexcept
   {
     return source.IsPresentationAdmissible() && m_input.videoFrame &&
-           m_input.videoFrame->source == source &&
+           m_input.videoFrame->source == source && !IsRejectedPqVideoInput(m_input) &&
            (m_lastAcceptedCompositionMode == VulkanCompositionMode::VIDEO_GUI ||
             m_lastAcceptedCompositionMode == VulkanCompositionMode::VIDEO_ONLY) &&
            m_state != VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED &&
@@ -648,6 +651,7 @@ private:
       VulkanVideoAdmissionRejection& rejection) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileImpl() noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ReconcileFusedOutput() noexcept;
+  [[nodiscard]] bool IsRejectedPqVideoInput(const VulkanRuntimeFrameInput& input) const noexcept;
   [[nodiscard]] bool ActivatePendingVideoGraph() noexcept;
   [[nodiscard]] bool HasValidPendingTransaction() const noexcept;
   [[nodiscard]] bool HasPendingFusedGuiOnlyOutput(bool pq) const noexcept;
@@ -681,6 +685,8 @@ private:
   VulkanCompletedSdrOutputPublication m_firstCandidateSdrPublication;
   std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrPublishedBinding;
   bool m_firstCandidateSdrCancellationRequested{};
+  // A rejected exact ticket cannot become eligible through a GUI refresh.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_rejectedPqVideoTicket;
   bool m_fusedOutputPending{};
   bool m_fusedOutputPq{};
   std::optional<VulkanFusedOutputExecutorStatus> m_lastFusedOutputStatusForDiagnostics;

@@ -87,8 +87,14 @@ bool CDatabaseManager::InitializeInternal()
     return false;
   if (CMusicDatabase db; !UpdateDatabase(db, &advancedSettings->m_databaseMusic))
     return false;
-  if (CVideoDatabase db; !UpdateDatabase(db, &advancedSettings->m_databaseVideo))
-    return false;
+  {
+    CVideoDatabase db;
+    // Prepare the independently versioned settings schema on the selected database, before
+    // publishing READY. A failed downstream migration must not select an older MyVideos copy.
+    if (!UpdateDatabase(db, &advancedSettings->m_databaseVideo,
+                        [&db] { return db.EnsureDownstreamVideoSettingsSchema(); }))
+      return false;
+  }
   if (CPVRDatabase db; !UpdateDatabase(db, &advancedSettings->m_databaseTV))
     return false;
   if (CPVREpgDatabase db; !UpdateDatabase(db, &advancedSettings->m_databaseEpg))
@@ -123,11 +129,14 @@ std::string CDatabaseManager::GetDatabaseNameByType(std::string_view dbType) con
   return {};
 }
 
-bool CDatabaseManager::UpdateDatabase(CDatabase& db, DatabaseSettings* settings)
+bool CDatabaseManager::UpdateDatabase(CDatabase& db,
+                                      DatabaseSettings* settings,
+                                      const std::function<bool()>& prepareSchema)
 {
   const std::string name = db.GetBaseDBName();
   UpdateStatus(name, DBStatus::UPDATING);
-  const bool rc = Update(db, settings ? *settings : DatabaseSettings());
+  const bool rc = Update(db, settings ? *settings : DatabaseSettings()) &&
+                  (!prepareSchema || prepareSchema());
   if (rc)
     UpdateStatus(name, DBStatus::READY);
   else

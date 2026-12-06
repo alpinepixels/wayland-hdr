@@ -78,6 +78,68 @@ std::string FormatGpuMeasurement(const KODI::UTILS::GpuMeasurement<T>& measureme
   return measurement.IsAvailable() ? formatter(*measurement.value) : std::string{};
 }
 
+std::optional<bool> InvariantPlatformValue(uint32_t info)
+{
+  switch (info)
+  {
+    case SYSTEM_PLATFORM_LINUX:
+#if defined(TARGET_LINUX) || defined(TARGET_FREEBSD)
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_WINDOWS:
+#ifdef TARGET_WINDOWS
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_UWP:
+#ifdef TARGET_WINDOWS_STORE
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_DARWIN:
+#ifdef TARGET_DARWIN
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_DARWIN_OSX:
+#ifdef TARGET_DARWIN_OSX
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_DARWIN_IOS:
+#ifdef TARGET_DARWIN_IOS
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_DARWIN_TVOS:
+#ifdef TARGET_DARWIN_TVOS
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_ANDROID:
+#ifdef TARGET_ANDROID
+      return true;
+#else
+      return false;
+#endif
+    case SYSTEM_PLATFORM_WEBOS:
+#ifdef TARGET_WEBOS
+      return true;
+#else
+      return false;
+#endif
+    default: return std::nullopt;
+  }
+}
+
 int GpuMeasurementInteger(const KODI::UTILS::GpuMeasurement<double>& measurement)
 {
   return measurement.IsAvailable() ? static_cast<int>(std::lround(*measurement.value)) : 0;
@@ -206,6 +268,27 @@ std::optional<CTemperature> CurrentNativeGpuTemperature(const CGPUInfo* gpuInfo)
 }
 
 } // namespace
+
+std::optional<bool> CSystemGUIInfo::EvaluateInvariantPlatformCondition(std::string_view condition)
+{
+  constexpr std::pair<std::string_view, uint32_t> conditions[] = {
+      {"System.Platform.Linux", SYSTEM_PLATFORM_LINUX},
+      {"System.Platform.Windows", SYSTEM_PLATFORM_WINDOWS},
+      {"System.Platform.UWP", SYSTEM_PLATFORM_UWP},
+      {"System.Platform.Darwin", SYSTEM_PLATFORM_DARWIN},
+      {"System.Platform.OSX", SYSTEM_PLATFORM_DARWIN_OSX},
+      {"System.Platform.IOS", SYSTEM_PLATFORM_DARWIN_IOS},
+      {"System.Platform.TVOS", SYSTEM_PLATFORM_DARWIN_TVOS},
+      {"System.Platform.Android", SYSTEM_PLATFORM_ANDROID},
+      {"System.Platform.WebOS", SYSTEM_PLATFORM_WEBOS},
+  };
+  for (const auto& [name, info] : conditions)
+  {
+    if (StringUtils::EqualsNoCase(condition, name))
+      return InvariantPlatformValue(info);
+  }
+  return std::nullopt;
+}
 
 CSystemGUIInfo::CSystemGUIInfo()
   : m_gpuInfo(CGPUInfo::GetGPUInfo()),
@@ -955,6 +1038,11 @@ bool CSystemGUIInfo::GetBool(bool& value,
                              int contextWindow,
                              const CGUIInfo& info) const
 {
+  if (const auto platformValue = InvariantPlatformValue(info.GetInfo()))
+  {
+    value = *platformValue;
+    return true;
+  }
   switch (info.GetInfo())
   {
     ///////////////////////////////////////////////////////////////////////////////////////////////
@@ -1025,69 +1113,6 @@ bool CSystemGUIInfo::GetBool(bool& value,
     case SYSTEM_ETHERNET_LINK_ACTIVE:
       //! @todo seems this was never implemented!
       value = true;
-      return true;
-    case SYSTEM_PLATFORM_LINUX:
-#if defined(TARGET_LINUX) || defined(TARGET_FREEBSD)
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_WINDOWS:
-#ifdef TARGET_WINDOWS
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_UWP:
-#ifdef TARGET_WINDOWS_STORE
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_DARWIN:
-#ifdef TARGET_DARWIN
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_DARWIN_OSX:
-#ifdef TARGET_DARWIN_OSX
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_DARWIN_IOS:
-#ifdef TARGET_DARWIN_IOS
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_DARWIN_TVOS:
-#ifdef TARGET_DARWIN_TVOS
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_ANDROID:
-#if defined(TARGET_ANDROID)
-      value = true;
-#else
-      value = false;
-#endif
-      return true;
-    case SYSTEM_PLATFORM_WEBOS:
-#if defined(TARGET_WEBOS)
-      value = true;
-#else
-      value = false;
-#endif
       return true;
     case SYSTEM_MEDIA_DVD:
       value = CServiceBroker::GetMediaManager().IsDiscInDrive();
@@ -1222,11 +1247,8 @@ bool CSystemGUIInfo::GetBool(bool& value,
       value = CServiceBroker::GetSettingsComponent()->GetProfileManager()->UsingLoginScreen();
       return true;
     case SYSTEM_INTERNET_STATE:
-    {
-      g_sysinfo.GetInfo(info.GetInfo());
       value = g_sysinfo.HasInternet();
       return true;
-    }
     case SYSTEM_HAS_CORE_ID:
       value = CServiceBroker::GetCPUInfo()->HasCoreId(info.GetData1());
       return true;

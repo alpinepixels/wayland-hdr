@@ -20,11 +20,14 @@
 #include <deque>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 class CGUIDialog;
+class CGUIDialogBusy;
 class CGUIMediaWindow;
 
 #ifdef TARGET_WINDOWS_STORE
@@ -52,7 +55,9 @@ namespace KODI
 class CGUIWindowManager : public KODI::MESSAGING::IMessageTarget
 {
   friend CGUIDialog;
+  friend CGUIDialogBusy;
   friend CGUIMediaWindow;
+  friend CGUIWindow;
 
 public:
   CGUIWindowManager();
@@ -222,6 +227,28 @@ public:
    */
   CGUIWindow* GetWindow(int id) const;
 
+  // Retain a registered window across a reentrant application-thread callback.
+  std::shared_ptr<CGUIWindow> GetWindowShared(int id) const;
+  bool IsWindowRegistered(const std::shared_ptr<CGUIWindow>& window) const;
+
+  // Non-owning registration identity; never extends native window lifetime.
+  std::weak_ptr<CGUIWindow> GetWindowIdentity(int id) const;
+
+  // Nonblocking property read, validated against the original registration.
+  // False means the caller must use the existing synchronized path.
+  bool TryGetRegisteredWindowProperty(int id,
+                                      const std::weak_ptr<CGUIWindow>& identity,
+                                      const std::string& key,
+                                      CVariant& value) const;
+
+  // Same registration and nonblocking lock contract as the read. True also
+  // includes unchanged values; notifications are emitted only for mutations.
+  bool TrySetRegisteredWindowProperty(int id,
+                                      const std::weak_ptr<CGUIWindow>& identity,
+                                      const std::string& key,
+                                      const CVariant& value);
+  bool TryClearRegisteredWindowProperties(int id, const std::weak_ptr<CGUIWindow>& identity);
+
   /*! \brief Return the dialog window with the given id or null.
    *
    * \param id the dialog window id
@@ -258,6 +285,11 @@ public:
   // method to removed queued messages with message id in the requested message id list.
   // pMessageIDList: point to first integer of a 0 ends integer array.
   int RemoveThreadMessageByMessageIds(const int* pMessageIDList);
+  // Message targets remain externally owned. RemoveMsgTarget revokes every
+  // registration for the pointer and waits for callbacks on other threads to
+  // finish. If called reentrantly by that target, its current callback may
+  // finish after removal returns; the owner must keep the object alive until
+  // that callback unwinds. Registry locks are never held over callbacks.
   void AddMsgTarget( IMsgTargetCallback* pMsgTarget );
   void RemoveMsgTarget(IMsgTargetCallback* pMsgTarget);
   int GetActiveWindow() const;
@@ -271,6 +303,9 @@ public:
   bool IsWindowActive(int id, bool ignoreClosing = true,
                       bool* notificationQualified = nullptr) const;
   bool IsWindowVisible(int id) const;
+  // Context-independent numeric observations, published by the window owner.
+  bool ObserveWindowVisible(int id) const;
+  std::optional<bool> ObserveActiveModalDialog() const;
   bool IsWindowActive(const std::string &xmlFile, bool ignoreClosing = true) const;
   bool IsWindowVisible(const std::string &xmlFile) const;
   /*! \brief Checks if the given window is an addon window.
@@ -293,6 +328,10 @@ public:
   void DumpTextureUse();
 #endif
 private:
+  template<typename Mutation>
+  bool TryMutateRegisteredWindowProperties(int id,
+                                           const std::weak_ptr<CGUIWindow>& identity,
+                                           Mutation mutation);
   bool CanUseGuiOnlyWindow(bool requirePublicationWork) const;
   bool HasQualifiedVideoDialogs(bool forProcessing, bool allowPointerOnly) const;
   bool CanDeferRenderDepth(const CGUIWindow* window) const;
@@ -308,6 +347,11 @@ private:
   void LoadNotOnDemandWindows();
   void UnloadNotOnDemandWindows();
   void AddToWindowHistory(int newWindowID);
+  // Caller holds the graphics context. Lifetime retention is separate from
+  // the exact active-dialog registration authority checked here.
+  bool IsDialogRegistrationCurrent(
+      const std::shared_ptr<CGUIWindow>& dialog,
+      const std::shared_ptr<const std::uint8_t>& identity) const;
 
   /*!
    \brief Check if the given window id is in the window history, and if so, remove this
@@ -322,8 +366,10 @@ private:
   void PreviousWindow_Internal();
   void AdvancePendingWindowTransitions();
   void DeferActivation(int windowID, const std::vector<std::string>& params,
-                       bool swappingWindows, bool force, int closingWindowID);
-  void DeferPreviousWindow(int closingWindowID);
+                       bool swappingWindows, bool force, int closingWindowID,
+                       const std::shared_ptr<CGUIWindow>& destination);
+  void DeferPreviousWindow(int closingWindowID, int expectedHistoryWindowID,
+                           const std::shared_ptr<CGUIWindow>& destination);
   int GetTopmostDialog(bool modal, bool ignoreClosing) const;
 
   friend class KODI::MESSAGING::CApplicationMessenger;
@@ -351,6 +397,8 @@ private:
     bool swappingWindows{};
     bool force{};
     int closingWindowID{WINDOW_INVALID};
+    int expectedHistoryWindowID{WINDOW_INVALID};
+    std::weak_ptr<CGUIWindow> destinationIdentity;
   };
   std::deque<PendingWindowTransition> m_pendingWindowTransitions;
   bool m_waitingForWindowClose{};
@@ -358,6 +406,9 @@ private:
 
   bool HandleAction(const CAction &action) const;
 
+  // Registry mutation also holds the graphics lock. The narrow lock is
+  // never held across callbacks, window destruction or graphics lock acquisition.
+  mutable std::mutex m_windowRegistryMutex;
   std::unordered_map<int, std::shared_ptr<CGUIWindow>> m_mapWindows;
 
   // Immutable processing snapshot, invalidated under the graphics
@@ -371,10 +422,26 @@ private:
 
   std::deque<int> m_windowHistory;
 
+  struct WindowConditionState
+  {
+    int activeWindow{WINDOW_INVALID};
+    std::vector<int> visibleDialogs;
+    std::optional<bool> activeModal{false};
+  };
+  // Publication contains values only, never window ownership. Writers are
+  // serialized by the existing graphics context; readers take neither that
+  // lock nor the application frame-move guard.
+  std::atomic<std::shared_ptr<const WindowConditionState>> m_windowConditionState{
+      std::make_shared<const WindowConditionState>()};
+  void PublishWindowConditionState();
+
   IWindowManagerCallback* m_pCallback;
   std::list< std::pair<CGUIMessage*,int> > m_vecThreadMessages;
   CCriticalSection m_critSection;
-  std::vector<IMsgTargetCallback*> m_vecMsgTargets;
+  struct MsgTargetRegistration;
+  void RetireAllMsgTargets();
+  mutable std::mutex m_msgTargetMutex;
+  std::vector<std::shared_ptr<MsgTargetRegistration>> m_vecMsgTargets;
 
   int  m_iNested;
   bool m_initialized;

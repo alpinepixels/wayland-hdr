@@ -40,6 +40,14 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
       int timeoutMS = ceil(timeout * 1000);
+      if (languageHook)
+      {
+        const auto duration = timeoutMS <= 0 ? std::chrono::milliseconds::max()
+                                             : std::chrono::milliseconds(timeoutMS);
+        if (const auto result = languageHook->WaitForMonitorAbort(abortEvent, duration))
+          return *result;
+      }
+
       XbmcThreads::EndTime<> endTime{std::chrono::milliseconds(timeoutMS)};
 
       if (timeoutMS <= 0)
@@ -49,7 +57,9 @@ namespace XBMCAddon
       {
         {
           DelayedCallGuard dg(languageHook);
-          auto timeout = std::min(endTime.GetTimeLeft(), 100ms);
+          // A pending sub-millisecond remainder must block, not repeatedly
+          // poll the abort event and reacquire the language lock.
+          const auto timeout = std::clamp(endTime.GetTimeLeft(), 1ms, 100ms);
           if (abortEvent.Wait(timeout))
             return true;
         }

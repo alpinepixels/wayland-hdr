@@ -66,14 +66,18 @@ CPluginDirectory::~CPluginDirectory(void)
 
 bool CPluginDirectory::StartScript(const CURL& url, bool resume)
 {
+  if (m_cancelled)
+    return false;
+
   ADDON::AddonPtr addon;
   // try the plugin type first, and if not found, try an unknown type
   if (!CServiceBroker::GetAddonMgr().GetAddon(url.GetHostName(), addon, AddonType::PLUGIN,
                                               OnlyEnabled::CHOICE_YES) &&
       !CServiceBroker::GetAddonMgr().GetAddon(url.GetHostName(), addon, AddonType::UNKNOWN,
                                               OnlyEnabled::CHOICE_YES) &&
-      !CAddonInstaller::GetInstance().InstallModal(url.GetHostName(), addon,
-                                                   InstallModalPrompt::CHOICE_YES))
+      ((m_flags & DIR_FLAG_NO_ADDON_INSTALL) ||
+       !CAddonInstaller::GetInstance().InstallModal(url.GetHostName(), addon,
+                                                    InstallModalPrompt::CHOICE_YES)))
   {
     CLog::Log(LOGERROR, "Unable to find plugin {}", url.GetHostName());
     return false;
@@ -86,15 +90,14 @@ bool CPluginDirectory::StartScript(const CURL& url, bool resume)
   m_listItems->Clear();
   m_listItems->SetPath(path);
   m_listItems->SetLabel(addon->Name());
-  m_cancelled = false;
   m_success = false;
   m_totalItems = 0;
 
-  if (path.empty())
+  if (path.empty() || m_cancelled)
     return false;
 
   // run the script
-  return RunScript(this, addon, url, resume);
+  return RunScript(this, addon, url, resume, (m_flags & DIR_FLAG_BACKGROUND_REFRESH) != 0);
 }
 
 bool CPluginDirectory::GetResolvedPluginResult(CFileItem& resultItem)
@@ -472,6 +475,11 @@ void CPluginDirectory::AddSortMethod(int handle,
 bool CPluginDirectory::GetDirectory(const CURL& url, CFileItemList& items)
 {
   bool success = StartScript(url, false);
+  if (m_cancelled)
+  {
+    m_listItems->Clear();
+    return false;
+  }
 
   // append the items to the list
   items.Assign(*m_listItems, true); // true to keep the current items
@@ -551,7 +559,11 @@ void CPluginDirectory::SetProperty(int handle, const std::string &strProperty, c
 
 void CPluginDirectory::CancelDirectory()
 {
-  m_cancelled = true;
+  if (!m_cancelled.exchange(true))
+  {
+    CLog::Log(LOGDEBUG, "OWNERSHIP plugin_backend_cancel");
+    NotifyCancellation();
+  }
 }
 
 float CPluginDirectory::GetProgress() const

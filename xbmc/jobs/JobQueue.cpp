@@ -88,9 +88,7 @@ bool CJobQueue::AddJob(CJob* job)
   else
     m_jobQueue.emplace_front(job);
 
-  QueueNextJob();
-
-  return true;
+  return QueueNextJob(job);
 }
 
 void CJobQueue::OnJobNotify(const CJob* job)
@@ -106,19 +104,27 @@ void CJobQueue::OnJobNotify(const CJob* job)
   QueueNextJob();
 }
 
-void CJobQueue::QueueNextJob()
+bool CJobQueue::QueueNextJob(const CJob* submitted)
 {
   std::unique_lock lock(m_section);
+  bool accepted{true};
   while (!m_jobQueue.empty() && m_processing.size() < m_jobsAtOnce)
   {
     CJobPointer& job = m_jobQueue.back();
+    // Determine identity before AddJob, which may destroy the submitted object.
+    const bool isSubmitted{job.GetJob() == submitted};
+    if (isSubmitted)
+      submitted = nullptr;
     job.SetId(CServiceBroker::GetJobManager()->AddJob(job.GetJob(), this, m_priority));
     if (job.GetId() > 0)
       m_processing.emplace_back(job);
+    else if (isSubmitted)
+      accepted = false;
     m_jobQueue.pop_back();
   }
 
   UpdateIdleState();
+  return accepted;
 }
 
 void CJobQueue::UpdateIdleState()
@@ -155,6 +161,11 @@ bool CJobQueue::IsProcessing() const
 bool CJobQueue::WaitForCompletion(std::chrono::milliseconds timeout)
 {
   return m_idleEvent.Wait(timeout);
+}
+
+void CJobQueue::WaitForCompletion()
+{
+  m_idleEvent.Wait();
 }
 
 bool CJobQueue::QueueEmpty() const

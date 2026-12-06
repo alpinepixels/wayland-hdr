@@ -31,6 +31,7 @@ public:
   bool Update(bool forceRefresh) override;
   void Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items) override;
   bool IsUpdating() const override;
+  std::optional<bool> TryIsUpdating() const override;
   void Reset() override;
   bool OnClick(const std::shared_ptr<CGUIListItem>& item) override;
   bool OnInfo(const std::shared_ptr<CGUIListItem>& item) override;

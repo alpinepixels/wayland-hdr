@@ -55,6 +55,25 @@ struct Record
 static_assert(sizeof(Header) == 64 && sizeof(Record) == 128);
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 std::atomic<Header*> capture{nullptr};
+std::atomic<bool> lifecycleOnly{false};
+thread_local uint64_t lastObservedState = 0;
+thread_local uint64_t lastObservedInterp = 0;
+
+bool Capturing() noexcept
+{
+  return capture.load(std::memory_order_acquire) != nullptr;
+}
+bool Lifecycle() noexcept
+{
+  return Capturing() && lifecycleOnly.load(std::memory_order_relaxed);
+}
+uint64_t ThreadCPU() noexcept
+{
+  timespec ts{};
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+  return std::numeric_limits<uint64_t>::max();
+}
 thread_local uint64_t tid = 0;
 thread_local bool inRecorder = false;
 thread_local unsigned allocatorDepth = 0;
@@ -70,7 +89,8 @@ PyThreadState* Current() noexcept
 
 uint64_t Write(Event event, uint64_t domain, uint64_t a, uint64_t b,
                uint64_t size, uint64_t aux, std::string_view label,
-               PyThreadState* observed = nullptr, uint64_t interpreter = 0) noexcept
+               PyThreadState* observed = nullptr, uint64_t interpreter = 0,
+               bool recordState = true) noexcept
 {
   Header* h = capture.load(std::memory_order_acquire);
   if (!h || inRecorder)
@@ -88,7 +108,7 @@ uint64_t Write(Event event, uint64_t domain, uint64_t a, uint64_t b,
   r->ns = Now();
   r->event = static_cast<uint64_t>(event);
   r->invoker = owner;
-  r->state = Encoded(observed ? observed : Current());
+  r->state = recordState ? Encoded(observed ? observed : Current()) : 0;
   r->interpreter = interpreter;
   r->phase = phase;
   r->domain = domain;
@@ -105,6 +125,198 @@ uint64_t Write(Event event, uint64_t domain, uint64_t a, uint64_t b,
   r->commit.store(index + 1, std::memory_order_release);
   inRecorder = false;
   return index + 1;
+}
+
+
+// A fixed per-thread table avoids both a global lock and per-call allocation.
+// The numeric interpreter identity is captured while the wrapper is attached.
+std::atomic<bool> apiEnabled{false};
+thread_local ApiScope* activeApi = nullptr;
+
+struct ApiEntry
+{
+  uint64_t id{}, invoker{}, interp{}, ph{}, nested{};
+  uint64_t count{}, wall{}, maximum{}, errors{};
+  uint64_t samples{}, cpu{}, sampleWall{}, acquires{}, releases{}, wait{};
+  uint64_t serial{};
+  void Flush() noexcept
+  {
+    if (!count)
+      return;
+    if (Lifecycle() && apiEnabled.load(std::memory_order_relaxed))
+    {
+      const auto oldOwner = owner;
+      const auto oldPhase = phase;
+      owner = invoker;
+      phase = ph;
+      Write(Event::ApiBatch, nested, id, maximum, count, wall,
+            {}, nullptr, interp, false);
+      Write(Event::ApiCpuBatch, (errors << 1) | nested, id, sampleWall, samples, cpu,
+            {}, nullptr, interp, false);
+      Write(Event::ApiGilBatch, nested, id, releases, acquires, wait,
+            {}, nullptr, interp, false);
+      owner = oldOwner;
+      phase = oldPhase;
+    }
+    count = wall = maximum = errors = samples = cpu = sampleWall = acquires = releases = wait = 0;
+  }
+};
+
+struct ApiTable
+{
+  ApiEntry entries[128]{};
+  void Flush() noexcept { for (auto& e : entries) e.Flush(); }
+  ~ApiTable() { Flush(); }
+  ApiEntry& Select(uint64_t id, uint64_t o, uint64_t i, uint64_t p, uint64_t n) noexcept
+  {
+    const auto slot = (id ^ (i * 1099511628211ULL) ^ o ^ p ^ n) % 128;
+    for (unsigned offset = 0; offset < 8; ++offset)
+    {
+      auto& e = entries[(slot + offset) % 128];
+      if (e.id == id && e.invoker == o && e.interp == i && e.ph == p && e.nested == n)
+        return e;
+      if (!e.id)
+      {
+        e.id = id; e.invoker = o; e.interp = i; e.ph = p; e.nested = n;
+        return e;
+      }
+    }
+    // Bounded probe exhausted: flush and recycle one slot. No silently discarded counters.
+    auto& e = entries[slot];
+    e.Flush();
+    e = {};
+    e.id = id; e.invoker = o; e.interp = i; e.ph = p; e.nested = n;
+    return e;
+  }
+};
+thread_local ApiTable apiTable;
+
+// Only the frequent Detail() GIL boundaries are batched. Sparse Mark()
+// boundaries retain their exact timestamps and native phase. The sidecar
+// owns no Python references; a batch carries only numeric identity tokens.
+struct GilAccumulator
+{
+  uint64_t batchOwner{}, batchPhase{}, batchState{}, batchInterp{};
+  uint64_t count{}, releases{}, total{}, maximum{};
+  uint64_t samples{}, sampleCPU{}, sampleWall{};
+  uint64_t waitStart{}, waitCPU{}, waitState{}, serial{};
+  bool waiting{}, sampled{};
+
+  void Flush() noexcept
+  {
+    if (!count && !releases)
+      return;
+    if (Lifecycle())
+    {
+      const auto previousOwner = owner;
+      const auto previousPhase = phase;
+      owner = batchOwner;
+      phase = batchPhase;
+      Write(Event::GilBatch, releases, batchState, maximum, count, total,
+            "detail-gil", nullptr, batchInterp, false);
+      if (samples)
+        Write(Event::GilCpuBatch, 0, batchState, sampleWall, samples, sampleCPU,
+              "detail-gil", nullptr, batchInterp, false);
+      owner = previousOwner;
+      phase = previousPhase;
+    }
+    count = releases = total = maximum = samples = sampleCPU = sampleWall = 0;
+  }
+  ~GilAccumulator() { Flush(); }
+
+  void Select(uint64_t state) noexcept
+  {
+    if (batchOwner != owner || batchPhase != phase || batchState != state ||
+        batchInterp != lastObservedInterp)
+    {
+      Flush();
+      batchOwner = owner;
+      batchPhase = phase;
+      batchState = state;
+      batchInterp = lastObservedInterp;
+    }
+  }
+  void Record(Event event, uint64_t state) noexcept
+  {
+    if (event == Event::GilWait)
+    {
+      if (waiting)
+        Write(Event::GilWait, ThreadCPU(), waitState, 0, 0, 0, "unmatched-detail");
+      waiting = true;
+      waitState = state;
+      sampled = (++serial % 64 == 1);
+      waitCPU = sampled ? ThreadCPU() : std::numeric_limits<uint64_t>::max();
+      waitStart = Now();
+      return;
+    }
+    if (event == Event::GilRelease)
+    {
+      Select(state ? state : lastObservedState);
+      ++releases;
+      if (activeApi)
+        activeApi->Release();
+    }
+    else if (event == Event::GilAcquired)
+    {
+      const auto end = Now();
+      const auto cpuEnd = sampled ? ThreadCPU() : std::numeric_limits<uint64_t>::max();
+      if (!waiting || waitState != state || end < waitStart)
+      {
+        waiting = false;
+        Write(Event::GilAcquired, cpuEnd, state, 0, 0, 0, "unmatched-detail");
+        return;
+      }
+      waiting = false;
+      const auto duration = end - waitStart;
+      const bool validCPU = sampled && cpuEnd != std::numeric_limits<uint64_t>::max() &&
+                            waitCPU != std::numeric_limits<uint64_t>::max() && cpuEnd >= waitCPU;
+      Select(state ? state : lastObservedState);
+      ++count;
+      if (activeApi)
+        activeApi->Acquire(duration);
+      total += duration;
+      if (duration > maximum)
+        maximum = duration;
+      if (validCPU)
+      {
+        ++samples;
+        sampleCPU += cpuEnd - waitCPU;
+        sampleWall += duration;
+      }
+      if (duration >= 5000000ULL)
+        Write(Event::GilSlow, validCPU ? cpuEnd - waitCPU : std::numeric_limits<uint64_t>::max(),
+              state, duration, 0, waitStart, "detail-gil", nullptr, lastObservedInterp, false);
+    }
+    if (count >= 256 || releases >= 256)
+      Flush();
+  }
+};
+thread_local GilAccumulator gil;
+
+void LifecycleDetail(Event event, uint64_t a, uint64_t b, uint64_t size, uint64_t aux,
+                     std::string_view label, bool sparse) noexcept
+{
+  if (!sparse && (event == Event::GilWait || event == Event::GilAcquired ||
+                  event == Event::GilRelease))
+  {
+    gil.Record(event, a);
+    return;
+  }
+  // Omit high-volume native ownership and wrapper telemetry in this mode.
+  // It remains available, unchanged, in the deep forensic mode.
+  if ((event >= Event::NativeRegister && event <= Event::NativeRelease) ||
+      (event == Event::Audit && !label.starts_with("manager-") &&
+       !label.starts_with("cpython.") && label != "ctypes.dlopen"))
+    return;
+  if (event == Event::ExecuteEnd || event == Event::RetireBegin ||
+      event == Event::RetireEnd || event == Event::RuntimeFinalizeBegin ||
+      event == Event::RuntimeFinalizeEnd || event == Event::ThreadStateDelete)
+  {
+    gil.Flush();
+    if (apiEnabled.load(std::memory_order_relaxed))
+      apiTable.Flush();
+  }
+  Write(event, ThreadCPU(), a, b, size, aux, label);
 }
 
 struct Allocator
@@ -160,7 +372,7 @@ void* Realloc(void* ctx, void* p, size_t size) noexcept
 int Audit(const char* event, PyObject* args, void*) noexcept
 {
   // No arbitrary Python code, exception manipulation or logging in audit hooks.
-  if (!DeepEnabled())
+  if (!Capturing())
     return 0;
   if (std::strcmp(event, "import") == 0)
   {
@@ -191,6 +403,7 @@ void ForkChild() noexcept
   // Inherited allocator wrappers must forward, but children must not publish
   // into the parent's trace. No Python calls from this atfork callback.
   capture.store(nullptr, std::memory_order_relaxed);
+  apiEnabled.store(false, std::memory_order_relaxed);
   runtimeReady.store(false, std::memory_order_relaxed);
 }
 #endif
@@ -214,7 +427,7 @@ uint64_t Now() noexcept
 bool DeepEnabled() noexcept
 {
 #if defined(__linux__)
-  return capture.load(std::memory_order_relaxed) != nullptr;
+  return Capturing() && !lifecycleOnly.load(std::memory_order_relaxed);
 #else
   return false;
 #endif
@@ -224,11 +437,15 @@ void Start() noexcept
 {
 #if defined(__linux__)
   const char* path = std::getenv("KODI_PYTHON_FLIGHT_PATH");
-  if (!path || !*path || DeepEnabled())
+  if (!path || !*path || Capturing())
     return;
   if constexpr (std::endian::native != std::endian::little)
     return;
-  uint64_t capacity = 8000000;
+  const char* mode = std::getenv("KODI_PYTHON_FLIGHT_MODE");
+  const bool light = mode && std::strcmp(mode, "lifecycle") == 0;
+  if (mode && *mode && !light && std::strcmp(mode, "deep") != 0)
+    return;
+  uint64_t capacity = light ? 1000000 : 8000000;
   if (const char* value = std::getenv("KODI_PYTHON_FLIGHT_EVENTS"))
   {
     char* end = nullptr;
@@ -260,7 +477,21 @@ void Start() noexcept
   h->pid = static_cast<uint64_t>(getpid());
   if (pthread_atfork(nullptr, nullptr, ForkChild) != 0)
     return;
+  lifecycleOnly.store(light, std::memory_order_relaxed);
+  const char* api = std::getenv("KODI_PYTHON_API_FLIGHT");
+  const bool attribute = light && api && std::strcmp(api, "1") == 0;
+  apiEnabled.store(attribute, std::memory_order_relaxed);
+  if (light)
+    h->flags = 32 | (attribute ? 64 : 0); // no allocator hooks
   capture.store(h, std::memory_order_release);
+  if (light)
+  {
+#if PY_VERSION_HEX >= 0x03080000
+    if (PySys_AddAuditHook(Audit, nullptr) == 0)
+      h->flags |= 2;
+#endif
+    return;
+  }
 
   // Pre-initialization selects the actual allocator from the Python
   // configuration/environment. Installing before that selection loses hooks.
@@ -314,16 +545,28 @@ void Detail(Event event, uint64_t a, uint64_t b, uint64_t size, uint64_t aux,
             std::string_view label) noexcept
 {
 #if defined(__linux__)
-  Write(event, 0, a, b, size, aux, label);
+  if (Lifecycle())
+    LifecycleDetail(event, a, b, size, aux, label, false);
+  else
+    Write(event, 0, a, b, size, aux, label);
 #endif
 }
 
 void Mark(Event event, uint64_t a, uint64_t b, uint64_t size, uint64_t aux,
           std::string_view label) noexcept
 {
-  Detail(event, a, b, size, aux, label);
+#if defined(__linux__)
+  if (Lifecycle())
+    LifecycleDetail(event, a, b, size, aux, label, true);
+  else
+#endif
+    Detail(event, a, b, size, aux, label);
   using namespace KODI::UTILS;
-  if (FlightRecorderIsEnabled())
+  if (FlightRecorderIsEnabled() &&
+      (!FlightRecorderProfileIsEnabled(FlightRecorderProfile::APPLICATION_LATENCY) ||
+       FlightRecorderProfileAllows(FlightRecorderProfile::APPLICATION_LATENCY,
+                                   FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE,
+                                   static_cast<uint16_t>(event))))
     RecordFlightEvent(FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE, 0,
                       static_cast<uint16_t>(event), {owner, phase, a, b, size, aux});
 }
@@ -331,20 +574,25 @@ void Mark(Event event, uint64_t a, uint64_t b, uint64_t size, uint64_t aux,
 void ObserveCurrent() noexcept
 {
 #if defined(__linux__) && PY_VERSION_HEX >= 0x030D0000
-  if (!DeepEnabled())
+  if (!Capturing())
     return;
   if (auto* state = Current())
   {
     const int64_t id = PyInterpreterState_GetID(PyThreadState_GetInterpreter(state));
-    Write(Event::ThreadObservation, 0, 0, 0, 0, 0, {}, state,
-          id >= 0 ? uint64_t(id) + 1 : 0);
+    const auto encoded = Encoded(state);
+    const auto interpreter = id >= 0 ? uint64_t(id) + 1 : 0;
+    if (Lifecycle() && lastObservedState == encoded && lastObservedInterp == interpreter)
+      return;
+    lastObservedState = encoded;
+    lastObservedInterp = interpreter;
+    Write(Event::ThreadObservation, 0, 0, 0, 0, 0, {}, state, interpreter);
   }
 #endif
 }
 void ObserveThreads() noexcept
 {
 #if defined(__linux__) && PY_VERSION_HEX >= 0x030D0000
-  if (!DeepEnabled())
+  if (!Capturing())
     return;
   if (auto* state = Current())
   {
@@ -354,6 +602,64 @@ void ObserveThreads() noexcept
       Write(Event::ThreadObservation, 0, 0, 0, 0, 0, {}, s,
             id >= 0 ? uint64_t(id) + 1 : 0);
   }
+#endif
+}
+
+
+ApiScope::ApiScope(uint64_t id) noexcept
+{
+#if defined(__linux__) && PY_VERSION_HEX >= 0x030D0000
+  if (!id || !apiEnabled.load(std::memory_order_relaxed) || !Lifecycle())
+    return;
+  auto* state = Current();
+  if (!state)
+    return;
+  const auto interp = PyInterpreterState_GetID(PyThreadState_GetInterpreter(state));
+  m_id = id;
+  m_owner = owner;
+  m_phase = phase;
+  m_interp = interp >= 0 ? uint64_t(interp) + 1 : 0;
+  m_state = Encoded(state);
+  m_parent = activeApi;
+  m_acquires = m_releases = m_wait = 0;
+  auto& entry = apiTable.Select(id, m_owner, m_interp, m_phase, m_parent != nullptr);
+  m_cpu = (++entry.serial % 64 == 1) ? ThreadCPU() : std::numeric_limits<uint64_t>::max();
+  m_start = Now();
+  activeApi = this;
+#endif
+}
+
+ApiScope::~ApiScope()
+{
+#if defined(__linux__) && PY_VERSION_HEX >= 0x030D0000
+  if (!m_id)
+    return;
+  const auto end = Now();
+  const auto cpuEnd = m_cpu != std::numeric_limits<uint64_t>::max()
+                        ? ThreadCPU() : std::numeric_limits<uint64_t>::max();
+  activeApi = m_parent;
+  if (!apiEnabled.load(std::memory_order_relaxed) || !Lifecycle())
+    return;
+  auto& e = apiTable.Select(m_id, m_owner, m_interp, m_phase, m_parent != nullptr);
+  const auto wall = end >= m_start ? end - m_start : 0;
+  ++e.count;
+  e.wall += wall;
+  if (wall > e.maximum)
+    e.maximum = wall;
+  // Observed Python error indicator, not a complete classification of outcomes.
+  if (auto* state = Current(); state && Encoded(state) == m_state && PyErr_Occurred())
+    ++e.errors;
+  if (cpuEnd != std::numeric_limits<uint64_t>::max() && cpuEnd >= m_cpu)
+  {
+    ++e.samples;
+    e.cpu += cpuEnd - m_cpu;
+    e.sampleWall += wall;
+  }
+  e.acquires += m_acquires;
+  e.releases += m_releases;
+  e.wait += m_wait;
+  if (e.count >= 256)
+    e.Flush();
 #endif
 }
 

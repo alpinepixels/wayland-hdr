@@ -93,14 +93,15 @@ namespace XBMCAddon
     {
       DelayedCallGuard dcguard(languageHook);
       const AddonClass::Ref<xbmcgui::ListItem> listitem(item);
-      if (listitem->item->HasVideoInfoTag())
+      const auto fileItem = listitem->GetItemForNativeUse();
+      if (fileItem->HasVideoInfoTag())
       {
-        CGUIDialogVideoInfo::ShowFor(*listitem->item);
+        CGUIDialogVideoInfo::ShowFor(*fileItem);
         return true;
       }
-      else if (listitem->item->HasMusicInfoTag())
+      else if (fileItem->HasMusicInfoTag())
       {
-        CGUIDialogMusicInfo::ShowFor(listitem->item.get());
+        CGUIDialogMusicInfo::ShowFor(fileItem.get());
         return true;
       }
       return false;
@@ -135,7 +136,7 @@ namespace XBMCAddon
       for (const auto& item : list)
       {
         AddonClass::Ref<ListItem> ritem = item.which() == XBMCAddon::first ? ListItem::fromString(item.former()) : AddonClass::Ref<ListItem>(item.later());
-        CFileItemPtr& fileItem = ritem->item;
+        const CFileItemPtr fileItem = ritem->GetItemForNativeUse();
         pDialog->Add(*fileItem);
       }
       if (preselect > -1)
@@ -164,7 +165,7 @@ namespace XBMCAddon
       for (const auto& item : options)
       {
         AddonClass::Ref<ListItem> ritem = item.which() == XBMCAddon::first ? ListItem::fromString(item.former()) : AddonClass::Ref<ListItem>(item.later());
-        CFileItemPtr& fileItem = ritem->item;
+        const CFileItemPtr fileItem = ritem->GetItemForNativeUse();
         pDialog->Add(*fileItem);
       }
       if (autoclose > 0)
@@ -467,7 +468,7 @@ namespace XBMCAddon
         CFileItemList items;
         for (const auto& coloritem : colorlist)
         {
-          items.Add(coloritem->item);
+          items.Add(coloritem->GetItemForNativeUse());
         }
         pDialog->SetItems(items);
       }

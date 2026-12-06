@@ -894,8 +894,11 @@ bool CPythonInvoker::stop(bool abort)
           state = PyThreadState_Next(state);
         }
 
-        // Wake Python dialogs to observe their exception.
-        pulseGlobalEvent();
+        // Deliver the termination wake only to this interpreter, after
+        // publishing the exceptions under its GIL. An unregistered legacy
+        // interpreter retains the old compatibility broadcast.
+        if (!XBMCAddon::Python::PythonLanguageHook::NotifyModalTermination(temporary->interp))
+          pulseGlobalEvent();
 
         setState(InvokerStateFailed);
       });
@@ -961,15 +964,6 @@ void CPythonInvoker::onExecutionDone()
     // CPython's ordered module finalization. Clearing the registry here
     // can strand imported object graphs beyond interpreter retirement.
     // Keep the language hook registered throughout native destruction.
-
-    // Complete the existing pre-finalization GC checkpoints.
-    {
-      PYFlight::Scope collecting(PYFlight::Phase::GC);
-      PYFlight::Mark(PYFlight::Event::GCBefore);
-      const auto count = PyGC_Collect();
-      PYFlight::Mark(PYFlight::Event::GCAfter, 0, 0, 0, static_cast<uint64_t>(count));
-    }
-    timedStep("gc-before-end-second");
 
     // Clear any Python error that may have been set by finalizers or
     // the previous GC, to avoid debug asserts inside Py_EndInterpreter.

@@ -565,7 +565,12 @@ TEST(TestFileCacheCancellation, SourceSeekSupersedesEndOfInput)
     ASSERT_GE(state->readPositions.size(), 2);
     ASSERT_EQ(1, state->seekGenerations.size());
     ASSERT_EQ(1, state->seekPositions.size());
-    ASSERT_EQ(2, state->readGenerations.size());
+    // Read-ahead may issue additional reads before the test acquires the mutex.
+    // All reads after the initial EOF must belong to the successful seek generation.
+    ASSERT_GE(state->readGenerations.size(), 2);
+    EXPECT_GT(state->seekGenerations.front(), state->readGenerations.front());
+    for (std::size_t i = 1; i < state->readGenerations.size(); ++i)
+      EXPECT_EQ(state->seekGenerations.front(), state->readGenerations[i]) << "read " << i;
     EXPECT_EQ(state->sourceLength, state->readPositions[0]);
     EXPECT_EQ(seekPosition, state->readPositions[1]);
     EXPECT_EQ(seekPosition, state->seekPositions.front());

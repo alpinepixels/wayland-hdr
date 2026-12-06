@@ -42,13 +42,29 @@ public:
 
 protected:
   bool ApplyWatchedFilter(CFileItemList &items);
-  bool GetFilteredItems(const std::string &filter, CFileItemList &items) override;
+  bool GetFilteredItems(const std::string& filter, CFileItemList& items,
+                        CFileItemList* advancedResult = nullptr) override;
 
   void OnItemLoaded(CFileItem* pItem) override {};
 
   // override base class methods
   bool Update(const std::string &strDirectory, bool updateFilterPath = true) override;
   bool GetDirectory(const std::string &strDirectory, CFileItemList &items) override;
+  bool FinalizeRetrievedDirectory(const std::string& strDirectory,
+                                  CFileItemList& items,
+                                  const std::string* parentItemPath = nullptr) override;
+  std::optional<std::string> GetDirectoryContinuation(const CFileItemList& items) override;
+  bool CanPrepareSeasonNavigation(const std::string& path) const override;
+  static std::optional<std::string> SeasonFlatteningPath(const CFileItemList& items,
+                                                         int flatten,
+                                                         WatchedMode watchedMode);
+  std::unique_ptr<XFILE::CVirtualDirectory> CreateIndependentPluginRequest(
+      const CURL& url) override;
+  std::unique_ptr<XFILE::CVirtualDirectory> CreateForegroundNavigationRequest(
+      const CURL& url) override;
+  void BeforeIndependentDirectoryPublication() override;
+  void AfterIndependentDirectoryPublication() override;
+  void ApplyAcceptedDirectoryState(const CFileItemList& items) override;
   void UpdateButtons() override;
   void DoSearch(const std::string& strSearch, CFileItemList& items) override;
   void OnDeleteItem(const CFileItemPtr& pItem) override;

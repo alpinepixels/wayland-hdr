@@ -102,7 +102,9 @@ TEST(TestSavestateCapture, FailedExplicitSerializationReleasesStorageWithoutCapt
   EXPECT_EQ(metadataCaptures, 1u);
   if (snapshot)
     worker.Release(snapshot);
-  snapshot = worker.TryAcquire();
+  // Explicit saves acquire storage synchronously. TryAcquire may legally miss
+  // while the worker briefly owns its mutex, even after Release returned storage.
+  snapshot = worker.Acquire();
   ASSERT_NE(snapshot, nullptr);
   EXPECT_EQ(snapshot->memory.get(), address);
   worker.Release(snapshot);

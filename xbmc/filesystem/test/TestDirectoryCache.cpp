@@ -512,3 +512,60 @@ TEST_F(TestDirectoryCache, GetDirectoryReturnValue)
   EXPECT_FALSE(notFound);
   EXPECT_EQ(0, emptyRetrieved.Size());
 }
+
+TEST_F(TestDirectoryCache, PreparedWriteIsPrivateUntilAccepted)
+{
+  const CURL url("ftp://test/private/");
+  CFileItemList original, prepared, observed;
+  AddFile(original, CURL("ftp://test/private/original.txt"));
+  AddFile(prepared, CURL("ftp://test/private/new.txt"));
+  cache->SetDirectory(url, original, CacheType::ALWAYS);
+  CDirectoryCache::PendingWrite write;
+  cache->BeginWrite(url, write);
+  cache->PrepareWrite(write, prepared, CacheType::ALWAYS);
+  ASSERT_TRUE(cache->GetDirectory(url, observed, true));
+  ASSERT_EQ(observed.Size(), 1);
+  EXPECT_EQ(observed.Get(0)->GetPath(), original.Get(0)->GetPath());
+  prepared.Get(0)->SetPath("ftp://test/private/modified.txt");
+  ASSERT_TRUE(cache->PublishWrite(write));
+  EXPECT_FALSE(cache->PublishWrite(write));
+  // GetDirectory appends deep copies to the supplied list. Observe the new
+  // cache entry in a fresh result, leaving the earlier observation intact.
+  CFileItemList published;
+  ASSERT_TRUE(cache->GetDirectory(url, published, true));
+  ASSERT_EQ(published.Size(), 1);
+  EXPECT_EQ(published.Get(0)->GetPath(), "ftp://test/private/new.txt");
+  ASSERT_EQ(observed.Size(), 1);
+  EXPECT_EQ(observed.Get(0)->GetPath(), "ftp://test/private/original.txt");
+}
+
+TEST_F(TestDirectoryCache, InvalidatedWriteCannotRepopulateCache)
+{
+  const CURL url("ftp://test/invalidated/");
+  CFileItemList items;
+  AddFile(items, CURL("ftp://test/invalidated/file.txt"));
+  CDirectoryCache::PendingWrite write;
+  cache->BeginWrite(url, write);
+  cache->ClearDirectory(url);
+  cache->PrepareWrite(write, items, CacheType::ALWAYS);
+  EXPECT_FALSE(cache->PublishWrite(write));
+  EXPECT_FALSE(ExistsInCache(*cache, url.Get()));
+}
+
+TEST_F(TestDirectoryCache, NewerCachePublicationRejectsOlderPreparedWrite)
+{
+  const CURL url("ftp://test/replaced/");
+  CFileItemList oldItems, newItems, observed;
+  AddFile(oldItems, CURL("ftp://test/replaced/old.txt"));
+  AddFile(newItems, CURL("ftp://test/replaced/new.txt"));
+  CDirectoryCache::PendingWrite older, newer;
+  cache->BeginWrite(url, older);
+  cache->PrepareWrite(older, oldItems, CacheType::ALWAYS);
+  cache->BeginWrite(url, newer);
+  cache->PrepareWrite(newer, newItems, CacheType::ALWAYS);
+  ASSERT_TRUE(cache->PublishWrite(newer));
+  EXPECT_FALSE(cache->PublishWrite(older));
+  ASSERT_TRUE(cache->GetDirectory(url, observed, true));
+  ASSERT_EQ(observed.Size(), 1);
+  EXPECT_EQ(observed.Get(0)->GetPath(), newItems.Get(0)->GetPath());
+}

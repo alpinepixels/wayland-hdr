@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <cstdint>
+#include <string_view>
 
 namespace KODI::UTILS
 {
@@ -47,6 +48,9 @@ public:
                const CGUIListItem* item,
                int contextWindow,
                const CGUIInfo& info) const override;
+
+  // These exact literal conditions depend only on the compiled platform target.
+  static std::optional<bool> EvaluateInvariantPlatformCondition(std::string_view condition);
 
   // Qualify only snapshot-backed reads with a complete publication contract.
   bool ObserveResourceInformation(const CGUIInfo& info) const;

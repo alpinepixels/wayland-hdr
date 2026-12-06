@@ -68,8 +68,10 @@
 #include "utils/log.h"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <inttypes.h>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -4075,26 +4077,120 @@ bool CMusicDatabase::GetRecentlyAddedAlbumSongs(const std::string& strBaseDir,
   return false;
 }
 
-void CMusicDatabase::IncrementPlayCount(const CFileItem& item)
+std::optional<CMusicDatabase::PlaybackProgressResult> CMusicDatabase::SavePlaybackProgress(
+    const CFileItem& item, bool updatePlayCount, std::optional<int> bookmark)
 {
+  if (!m_pDB || !m_pDS || InTransaction() ||
+      (bookmark && (*bookmark < 0 || item.GetDynPath().empty())))
+    return std::nullopt;
+
+  PlaybackProgressResult result;
+  if (!updatePlayCount && !bookmark)
+    return result;
+
+  BeginTransaction();
+  if (!InTransaction())
+    return std::nullopt;
+
+  const auto write = [&]() -> bool
+  {
+    if (updatePlayCount)
+    {
+      const bool libraryItem = CURL(item.GetPath()).IsProtocol("musicdb");
+      std::string sql;
+      if (libraryItem)
+      {
+        const int id = GetSongIDFromPath(item.GetPath());
+        if (id <= 0)
+          return false;
+        sql = PrepareSQL("SELECT idSong FROM song WHERE idSong=%i", id);
+      }
+      else
+      {
+        std::string path, filename;
+        SplitPath(item.GetPath(), path, filename);
+        URIUtils::AddSlashAtEnd(path);
+        // Chapter and cue entries may share a physical file; select its exact offset.
+        sql = PrepareSQL("SELECT idSong FROM song JOIN path ON song.idPath=path.idPath "
+                         "WHERE song.strFileName='%s' AND path.strPath='%s' "
+                         "AND COALESCE(song.iStartOffset,0)=%" PRIi64,
+                         filename.c_str(), path.c_str(), item.GetStartOffset());
+      }
+      if (!m_pDS->query(sql))
+        return false;
+      const auto rows = m_pDS->num_rows();
+      const int id = rows == 1 ? m_pDS->fv(0).get_asInt() : -1;
+      m_pDS->close();
+      if (rows > 1 || (rows == 1 && id <= 0) || (libraryItem && rows != 1))
+        return false;
+      if (rows == 1)
+      {
+        const auto now = CDateTime::GetCurrentDateTime();
+        if (!now.IsValid())
+          return false;
+        m_pDS->exec(PrepareSQL("UPDATE song SET iTimesPlayed=COALESCE(iTimesPlayed,0)+1, "
+                               "lastplayed='%s' WHERE idSong=%i",
+                               now.GetAsDBDateTime().c_str(), id));
+        if (!m_pDS->query(PrepareSQL("SELECT iTimesPlayed FROM song WHERE idSong=%i", id)))
+          return false;
+        const auto count = m_pDS->num_rows() == 1 ? m_pDS->fv(0).get_asInt64() : -1;
+        m_pDS->close();
+        if (count <= 0 || count > std::numeric_limits<int>::max())
+          return false;
+        result.playCountChanged = true;
+      }
+    }
+
+    if (bookmark)
+    {
+      const auto& path = item.GetDynPath();
+      if (!m_pDS->query(PrepareSQL("SELECT bookmark FROM audiobook WHERE file='%s'", path.c_str())))
+        return false;
+      const auto rows = m_pDS->num_rows();
+      const auto stored = rows == 1 ? m_pDS->fv(0).get_asInt64() : -1;
+      m_pDS->close();
+      if (rows > 1)
+        return false;
+      if (rows == 0)
+      {
+        if (*bookmark == 0)
+          return true; // Already cleared; no record needs to be created.
+        if (!item.HasMusicInfoTag())
+          return false;
+        const auto* tag = item.GetMusicInfoTag();
+        const auto& artists = tag->GetArtist();
+        m_pDS->exec(PrepareSQL("INSERT INTO audiobook (idBook,strBook,strAuthor,bookmark,file,dateAdded) "
+                               "VALUES (NULL,'%s','%s',%i,'%s','%s')",
+                               tag->GetAlbum().c_str(), artists.empty() ? "" : artists[0].c_str(),
+                               *bookmark, path.c_str(),
+                               CDateTime::GetCurrentDateTime().GetAsDBDateTime().c_str()));
+        result.resumeChanged = true;
+      }
+      else if (stored != *bookmark)
+      {
+        m_pDS->exec(PrepareSQL("UPDATE audiobook SET bookmark=%i WHERE file='%s'",
+                               *bookmark, path.c_str()));
+        result.resumeChanged = true;
+      }
+    }
+    return true;
+  };
+
   try
   {
-    if (nullptr == m_pDB)
-      return;
-    if (nullptr == m_pDS)
-      return;
-
-    int idSong = GetSongIDFromPath(item.GetPath());
-    std::string strDateNow = CDateTime::GetCurrentDateTime().GetAsDBDateTime();
-    std::string sql = PrepareSQL("UPDATE song SET iTimesPlayed = iTimesPlayed+1, lastplayed ='%s' "
-                                 "WHERE idSong=%i",
-                                 strDateNow.c_str(), idSong);
-    m_pDS->exec(sql);
+    // Playback progress does not change library membership. The general music commit
+    // performs GUI cache updates and can report false after a successful native commit.
+    if (write() && InTransaction() && CDatabase::CommitTransaction())
+      return result;
   }
   catch (...)
   {
-    CLog::LogF(LOGERROR, "({}) failed", item.GetPath());
+    CLog::LogF(LOGERROR, "Unable to persist audio playback progress");
   }
+  m_pDS->close();
+  if (InTransaction())
+    RollbackTransaction();
+  return std::nullopt;
 }
 
 bool CMusicDatabase::GetSongsByPath(const std::string& strPath1,
@@ -5484,7 +5580,7 @@ bool CMusicDatabase::GetCommonNav(const std::string& strBaseDir,
     if (iRowsFound <= 0)
     {
       m_pDS->close();
-      return false;
+      return iRowsFound == 0;
     }
 
     if (countOnly)
@@ -5641,6 +5737,7 @@ bool CMusicDatabase::GetArtistsByWhere(const std::string& strBaseDir,
     // Count done in full query fetch when unlimited
     if (countOnly || limitedInSQL)
     {
+      std::string countQuery;
       if (extended)
       {
         // Count distinct without group by
@@ -5649,11 +5746,21 @@ bool CMusicDatabase::GetArtistsByWhere(const std::string& strBaseDir,
         std::string strSQLWhere;
         if (!BuildSQL(strSQLWhere, countFilter, strSQLWhere))
           return false;
-        total = GetSingleValueInt(
-            "SELECT COUNT(DISTINCT artistview.idArtist) FROM artistview " + strSQLWhere, *m_pDS);
+        countQuery = "SELECT COUNT(DISTINCT artistview.idArtist) FROM artistview " + strSQLWhere;
       }
       else
-        total = GetSingleValueInt("SELECT COUNT(1) FROM artistview " + strSQLExtra, *m_pDS);
+        countQuery = "SELECT COUNT(1) FROM artistview " + strSQLExtra;
+
+      if (countOnly)
+      {
+        // The integer convenience API collapses query failure into a valid zero count.
+        const std::string value = GetSingleValue(countQuery, *m_pDS);
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), total);
+        if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || total < 0)
+          return false;
+      }
+      else
+        total = GetSingleValueInt(countQuery, *m_pDS);
     }
     if (countOnly)
     {
@@ -5868,6 +5975,7 @@ bool CMusicDatabase::GetAlbumsByWhere(const std::string& baseDir,
     // Count done in full query fetch when unlimited
     if (countOnly || limitedInSQL)
     {
+      std::string countQuery;
       if (extended)
       {
         // Count distinct without group by
@@ -5876,11 +5984,21 @@ bool CMusicDatabase::GetAlbumsByWhere(const std::string& baseDir,
         std::string strSQLWhere;
         if (!BuildSQL(strSQLWhere, countFilter, strSQLWhere))
           return false;
-        total = GetSingleValueInt(
-            "SELECT COUNT(DISTINCT albumview.idAlbum) FROM albumview " + strSQLWhere, *m_pDS);
+        countQuery = "SELECT COUNT(DISTINCT albumview.idAlbum) FROM albumview " + strSQLWhere;
       }
       else
-        total = GetSingleValueInt("SELECT COUNT(1) FROM albumview " + strSQLExtra, *m_pDS);
+        countQuery = "SELECT COUNT(1) FROM albumview " + strSQLExtra;
+
+      if (countOnly)
+      {
+        // The integer convenience API collapses query failure into a valid zero count.
+        const std::string value = GetSingleValue(countQuery, *m_pDS);
+        const auto result = std::from_chars(value.data(), value.data() + value.size(), total);
+        if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || total < 0)
+          return false;
+      }
+      else
+        total = GetSingleValueInt(countQuery, *m_pDS);
     }
     if (countOnly)
     {
@@ -13920,24 +14038,6 @@ bool CMusicDatabase::AddAudioBook(const CFileItem& item)
       "VALUES (NULL,'%s','%s',%i,'%s','%s')",
       item.GetMusicInfoTag()->GetAlbum().c_str(), artists.empty() ? "" : artists[0].c_str(), 0,
       item.GetDynPath().c_str(), CDateTime::GetCurrentDateTime().GetAsDBDateTime().c_str());
-  return ExecuteQuery(strSQL);
-}
-
-bool CMusicDatabase::SetResumeBookmarkForAudioBook(const CFileItem& item, int bookmark)
-{
-  std::string strSQL = PrepareSQL("SELECT bookmark FROM audiobook "
-                                  "WHERE file='%s'",
-                                  item.GetDynPath().c_str());
-  if (!m_pDS->query(strSQL) || m_pDS->num_rows() == 0)
-  {
-    if (!AddAudioBook(item))
-      return false;
-  }
-
-  strSQL = PrepareSQL("UPDATE audiobook SET bookmark=%i "
-                      "WHERE file='%s'",
-                      bookmark, item.GetDynPath().c_str());
-
   return ExecuteQuery(strSQL);
 }
 

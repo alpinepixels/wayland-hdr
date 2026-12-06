@@ -834,9 +834,23 @@ ResolveLibplaceboPqOutputDomainSignalEnvelopePolicy(
         request.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING)) &&
       processing.path == ProcessingPath::COLOR_PROCESSOR &&
       IsVideoColorProcessingStateValid(processing);
+  // The unsupported-profile policy authorizes the required reshape from owned parsed
+  // metadata even if the raw RPU representation is absent or unsupported. Preserve that
+  // exact authorization here; the final output still requires operation-bound containment.
+  const bool authorizedParsedMapping =
+      source.classification == VideoSourceClassification::DOLBY_VISION_UNSUPPORTED &&
+      source.dolbyVision &&
+      source.dolbyVision->residualRequirement == DolbyVisionResidualRequirement::NONE &&
+      request.disposition == PolicyDisposition::SUPPORTED &&
+      request.execution == ColorExecutionDisposition::QUALIFIED &&
+      request.safeFallbackExecution == SafeFallbackExecution::NONE &&
+      processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      processing.dolbyVisionReshape == DolbyVisionReshapeMode::REQUIRED &&
+      HasUsableParsedDolbyVisionMapping(source);
   diagnostics.routeRequiredDynamicMetadataValid =
       processing.dynamicMetadata != DynamicMetadataMode::PROCESS ||
-      (source.dolbyVision ? source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata()
+      (source.dolbyVision ? source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata() ||
+                                authorizedParsedMapping
                           : source.HasUsableDynamicMetadata());
   diagnostics.routeRequiredReshapeValid =
       (processing.dolbyVisionReshape == DolbyVisionReshapeMode::NONE ||

@@ -11,7 +11,10 @@
 #include "filesystem/Directory.h"
 #include "platform/Filesystem.h"
 
+#include <string_view>
 #include <system_error>
+
+#include <sqlite3.h>
 
 #include <gtest/gtest.h>
 
@@ -30,5 +33,45 @@ TEST(TestSqliteDatabase, FailedOpenReleasesProvisionalHandle)
   EXPECT_EQ(database.connect(false), dbiplus::DB_CONNECTION_DATABASE_NOT_FOUND);
   EXPECT_EQ(database.getHandle(), nullptr);
 
+  EXPECT_TRUE(XFILE::CDirectory::RemoveRecursive(tempPath));
+}
+
+TEST(TestSqliteDatabase, TransactionFailureRetainsNativeAuthority)
+{
+  std::error_code ec;
+  const std::string tempPath = fs::create_temp_directory(ec);
+  ASSERT_FALSE(ec);
+  dbiplus::SqliteDatabase database;
+  database.setHostName(tempPath.c_str());
+  database.setDatabase("transaction-test");
+  ASSERT_EQ(database.connect(true), dbiplus::DB_CONNECTION_OK);
+  const char* denied = "BEGIN";
+  auto* handle = database.getHandle();
+  const auto authorizer = [](void* context, int action, const char* argument, const char*,
+                             const char*, const char*) {
+    const auto deniedOperation = *static_cast<const char**>(context);
+    return action == SQLITE_TRANSACTION && argument && deniedOperation &&
+                   std::string_view(argument) == deniedOperation
+               ? SQLITE_DENY
+               : SQLITE_OK;
+  };
+  ASSERT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, authorizer, &denied));
+  EXPECT_THROW(database.start_transaction(), dbiplus::DbErrors);
+  EXPECT_FALSE(database.in_transaction());
+  denied = nullptr;
+  ASSERT_NO_THROW(database.start_transaction());
+  EXPECT_TRUE(database.in_transaction());
+  denied = "COMMIT";
+  EXPECT_THROW(database.commit_transaction(), dbiplus::DbErrors);
+  EXPECT_TRUE(database.in_transaction());
+  denied = "ROLLBACK";
+  EXPECT_THROW(database.rollback_transaction(), dbiplus::DbErrors);
+  EXPECT_TRUE(database.in_transaction());
+  denied = nullptr;
+  EXPECT_NO_THROW(database.rollback_transaction());
+  EXPECT_FALSE(database.in_transaction());
+  EXPECT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, nullptr, nullptr));
+  database.disconnect();
+  EXPECT_FALSE(database.in_transaction());
   EXPECT_TRUE(XFILE::CDirectory::RemoveRecursive(tempPath));
 }

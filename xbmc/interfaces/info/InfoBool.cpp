@@ -72,4 +72,20 @@ bool InfoBool::Get(int contextWindow, const CGUIListItem* item)
   }
   return m_value;
 }
+std::optional<bool> InfoBool::TryGetWithoutItem(int contextWindow)
+{
+  if (KODI::GUILIB::GUIProcessingObservationScope::IsCollecting() || m_listItemDependent)
+    return std::nullopt;
+  const auto generation = m_parentRefreshCounter.ObserveRead();
+  if (m_refreshCounter != generation || m_refreshCounter == 0)
+  {
+    const auto value = TryUpdate(contextWindow);
+    if (!value)
+      return std::nullopt;
+    m_informationDependency = {};
+    m_value = *value;
+    m_refreshCounter = generation;
+  }
+  return m_value;
+}
 } // namespace INFO

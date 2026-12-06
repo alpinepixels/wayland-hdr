@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "DirectoryCache.h"
 #include "IDirectory.h"
 
 #include <functional>
@@ -33,6 +34,8 @@ public:
   public:
     std::string mask;
     int flags = DIR_FLAG_DEFAULTS;
+    // Optional request-private update. The caller owns acceptance and publication.
+    CDirectoryCache::PendingWrite* cacheWrite{nullptr};
   };
 
   static bool GetDirectory(const CURL& url

@@ -1,5 +1,6 @@
 #include "FlightRecorder.h"
 #include "FlightOwnerCausality.h"
+#include "interfaces/python/PythonFlightRecorder.h"
 
 #include <algorithm>
 #include <atomic>
@@ -447,6 +448,8 @@ FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value, bool& v
     return FlightRecorderProfile::AV_STARTUP_QUALIFICATION;
   if (equals("GUI_CAUSALITY"))
     return FlightRecorderProfile::GUI_CAUSALITY;
+  if (equals("APPLICATION_LATENCY"))
+    return FlightRecorderProfile::APPLICATION_LATENCY;
   valid = false;
   return FlightRecorderProfile::FULL;
 }
@@ -477,6 +480,8 @@ const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept
       return "AV_STARTUP_QUALIFICATION";
     case FlightRecorderProfile::GUI_CAUSALITY:
       return "GUI_CAUSALITY";
+    case FlightRecorderProfile::APPLICATION_LATENCY:
+      return "APPLICATION_LATENCY";
   }
   return "FULL";
 }
@@ -529,6 +534,43 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
              reason == static_cast<uint16_t>(FlightGuiPathReason::GUI_INACTIVE_DIALOG_PROCESS_SUMMARY) ||
              reason == static_cast<uint16_t>(FlightGuiPathReason::OWNER_WAKE_NOTIFICATION) ||
              reason == static_cast<uint16_t>(FlightGuiPathReason::OWNER_WAIT_BOUNDARY);
+    return false;
+  }
+
+  // Selective application latency keeps only bounded application operations and Python API
+  // summaries. Producer-side callers use ApplicationLatencyEnabled/FlightDiagnosticSpan's
+  // matching admission; this allowlist is the independent storage boundary.
+  if (profile == FlightRecorderProfile::APPLICATION_LATENCY)
+  {
+    if (component == FlightComponent::GUI_APPLICATION)
+    {
+      const auto guiReason = static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_LOOP);
+      const auto frameReason = static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_FRAME_MOVE);
+      const auto processOperation =
+          static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_PROCESS_OPERATION);
+      if ((reason == guiReason || reason == frameReason || reason == processOperation) &&
+          (event == FlightEvent::SPAN_BEGIN || event == FlightEvent::SPAN_END))
+        return true;
+      if (reason == 82) // CAUSAL::ITERATION
+        return event == FlightEvent::SPAN_BEGIN || event == FlightEvent::SPAN_END;
+      if (reason == 83) // CAUSAL::DISPATCH
+        return event == FlightEvent::ADMIT || event == FlightEvent::COMPLETE;
+      if (reason == 97) // CAUSAL::WAIT_DEADLINE
+        return event == FlightEvent::ADMIT || event == FlightEvent::COMPLETE;
+      if (reason == 106 || (reason >= 107 && reason <= 112))
+        return event == FlightEvent::STATE;
+      if (reason == 114) // CAUSAL::DATABASE_OPERATION
+        return event == FlightEvent::STATE;
+      if (reason == 113)
+        return event == FlightEvent::ADMIT || event == FlightEvent::SPAN_BEGIN ||
+               event == FlightEvent::SPAN_END || event == FlightEvent::COMPLETE;
+      return false;
+    }
+    if (component == FlightComponent::PYTHON_LIFECYCLE)
+      return event == FlightEvent::STATE &&
+             (reason == static_cast<uint16_t>(KODI::PYTHON::FLIGHT::Event::GilSlow) ||
+              reason == static_cast<uint16_t>(KODI::PYTHON::FLIGHT::Event::ApiBatch) ||
+              reason == static_cast<uint16_t>(KODI::PYTHON::FLIGHT::Event::ApiGilBatch));
     return false;
   }
 
@@ -944,6 +986,8 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
       return false; // Handled by the AV/video allowlist and audio reason policy above.
     case FlightRecorderProfile::GUI_CAUSALITY:
       return false; // Handled by the dedicated GUI/application causality allowlist above.
+    case FlightRecorderProfile::APPLICATION_LATENCY:
+      return false; // Handled by the selective application-latency allowlist above.
   }
   return false;
 }
@@ -1455,6 +1499,13 @@ FlightDiagnosticSpan::FlightDiagnosticSpan(FlightGuiPathReason reason,
   : m_reason(reason),
     m_active(FlightRecorderIsEnabled())
 {
+  // The selective profile admits spans at the producer boundary. Other profiles retain
+  // their previous per-event storage filtering semantics.
+  if (m_active && FlightRecorderProfileIsEnabled(FlightRecorderProfile::APPLICATION_LATENCY))
+    m_active = FlightRecorderProfileAllows(FlightRecorderProfile::APPLICATION_LATENCY,
+                                           FlightComponent::GUI_APPLICATION,
+                                           FlightEvent::SPAN_BEGIN,
+                                           static_cast<uint16_t>(m_reason));
   if (!m_active)
     return;
   m_facts[0] = NextFlightDiagnosticIdentity();
@@ -1511,6 +1562,9 @@ void RecordFlightEvent(FlightComponent component,
   InitializeFlightRecorder();
   auto& state = State();
   if (!state.enabled)
+    return;
+  if (state.profile == FlightRecorderProfile::APPLICATION_LATENCY &&
+      !FlightRecorderProfileAllows(state.profile, component, event, reason))
     return;
   // One counter increment per call: selected + filtered reconstructs total attempts without
   // adding a second atomic operation to the high-frequency recorder path.

@@ -593,7 +593,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       const auto appPlayer = m_app.GetComponent<CApplicationPlayer>();
       if (!m_app.CurrentFileItem().IsLiveTV() ||
           (!appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingAudio()))
-        CGUIDialogBusy::WaitOnEvent(m_app.m_playerEvent);
+        CGUIDialogBusy::WaitOnEvent(m_app.m_playerEvent, 100, true,
+                                   CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS);
 
       return true;
     }
@@ -741,7 +742,7 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
             return true;
 
           // Selection of next part playlist cancelled so create bookmark for next part
-          stackHelper->SetNextPartBookmark(m_app.CurrentFileItem().GetDynPath());
+          m_app.PersistNextStackPartBookmark(m_app.CurrentFileItem().GetDynPath());
         }
       }
 

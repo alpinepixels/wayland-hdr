@@ -200,7 +200,40 @@ public:
   bool Open() override;
   bool CommitTransaction() override;
 
+  // File playback state (bookmarks, file counters, stream details and file associations) does
+  // not change library media-table membership. Commit without refreshing GUI library counts.
+  bool CommitPlaybackStateTransaction();
+
   int AddNewEpisode(int idShow, CVideoInfoTag& details);
+
+  // Request-local preparation for playback-state writers. No database write is
+  // performed here. A missing date means the exact file existed at preparation;
+  // if it disappears before insertion, the prepared operation fails closed.
+  class PreparedPlaybackFile
+  {
+    friend class CVideoDatabase;
+    std::string m_path;
+    CDateTime m_date;
+    int m_fileId{-1};
+  };
+  std::optional<PreparedPlaybackFile> PreparePlaybackFile(const std::string& path,
+                                                           const CDateTime& date = CDateTime());
+  std::optional<PreparedPlaybackFile> PreparePlayCountFile(const CFileItem& item);
+
+  // A successful result is returned only after the watched/last-played and resume writes
+  // commit together. This operation never announces or reads the pending resume overlay.
+  struct PlaybackProgressResult
+  {
+    std::optional<int> playCount;
+    CDateTime lastPlayed;
+    bool resumeChanged{false};
+    int fileId{-1};
+    int replacedFileId{-1};
+  };
+  std::optional<PlaybackProgressResult> SavePlaybackProgress(const CFileItem& item,
+                                                             const std::string& path,
+                                                             const CBookmark& bookmark,
+                                                             bool updatePlayCount);
 
   // editing functions
   /*! \brief Set the playcount of an item, update last played time
@@ -212,7 +245,8 @@ public:
    \return on success, the new last played time set, invalid datetime otherwise.
    \sa GetPlayCount, IncrementPlayCount, UpdateLastPlayed
    */
-  CDateTime SetPlayCount(const CFileItem& item, int count, const CDateTime& date = CDateTime());
+  CDateTime SetPlayCount(const CFileItem& item, int count, const CDateTime& date = CDateTime(),
+                         const PreparedPlaybackFile* prepared = nullptr);
 
   /*! \brief Increment the playcount of an item
    Increments the playcount and updates the last played date
@@ -220,7 +254,8 @@ public:
    \return on success, the new last played time set, invalid datetime otherwise.
    \sa GetPlayCount, SetPlayCount, GetPlayCounts
    */
-  CDateTime IncrementPlayCount(const CFileItem& item);
+  CDateTime IncrementPlayCount(const CFileItem& item,
+                              const PreparedPlaybackFile* prepared = nullptr);
 
   /*! \brief Get the playcount of an item
    \param item CFileItem to get the playcount for
@@ -249,7 +284,8 @@ public:
    \return on success, the last played time set, invalid datetime otherwise.
    \sa GetPlayCount, SetPlayCount, IncrementPlayCount, GetPlayCounts
    */
-  CDateTime UpdateLastPlayed(const CFileItem& item);
+  CDateTime UpdateLastPlayed(const CFileItem& item,
+                              const PreparedPlaybackFile* prepared = nullptr);
 
   /*! \brief Get the playcount and resume point of a list of items
    Note that if the resume point is already set on an item, it won't be overridden.
@@ -382,7 +418,8 @@ public:
                               const KODI::ART::Artwork& artwork,
                               int idMVideo = -1);
   bool SetStreamDetailsForFile(const CStreamDetails& details,
-                               const std::string& strFileNameAndPath);
+                               const std::string& strFileNameAndPath,
+                               const PreparedPlaybackFile* prepared = nullptr);
 
   /*!
    * \brief Clear any existing stream details and add the new provided details to a file.
@@ -520,13 +557,15 @@ public:
   bool EraseAllForFile(const std::string& fileNameAndPath);
 
   bool GetStackTimes(const std::string& filePath, std::vector<std::chrono::milliseconds>& times);
-  void SetStackTimes(const std::string& filePath,
+  // Returns true only after the independent transaction commits.
+  bool SetStackTimes(const std::string& filePath,
                      const std::vector<std::chrono::milliseconds>& times);
 
   void GetBookMarksForFile(const std::string& strFilenameAndPath, VECBOOKMARKS& bookmarks, CBookmark::EType type = CBookmark::STANDARD, bool bAppend=false, long partNumber=0);
   bool AddBookMarkToFile(const std::string& strFilenameAndPath,
                          const CBookmark& bookmark,
-                         CBookmark::EType type = CBookmark::STANDARD);
+                         CBookmark::EType type = CBookmark::STANDARD,
+                         const PreparedPlaybackFile* prepared = nullptr);
   bool GetResumeBookMark(const std::string& strFilenameAndPath, CBookmark &bookmark);
   void DeleteResumeBookMark(const CFileItem& item);
   void ClearBookMarkOfFile(const std::string& strFilenameAndPath,
@@ -779,7 +818,8 @@ public:
   int AddOrUpdateFile(const std::string& fileAndPath,
                       const std::string& parentPath,
                       const FileRecord& fileInfo,
-                      FileExistsAction existsAction);
+                      FileExistsAction existsAction,
+                      const PreparedPlaybackFile* prepared = nullptr);
 
   /*! \brief Add a file to the database, if necessary
    If the file is already in the database, we simply return its id.
@@ -794,14 +834,15 @@ public:
               const std::string& parentPath = "",
               const CDateTime& dateAdded = CDateTime(),
               int playcount = 0,
-              const CDateTime& lastPlayed = CDateTime());
+              const CDateTime& lastPlayed = CDateTime(),
+              const PreparedPlaybackFile* prepared = nullptr);
 
   /*! \brief Add a file to the database, if necessary
    Works for both videodb:// items and normal fileitems
    \param item CFileItem to add.
    \return id of the file, -1 if it could not be added.
    */
-  int AddFile(const CFileItem& item);
+  int AddFile(const CFileItem& item, const PreparedPlaybackFile* prepared = nullptr);
 
   /*! \brief Add a file to the database, if necessary
    Works for both videodb:// items and normal fileitems
@@ -809,7 +850,8 @@ public:
    \param details details of the item to add.
    \return id of the file, -1 if it could not be added.
    */
-  int AddFile(const CVideoInfoTag& details, const std::string& parentPath = "");
+  int AddFile(const CVideoInfoTag& details, const std::string& parentPath = "",
+              const PreparedPlaybackFile* prepared = nullptr);
 
   /*! \brief Add a path to the database, if necessary
    If the path is already in the database, we simply return its id.
@@ -1098,10 +1140,19 @@ public:
   std::string GetRemovableBlurayPath(std::string originalPath);
 
 protected:
+  friend class CDatabaseManager;
+
+  // Resolve insertion metadata only when a caller actually needs it. Virtual to
+  // allow a deterministic metadata provider in database lifecycle regressions.
+  virtual CDateTime GetDateAdded(const std::string& filename, CDateTime dateAdded = CDateTime());
+  int FindExactFileForInsertion(const std::string& path, const std::string& filename);
+
   /*! \brief Ensure the independently-versioned downstream video settings schema exists.
    *
    * Kodi's MyVideos schema version remains aligned with upstream. Downstream-only persisted
    * settings are managed in namespaced tables so they cannot consume an upstream schema number.
+   * Called by the database manager during initialization/upgrade, before publishing readiness.
+   * Ordinary connection acquisition must not perform schema maintenance.
    */
   bool EnsureDownstreamVideoSettingsSchema();
 
@@ -1240,6 +1291,12 @@ protected:
                              int max,
                              const T& offsets) const;
 
+  // Resolve and transfer only an exact predecessor belonging to the same media.
+  // Caller owns the playback-progress transaction and the exact destination row.
+  std::optional<int> ReconcileStackFileIdentity(const CFileItem& item,
+                                                const std::string& path,
+                                                int targetId);
+
   int SetFileForEpisode(const std::string& fileAndPath,
                         int idEpisode,
                         int oldIdFile,
@@ -1340,5 +1397,4 @@ private:
 
   static void AnnounceRemove(const std::string& content, int id, bool scanning = false);
 
-  static CDateTime GetDateAdded(const std::string& filename, CDateTime dateAdded = CDateTime());
 };

@@ -11,6 +11,7 @@
 #include "jobs/IJobCallback.h"
 
 #include <atomic>
+#include <chrono>
 #include <string>
 
 class CInfoLoader : public IJobCallback
@@ -24,13 +25,15 @@ public:
   bool IsUpdating() const { return m_busy; }
 
   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
+  void OnJobAbort(unsigned int jobID, CJob* job) override;
 protected:
   bool RefreshIfNeeded();
   virtual CJob *GetJob() const=0;
   virtual std::string TranslateInfo(int info) const;
   virtual std::string BusyInfo(int info) const;
 private:
-  unsigned int m_refreshTime;
-  unsigned int m_timeToRefresh;
+  using Clock = std::chrono::steady_clock;
+  std::atomic<Clock::time_point> m_refreshTime{Clock::time_point::min()};
+  const std::chrono::milliseconds m_timeToRefresh;
   std::atomic<bool> m_busy{false};
 };

@@ -754,7 +754,8 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
   if (m_deferredPreparedVideoGuiTicket &&
       !IsExactDeferredPreparedVideoGuiSelection(selectedInput))
     m_deferredPreparedVideoGuiTicket.reset();
-  if (!m_preparedVideoGui || !m_preparedVideoGui->completed || !m_video ||
+  if (IsRejectedPqVideoInput(selectedInput) || !m_preparedVideoGui ||
+      !m_preparedVideoGui->completed || !m_video ||
       m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       selectedInput.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
       !selectedInput.videoExpected || !selectedInput.videoFrame ||
@@ -1003,10 +1004,17 @@ bool VulkanRuntimeFrameCoordinator::ReleaseTerminalCandidateVideoInputRetention(
   return released;
 }
 
+bool VulkanRuntimeFrameCoordinator::IsRejectedPqVideoInput(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  return m_rejectedPqVideoTicket && input.videoFrame &&
+         input.videoFrame->workTicket == m_rejectedPqVideoTicket;
+}
+
 bool VulkanRuntimeFrameCoordinator::HasUnconsumedAcceptedVideoInput(
     const VulkanRuntimeFrameInput& input) const noexcept
 {
-  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+  if (IsRejectedPqVideoInput(input) || m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       !IsVideoCompositionMode(input.compositionMode) || !input.videoExpected ||
       !input.videoFrame || !input.videoFrame->IsValid())
     return false;
@@ -1033,7 +1041,8 @@ bool VulkanRuntimeFrameCoordinator::HasCurrentVideoGuiComposition(
 {
   // Default callers still require exclusive current composition. The owner wait
   // caller may supply only its separately qualified completed retained ticket.
-  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui ||
+  if (IsRejectedPqVideoInput(input) ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui ||
       m_pendingVideo || QueuedVideoGuiWorkTicket() != retainedQueued ||
       (retainedQueued && !HasOnlyRetainedQueuedVideoGuiOwnership(*retainedQueued)) ||
       !m_lastVideoGuiTransaction ||
@@ -1065,7 +1074,7 @@ bool VulkanRuntimeFrameCoordinator::HasEligibleCurrentGuiRefresh(
   // This is deliberately not part of HasUnconsumedAcceptedVideoInput: drain and
   // candidate execution use that video-only contract. GUI mutation is independently
   // eligible only after a successful VIDEO_GUI transaction against this exact source.
-  if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui || !m_video ||
+  if (IsRejectedPqVideoInput(input) || m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui || !m_video ||
       !m_composition || (!m_pqOutput && !m_output) || m_pendingVideo || m_preparedVideoGui ||
       !m_lastVideoGuiTransaction || !m_input.videoFrame || !input.videoExpected ||
       input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoFrame ||
@@ -1142,6 +1151,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     uint64_t diagnosticOpportunityIdentity,
     VulkanVideoAdmissionRejection& rejection) noexcept
 {
+  // No newer GUI snapshot, placement or capacity notification can re-authorize
+  // an already rejected exact picture. A new work ticket is a different input.
+  if (IsVideoCompositionMode(input.compositionMode) && IsRejectedPqVideoInput(input))
+    return m_state;
   auto compositionMode = input.compositionMode;
   auto effectiveInput = input;
   KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -1771,6 +1784,28 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     }
     m_compositionDescriptor.reset();
     m_input = inputBeforeAdmission;
+    // Signal rejection happens before command recording or submission. The fused
+    // executor has released its provisional leases; there is no producer to drain.
+    // Restrict discard authority to ordinary active progressive video, as before.
+    if (pqFusedRoute && effectiveInput.allowRejectedPqVideoRetirement &&
+        IsVideoCompositionMode(compositionMode) && effectiveInput.videoFrame &&
+        effectiveInput.videoFrame->IsValid() && effectiveInput.videoFrame->workTicket &&
+        !effectiveInput.videoFrame->fieldOperation &&
+        !effectiveInput.videoFrame->candidateAuthorization &&
+        !effectiveInput.videoFrame->candidateInputRetentionLease &&
+        (fusedStatus == VulkanFusedOutputExecutorStatus::UNKNOWN_PQ_INPUT_ENVELOPE ||
+         fusedStatus == VulkanFusedOutputExecutorStatus::PQ_INPUT_OUT_OF_SIGNAL_DOMAIN) &&
+        !FusedExecutionOwnsWork(fusedExecutor))
+    {
+      m_rejectedPqVideoTicket = effectiveInput.videoFrame->workTicket;
+      if (m_lastVideoGuiTransaction &&
+          m_lastVideoGuiTransaction->workTicket == m_rejectedPqVideoTicket)
+        m_lastVideoGuiTransaction.reset();
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO, "VULKAN-FUSED-PQ result=REJECTED_PRE_ISSUE ticket={} status={}",
+          m_rejectedPqVideoTicket->identity.value, static_cast<int>(fusedStatus));
+      return m_state;
+    }
     if (fusedStatus == VulkanFusedOutputExecutorStatus::OUTPUT_UNAVAILABLE ||
         fusedStatus == VulkanFusedOutputExecutorStatus::SOURCE_READ_UNAVAILABLE)
       return VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY;

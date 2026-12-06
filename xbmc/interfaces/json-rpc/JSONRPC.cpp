@@ -28,13 +28,42 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/StringUtils.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/Variant.h"
 #include "utils/log.h"
 
 #include <string.h>
+#include <algorithm>
 
 using namespace KODI;
 using namespace JSONRPC;
+
+namespace
+{
+void RecordSlowJsonRpcOperation(uint16_t phase,
+                                std::string_view method,
+                                uint64_t identity,
+                                uint64_t wallStart,
+                                uint64_t cpuStart)
+{
+  if (!KODI::UTILS::CAUSAL::ApplicationLatencyEnabled())
+    return;
+  const auto wallEnd = KODI::UTILS::FlightRecorderMonotonicNowNs();
+  if (wallEnd < wallStart || wallEnd - wallStart < 5000000)
+    return;
+  const auto cpuEnd = KODI::UTILS::CAUSAL::CpuNs();
+  std::array<uint64_t, 12> facts{identity, phase, wallStart, wallEnd, cpuStart, cpuEnd,
+                                 wallEnd - wallStart,
+                                 cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0,
+                                 method.size()};
+  const auto bounded = method.substr(0, 24);
+  for (std::size_t i = 0; i < bounded.size(); ++i)
+    facts[9 + i / 8] |= static_cast<uint64_t>(static_cast<unsigned char>(bounded[i])) <<
+                        (8 * (i % 8));
+  KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::JSONRPC_OPERATION,
+                              KODI::UTILS::FlightEvent::STATE, 1, facts);
+}
+} // namespace
 
 bool CJSONRPC::m_initialized = false;
 
@@ -229,7 +258,14 @@ std::string CJSONRPC::MethodCall(const std::string &inputString, ITransportLayer
 
   CLog::Log(LOGDEBUG, LOGJSONRPC, "JSONRPC: Incoming request: {}", inputString);
 
-  if (CJSONVariantParser::Parse(inputString, inputroot) && !inputroot.isNull())
+  const bool trace = KODI::UTILS::CAUSAL::ApplicationLatencyEnabled();
+  const auto operationIdentity = trace ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+  const auto parseStart = trace ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  const auto parseCpu = trace ? KODI::UTILS::CAUSAL::CpuNs() : 0;
+  const bool parsed = CJSONVariantParser::Parse(inputString, inputroot);
+  if (trace)
+    RecordSlowJsonRpcOperation(1, {}, operationIdentity, parseStart, parseCpu);
+  if (parsed && !inputroot.isNull())
   {
     if (inputroot.isArray())
     {
@@ -265,7 +301,13 @@ std::string CJSONRPC::MethodCall(const std::string &inputString, ITransportLayer
 
   std::string str;
   if (hasResponse)
+  {
+    const auto serializeStart = trace ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+    const auto serializeCpu = trace ? KODI::UTILS::CAUSAL::CpuNs() : 0;
     CJSONVariantWriter::Write(outputroot, str, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_jsonOutputCompact);
+    if (trace)
+      RecordSlowJsonRpcOperation(4, {}, operationIdentity, serializeStart, serializeCpu);
+  }
 
   return str;
 }
@@ -286,8 +328,23 @@ bool CJSONRPC::HandleMethodCall(const CVariant& request, CVariant& response, ITr
     JSONRPC::MethodCall method;
     CVariant params;
 
-    if ((errorCode = CJSONServiceDescription::CheckCall(methodName.c_str(), request["params"], transport, client, isNotification, method, params)) == OK)
+    const bool trace = KODI::UTILS::CAUSAL::ApplicationLatencyEnabled();
+    const auto identity = trace ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
+    const auto checkStart = trace ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+    const auto checkCpu = trace ? KODI::UTILS::CAUSAL::CpuNs() : 0;
+    errorCode = CJSONServiceDescription::CheckCall(methodName.c_str(), request["params"],
+                                                    transport, client, isNotification, method,
+                                                    params);
+    if (trace)
+      RecordSlowJsonRpcOperation(2, methodName, identity, checkStart, checkCpu);
+    if (errorCode == OK)
+    {
+      const auto handlerStart = trace ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+      const auto handlerCpu = trace ? KODI::UTILS::CAUSAL::CpuNs() : 0;
       errorCode = method(methodName, transport, client, params, result);
+      if (trace)
+        RecordSlowJsonRpcOperation(3, methodName, identity, handlerStart, handlerCpu);
+    }
     else
       result = params;
   }

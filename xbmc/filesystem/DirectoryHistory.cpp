@@ -33,7 +33,10 @@ void CDirectoryHistory::RemoveSelectedItem(const std::string& strDirectory)
 {
   HistoryMap::iterator iter = m_vecHistory.find(preparePath(strDirectory));
   if (iter != m_vecHistory.end())
+  {
     m_vecHistory.erase(iter);
+    ++m_generation;
+  }
 }
 
 void CDirectoryHistory::SetSelectedItem(const std::string& strSelectedItem,
@@ -51,6 +54,7 @@ void CDirectoryHistory::SetSelectedItem(const std::string& strSelectedItem,
   {
     iter->second.m_strItem = strItem;
     iter->second.m_indexItem = indexItem;
+    ++m_generation;
     return;
   }
 
@@ -58,6 +62,7 @@ void CDirectoryHistory::SetSelectedItem(const std::string& strSelectedItem,
   item.m_strItem = strItem;
   item.m_indexItem = indexItem;
   m_vecHistory[strDir] = item;
+  ++m_generation;
 }
 
 const std::string& CDirectoryHistory::GetSelectedItem(const std::string& strDirectory) const
@@ -83,7 +88,10 @@ void CDirectoryHistory::AddPath(const std::string& strPath, const std::string &s
   if (!m_vecPathHistory.empty() && m_vecPathHistory.back().m_strPath == strPath)
   {
     if (!strFilterPath.empty())
+    {
       m_vecPathHistory.back().m_strFilterPath = strFilterPath;
+      ++m_generation;
+    }
     return;
   }
 
@@ -91,6 +99,7 @@ void CDirectoryHistory::AddPath(const std::string& strPath, const std::string &s
   item.m_strPath = strPath;
   item.m_strFilterPath = strFilterPath;
   m_vecPathHistory.push_back(item);
+  ++m_generation;
 }
 
 void CDirectoryHistory::AddPathFront(const std::string& strPath, const std::string &strFilterPath /* = "" */)
@@ -99,22 +108,29 @@ void CDirectoryHistory::AddPathFront(const std::string& strPath, const std::stri
   item.m_strPath = strPath;
   item.m_strFilterPath = strFilterPath;
   m_vecPathHistory.insert(m_vecPathHistory.begin(), item);
+  ++m_generation;
 }
 
 std::string CDirectoryHistory::GetParentPath(const std::string& currentPath /* = "" */,
                                              bool filter /* = false */)
 {
-  if (m_vecPathHistory.empty())
+  return GetParentPathAfter(0, currentPath, filter);
+}
+
+std::string CDirectoryHistory::GetParentPathAfter(std::size_t skip,
+                                                  const std::string& currentPath,
+                                                  bool filter) const
+{
+  if (skip >= m_vecPathHistory.size())
     return {};
 
+  auto remaining = std::views::reverse(m_vecPathHistory) | std::views::drop(skip);
   if (currentPath.empty())
-    return m_vecPathHistory.back().GetPath(filter);
+    return remaining.front().GetPath(filter);
 
-  const auto it{std::ranges::find_if(std::views::reverse(m_vecPathHistory),
-                                     [&currentPath, filter](const CPathHistoryItem& path)
-                                     { return currentPath != path.GetPath(filter); })};
-
-  return it != m_vecPathHistory.rend() ? it->GetPath(filter) : std::string{};
+  const auto it = std::ranges::find_if(remaining, [&currentPath, filter](const CPathHistoryItem& path)
+                                      { return currentPath != path.GetPath(filter); });
+  return it != remaining.end() ? it->GetPath(filter) : std::string{};
 }
 
 bool CDirectoryHistory::IsInHistory(const std::string &path) const
@@ -138,12 +154,16 @@ std::string CDirectoryHistory::RemoveParentPath(bool filter /* = false */)
 
   std::string strParent = GetParentPath("", filter);
   m_vecPathHistory.pop_back();
+  ++m_generation;
   return strParent;
 }
 
 void CDirectoryHistory::ClearPathHistory()
 {
+  if (m_vecPathHistory.empty())
+    return;
   m_vecPathHistory.clear();
+  ++m_generation;
 }
 
 bool CDirectoryHistory::IsMusicSearchUrl(CPathHistoryItem &i)
@@ -153,7 +173,10 @@ bool CDirectoryHistory::IsMusicSearchUrl(CPathHistoryItem &i)
 
 void CDirectoryHistory::ClearSearchHistory()
 {
+  const auto oldSize = m_vecPathHistory.size();
   m_vecPathHistory.erase(remove_if(m_vecPathHistory.begin(), m_vecPathHistory.end(), IsMusicSearchUrl), m_vecPathHistory.end());
+  if (oldSize != m_vecPathHistory.size())
+    ++m_generation;
 }
 
 void CDirectoryHistory::DumpPathHistory()

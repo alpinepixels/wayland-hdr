@@ -497,7 +497,8 @@ def read_trace(path):
                        3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
-                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY"}.get(profile_code, "UNKNOWN")
+                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY",
+                       11: "APPLICATION_LATENCY"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         elif version == 4:
             (magic, version, record_bytes, capacity, session, selected, overwritten,
@@ -508,7 +509,8 @@ def read_trace(path):
                        3: "SHUTDOWN_OWNERSHIP", 4: "SLOT_ADMISSION",
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
-                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY"}.get(profile_code, "UNKNOWN")
+                       9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY",
+                       11: "APPLICATION_LATENCY"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         events = []
         for slot in range(capacity):

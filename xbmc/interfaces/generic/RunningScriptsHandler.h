@@ -30,20 +30,22 @@ protected:
   using CScriptRunner::GetAddon;
   using CScriptRunner::SetDone;
 
-  bool RunScript(TScript* script, const ADDON::AddonPtr& addon, const CURL& url, bool resume)
+  bool RunScript(TScript* script,
+                 const ADDON::AddonPtr& addon,
+                 const CURL& url,
+                 bool resume,
+                 bool backgroundRefresh = false)
   {
     if (script == nullptr || addon == nullptr)
       return false;
 
     // reuse an existing script handle or get a new one if necessary
     int handle = CScriptInvocationManager::GetInstance().GetReusablePluginHandle(addon->LibPath());
-    if (handle < 0)
+    if (handle < 0 || !TryReuseScriptHandle(handle, script))
       handle = GetNewScriptHandle(script);
-    else
-      ReuseScriptHandle(handle, script);
 
     // run the script
-    auto result = CScriptRunner::RunScript(addon, url, handle, resume);
+    auto result = CScriptRunner::RunScript(addon, url, handle, resume, backgroundRefresh);
 
     // remove the script handle if necessary
     RemoveScriptHandle(handle);
@@ -60,10 +62,10 @@ protected:
     return handle;
   }
 
-  static void ReuseScriptHandle(HandleType handle, TScript* script)
+  static bool TryReuseScriptHandle(HandleType handle, TScript* script)
   {
     std::unique_lock lock(s_critical);
-    s_scriptHandles[handle] = script;
+    return s_scriptHandles.emplace(handle, script).second;
   }
 
   static void RemoveScriptHandle(HandleType handle)

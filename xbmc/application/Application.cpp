@@ -7,6 +7,7 @@
  */
 
 #include "Application.h"
+#include "application/ApplicationEventWait.h"
 #include "utils/FlightOwnerCausality.h"
 #include "utils/RenderEligibilityDiagnostics.h"
 
@@ -88,6 +89,7 @@
 #include "guilib/GUIControlProfiler.h"
 #include "guilib/GUIFontManager.h"
 #include "guilib/GUIWindowManager.h"
+#include "windows/GUIMediaWindow.h"
 #include "guilib/StereoscopicsManager.h"
 #include "guilib/TextureManager.h"
 #include "input/InertialScrollingHandler.h"
@@ -101,6 +103,7 @@
 #include "interfaces/generic/ScriptInvocationManager.h"
 #include "interfaces/json-rpc/JSONRPC.h"
 #ifdef HAS_PYTHON
+#include "interfaces/legacy/LanguageHook.h"
 #include "interfaces/python/XBPython.h"
 #endif
 #include "messaging/ApplicationMessenger.h"
@@ -194,6 +197,7 @@
 #include "platform/win32/threads/Win32Exception.h"
 #endif
 
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -230,6 +234,61 @@ using namespace PERIPHERALS;
 using namespace KODI;
 using namespace KODI::MESSAGING;
 using namespace ActiveAE;
+
+namespace
+{
+// Sparse opt-in attribution for long owner FrameMove suboperations. Facts:
+// [0] operation identity, [1] application iteration, [2] parent FrameMove span,
+// [3] operation code, [4..5] wall start/end ns, [6] thread CPU ns,
+// [7..8] application/graphics lock held at completion, [9..10] CPU start/end ns,
+// [11] wall duration ns. No work is done on ordinary frames unless causal tracing is enabled.
+template<typename ApplicationMutex, typename GraphicsMutex>
+class ScopedSlowFrameMoveObservation
+{
+public:
+  ScopedSlowFrameMoveObservation(uint64_t parent, uint64_t operation,
+                                 ApplicationMutex& applicationMutex,
+                                 GraphicsMutex& graphicsMutex)
+    : m_enabled(KODI::UTILS::CAUSAL::ApplicationLatencyEnabled()),
+      m_identity(m_enabled ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0),
+      m_parent(parent),
+      m_operation(operation),
+      m_applicationMutex(applicationMutex),
+      m_graphicsMutex(graphicsMutex)
+  {
+    if (!m_enabled)
+      return;
+    m_wallStart = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    m_cpuStart = KODI::UTILS::CAUSAL::CpuNs();
+  }
+
+  ~ScopedSlowFrameMoveObservation()
+  {
+    if (!m_enabled)
+      return;
+    const auto wallEnd = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    const auto cpuEnd = KODI::UTILS::CAUSAL::CpuNs();
+    if (wallEnd < m_wallStart || wallEnd - m_wallStart < 5000000)
+      return;
+    KODI::UTILS::CAUSAL::Record(
+        KODI::UTILS::CAUSAL::FRAME_MOVE_SUBOPERATION, KODI::UTILS::FlightEvent::STATE,
+        1, {m_identity, KODI::UTILS::CurrentFlightApplicationIteration(), m_parent,
+            m_operation, m_wallStart, wallEnd, cpuEnd >= m_cpuStart ? cpuEnd - m_cpuStart : 0,
+            m_applicationMutex.IsLocked(), m_graphicsMutex.IsLocked(), m_cpuStart, cpuEnd,
+            wallEnd - m_wallStart});
+  }
+
+private:
+  bool m_enabled;
+  uint64_t m_identity;
+  uint64_t m_parent;
+  uint64_t m_operation;
+  ApplicationMutex& m_applicationMutex;
+  GraphicsMutex& m_graphicsMutex;
+  uint64_t m_wallStart{};
+  uint64_t m_cpuStart{};
+};
+} // namespace
 
 using namespace XbmcThreads;
 using namespace std::chrono_literals;
@@ -301,6 +360,9 @@ bool CApplication::Create()
 {
   KODI::UTILS::InitializeFlightRecorder();
   m_bStop = false;
+#ifdef HAS_PYTHON
+  XBMCAddon::LanguageHook::ModalShutdownEvent().Reset();
+#endif
 
   RegisterSettings();
 
@@ -1613,7 +1675,9 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
   // avoiding a separate guard handoff on the next owner pass when possible.
   const auto admittingScriptThreads = [this](auto&& wait)
   {
-    CSingleExit exitGfx(CServiceBroker::GetWinSystem()->GetGfxContext());
+    if (auto* winSystem = CServiceBroker::GetWinSystem())
+      return KODI::APPLICATION::WaitWithExternalCalls(
+          m_frameMoveGuard, winSystem->GetGfxContext(), std::forward<decltype(wait)>(wait));
     CSingleExit exitFrameMove(m_frameMoveGuard);
     return wait();
   };
@@ -1661,7 +1725,10 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     if (appWakePort)
       static_cast<void>(waitOnOwnerPort(wakeGeneration, deadline, false));
     else
-      KODI::TIME::Sleep(std::chrono::ceil<std::chrono::milliseconds>(deadline - waitEntry));
+      admittingScriptThreads([deadline, waitEntry]
+      {
+        KODI::TIME::Sleep(std::chrono::ceil<std::chrono::milliseconds>(deadline - waitEntry));
+      });
     return;
   }
 
@@ -1747,7 +1814,7 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
            static_cast<uint64_t>(m_bStop), 1,
            appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
            pass.pendingFrameCallbackIdentity});
-    if (waitStartNs && KODI::UTILS::CAUSAL::Enabled())
+    if (waitStartNs && KODI::UTILS::CAUSAL::ApplicationLatencyEnabled())
       KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::WAIT_DEADLINE,
           KODI::UTILS::FlightEvent::ADMIT, 0,
           {appIteration, appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
@@ -1764,6 +1831,28 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     // interrupt the wait, then completion is sampled on the application owner
     // with the graphics and FrameMove guards reacquired. Never call Vulkan from
     // the Wayland notification thread or under the wake-signal mutex.
+    // Low-rate, value-only observation. Do not acquire presentation authority or
+    // extend the wait; this is also useful with the binary recorder disabled.
+    static thread_local std::chrono::steady_clock::time_point lastOwnershipWait;
+    const auto diagnosticNow = std::chrono::steady_clock::now();
+    bool sampleOwnershipWait = false;
+    if (diagnosticNow - lastOwnershipWait >= 1s)
+    {
+      lastOwnershipWait = diagnosticNow;
+      sampleOwnershipWait = CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG);
+    }
+    if (sampleOwnershipWait)
+    {
+      CLog::Log(LOGDEBUG,
+                "OWNERSHIP owner_wait iteration={} generation={} bound_ms={} callback={} "
+                "output={} admission={} release={} video_admission={} selection={} feedback={} "
+                "settled_gui={} retained_gui={} blocked={} reobserve={} exact={} deferrals={}",
+                appIteration, observedGeneration, boundMs, pass.pendingFrameCallbackIdentity,
+                pass.idleAwaitingOutput, pass.idleAwaitingAdmission, pass.idleAwaitingRelease,
+                pass.idleAwaitingVideoAdmission, pass.idleAwaitingVideoSelection,
+                pass.idleAwaitingFeedback, pass.settledGui, pass.retainedGuiWait,
+                pass.ownerExecutionBlocked, pass.ownerReobserve, exactExecution, waitDeferrals);
+    }
     auto wakeResult = waitOnOwnerPort(observedGeneration, deadline, deferQueueTail, reconciled,
                                       carriedCallbackIdentity);
     uint64_t callbackContinuation = carriedCallbackIdentity ? 3 : 1;
@@ -1791,6 +1880,9 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
       }
     }
     const bool workNotified = wakeResult.notified;
+    if (sampleOwnershipWait)
+      CLog::Log(LOGDEBUG, "OWNERSHIP owner_wake iteration={} notified={} closed={} continuation={}",
+                appIteration, workNotified, wakeResult.closedAtReturn, callbackContinuation);
     if (counters && pass.idlePresentPass)
     {
       if (pass.idleAwaitingOutput)
@@ -1827,7 +1919,7 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     {
       const uint64_t waitEndNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
       const auto returnedGeneration = wakeResult.generationAtReturn;
-      if (KODI::UTILS::CAUSAL::Enabled())
+      if (KODI::UTILS::CAUSAL::ApplicationLatencyEnabled())
         KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::WAIT_DEADLINE,
             KODI::UTILS::FlightEvent::COMPLETE, 0,
             {appIteration, appWakePort->WorkAvailable().DiagnosticInstanceIdentity(),
@@ -4448,6 +4540,50 @@ void CApplication::LockFrameMoveGuard(bool readOnly, std::source_location publis
   }
 }
 
+bool CApplication::TryLockFrameMoveGuardForRead()
+{
+  // Keep the existing acquisition order. A failed try never registers a
+  // waiting caller, publishes a wake, or holds either guard across fallback.
+  std::unique_lock frame(m_frameMoveGuard, std::try_to_lock);
+  if (!frame.owns_lock())
+    return false;
+
+  std::unique_lock graphics(CServiceBroker::GetWinSystem()->GetGfxContext(), std::try_to_lock);
+  if (!graphics.owns_lock())
+    return false;
+
+  ++m_WaitingExternalCalls;
+  graphics.release();
+  frame.release();
+  return true;
+}
+
+bool CApplication::WaitForEventWithExternalCalls(CEvent& event, std::chrono::milliseconds timeout)
+{
+  const auto messenger = CServiceBroker::GetAppMessenger();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  // This handoff is for the application owner only. Other callers retain
+  // their existing wait and must not release any external-call ownership.
+  if (!messenger || !messenger->IsProcessThread() || !winSystem)
+    return event.Wait(timeout);
+
+  return KODI::APPLICATION::WaitForEventWithExternalCalls(
+      event, timeout, m_frameMoveGuard, winSystem->GetGfxContext());
+}
+
+bool CApplication::RunWithExternalCalls(const std::function<bool()>& operation)
+{
+  const auto messenger = CServiceBroker::GetAppMessenger();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  if (!operation)
+    return false;
+  if (!messenger || !messenger->IsProcessThread() || !winSystem)
+    return operation();
+
+  return KODI::APPLICATION::WaitWithExternalCalls(
+      m_frameMoveGuard, winSystem->GetGfxContext(), operation);
+}
+
 void CApplication::UnlockFrameMoveGuard()
 {
   CServiceBroker::GetWinSystem()->GetGfxContext().unlock();
@@ -4513,19 +4649,41 @@ bool CApplication::DispatchOwnerFrameWork(bool processEvents, bool processGUI,
   KODI::UTILS::FlightDiagnosticSpan frameMoveSpan(
       KODI::UTILS::FlightGuiPathReason::APPLICATION_FRAME_MOVE,
       {processEvents, processGUI, m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0});
-  DispatchOwnerInputWork(processEvents, processGUI, notificationDriven);
+  auto& gfxContext = CServiceBroker::GetWinSystem()->GetGfxContext();
+  {
+    ScopedSlowFrameMoveObservation observation(frameMoveSpan.Identity(), 1, m_frameMoveGuard,
+                                                gfxContext);
+    DispatchOwnerInputWork(processEvents, processGUI, notificationDriven);
+  }
   if (m_bStop)
     return false;
-  DispatchOwnerGuiWork(processEvents, processGUI, notificationDriven, frameMoveSpan);
+  {
+    ScopedSlowFrameMoveObservation observation(frameMoveSpan.Identity(), 2, m_frameMoveGuard,
+                                                gfxContext);
+    DispatchOwnerGuiWork(processEvents, processGUI, notificationDriven, frameMoveSpan);
+  }
   if (m_bStop)
     return false;
-  GetComponent<CApplicationPlayer>()->FrameMove();
+  {
+    ScopedSlowFrameMoveObservation observation(frameMoveSpan.Identity(), 3, m_frameMoveGuard,
+                                                gfxContext);
+    GetComponent<CApplicationPlayer>()->FrameMove();
+  }
   // Due native presentation precedes registry media servicing in the ordinary
   // owner scope. Nested callers retain their existing media service contract.
-  const bool deadlineWorkAttempted = notificationDriven && processGUI && !m_bStop &&
-      DispatchOwnerPresentationWork(false, nativeProgressed, selectedPublication);
+  bool deadlineWorkAttempted = false;
+  {
+    ScopedSlowFrameMoveObservation observation(frameMoveSpan.Identity(), 4, m_frameMoveGuard,
+                                                gfxContext);
+    deadlineWorkAttempted = notificationDriven && processGUI && !m_bStop &&
+        DispatchOwnerPresentationWork(false, nativeProgressed, selectedPublication);
+  }
   if (!m_bStop)
+  {
+    ScopedSlowFrameMoveObservation observation(frameMoveSpan.Identity(), 5, m_frameMoveGuard,
+                                                gfxContext);
     DispatchOwnerMediaWork(notificationDriven, deadlineWorkAttempted, nativeProgressed);
+  }
   return deadlineWorkAttempted;
 }
 
@@ -4564,10 +4722,33 @@ std::optional<KODI::GUILIB::GUIProcessingObservation> CApplication::CurrentOwner
 void CApplication::DispatchOwnerInputWork(bool processEvents, bool processGUI,
                                           bool notificationDriven)
 {
+  const bool traceInput = KODI::UTILS::CAUSAL::ApplicationLatencyEnabled();
+  const auto observeInput = [&](uint64_t operation, auto&& work) {
+    if (!traceInput)
+    {
+      work();
+      return;
+    }
+    const auto wallStart = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    const auto cpuStart = KODI::UTILS::CAUSAL::CpuNs();
+    work();
+    const auto wallEnd = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    if (wallEnd >= wallStart && wallEnd - wallStart >= 5000000)
+    {
+      const auto cpuEnd = KODI::UTILS::CAUSAL::CpuNs();
+      KODI::UTILS::CAUSAL::Record(
+          KODI::UTILS::CAUSAL::INPUT_SUBOPERATION, KODI::UTILS::FlightEvent::STATE, 1,
+          {KODI::UTILS::NextFlightDiagnosticIdentity(),
+           KODI::UTILS::CurrentFlightApplicationIteration(), operation, wallStart, wallEnd,
+           cpuStart, cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0,
+           wallEnd - wallStart, cpuEnd, static_cast<uint64_t>(processEvents),
+           static_cast<uint64_t>(processGUI), 1});
+    }
+  };
   // Deliver window-system events before consuming the application input queue.
   // Wayland input is transferred to that queue by MessagePump; pumping only
   // after FrameMove made each event wait for the next application iteration.
-  CServiceBroker::GetWinSystem()->MessagePump();
+  observeInput(1, [&] { CServiceBroker::GetWinSystem()->MessagePump(); });
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
   if (!renderGUI || m_bStop)
@@ -4585,18 +4766,18 @@ void CApplication::DispatchOwnerInputWork(bool processEvents, bool processGUI,
 
     if (processGUI && renderGUI)
     {
-      std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
-      // check if there are notifications to display
-      CGUIDialogKaiToast* toast =
-          CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogKaiToast>(
-              WINDOW_DIALOG_KAI_TOAST);
-      if (toast && toast->DoWork())
-      {
-        if (!toast->IsDialogRunning())
+      observeInput(2, [&] {
+        std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+        // check if there are notifications to display
+        CGUIDialogKaiToast* toast =
+            CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogKaiToast>(
+                WINDOW_DIALOG_KAI_TOAST);
+        if (toast && toast->DoWork())
         {
-          toast->Open();
+          if (!toast->IsDialogRunning())
+            toast->Open();
         }
-      }
+      });
     }
 
     auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
@@ -4627,17 +4808,17 @@ void CApplication::DispatchOwnerInputWork(bool processEvents, bool processGUI,
     }
     if (serviceInput)
     {
-      m_pMsgHandling->HandleEvents();
+      observeInput(3, [&] { m_pMsgHandling->HandleEvents(); });
       const int window = windowManager.GetActiveWindowOrDialog();
       if (notificationDriven)
         m_ownerInputWindow = window;
-      CServiceBroker::GetInputManager().Process(window, frameTime);
+      observeInput(4, [&] { CServiceBroker::GetInputManager().Process(window, frameTime); });
     }
 
     if (processGUI && renderGUI)
     {
-      m_pInertialScrollingHandler->ProcessInertialScroll(frameTime);
-      appPlayer->GetSeekHandler().FrameMove();
+      observeInput(5, [&] { m_pInertialScrollingHandler->ProcessInertialScroll(frameTime); });
+      observeInput(6, [&] { appPlayer->GetSeekHandler().FrameMove(); });
     }
 
     // Admit a registered external call without estimating how long it needs
@@ -4649,7 +4830,7 @@ void CApplication::DispatchOwnerInputWork(bool processEvents, bool processGUI,
       {
         CSingleExit exitGfx(CServiceBroker::GetWinSystem()->GetGfxContext());
         CSingleExit exitFrameMove(m_frameMoveGuard);
-        m_externalFrameMoveAdmission.WaitForAdmission(*observed);
+        observeInput(7, [&] { m_externalFrameMoveAdmission.WaitForAdmission(*observed); });
       }
     }
   }
@@ -4982,7 +5163,7 @@ int CApplication::Run()
         KODI::UTILS::FlightGuiPathReason::APPLICATION_LOOP,
         {appIteration, m_bStop, 0, 0, 0, 0, 0, 0, 0});
     const auto passStartTime = std::chrono::steady_clock::now();
-    const bool traceOwner = KODI::UTILS::CAUSAL::Enabled();
+    const bool traceOwner = KODI::UTILS::CAUSAL::ApplicationLatencyEnabled();
     const auto cpuStart = traceOwner ? KODI::UTILS::CAUSAL::CpuNs() : 0;
     if (traceOwner)
       KODI::UTILS::CAUSAL::Record(KODI::UTILS::CAUSAL::ITERATION,
@@ -5186,6 +5367,8 @@ bool CApplication::Cleanup()
   {
     TimedShutdownStep("cleanup/reset-current-item", [&] { ResetCurrentItem(); });
     TimedShutdownStep("cleanup/stop-playing", [&] { StopPlaying(); });
+    TimedShutdownStep("cleanup/playback-state-persistence",
+                      [&] { DrainPlaybackStatePersistence(); });
 
     // Playback stop may create an exact restoration intent. Continue owner-thread observation
     // and native transaction reconciliation while the Wayland and KWin owners are still alive.
@@ -5580,6 +5763,11 @@ bool CApplication::Stop(int exitCode)
     }
 
     m_bStop = true;
+#ifdef HAS_PYTHON
+    XBMCAddon::LanguageHook::ModalShutdownEvent().Set();
+#endif
+    // Wake a directory worker before the messenger and job service are stopped.
+    CGUIMediaWindow::CancelOutstandingDirectoryPreparation();
     // Add this here to keep the same ordering behaviour for now
     // Needs cleaning up
     TimedShutdownStep("app/messenger-stop", [&] { CServiceBroker::GetAppMessenger()->Stop(); });

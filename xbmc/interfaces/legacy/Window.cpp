@@ -80,7 +80,6 @@ namespace XBMCAddon
 
     Window::Window(bool discrim):
       window(NULL),
-      m_actionEvent(true),
       canPulse(true), existingWindow(false)
     {
       XBMC_TRACE;
@@ -90,32 +89,54 @@ namespace XBMCAddon
      * This just creates a default window.
      */
     Window::Window(int existingWindowId) :
-      window(NULL),
-      m_actionEvent(true)
+      window(NULL)
     {
       XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+      auto& graphics = CServiceBroker::GetWinSystem()->GetGfxContext();
 
       if (existingWindowId == -1)
       {
+        SingleLockWithDelayGuard gslock(graphics, languageHook);
         // in this case just do the other constructor.
         canPulse = true;
         existingWindow = false;
 
         setWindow(new Interceptor<CGUIWindow>("CGUIWindow",this,getNextAvailableWindowId()));
+        return;
       }
-      else
+
+      // Borrowed construction only reads the registry and installs a local
+      // interceptor. Keep graphics ownership for the entire binding, including
+      // the native GetID() in setWindow(). No new native owner is acquired.
+      const auto bindExistingWindow = [this, existingWindowId]()
       {
-        // user specified window id, use this one if it exists
-        // It is not possible to capture key presses or button presses
-        CGUIWindow* pWindow = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(existingWindowId);
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        CGUIWindow* pWindow = manager.GetWindow(existingWindowId);
         if (!pWindow)
           throw WindowException("Window id does not exist");
 
+        m_existingWindowRegistrationId = existingWindowId;
+        m_existingWindowIdentity = manager.GetWindowIdentity(existingWindowId);
         m_existingWindowProxy =
             std::make_unique<ProxyExistingWindowInterceptor>(pWindow);
         setWindow(m_existingWindowProxy.get());
+      };
+
+      // Never wait for graphics ownership while retaining the language lock.
+      // The registry getters recursively acquire the same graphics lock.
+      {
+        std::unique_lock lock(graphics, std::try_to_lock);
+        if (lock.owns_lock())
+        {
+          bindExistingWindow();
+          return;
+        }
       }
+
+      // Contention uses the original language/graphics ordering. Resolve the
+      // registration only after the blocking lock has been acquired.
+      SingleLockWithDelayGuard gslock(graphics, languageHook);
+      bindExistingWindow();
     }
 
     Window::~Window()
@@ -135,6 +156,18 @@ namespace XBMCAddon
     void Window::dispose()
     {
       XBMC_TRACE;
+      if (!existingWindow)
+        m_modalLifetime.Retire();
+
+      // An existing-window proxy owns no GUI window. If it has no control
+      // wrappers left to invalidate, disposal is entirely local, including
+      // the repeated call from the C++ destructor after SWIG disposal.
+      // Keep the existing GUI retirement path for all other windows.
+      if (existingWindow && m_existingWindowProxy && vecControls.empty())
+      {
+        isDisposed = true;
+        return;
+      }
 
       //! @todo rework locking
       // Python GIL and CServiceBroker::GetWinSystem()->GetGfxContext() are deadlock happy
@@ -385,18 +418,16 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
       if (canPulse)
-        m_actionEvent.Set();
+        m_modalLifetime.Notify();
     }
 
     bool Window::WaitForActionEvent(unsigned int milliseconds)
     {
       XBMC_TRACE;
       // DO NOT MAKE THIS A DELAYED CALL!!!!
-      bool ret = languageHook == NULL ? m_actionEvent.Wait(std::chrono::milliseconds(milliseconds))
-                                      : languageHook->WaitForEvent(m_actionEvent, milliseconds);
-      if (ret)
-        m_actionEvent.Reset();
-      return ret;
+      auto& event = m_modalLifetime.GetEvent();
+      return languageHook == nullptr ? event.Wait(std::chrono::milliseconds(milliseconds))
+                                     : languageHook->WaitForEvent(event, milliseconds);
     }
 
     bool Window::OnAction(const CAction &action)
@@ -430,6 +461,11 @@ namespace XBMCAddon
       // the OnDeinitWindow from CGUIMediaWindow while non-XML classes will
       // call the OnDeinitWindow on CGUIWindow
       ref(window)->OnDeinitWindow(nextWindowID);
+      // A dialog deinit is terminal. Ordinary windows can be deactivated
+      // temporarily when another window is opened, so preserve their modal
+      // lifetime until explicit close or disposal.
+      if (IsDialog() || destroyAfterDeInit)
+        m_modalLifetime.Close();
       if (destroyAfterDeInit)
         CServiceBroker::GetGUI()->GetWindowManager().Delete(window->get()->GetID());
     }
@@ -609,51 +645,104 @@ namespace XBMCAddon
       return resInfo.iWidth;
     }
 
-    void Window::setProperty(const char* key, const String& value)
+    CGUIWindow* Window::GetBorrowedWindowForProperty() const
     {
-      XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+      // Caller owns graphics synchronization, excluding registry replacement.
+      auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+      const auto current = manager.GetWindowIdentity(m_existingWindowRegistrationId);
+      if (current.expired() || current.owner_before(m_existingWindowIdentity) ||
+          m_existingWindowIdentity.owner_before(current))
+        throw WindowException("Window id does not exist");
+      return manager.GetWindow(m_existingWindowRegistrationId);
+    }
+
+    void Window::SetPropertyValue(const char* key, const String& value)
+    {
       std::string lowerKey = key;
       StringUtils::ToLower(lowerKey);
 
+      if (existingWindow && m_existingWindowProxy)
+      {
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        if (manager.TrySetRegisteredWindowProperty(m_existingWindowRegistrationId,
+                                                   m_existingWindowIdentity, lowerKey, value))
+          return;
+
+        SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                        languageHook);
+        GetBorrowedWindowForProperty()->SetProperty(lowerKey, value);
+        return;
+      }
+
+      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                      languageHook);
       ref(window)->SetProperty(lowerKey, value);
+    }
+
+    void Window::setProperty(const char* key, const String& value)
+    {
+      XBMC_TRACE;
+      SetPropertyValue(key, value);
     }
 
     String Window::getProperty(const char* key)
     {
       XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
       std::string lowerKey = key;
       StringUtils::ToLower(lowerKey);
-      std::string value = ref(window)->GetProperty(lowerKey).asString();
-      return value;
+
+      if (existingWindow && m_existingWindowProxy)
+      {
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        CVariant value;
+        if (manager.TryGetRegisteredWindowProperty(m_existingWindowRegistrationId,
+                                                  m_existingWindowIdentity, lowerKey, value))
+          return value.asString();
+
+        // Contended reads keep the original language/graphics lock order.
+        // Revalidate registration under graphics ownership before dereference.
+        SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                        languageHook);
+        return GetBorrowedWindowForProperty()->GetProperty(lowerKey).asString();
+      }
+
+      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                      languageHook);
+      return ref(window)->GetProperty(lowerKey).asString();
     }
 
     void Window::clearProperty(const char* key)
     {
       XBMC_TRACE;
       if (!key) return;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
-
-      std::string lowerKey = key;
-      StringUtils::ToLower(lowerKey);
-      ref(window)->SetProperty(lowerKey, "");
+      SetPropertyValue(key, "");
     }
 
     void Window::clearProperties()
     {
       XBMC_TRACE;
-      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),languageHook);
+      if (existingWindow && m_existingWindowProxy)
+      {
+        auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+        if (manager.TryClearRegisteredWindowProperties(m_existingWindowRegistrationId,
+                                                       m_existingWindowIdentity))
+          return;
+
+        SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                        languageHook);
+        GetBorrowedWindowForProperty()->ClearProperties();
+        return;
+      }
+
+      SingleLockWithDelayGuard gslock(CServiceBroker::GetWinSystem()->GetGfxContext(),
+                                      languageHook);
       ref(window)->ClearProperties();
     }
 
     void Window::close()
     {
       XBMC_TRACE;
-      bModal = false;
-
-      if (!existingWindow)
-        PulseActionEvent();
+      m_modalLifetime.Close();
 
       {
         DelayedCallGuard dcguard(languageHook);
@@ -666,35 +755,49 @@ namespace XBMCAddon
     void Window::doModal()
     {
       XBMC_TRACE;
-      if (!existingWindow)
+      if (existingWindow)
+        return;
+
+      ModalWindowLifetime::Session session(m_modalLifetime);
+      auto& shutdown = LanguageHook::ModalShutdownEvent();
+      if (!session || shutdown.Signaled())
+        return;
+
+      if (iWindowId != ACTIVE_WINDOW)
+        show();
+
+      if (languageHook &&
+          languageHook->WaitForModal(m_modalLifetime.GetEvent(), shutdown,
+                                     [this] { return m_modalLifetime.IsActive(); }))
       {
-        bModal = true;
+        // A terminal notification can retire an otherwise still-active
+        // session. Close using the ordinary window transition contract.
+        if (m_modalLifetime.IsActive())
+          close();
+        return;
+      }
 
-        if(iWindowId != ACTIVE_WINDOW)
-          show();
-
-        while (bModal && !g_application.m_bStop)
+      // Hooks outside Kodi's interpreter registry retain the legacy contract.
+      while (m_modalLifetime.IsActive())
+      {
+        if (shutdown.Signaled())
         {
-          languageHook->MakePendingCalls(); // MakePendingCalls
-
-          bool stillWaiting;
-          do
-          {
-            {
-              DelayedCallGuard dcguard(languageHook);
-              stillWaiting = WaitForActionEvent(100) ? false : true;
-            }
-
-            // If application has quit, close the window
-            if (bModal && g_application.m_bStop)
-            {
-              CLog::Log(LOGDEBUG, "PYTHON: Application quit inside doModal(), closing window");
-              close();
-            }
-
-            languageHook->MakePendingCalls();
-          } while (stillWaiting);
+          CLog::Log(LOGDEBUG, "PYTHON: Application quit inside doModal(), closing window");
+          close();
+          break;
         }
+
+        if (languageHook)
+          languageHook->MakePendingCalls();
+
+        // A callback can close the modal window without publishing another
+        // action. Recheck its lifetime before releasing the interpreter lock.
+        if (!m_modalLifetime.IsActive() || shutdown.Signaled())
+          continue;
+
+        // Compatibility fallback for hooks without exact notification support.
+        DelayedCallGuard dcguard(languageHook);
+        WaitForActionEvent(100);
       }
     }
 

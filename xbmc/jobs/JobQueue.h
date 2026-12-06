@@ -107,6 +107,9 @@ public:
    */
   bool WaitForCompletion(std::chrono::milliseconds timeout);
 
+  //! Wait until all queued and running jobs have completed.
+  void WaitForCompletion();
+
   /*!
    \brief The callback used when a job completes.
 
@@ -165,7 +168,8 @@ private:
   };
 
   void OnJobNotify(const CJob* job);
-  void QueueNextJob();
+  // Report immediate manager rejection of the exact submitted job, not other queued jobs.
+  bool QueueNextJob(const CJob* submitted = nullptr);
 
   /*! \brief Match the idle event to what the queue holds
 

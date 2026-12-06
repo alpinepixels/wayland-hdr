@@ -1309,7 +1309,7 @@ namespace XBMCAddon
       // construct a CFileItemList to pass 'em on to the list
       std::shared_ptr<CGUIListItem> items(new CFileItemList());
       for (unsigned int i = vecItems.size() - tail; i < vecItems.size(); i++)
-        static_cast<CFileItemList*>(items.get())->Add(vecItems[i]->item);
+        static_cast<CFileItemList*>(items.get())->Add(vecItems[i]->GetItemForNativeUse());
 
       CGUIMessage msg(GUI_MSG_LABEL_BIND, iParentId, iControlId, 0, 0, items);
       msg.SetPointer(items.get());
@@ -1484,7 +1484,7 @@ namespace XBMCAddon
 
         // NOTE: This code has likely not worked fully correctly for some time
         //       In particular, the click behaviour won't be working.
-        CGUIStaticItemPtr newItem(new CGUIStaticItem(*pItem->item));
+        CGUIStaticItemPtr newItem(new CGUIStaticItem(*pItem->GetItemForNativeUse()));
         items.push_back(newItem);
       }
 

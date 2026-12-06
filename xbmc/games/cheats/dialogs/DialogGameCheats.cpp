@@ -136,7 +136,7 @@ bool CDialogGameCheats::OnMessage(CGUIMessage& message)
     {
       if (message.GetSenderId() == WINDOW_DIALOG_GAME_CHEATS)
       {
-        if (!IsDialogRunning() || m_closing)
+        if (!IsDialogRunning() || IsWindowClosing())
           return true;
 
         const int focusedControl = GetFocusedControlID();
@@ -358,7 +358,7 @@ void CDialogGameCheats::ChoosePack()
   {
     jobs->Submit([select = std::move(select), id = packs.candidates[index].id] { select(id); });
   }
-  if (IsDialogRunning() && !m_closing)
+  if (IsDialogRunning() && !IsWindowClosing())
   {
     CGUIMessage refresh(GUI_MSG_UPDATE, GetID(), -1);
     OnMessage(refresh);

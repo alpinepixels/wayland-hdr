@@ -73,6 +73,7 @@ public:
   bool OnInfo(const std::shared_ptr<CGUIListItem>& item) override;
   bool OnContextMenu(const std::shared_ptr<CGUIListItem>& item) override;
   bool IsUpdating() const override;
+  std::optional<bool> TryIsUpdating() const override;
   void FreeResources(bool immediately) override;
 
   // callback from directory job
@@ -85,6 +86,9 @@ public:
   class CSubscriber;
 
 private:
+  friend class CContainerUpdatingTestAccess;
+  bool HasPendingUpdateLocked() const;
+
   enum class UpdateState
   {
     OK,

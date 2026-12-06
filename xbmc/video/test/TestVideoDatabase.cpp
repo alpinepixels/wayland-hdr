@@ -30,6 +30,14 @@ namespace
 {
 constexpr const char* DB_NAME = "TestVideoDatabase";
 
+class TestableVideoDatabase : public CVideoDatabase
+{
+public:
+  using CVideoDatabase::EnsureDownstreamVideoSettingsSchema;
+
+  int FindFileId(const std::string& path) { return GetFileId(path); }
+};
+
 class TestVideoDatabase : public ::testing::Test
 {
 protected:
@@ -110,7 +118,7 @@ protected:
   }
 
   DatabaseSettings m_settings;
-  CVideoDatabase m_db;
+  TestableVideoDatabase m_db;
 };
 } // namespace
 
@@ -436,4 +444,177 @@ TEST_F(TestVideoDatabase, GetItemsForPathReturnsArchivedMoviesWithCollapsedPaths
   EXPECT_EQ(archived, archivedItems[0]->GetPath());
   EXPECT_EQ(0, archivedItems[0]->GetVideoInfoTag()->GetPlayCount());
   EXPECT_EQ(1200.0, archivedItems[0]->GetVideoInfoTag()->GetResumePoint().timeInSeconds);
+}
+
+TEST_F(TestVideoDatabase, StackProgressReconcilesSuccessivePathsUsingDurableIdentity)
+{
+  // Direct Connect() bypasses the database manager readiness barrier.
+  ASSERT_TRUE(m_db.EnsureDownstreamVideoSettingsSchema());
+  const std::string first{"stack:///videos/identity-a.iso , /videos/identity-b.iso"};
+  const std::string second{"stack:///videos/identity-aa.iso , /videos/identity-b.iso"};
+  const std::string third{"stack:///videos/identity-aa.iso , /videos/identity-bb.iso"};
+  const int movie{AddMovie(first)};
+  ASSERT_GT(movie, 0);
+  MarkPlayed(first, 4);
+  const int originalId{m_db.GetFileIdByMovie(movie)};
+  ASSERT_GT(originalId, 0);
+  CVideoSettings settings;
+  settings.m_Orientation = 90;
+  settings.m_PeakDetectionPreference = VS_PEAKDETECTION_OFF;
+  settings.m_DebandPreset = VS_DEBAND_HIGH;
+  m_db.SetVideoSettings(originalId, settings);
+  CVideoSettings stored;
+  ASSERT_TRUE(m_db.GetVideoSettings(originalId, stored));
+  ASSERT_EQ(90, stored.m_Orientation);
+  ASSERT_EQ(VS_PEAKDETECTION_OFF, stored.m_PeakDetectionPreference);
+  ASSERT_EQ(VS_DEBAND_HIGH, stored.m_DebandPreset);
+
+  CFileItem next(second, false);
+  auto* tag{next.GetVideoInfoTag()};
+  tag->m_type = "movie";
+  tag->m_iDbId = movie;
+  tag->m_iFileId = originalId;
+  next.SetProperty("new_stack_path", true);
+  next.SetProperty("old_stack_path", first);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  const auto one{m_db.SavePlaybackProgress(next, second, bookmark, true)};
+  ASSERT_TRUE(one);
+  EXPECT_EQ(originalId, one->replacedFileId);
+  ASSERT_GT(one->fileId, 0);
+  EXPECT_EQ(one->fileId, m_db.GetFileIdByMovie(movie));
+  EXPECT_EQ(5, m_db.GetPlayCount(second));
+  ASSERT_TRUE(m_db.GetVideoSettings(one->fileId, stored));
+  EXPECT_EQ(90, stored.m_Orientation);
+  EXPECT_EQ(VS_PEAKDETECTION_OFF, stored.m_PeakDetectionPreference);
+  EXPECT_EQ(VS_DEBAND_HIGH, stored.m_DebandPreset);
+
+  // This snapshot was queued before the first worker published its new file ID.
+  CFileItem later(third, false);
+  auto* laterTag{later.GetVideoInfoTag()};
+  laterTag->m_type = "movie";
+  laterTag->m_iDbId = movie;
+  laterTag->m_iFileId = originalId;
+  later.SetProperty("new_stack_path", true);
+  later.SetProperty("old_stack_path", second);
+  bookmark.timeInSeconds = 40.0;
+  const auto two{m_db.SavePlaybackProgress(later, third, bookmark, true)};
+  ASSERT_TRUE(two);
+  EXPECT_EQ(one->fileId, two->replacedFileId);
+  EXPECT_EQ(two->fileId, m_db.GetFileIdByMovie(movie));
+  EXPECT_EQ(6, m_db.GetPlayCount(third));
+  ASSERT_TRUE(m_db.GetVideoSettings(two->fileId, stored));
+  EXPECT_EQ(90, stored.m_Orientation);
+  EXPECT_EQ(VS_PEAKDETECTION_OFF, stored.m_PeakDetectionPreference);
+  EXPECT_EQ(VS_DEBAND_HIGH, stored.m_DebandPreset);
+  CBookmark actual;
+  ASSERT_TRUE(m_db.GetResumeBookMark(third, actual));
+  EXPECT_DOUBLE_EQ(40.0, actual.timeInSeconds);
+
+  // Same-path progress after reconciliation must not attempt the retired transfer again.
+  const auto repeat{m_db.SavePlaybackProgress(later, third, bookmark, false)};
+  ASSERT_TRUE(repeat);
+  EXPECT_EQ(-1, repeat->replacedFileId);
+  EXPECT_EQ(two->fileId, repeat->fileId);
+  EXPECT_EQ(6, m_db.GetPlayCount(third));
+}
+
+TEST_F(TestVideoDatabase, StackProgressRejectsForeignDestination)
+{
+  // Direct Connect() bypasses the database manager readiness barrier.
+  ASSERT_TRUE(m_db.EnsureDownstreamVideoSettingsSchema());
+  const std::string first{"stack:///videos/identity-own1.iso , /videos/identity-own2.iso"};
+  const std::string other{"stack:///videos/identity-other1.iso , /videos/identity-other2.iso"};
+  const int movie{AddMovie(first)};
+  const int foreignMovie{AddMovie(other)};
+  ASSERT_GT(movie, 0);
+  ASSERT_GT(foreignMovie, 0);
+  ASSERT_NE(movie, foreignMovie);
+  MarkPlayed(first, 2);
+  MarkPlayed(other, 7);
+  const int originalId{m_db.GetFileIdByMovie(movie)};
+  const int otherId{m_db.GetFileIdByMovie(foreignMovie)};
+  CFileItem item(other, false);
+  item.GetVideoInfoTag()->m_type = "movie";
+  item.GetVideoInfoTag()->m_iDbId = movie;
+  item.GetVideoInfoTag()->m_iFileId = originalId;
+  item.SetProperty("new_stack_path", true);
+  item.SetProperty("old_stack_path", first);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  EXPECT_FALSE(m_db.SavePlaybackProgress(item, other, bookmark, true));
+  EXPECT_FALSE(m_db.InTransaction());
+  EXPECT_EQ(originalId, m_db.GetFileIdByMovie(movie));
+  EXPECT_EQ(otherId, m_db.GetFileIdByMovie(foreignMovie));
+  EXPECT_EQ(2, m_db.GetPlayCount(first));
+  EXPECT_EQ(7, m_db.GetPlayCount(other));
+}
+
+TEST_F(TestVideoDatabase, StackProgressRejectsMissingExactPredecessor)
+{
+  // Direct Connect() bypasses the database manager readiness barrier.
+  ASSERT_TRUE(m_db.EnsureDownstreamVideoSettingsSchema());
+  const std::string first{"stack:///videos/identity-present1.iso , /videos/identity-present2.iso"};
+  const std::string missing{"stack:///videos/identity-missing1.iso , /videos/identity-missing2.iso"};
+  const std::string target{"stack:///videos/identity-target1.iso , /videos/identity-target2.iso"};
+  const int movie{AddMovie(first)};
+  ASSERT_GT(movie, 0);
+  const int originalId{m_db.GetFileIdByMovie(movie)};
+  MarkPlayed(first, 3);
+  CFileItem item(target, false);
+  item.GetVideoInfoTag()->m_type = "movie";
+  item.GetVideoInfoTag()->m_iDbId = movie;
+  item.GetVideoInfoTag()->m_iFileId = originalId;
+  item.SetProperty("new_stack_path", true);
+  item.SetProperty("old_stack_path", missing);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 20.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  EXPECT_FALSE(m_db.SavePlaybackProgress(item, target, bookmark, true));
+  EXPECT_FALSE(m_db.InTransaction());
+  EXPECT_EQ(originalId, m_db.GetFileIdByMovie(movie));
+  EXPECT_EQ(3, m_db.GetPlayCount(first));
+  EXPECT_LT(m_db.FindFileId(target), 0);
+}
+
+TEST_F(TestVideoDatabase, StackProgressFailureRollsBackIdentityTransfer)
+{
+  // Direct Connect() bypasses the database manager readiness barrier.
+  ASSERT_TRUE(m_db.EnsureDownstreamVideoSettingsSchema());
+  const std::string first{"stack:///videos/identity-rollback1.iso , /videos/identity-rollback2.iso"};
+  const std::string target{"stack:///videos/identity-rollback3.iso , /videos/identity-rollback2.iso"};
+  const int movie{AddMovie(first)};
+  ASSERT_GT(movie, 0);
+  const int originalId{m_db.GetFileIdByMovie(movie)};
+  MarkPlayed(first, 4, 20.0);
+  ASSERT_TRUE(m_db.ExecuteQuery("CREATE TRIGGER reject_stack_resume BEFORE INSERT ON bookmark "
+                                "BEGIN SELECT RAISE(ABORT, 'resume write failure'); END"));
+  CFileItem item(target, false);
+  item.GetVideoInfoTag()->m_type = "movie";
+  item.GetVideoInfoTag()->m_iDbId = movie;
+  item.GetVideoInfoTag()->m_iFileId = originalId;
+  item.SetProperty("new_stack_path", true);
+  item.SetProperty("old_stack_path", first);
+  CBookmark bookmark;
+  bookmark.timeInSeconds = 40.0;
+  bookmark.totalTimeInSeconds = 100.0;
+  EXPECT_FALSE(m_db.SavePlaybackProgress(item, target, bookmark, true));
+  EXPECT_FALSE(m_db.InTransaction());
+  EXPECT_EQ(originalId, m_db.GetFileIdByMovie(movie));
+  EXPECT_EQ(4, m_db.GetPlayCount(first));
+  EXPECT_LT(m_db.FindFileId(target), 0);
+  CBookmark actual;
+  ASSERT_TRUE(m_db.GetResumeBookMark(first, actual));
+  EXPECT_DOUBLE_EQ(20.0, actual.timeInSeconds);
+
+  ASSERT_TRUE(m_db.ExecuteQuery("DROP TRIGGER reject_stack_resume"));
+  const auto retry{m_db.SavePlaybackProgress(item, target, bookmark, true)};
+  ASSERT_TRUE(retry);
+  EXPECT_EQ(originalId, retry->replacedFileId);
+  EXPECT_EQ(retry->fileId, m_db.GetFileIdByMovie(movie));
+  EXPECT_EQ(5, m_db.GetPlayCount(target));
+  ASSERT_TRUE(m_db.GetResumeBookMark(target, actual));
+  EXPECT_DOUBLE_EQ(40.0, actual.timeInSeconds);
 }

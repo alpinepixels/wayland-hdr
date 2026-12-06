@@ -18,6 +18,7 @@
 #include "cores/DataCacheCore.h"
 #include "filesystem/File.h"
 #include "games/tags/GameInfoTag.h"
+#include "guilib/GUIWindowManager.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoHelper.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
@@ -12137,6 +12138,99 @@ bool CGUIInfoManager::EvaluateBool(const std::string& expression,
   if (info)
     return info->Get(contextWindow, item.get());
   return false;
+}
+
+namespace
+{
+bool IsLiteralContainerUpdating(std::string_view expression)
+{
+  if (StringUtils::EqualsNoCase(expression, "Container.IsUpdating"))
+    return true;
+  constexpr std::string_view prefix = "Container(";
+  constexpr std::string_view suffix = ").IsUpdating";
+  if (expression.size() <= prefix.size() + suffix.size() ||
+      !StringUtils::EqualsNoCase(expression.substr(0, prefix.size()), prefix) ||
+      !StringUtils::EqualsNoCase(expression.substr(expression.size() - suffix.size()), suffix))
+    return false;
+  const auto digits = expression.substr(prefix.size(), expression.size() - prefix.size() - suffix.size());
+  // Only ordinary positive numeric control IDs; other syntax uses the parser's
+  // existing semantics through the synchronized path.
+  return digits.size() <= 6 && digits.front() != '0' &&
+         std::ranges::all_of(digits, [](char c) { return c >= '0' && c <= '9'; });
+}
+} // namespace
+
+bool CGUIInfoManager::IsBoundedWindowCondition(std::string_view expression)
+{
+  // Admit only the literal routes audited for immediate execution. Filename
+  // visibility can acquire per-window property locks; compound, dynamic and
+  // other provider expressions retain the original boundary.
+  return StringUtils::EqualsNoCase(expression, "System.HasActiveModalDialog") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(fullscreenvideo)") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(okdialog)") ||
+         IsLiteralContainerUpdating(expression);
+}
+
+bool CGUIInfoManager::IsPublishedWindowCondition(std::string_view expression)
+{
+  return StringUtils::EqualsNoCase(expression, "System.HasActiveModalDialog") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(okdialog)") ||
+         StringUtils::EqualsNoCase(expression, "Window.IsVisible(fullscreenvideo)");
+}
+
+std::optional<bool> CGUIInfoManager::TryObservePublishedWindowCondition(
+    std::string_view expression, const CGUIWindowManager& windows) const
+{
+  const auto route = m_infoProviders.WindowConditionRouteToken();
+  if (!(route & 1) ||
+      KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate())
+    return std::nullopt;
+  std::optional<bool> value;
+  if (StringUtils::EqualsNoCase(expression, "System.HasActiveModalDialog"))
+    value = windows.ObserveActiveModalDialog();
+  else if (StringUtils::EqualsNoCase(expression, "Window.IsVisible(okdialog)"))
+    value = windows.ObserveWindowVisible(WINDOW_DIALOG_OK);
+  else if (StringUtils::EqualsNoCase(expression, "Window.IsVisible(fullscreenvideo)"))
+    value = windows.ObserveWindowVisible(WINDOW_FULLSCREEN_VIDEO);
+  // A different provider prefix may have become authoritative during the read.
+  if (route != m_infoProviders.WindowConditionRouteToken())
+    return std::nullopt;
+  return value;
+}
+
+std::optional<bool> CGUIInfoManager::TryEvaluateWindowCondition(const std::string& expression,
+                                                               int context)
+{
+  if (!IsBoundedWindowCondition(expression) ||
+      KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() ||
+      !m_infoProviders.HasBoundedWindowConditionRoute())
+    return std::nullopt;
+
+  std::unique_lock info(m_critInfo, std::try_to_lock);
+  if (!info.owns_lock())
+    return std::nullopt;
+  std::unique_lock multi(m_critMultiInfo, std::try_to_lock);
+  if (!multi.owns_lock())
+    return std::nullopt;
+
+  // Both locks are recursive. Use the existing expression registration,
+  // provider precedence and refresh epoch, not a second observation cache.
+  if (IsLiteralContainerUpdating(expression))
+  {
+    const auto registered = Register(expression, context);
+    const auto single = std::dynamic_pointer_cast<InfoSingle>(registered);
+    return single ? single->TryGetContainerUpdating(context) : std::nullopt;
+  }
+  return EvaluateBool(expression, context);
+}
+
+std::optional<bool> CGUIInfoManager::TryGetContainerUpdating(int condition, int context)
+{
+  const auto info = condition >= MULTI_INFO_START && condition <= MULTI_INFO_END
+                        ? GetMultiInfo(condition) : CGUIInfo(condition);
+  if (info.GetInfo() != CONTAINER_ISUPDATING || !m_infoProviders.HasBoundedWindowConditionRoute())
+    return std::nullopt;
+  return m_infoProviders.GetGUIControlsInfoProvider().TryGetContainerUpdating(context, info);
 }
 
 bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) const

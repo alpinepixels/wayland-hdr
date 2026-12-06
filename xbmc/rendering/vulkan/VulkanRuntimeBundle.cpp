@@ -2859,6 +2859,7 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
 
   auto input = MakeRuntimeFrameInput();
   input.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  input.allowRejectedPqVideoRetirement = pq;
   // An exact selected-source continuation cannot fall through to current-source GUI
   // refresh or exceptional input admission. The ordinary owner entry is unchanged.
   if (selectedContinuationOnly &&
@@ -3406,6 +3407,10 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
 
   auto input = MakeRuntimeFrameInput();
   input.videoExpected = participantVideoExpected;
+  input.allowRejectedPqVideoRetirement =
+      mode == NativeFrameProgressMode::NORMAL && IsActive() && m_native.pqOutput &&
+      !m_videoGraphDetachPending && !m_unsubmittedPresentationRevoked &&
+      GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL;
   // A correlated candidate's T is immutable. Do not admit a later picture and replace the
   // first composed output while the exact T output is still in flight. Existing accepted GPU
   // work and its leases continue to reconcile normally; only NEW composition admission is

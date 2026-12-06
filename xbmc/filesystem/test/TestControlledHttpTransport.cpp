@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -151,6 +152,23 @@ public:
                      m_requests.begin(), m_requests.end(), [&](const Request& request)
                      { return request.path == path && request.method == "GET"; })) >= count;
         });
+  }
+
+  // Count peer-observed EOF while the server deliberately withholds the body.
+  // A server Stop() or a completed response must not satisfy this predicate.
+  [[nodiscard]] bool WaitForStalledPeerClose(std::size_t count,
+                                             std::chrono::milliseconds timeout = 5s)
+  {
+    std::unique_lock lock(m_mutex);
+    return m_condition.wait_for(lock, timeout, [&] { return m_stalledPeerCloses >= count; });
+  }
+
+  [[nodiscard]] bool SawRange(std::string_view path, int64_t offset) const
+  {
+    std::lock_guard lock(m_mutex);
+    const std::string range = "bytes=" + std::to_string(offset) + "-";
+    return std::any_of(m_requests.begin(), m_requests.end(), [&](const Request& request)
+                       { return request.path == path && request.range == range; });
   }
 
   void ReleaseDisconnect()
@@ -326,8 +344,15 @@ private:
         {
           char probe;
           const ssize_t result = recv(fd, &probe, sizeof(probe), MSG_PEEK | MSG_DONTWAIT);
-          if (result == 0)
+          if (result == 0 || (result < 0 && errno == ECONNRESET))
+          {
+            lock.lock();
+            if (!m_stopping && !m_releaseStall)
+              ++m_stalledPeerCloses;
+            lock.unlock();
+            m_condition.notify_all();
             return false;
+          }
         }
         lock.lock();
       }
@@ -416,11 +441,155 @@ private:
   mutable std::mutex m_mutex;
   std::condition_variable m_condition;
   bool m_stallReady{false};
+  std::size_t m_stalledPeerCloses{0};
   bool m_releaseStall{false};
   bool m_releaseDisconnect{false};
   std::vector<Request> m_requests;
   std::vector<char> m_content;
 };
+
+TEST(TestControlledHttpTransport, CancelledBufferedReadRetiresSocketBeforeClose)
+{
+  CControlledHttpServer server;
+  ASSERT_TRUE(server.Start());
+  CCurlFile curl;
+  ASSERT_TRUE(curl.Open(CURL{server.Url("/stall")}));
+  ASSERT_TRUE(server.WaitForStalledRequest());
+
+  // Connect has buffered a byte, but nobody is servicing the transfer now.
+  // RequestCancel must not mutate Curl on the caller thread. The next owner
+  // read must retire the live socket even though it can return immediately.
+  XFILE::CSourceGeneration generations;
+  XFILE::SourceOperationSequence operations;
+  const auto generation = generations.Advance();
+  curl.RequestCancel();
+  for (int attempt = 0; attempt < 2; ++attempt)
+  {
+    const auto operation = operations.Next(generation, XFILE::SourceOperationKind::READ);
+    XFILE::FileOperationResult result;
+    char byte = 0;
+    EXPECT_EQ(0, curl.Read(&byte, 1, operation, result));
+    EXPECT_TRUE(result.operation.Matches(operation));
+    EXPECT_EQ(XFILE::FileOperationStatusCode::CANCELLED, result.status.code);
+  }
+  EXPECT_TRUE(server.WaitForStalledPeerClose(1, 2s));
+  curl.Close();
+}
+
+TEST(TestControlledHttpTransport, CancelledLineReadRetiresSocketBeforeClose)
+{
+  CControlledHttpServer server;
+  ASSERT_TRUE(server.Start());
+  CCurlFile curl;
+  ASSERT_TRUE(curl.Open(CURL{server.Url("/stall")}));
+  ASSERT_TRUE(server.WaitForStalledRequest());
+  curl.RequestCancel();
+  std::array<char, 32> line{};
+  EXPECT_EQ(CCurlFile::ReadLineResult::FAILURE, curl.ReadLine(line.data(), line.size()).code);
+  EXPECT_TRUE(server.WaitForStalledPeerClose(1, 2s));
+  curl.Close();
+}
+
+TEST(TestControlledHttpTransport, CancelledIdleSeekRetiresBeforeReplacementAdmission)
+{
+  CControlledHttpServer server;
+  ASSERT_TRUE(server.Start());
+  CCurlFile curl;
+  ASSERT_TRUE(curl.Open(CURL{server.Url("/stall")}));
+  ASSERT_TRUE(server.WaitForStalledRequest());
+  XFILE::CSourceGeneration generations;
+  XFILE::SourceOperationSequence operations;
+
+  // Every replacement remains stalled after one byte. Repeated supersession
+  // exercises sticky revocation across reset, not only a single lucky seek.
+  for (int cycle = 0; cycle < 3; ++cycle)
+  {
+    curl.RequestCancel();
+    curl.Reset();
+    const int64_t target = (cycle + 1) * 1024 * 1024 + 137;
+    const auto operation = operations.Next(generations.Advance(), XFILE::SourceOperationKind::SEEK);
+    XFILE::FileOperationResult result;
+    auto seek = std::async(std::launch::async,
+                          [&] { return curl.Seek(target, SEEK_SET, operation, result); });
+    const bool retired = server.WaitForStalledPeerClose(cycle + 1, 5s);
+    const bool ready = retired && seek.wait_for(5s) == std::future_status::ready;
+    if (!ready)
+    {
+      // Watchdog failure must not leave a future joining a stalled connection.
+      curl.RequestCancel();
+      server.Stop();
+    }
+    const int64_t position = seek.get();
+    ASSERT_TRUE(retired) << "obsolete socket remained live after source authority reset";
+    ASSERT_TRUE(ready) << "replacement could not progress after retirement";
+    ASSERT_EQ(target, position);
+    EXPECT_TRUE(result.operation.Matches(operation));
+    EXPECT_EQ(XFILE::FileOperationStatusCode::SUCCESS, result.status.code);
+    EXPECT_TRUE(server.SawRange("/stall", target));
+    char byte = 0;
+    ASSERT_EQ(1, curl.Read(&byte, 1));
+    EXPECT_EQ(server.Content()[target], byte);
+  }
+  curl.Close();
+  EXPECT_TRUE(server.WaitForStalledPeerClose(4, 2s));
+}
+
+TEST(TestControlledHttpTransport, BlockedReadCancellationRetiresBeforeClose)
+{
+  CControlledHttpServer server;
+  ASSERT_TRUE(server.Start());
+  CCurlFile curl;
+  ASSERT_TRUE(curl.Open(CURL{server.Url("/stall")}));
+  ASSERT_TRUE(server.WaitForStalledRequest());
+  char initial = 0;
+  ASSERT_EQ(1, curl.Read(&initial, 1));
+
+  std::promise<void> started;
+  auto entered = started.get_future();
+  auto read = std::async(std::launch::async,
+                         [&]
+                         {
+                           char byte = 0;
+                           started.set_value();
+                           return curl.Read(&byte, 1);
+                         });
+  entered.wait();
+  curl.RequestCancel();
+  const bool ready = read.wait_for(2s) == std::future_status::ready;
+  if (!ready)
+    server.Stop();
+  const auto bytes = read.get();
+  ASSERT_TRUE(ready);
+  EXPECT_LE(bytes, 0);
+  EXPECT_TRUE(server.WaitForStalledPeerClose(1, 2s));
+  curl.Close();
+}
+
+TEST(TestControlledHttpTransport, ReadyByteReturnsWhilePeerWithholdsBody)
+{
+  CControlledHttpServer server;
+  ASSERT_TRUE(server.Start());
+  CCurlFile curl;
+  // The only response byte needed for Connect is supplied before the peer
+  // enters its stall. There is no further socket readiness to wait for.
+  auto open = std::async(std::launch::async, [&] { return curl.Open(CURL{server.Url("/stall")}); });
+  const bool supplied = server.WaitForStalledRequest();
+  const bool ready = supplied && open.wait_for(750ms) == std::future_status::ready;
+  if (!ready)
+  {
+    curl.RequestCancel();
+    server.Stop();
+  }
+  const bool opened = open.get();
+  ASSERT_TRUE(supplied);
+  ASSERT_TRUE(ready) << "waited for additional socket progress after the required byte was sent";
+  ASSERT_TRUE(opened);
+  char byte = 0;
+  ASSERT_EQ(1, curl.Read(&byte, 1));
+  EXPECT_EQ(server.Content()[0], byte);
+  EXPECT_EQ(1U, server.GetGetCount("/stall"));
+  curl.Close();
+}
 
 TEST(TestControlledHttpTransport, NormalReadAndSeekThroughFileCache)
 {

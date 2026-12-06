@@ -267,11 +267,7 @@ bool CAddonsGUIInfo::GetBool(bool& value,
     }
     case SYSTEM_ADDON_IS_ENABLED:
     {
-      value = false;
-      ADDON::AddonPtr addon;
-      if (CServiceBroker::GetAddonMgr().GetAddon(info.GetData3(), addon,
-                                                 ADDON::OnlyEnabled::CHOICE_YES))
-        value = !CServiceBroker::GetAddonMgr().IsAddonDisabled(info.GetData3());
+      value = CServiceBroker::GetAddonMgr().IsAddonEnabled(info.GetData3());
       return true;
     }
     case LISTITEM_ISAUTOUPDATEABLE:

@@ -1,5 +1,6 @@
 #include "utils/FlightRecorder.h"
 #include "utils/RenderEligibilityDiagnostics.h"
+#include "interfaces/python/PythonFlightRecorder.h"
 
 #include <array>
 #include <chrono>
@@ -277,6 +278,55 @@ TEST(TestFlightRecorder, GuiCausalityProfileKeepsOnlyAssignedInstrumentation)
   EXPECT_FALSE(FlightRecorderProfileAllows(profile, FlightComponent::GUI_APPLICATION,
                                            FlightEvent::SPAN_BEGIN,
                                            static_cast<uint16_t>(FlightGuiPathReason::GUI_WINDOW_PROCESS)));
+}
+
+TEST(TestFlightRecorder, ApplicationLatencyProfileIsSelectiveAndCompatible)
+{
+  using namespace KODI::UTILS;
+  bool valid{};
+  const auto profile = ParseFlightRecorderProfile("application_latency", valid);
+  ASSERT_TRUE(valid);
+  EXPECT_EQ(FlightRecorderProfile::APPLICATION_LATENCY, profile);
+  EXPECT_STREQ("APPLICATION_LATENCY", FlightRecorderProfileName(profile));
+
+  const auto admits = [profile](FlightComponent component, FlightEvent event, uint16_t reason) {
+    return FlightRecorderProfileAllows(profile, component, event, reason);
+  };
+  EXPECT_TRUE(admits(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN,
+                     static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_LOOP)));
+  EXPECT_TRUE(admits(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_END,
+                     static_cast<uint16_t>(FlightGuiPathReason::APPLICATION_FRAME_MOVE)));
+  for (const auto reason : {82, 83, 97, 106, 107, 108, 109, 110, 111, 112})
+  {
+    const auto event = reason == 82 ? FlightEvent::SPAN_BEGIN
+                       : reason == 83 || reason == 97 ? FlightEvent::ADMIT
+                                                      : FlightEvent::STATE;
+    EXPECT_TRUE(admits(FlightComponent::GUI_APPLICATION, event, reason));
+  }
+  for (const auto event : {FlightEvent::ADMIT, FlightEvent::SPAN_BEGIN, FlightEvent::SPAN_END,
+                           FlightEvent::COMPLETE})
+    EXPECT_TRUE(admits(FlightComponent::GUI_APPLICATION, event, 113));
+  EXPECT_FALSE(admits(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 113));
+  EXPECT_TRUE(admits(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 114));
+  EXPECT_FALSE(admits(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 114));
+  EXPECT_FALSE(admits(FlightComponent::GUI_APPLICATION, FlightEvent::STATE, 105));
+  EXPECT_FALSE(admits(FlightComponent::GUI_APPLICATION, FlightEvent::SPAN_BEGIN, 83));
+  EXPECT_FALSE(admits(FlightComponent::COMPOSITION, FlightEvent::ADMIT, 1));
+  EXPECT_FALSE(admits(FlightComponent::WAYLAND_PRESENT, FlightEvent::COMPLETE, 0));
+  EXPECT_FALSE(admits(FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE, 1));
+  for (const auto reason : {KODI::PYTHON::FLIGHT::Event::GilSlow,
+                            KODI::PYTHON::FLIGHT::Event::ApiBatch,
+                            KODI::PYTHON::FLIGHT::Event::ApiGilBatch})
+    EXPECT_TRUE(admits(FlightComponent::PYTHON_LIFECYCLE, FlightEvent::STATE,
+                       static_cast<uint16_t>(reason)));
+
+  // Existing profiles retain their established semantics.
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
+                                          FlightComponent::COMPOSITION,
+                                          FlightEvent::ADMIT, 1));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::GUI_CAUSALITY,
+                                          FlightComponent::WAYLAND_PRESENT,
+                                          FlightEvent::COMPLETE, 0));
 }
 
 TEST(TestFlightRecorder, RetentionProbePreservesShortCircuitPredicateState)

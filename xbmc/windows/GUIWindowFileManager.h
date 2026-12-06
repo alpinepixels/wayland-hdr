@@ -13,7 +13,9 @@
 #include "guilib/GUIWindow.h"
 #include "jobs/JobQueue.h"
 
-#include <atomic>
+#include <array>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,6 +43,12 @@ public:
   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
 protected:
   void OnInitWindow() override;
+  void OnDeinitWindow(int nextWindowID) override;
+  void OnWindowCloseRequested(int nextWindowID) override
+  {
+    ++m_directoryRequestGeneration[0];
+    ++m_directoryRequestGeneration[1];
+  }
   void SetInitialPath(const std::string &path);
   void GoParentFolder(int iList);
   void UpdateControl(int iList, int item);
@@ -51,7 +59,7 @@ protected:
   void OnClick(int iList, int iItem);
   void OnMark(int iList, int iItem);
   void OnSort(int iList);
-  void UpdateButtons();
+  virtual void UpdateButtons();
   void OnCopy(int iList);
   void OnMove(int iList);
   void OnDelete(int iList);
@@ -63,7 +71,8 @@ protected:
   int GetSelectedItem(int iList);
   bool HaveDiscOrConnection(std::string& strPath, SourceType iDriveType);
   void GetDirectoryHistoryString(const CFileItem* pItem, std::string& strHistoryString);
-  bool GetDirectory(int iList, const std::string &strDirectory, CFileItemList &items);
+  virtual std::unique_ptr<CFileItemList> GetDirectory(const std::string& strDirectory,
+                                                       bool& cancelled);
   int NumSelected(int iList);
   int GetFocusedList() const;
   // functions to check for actions that we can perform
@@ -89,19 +98,5 @@ protected:
 
   int m_errorHeading, m_errorLine;
 private:
-  std::atomic_bool m_updating = {false};
-  class CUpdateGuard
-  {
-  public:
-    CUpdateGuard(std::atomic_bool &update) : m_update(update)
-    {
-      m_update = true;
-    }
-    ~CUpdateGuard()
-    {
-      m_update = false;
-    }
-  private:
-    std::atomic_bool &m_update;
-  };
+  std::array<uint64_t, 2> m_directoryRequestGeneration{};
 };

@@ -202,7 +202,7 @@ public:
     scrollbar->SetValue(static_cast<int>(List().ScrollOffset()));
     ASSERT_TRUE(scrollbar->OnAction(CAction(action)));
   }
-  void MarkClosing() { m_closing = true; }
+  void MarkClosing() { SetWindowClosing(true); }
   void MarkClosed() { m_active = false; }
   int cheatCount{331};
   bool getMore{false};

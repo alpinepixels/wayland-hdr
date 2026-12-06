@@ -321,11 +321,14 @@ static int CloseDialog(const std::vector<std::string>& params)
     bForce = true;
   if (StringUtils::EqualsNoCase(params[0], "all"))
   {
+    CLog::Log(LOGDEBUG, "OWNERSHIP builtin_close all=true target=0 force={}", bForce);
     CServiceBroker::GetGUI()->GetWindowManager().CloseDialogs(bForce);
   }
   else
   {
     int id = CWindowTranslator::TranslateWindow(params[0]);
+    if (id == WINDOW_DIALOG_BUSY || id == WINDOW_DIALOG_BUSY_NOCANCEL)
+      CLog::Log(LOGDEBUG, "OWNERSHIP builtin_close all=false target={} force={}", id, bForce);
     CGUIWindow *window = CServiceBroker::GetGUI()->GetWindowManager().GetWindow(id);
     if (window && window->IsDialog())
       static_cast<CGUIDialog*>(window)->Close(bForce);

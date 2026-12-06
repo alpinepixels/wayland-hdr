@@ -76,6 +76,7 @@ public:
   std::shared_ptr<CGUIListItem> GetListItem(int offset, unsigned int flag = 0) const override;
 
   bool GetCondition(int condition, int data) const override;
+  std::optional<bool> TryIsUpdating() const;
   std::string GetLabel(int info) const override;
 
   /*! \brief Set the list provider for this container (for python).
@@ -217,6 +218,7 @@ protected:
 
   CScroller m_scroller;
 
+  friend class CContainerUpdatingTestAccess;
   std::unique_ptr<IListProvider> m_listProvider;
 
   bool m_wasReset;  // true if we've received a Reset message until we've rendered once.  Allows

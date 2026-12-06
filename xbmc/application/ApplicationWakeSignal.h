@@ -494,7 +494,7 @@ private:
   template<typename Dispatch>
   void TraceDispatch(Generation before, Generation through, ReasonMask reasons, Dispatch& dispatch) const
   {
-    if (!KODI::UTILS::CAUSAL::Enabled())
+    if (!KODI::UTILS::CAUSAL::ApplicationLatencyEnabled())
     {
       dispatch();
       return;

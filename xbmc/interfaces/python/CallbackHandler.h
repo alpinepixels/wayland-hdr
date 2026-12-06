@@ -40,6 +40,7 @@ namespace XBMCAddon
 
       bool IsCallbackAdmissionOpen() const override;
       bool BelongsToCallbackOwner(const void* owner) const override;
+      bool BelongsToCallbackThread(const void* owner, const void* thread) const override;
       AddonClass::Ref<AddonClass> AcquireCallbackTarget(AddonClass* obj) override;
       bool shouldRemoveCallback(AddonClass* obj, void* threadState) override;
     };

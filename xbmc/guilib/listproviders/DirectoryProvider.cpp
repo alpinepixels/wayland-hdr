@@ -48,6 +48,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <typeinfo>
 #include <utility>
 
 using namespace XFILE;
@@ -733,16 +734,41 @@ bool CDirectoryProvider::OnContextMenu(const std::shared_ptr<CGUIListItem>& item
   return CONTEXTMENU::ShowFor(fileItem, CContextMenuManager::MAIN);
 }
 
+bool CDirectoryProvider::HasPendingUpdateLocked() const
+{
+  return m_jobID || m_jobPending || m_updateState == UpdateState::DONE ||
+         m_updateState == UpdateState::INVALIDATED;
+}
+
 bool CDirectoryProvider::IsUpdating() const
 {
   {
     std::unique_lock lock(m_section);
-    if (m_jobID || m_jobPending || m_updateState == UpdateState::DONE ||
-        m_updateState == UpdateState::INVALIDATED)
+    if (HasPendingUpdateLocked())
       return true;
   }
 
   std::unique_lock subscriptionLock(m_subscriptionSection);
+  return m_subscriber && !m_subscriber->IsReadyToUse();
+}
+
+std::optional<bool> CDirectoryProvider::TryIsUpdating() const
+{
+  if (typeid(*this) != typeid(CDirectoryProvider))
+    return std::nullopt;
+  {
+    std::unique_lock lock(m_section, std::try_to_lock);
+    if (!lock.owns_lock())
+      return std::nullopt;
+    if (HasPendingUpdateLocked())
+      return true;
+  }
+
+  // Match the original lock scopes, including the early pending-job answer.
+  // Subscriber readiness is either constant or an atomic PVR-started read.
+  std::unique_lock subscriptionLock(m_subscriptionSection, std::try_to_lock);
+  if (!subscriptionLock.owns_lock())
+    return std::nullopt;
   return m_subscriber && !m_subscriber->IsReadyToUse();
 }
 

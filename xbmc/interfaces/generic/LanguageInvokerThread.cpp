@@ -12,6 +12,41 @@
 
 #include <utility>
 
+namespace
+{
+thread_local bool s_backgroundRefresh{false};
+thread_local int s_executionId{-1};
+
+class ScopedExecutionPresentation
+{
+public:
+  ScopedExecutionPresentation(bool backgroundRefresh, int executionId)
+    : m_previous(std::exchange(s_backgroundRefresh, backgroundRefresh)),
+      m_previousId(std::exchange(s_executionId, executionId))
+  {
+  }
+  ~ScopedExecutionPresentation()
+  {
+    s_backgroundRefresh = m_previous;
+    s_executionId = m_previousId;
+  }
+
+private:
+  const bool m_previous;
+  const int m_previousId;
+};
+} // namespace
+
+bool CLanguageInvokerThread::CurrentExecutionIsBackgroundRefresh()
+{
+  return s_backgroundRefresh;
+}
+
+int CLanguageInvokerThread::CurrentExecutionIdForDiagnostics()
+{
+  return s_executionId;
+}
+
 CLanguageInvokerThread::CLanguageInvokerThread(std::shared_ptr<ILanguageInvoker> invoker,
                                                CScriptInvocationManager* invocationManager,
                                                bool reuseable)
@@ -37,29 +72,45 @@ InvokerState CLanguageInvokerThread::GetState() const
 
 void CLanguageInvokerThread::Release()
 {
-  m_bStop = true;
+  {
+    std::unique_lock lock(m_mutex);
+    m_bStop = true;
+  }
   m_condition.notify_one();
 }
 
-bool CLanguageInvokerThread::execute(const std::string &script, const std::vector<std::string> &arguments)
+void CLanguageInvokerThread::StartExecution(int executionId,
+                                           const std::string& script,
+                                           const std::vector<std::string>& arguments,
+                                           bool backgroundRefresh)
 {
-  if (m_invoker == NULL || script.empty())
+  {
+    std::unique_lock lock(m_mutex);
+    m_executionId = executionId;
+    m_backgroundRefresh = backgroundRefresh;
+  }
+  Execute(script, arguments);
+}
+
+bool CLanguageInvokerThread::execute(const std::string& script,
+                                     const std::vector<std::string>& arguments)
+{
+  if (!m_invoker || script.empty())
     return false;
 
-  m_script = script;
-  m_args = arguments;
-
-  if (CThread::IsRunning())
+  bool running;
   {
-    std::unique_lock<std::mutex> lck(m_mutex);
+    std::unique_lock lock(m_mutex);
+    running = CThread::IsRunning();
+    if (!running)
+      m_script = script;
+    m_args = arguments;
     m_restart = true;
-    m_condition.notify_one();
   }
+  if (running)
+    m_condition.notify_one();
   else
     Create();
-
-  //Todo wait until running
-
   return true;
 }
 
@@ -106,18 +157,31 @@ void CLanguageInvokerThread::Process()
   if (m_invoker == NULL)
     return;
 
-  std::unique_lock<std::mutex> lckdl(m_mutex);
-  do
+  std::unique_lock lock(m_mutex);
+  while (m_restart)
   {
     m_restart = false;
-    m_invoker->Execute(m_script, m_args);
+    const int executionId = m_executionId;
+    const bool backgroundRefresh = m_backgroundRefresh;
+    auto args = std::move(m_args);
+    lock.unlock();
+    {
+      ScopedExecutionPresentation presentation(backgroundRefresh, executionId);
+      m_invoker->Execute(m_script, args);
+    }
+    lock.lock();
 
-    if (!m_invoker->IsReusable())
-      m_reusable = false;
+    if (!m_reusable || m_bStop || !m_invoker->IsReusable())
+      break;
 
-    m_condition.wait(lckdl, [this] { return m_bStop || m_restart || !m_reusable; });
-
-  } while (m_reusable && !m_bStop);
+    // The interpreter is still live, but this execution has completed.
+    // Do not retain the queue mutex across manager notification.
+    lock.unlock();
+    m_invocationManager->OnExecutionDone(executionId, false);
+    lock.lock();
+    m_condition.wait(lock, [this] { return m_bStop || m_restart; });
+    // A release retires reuse, not an already admitted execution.
+  }
 }
 
 void CLanguageInvokerThread::OnExit()
@@ -126,7 +190,7 @@ void CLanguageInvokerThread::OnExit()
     return;
 
   m_invoker->onExecutionDone();
-  m_invocationManager->OnExecutionDone(GetId());
+  m_invocationManager->OnExecutionDone(m_executionId);
 }
 
 void CLanguageInvokerThread::OnException()
@@ -135,5 +199,5 @@ void CLanguageInvokerThread::OnException()
     return;
 
   m_invoker->onExecutionFailed();
-  m_invocationManager->OnExecutionDone(GetId());
+  m_invocationManager->OnExecutionDone(m_executionId);
 }

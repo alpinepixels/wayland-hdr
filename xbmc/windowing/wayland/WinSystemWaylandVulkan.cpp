@@ -1396,6 +1396,9 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       feedback.feedbackId, feedback.authorityIdentity,
       feedback.result == NativePresentationFeedback::Result::PRESENTED ? "PRESENTED"
                                                                        : "DISCARDED");
+  m_diagnosticLastFeedback.store(feedback.feedbackId, std::memory_order_relaxed);
+  if (feedback.result == NativePresentationFeedback::Result::PRESENTED)
+    m_diagnosticLastPresentedFeedback.store(feedback.feedbackId, std::memory_order_relaxed);
   // The durable inbox is the obligation. Its notification is independent of the
   // previous render classification, including when frame callback permission is absent.
   // Only the owner may reconcile the exact queued feedback; a wake is never a permit.
@@ -1458,6 +1461,7 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
   }
   if (feedbacks.empty())
     return false;
+  m_diagnosticLastDequeuedFeedback.store(feedbacks.back().feedbackId, std::memory_order_relaxed);
   size_t index{};
   const auto permitOutcome = [](NativePresentationFeedback::Result result)
   {
@@ -4070,12 +4074,64 @@ bool CWinSystemWaylandVulkan::ObserveOwnerSettledGui()
          IsOrdinaryGuiPresentationSettled(*runtime);
 }
 
+void CWinSystemWaylandVulkan::TraceGuiOwnershipSnapshot(const char* path, const char* admission)
+{
+  // Diagnostic-only observations on the existing owner. No new timer, admission,
+  // poll, native query or recovery action. Rate-limit across all owner paths.
+  static thread_local std::chrono::steady_clock::time_point lastOwnershipSnapshot;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - lastOwnershipSnapshot < std::chrono::seconds(1))
+    return;
+  lastOwnershipSnapshot = now;
+  if (!CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
+    return;
+  auto* const observed = RuntimeBundle();
+  const auto* const coordinator = observed ? observed->FrameCoordinator() : nullptr;
+  const auto content = observed && observed->GuiGraph()
+                           ? observed->GuiGraph()->Frame().ObserveCurrentContent()
+                           : std::nullopt;
+  const auto ownership = observed ? observed->ObserveOutstandingOwnership()
+                                  : VulkanRuntimeOutstandingOwnership{};
+  uint64_t outputContent = 0;
+  if (observed && observed->PqOutputContract() && observed->PqPresentationGraph())
+  {
+    const auto* output = observed->PqPresentationGraph()->ReadyOutput();
+    if (output && output->guiContentIdentity)
+      outputContent = output->guiContentIdentity->contentGeneration;
+  }
+  else if (observed && observed->OutputGraph())
+  {
+    const auto& output = observed->OutputGraph()->Publication().Current();
+    if (output && output->guiContentIdentity)
+      outputContent = output->guiContentIdentity->contentGeneration;
+  }
+  CLog::Log(LOGDEBUG,
+            "OWNERSHIP gui_present iteration={} path={} admission={} owner={} runtime={} content={} output_content={} "
+            "claim={} claim_content={} claim_feedback={} settled={} coordinator={} gui={} composition={} output={} presentation={} "
+            "video={} callback={} feedback={} last_feedback={} last_presented={} last_dequeued={}",
+            KODI::UTILS::CurrentFlightApplicationIteration(), path, admission,
+            observed ? observed->OwnerInstanceIdentity().value : 0,
+            observed ? observed->Generation() : 0, content ? content->contentGeneration : 0,
+            outputContent, coordinator ? static_cast<int>(coordinator->GuiPresentationDemand().CurrentState()) : -1,
+            coordinator ? coordinator->GuiPresentationDemand().ClaimedContentGenerationForDiagnostics() : 0,
+            coordinator ? coordinator->GuiPresentationDemand().FeedbackIdentityForDiagnostics() : 0,
+            observed && observed->IsCurrentOrdinaryGuiDemandSettled(),
+            coordinator ? static_cast<int>(coordinator->State()) : -1,
+            ownership.gui, ownership.composition, ownership.output, ownership.presentation,
+            ownership.video, PendingFrameCallbackDiagnosticIdentity(),
+            OutstandingNativePresentationFeedbackCount(),
+            m_diagnosticLastFeedback.load(std::memory_order_relaxed),
+            m_diagnosticLastPresentedFeedback.load(std::memory_order_relaxed),
+            m_diagnosticLastDequeuedFeedback.load(std::memory_order_relaxed));
+}
+
 OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation()
 {
   // This is ordinary GUI-only presentation, not a new GUI producer or first
   // presentation lane. Keep activation, replacement and accepted WSI retries
   // with their existing authorities until those obligations are independent.
-  const auto readyRuntime = [this]() -> VulkanRuntimeBundle*
+  const char* admission = "scope";
+  const auto readyRuntime = [this, &admission]() -> VulkanRuntimeBundle*
   {
     if (IsFrameOpen() || !CanUseSteadyStateGuiRuntime() || m_renderManager ||
         GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
@@ -4086,6 +4142,7 @@ OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation
         m_runtimeController->HasPendingPqVideoGuiGeometrySupersession())
       return nullptr;
 
+    admission = "runtime_target";
     auto* const runtime = RuntimeBundle();
     const auto surface = GetPresentationSurfaceIdentity();
     if (!runtime || !surface || HasOpenVulkanSdrReservation(*surface) ||
@@ -4096,6 +4153,7 @@ OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation
             VulkanCompositionMode::GUI_ONLY ||
         runtime->FrameCoordinator()->HasPendingVideoGraphAttachment())
       return nullptr;
+    admission = "content";
     const auto content = runtime->GuiGraph()->Frame().ObserveCurrentContent();
     if (!content || !runtime->GuiGraph()->Frame().MaterializationComplete())
       return nullptr;
@@ -4112,6 +4170,7 @@ OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation
     };
     if (runtime->PqOutputContract())
     {
+      admission = "pq_output";
       auto* const graph = runtime->PqPresentationGraph();
       const auto* const output = graph ? graph->ReadyOutput() : nullptr;
       if (!graph || graph->IsPending() || graph->HasPendingAcquire() || graph->ActivePermit() ||
@@ -4121,19 +4180,23 @@ OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation
     }
     else
     {
+      admission = "sdr_scope_or_settled";
       if (runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
           runtime->IsCurrentOrdinaryGuiDemandSettled() || !runtime->OutputGraph() ||
           !runtime->PresentationGraph() || runtime->PresentationGraph()->Coordinator().IsPending())
         return nullptr;
+      admission = "sdr_output";
       const auto& output = runtime->OutputGraph()->Publication().Current();
       if (!exactGuiOutput(output ? &*output : nullptr) ||
           output->realizationGeneration != runtime->RealizationGeneration())
         return nullptr;
     }
+    admission = "ready";
     return runtime;
   };
 
   auto* const runtime = readyRuntime();
+  TraceGuiOwnershipSnapshot("optimized", admission);
   if (!runtime)
     return OwnerGuiPresentationResult::NOT_APPLICABLE;
 
@@ -10165,6 +10228,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       runtime->FrameCoordinator() &&
       runtime->FrameCoordinator()->GuiPresentationDemand().CurrentState() ==
           VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK;
+  if (!videoLayer)
+    TraceGuiOwnershipSnapshot("compatibility", settledOrdinaryGui ? "settled" : "observed");
 
   // CRenderSystemVulkan::PresentRender only forwards the legacy callback now;
   // NORMAL native progression is owned by this Wayland pacing boundary.

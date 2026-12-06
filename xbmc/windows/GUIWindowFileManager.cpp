@@ -9,6 +9,7 @@
 #include "GUIWindowFileManager.h"
 
 #include "Autorun.h"
+#include "FileItemList.h"
 #include "GUIPassword.h"
 #include "GUIUserMessages.h"
 #include "PlayListPlayer.h"
@@ -430,12 +431,14 @@ void CGUIWindowFileManager::UpdateItemCounts()
 
 bool CGUIWindowFileManager::Update(int iList, const std::string &strDirectory)
 {
-  if (m_updating)
+  CGUIWindow::ScopedDispatch dispatch(*this);
+  const uint64_t requestGeneration = ++m_directoryRequestGeneration[iList];
+  auto registeredWindow = CServiceBroker::GetGUI()->GetWindowManager().GetWindowShared(GetID());
+  const auto isCurrent = [&]
   {
-    CLog::Log(LOGWARNING, "CGUIWindowFileManager::Update - updating in progress");
-    return true;
-  }
-  CUpdateGuard ug(m_updating);
+    return requestGeneration == m_directoryRequestGeneration[iList] &&
+           CServiceBroker::GetGUI()->GetWindowManager().IsWindowRegistered(registeredWindow);
+  };
 
   // get selected item
   int iItem = GetSelectedItem(iList);
@@ -452,25 +455,51 @@ bool CGUIWindowFileManager::Update(int iList, const std::string &strDirectory)
   }
 
   std::string strOldDirectory=m_Directory[iList]->GetPath();
-  m_Directory[iList]->SetPath(strDirectory);
 
-  CFileItemList items;
-  if (!GetDirectory(iList, m_Directory[iList]->GetPath(), items))
+  bool cancelled = false;
+  auto items = GetDirectory(strDirectory, cancelled);
+  if (!items)
   {
-    if (strDirectory != strOldDirectory && GetDirectory(iList, strOldDirectory, items))
-      m_Directory[iList]->SetPath(strOldDirectory); // Fallback to old (previous) path)
+    if (!isCurrent())
+      return false;
+    if (cancelled)
+      return false;
+
+    bool fallbackCancelled = false;
+    auto fallback = strDirectory != strOldDirectory
+                        ? GetDirectory(strOldDirectory, fallbackCancelled)
+                        : nullptr;
+    if (!isCurrent())
+      return false;
+    if (fallbackCancelled)
+      return false;
+
+    if (fallback)
+    {
+      m_Directory[iList]->SetPath(strOldDirectory);
+    }
     else
       Update(iList, ""); // Fallback to root
 
     return false;
   }
 
+  if (!isCurrent())
+    return false;
+
+  // Reset notifications may reenter navigation. Do not clear a newer result
+  // if that happened while the reset was being delivered.
+  CGUIMessage reset(GUI_MSG_LABEL_RESET, GetID(), iList + CONTROL_LEFT_LIST);
+  CServiceBroker::GetGUI()->GetWindowManager().SendMessage(reset);
+  if (!isCurrent())
+    return false;
+  m_vecItems[iList]->Clear();
+  m_Directory[iList]->SetPath(strDirectory);
+
   m_history[iList].SetSelectedItem(strSelectedItem, strOldDirectory);
 
-  ClearFileItems(iList);
-
-  m_vecItems[iList]->Append(items);
-  m_vecItems[iList]->SetPath(items.GetPath());
+  m_vecItems[iList]->Append(*items);
+  m_vecItems[iList]->SetPath(items->GetPath());
 
   std::string strParentPath;
   URIUtils::GetParentPath(strDirectory, strParentPath);
@@ -487,7 +516,7 @@ bool CGUIWindowFileManager::Update(int iList, const std::string &strDirectory)
     pItem->SetSpecialSort(SortSpecial::BOTTOM);
     m_vecItems[iList]->Add(pItem);
   }
-  else if (items.IsEmpty() || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_FILELISTS_SHOWPARENTDIRITEMS))
+  else if (items->IsEmpty() || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_FILELISTS_SHOWPARENTDIRITEMS))
   {
     CFileItemPtr pItem(new CFileItem(".."));
     pItem->SetPath(m_rootDir.IsSource(strDirectory) ? "" : strParentPath);
@@ -536,6 +565,8 @@ bool CGUIWindowFileManager::Update(int iList, const std::string &strDirectory)
 
   OnSort(iList);
   UpdateButtons();
+  if (!isCurrent())
+    return false;
 
   int item = 0;
   strSelectedItem = m_history[iList].GetSelectedItem(m_Directory[iList]->GetPath());
@@ -915,16 +946,19 @@ void CGUIWindowFileManager::GetDirectoryHistoryString(const CFileItem* pItem, st
   }
 }
 
-bool CGUIWindowFileManager::GetDirectory(int iList, const std::string &strDirectory, CFileItemList &items)
+std::unique_ptr<CFileItemList> CGUIWindowFileManager::GetDirectory(const std::string& strDirectory,
+                                                                   bool& cancelled)
 {
-  CURL pathToUrl(strDirectory);
-
-  XFILE::CGetDirectoryItems getItems(m_rootDir, pathToUrl, items, false, false);
-  if (!CGUIDialogBusy::Wait(&getItems, 100, true))
+  cancelled = false;
+  const CURL pathToUrl(strDirectory);
+  XFILE::CGetDirectoryItems getItems(m_rootDir, pathToUrl, false, false);
+  if (!CGUIDialogBusy::Wait(&getItems, 100, true,
+                            CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS))
   {
-    return false;
+    cancelled = getItems.WasCancelled();
+    return {};
   }
-  return getItems.GetResult();
+  return getItems.TakeResult();
 }
 
 bool CGUIWindowFileManager::CanRename(int iList)
@@ -1253,6 +1287,13 @@ void CGUIWindowFileManager::OnInitWindow()
     ShowShareErrorMessage(m_Directory[1]); //show the error message after window is loaded!
     Update(1, ""); // reset view to root
   }
+}
+
+void CGUIWindowFileManager::OnDeinitWindow(int nextWindowID)
+{
+  ++m_directoryRequestGeneration[0];
+  ++m_directoryRequestGeneration[1];
+  CGUIWindow::OnDeinitWindow(nextWindowID);
 }
 
 void CGUIWindowFileManager::SetInitialPath(const std::string &path)

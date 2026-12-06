@@ -25,6 +25,8 @@ enum class VulkanFusedOutputExecutorStatus : uint8_t
   COMMAND_END_FAILED,
   SUBMIT_FAILED,
   OWNERSHIP_MARKER_FAILED,
+  UNKNOWN_PQ_INPUT_ENVELOPE,
+  PQ_INPUT_OUT_OF_SIGNAL_DOMAIN,
 };
 
 enum class VulkanFusedOutputProgressStatus : uint8_t

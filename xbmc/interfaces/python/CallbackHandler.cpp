@@ -46,6 +46,12 @@ namespace XBMCAddon
       return m_owner.get() == owner;
     }
 
+    bool PythonCallbackHandler::BelongsToCallbackThread(const void* owner,
+                                                        const void* thread) const
+    {
+      return m_owner.get() == owner && objectThreadState == thread;
+    }
+
     /**
      * Now we are answering the question as to whether or not we are in the
      *  PyThreadState that we were in when we started.

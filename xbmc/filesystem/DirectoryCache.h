@@ -11,6 +11,7 @@
 #include "IDirectory.h"
 #include "threads/CriticalSection.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <set>
@@ -42,6 +43,29 @@ namespace XFILE
       unsigned int m_lastAccess;
     };
   public:
+    // A request-private raw directory cache update. Preparing or discarding it
+    // never changes shared cache contents. Only the accepting owner publishes it.
+    class PendingWrite
+    {
+    public:
+      PendingWrite() = default;
+      PendingWrite(const PendingWrite&) = delete;
+      PendingWrite& operator=(const PendingWrite&) = delete;
+
+    private:
+      friend class CDirectoryCache;
+      std::string m_key;
+      const CDirectoryCache* m_owner{nullptr};
+      uint64_t m_revision{0};
+      bool m_ready{false};
+      std::unique_ptr<CDir> m_directory;
+    };
+
+    void BeginWrite(const CURL& url, PendingWrite& write);
+    void PrepareWrite(PendingWrite& write, const CFileItemList& items, CacheType cacheType);
+    // Consumes the candidate even if intervening cache mutation makes it obsolete.
+    bool PublishWrite(PendingWrite& write);
+
     CDirectoryCache(void);
     virtual ~CDirectoryCache(void);
     bool GetDirectory(const CURL& url, CFileItemList& items, bool retrieveAll = false);
@@ -75,6 +99,9 @@ namespace XFILE
     mutable CCriticalSection m_cs;
 
     unsigned int m_accessCounter;
+    // A conservative cache-wide mutation revision avoids unbounded per-path
+    // tombstones. Read/access accounting does not revoke publication authority.
+    uint64_t m_revision{0};
 
 #ifdef _DEBUG
     unsigned int m_cacheHits;

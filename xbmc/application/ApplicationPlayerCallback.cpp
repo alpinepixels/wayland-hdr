@@ -47,6 +47,11 @@
 using namespace KODI;
 using namespace std::chrono_literals;
 
+CApplicationPlayerCallback::~CApplicationPlayerCallback()
+{
+  DrainPlaybackStatePersistence();
+}
+
 void CApplicationPlayerCallback::OnPlayBackEnded()
 {
   CLog::LogF(LOGDEBUG, "call");
@@ -295,20 +300,13 @@ bool IsFinished(double timeInSeconds, double totalTimeInSeconds)
 void UpdateStackAndItem(const CFileItem& file,
                         CFileItem& fileItem,
                         CBookmark& bookmark,
-                        const std::shared_ptr<CApplicationStackHelper>& stackHelper)
+                        const std::shared_ptr<CApplicationStackHelper>& stackHelper,
+                        const CApplicationStackHelper::StackFileIdentity& identity,
+                        CApplicationStackHelper::Timeline& timeline)
 {
-  // Get stack component (current fileItem refers to single part)
-  if (const auto part{stackHelper->GetStack(file)}; part)
-    fileItem = *part;
-  else
-  {
-    CLog::LogF(LOGERROR, "Stack part {} not found in stack", file.GetPath());
-    return;
-  }
-
   if (stackHelper->WasPlayingDiscStack())
   {
-    stackHelper->UpdateDiscStackAndTimes(file);
+    timeline = stackHelper->CaptureDiscStackTimeline(file);
 
     if (file.GetProperty("update_stream_details").asBoolean(false))
     {
@@ -316,7 +314,7 @@ void UpdateStackAndItem(const CFileItem& file,
           file.GetVideoInfoTag()->m_streamDetails; // Update streamdetails
     }
 
-    const std::string oldStackPath{stackHelper->GetOldStackDynPath()};
+    const std::string& oldStackPath{identity.oldPath};
     if (!oldStackPath.empty())
     {
       fileItem.SetProperty("new_stack_path", true);
@@ -367,12 +365,18 @@ bool UpdatePlayCount(const CFileItem& fileItem, const CBookmark& bookmark)
 void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
                                                    const CBookmark& bookmarkParam)
 {
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
+
   auto& components{CServiceBroker::GetAppComponents()};
   const auto stackHelper{components.GetComponent<CApplicationStackHelper>()};
   const auto advancedSettings{CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()};
 
   CFileItem fileItem{file};
   CBookmark bookmark{bookmarkParam};
+  CApplicationStackHelper::Timeline timeline;
+  CApplicationStackHelper::StackFileIdentity stackIdentity;
 
   // Make sure we don't reset existing bookmark etc. on eg. player start failure
   if (bookmark.timeInSeconds == 0.0)
@@ -391,8 +395,9 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
 #endif
 
     // Update the stack
-    if (stackHelper->GetStack(file) != nullptr)
-      UpdateStackAndItem(file, fileItem, bookmark, stackHelper);
+    stackIdentity = stackHelper->CaptureStackFileIdentity(file, fileItem);
+    if (stackIdentity.stackItem)
+      UpdateStackAndItem(file, fileItem, bookmark, stackHelper, stackIdentity, timeline);
 
     if (WithinPercentOfEnd(bookmark, advancedSettings->m_videoIgnorePercentAtEnd) ||
         IsFinished(bookmark.timeInSeconds, bookmark.totalTimeInSeconds))
@@ -417,11 +422,148 @@ void CApplicationPlayerCallback::OnPlayerCloseFile(const CFileItem& file,
           ->GetCurrentProfile()
           .canWriteDatabases())
   {
-    CSaveFileState::DoWork(fileItem, bookmark, UpdatePlayCount(fileItem, bookmark));
+    const bool isVideo{VIDEO::IsVideo(fileItem)};
+    const std::string databaseFolder{
+        timeline ? CServiceBroker::GetSettingsComponent()->GetProfileManager()->GetDatabaseFolder()
+                 : std::string{}};
+    const bool pendingTimeline{
+        timeline && stackHelper->PublishPendingTimeline(databaseFolder, timeline)};
+    uint64_t pendingGeneration{0};
+    const bool hasPendingResume{
+        isVideo && CSaveFileState::PublishPendingResume(fileItem, bookmark, pendingGeneration)};
+    const std::string trackingPath{CSaveFileState::GetProgressTrackingFile(fileItem)};
+    const bool updatePlayCount{UpdatePlayCount(fileItem, bookmark)};
+    // Path rewrites must not reorder stack progress or cancelled handover bookmarks.
+    const auto laneKey{CPlaybackStatePersistence::LaneKey(trackingPath, stackIdentity.stackItem != nullptr)};
+    m_playbackStatePersistence.Submit(
+        laneKey,
+        [fileItem = std::move(fileItem), bookmark = std::move(bookmark), updatePlayCount,
+         trackingPath, pendingGeneration, hasPendingResume, isVideo, stackHelper,
+         stackIdentity, timeline, databaseFolder, pendingTimeline]() mutable -> bool {
+          bool persisted{false};
+          try
+          {
+            if (timeline)
+            {
+              const auto profiles{CServiceBroker::GetSettingsComponent()->GetProfileManager()};
+              if (profiles->GetDatabaseFolder() != databaseFolder ||
+                  !profiles->GetCurrentProfile().canWriteDatabases())
+              {
+                if (pendingTimeline)
+                  stackHelper->RetirePendingTimeline(databaseFolder, timeline);
+                if (hasPendingResume)
+                  CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, false);
+                return false;
+              }
+              CVideoDatabase database;
+              const bool timelinePersisted{database.Open() &&
+                  database.SetStackTimes(timeline->path, timeline->times)};
+              database.Close();
+              if (pendingTimeline)
+                stackHelper->RetirePendingTimeline(databaseFolder, timeline);
+              if (!timelinePersisted)
+              {
+                CLog::LogF(LOGERROR, "Unable to persist disc stack timeline");
+                // Do not publish a resume that requires a timeline which failed to commit.
+                if (hasPendingResume)
+                  CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, false);
+                return false;
+              }
+            }
+            persisted = CSaveFileState::DoWork(fileItem, bookmark, updatePlayCount,
+                                              hasPendingResume ? pendingGeneration : 0);
+          }
+          catch (...)
+          {
+            if (pendingTimeline)
+              stackHelper->RetirePendingTimeline(databaseFolder, timeline);
+            // The lane catches exceptions to preserve execution of subsequent writes. Retire
+            // this exact publication lease before allowing that handler to consume the failure.
+            if (hasPendingResume)
+              CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, false);
+            throw;
+          }
+          if (hasPendingResume)
+            CSaveFileState::CompletePendingResume(trackingPath, pendingGeneration, persisted);
 
-    if (VIDEO::IsVideo(fileItem))
-      stackHelper->SetStackFileIds(fileItem.GetVideoInfoTag()->m_iFileId);
+          if (persisted && isVideo && fileItem.HasVideoInfoTag())
+            stackHelper->SetStackFileIds(stackIdentity, fileItem.GetVideoInfoTag()->m_iFileId);
+          return persisted;
+        }, (isVideo && !hasPendingResume) || (timeline && !pendingTimeline));
   }
+}
+
+void CApplicationPlayerCallback::PersistNextStackPartBookmark(const std::string& path)
+{
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
+  if (path.empty() || !CServiceBroker::GetSettingsComponent()
+                           ->GetProfileManager()->GetCurrentProfile().canWriteDatabases())
+    return;
+
+  CBookmark bookmark;
+  const auto stackHelper{CServiceBroker::GetAppComponents().GetComponent<CApplicationStackHelper>()};
+  if (!stackHelper->GetNextPartBookmark(bookmark))
+    return;
+
+  CFileItem item{path, false};
+  uint64_t generation{0};
+  const bool pending{CSaveFileState::PublishPendingResume(item, bookmark, generation)};
+  m_playbackStatePersistence.Submit(
+      CPlaybackStatePersistence::LaneKey(path, true),
+      [path, bookmark, pending, generation]() -> bool {
+        bool persisted{false};
+        try
+        {
+          CVideoDatabase db;
+          if (db.Open())
+          {
+            const auto prepared{db.PreparePlaybackFile(path)};
+            if (prepared && !db.InTransaction())
+            {
+              db.BeginTransaction();
+              if (db.InTransaction())
+              {
+                persisted = db.AddBookMarkToFile(path, bookmark, CBookmark::RESUME, &*prepared) &&
+                            db.CommitPlaybackStateTransaction();
+                if (!persisted && db.InTransaction())
+                  db.RollbackTransaction();
+              }
+            }
+          }
+        }
+        catch (...)
+        {
+          if (pending)
+            CSaveFileState::CompletePendingResume(path, generation, false);
+          throw;
+        }
+        if (pending)
+          CSaveFileState::CompletePendingResume(path, generation, persisted);
+        return persisted;
+      }, !pending);
+}
+
+CPlaybackStatePersistence::ProfileTransition
+CApplicationPlayerCallback::BeginPlaybackPersistenceProfileTransition()
+{
+  auto transition{m_playbackStatePersistence.CloseAdmissionAndDrain()};
+  if (transition)
+  {
+    // No old producer can publish after the drain. Failed intents are diagnostic only and
+    // must not follow the user into a different profile, even one sharing the same database.
+    CSaveFileState::ClearPendingResumes();
+    const auto stackHelper{CServiceBroker::GetAppComponents().GetComponent<CApplicationStackHelper>()};
+    stackHelper->ClearPendingTimelines();
+    stackHelper->Clear();
+  }
+  return transition;
+}
+
+void CApplicationPlayerCallback::DrainPlaybackStatePersistence()
+{
+  m_playbackStatePersistence.Drain();
 }
 
 void CApplicationPlayerCallback::OnPlayBackPaused()
@@ -533,6 +675,9 @@ void CApplicationPlayerCallback::OnAVStarted(const CFileItem& file)
 
 void CApplicationPlayerCallback::RequestVideoSettings(const CFileItem& fileItem)
 {
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
   CVideoDatabase dbs;
   if (dbs.Open())
   {
@@ -554,6 +699,9 @@ void CApplicationPlayerCallback::RequestVideoSettings(const CFileItem& fileItem)
 void CApplicationPlayerCallback::StoreVideoSettings(const CFileItem& fileItem,
                                                     const CVideoSettings& vs)
 {
+  const auto admission{m_playbackStatePersistence.TryAdmit()};
+  if (!admission)
+    return;
   CVideoDatabase dbs;
   if (dbs.Open())
   {

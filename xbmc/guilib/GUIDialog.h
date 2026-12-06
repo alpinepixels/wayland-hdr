@@ -54,7 +54,7 @@ public:
   bool HasDormantVisibilityOnlyState() const;
   bool HasSettledVisibilityProcessingState() const;
   bool IsDialog() const override { return true; }
-  bool IsModalDialog() const override { return m_modalityType == DialogModalityType::MODAL; }
+  bool IsModalDialog() const final { return m_modalityType == DialogModalityType::MODAL; }
   virtual DialogModalityType GetModalityType() const { return m_modalityType; }
 
   void SetAutoClose(unsigned int timeoutMs);
@@ -82,5 +82,8 @@ protected:
   unsigned int m_showStartTime;
   unsigned int m_showDuration;
   bool m_bAutoClosed;
+  void SetDialogModality(DialogModalityType type);
+
+private:
   DialogModalityType m_modalityType;
 };

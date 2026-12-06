@@ -11,11 +11,15 @@
 #include "addons/IAddon.h"
 #include "interfaces/generic/ILanguageInvoker.h"
 #include "threads/CriticalSection.h"
+#include "threads/Event.h"
 
 #include <map>
 #include <memory>
 #include <set>
+#include <thread>
 #include <vector>
+
+class CEvent;
 
 class CLanguageInvokerThread;
 
@@ -51,7 +55,8 @@ public:
                    const ADDON::AddonPtr& addon = ADDON::AddonPtr(),
                    const std::vector<std::string>& arguments = std::vector<std::string>(),
                    bool reuseable = false,
-                   int pluginHandle = -1);
+                   int pluginHandle = -1,
+                   bool backgroundRefresh = false);
   /*!
   * \brief Executes the given script asynchronously in a separate thread.
   *
@@ -66,7 +71,8 @@ public:
                    const ADDON::AddonPtr& addon = ADDON::AddonPtr(),
                    const std::vector<std::string>& arguments = std::vector<std::string>(),
                    bool reuseable = false,
-                   int pluginHandle = -1);
+                   int pluginHandle = -1,
+                   bool backgroundRefresh = false);
 
   /*!
   * \brief Executes the given script synchronously.
@@ -113,6 +119,9 @@ public:
                   uint32_t timeoutMs = 0,
                   bool waitShutdown = false);
   bool Stop(int scriptId, bool wait = false);
+  // Revoke execution reuse and transfer potentially blocking stop work to the
+  // invocation manager. True means the stop was admitted, not that it finished.
+  bool RetireAsync(int scriptId);
   /*!
    *\brief Ask a script to abort without waiting; Stop() then observes its completion.
   */
@@ -125,6 +134,11 @@ public:
   */
   void StopRunningScripts(bool wait = false);
 
+  // Register a completion wake against the exact invocation. The observer must
+  // unregister before destroying its event; completion and removal serialize.
+  void ObserveCompletion(int scriptId, CEvent& event);
+  void RemoveCompletionObserver(int scriptId, CEvent& event);
+
   bool IsRunning(int scriptId) const;
   bool IsRunning(const std::string& scriptPath) const;
 
@@ -132,7 +146,7 @@ protected:
   friend class CLanguageInvokerThread;
   friend class CTestScriptInvocationManagerAccess;
 
-  void OnExecutionDone(int scriptId);
+  void OnExecutionDone(int scriptId, bool retired = true);
 
 private:
   CScriptInvocationManager() = default;
@@ -140,23 +154,54 @@ private:
   CScriptInvocationManager const& operator=(CScriptInvocationManager const&) = delete;
   virtual ~CScriptInvocationManager();
 
+  struct StopOperation
+  {
+    ~StopOperation();
+    void JoinWorker();
+    CEvent completed{true};
+    std::thread worker;
+    std::thread::id owner;
+    bool result{false};
+  };
+
   struct LanguageInvokerThread
   {
     std::shared_ptr<CLanguageInvokerThread> thread;
     std::string script;
     bool done;
+    std::set<CEvent*> completionObservers{};
+    // A completed reusable execution can leave its interpreter alive.
+    bool retired = true;
+    // Retain stop ownership even if the interpreter publishes its terminal
+    // callback first. No thread object is destroyed while stop is in flight.
+    std::shared_ptr<StopOperation> stop{};
   };
   using LanguageInvokerThreadMap = std::map<int, LanguageInvokerThread>;
   using LanguageInvocationHandlerMap = std::map<std::string, ILanguageInvocationHandler*>;
 
-  LanguageInvokerThread getInvokerThread(int scriptId) const;
+  bool CanReuseLocked(const std::string& script) const;
+  int AdmitExecutionLocked(const std::string& script,
+                           const std::shared_ptr<ILanguageInvoker>& invoker,
+                           const ADDON::AddonPtr& addon,
+                           const std::vector<std::string>& arguments,
+                           bool reusable,
+                           int pluginHandle,
+                           bool backgroundRefresh = false);
+  std::shared_ptr<CLanguageInvokerThread> RevokeExecutionReuseLocked(int scriptId);
+  void ReleaseLastInvokerLocked();
+  static void PerformStop(CLanguageInvokerThread& thread,
+                          StopOperation& operation,
+                          int executionId,
+                          bool wait);
+  static bool WaitForStop(StopOperation& operation);
 
   LanguageInvocationHandlerMap m_invocationHandlers;
   LanguageInvokerThreadMap m_scripts;
   std::shared_ptr<CLanguageInvokerThread> m_lastInvokerThread;
   int m_lastPluginHandle = -1;
+  int m_lastExecutionId = -1;
 
-  std::map<std::string, int> m_scriptPaths;
+  bool m_admissionClosed{false};
   int m_nextId = 0;
   mutable CCriticalSection m_critSection;
 };

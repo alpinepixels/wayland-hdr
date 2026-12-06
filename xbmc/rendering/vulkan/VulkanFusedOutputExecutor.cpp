@@ -1,6 +1,7 @@
 #include "VulkanFusedOutputExecutor.h"
 
 #include "VulkanCompositionColor.h"
+#include "VulkanOutputNumericalPolicy.h"
 #include "utils/FlightRecorder.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
@@ -514,8 +515,32 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Execute(
       m_request.composition,
       HasVideoLease() ? VideoView() : VulkanCompletedVideoTargetView{}, guiIdentity,
       outputTargetGeneration);
-  if (!m_signalEnvelope.IsKnown() ||
-      !m_signalEnvelope.IsAssociatedWith(outputTargetGeneration))
+  // Qualify the same envelope as WrapFusedOutput, before any command is issued.
+  // Only the two explicit signal failures are discardable by the active owner.
+  if (m_encoding == VulkanFusedOutputEncoding::PQ_ST2084)
+  {
+    const auto qualification = QualifyVulkanPqInputEnvelope(
+        m_request.transform, m_signalEnvelope, outputTargetGeneration, outputTargetGeneration);
+    if (!qualification.IsValid())
+    {
+      auto status = VulkanFusedOutputExecutorStatus::INVALID_INPUT;
+      m_lastFailureForDiagnostics = "FUSED_PQ_ENVELOPE_INVALID";
+      if (qualification.status == VulkanPqEnvelopeQualificationStatus::UNKNOWN)
+      {
+        status = VulkanFusedOutputExecutorStatus::UNKNOWN_PQ_INPUT_ENVELOPE;
+        m_lastFailureForDiagnostics = "FUSED_SIGNAL_ENVELOPE_UNKNOWN";
+      }
+      else if (qualification.status == VulkanPqEnvelopeQualificationStatus::OUT_OF_SIGNAL_DOMAIN)
+      {
+        status = VulkanFusedOutputExecutorStatus::PQ_INPUT_OUT_OF_SIGNAL_DOMAIN;
+        m_lastFailureForDiagnostics = "FUSED_PQ_ENVELOPE_OUT_OF_SIGNAL_DOMAIN";
+      }
+      ReleasePreIssue();
+      return status;
+    }
+  }
+  else if (!m_signalEnvelope.IsKnown() ||
+           !m_signalEnvelope.IsAssociatedWith(outputTargetGeneration))
   {
     m_lastFailureForDiagnostics = !m_signalEnvelope.IsKnown()
                                       ? "FUSED_SIGNAL_ENVELOPE_UNKNOWN"

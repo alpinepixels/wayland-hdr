@@ -448,9 +448,10 @@ void CGUIWindowPVRRecordingsBase::OnPrepareFileItems(CFileItemList& items)
   CGUIWindowPVRBase::OnPrepareFileItems(items);
 }
 
-bool CGUIWindowPVRRecordingsBase::GetFilteredItems(const std::string& filter, CFileItemList& items)
+bool CGUIWindowPVRRecordingsBase::GetFilteredItems(const std::string& filter, CFileItemList& items,
+                                                    CFileItemList* advancedResult)
 {
-  bool listchanged = CGUIWindowPVRBase::GetFilteredItems(filter, items);
+  bool listchanged = CGUIWindowPVRBase::GetFilteredItems(filter, items, advancedResult);
 
   const WatchedMode watchedMode = CMediaSettings::GetInstance().GetWatchedMode("recordings");
 

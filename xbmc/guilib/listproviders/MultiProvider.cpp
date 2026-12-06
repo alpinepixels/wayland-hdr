@@ -11,6 +11,7 @@
 #include "utils/XBMCTinyXML.h"
 
 #include <mutex>
+#include <typeinfo>
 
 CMultiProvider::CMultiProvider(const TiXmlNode* first, int parentID) : IListProvider(parentID)
 {
@@ -69,6 +70,21 @@ bool CMultiProvider::IsUpdating() const
   bool result = false;
   for (auto const& provider : m_providers)
     result |= provider->IsUpdating();
+  return result;
+}
+
+std::optional<bool> CMultiProvider::TryIsUpdating() const
+{
+  if (typeid(*this) != typeid(CMultiProvider))
+    return std::nullopt;
+  bool result = false;
+  for (const auto& provider : m_providers)
+  {
+    const auto updating = provider->TryIsUpdating();
+    if (!updating)
+      return std::nullopt;
+    result |= *updating;
+  }
   return result;
 }
 

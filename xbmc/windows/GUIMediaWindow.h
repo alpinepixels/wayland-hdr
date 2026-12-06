@@ -15,8 +15,15 @@
 #include "playlists/SmartPlayList.h"
 #include "view/GUIViewControl.h"
 
+#include <cstdint>
 #include <atomic>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <source_location>
+#include <vector>
 
+class CEvent;
 class CFileItemList;
 class CGUIViewState;
 enum class SourceType;
@@ -26,6 +33,13 @@ class TiXmlElement;
 // base class for all media windows
 class CGUIMediaWindow : public CGUIWindow
 {
+  struct ParentNavigation
+  {
+    std::size_t historyPops;
+    std::string filterPath;
+    std::string parentItemPath;
+  };
+
 public:
   CGUIMediaWindow(int id, const char *xmlFile);
   ~CGUIMediaWindow(void) override;
@@ -39,6 +53,8 @@ public:
   void OnWindowLoaded() override;
   void OnWindowUnload() override;
   void OnInitWindow() override;
+  void OnDeinitWindow(int nextWindowID) override;
+  void OnWindowCloseRequested(int nextWindowID) override;
   bool IsMediaWindow() const  override { return true; }
   int GetViewContainerID() const  override { return m_viewControl.GetCurrentControl(); }
   int GetViewCount() const override { return m_viewControl.GetViewModeCount(); }
@@ -48,9 +64,17 @@ public:
   // custom methods
   virtual bool CanFilterAdvanced() { return m_canFilterAdvanced; }
   virtual bool IsFiltered();
+  bool OwnsAdvancedFilterEdit(const std::shared_ptr<CGUIListItem>& token) const
+  {
+    return token && token == m_advancedFilterEditToken &&
+           m_advancedFilterEditGeneration == m_directoryRequestGeneration && IsActive();
+  }
   virtual bool IsSameStartFolder(const std::string &dir);
 
   virtual std::string GetRootPath() { return ""; }
+
+  // Application shutdown revokes all admitted directory requests before stopping jobs.
+  static void CancelOutstandingDirectoryPreparation();
 
   const CFileItemList &CurrentDirectory() const;
   const CGUIViewState *GetViewState() const;
@@ -73,6 +97,7 @@ protected:
    */
   virtual bool OnSelect(int item);
   virtual bool OnPopupMenu(int iItem);
+  void ExecutePluginContextMenuAction(const std::string& action);
 
   virtual void GetContextButtons(int itemNumber, CContextButtons& buttons) {}
   virtual bool OnContextButton(int itemNumber, CONTEXT_BUTTON button) { return false; }
@@ -84,6 +109,61 @@ protected:
   void RestoreControlStates() override;
 
   virtual bool GetDirectory(const std::string &strDirectory, CFileItemList &items);
+  // Retrieval produces a private listing. Finalization runs on the window owner,
+  // and only after the retrieval's registration and navigation authority are verified.
+  virtual bool RetrieveDirectoryItems(const std::string& directory, CFileItemList& items);
+  virtual bool FinalizeRetrievedDirectory(const std::string& directory,
+                                          CFileItemList& items,
+                                          const std::string* parentItemPath = nullptr);
+  // Resolve at most one additional acquisition from private prepared items.
+  // No owner-side finalization or publication occurs before it completes.
+  virtual std::optional<std::string> GetDirectoryContinuation(const CFileItemList& items)
+  {
+    return std::nullopt;
+  }
+  virtual bool CanPrepareSeasonNavigation(const std::string& path) const { return false; }
+  void ExcludeDirectoryItems(CFileItemList& items) const;
+  // Only windows implementing the independent preparation contract opt in.
+  virtual std::unique_ptr<XFILE::CVirtualDirectory> CreateIndependentPluginRequest(
+      const CURL& url);
+  virtual bool QueueDirectoryPreparation(std::function<void()> work);
+  virtual std::unique_ptr<XFILE::CVirtualDirectory> CreateForegroundDirectoryRequest();
+  virtual bool WaitForForegroundDirectoryPreparation(CEvent& completed);
+  // Only audited callers may use admission semantics; Update continues to mean
+  // successful publication, not merely that a directory request was queued.
+  virtual std::unique_ptr<XFILE::CVirtualDirectory> CreateForegroundNavigationRequest(
+      const CURL& url);
+  enum class ForegroundRefresh
+  {
+    NONE,
+    KEEP_CACHE,
+    CLEAR_DISK_CACHE
+  };
+  bool BeginForegroundNavigation(const std::string& path,
+                                 bool updateFilterPath,
+                                 bool restoreControls,
+                                 const CFileItem* directory = nullptr,
+                                 const ParentNavigation* parent = nullptr,
+                                 ForegroundRefresh refresh = ForegroundRefresh::NONE,
+                                 bool resetHistory = false,
+                                 bool recoverRoot = false,
+                                 const CFileItem* searchResult = nullptr);
+  bool BeginForegroundMessageUpdate(const std::string& path,
+                                     bool updateFilterPath,
+                                     bool clearCache,
+                                     bool resetHistory = false);
+  // Explicit search-result admission owns the selected item until publication.
+  bool BeginForegroundSearchResult(const std::string& path,
+                                   const CFileItem& result,
+                                   bool resetHistory);
+  virtual void SelectPublishedSearchResult(const CFileItem&) {}
+  virtual bool BeginForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>& token,
+                                                 std::function<void()> cancel);
+  virtual void EndForegroundNavigationProgress(const std::shared_ptr<CGUIListItem>& token);
+  virtual void BeforeIndependentDirectoryPublication() {}
+  virtual void AfterIndependentDirectoryPublication() {}
+  // Derived live state must follow acceptance, not private directory finalization.
+  virtual void ApplyAcceptedDirectoryState(const CFileItemList&) {}
   /*! \brief Retrieves the items from the given path and updates the list
    \param strDirectory The path to the directory to get the items from
    \param updateFilterPath Whether to update the filter path in m_strFilterPath or not
@@ -112,13 +192,16 @@ protected:
    \param items List of items to check
    \return true if the list can be advance filtered otherwise false
    */
-  virtual bool CheckFilterAdvanced(CFileItemList &items) const { return false; }
+  virtual bool CheckFilterAdvanced(const CFileItemList& items,
+                                   const std::string& filterPath) const
+  {
+    return false;
+  }
   /*! \brief Check if the given path can contain a "filter" parameter
    \param strDirectory Path to check
    \return true if the given path can contain a "filter" parameter otherwise false
    */
   virtual bool CanContainFilter(const std::string &strDirectory) const { return false; }
-  virtual void UpdateFilterPath(const std::string &strDirector, const CFileItemList &items, bool updateFilterPath);
   virtual bool Filter(bool advanced = true);
 
   /* \brief Called on response to a GUI_MSG_FILTER_ITEMS message
@@ -133,7 +216,14 @@ protected:
    \param items CFileItemList to filter
    \sa OnFilterItems
    */
-  virtual bool GetFilteredItems(const std::string &filter, CFileItemList &items);
+  virtual bool GetFilteredItems(const std::string& filter,
+                                CFileItemList& items,
+                                CFileItemList* advancedResult = nullptr);
+  using AdvancedFilterQuery = std::function<bool(const KODI::PLAYLIST::CSmartPlaylist&,
+                                                CFileItemList&,
+                                                const std::string&)>;
+  virtual AdvancedFilterQuery CreateAdvancedFilterQuery();
+  bool BeginAdvancedFilterPreparation(const std::string& draft);
 
   /* \brief Retrieve the advance filtered item list
   \param items CFileItemList to filter
@@ -141,16 +231,20 @@ protected:
                      which were not present in the original list
   \sa GetFilteredItems
   */
-  virtual bool GetAdvanceFilteredItems(CFileItemList &items);
+  bool GetAdvanceFilteredItems(CFileItemList& items, CFileItemList& resultItems);
 
   // check for a disc or connection
   virtual bool HaveDiscOrConnection(const std::string& strPath, SourceType iDriveType);
   void ShowShareErrorMessage(CFileItem* pItem) const;
 
   void SaveSelectedItemInHistory();
+  void SaveSelectedItemInHistory(CDirectoryHistory& history);
   void RestoreSelectedItemFromHistory();
   void GetDirectoryHistoryString(const CFileItem* pItem, std::string& strHistoryString) const;
-  void SetHistoryForPath(const std::string& strDirectory);
+  bool SetHistoryForPath(const std::string& strDirectory);
+  void BuildHistoryForPath(CDirectoryHistory& history,
+                           const std::string& strDirectory,
+                           const CFileItemList* items) const;
   virtual void LoadPlayList(const std::string& strFileName) {}
   virtual bool OnPlayMedia(int iItem, const std::string &player = "");
   virtual bool OnPlayAndQueueMedia(const CFileItemPtr& item, const std::string& player = "");
@@ -158,7 +252,9 @@ protected:
   virtual void OnDeleteItem(int iItem);
   void OnRenameItem(int iItem);
   bool WaitForNetwork() const;
-  bool GetDirectoryItems(CURL& url, CFileItemList& items, bool useDir);
+  std::unique_ptr<CFileItemList> GetDirectoryItems(const CURL& url,
+                                                   bool useDir,
+                                                   bool* cancelled = nullptr);
 
   /*! \brief Translate the folder to start in from the given quick path
    \param url the folder the user wants
@@ -224,4 +320,90 @@ protected:
    */
   std::string m_strFilterPath;
   bool m_backgroundLoad = false;
+  uint64_t m_directoryRequestGeneration{0};
+  uint64_t m_filterGeneration{0};
+  uint64_t m_directoryCancellationGeneration{0};
+
+private:
+  struct DirectoryUpdate
+  {
+    std::string path;
+    std::string previousPath;
+    std::shared_ptr<CGUIWindow> window;
+    uint64_t requestGeneration;
+    uint64_t filterGeneration;
+    uint64_t historyGeneration;
+  };
+  struct DirectoryFilterState
+  {
+    std::string path;
+    KODI::PLAYLIST::CSmartPlaylist filter;
+    bool enabled{false};
+    std::unique_ptr<CFileItemList> result;
+  };
+  bool ResolveDirectoryFilter(const std::string& path,
+                              const CFileItemList& items,
+                              bool updateFilterPath,
+                              const ParentNavigation* parent,
+                              DirectoryFilterState& state);
+  static bool NeedsDirectoryFilterQuery(const DirectoryFilterState& state);
+  static bool QueryDirectoryFilter(DirectoryFilterState& state, const AdvancedFilterQuery& query);
+  bool PrepareDirectoryFilter(const std::string& path,
+                              const CFileItemList& items,
+                              bool updateFilterPath,
+                              const ParentNavigation* parent,
+                              DirectoryFilterState& state);
+  bool IsCurrentDirectoryUpdate(const DirectoryUpdate& update) const;
+  bool PublishDirectory(const DirectoryUpdate& update,
+                        CFileItemList& preparedItems,
+                        bool updateFilterPath,
+                        const ParentNavigation* parent = nullptr,
+                        const CDirectoryHistory* resetHistory = nullptr,
+                        bool preserveTextFilter = false,
+                        DirectoryFilterState* acceptedFilter = nullptr);
+
+  struct PlaybackListing
+  {
+    std::string path;
+    uint64_t generation;
+  };
+  struct ForegroundDirectoryRequest;
+  static std::vector<std::weak_ptr<ForegroundDirectoryRequest>> s_foregroundDirectoryRequests;
+  std::shared_ptr<ForegroundDirectoryRequest> m_foregroundDirectoryRequest;
+  void CancelForegroundDirectoryRequest(
+      std::source_location origin = std::source_location::current());
+  bool HasForegroundDirectoryCapacity();
+  bool QueueForegroundDirectoryAttempt(const std::shared_ptr<ForegroundDirectoryRequest>& request);
+  void CompleteForegroundNavigation(const CGUIMessage& message);
+  bool QueueForegroundFilterPreparation(
+      const std::shared_ptr<ForegroundDirectoryRequest>& request, AdvancedFilterQuery query);
+  void PublishForegroundNavigation(const std::shared_ptr<ForegroundDirectoryRequest>& request);
+  void HandleDirectoryUpdateFailure(const DirectoryUpdate& update);
+
+  struct IndependentPluginRefresh;
+  static std::weak_ptr<IndependentPluginRefresh> s_outstandingPluginRefresh;
+  std::shared_ptr<IndependentPluginRefresh> m_independentPluginRefresh;
+  bool BeginIndependentPluginRefresh(const std::string& path);
+  void CompleteIndependentPluginRefresh(const CGUIMessage& message);
+  void CancelDirectoryPreparation(
+      std::source_location origin = std::source_location::current(),
+      bool invalidateFilterEdit = true);
+  bool HasRetainedPlaybackListing() const;
+  struct AdvancedFilterRequest;
+  std::shared_ptr<AdvancedFilterRequest> m_advancedFilterPending;
+  std::shared_ptr<AdvancedFilterRequest> m_advancedFilterWorker;
+  std::shared_ptr<CGUIListItem> m_advancedFilterEditToken;
+  uint64_t m_advancedFilterEditGeneration{0};
+  void StartAdvancedFilterPreparation();
+  void CompleteAdvancedFilterPreparation(const CGUIMessage& message);
+  bool ApplyFilterItems(const std::string& filter,
+                        CFileItemList* advancedResult,
+                        const KODI::PLAYLIST::CSmartPlaylist* proposedFilter);
+  // A synchronous plugin context-menu builtin may admit an explicit message
+  // refresh for this exact directory generation, without changing legacy waits.
+  std::optional<uint64_t> m_contextMenuMessageGeneration;
+  std::optional<uint64_t> m_publishedDirectoryGeneration;
+  std::optional<PlaybackListing> m_retainedPlaybackListing;
+  // A queued refresh belongs to this exact activation, not merely a window ID.
+  std::shared_ptr<CGUIListItem> m_pendingPluginRefresh;
 };

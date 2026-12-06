@@ -13,9 +13,12 @@
 #include "threads/CriticalSection.h"
 
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 class CPlayerOptions;
 class CFileItem;
@@ -42,20 +45,28 @@ public:
   */
   void GetStackPartAndOptions(CFileItem& item, CPlayerOptions& options, bool restart);
 
-  /*!
-  \brief Updates the stack, fileItem and database stacktimes with new times.
-  The stack should have already been updated with the new dynpath.
-  \param playedFile The FileItem of the actual file played (updated in InputStream).
-  \return true if successful, false otherwise.
-  */
-  bool UpdateDiscStackAndTimes(const CFileItem& playedFile);
+  // Immutable measured cumulative timeline; persistence owns a copy, never live stack state.
+  struct DiscStackTimeline
+  {
+    std::string path;
+    std::vector<std::chrono::milliseconds> times;
+  };
+  using Timeline = std::shared_ptr<const DiscStackTimeline>;
+
+  // Capture the contiguous known prefix, using the played duration only when it fills the
+  // next unresolved timing slot (DVD navigation may not supply a duration at open).
+  Timeline CaptureDiscStackTimeline(const CFileItem& playedFile);
+  bool PublishPendingTimeline(const std::string& databaseFolder, const Timeline& timeline);
+  Timeline GetPendingTimeline(const std::string& databaseFolder, const std::string& path) const;
+  void ClearPendingTimelines();
+  void RetirePendingTimeline(const std::string& databaseFolder, const Timeline& timeline);
 
   /*!
   \brief If a disc stack is stopped between parts when the next part has not been determined (ie. playlist not selected),
   then we need to save the bookmark for the next part before exiting playback.
-  \param path the stack:// path
+  \param bookmark receives the captured next-part intent
   */
-  void SetNextPartBookmark(const std::string& path);
+  bool GetNextPartBookmark(CBookmark& bookmark) const;
 
   /*!
   \brief returns the current part number
@@ -177,7 +188,15 @@ public:
   \brief Sets the file id of the VideoInfoTag of each part in the stack.
   \param fileId the file id
   */
-  void SetStackFileIds(int fileId);
+  // Capture the item and the authority to publish its durable file identity under one lock.
+  struct StackFileIdentity
+  {
+    std::shared_ptr<const CFileItem> stackItem;
+    uint64_t pathGeneration{0};
+    std::string oldPath;
+  };
+  StackFileIdentity CaptureStackFileIdentity(const CFileItem& part, CFileItem& snapshot) const;
+  bool SetStackFileIds(const StackFileIdentity& identity, int fileId);
 
   /*!
   \brief Sets the stream details of the VideoInfoTag of the given part of the stack.
@@ -189,7 +208,7 @@ public:
   \brief Updates the DynPath (which contains the entire stack://) of each part in the stack.
   \param newPath the updated stack:// path
   */
-  void SetStackDynPaths(const std::string& newPath) const;
+  void SetStackDynPaths(const std::string& newPath);
 
   /*!
   \brief Updates the stack:// with the DynPath of the given item and then updates all parts in the stack.
@@ -279,11 +298,15 @@ private:
   public:
     std::shared_ptr<CFileItem> stackItem;
     std::chrono::milliseconds startTime{std::chrono::milliseconds(0)};
+    std::chrono::milliseconds endTime{std::chrono::milliseconds(0)};
     int partNumber{0};
   };
 
   using StackMap = std::map<std::string, std::shared_ptr<StackPartInformation>, std::less<>>;
   StackMap m_stackMap;
+  // Pending durable intent survives Clear() and is only visible to the same database/path.
+  // Exact shared identity prevents an older completion from retiring a replacement.
+  std::map<std::pair<std::string, std::string>, Timeline> m_pendingTimelines;
   std::shared_ptr<StackPartInformation> GetOrCreateStackPartInformation(const std::string& key);
   std::shared_ptr<StackPartInformation> GetStackPartInformation(const std::string& key) const;
   std::shared_ptr<StackPartInformation> GetStackPartInformation(const CFileItem& item) const;
@@ -296,6 +319,8 @@ private:
   int m_currentStackPosition{0};
   int m_knownStackParts{0};
   std::string m_oldStackPath{};
+  uint64_t m_stackPathGeneration{0};
+  mutable bool m_timelineDirty{false};
   bool m_wasDiscStack{false};
   bool m_partFinished{false};
   bool m_seekingParts{false};

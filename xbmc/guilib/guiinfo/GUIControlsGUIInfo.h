@@ -12,6 +12,7 @@
 #include "guilib/guiinfo/GUIInfoProvider.h"
 
 #include <map>
+#include <optional>
 
 namespace KODI::GUILIB::GUIINFO
 {
@@ -39,8 +40,14 @@ public:
                int contextWindow,
                const CGUIInfo& info) const override;
 
+  // Caller owns the graphics and FrameMove guards. Unanswered or unqualified
+  // routes must run the ordinary provider chain.
+  std::optional<bool> TryGetContainerUpdating(int contextWindow, const CGUIInfo& info) const;
+
   void SetNextWindow(int windowID) { m_nextWindowID = windowID; }
   void SetPreviousWindow(int windowID) { m_prevWindowID = windowID; }
+  // Window initialization runs on the GUI owner under its existing guards.
+  int GetPreviousWindow() const { return m_prevWindowID; }
 
   /*! \brief containers call this to specify that the focus is changing
    \param id control id

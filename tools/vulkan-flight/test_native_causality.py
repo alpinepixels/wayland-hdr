@@ -18,6 +18,76 @@ def report(*rows, overwritten=0):
 
 
 class NativeCausalityTest(unittest.TestCase):
+    def test_playback_persistence_records_join_by_exact_operation_identity(self):
+        rows = [
+            event(1, 113, 1, [700, 1, 10, 4, 0, 0], 1),
+            event(2, 113, 13, [700, 2, 20, 5, 20, 5]),
+            event(3, 113, 14, [700, 2, 80, 15, 20, 5], 1),
+            event(4, 113, 4, [700, 3, 81, 15, 20, 5], 1),
+        ]
+        decoded = report(*rows)["playback_persistence"]
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(decoded[0]["identity"], 700)
+        self.assertEqual([r["phase"] for r in decoded[0]["events"]], [1, 2, 2, 3])
+        self.assertEqual(decoded[0]["events"][-2]["operation_start_ns"], 20)
+        self.assertEqual(decoded[0]["queue_residence_ns"], 10)
+        self.assertEqual(decoded[0]["execution_wall_ns"], 60)
+        self.assertEqual(decoded[0]["execution_thread_cpu_ns"], 10)
+        self.assertTrue(decoded[0]["persisted"])
+
+    def test_database_busy_wait_is_a_separate_completed_thread_interval(self):
+        row = report(event(100, 114, 12, [2, 10, 100000010, 1000, 3], thread=7))[
+            "database_operations"][0]
+        self.assertEqual(row["operation"], 2)
+        self.assertEqual(row["thread"], 7)
+        self.assertEqual(row["wall_ns"], 100000000)
+        self.assertEqual(row["thread_cpu_ns"], 1000)
+        self.assertEqual(row["detail"], 3)
+
+    def test_playback_persistence_does_not_accept_submit_and_defer_as_completion(self):
+        rows = [event(1, 113, 3, [700, 1, 10, 4, 0, 0], 1),
+                event(2, 113, 13, [700, 2, 20, 5, 20, 5]),
+                event(3, 113, 14, [700, 2, 80, 15, 20, 5], 1),
+                event(4, 113, 6, [700, 3, 81, 15, 20, 5], 1)]
+        row = report(*rows)["playback_persistence"][0]
+        self.assertFalse(row["complete"])
+        self.assertNotIn("persisted", row)
+
+    def test_application_latency_condition_chunks_join_by_exact_span_identity(self):
+        expression = b"System.Platform.Linux" * 8
+        fallback = event(1, 107, 12, [44, 3, 2, len(expression), 100, 200, 8, 1], 1)
+        rows = [fallback]
+        for offset in range(0, len(expression), 48):
+            payload = expression[offset:offset + 48].ljust(48, b"\0")
+            rows.append(event(2 + offset, 109, 12,
+                              [3, 44, 0, len(expression), offset] +
+                              [int.from_bytes(payload[i:i + 8], "little")
+                               for i in range(0, 48, 8)] + [0], 1))
+        row = report(*rows)["application_latency_conditions"][0]
+        self.assertEqual(row["identity"], 44)
+        self.assertEqual(row["expression"], expression.decode())
+        self.assertTrue(row["expression_complete"])
+
+        mismatched = report(fallback, event(2, 109, 12,
+            [3, 45, 0, len(expression), 0] + [0] * 7, 1))
+        self.assertEqual(len(mismatched["application_latency_conditions"]), 2)
+        self.assertFalse(next(x for x in mismatched["application_latency_conditions"]
+                              if x["identity"] == 44)["expression_complete"])
+
+    def test_application_latency_expression_truncation_is_explicit(self):
+        expression = b"x" * 300
+        rows = [event(1, 107, 12, [9, 4, 1, len(expression), 10, 20, 3, 0], 1)]
+        for offset in range(0, 256, 48):
+            payload = expression[offset:min(offset + 48, 256)].ljust(48, b"\0")
+            rows.append(event(2 + offset, 109, 12,
+                              [4, 9, 0, len(expression), offset] +
+                              [int.from_bytes(payload[i:i + 8], "little")
+                               for i in range(0, 48, 8)] + [1], 1))
+        row = report(*rows)["application_latency_conditions"][0]
+        self.assertTrue(row["expression_complete"])
+        self.assertTrue(row["truncated"])
+        self.assertEqual(len(row["expression"]), 256)
+
     def test_gui_maintenance_expression_chunks_and_fallback_identity(self):
         expr = b"player.caching + " + b"window.isactive(fullscreenvideo)" * 3
         chunks = []

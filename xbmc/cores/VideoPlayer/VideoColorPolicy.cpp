@@ -443,12 +443,6 @@ bool HasUsableRpu(const VideoSourceColorState& source)
   return source.dynamicMetadata.dolbyVisionRpu.HasUsableDynamicMetadata();
 }
 
-bool HasUsableParsedDolbyVisionMapping(const VideoSourceColorState& source)
-{
-  return source.dolbyVisionReshape.IsComplete() && source.dolbyVisionLuminance.present &&
-         source.dolbyVisionLuminance.IsStructurallyValid();
-}
-
 bool CanExecuteParsedDolbyVisionReshape(const VideoSourceColorState& source,
                                         const RendererColorCapabilities& renderer)
 {

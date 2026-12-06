@@ -26,6 +26,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <memory>
 #include <optional>
@@ -279,6 +280,17 @@ public:
   \brief Unlocks calls from outside kodi (e.g. python).
   */
   void UnlockFrameMoveGuard();
+
+  // Immediate read admission only. On success pair with UnlockFrameMoveGuard().
+  [[nodiscard]] bool TryLockFrameMoveGuardForRead();
+
+  // Event-only owner handoff. Do not access GUI/application state until it returns.
+  bool WaitForEventWithExternalCalls(CEvent& event, std::chrono::milliseconds timeout);
+
+  // Run an operation that exclusively touches private request state while the
+  // application owner guards are released. The operation must revalidate its
+  // publication authority before publishing any result.
+  bool RunWithExternalCalls(const std::function<bool()>& operation);
 
 protected:
   bool OnSettingsSaving() const override;

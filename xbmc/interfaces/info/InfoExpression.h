@@ -31,8 +31,13 @@ public:
   void Initialize(CGUIInfoManager* infoMgr) override;
 
   void Update(int contextWindow, const CGUIListItem* item) override;
+  std::optional<bool> TryGetContainerUpdating(int contextWindow)
+  {
+    return TryGetWithoutItem(contextWindow);
+  }
 
 private:
+  std::optional<bool> TryUpdate(int contextWindow) override;
   bool CanObserveInformationDependencies() const override;
   int m_condition{0};          ///< actual condition this represents
 };
