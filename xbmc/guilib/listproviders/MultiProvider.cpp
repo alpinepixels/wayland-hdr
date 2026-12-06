@@ -46,6 +46,16 @@ bool CMultiProvider::Update(bool forceRefresh)
   return result;
 }
 
+bool CMultiProvider::ItemPropertiesChanged() const
+{
+  for (const auto& provider : m_providers)
+  {
+    if (provider->ItemPropertiesChanged())
+      return true;
+  }
+  return false;
+}
+
 void CMultiProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items)
 {
   std::unique_lock lock(m_section);

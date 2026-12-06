@@ -18,6 +18,11 @@
 #include "cores/DataCacheCore.h"
 #include "filesystem/File.h"
 #include "games/tags/GameInfoTag.h"
+#include "guilib/GUIBaseContainer.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/GUIFixedListContainer.h"
+#include "guilib/GUIListContainer.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoHelper.h"
@@ -44,6 +49,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <typeinfo>
 
 using namespace KODI;
 using namespace KODI::GUILIB;
@@ -12233,8 +12239,62 @@ std::optional<bool> CGUIInfoManager::TryGetContainerUpdating(int condition, int 
   return m_infoProviders.GetGUIControlsInfoProvider().TryGetContainerUpdating(context, info);
 }
 
+namespace
+{
+bool IsExplicitSelectedProperty(const CGUIInfo& info)
+{
+  const auto flags = info.GetInfoFlag();
+  return info.GetInfo() == LISTITEM_PROPERTY && info.GetData1() && info.GetData2() == 0 &&
+         !info.GetData3().empty() &&
+         (flags == (INFOFLAG_LISTITEM_CONTAINER | INFOFLAG_LISTITEM_WRAP) ||
+          flags == (INFOFLAG_LISTITEM_CONTAINER | INFOFLAG_LISTITEM_NOWRAP));
+}
+
+bool IsOwnedStaticProperty(int contextWindow, const CGUIInfo& info, const CGUIListItem& item)
+{
+  if (!KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() ||
+      !IsExplicitSelectedProperty(info))
+    return false;
+
+  const auto& manager = CServiceBroker::GetGUI()->GetWindowManager();
+  auto* window = manager.GetWindow(contextWindow);
+  if (!window || window->GetID() != contextWindow)
+    return false;
+  const auto* control = window->GetControl(info.GetData1());
+  if (!control || !window->HasUniqueIndexedControl(*control))
+    return false;
+
+  // Ordinary and fixed lists select through the published cursor/offset.
+  // Scrolling-position queries, wrapping copies and unknown containers are opaque.
+  const auto& type = typeid(*control);
+  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer))
+    return false;
+
+  const auto* container = static_cast<const CGUIBaseContainer*>(control);
+  return container->OwnsConstantXmlProperty(item, info.GetData3());
+}
+} // namespace
+
+bool CGUIInfoManager::CanObserveExplicitContainerPropertyOperation(const CGUIInfo& info) const
+{
+  const auto id = info.GetInfo();
+  if ((id != STRING_IS_EMPTY && (id != STRING_IS_EQUAL || info.GetData2() < 0)) ||
+      info.GetData1() < MULTI_INFO_START || info.GetData1() > MULTI_INFO_END)
+    return false;
+  return IsExplicitSelectedProperty(GetMultiInfo(info.GetData1()));
+}
+
+bool CGUIInfoManager::CanObserveExplicitContainerPropertyCondition(int condition) const
+{
+  condition = std::abs(condition);
+  return condition >= MULTI_INFO_START && condition <= MULTI_INFO_END &&
+         CanObserveExplicitContainerPropertyOperation(GetMultiInfo(condition));
+}
+
 bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) const
 {
+  if (CanObserveExplicitContainerPropertyOperation(info))
+    return true;
   const auto id = info.GetInfo();
   if (id == STRING_IS_EMPTY)
   {
@@ -12562,12 +12622,24 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& info,
         contextWindow, info.GetData1(), info.GetData2(), info.GetInfoFlag());
     if (item)
     {
+      if (IsOwnedStaticProperty(contextWindow, info, *item))
+      {
+        // Keep the normal provider route, including fallback providers. An
+        // actual provider answer retains its own conservative contract.
+        std::string value;
+        const auto* file = static_cast<const CFileItem*>(item.get());
+        if (m_infoProviders.GetLabel(value, file, contextWindow, info, fallback, false, true))
+          return value;
+        return file->GetProperty(info.GetData3()).asString();
+      }
       // Image prioritizes images over labels (in the case of music item ratings for instance)
       return GetMultiInfoItemImage(dynamic_cast<CFileItem*>(item.get()), contextWindow, info,
                                    fallback);
     }
     else
     {
+      if (info.GetInfo() == LISTITEM_PROPERTY)
+        KODI::GUILIB::GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return std::string();
     }
   }

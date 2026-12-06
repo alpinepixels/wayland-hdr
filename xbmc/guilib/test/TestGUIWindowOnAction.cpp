@@ -35,6 +35,8 @@
 #include "guilib/GUIBaseContainer.h"
 #include "guilib/GUIListContainer.h"
 #include "guilib/listproviders/IListProvider.h"
+#include "guilib/listproviders/StaticProvider.h"
+#include "guilib/GUIStaticItem.h"
 #include "guilib/GUIControlGroup.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
@@ -10757,6 +10759,48 @@ TEST(TestGUIProcessingObservation, SkinStringReadsAndJsonRpcSharePublicationAuth
   };
   check("17", 17, true);
   checkWrappers("17", true);
+
+  CXBMCTinyXML itemXml;
+  ASSERT_TRUE(itemXml.Parse(std::string{
+      R"(<item><label>$INFO[Skin.String(test)]</label><property name="id">$INFO[Skin.String(test)]</property></item>)"}));
+  ASSERT_NE(itemXml.RootElement(), nullptr);
+  CGUIStaticItem staticItem(itemXml.RootElement(), WINDOW_ID);
+  EXPECT_EQ(staticItem.GetLabel(), "17");
+  EXPECT_EQ(staticItem.GetProperty("id").asString(), "17");
+  EXPECT_FALSE(staticItem.UpdateProperties(WINDOW_ID));
+
+  class CClockedStaticProvider : public CStaticListProvider
+  {
+  public:
+    using CStaticListProvider::CStaticListProvider;
+    using CStaticListProvider::UpdateAt;
+  };
+  CXBMCTinyXML contentXml;
+  ASSERT_TRUE(contentXml.Parse(std::string{
+      R"(<content><item><label>Menu</label><property name="id">$INFO[Skin.String(test)]</property></item></content>)"}));
+  CClockedStaticProvider timedProvider(contentXml.RootElement(), WINDOW_ID);
+  const auto start = std::chrono::steady_clock::time_point{};
+  const auto interval = std::chrono::seconds(1);
+  std::vector<std::shared_ptr<CGUIListItem>> timedItems;
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(timedProvider.UpdateAt(true, start));
+    EXPECT_EQ(scope.GetObservation().earliestDeadline, start + interval);
+    EXPECT_FALSE(timedProvider.ItemPropertiesChanged());
+  }
+  timedProvider.Fetch(timedItems);
+  ASSERT_EQ(timedItems.size(), 1u);
+  EXPECT_EQ(timedItems.front()->GetProperty("id").asString(), "17");
+  CXBMCTinyXML constantXml;
+  ASSERT_TRUE(constantXml.Parse(std::string{
+      R"(<content><item><label>Menu</label><property name="id">movies</property></item></content>)"}));
+  CClockedStaticProvider constantProvider(constantXml.RootElement(), WINDOW_ID);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(constantProvider.UpdateAt(true, start));
+    EXPECT_FALSE(scope.GetObservation().earliestDeadline);
+  }
+
   auto generation = work.SnapshotGuiWork();
   CVariant params(CVariant::VariantTypeObject);
   CVariant result;
@@ -10768,6 +10812,31 @@ TEST(TestGUIProcessingObservation, SkinStringReadsAndJsonRpcSharePublicationAuth
   EXPECT_GT(work.SnapshotGuiWork(), generation);
   check("23", 23, true);
   checkWrappers("23", true);
+  EXPECT_TRUE(staticItem.UpdateProperties(WINDOW_ID));
+  EXPECT_EQ(staticItem.GetLabel(), "23");
+  EXPECT_EQ(staticItem.GetProperty("id").asString(), "23");
+  EXPECT_FALSE(staticItem.UpdateProperties(WINDOW_ID));
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(timedProvider.UpdateAt(false, start + std::chrono::milliseconds(999)));
+    EXPECT_EQ(scope.GetObservation().earliestDeadline, start + interval);
+    EXPECT_FALSE(timedProvider.ItemPropertiesChanged());
+    EXPECT_EQ(timedItems.front()->GetProperty("id").asString(), "17");
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(timedProvider.UpdateAt(false, start + interval));
+    EXPECT_EQ(scope.GetObservation().earliestDeadline, start + 2 * interval);
+    EXPECT_TRUE(timedProvider.ItemPropertiesChanged());
+    EXPECT_EQ(timedItems.front()->GetProperty("id").asString(), "23");
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(timedProvider.UpdateAt(false, start + 2 * interval));
+    EXPECT_EQ(scope.GetObservation().earliestDeadline, start + 3 * interval);
+    EXPECT_FALSE(timedProvider.ItemPropertiesChanged());
+  }
+
   generation = work.SnapshotGuiWork();
   ASSERT_EQ(JSONRPC::CSettingsOperations::SetSkinSettingValue("", nullptr, nullptr, params, result),
             JSONRPC::OK);
@@ -12582,14 +12651,24 @@ TEST(TestGUIProcessingObservation, IndexedContainerSelectionAndContentPublishSem
     }
     bool Update(bool forceRefresh) override
     {
+      metadataChanged = std::exchange(pendingMetadataChange, false);
+      if (metadataChanged && item)
+        item->SetProperty("id", CVariant("changed"));
       return std::exchange(changed, false) || forceRefresh;
     }
+    bool ItemPropertiesChanged() const override { return metadataChanged; }
     void Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items) override
     {
-      items = {std::make_shared<CFileItem>(label)};
+      ++fetches;
+      item = std::make_shared<CFileItem>(label);
+      items = {item};
     }
     bool OnClick(const std::shared_ptr<CGUIListItem>&) override { return false; }
     bool changed{true};
+    bool pendingMetadataChange{false};
+    bool metadataChanged{false};
+    unsigned int fetches{0};
+    std::shared_ptr<CFileItem> item;
     std::string label{"First"};
   };
 
@@ -12657,6 +12736,18 @@ TEST(TestGUIProcessingObservation, IndexedContainerSelectionAndContentPublishSem
   provided->SetListProvider(std::move(provider));
   EXPECT_EQ(1u, provided->GetRows());
   EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  provided->UpdateListProvider();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  const auto originalItem = providerState->item;
+  const auto fetches = providerState->fetches;
+  providerState->pendingMetadataChange = true;
+  provided->UpdateListProvider();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_EQ(providerState->fetches, fetches);
+  EXPECT_EQ(providerState->item, originalItem);
+  EXPECT_EQ(originalItem->GetProperty("id").asString(), "changed");
+  EXPECT_EQ(0, provided->GetSelectedItem());
   generation = work.SnapshotGuiWork();
   provided->UpdateListProvider();
   EXPECT_EQ(work.SnapshotGuiWork(), generation);
@@ -12776,4 +12867,176 @@ TEST(TestGUIProcessingObservation, IndexedContainerCursorDependencyRequiresPubli
   window->AddControl(new COpaqueList);
   check(first, true, false);
   checkLabel("0", false);
+}
+
+TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+
+  auto* window = new CTestAnimatedWindow(WINDOW_ID);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* list =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  list->LoadLayout(layout.RootElement());
+  list->AllocResources();
+  CXBMCTinyXML content;
+  ASSERT_TRUE(content.Parse(std::string{
+      R"(<content><item><label>Movies</label><property name="id">movies</property><property name="dynamic">$INFO[Window.Property(test)]</property></item><item><label>TV</label><property name="id">tvshows</property></item></content>)"}));
+  list->SetListProvider(std::make_unique<CStaticListProvider>(content.RootElement(), WINDOW_ID));
+  ASSERT_EQ(list->GetRows(), 2u);
+  constexpr unsigned int selectedWrapFlags = INFOFLAG_LISTITEM_CONTAINER | INFOFLAG_LISTITEM_WRAP;
+  const auto selectedId = [&]()
+  {
+    const auto item = list->GetListItem(0, selectedWrapFlags);
+    return item ? item->GetProperty("id").asString() : std::string{};
+  };
+  ASSERT_EQ(list->GetSelectedItem(), 0);
+  ASSERT_EQ(selectedId(), "movies");
+
+  const std::string property = "Container(" + std::to_string(CHILD_ID) + ").ListItem.Property(id)";
+  auto movies = info.Register("String.IsEqual(" + property + ",movies)", WINDOW_ID);
+  auto empty = info.Register("String.IsEmpty(" + property + ")", WINDOW_ID);
+  auto dynamic = info.Register("String.IsEmpty(Container(" + std::to_string(CHILD_ID) +
+                                  ").ListItem.Property(dynamic))",
+                              WINDOW_ID);
+  ASSERT_TRUE(movies);
+  ASSERT_TRUE(empty);
+  ASSERT_TRUE(dynamic);
+
+  unsigned int propertyCheck = 0;
+  const auto check = [&](bool expected, bool complete, const CGUIListItem* supplied = nullptr)
+  {
+    SCOPED_TRACE(testing::Message() << "propertyCheck=" << propertyCheck++
+                                    << " expected=" << expected << " complete=" << complete
+                                    << " supplied=" << supplied);
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(movies->Get(WINDOW_ID, supplied), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  info.ResetCache();
+  check(true, true);
+  const auto xmlMovies = list->GetListItem(0, selectedWrapFlags);
+  ASSERT_TRUE(xmlMovies);
+  xmlMovies->SetProperty("id", CVariant("changed"));
+  info.ResetCache();
+  check(false, false);
+  xmlMovies->SetProperty("id", CVariant("movies"));
+  info.ResetCache();
+  check(true, true);
+  xmlMovies->ClearProperty("id");
+  info.ResetCache();
+  check(false, false);
+  xmlMovies->SetProperty("id", CVariant("movies"));
+  info.ResetCache();
+  check(true, true);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(empty->Get(WINDOW_ID));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    dynamic->Get(WINDOW_ID);
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+
+  auto generation = work.SnapshotGuiWork();
+  CGUIMessage select(GUI_MSG_ITEM_SELECT, WINDOW_ID, CHILD_ID, 1);
+  ASSERT_TRUE(list->OnMessage(select));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  ASSERT_EQ(list->GetSelectedItem(), 1);
+  ASSERT_EQ(selectedId(), "tvshows");
+  // The wake is consumed by the next GUI processing pass, which starts by
+  // resetting condition caches. Until that pass, the previous value remains
+  // the cached value in the current processing generation.
+  check(true, true);
+  // Selection publication wakes GUI processing; the next window-manager pass
+  // resets condition caches before evaluating the changed selection.
+  info.ResetCache();
+  check(false, true);
+
+  CFileItem explicitItem("Movies");
+  explicitItem.SetProperty("id", CVariant("movies"));
+  check(true, false, &explicitItem);
+  check(false, true);
+
+  auto* duplicate =
+      new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  info.ResetCache();
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    movies->Get(WINDOW_ID);
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+  ASSERT_TRUE(window->RemoveControl(duplicate));
+  delete duplicate;
+
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool answer{false};
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string& value,
+                  const CFileItem*,
+                  int,
+                  const CGUIInfo& query,
+                  std::string*) const override
+    {
+      if (!answer || query.GetInfo() != LISTITEM_PROPERTY)
+        return false;
+      value = "movies";
+      return true;
+    }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  info.RegisterInfoProvider(&foreign);
+  check(false, false);
+  foreign.answer = true;
+  info.ResetCache();
+  check(true, false);
+  info.UnregisterInfoProvider(&foreign);
+  check(false, true);
+
+  // Identical property values on externally supplied static items are not
+  // evidence that the XML provider owns all future property mutations.
+  std::vector<CGUIStaticItemPtr> external{std::make_shared<CGUIStaticItem>(explicitItem)};
+  list->SetListProvider(std::make_unique<CStaticListProvider>(external));
+  info.ResetCache();
+  check(true, false);
+
+  CXBMCTinyXML duplicatePropertyContent;
+  ASSERT_TRUE(duplicatePropertyContent.Parse(std::string{
+      R"(<content><item><label>Movies</label><property name="id">movies</property><property name="id">movies</property></item></content>)"}));
+  list->SetListProvider(std::make_unique<CStaticListProvider>(
+      duplicatePropertyContent.RootElement(), WINDOW_ID));
+  info.ResetCache();
+  check(true, false);
+
+  ASSERT_TRUE(window->RemoveControl(list));
+  delete list;
+  info.ResetCache();
+  check(false, false);
 }

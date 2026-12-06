@@ -152,7 +152,8 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
                                  int contextWindow,
                                  const CGUIInfo& info,
                                  std::string* fallback,
-                                 bool currentItemQuery) const
+                                 bool currentItemQuery,
+                                 bool managerOwnsUnansweredQuery) const
 {
   const auto unknown = [&]()
   {
@@ -230,7 +231,8 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       HasOnlyKnownProviders();
   const bool absentPvrFinishTime = info.GetInfo() == PVR_EPG_EVENT_FINISH_TIME &&
                                    value.empty() && HasOnlyKnownProviders() && !HasPvrProvider();
-  if (!knownEmptyInput && !absentPvrFinishTime && !(currentVideoMetadata && value.empty()))
+  if (!knownEmptyInput && !absentPvrFinishTime && !(currentVideoMetadata && value.empty()) &&
+      !(managerOwnsUnansweredQuery && info.GetInfo() == LISTITEM_PROPERTY && HasOnlyKnownProviders()))
     unknown();
   return false;
 }

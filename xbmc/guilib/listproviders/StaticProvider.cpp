@@ -9,13 +9,14 @@
 #include "StaticProvider.h"
 
 #include "utils/StringUtils.h"
-#include "utils/TimeUtils.h"
+#include "guilib/GUIProcessingObservation.h"
 #include "utils/XMLUtils.h"
 
+#include <algorithm>
 #include <typeinfo>
 
 CStaticListProvider::CStaticListProvider(const TiXmlElement* element, int parentID)
-  : IListProvider(parentID)
+  : IListProvider(parentID), m_xmlOwned(true)
 {
   assert(element);
 
@@ -44,9 +45,10 @@ CStaticListProvider::CStaticListProvider(const std::vector<CGUIStaticItemPtr>& i
 
 CStaticListProvider::CStaticListProvider(const CStaticListProvider& other)
   : IListProvider(other),
+    m_xmlOwned(other.m_xmlOwned),
     m_defaultItem(other.m_defaultItem),
     m_defaultAlways(other.m_defaultAlways),
-    m_updateTime(other.m_updateTime)
+    m_nextPropertyRefresh(other.m_nextPropertyRefresh)
 {
   for (const auto& item : other.m_items)
   {
@@ -71,18 +73,27 @@ std::unique_ptr<IListProvider> CStaticListProvider::Clone()
 
 bool CStaticListProvider::Update(bool forceRefresh)
 {
+  return UpdateAt(forceRefresh, Clock::now());
+}
+
+bool CStaticListProvider::UpdateAt(bool forceRefresh, Clock::time_point now)
+{
   bool changed = forceRefresh;
+  m_itemPropertiesChanged = false;
   bool updatedProperties{false};
 
-  if (!m_updateTime)
+  const bool hasDynamicProperties = std::ranges::any_of(
+      m_items, [](const auto& item) { return item->HasDynamicProperties(); });
+  constexpr auto interval = std::chrono::seconds(1);
+  if (!hasDynamicProperties)
+    m_nextPropertyRefresh.reset();
+  else if (!m_nextPropertyRefresh)
+    m_nextPropertyRefresh = now + interval;
+  else if (now >= *m_nextPropertyRefresh)
   {
-    m_updateTime = CTimeUtils::GetFrameTime();
-  }
-  else if (CTimeUtils::GetFrameTime() - m_updateTime > 1000)
-  {
-    m_updateTime = CTimeUtils::GetFrameTime();
+    m_nextPropertyRefresh = now + interval;
     for (const auto& i : m_items)
-      i->UpdateProperties(GetParentId());
+      m_itemPropertiesChanged |= i->UpdateProperties(GetParentId());
     updatedProperties = true;
   }
 
@@ -93,15 +104,18 @@ bool CStaticListProvider::Update(bool forceRefresh)
     {
       visibilityChanged = true;
       if (!updatedProperties)
-        i->UpdateProperties(GetParentId());
+        m_itemPropertiesChanged |= i->UpdateProperties(GetParentId());
     }
   }
 
-  if (visibilityChanged)
-    m_updateTime = CTimeUtils::GetFrameTime();
+  if (visibilityChanged && hasDynamicProperties)
+    m_nextPropertyRefresh = now + interval;
+
+  if (m_nextPropertyRefresh)
+    KODI::GUILIB::GUIProcessingObservationScope::ObserveDeadline(*m_nextPropertyRefresh);
 
   changed |= visibilityChanged;
-  return changed; //! @todo Also returned changed if properties are changed (if so, need to update scroll to letter).
+  return changed;
 }
 
 std::optional<bool> CStaticListProvider::TryIsUpdating() const
@@ -109,6 +123,16 @@ std::optional<bool> CStaticListProvider::TryIsUpdating() const
   if (typeid(*this) != typeid(CStaticListProvider))
     return std::nullopt;
   return false;
+}
+
+bool CStaticListProvider::OwnsConstantXmlProperty(const CGUIListItem& item,
+                                                const std::string& name) const
+{
+  // Python supplies shared item objects. Only XML-constructed provider content
+  // (and its owned clones) has the audited static definition lifetime.
+  return m_xmlOwned && typeid(*this) == typeid(CStaticListProvider) &&
+         std::ranges::any_of(m_items, [&](const auto& owned)
+         { return owned.get() == &item && owned->HasConstantXmlProperty(name); });
 }
 
 void CStaticListProvider::Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items)

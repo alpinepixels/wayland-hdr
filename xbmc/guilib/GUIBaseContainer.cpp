@@ -18,6 +18,7 @@
 #include "guilib/GUIListItem.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
 #include "guilib/listproviders/IListProvider.h"
+#include "guilib/listproviders/StaticProvider.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
 #include "input/keymaps/keyboard/KeyIDs.h"
@@ -1311,6 +1312,13 @@ void CGUIBaseContainer::UpdateListProvider(bool forceRefresh /* = false */)
       if (!m_items.empty())
         NotifyControlInformationChanged();
     }
+    else if (m_listProvider->ItemPropertiesChanged())
+    {
+      // The provider retained the item identities. Publish semantic changes
+      // without resetting selection, scrolling, or materialized layouts.
+      SetInvalid();
+      NotifyControlInformationChanged();
+    }
     // always update the scroll by letter, as the list provider may have altered labels
     // while not actually changing the list items.
     UpdateScrollByLetter();
@@ -1725,6 +1733,14 @@ bool CGUIBaseContainer::GetCondition(int condition, int data) const
 std::optional<bool> CGUIBaseContainer::TryIsUpdating() const
 {
   return m_listProvider ? m_listProvider->TryIsUpdating() : std::optional<bool>{false};
+}
+
+bool CGUIBaseContainer::OwnsConstantXmlProperty(const CGUIListItem& item,
+                                               const std::string& name) const
+{
+  const auto* provider = dynamic_cast<const CStaticListProvider*>(m_listProvider.get());
+  return provider && provider->GetParentId() == GetParentID() &&
+         provider->OwnsConstantXmlProperty(item, name);
 }
 
 void CGUIBaseContainer::GetCurrentLayouts()

@@ -54,6 +54,10 @@ public:
    */
   virtual bool Update(bool forceRefresh) = 0;
 
+  // Metadata changed in the most recent Update(), without necessarily
+  // replacing the list. Only providers which observe actual changes opt in.
+  virtual bool ItemPropertiesChanged() const { return false; }
+
   /*! \brief Fetch the current list of items.
    \param items [out] the list to be filled.
    */

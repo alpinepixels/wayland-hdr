@@ -78,7 +78,8 @@ public:
                 int contextWindow,
                 const CGUIInfo& info,
                 std::string* fallback,
-                bool currentItemQuery = false) const;
+                bool currentItemQuery = false,
+                bool managerOwnsUnansweredQuery = false) const;
 
   /*!
    * @brief Get a GUIInfoManager integer value from one of the registered providers.

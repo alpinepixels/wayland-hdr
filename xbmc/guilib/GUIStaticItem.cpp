@@ -16,6 +16,8 @@
 #include "utils/Variant.h"
 #include "utils/XMLUtils.h"
 
+#include <algorithm>
+
 using namespace KODI::GUILIB;
 
 CGUIStaticItem::CGUIStaticItem(const TiXmlElement *item, int parentID) : CFileItem()
@@ -58,6 +60,8 @@ CGUIStaticItem::CGUIStaticItem(const TiXmlElement *item, int parentID) : CFileIt
       SetProperty(name, prop.GetLabel(parentID, true).c_str());
       if (!prop.IsConstant())
         m_info.emplace_back(prop, name);
+      else
+        m_constantXmlProperties.emplace_back(name, GetProperty(name));
     }
     property = property->NextSiblingElement("property");
   }
@@ -72,14 +76,28 @@ CGUIStaticItem::CGUIStaticItem(const CFileItem &item)
 CGUIStaticItem::CGUIStaticItem(const CGUIStaticItem& other)
   : CFileItem(other),
     m_info(other.m_info),
+    m_constantXmlProperties(other.m_constantXmlProperties),
     m_visCondition(other.m_visCondition),
     m_visState(other.m_visState),
     m_clickActions(other.m_clickActions)
 {
 }
 
-void CGUIStaticItem::UpdateProperties(int contextWindow)
+bool CGUIStaticItem::HasConstantXmlProperty(const std::string& name) const
 {
+  const auto matches = [&](const std::string& key) { return StringUtils::EqualsNoCase(key, name); };
+  const auto property = std::ranges::find_if(
+      m_constantXmlProperties, [&](const auto& entry) { return matches(entry.first); });
+  return std::ranges::count_if(m_constantXmlProperties,
+                               [&](const auto& entry) { return matches(entry.first); }) == 1 &&
+         property != m_constantXmlProperties.end() && HasProperty(name) &&
+         GetProperty(name) == property->second &&
+         std::ranges::none_of(m_info, [&](const auto& entry) { return matches(entry.second); });
+}
+
+bool CGUIStaticItem::UpdateProperties(int contextWindow)
+{
+  bool changed = false;
   for (const auto& i : m_info)
   {
     const GUIINFO::CGUIInfoLabel& info = i.first;
@@ -87,16 +105,32 @@ void CGUIStaticItem::UpdateProperties(int contextWindow)
     bool preferTexture = StringUtils::CompareNoCase("label", name, 5) != 0;
     const std::string& value(info.GetLabel(contextWindow, preferTexture));
     if (StringUtils::EqualsNoCase(name, "label"))
+    {
+      changed |= GetLabel() != value;
       SetLabel(value);
+    }
     else if (StringUtils::EqualsNoCase(name, "label2"))
+    {
+      changed |= GetLabel2() != value;
       SetLabel2(value);
-    else if (StringUtils::EqualsNoCase(name, "thumb"))
-      SetArt("thumb", value);
-    else if (StringUtils::EqualsNoCase(name, "icon"))
-      SetArt("icon", value);
+    }
+    else if (StringUtils::EqualsNoCase(name, "thumb") ||
+             StringUtils::EqualsNoCase(name, "icon"))
+    {
+      const std::string key = StringUtils::EqualsNoCase(name, "thumb") ? "thumb" : "icon";
+      const auto& art = GetArt();
+      const auto existing = art.find(key);
+      changed |= existing == art.end() || existing->second != value;
+      SetArt(key, value);
+    }
     else
-      SetProperty(name, value.c_str());
+    {
+      const CVariant property(value.c_str());
+      changed |= !HasProperty(name) || GetProperty(name) != property;
+      SetProperty(name, property);
+    }
   }
+  return changed;
 }
 
 bool CGUIStaticItem::UpdateVisibility(int contextWindow)

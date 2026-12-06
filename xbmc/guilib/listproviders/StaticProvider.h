@@ -11,6 +11,7 @@
 #include "IListProvider.h"
 #include "guilib/GUIStaticItem.h"
 
+#include <chrono>
 #include <vector>
 
 class TiXmlElement;
@@ -26,6 +27,7 @@ public:
   // Implementation of IListProvider
   std::unique_ptr<IListProvider> Clone() override;
   bool Update(bool forceRefresh) override;
+  bool ItemPropertiesChanged() const override { return m_itemPropertiesChanged; }
   std::optional<bool> TryIsUpdating() const override;
   void Fetch(std::vector<std::shared_ptr<CGUIListItem>>& items) override;
   bool OnClick(const std::shared_ptr<CGUIListItem>& item) override;
@@ -34,10 +36,17 @@ public:
   void SetDefaultItem(int item, bool always) override;
   int GetDefaultItem() const override;
   bool AlwaysFocusDefaultItem() const override;
+  bool OwnsConstantXmlProperty(const CGUIListItem& item, const std::string& name) const;
+
+protected:
+  using Clock = std::chrono::steady_clock;
+  bool UpdateAt(bool forceRefresh, Clock::time_point now);
 
 private:
+  bool m_xmlOwned{false};
   int m_defaultItem{-1};
   bool m_defaultAlways{false};
-  unsigned int m_updateTime{0};
+  std::optional<Clock::time_point> m_nextPropertyRefresh;
+  bool m_itemPropertiesChanged{false};
   std::vector<CGUIStaticItemPtr> m_items;
 };

@@ -77,6 +77,7 @@ public:
 
   bool GetCondition(int condition, int data) const override;
   std::optional<bool> TryIsUpdating() const;
+  bool OwnsConstantXmlProperty(const CGUIListItem& item, const std::string& name) const;
   std::string GetLabel(int info) const override;
 
   /*! \brief Set the list provider for this container (for python).

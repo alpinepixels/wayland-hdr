@@ -17,6 +17,7 @@
 #include "GUIAction.h"
 #include "guilib/guiinfo/GUIInfoLabel.h"
 #include "interfaces/info/InfoBool.h"
+#include "utils/Variant.h"
 
 #include <utility>
 #include <vector>
@@ -60,7 +61,10 @@ public:
    periodically recomputed
    \param contextWindow window context to use for any info labels
    */
-  void UpdateProperties(int contextWindow);
+  // Returns true only when an evaluated field actually changes.
+  bool UpdateProperties(int contextWindow);
+  bool HasDynamicProperties() const noexcept { return !m_info.empty(); }
+  bool HasConstantXmlProperty(const std::string& name) const;
 
   /*! \brief update visibility of this item
    \param contextWindow window context to use for any info labels
@@ -83,6 +87,7 @@ public:
 private:
   typedef std::vector< std::pair<KODI::GUILIB::GUIINFO::CGUIInfoLabel, std::string> > InfoVector;
   InfoVector m_info;
+  std::vector<std::pair<std::string, CVariant>> m_constantXmlProperties;
   INFO::InfoPtr m_visCondition;
   bool m_visState;
   CGUIAction m_clickActions;
