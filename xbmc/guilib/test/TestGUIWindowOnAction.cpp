@@ -13351,6 +13351,99 @@ TEST(TestGUIProcessingObservation, ImplicitFocusedContainerConditionRequiresPubl
       WINDOW_ID, CGUIInfo(CONTAINER_SUBITEM, 0)));
 }
 
+TEST(TestGUIProcessingObservation, MediaViewSelectionPublishesEffectiveRouteChanges)
+{
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* marker = new CGUIListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100,
+                                       VERTICAL, CScroller(0), 0);
+  window->AddControl(marker);
+  marker->SetVisible(true, true);
+  CGUIListContainer first(WINDOW_ID, CHILD_ID + 10, 0, 0, 100, 100,
+                          VERTICAL, CScroller(0), 0);
+  CGUIListContainer second(WINDOW_ID, CHILD_ID + 11, 0, 0, 100, 100,
+                           VERTICAL, CScroller(0), 0);
+  const auto condition = "Control.IsVisible(" + std::to_string(CHILD_ID) + ")";
+  first.SetVisibleCondition(condition);
+  second.SetVisibleCondition(condition);
+  ASSERT_TRUE(first.HasVisibleCondition());
+  ASSERT_TRUE(second.HasVisibleCondition());
+
+  // Seed the already-established view route without requiring localisation of
+  // the view-as button. Detached fixture controls isolate view publication
+  // from ordinary indexed control visibility notifications.
+  class CEstablishedView : public CGUIViewControl
+  {
+  public:
+    void Seed(CGUIControl& a, CGUIControl& b)
+    {
+      Reset();
+      AddView(&a);
+      AddView(&b);
+      m_visibleViews = {&a, &b};
+      m_currentView = 0;
+    }
+  } view;
+  view.SetParentWindow(*window);
+  view.Seed(first, second);
+  ASSERT_EQ(view.GetCurrentControl(), first.GetID());
+  auto generation = work.SnapshotGuiWork();
+  view.SetCurrentView(first.GetID());
+  ASSERT_EQ(view.GetCurrentControl(), first.GetID());
+  ASSERT_EQ(view.GetViewModeCount(), 2);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  // Rebuilding the visible collection can remove the effective route without
+  // assigning a new m_currentView. The early return must still publish.
+  marker->SetVisible(false);
+  generation = work.SnapshotGuiWork();
+  view.SetCurrentView(first.GetID());
+  EXPECT_EQ(view.GetCurrentControl(), -1);
+  EXPECT_EQ(view.GetViewModeCount(), 0);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  view.SetCurrentView(first.GetID());
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  view.Seed(first, second);
+  generation = work.SnapshotGuiWork();
+  view.Reset();
+  EXPECT_EQ(view.GetCurrentControl(), -1);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  generation = work.SnapshotGuiWork();
+  view.Reset();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  // Neither a legacy ID-only caller nor an unregistered same-ID object owns
+  // a native publication route.
+  view.SetParentWindow(WINDOW_ID);
+  view.Seed(first, second);
+  generation = work.SnapshotGuiWork();
+  view.Reset();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  CGUIWindow unregistered(WINDOW_ID, "");
+  view.SetParentWindow(unregistered);
+  view.Seed(first, second);
+  generation = work.SnapshotGuiWork();
+  view.Reset();
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+}
+
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

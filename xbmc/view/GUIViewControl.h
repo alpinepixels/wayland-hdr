@@ -14,6 +14,7 @@
 #include <vector>
 
 class CGUIControl;
+class CGUIWindow;
 class CFileItemList;
 
 class CGUIViewControl
@@ -24,6 +25,7 @@ public:
 
   void Reset();
   void SetParentWindow(int window);
+  void SetParentWindow(CGUIWindow& window);
   void AddView(const CGUIControl *control);
   void SetViewControlID(int control);
 
@@ -64,4 +66,10 @@ protected:
   int m_viewAsControl;
   int m_parentWindow;
   int m_currentView;
+
+private:
+  void NotifyViewInformationChanged() const;
+  // Non-owning identity of the window embedding this view control. Legacy
+  // ID-only callers do not establish a semantic publication owner.
+  const CGUIWindow* m_informationOwner{nullptr};
 };

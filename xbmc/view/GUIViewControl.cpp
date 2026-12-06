@@ -12,7 +12,9 @@
 #include "FileItemList.h"
 #include "GUIInfoManager.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "guilib/GUIComponent.h"
+#include "guilib/GUIWindow.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/IGUIContainer.h"
 #include "guilib/WindowIDs.h"
@@ -35,9 +37,14 @@ CGUIViewControl::~CGUIViewControl(void) = default;
 
 void CGUIViewControl::Reset()
 {
+  // OnWindowUnload may already have released the controls. Do not dereference
+  // the previous view pointers when publishing the disappearance of the route.
+  const bool hadVisibleViews = !m_visibleViews.empty();
   m_currentView = -1;
   m_visibleViews.clear();
   m_allViews.clear();
+  if (hadVisibleViews)
+    NotifyViewInformationChanged();
 }
 
 void CGUIViewControl::AddView(const CGUIControl *control)
@@ -54,6 +61,26 @@ void CGUIViewControl::SetViewControlID(int control)
 void CGUIViewControl::SetParentWindow(int window)
 {
   m_parentWindow = window;
+  m_informationOwner = nullptr;
+}
+
+void CGUIViewControl::SetParentWindow(CGUIWindow& window)
+{
+  m_parentWindow = window.GetID();
+  m_informationOwner = &window;
+}
+
+void CGUIViewControl::NotifyViewInformationChanged() const
+{
+  // As with indexed control publication, an ID alone is not registration
+  // authority. A replaced or detached window must not wake the owner.
+  if (!m_informationOwner)
+    return;
+  auto port = CServiceBroker::GetAppPort();
+  auto* gui = CServiceBroker::GetGUI();
+  if (port && gui && CServiceBroker::GetWinSystem() &&
+      gui->GetWindowManager().GetWindow(m_parentWindow) == m_informationOwner)
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CGUIViewControl::SetCurrentView(int viewMode, bool bRefresh /* = false */)
@@ -63,7 +90,16 @@ void CGUIViewControl::SetCurrentView(int viewMode, bool bRefresh /* = false */)
   if (m_currentView >= 0 && m_currentView < (int)m_visibleViews.size())
     previousView = m_visibleViews[m_currentView];
 
+  // The visible-view rebuild can change the effective route even when the
+  // numeric index is unchanged, or when no suitable new view exists.
+  const auto previousViews = m_visibleViews;
+  const int previousIndex = m_currentView;
   UpdateViewVisibility();
+  const auto publishViewChange = [&]()
+  {
+    if (previousIndex != m_currentView || previousViews != m_visibleViews)
+      NotifyViewInformationChanged();
+  };
 
   // viewMode is of the form TYPE << 16 | ID
   VIEW_TYPE type = (VIEW_TYPE)(viewMode >> 16);
@@ -83,10 +119,14 @@ void CGUIViewControl::SetCurrentView(int viewMode, bool bRefresh /* = false */)
     newView = GetView(VIEW_TYPE_NONE, 0);
 
   if (newView < 0)
+  {
+    publishViewChange();
     return;
+  }
 
   m_currentView = newView;
   CGUIControl *pNewView = m_visibleViews[m_currentView];
+  publishViewChange();
 
   // make only current control visible...
   for (ciViews view = m_allViews.begin(); view != m_allViews.end(); ++view)

@@ -242,7 +242,7 @@ bool CGUIMediaWindow::Load(TiXmlElement *pRootElement)
 
   // configure our view control
   m_viewControl.Reset();
-  m_viewControl.SetParentWindow(GetID());
+  m_viewControl.SetParentWindow(*this);
   TiXmlElement *element = pRootElement->FirstChildElement("views");
   if (element && element->FirstChild())
   { // format is <views>50,29,51,95</views>
