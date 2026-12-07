@@ -14665,6 +14665,96 @@ TEST(TestGUIProcessingObservation, SelectedMetadataMapsUseNativeStaticAndPanelOw
   }
 }
 
+TEST(TestGUIProcessingObservation, NativeSelectedRowDisplayLabelsUsePublishedOwnership)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* control = new CGUIFixedListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL,
+                                             CScroller(0), 0, 0, 0, 0, FixedListAlignY::CENTER);
+  window->AddControl(control);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  control->LoadLayout(layout.RootElement());
+  control->AllocResources();
+  CXBMCTinyXML content;
+  ASSERT_TRUE(content.Parse(std::string{R"(<content><item><label>Movies</label></item></content>)"}));
+  control->SetListProvider(std::make_unique<CStaticListProvider>(content.RootElement(), WINDOW_ID));
+  control->SetFocus(true);
+  CGUIMessage focused(GUI_MSG_FOCUSED, WINDOW_ID, CHILD_ID);
+  ASSERT_TRUE(window->OnMessage(focused));
+  auto row = std::dynamic_pointer_cast<CFileItem>(control->GetListItem(0));
+  ASSERT_TRUE(row);
+  ASSERT_TRUE(control->OwnsPublishedStaticMetadata(*row));
+  ASSERT_FALSE(row->HasMutableMediaTags());
+
+  row->SetSortLabel(std::wstring(L"Movies"));
+  const auto read = [&](const std::string& name, const std::string& expected, bool complete)
+  {
+    const int label = info.TranslateString(name);
+    ASSERT_GT(label, 0) << name;
+    for (bool image : {false, true})
+    {
+      info.ResetCache();
+      GUIProcessingObservationScope scope(std::nullopt, true);
+      EXPECT_EQ(image ? info.GetImage(label, WINDOW_ID) : info.GetLabel(label, WINDOW_ID), expected)
+          << name;
+      EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete) << name;
+    }
+  };
+  for (const auto& prefix : {std::string("ListItem."),
+                             "Container(" + std::to_string(CHILD_ID) + ").ListItem."})
+  {
+    read(prefix + "SortLetter", "M", true);
+    for (const auto* name : {"VideoResolution", "VideoAspect", "AudioChannels"})
+      read(prefix + name, "", true);
+  }
+  auto generation = work.SnapshotGuiWork();
+  row->SetSortLabel(std::wstring(L"Shows"));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  read("ListItem.SortLetter", "S", true);
+  // A supplied row is not authority, even when it is the same object.
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(info.GetItemLabel(row.get(), WINDOW_ID, LISTITEM_SORT_LETTER), "S");
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete);
+  }
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(row->GetVideoInfoTag());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  read("ListItem.SortLetter", "S", true);
+  // The populated-tag path remains conservative. Do not assume provider
+  // values for empty allocated tags; just inspect the actual read witness.
+  for (const auto* name : {"VideoResolution", "VideoAspect", "AudioChannels"})
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    info.GetLabel(info.TranslateString(std::string("ListItem.") + name), WINDOW_ID);
+    EXPECT_FALSE(scope.GetObservation().informationDependenciesComplete) << name;
+  }
+  *row = CFileItem{};
+  ASSERT_FALSE(row->HasMutableMediaTags());
+  read("ListItem.VideoResolution", "", true);
+  ASSERT_TRUE(window->RemoveControl(control));
+  delete control;
+}
+
 TEST(TestGUIProcessingObservation, NativeStaticTagAbsencePublishesPresenceTransitions)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

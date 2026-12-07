@@ -12244,8 +12244,16 @@ std::optional<bool> CGUIInfoManager::TryGetContainerUpdating(int condition, int 
 
 namespace
 {
+// Display labels that use the ordinary item-label/image fallback. A selected
+// row must establish its own ownership witness before using that route.
+bool IsSelectedRowDisplayLabel(int id)
+{
+  return id == LISTITEM_SORT_LETTER || id == LISTITEM_VIDEO_RESOLUTION ||
+         id == LISTITEM_VIDEO_ASPECT || id == LISTITEM_AUDIO_CHANNELS;
+}
+
 // This admits only the current selected row, not absolute, relative or
-// scrolling-position reads. It does not certify any populated item metadata.
+// scrolling-position reads. It does not certify populated mutable tag metadata.
 bool IsSelectedMetadataRead(const CGUIInfo& info)
 {
   const auto flags = info.GetInfoFlag();
@@ -12269,7 +12277,7 @@ bool IsSelectedMetadataRead(const CGUIInfo& info)
     case LISTITEM_IS_STEREOSCOPIC:
       return true;
     default:
-      return false;
+      return IsSelectedRowDisplayLabel(info.GetInfo());
   }
 }
 
@@ -12351,6 +12359,10 @@ bool CanObserveSelectedMetadata(int contextWindow,
                            container->OwnsPublishedStaticMetadata(*selected);
   if (mapRead)
     return container->OwnsPublishedDirectoryMetadata(*selected) || ownedStatic;
+  // Sort-label changes use the same effective metadata publication as direct
+  // row reads; they do not depend on the contents of media tags.
+  if (info.GetInfo() == LISTITEM_SORT_LETTER)
+    return ownedStatic && selected->IsFileItem();
 
   // The measured tag queries are absent on tagless XML-owned rows. Any
   // transition to mutable media/PVR tags publishes a metadata change. Once
@@ -12836,6 +12848,16 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& info,
       if (m_infoProviders.HasOnlyKnownProviders() &&
           CanObserveSelectedMetadata(contextWindow, info, item.get()))
       {
+        if (IsSelectedRowDisplayLabel(info.GetInfo()))
+        {
+          // Ordinary ListItem labels are resolved outside the list-layout
+          // traversal. Transfer the verified selected-row ownership only for
+          // this exact lookup. Preserve the actual provider and manager
+          // fallbacks (notably the nonempty sort-letter result).
+          GUIProcessingObservationScope::PublishedStaticRowScope rowScope(item.get());
+          return GetMultiInfoItemImage(static_cast<CFileItem*>(item.get()), contextWindow, info,
+                                       fallback);
+        }
         // Preserve the entire provider chain. Only the manager's own map
         // fallback is certified; a provider answer retains its own witness.
         std::string value;
