@@ -612,6 +612,13 @@ public:
   std::vector<std::shared_ptr<IAddon>> GetOrphanedDependencies() const;
 
 private:
+  friend struct CAddonMgrGuiDependencyTestAccess;
+  // Membership helpers require m_critSection to be held by the caller.
+  std::set<std::string, std::less<>> EnabledAddonIds() const;
+  void ReplaceAddonMembership(
+      AddonInfoMap installed,
+      std::map<std::string, AddonDisabledReason, std::less<>> disabled);
+
   CAddonMgr& operator=(CAddonMgr const&) = delete;
 
   VECADDONS m_updateableAddons;

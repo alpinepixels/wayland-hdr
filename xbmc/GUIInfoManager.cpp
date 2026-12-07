@@ -12503,6 +12503,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
            (info.GetInfo() == CONTAINER_ISUPDATING && info.GetData1()) ||
            info.GetInfo() == SYSTEM_HAS_RESOURCE_STATISTIC ||
            info.GetInfo() == SYSTEM_HAS_ALARM ||
+           info.GetInfo() == SYSTEM_ADDON_IS_ENABLED ||
            info.GetInfo() == CONTROL_IS_VISIBLE || info.GetInfo() == CONTROL_IS_ENABLED ||
            info.GetInfo() == CONTROL_HAS_FOCUS || info.GetInfo() == CONTROL_GROUP_HAS_FOCUS ||
            IsSelectedMetadataRead(info) || CanObserveManagerBooleanDependency(info);

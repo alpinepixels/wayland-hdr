@@ -369,6 +369,8 @@ bool CGUIInfoProviders::GetBool(bool& value,
             m_systemGUIInfo.ObserveResourceInformation(info) ||
             m_systemGUIInfo.ObserveDisplayInformation(info) ||
             m_systemGUIInfo.ObserveClockInformation(info))) ||
+          (provider == &m_addonsGUIInfo && id == SYSTEM_ADDON_IS_ENABLED &&
+           HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && id == VIDEOPLAYER_IS_STEREOSCOPIC &&
            HasOnlyKnownProviders()) ||
           (currentItemMetadata && provider == &m_videoGUIInfo && id == VIDEOPLAYER_CONTENT) ||

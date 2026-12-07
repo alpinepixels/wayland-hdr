@@ -118,6 +118,19 @@
 
 #include <gtest/gtest.h>
 
+namespace ADDON
+{
+struct CAddonMgrGuiDependencyTestAccess
+{
+  static void Replace(CAddonMgr& manager, AddonInfoMap installed,
+                      std::map<std::string, AddonDisabledReason, std::less<>> disabled)
+  {
+    std::unique_lock lock(manager.m_critSection);
+    manager.ReplaceAddonMembership(std::move(installed), std::move(disabled));
+  }
+};
+} // namespace ADDON
+
 namespace
 {
 
@@ -11150,6 +11163,75 @@ TEST(TestGUIProcessingObservation, NativeGpuTemperatureUsesResourcePublicationAu
     });
     EXPECT_FALSE(system.ObserveResourceInformation(query));
   }
+}
+
+TEST(TestGUIProcessingObservation, EnabledAddonMembershipUsesPublishedState)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CScopedImageWakePort port;
+  auto& work = port.current->WorkAvailable();
+  class TestServices : public CServiceManager
+  {
+  public:
+    TestServices() { m_addonMgr = std::make_unique<ADDON::CAddonMgr>(); }
+  };
+  struct RestoreServices
+  {
+    RestoreServices() : previous(std::move(g_application.m_ServiceManager))
+    {
+      g_application.m_ServiceManager = std::make_unique<TestServices>();
+    }
+    ~RestoreServices()
+    {
+      g_application.m_ServiceManager.reset();
+      g_application.m_ServiceManager = std::move(previous);
+    }
+    std::unique_ptr<CServiceManager> previous;
+  } restore;
+  auto& manager = CServiceBroker::GetAddonMgr();
+  CGUIInfoManager info;
+  auto expression = info.Register("System.AddonIsEnabled(skin.test.membership)", WINDOW_ID);
+  ASSERT_TRUE(expression);
+  const auto check = [&](bool expected)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  };
+  CXBMCTinyXML2 xml;
+  ASSERT_TRUE(xml.Parse(std::string{R"(<addon id="skin.test.membership" name="Membership test" version="1.0.0">
+    <extension point="xbmc.gui.skin"/>
+    <extension point="xbmc.addon.metadata"><platform>all</platform></extension>
+  </addon>)"}));
+  auto addon = ADDON::CAddonInfoBuilder::Generate(xml.RootElement(), ADDON::RepositoryDirInfo{});
+  ASSERT_NE(addon, nullptr);
+  ADDON::AddonInfoMap installed{{"skin.test.membership", addon}};
+  // The disabled reason itself is not part of the observed boolean.
+  const auto disabled = static_cast<ADDON::AddonDisabledReason>(0);
+  using Access = ADDON::CAddonMgrGuiDependencyTestAccess;
+  check(false);
+  auto generation = work.SnapshotGuiWork();
+  Access::Replace(manager, installed, {});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true);
+  generation = work.SnapshotGuiWork();
+  Access::Replace(manager, installed, {});
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  Access::Replace(manager, installed, {{"skin.test.membership", disabled}});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false);
+  generation = work.SnapshotGuiWork();
+  Access::Replace(manager, {}, {});
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  check(false);
+  Access::Replace(manager, installed, {});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true);
+  generation = work.SnapshotGuiWork();
+  Access::Replace(manager, {}, {});
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false);
 }
 
 TEST(TestGUIProcessingObservation, ProfileCountAndStereoUsePublishedState)

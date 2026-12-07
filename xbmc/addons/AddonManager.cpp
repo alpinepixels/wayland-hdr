@@ -21,6 +21,7 @@
 #include "addons/AddonSystemSettings.h"
 #include "addons/AddonUpdateRules.h"
 #include "addons/IAddon.h"
+#include "application/AppInboundProtocol.h"
 #include "addons/addoninfo/AddonInfo.h"
 #include "addons/addoninfo/AddonInfoBuilder.h"
 #include "addons/addoninfo/AddonType.h"
@@ -60,6 +61,12 @@ std::map<AddonType, IAddonMgrCallback*> CAddonMgr::m_managers;
 
 namespace
 {
+void NotifyAddonMembershipChange()
+{
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
 bool LoadManifest(std::set<std::string, std::less<>>& system,
                   std::set<std::string, std::less<>>& optional)
 {
@@ -141,8 +148,7 @@ bool CAddonMgr::Init()
   if (!m_database->Open())
   {
     CLog::Log(LOGFATAL, "ADDONS: Failed to open database");
-    m_installedAddons.clear();
-    m_disabled.clear();
+    ReplaceAddonMembership({}, {});
     m_updateableAddons.clear();
     m_updateRules = std::make_unique<CAddonUpdateRules>();
     return false;
@@ -703,6 +709,7 @@ bool CAddonMgr::FindAddon(const std::string& addonId,
   m_database->GetInstallData(it->second);
   CLog::Log(LOGINFO, "Addon Manager: Found addon: '{} v{}'", addonId, addonVersion.asString());
 
+  const auto previousEnabled = EnabledAddonIds();
   m_installedAddons[addonId] = it->second; // insert/replace entry
   m_database->AddInstalledAddon(it->second, origin);
 
@@ -710,6 +717,8 @@ bool CAddonMgr::FindAddon(const std::string& addonId,
   std::map<std::string, AddonDisabledReason, std::less<>> tmpDisabled;
   m_database->GetDisabled(tmpDisabled);
   m_disabled = std::move(tmpDisabled);
+  if (EnabledAddonIds() != previousEnabled)
+    NotifyAddonMembershipChange();
 
   m_updateRules->RefreshRulesMap(*m_database);
   return true;
@@ -740,12 +749,10 @@ bool CAddonMgr::FindAddons()
               addon->Version().asString());
   }
 
-  m_installedAddons = std::move(installedAddons);
-
-  // Reload caches
+  // Reload caches and publish the complete enabled membership together.
   std::map<std::string, AddonDisabledReason, std::less<>> tmpDisabled;
   m_database->GetDisabled(tmpDisabled);
-  m_disabled = std::move(tmpDisabled);
+  ReplaceAddonMembership(std::move(installedAddons), std::move(tmpDisabled));
 
   m_updateRules->RefreshRulesMap(*m_database);
 
@@ -768,7 +775,10 @@ bool CAddonMgr::UnloadAddon(const std::string& addonId)
     return false;
   }
 
+  const bool wasEnabled = IsAddonEnabled(addonId);
   m_installedAddons.erase(addonId);
+  if (wasEnabled)
+    NotifyAddonMembershipChange();
   CLog::LogF(LOGDEBUG, "{} unloaded", addonId);
 
   lock.unlock();
@@ -822,7 +832,10 @@ bool CAddonMgr::LoadAddon(const std::string& addonId,
 void CAddonMgr::OnPostUnInstall(const std::string& id)
 {
   std::unique_lock lock(m_critSection);
+  const bool wasEnabled = IsAddonEnabled(id);
   m_disabled.erase(id);
+  if (IsAddonEnabled(id) != wasEnabled)
+    NotifyAddonMembershipChange();
   RemoveAllUpdateRulesFromList(id);
   CServiceBroker::GetResourcesComponent().GetLocalizeStrings().ClearAddonStrings(id);
   m_events.Publish(AddonEvents::UnInstalled(id));
@@ -870,8 +883,11 @@ bool CAddonMgr::DisableAddon(const std::string& id, AddonDisabledReason disabled
     return true; //already disabled
   if (!m_database->DisableAddon(id, disabledReason))
     return false;
+  const bool wasEnabled = IsAddonEnabled(id);
   if (!m_disabled.try_emplace(id, disabledReason).second)
     return false;
+  if (wasEnabled)
+    NotifyAddonMembershipChange();
 
   //success
   CLog::Log(LOGDEBUG, "CAddonMgr: {} disabled", id);
@@ -929,6 +945,8 @@ bool CAddonMgr::EnableSingle(const std::string& id)
   if (!m_database->EnableAddon(id))
     return false;
   m_disabled.erase(id);
+  if (IsAddonEnabled(id))
+    NotifyAddonMembershipChange();
 
   // If enabling a repo add-on without an origin, set its origin to its own id
   if (addon->HasType(AddonType::REPOSITORY) && addon->Origin().empty())
@@ -1010,6 +1028,30 @@ bool CAddonMgr::IsAddonInstalled(const std::string& ID) const
   // the base CAddon. This preserves IsAddonInstalled's existence semantics without constructing
   // an addon or selecting a running instance.
   return it != m_installedAddons.end() && it->second && !it->second->ID().empty();
+}
+
+std::set<std::string, std::less<>> CAddonMgr::EnabledAddonIds() const
+{
+  std::set<std::string, std::less<>> enabled;
+  for (const auto& [id, addon] : m_installedAddons)
+  {
+    if (addon && !addon->ID().empty() && !m_disabled.contains(id))
+      enabled.insert(id);
+  }
+  return enabled;
+}
+
+void CAddonMgr::ReplaceAddonMembership(
+    AddonInfoMap installed,
+    std::map<std::string, AddonDisabledReason, std::less<>> disabled)
+{
+  // The caller holds m_critSection. Compare the observable enabled set, not
+  // metadata identity or disabled reasons. The GUI reads under the same lock.
+  const auto previousEnabled = EnabledAddonIds();
+  m_installedAddons = std::move(installed);
+  m_disabled = std::move(disabled);
+  if (EnabledAddonIds() != previousEnabled)
+    NotifyAddonMembershipChange();
 }
 
 bool CAddonMgr::IsAddonEnabled(const std::string& ID) const
