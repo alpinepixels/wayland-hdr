@@ -1350,3 +1350,168 @@ TEST(TestApplicationPresentationPolicy, PlaybackStartupShutdownReleasesCurrentAn
     EXPECT_TRUE(request->GetStartupWaitEvent().Wait(0ms));
   }
 }
+
+
+namespace
+{
+// Exercise the actual owner-side one-shot service with an exclusive fake dialog lease.
+struct StartupIndicatorFixture
+{
+  using Clock = CPlaybackStartupIndicator::Clock;
+  using Token = CPlaybackStartupIndicator::Token;
+  using Completion = CPlaybackRequestIdentity::StartupCompletion;
+  CPlaybackStartupIndicator indicator;
+  PlaybackRequestIdentity current;
+  Token visible;
+  Clock::time_point now{};
+  int begins{};
+  int ends{};
+  bool available{true};
+  auto End()
+  {
+    return [this](const Token& token)
+    {
+      if (visible == token)
+      {
+        visible.reset();
+        ++ends;
+      }
+    };
+  }
+  void Arm(const PlaybackRequestIdentity& request)
+  {
+    current = request;
+    indicator.Arm(request, now, End());
+  }
+  void Service()
+  {
+    indicator.Service(now, [&](const auto& request) { return request == current; },
+                      [] { return std::make_shared<CFileItem>(); },
+                      [&](const Token& token)
+                      {
+                        ++begins;
+                        if (!available || visible)
+                          return false;
+                        visible = token;
+                        return true;
+                      }, End());
+  }
+};
+} // namespace
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupIndicatorUsesOneShotDeadline)
+{
+  using namespace std::chrono_literals;
+  StartupIndicatorFixture f;
+  const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+  f.Arm(request);
+  ASSERT_EQ(f.now + 100ms, f.indicator.Deadline());
+  EXPECT_EQ(0, f.begins);
+  f.now += 99ms;
+  f.Service();
+  EXPECT_EQ(0, f.begins);
+  f.now += 1ms;
+  f.Service();
+  ASSERT_TRUE(f.visible);
+  EXPECT_FALSE(f.indicator.Deadline());
+  f.Service();
+  EXPECT_EQ(1, f.begins);
+  request->ResolveStartupWait(StartupIndicatorFixture::Completion::AV_STARTED);
+  f.Service();
+  EXPECT_FALSE(f.visible);
+  EXPECT_EQ(1, f.ends);
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupIndicatorEarlyCompletionNeverOpens)
+{
+  using namespace std::chrono_literals;
+  for (auto completion : {StartupIndicatorFixture::Completion::AV_STARTED,
+                          StartupIndicatorFixture::Completion::TERMINAL,
+                          StartupIndicatorFixture::Completion::ADMISSION_CLOSED})
+  {
+    StartupIndicatorFixture f;
+    const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+    f.Arm(request);
+    request->ResolveStartupWait(completion);
+    f.now += 100ms;
+    f.Service();
+    EXPECT_EQ(0, f.begins);
+    EXPECT_FALSE(f.indicator.Deadline());
+    f.Arm(request);
+    EXPECT_FALSE(f.indicator.Deadline());
+  }
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupIndicatorSupersessionReleasesOnlyOldLease)
+{
+  using namespace std::chrono_literals;
+  StartupIndicatorFixture f;
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  f.Arm(a);
+  f.now += 100ms;
+  f.Service();
+  const auto old = f.visible;
+  ASSERT_TRUE(old);
+  f.current = b; // Activation may arrive before the successor's start message.
+  f.Service();
+  EXPECT_FALSE(f.visible);
+  f.Arm(b);
+  f.now += 100ms;
+  f.Service();
+  ASSERT_TRUE(f.visible);
+  EXPECT_NE(old, f.visible);
+  a->ResolveStartupWait(StartupIndicatorFixture::Completion::TERMINAL);
+  f.End()(old);
+  f.Service();
+  EXPECT_TRUE(f.visible);
+  EXPECT_EQ(1, f.ends);
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupIndicatorDoesNotRetryDismissedOrUnavailableLease)
+{
+  using namespace std::chrono_literals;
+  for (const bool available : {false, true})
+  {
+    StartupIndicatorFixture f;
+    f.available = available;
+    const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+    f.Arm(request);
+    f.now += 100ms;
+    f.Service();
+    ASSERT_EQ(1, f.begins);
+    f.visible.reset(); // The dialog's own Back/close releases its lease.
+    f.available = true;
+    f.Arm(request); // Duplicate start must not reset the delay or reopen it.
+    f.now += 500ms;
+    f.Service();
+    EXPECT_EQ(1, f.begins);
+    EXPECT_FALSE(f.visible);
+    EXPECT_FALSE(f.indicator.Deadline());
+    f.indicator.Retire(f.End());
+    EXPECT_EQ(0, f.ends);
+  }
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupIndicatorReentrantBeginCannotRetainObsoleteLease)
+{
+  using namespace std::chrono_literals;
+  StartupIndicatorFixture f;
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  f.Arm(a);
+  f.now += 100ms;
+  f.indicator.Service(f.now, [&](const auto& request) { return request == f.current; },
+                      [] { return std::make_shared<CFileItem>(); },
+                      [&](const StartupIndicatorFixture::Token& token)
+                      {
+                        f.visible = token;
+                        f.Arm(b);
+                        return true;
+                      }, f.End());
+  EXPECT_FALSE(f.visible);
+  EXPECT_EQ(f.now + 100ms, f.indicator.Deadline());
+  f.now += 100ms;
+  f.Service();
+  EXPECT_TRUE(f.visible);
+}

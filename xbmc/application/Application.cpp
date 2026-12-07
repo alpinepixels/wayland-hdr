@@ -5694,6 +5694,8 @@ bool CApplication::Stop(int exitCode)
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   appPlayer->ClosePlaybackAdmission();
+  if (m_pMsgHandling)
+    m_pMsgHandling->RetirePlaybackStartupIndicator();
 
   // Retire any playback-start wait before stopping its
   // producer. Shutdown cancellation is not AV readiness.
@@ -6772,12 +6774,20 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
 
 std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const
 {
-  return KODI::APPLICATION::EarliestOwnerDeadline(m_slowTimer.GetRunningDeadline(500ms),
-                                                   m_restartPlayerTimer.GetRunningDeadline(3s));
+  const auto existing = KODI::APPLICATION::EarliestOwnerDeadline(
+      m_slowTimer.GetRunningDeadline(500ms), m_restartPlayerTimer.GetRunningDeadline(3s));
+  return KODI::APPLICATION::EarliestOwnerDeadline(
+      existing, m_pMsgHandling ? m_pMsgHandling->PlaybackStartupDeadline() : std::nullopt);
 }
 
 void CApplication::ServiceApplicationMaintenance()
 {
+  if (m_bStop)
+    return;
+
+  // Startup indicators use the same owner deadline as other one-shot work.
+  if (m_pMsgHandling)
+    m_pMsgHandling->ServicePlaybackStartupIndicator();
   if (m_bStop)
     return;
 

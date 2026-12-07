@@ -477,6 +477,33 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
   }
 }
 
+void CApplicationMessageHandling::ServicePlaybackStartupIndicator()
+{
+  if (!m_playbackStartupIndicator.HasRequest())
+    return;
+  const auto player = m_app.GetComponent<CApplicationPlayer>();
+  m_playbackStartupIndicator.Service(
+      CPlaybackStartupIndicator::Clock::now(),
+      [&](const PlaybackRequestIdentity& request)
+      {
+        return player->IsPlaybackAdmissionOpen() && player->IsPlaybackNotificationCurrent(request);
+      },
+      [] { return std::make_shared<CFileItem>(); },
+      [](const auto& token)
+      {
+        // Historically Back dismissed the startup wait; its return value was
+        // ignored by the playback-start recipient. Do not stop the player here.
+        return CGUIDialogBusy::BeginNavigation(token, [] {});
+      },
+      [](const auto& token) { CGUIDialogBusy::EndNavigation(token); });
+}
+
+void CApplicationMessageHandling::RetirePlaybackStartupIndicator()
+{
+  m_playbackStartupIndicator.Retire(
+      [](const auto& token) { CGUIDialogBusy::EndNavigation(token); });
+}
+
 bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 {
   const auto request = message.GetPlaybackRequestIdentity();
@@ -600,12 +627,25 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       if (!appPlayer->IsPlaybackNotificationCurrent(request))
         return true;
 
-      // we don't want a busy dialog when switching channels
+      // Retire the obsolete lease even when the successor does not need a dialog.
+      ServicePlaybackStartupIndicator();
+      if (!m_app.IsPlaybackAdmissionOpen() || !appPlayer->IsPlaybackNotificationCurrent(request))
+        return true;
+
+      // We don't want a busy dialog when switching channels.
       if (!m_app.CurrentFileItem().IsLiveTV() ||
           (!appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingAudio()))
-        CGUIDialogBusy::WaitOnEvent(request ? request->GetStartupWaitEvent() : m_app.m_legacyPlayerEvent,
-                                   100, true,
-                                   CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS);
+      {
+        if (request)
+        {
+          m_playbackStartupIndicator.Arm(
+              request, CPlaybackStartupIndicator::Clock::now(),
+              [](const auto& token) { CGUIDialogBusy::EndNavigation(token); });
+        }
+        else
+          CGUIDialogBusy::WaitOnEvent(m_app.m_legacyPlayerEvent, 100, true,
+                                     CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS);
+      }
 
       return true;
     }
@@ -719,6 +759,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
       m_app.CompletePlaybackStartupWait(
           request, CPlaybackRequestIdentity::StartupCompletion::TERMINAL);
+      ServicePlaybackStartupIndicator();
+      if (request && !m_app.GetComponent<CApplicationPlayer>()->IsPlaybackNotificationCurrent(request))
+        return true;
       m_app.ResetCurrentItem();
       m_app.PlaybackCleanup();
 
@@ -742,6 +785,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
       m_app.CompletePlaybackStartupWait(
           request, CPlaybackRequestIdentity::StartupCompletion::TERMINAL);
+      ServicePlaybackStartupIndicator();
+      if (request && !m_app.GetComponent<CApplicationPlayer>()->IsPlaybackNotificationCurrent(request))
+        return true;
 
       if (const auto stackHelper{m_app.GetComponent<CApplicationStackHelper>()};
           m_app.IsPlaybackAdmissionOpen() &&
@@ -800,6 +846,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
                                                          m_app.CurrentFileItemPtr(), param);
       m_app.CompletePlaybackStartupWait(
           request, CPlaybackRequestIdentity::StartupCompletion::AV_STARTED);
+      ServicePlaybackStartupIndicator();
+      if (request && !m_app.GetComponent<CApplicationPlayer>()->IsPlaybackNotificationCurrent(request))
+        return true;
 #ifdef HAS_PYTHON
       // informs python script currently running playback has started
       // (does nothing if python is not loaded)
@@ -886,6 +935,9 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       if (request)
         m_app.CompletePlaybackStartupWait(
             request, CPlaybackRequestIdentity::StartupCompletion::TERMINAL);
+      ServicePlaybackStartupIndicator();
+      if (request && !m_app.GetComponent<CApplicationPlayer>()->IsPlaybackNotificationCurrent(request))
+        return true;
       MESSAGING::HELPERS::ShowOKDialogText(CVariant{16026}, CVariant{16027});
       return true;
 

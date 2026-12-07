@@ -13,6 +13,7 @@
 #include "GUIUserMessages.h"
 #include "ServiceBroker.h"
 #include "URL.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationStackHelper.h"
@@ -66,7 +67,13 @@ void CApplicationPlayerCallback::OnPlaybackRequestActivated(const PlaybackReques
 {
   const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
   if (player)
+  {
     player->ActivatePlaybackNotificationRequest(request);
+    // Supersession can resolve the old request before its successor posts a
+    // start notification. Wake the owner to retire the old busy lease.
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
 }
 
 void CApplicationPlayerCallback::OnPlayBackEnded()
