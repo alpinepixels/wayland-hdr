@@ -11,6 +11,7 @@
 #include "GUIListItemLayout.h"
 #include "utils/Archive.h"
 #include "utils/CharsetConverter.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/StringUtils.h"
 #include "utils/Variant.h"
 
@@ -30,6 +31,9 @@ bool CGUIListItem::CaseInsensitiveCompare::operator()(const std::string_view& s1
 
 CGUIListItem::CGUIListItem(const CGUIListItem& item)
 {
+  KODI::UTILS::CAUSAL::MemoryPerformanceSpan span(
+      KODI::UTILS::FlightMemoryPerformanceReason::GUI_LIST_ITEM_COPY_SUMMARY, 0);
+  span.SetAmount(1);
   *this = item;
   SetInvalid();
 }

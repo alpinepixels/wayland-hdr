@@ -121,6 +121,12 @@ public:
   void FreeUnusedTextures(unsigned int timeDelay = 0); ///< Free textures (called from app thread only)
   void ReleaseHwTexture(unsigned int texture);
 protected:
+  class TexturePerformanceScope;
+  void RecordTexturePerformanceSnapshot(uint64_t operation,
+                                       uint64_t outcome,
+                                       uint64_t amount,
+                                       uint64_t wallNs,
+                                       uint64_t cpuNs) const noexcept;
   std::vector<CTextureMap*> m_vecTextures;
   std::list<std::pair<CTextureMap*, std::chrono::time_point<std::chrono::steady_clock>>>
       m_unusedTextures;

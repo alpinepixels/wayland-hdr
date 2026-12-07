@@ -165,6 +165,164 @@ constexpr auto sqliteErrorStrings = make_map<int, std::string_view>({
 });
 #undef X
 
+class SqliteQueryMetrics
+{
+public:
+  SqliteQueryMetrics(const char* databaseName, std::string_view sql, uint64_t caller) noexcept
+    : m_enabled(KODI::UTILS::CAUSAL::DatabasePerformanceEnabled()), m_caller(caller),
+      m_databaseFamily(m_enabled && databaseName
+                           ? KODI::UTILS::CAUSAL::PerformanceTokenFingerprint(databaseName)
+                           : 0),
+      m_queryFamily(m_enabled ? KODI::UTILS::CAUSAL::SqlQueryFamilyFingerprint(sql) : 0),
+      m_startNs(m_enabled ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0),
+      m_cpuStartNs(m_enabled ? KODI::UTILS::CAUSAL::CpuNs() : 0)
+  {
+  }
+
+  ~SqliteQueryMetrics()
+  {
+    Finish(m_failed, m_rows, m_columns);
+  }
+
+  [[nodiscard]] uint64_t BeginPhase() const noexcept
+  {
+    return m_enabled ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  }
+
+  [[nodiscard]] uint64_t EndPhase(uint64_t start) const noexcept
+  {
+    if (!m_enabled)
+      return 0;
+    const uint64_t end = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    return end >= start ? end - start : 0;
+  }
+
+  [[nodiscard]] uint64_t DatabaseFamily() const noexcept { return m_databaseFamily; }
+  [[nodiscard]] uint64_t QueryFamily() const noexcept { return m_queryFamily; }
+  [[nodiscard]] uint64_t Caller() const noexcept { return m_caller; }
+  [[nodiscard]] bool Enabled() const noexcept { return m_enabled; }
+
+  void AddPrepare(uint64_t value, bool failed = false) noexcept
+  {
+    m_prepareAttempted = true;
+    m_prepareNs += value;
+    m_prepareFailed |= failed;
+  }
+  void AddExecute(uint64_t value, bool failed = false) noexcept
+  {
+    m_executeAttempted = true;
+    m_executeNs += value;
+    m_executeFailed |= failed;
+  }
+  void AddMaterialize(uint64_t value) noexcept { m_materializeNs += value; }
+  void AddFinalize(uint64_t value, bool failed = false) noexcept
+  {
+    m_finalizeAttempted = true;
+    m_finalizeNs += value;
+    m_finalizeFailed |= failed;
+  }
+  void SetFailed() noexcept { m_failed = true; }
+  void SetResult(uint64_t rows, uint64_t columns) noexcept
+  {
+    m_rows = rows;
+    m_columns = columns;
+  }
+
+  void CaptureCounters(sqlite3_stmt* statement) noexcept
+  {
+    if (!m_enabled || !statement)
+      return;
+    const auto counter = [statement](int kind)
+    {
+      const int value = sqlite3_stmt_status(statement, kind, 0);
+      return value > 0 ? static_cast<uint64_t>(value) : 0;
+    };
+    uint64_t vmSteps = 0;
+    uint64_t fullScan = 0;
+    uint64_t sorts = 0;
+    uint64_t automaticIndexes = 0;
+    uint64_t reprepares = 0;
+    uint64_t memoryBytes = 0;
+#ifdef SQLITE_STMTSTATUS_VM_STEP
+    vmSteps = counter(SQLITE_STMTSTATUS_VM_STEP);
+#endif
+#ifdef SQLITE_STMTSTATUS_FULLSCAN_STEP
+    fullScan = counter(SQLITE_STMTSTATUS_FULLSCAN_STEP);
+#endif
+#ifdef SQLITE_STMTSTATUS_SORT
+    sorts = counter(SQLITE_STMTSTATUS_SORT);
+#endif
+#ifdef SQLITE_STMTSTATUS_AUTOINDEX
+    automaticIndexes = counter(SQLITE_STMTSTATUS_AUTOINDEX);
+#endif
+#ifdef SQLITE_STMTSTATUS_REPREPARE
+    reprepares = counter(SQLITE_STMTSTATUS_REPREPARE);
+#endif
+#ifdef SQLITE_STMTSTATUS_MEMUSED
+    memoryBytes = counter(SQLITE_STMTSTATUS_MEMUSED);
+#endif
+    KODI::UTILS::CAUSAL::RecordSqliteStatementCounters(
+        m_databaseFamily, m_caller, m_queryFamily, vmSteps, fullScan, sorts,
+        automaticIndexes, reprepares, memoryBytes);
+  }
+
+  void Finish(bool failed, uint64_t rows, uint64_t columns) noexcept
+  {
+    if (!m_enabled || m_finished)
+      return;
+    m_finished = true;
+    m_failed |= failed;
+    const uint64_t endNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    const uint64_t cpuEndNs = KODI::UTILS::CAUSAL::CpuNs();
+    const uint64_t totalNs = endNs >= m_startNs ? endNs - m_startNs : 0;
+    KODI::UTILS::CAUSAL::RecordDatabaseQueryPerformance(
+        m_databaseFamily, m_caller, m_queryFamily,
+        cpuEndNs >= m_cpuStartNs ? cpuEndNs - m_cpuStartNs : 0, totalNs,
+        m_prepareNs, m_executeNs, m_materializeNs, m_finalizeNs, m_failed, totalNs);
+    if (m_prepareAttempted)
+      KODI::UTILS::CAUSAL::RecordDatabasePerformanceOperation(
+          KODI::UTILS::CAUSAL::DatabasePerformanceOperation::STATEMENT_PREPARE,
+          m_databaseFamily, m_caller, m_prepareNs, 0, m_prepareFailed);
+    if (m_executeAttempted)
+      KODI::UTILS::CAUSAL::RecordDatabasePerformanceOperation(
+          KODI::UTILS::CAUSAL::DatabasePerformanceOperation::STATEMENT_EXECUTE,
+          m_databaseFamily, m_caller, m_executeNs, 0, m_executeFailed);
+    if (m_finalizeAttempted)
+      KODI::UTILS::CAUSAL::RecordDatabasePerformanceOperation(
+          KODI::UTILS::CAUSAL::DatabasePerformanceOperation::STATEMENT_FINALIZE,
+          m_databaseFamily, m_caller, m_finalizeNs, 0, m_finalizeFailed);
+    if (m_failed)
+      KODI::UTILS::CAUSAL::RecordDatabasePerformanceOperation(
+          KODI::UTILS::CAUSAL::DatabasePerformanceOperation::DATABASE_FAILURE,
+          m_databaseFamily, m_caller, totalNs,
+          cpuEndNs >= m_cpuStartNs ? cpuEndNs - m_cpuStartNs : 0, true);
+    KODI::UTILS::CAUSAL::RecordDatabaseQueryDetails(
+        m_databaseFamily, m_caller, m_queryFamily, rows, columns, 0, 0, 0, 0, 0);
+  }
+
+private:
+  const bool m_enabled;
+  const uint64_t m_caller;
+  const uint64_t m_databaseFamily;
+  const uint64_t m_queryFamily;
+  const uint64_t m_startNs;
+  const uint64_t m_cpuStartNs;
+  uint64_t m_prepareNs{};
+  uint64_t m_executeNs{};
+  uint64_t m_materializeNs{};
+  uint64_t m_finalizeNs{};
+  uint64_t m_rows{};
+  uint64_t m_columns{};
+  bool m_failed{};
+  bool m_prepareFailed{};
+  bool m_executeFailed{};
+  bool m_finalizeFailed{};
+  bool m_prepareAttempted{};
+  bool m_executeAttempted{};
+  bool m_finalizeAttempted{};
+  bool m_finished{};
+};
+
 //************* Callback function ***************************
 
 int callback(void* res_ptr, int ncol, char** result, char** cols)
@@ -204,11 +362,29 @@ int callback(void* res_ptr, int ncol, char** result, char** cols)
   return 0;
 }
 
-int busy_callback(void*, int busyCount)
+int busy_callback(void* context, int busyCount)
 {
   const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
       KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_BUSY_HANDLER_WAIT, static_cast<uint64_t>(busyCount));
+  const bool performanceEnabled = KODI::UTILS::CAUSAL::DatabasePerformanceEnabled();
+  const uint64_t startNs = performanceEnabled ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
+  const uint64_t startCpuNs = performanceEnabled ? KODI::UTILS::CAUSAL::CpuNs() : 0;
   KODI::TIME::Sleep(100ms);
+  if (performanceEnabled)
+  {
+    const uint64_t endNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    const uint64_t endCpuNs = KODI::UTILS::CAUSAL::CpuNs();
+    const auto* database = static_cast<const dbiplus::SqliteDatabase*>(context);
+    const char* databaseName = database ? database->getDatabase() : nullptr;
+    const uint64_t databaseFamily = databaseName
+                                        ? KODI::UTILS::CAUSAL::PerformanceTokenFingerprint(databaseName)
+                                        : 0;
+    KODI::UTILS::CAUSAL::RecordDatabasePerformanceOperation(
+        KODI::UTILS::CAUSAL::DatabasePerformanceOperation::SQLITE_BUSY_CALLBACK,
+        databaseFamily, 1,
+        endNs >= startNs ? endNs - startNs : 0,
+        endCpuNs >= startCpuNs ? endCpuNs - startCpuNs : 0);
+  }
   return 1;
 }
 } // unnamed namespace
@@ -319,8 +495,13 @@ static int AlphaNumericCollation(
 
 int SqliteDatabase::connect(bool create)
 {
+  KODI::UTILS::CAUSAL::DatabasePerformanceSpan connectSpan(
+      KODI::UTILS::CAUSAL::DatabasePerformanceOperation::PHYSICAL_CONNECT, db, 1);
   if (host.empty() || db.empty())
+  {
+    connectSpan.SetFailed();
     return DB_CONNECTION_NONE;
+  }
 
   {
     static bool showed_ver_info = false;
@@ -344,6 +525,8 @@ int SqliteDatabase::connect(bool create)
       flags |= SQLITE_OPEN_CREATE;
     sqlite3* handle{nullptr};
     int errorCode = sqlite3_open_v2(db_fullpath.c_str(), &handle, flags, nullptr);
+    if (errorCode != SQLITE_OK)
+      connectSpan.SetFailed();
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> provisionalConnection(handle, sqlite3_close);
     if (errorCode == SQLITE_CANTOPEN)
     {
@@ -359,16 +542,22 @@ int SqliteDatabase::connect(bool create)
     }
     else if (errorCode == SQLITE_OK)
     {
+      KODI::UTILS::CAUSAL::DatabasePerformanceSpan initializationSpan(
+          KODI::UTILS::CAUSAL::DatabasePerformanceOperation::CONNECTION_INITIALIZE, db, 1);
       sqlite3_extended_result_codes(provisionalConnection.get(), 1);
-      sqlite3_busy_handler(provisionalConnection.get(), busy_callback, nullptr);
+      sqlite3_busy_handler(provisionalConnection.get(), busy_callback, this);
       static const char* sqlcmd{"PRAGMA empty_result_callbacks=ON"};
       if (setErr(sqlite3_exec(provisionalConnection.get(), sqlcmd, nullptr, nullptr, nullptr),
                  sqlcmd) != SQLITE_OK)
       {
+        initializationSpan.SetFailed();
+        connectSpan.SetFailed();
         throw DbErrors("%s", getErrorMsg());
       }
       else if (sqlite3_db_readonly(provisionalConnection.get(), nullptr) == 1)
       {
+        initializationSpan.SetFailed();
+        connectSpan.SetFailed();
         CLog::Log(LOGFATAL, "SqliteDatabase: {} is read only", db_fullpath);
         throw std::runtime_error("SqliteDatabase: " + db_fullpath + " is read only");
       }
@@ -376,6 +565,8 @@ int SqliteDatabase::connect(bool create)
                                            AlphaNumericCollation);
       if (errorCode != SQLITE_OK)
       {
+        initializationSpan.SetFailed();
+        connectSpan.SetFailed();
         CLog::Log(LOGFATAL, "SqliteDatabase: can not register collation");
         throw std::runtime_error("SqliteDatabase: can not register collation " + db_fullpath);
       }
@@ -386,6 +577,12 @@ int SqliteDatabase::connect(bool create)
   }
   catch (const DbErrors&)
   {
+    connectSpan.SetFailed();
+  }
+  catch (...)
+  {
+    connectSpan.SetFailed();
+    throw;
   }
   return DB_CONNECTION_NONE;
 }
@@ -413,7 +610,10 @@ void SqliteDatabase::disconnect()
 {
   if (!active)
     return;
-  sqlite3_close(conn);
+  KODI::UTILS::CAUSAL::DatabasePerformanceSpan span(
+      KODI::UTILS::CAUSAL::DatabasePerformanceOperation::PHYSICAL_DISCONNECT, db, 1);
+  if (sqlite3_close(conn) != SQLITE_OK)
+    span.SetFailed();
   active = false;
   conn = nullptr; // Reset handle to avoid stale pointer usage after database is closed
 }
@@ -610,9 +810,12 @@ void SqliteDatabase::start_transaction()
     const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
         KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_TRANSACTION_BEGIN);
     constexpr const char* sql = "begin IMMEDIATE";
+    KODI::UTILS::CAUSAL::DatabasePerformanceSpan performanceSpan(
+        KODI::UTILS::CAUSAL::DatabasePerformanceOperation::TRANSACTION_BEGIN, db, 1);
     const int result = sqlite3_exec(conn, sql, nullptr, nullptr, nullptr);
     if (result != SQLITE_OK)
     {
+      performanceSpan.SetFailed();
       setErr(result, sql);
       throw DbErrors("%s", getErrorMsg());
     }
@@ -627,9 +830,12 @@ void SqliteDatabase::commit_transaction()
     const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
         KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_TRANSACTION_COMMIT);
     constexpr const char* sql = "commit";
+    KODI::UTILS::CAUSAL::DatabasePerformanceSpan performanceSpan(
+        KODI::UTILS::CAUSAL::DatabasePerformanceOperation::TRANSACTION_COMMIT, db, 1);
     const int result = sqlite3_exec(conn, sql, nullptr, nullptr, nullptr);
     if (result != SQLITE_OK)
     {
+      performanceSpan.SetFailed();
       setErr(result, sql);
       throw DbErrors("%s", getErrorMsg());
     }
@@ -644,9 +850,12 @@ void SqliteDatabase::rollback_transaction()
     const KODI::UTILS::CAUSAL::DatabaseOperationSpan span(
         KODI::UTILS::CAUSAL::DatabaseOperation::SQLITE_TRANSACTION_ROLLBACK);
     constexpr const char* sql = "rollback";
+    KODI::UTILS::CAUSAL::DatabasePerformanceSpan performanceSpan(
+        KODI::UTILS::CAUSAL::DatabasePerformanceOperation::TRANSACTION_ROLLBACK, db, 1);
     const int result = sqlite3_exec(conn, sql, nullptr, nullptr, nullptr);
     if (result != SQLITE_OK)
     {
+      performanceSpan.SetFailed();
       setErr(result, sql);
       throw DbErrors("%s", getErrorMsg());
     }
@@ -733,7 +942,53 @@ std::string SqliteDatabase::vprepare(std::string_view format, va_list args)
 
 //************* SqliteDataset implementation ***************
 
-SqliteDataset::~SqliteDataset() = default;
+SqliteDataset::~SqliteDataset()
+{
+  RecordPerformanceResultRelease();
+  RecordPerformanceExecResultRelease();
+}
+
+void SqliteDataset::RecordPerformanceResultRelease() noexcept
+{
+  if (!m_performanceResultTracked)
+    return;
+  const uint64_t fields =
+      m_performanceResultRows != 0 &&
+              m_performanceResultColumns > UINT64_MAX / m_performanceResultRows
+          ? UINT64_MAX
+          : m_performanceResultRows * m_performanceResultColumns;
+  KODI::UTILS::CAUSAL::RecordDatabaseResultLifetime(
+      m_performanceDatabaseFamily, m_performanceCaller, m_performanceQueryFamily, 1,
+      m_performanceResultRows, fields, m_performanceNavigationCalls,
+      m_performanceMaximumCursor);
+  m_performanceResultTracked = false;
+  m_performanceDatabaseFamily = 0;
+  m_performanceQueryFamily = 0;
+  m_performanceCaller = 0;
+  m_performanceResultRows = 0;
+  m_performanceResultColumns = 0;
+  m_performanceNavigationCalls = 0;
+  m_performanceMaximumCursor = 0;
+}
+
+void SqliteDataset::RecordPerformanceExecResultRelease() noexcept
+{
+  if (!m_performanceExecResultTracked)
+    return;
+  const uint64_t fields =
+      m_performanceExecRows != 0 &&
+              m_performanceExecColumns > UINT64_MAX / m_performanceExecRows
+          ? UINT64_MAX
+          : m_performanceExecRows * m_performanceExecColumns;
+  KODI::UTILS::CAUSAL::RecordDatabaseResultLifetime(
+      m_performanceExecDatabaseFamily, 2, m_performanceExecQueryFamily, 1,
+      m_performanceExecRows, fields, 0, 0);
+  m_performanceExecResultTracked = false;
+  m_performanceExecDatabaseFamily = 0;
+  m_performanceExecQueryFamily = 0;
+  m_performanceExecRows = 0;
+  m_performanceExecColumns = 0;
+}
 
 void SqliteDataset::set_autorefresh(bool val)
 {
@@ -872,6 +1127,7 @@ int SqliteDataset::exec(const std::string& sql)
     throw DbErrors("No Database Connection");
   std::string qry = sql;
 
+  RecordPerformanceExecResultRelease();
   exec_res.clear();
 
   // Strip size constraints from indexes (not supported in sqlite)
@@ -912,11 +1168,29 @@ int SqliteDataset::exec(const std::string& sql)
       qry.resize(pos);
   }
 
+  SqliteQueryMetrics performance(static_cast<SqliteDatabase*>(db)->getDatabase(), qry, 2);
+
+  const auto performanceStart = performance.BeginPhase();
   const auto start = std::chrono::steady_clock::now();
 
   char* errmsg = nullptr; // Must be initialized to nullptr; sqlite3_exec may not always set it
   const int res =
       db->setErr(sqlite3_exec(handle(), qry.c_str(), &callback, &exec_res, &errmsg), qry.c_str());
+  performance.AddExecute(performance.EndPhase(performanceStart), res != SQLITE_OK);
+  const auto* rows = static_cast<const result_set*>(getExecRes());
+  const uint64_t rowCount = rows ? rows->records.size() : 0;
+  const uint64_t columnCount = rows ? rows->record_header.size() : 0;
+  performance.SetResult(rowCount, columnCount);
+  if (res != SQLITE_OK)
+    performance.SetFailed();
+  if (performance.Enabled())
+  {
+    m_performanceExecDatabaseFamily = performance.DatabaseFamily();
+    m_performanceExecQueryFamily = performance.QueryFamily();
+    m_performanceExecRows = rowCount;
+    m_performanceExecColumns = columnCount;
+    m_performanceExecResultTracked = true;
+  }
 
   const auto end = std::chrono::steady_clock::now();
   const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
@@ -969,20 +1243,53 @@ bool SqliteDataset::query(const std::string& query)
 
   close();
 
+  SqliteQueryMetrics performance(static_cast<SqliteDatabase*>(db)->getDatabase(), query, 1);
+  uint64_t rowCount = 0;
+  unsigned int numColumns = 0;
+  const auto retainResultIdentity = [&]
+  {
+    if (!performance.Enabled())
+      return;
+    m_performanceDatabaseFamily = performance.DatabaseFamily();
+    m_performanceQueryFamily = performance.QueryFamily();
+    m_performanceCaller = performance.Caller();
+    m_performanceResultRows = rowCount;
+    m_performanceResultColumns = numColumns;
+    m_performanceNavigationCalls = 0;
+    m_performanceMaximumCursor = 0;
+    m_performanceResultTracked = true;
+  };
   sqlite3_stmt* stmt = nullptr;
-  if (db->setErr(sqlite3_prepare_v2(handle(), query.c_str(), -1, &stmt, nullptr), query.c_str()) !=
-      SQLITE_OK)
+  const auto prepareStart = performance.BeginPhase();
+  const int prepareResult = sqlite3_prepare_v2(handle(), query.c_str(), -1, &stmt, nullptr);
+  performance.AddPrepare(performance.EndPhase(prepareStart), prepareResult != SQLITE_OK);
+  if (db->setErr(prepareResult, query.c_str()) != SQLITE_OK)
+  {
+    performance.SetFailed();
     throw DbErrors("%s", db->getErrorMsg());
+  }
 
   // column headers
-  const unsigned int numColumns = sqlite3_column_count(stmt);
+  numColumns = sqlite3_column_count(stmt);
+  auto materializeStart = performance.BeginPhase();
   result.record_header.resize(numColumns);
   for (unsigned int i = 0; i < numColumns; i++)
     result.record_header[i].name = sqlite3_column_name(stmt, i);
+  performance.AddMaterialize(performance.EndPhase(materializeStart));
 
   // returned rows
-  while (sqlite3_step(stmt) == SQLITE_ROW)
-  { // have a row of data
+  int stepResult{};
+  while (true)
+  {
+    const auto executeStart = performance.BeginPhase();
+    stepResult = sqlite3_step(stmt);
+    performance.AddExecute(performance.EndPhase(executeStart),
+                           stepResult != SQLITE_ROW && stepResult != SQLITE_DONE);
+    if (stepResult != SQLITE_ROW)
+      break;
+
+    // Measure Kodi's conversion and record allocation separately from SQLite stepping.
+    materializeStart = performance.BeginPhase();
     auto* res = new sql_record;
     res->resize(numColumns);
     for (unsigned int i = 0; i < numColumns; i++)
@@ -1012,16 +1319,32 @@ bool SqliteDataset::query(const std::string& query)
       }
     }
     result.records.push_back(res);
+    ++rowCount;
+    performance.AddMaterialize(performance.EndPhase(materializeStart));
   }
-  if (db->setErr(sqlite3_finalize(stmt), query.c_str()) == SQLITE_OK)
+  if (stepResult != SQLITE_DONE)
+    performance.SetFailed();
+  performance.CaptureCounters(stmt);
+  const auto finalizeStart = performance.BeginPhase();
+  const int finalizeResult = sqlite3_finalize(stmt);
+  performance.AddFinalize(performance.EndPhase(finalizeStart), finalizeResult != SQLITE_OK);
+  if (db->setErr(finalizeResult, query.c_str()) == SQLITE_OK)
   {
     active = true;
     ds_state = dsSelect;
+    retainResultIdentity();
     this->first();
+    performance.SetResult(rowCount, numColumns);
+    performance.Finish(false, rowCount, numColumns);
+    if (performance.Enabled() && frecno > 0)
+      m_performanceMaximumCursor = static_cast<uint64_t>(frecno);
     return true;
   }
   else
   {
+    performance.SetFailed();
+    retainResultIdentity();
+    performance.Finish(true, rowCount, numColumns);
     throw DbErrors("%s", db->getErrorMsg());
   }
 }
@@ -1046,6 +1369,7 @@ void SqliteDataset::open()
 
 void SqliteDataset::close()
 {
+  RecordPerformanceResultRelease();
   Dataset::close();
   result.clear();
   edit_object->clear();
@@ -1082,25 +1406,42 @@ bool SqliteDataset::bof()
 
 void SqliteDataset::first()
 {
+  if (m_performanceResultTracked)
+    ++m_performanceNavigationCalls;
   Dataset::first();
   this->fill_fields();
 }
 
 void SqliteDataset::last()
 {
+  if (m_performanceResultTracked)
+    ++m_performanceNavigationCalls;
   Dataset::last();
+  if (m_performanceResultTracked && frecno >= 0)
+    m_performanceMaximumCursor = std::max(m_performanceMaximumCursor,
+                                          static_cast<uint64_t>(frecno));
   fill_fields();
 }
 
 void SqliteDataset::prev()
 {
+  if (m_performanceResultTracked)
+    ++m_performanceNavigationCalls;
   Dataset::prev();
+  if (m_performanceResultTracked && frecno >= 0)
+    m_performanceMaximumCursor = std::max(m_performanceMaximumCursor,
+                                          static_cast<uint64_t>(frecno));
   fill_fields();
 }
 
 void SqliteDataset::next()
 {
+  if (m_performanceResultTracked)
+    ++m_performanceNavigationCalls;
   Dataset::next();
+  if (m_performanceResultTracked && frecno >= 0)
+    m_performanceMaximumCursor = std::max(m_performanceMaximumCursor,
+                                          static_cast<uint64_t>(frecno));
   if (!eof())
     fill_fields();
 }
@@ -1122,6 +1463,13 @@ bool SqliteDataset::seek(int pos)
 {
   if (ds_state == dsSelect)
   {
+    if (m_performanceResultTracked)
+    {
+      ++m_performanceNavigationCalls;
+      if (pos >= 0)
+        m_performanceMaximumCursor = std::max(m_performanceMaximumCursor,
+                                              static_cast<uint64_t>(pos));
+    }
     Dataset::seek(pos);
     fill_fields();
     return true;

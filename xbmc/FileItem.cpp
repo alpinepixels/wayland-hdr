@@ -58,6 +58,7 @@
 #include "utils/ArtUtils.h"
 #include "utils/EpisodeUtils.h"
 #include "utils/FileExtensionProvider.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/Mime.h"
 #include "utils/RegExp.h"
 #include "utils/StringUtils.h"
@@ -84,31 +85,53 @@ using namespace MUSIC_INFO;
 using namespace PVR;
 using namespace GAME;
 
+namespace
+{
+void RecordFileItemCreated() noexcept
+{
+  KODI::UTILS::CAUSAL::RecordMemoryPerformance(
+      KODI::UTILS::FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY, 0, 0, 0,
+      {1, 0, 0, 0, 0, 0, 0, 0});
+}
+
+void RecordMediaTagCopy(uint64_t family, bool allocated) noexcept
+{
+  KODI::UTILS::CAUSAL::RecordMemoryPerformance(
+      KODI::UTILS::FlightMemoryPerformanceReason::MEDIA_TAG_COPY_SUMMARY, family,
+      allocated ? 1 : 0, 0, {1, allocated ? 1ULL : 0ULL, 0, 0, 0, 0, 0, 0});
+}
+} // namespace
+
 CFileItem::CFileItem(const CSong& song)
 {
+  RecordFileItemCreated();
   SetFromSong(song);
 }
 
 CFileItem::CFileItem(const CSong& song, const CMusicInfoTag& music)
 {
+  RecordFileItemCreated();
   SetFromSong(song);
   *GetMusicInfoTag() = music;
 }
 
 CFileItem::CFileItem(const CURL& url, const CAlbum& album) : m_strPath(url.Get())
 {
+  RecordFileItemCreated();
   URIUtils::AddSlashAtEnd(m_strPath);
   SetFromAlbum(album);
 }
 
 CFileItem::CFileItem(std::string_view path, const CAlbum& album) : m_strPath(path)
 {
+  RecordFileItemCreated();
   URIUtils::AddSlashAtEnd(m_strPath);
   SetFromAlbum(album);
 }
 
 CFileItem::CFileItem(const CMusicInfoTag& music) : m_strPath(music.GetURL())
 {
+  RecordFileItemCreated();
   SetLabel(music.GetTitle());
   SetFolder(URIUtils::HasSlashAtEnd(m_strPath));
   *GetMusicInfoTag() = music;
@@ -118,6 +141,7 @@ CFileItem::CFileItem(const CMusicInfoTag& music) : m_strPath(music.GetURL())
 
 CFileItem::CFileItem(const CVideoInfoTag& movie)
 {
+  RecordFileItemCreated();
   SetFromVideoInfoTag(movie);
 }
 
@@ -140,6 +164,7 @@ void CFileItem::FillMusicInfoTag(const std::shared_ptr<const CPVREpgInfoTag>& ta
 CFileItem::CFileItem(const std::shared_ptr<CPVREpgInfoTag>& tag)
   : m_strPath(tag->Path()), m_bCanQueue(false), m_epgInfoTag(tag)
 {
+  RecordFileItemCreated();
   SetFolder(false);
   SetLabel(CServiceBroker::GetPVRManager().Get<PVR::GUI::EPG>().GetTitleForEpgTag(tag));
   m_dateTime = tag->StartAsLocalTime();
@@ -171,6 +196,7 @@ CFileItem::CFileItem(const std::shared_ptr<CPVREpgInfoTag>& tag)
 CFileItem::CFileItem(const std::shared_ptr<PVR::CPVREpgSearchFilter>& filter)
   : m_strPath(filter->GetPath()), m_bCanQueue(false), m_epgSearchFilter(filter)
 {
+  RecordFileItemCreated();
   SetFolder(true);
   SetLabel(filter->GetTitle());
 
@@ -195,6 +221,7 @@ CFileItem::CFileItem(const std::shared_ptr<CPVRChannelGroupMember>& channelGroup
     m_bCanQueue(false),
     m_pvrChannelGroupMemberInfoTag(channelGroupMember)
 {
+  RecordFileItemCreated();
   SetFolder(false);
   const std::shared_ptr<const CPVRChannel> channel = channelGroupMember->Channel();
   SetLabel(channel->ChannelName());
@@ -224,6 +251,7 @@ CFileItem::CFileItem(const std::shared_ptr<CPVRChannelGroupMember>& channelGroup
 CFileItem::CFileItem(const std::shared_ptr<CPVRRecording>& record)
   : m_strPath(record->m_strFileNameAndPath), m_pvrRecordingInfoTag(record)
 {
+  RecordFileItemCreated();
   SetFolder(false);
   SetLabel(record->m_strTitle);
   m_dateTime = record->RecordingTimeAsLocalTime();
@@ -261,6 +289,7 @@ CFileItem::CFileItem(const std::shared_ptr<CPVRTimerInfoTag>& timer)
     m_bCanQueue(false),
     m_pvrTimerInfoTag(timer)
 {
+  RecordFileItemCreated();
   SetFolder(timer->IsTimerRule());
   SetLabel(timer->Title());
 
@@ -280,6 +309,7 @@ CFileItem::CFileItem(const std::shared_ptr<CPVRTimerInfoTag>& timer)
 CFileItem::CFileItem(std::string_view path, const std::shared_ptr<CPVRProvider>& provider)
   : m_strPath(path), m_bCanQueue(false), m_pvrProviderInfoTag(provider)
 {
+  RecordFileItemCreated();
   SetFolder(true);
   SetLabel(provider->GetName());
 
@@ -300,6 +330,7 @@ CFileItem::CFileItem(std::string_view path, const std::shared_ptr<CPVRProvider>&
 
 CFileItem::CFileItem(const CArtist& artist) : m_strPath(artist.strArtist)
 {
+  RecordFileItemCreated();
   SetLabel(artist.strArtist);
   SetFolder(true);
   URIUtils::AddSlashAtEnd(m_strPath);
@@ -309,6 +340,7 @@ CFileItem::CFileItem(const CArtist& artist) : m_strPath(artist.strArtist)
 
 CFileItem::CFileItem(const CGenre& genre) : m_strPath(genre.strGenre)
 {
+  RecordFileItemCreated();
   SetLabel(genre.strGenre);
   SetFolder(true);
   URIUtils::AddSlashAtEnd(m_strPath);
@@ -318,28 +350,39 @@ CFileItem::CFileItem(const CGenre& genre) : m_strPath(genre.strGenre)
 
 CFileItem::CFileItem(const CFileItem& item) : CGUIListItem(item)
 {
+  RecordFileItemCreated();
+  KODI::UTILS::CAUSAL::MemoryPerformanceSpan copyConstruction(
+      KODI::UTILS::FlightMemoryPerformanceReason::FILE_ITEM_COPY_SUMMARY, 0);
+  copyConstruction.SetAmount(1);
   *this = item;
 }
 
 CFileItem::CFileItem(const CGUIListItem& item) : CGUIListItem(item)
 {
+  RecordFileItemCreated();
   FillInMimeType(false);
 }
 
-CFileItem::CFileItem() = default;
+CFileItem::CFileItem()
+{
+  RecordFileItemCreated();
+}
 
 CFileItem::CFileItem(const std::string& strLabel)
 {
+  RecordFileItemCreated();
   SetLabel(strLabel);
 }
 
 CFileItem::CFileItem(const char* strLabel)
 {
+  RecordFileItemCreated();
   SetLabel(std::string(strLabel));
 }
 
 CFileItem::CFileItem(const CURL& path, bool bIsFolder) : m_strPath(path.Get())
 {
+  RecordFileItemCreated();
   SetFolder(bIsFolder);
   if (bIsFolder && !m_strPath.empty() && !IsFileFolder())
   {
@@ -352,6 +395,7 @@ CFileItem::CFileItem(const CURL& path, bool bIsFolder) : m_strPath(path.Get())
 
 CFileItem::CFileItem(std::string_view strPath, bool bIsFolder) : m_strPath(strPath)
 {
+  RecordFileItemCreated();
   SetFolder(bIsFolder);
   if (bIsFolder && !m_strPath.empty() && !IsFileFolder())
   {
@@ -364,6 +408,7 @@ CFileItem::CFileItem(std::string_view strPath, bool bIsFolder) : m_strPath(strPa
 
 CFileItem::CFileItem(const CMediaSource& share) : m_strPath(share.strPath)
 {
+  RecordFileItemCreated();
   SetFolder(true);
   m_bIsShareOrDrive = true;
   if (!IsRSS()) // no slash at end for rss feeds
@@ -389,11 +434,13 @@ CFileItem::CFileItem(const CMediaSource& share) : m_strPath(share.strPath)
 
 CFileItem::CFileItem(const std::shared_ptr<const ADDON::IAddon>& addonInfo) : m_addonInfo(addonInfo)
 {
+  RecordFileItemCreated();
 }
 
 CFileItem::CFileItem(const std::shared_ptr<const IEvent>& eventLogEntry)
   : m_dateTime(eventLogEntry->GetDateTime()), m_eventLogEntry(eventLogEntry)
 {
+  RecordFileItemCreated();
   SetLabel(eventLogEntry->GetLabel());
   if (!eventLogEntry->GetIcon().empty())
     SetArt("icon", eventLogEntry->GetIcon());
@@ -401,6 +448,9 @@ CFileItem::CFileItem(const std::shared_ptr<const IEvent>& eventLogEntry)
 
 CFileItem::~CFileItem()
 {
+  KODI::UTILS::CAUSAL::RecordMemoryPerformance(
+      KODI::UTILS::FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY, 0, 0, 0,
+      {0, 1, 0, 0, 0, 0, 0, 0});
   delete m_musicInfoTag;
   m_musicInfoTag = nullptr;
   delete m_videoInfoTag;
@@ -415,6 +465,10 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
 {
   if (this == &item)
     return *this;
+
+  KODI::UTILS::CAUSAL::MemoryPerformanceSpan copySpan(
+      KODI::UTILS::FlightMemoryPerformanceReason::FILE_ITEM_COPY_SUMMARY, 1);
+  uint64_t copiedTags = 0;
 
   const bool hadTags = HasMutableMediaTags();
   const bool hadPublishedType = HasPublishedDatabaseType();
@@ -438,10 +492,13 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
 
   if (item.m_musicInfoTag)
   {
+    const bool allocated = m_musicInfoTag == nullptr;
     if (m_musicInfoTag)
       *m_musicInfoTag = *item.m_musicInfoTag;
     else
       m_musicInfoTag = new MUSIC_INFO::CMusicInfoTag(*item.m_musicInfoTag);
+    RecordMediaTagCopy(1, allocated);
+    ++copiedTags;
   }
   else
   {
@@ -451,10 +508,13 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
 
   if (item.m_videoInfoTag)
   {
+    const bool allocated = m_videoInfoTag == nullptr;
     if (m_videoInfoTag)
       *m_videoInfoTag = *item.m_videoInfoTag;
     else
       m_videoInfoTag = new CVideoInfoTag(*item.m_videoInfoTag);
+    RecordMediaTagCopy(2, allocated);
+    ++copiedTags;
   }
   else
   {
@@ -464,10 +524,13 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
 
   if (item.m_pictureInfoTag)
   {
+    const bool allocated = m_pictureInfoTag == nullptr;
     if (m_pictureInfoTag)
       *m_pictureInfoTag = *item.m_pictureInfoTag;
     else
       m_pictureInfoTag = new CPictureInfoTag(*item.m_pictureInfoTag);
+    RecordMediaTagCopy(3, allocated);
+    ++copiedTags;
   }
   else
   {
@@ -477,10 +540,13 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
 
   if (item.m_gameInfoTag)
   {
+    const bool allocated = m_gameInfoTag == nullptr;
     if (m_gameInfoTag)
       *m_gameInfoTag = *item.m_gameInfoTag;
     else
       m_gameInfoTag = new CGameInfoTag(*item.m_gameInfoTag);
+    RecordMediaTagCopy(4, allocated);
+    ++copiedTags;
   }
   else
   {
@@ -514,6 +580,7 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
   if (parentChanged || databaseTypeChanged || hadTags != HasMutableMediaTags() ||
       hadPublishedType != HasPublishedDatabaseType())
     MetadataChanged();
+  copySpan.SetAmount(copiedTags);
   return *this;
 }
 

@@ -20,6 +20,7 @@
 #include "settings/SettingsComponent.h"
 #include "sqlitedataset.h"
 #include "utils/SortUtils.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
 
@@ -581,6 +582,8 @@ bool CDatabase::Open()
 
 bool CDatabase::Open(const DatabaseSettings& settings)
 {
+  KODI::UTILS::CAUSAL::DatabasePerformanceSpan performanceSpan(
+      KODI::UTILS::CAUSAL::DatabasePerformanceOperation::LOGICAL_OPEN, GetType(), 1);
   if (IsOpen())
   {
     m_openCount++;
@@ -589,14 +592,29 @@ bool CDatabase::Open(const DatabaseSettings& settings)
 
   // check our database manager to see if this database can be opened
   if (!CServiceBroker::GetDatabaseManager().CanOpen(GetBaseDBName()))
+  {
+    performanceSpan.SetFailed();
     return false;
+  }
 
   DatabaseSettings dbSettings = settings;
   InitSettings(dbSettings);
 
   std::string dbName = dbSettings.name;
   dbName += std::to_string(GetSchemaVersion());
-  return Connect(dbName, dbSettings, false) == CDatabase::ConnectionState::STATE_CONNECTED;
+  try
+  {
+    const bool connected =
+        Connect(dbName, dbSettings, false) == CDatabase::ConnectionState::STATE_CONNECTED;
+    if (!connected)
+      performanceSpan.SetFailed();
+    return connected;
+  }
+  catch (...)
+  {
+    performanceSpan.SetFailed();
+    throw;
+  }
 }
 
 void CDatabase::InitSettings(DatabaseSettings& dbSettings)
@@ -749,6 +767,8 @@ bool CDatabase::IsOpen() const
 
 void CDatabase::Close()
 {
+  KODI::UTILS::CAUSAL::DatabasePerformanceSpan performanceSpan(
+      KODI::UTILS::CAUSAL::DatabasePerformanceOperation::LOGICAL_CLOSE, GetType(), 1);
   if (m_openCount == 0)
     return;
 

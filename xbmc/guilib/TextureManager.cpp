@@ -17,6 +17,7 @@
 #include "guilib/TextureBundle.h"
 #include "guilib/TextureFormats.h"
 #include "utils/StringUtils.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
@@ -43,11 +44,74 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <exception>
 
 /************************************************************************/
 /*                                                                      */
 /************************************************************************/
+class CGUITextureManager::TexturePerformanceScope
+{
+public:
+  TexturePerformanceScope(const CGUITextureManager& owner, uint64_t operation) noexcept
+    : m_owner(owner), m_operation(operation),
+      m_active(KODI::UTILS::CAUSAL::MemoryPerformanceEnabled()),
+      m_start(m_active ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0),
+      m_cpuStart(m_active ? KODI::UTILS::CAUSAL::CpuNs() : 0)
+  {
+  }
+
+  void SetOutcome(uint64_t outcome) noexcept { m_outcome = outcome; }
+  void SetAmount(uint64_t amount) noexcept { m_amount = amount; }
+
+  void Finish() noexcept
+  {
+    if (!m_active || m_finished)
+      return;
+    m_finished = true;
+    const uint64_t end = KODI::UTILS::FlightRecorderMonotonicNowNs();
+    const uint64_t cpuEnd = KODI::UTILS::CAUSAL::CpuNs();
+    m_owner.RecordTexturePerformanceSnapshot(
+        m_operation, m_outcome, m_amount, end >= m_start ? end - m_start : 0,
+        cpuEnd >= m_cpuStart ? cpuEnd - m_cpuStart : 0);
+  }
+
+  ~TexturePerformanceScope()
+  {
+    Finish();
+  }
+
+private:
+  const CGUITextureManager& m_owner;
+  uint64_t m_operation{};
+  bool m_active{};
+  uint64_t m_start{};
+  uint64_t m_cpuStart{};
+  uint64_t m_outcome{};
+  uint64_t m_amount{};
+  bool m_finished{};
+};
+
+void CGUITextureManager::RecordTexturePerformanceSnapshot(uint64_t operation,
+                                                          uint64_t outcome,
+                                                          uint64_t amount,
+                                                          uint64_t wallNs,
+                                                          uint64_t cpuNs) const noexcept
+{
+  uint64_t activeBytes = 0;
+  uint64_t unusedBytes = 0;
+  for (const auto* texture : m_vecTextures)
+    activeBytes += texture ? texture->GetMemoryUsage() : 0;
+  for (const auto& entry : m_unusedTextures)
+    unusedBytes += entry.first ? entry.first->GetMemoryUsage() : 0;
+
+  KODI::UTILS::CAUSAL::RecordMemoryPerformance(
+      KODI::UTILS::FlightMemoryPerformanceReason::TEXTURE_LIFECYCLE, operation, outcome, 0,
+      {1, wallNs, cpuNs, m_vecTextures.size(), m_unusedTextures.size(), activeBytes,
+       unusedBytes, amount},
+      activeBytes + unusedBytes);
+}
+
 CTextureArray::CTextureArray(int width, int height, int loops,  bool texCoordsArePixels)
 {
   m_width = width;
@@ -295,6 +359,8 @@ bool CGUITextureManager::HasTexture(const std::string &textureName, std::string 
 
 const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName, bool checkBundleOnly /*= false */)
 {
+  TexturePerformanceScope performance(*this, 1);
+  performance.SetOutcome(4);
   std::string strPath;
   static CTextureArray emptyTexture;
   int bundle = -1;
@@ -314,6 +380,7 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
       if (pMap->GetName() == strTextureName)
       {
         //CLog::Log(LOGDEBUG, "Total memusage {}", GetMemoryUsage());
+        performance.SetOutcome(1);
         return pMap->GetTexture();
       }
     }
@@ -332,6 +399,7 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
     {
       m_vecTextures.push_back(pMap);
       m_unusedTextures.erase(i);
+      performance.SetOutcome(2);
       return pMap->GetTexture();
     }
   }
@@ -354,6 +422,7 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
     if (!animation)
     {
       CLog::Log(LOGERROR, "Texture manager unable to load bundled file: {}", strTextureName);
+      performance.Finish();
       return emptyTexture;
     }
 
@@ -375,7 +444,10 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
     pMap->SetHeight((int)maxHeight);
 
     m_vecTextures.push_back(pMap);
-    return pMap->GetTexture();
+    performance.SetOutcome(3);
+    const auto& textures = pMap->GetTexture();
+    performance.Finish();
+    return textures;
   }
   else if (StringUtils::EndsWithNoCase(strPath, ".gif") ||
            StringUtils::EndsWithNoCase(strPath, ".apng"))
@@ -394,6 +466,7 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
     {
       CLog::Log(LOGERROR, "Texture manager unable to load file: {}", CURL::GetRedacted(strPath));
       file.Close();
+      performance.Finish();
       return emptyTexture;
     }
 
@@ -433,7 +506,10 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
     file.Close();
 
     m_vecTextures.push_back(pMap);
-    return pMap->GetTexture();
+    performance.SetOutcome(3);
+    const auto& textures = pMap->GetTexture();
+    performance.Finish();
+    return textures;
   }
 
   std::unique_ptr<CTexture> pTexture;
@@ -445,6 +521,7 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
     if (!texture)
     {
       CLog::Log(LOGERROR, "Texture manager unable to load bundled file: {}", strTextureName);
+      performance.Finish();
       return emptyTexture;
     }
 
@@ -456,16 +533,24 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
   {
     pTexture = CTexture::LoadFromFile(strPath);
     if (!pTexture)
+    {
+      performance.Finish();
       return emptyTexture;
+    }
     width = pTexture->GetWidth();
     height = pTexture->GetHeight();
   }
 
-  if (!pTexture) return emptyTexture;
+  if (!pTexture)
+  {
+    performance.Finish();
+    return emptyTexture;
+  }
 
   CTextureMap* pMap = new CTextureMap(strTextureName, width, height, 0);
   pMap->Add(std::move(pTexture), 100);
   m_vecTextures.push_back(pMap);
+  performance.SetOutcome(3);
 
 #ifdef _DEBUG_TEXTURES
   const auto end = std::chrono::steady_clock::now();
@@ -474,12 +559,15 @@ const CTextureArray& CGUITextureManager::Load(const std::string& strTextureName,
             (bundle >= 0) ? "(bundled)" : "");
 #endif
 
-  return pMap->GetTexture();
+  const auto& textures = pMap->GetTexture();
+  performance.Finish();
+  return textures;
 }
 
 
 void CGUITextureManager::ReleaseTexture(const std::string& strTextureName, bool immediately /*= false */)
 {
+  TexturePerformanceScope performance(*this, 2);
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
 
   ivecTextures i;
@@ -499,17 +587,26 @@ void CGUITextureManager::ReleaseTexture(const std::string& strTextureName, bool 
           timestamp = std::chrono::steady_clock::now();
 
         m_unusedTextures.emplace_back(pMap, timestamp);
+        performance.SetAmount(1);
+        performance.SetOutcome(1);
         i = m_vecTextures.erase(i);
       }
+      else
+        performance.SetOutcome(2);
+      performance.Finish();
       return;
     }
     ++i;
   }
   CLog::Log(LOGWARNING, "{}: Unable to release texture {}", __FUNCTION__, strTextureName);
+  performance.SetOutcome(3);
+  performance.Finish();
 }
 
 void CGUITextureManager::FreeUnusedTextures(unsigned int timeDelay)
 {
+  TexturePerformanceScope performance(*this, 3);
+  uint64_t freedCount = 0;
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   for (auto i = m_unusedTextures.begin(); i != m_unusedTextures.end();)
   {
@@ -519,11 +616,13 @@ void CGUITextureManager::FreeUnusedTextures(unsigned int timeDelay)
     if (duration.count() >= timeDelay)
     {
       delete i->first;
+      ++freedCount;
       i = m_unusedTextures.erase(i);
     }
     else
       ++i;
   }
+  performance.SetAmount(freedCount);
 
 #if defined(HAS_GL) || defined(HAS_GLES)
   for (unsigned int i = 0; i < m_unusedHwTextures.size(); ++i)
@@ -539,6 +638,7 @@ void CGUITextureManager::FreeUnusedTextures(unsigned int timeDelay)
   }
 #endif
   m_unusedHwTextures.clear();
+  performance.Finish();
 }
 
 void CGUITextureManager::ReleaseHwTexture(unsigned int texture)

@@ -11,6 +11,7 @@
 #include "filesystem/Directory.h"
 #include "platform/Filesystem.h"
 
+#include <memory>
 #include <string_view>
 #include <system_error>
 
@@ -73,5 +74,32 @@ TEST(TestSqliteDatabase, TransactionFailureRetainsNativeAuthority)
   EXPECT_EQ(SQLITE_OK, sqlite3_set_authorizer(handle, nullptr, nullptr));
   database.disconnect();
   EXPECT_FALSE(database.in_transaction());
+  EXPECT_TRUE(XFILE::CDirectory::RemoveRecursive(tempPath));
+}
+
+TEST(TestSqliteDatabase, SelectQueryMaterializesAndReleasesRows)
+{
+  std::error_code ec;
+  const std::string tempPath = fs::create_temp_directory(ec);
+  ASSERT_FALSE(ec);
+
+  dbiplus::SqliteDatabase database;
+  database.setHostName(tempPath.c_str());
+  database.setDatabase("query-performance-test");
+  ASSERT_EQ(database.connect(true), dbiplus::DB_CONNECTION_OK);
+
+  std::unique_ptr<dbiplus::Dataset> dataset{database.CreateDataset()};
+  ASSERT_NE(dataset, nullptr);
+  ASSERT_TRUE(dataset->query("SELECT 1729 AS value UNION ALL SELECT 3141"));
+  EXPECT_EQ(dataset->num_rows(), 2);
+  EXPECT_TRUE(dataset->seek(1));
+  dataset->close();
+
+  ASSERT_TRUE(dataset->query("SELECT 2718 AS value WHERE 0"));
+  EXPECT_EQ(dataset->num_rows(), 0);
+  dataset->close();
+  EXPECT_THROW(dataset->query("SELECT value FROM missing_table"), dbiplus::DbErrors);
+
+  database.disconnect();
   EXPECT_TRUE(XFILE::CDirectory::RemoveRecursive(tempPath));
 }

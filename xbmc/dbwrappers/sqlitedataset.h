@@ -92,6 +92,24 @@ class SqliteDataset : public Dataset
 {
 protected:
   sqlite3* handle();
+  void RecordPerformanceResultRelease() noexcept;
+
+  // These fixed-size summaries identify the exact buffered result retained by this dataset.
+  // They contain digests and counts only; no SQL text or row values are retained.
+  uint64_t m_performanceDatabaseFamily{};
+  uint64_t m_performanceQueryFamily{};
+  uint64_t m_performanceCaller{};
+  uint64_t m_performanceResultRows{};
+  uint64_t m_performanceResultColumns{};
+  uint64_t m_performanceNavigationCalls{};
+  uint64_t m_performanceMaximumCursor{};
+  bool m_performanceResultTracked{};
+  uint64_t m_performanceExecDatabaseFamily{};
+  uint64_t m_performanceExecQueryFamily{};
+  uint64_t m_performanceExecRows{};
+  uint64_t m_performanceExecColumns{};
+  bool m_performanceExecResultTracked{};
+  void RecordPerformanceExecResultRelease() noexcept;
 
   /* Makes direct queries to database */
   virtual void make_query(StringList& _sql);

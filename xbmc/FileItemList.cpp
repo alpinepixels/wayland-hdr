@@ -26,6 +26,7 @@
 #include "utils/Crc32.h"
 #include "utils/Digest.h"
 #include "utils/FileExtensionProvider.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/Random.h"
 #include "utils/RegExp.h"
 #include "utils/StringUtils.h"
@@ -150,6 +151,9 @@ void CFileItemList::Add(CFileItemPtr pItem)
 
 void CFileItemList::Add(CFileItem&& item)
 {
+  KODI::UTILS::CAUSAL::MemoryPerformanceSpan span(
+      KODI::UTILS::FlightMemoryPerformanceReason::FILE_ITEM_LIST_SUMMARY, 2);
+  span.SetAmount(1);
   std::unique_lock lock(m_lock);
   auto ptr = std::make_shared<CFileItem>(std::move(item));
   if (m_fastLookup)
@@ -258,6 +262,10 @@ void CFileItemList::Assign(const CFileItemList& itemlist, bool append)
 
 bool CFileItemList::Copy(const CFileItemList& items, bool copyItems /* = true */)
 {
+  KODI::UTILS::CAUSAL::MemoryPerformanceSpan span(
+      KODI::UTILS::FlightMemoryPerformanceReason::FILE_ITEM_LIST_SUMMARY, 1,
+      copyItems ? 1 : 0);
+  const uint64_t itemsCopied = span.Enabled() && copyItems ? items.GetList().size() : 0;
   // assign all CFileItem parts
   *static_cast<CFileItem*>(this) = static_cast<const CFileItem&>(items);
 
@@ -276,6 +284,8 @@ bool CFileItemList::Copy(const CFileItemList& items, bool copyItems /* = true */
     std::ranges::for_each(items,
                           [this](const auto& item) { Add(std::make_shared<CFileItem>(*item)); });
   }
+
+  span.SetAmount(itemsCopied);
 
   return true;
 }
