@@ -650,7 +650,13 @@ bool CDirectoryProvider::Update(bool forceRefresh)
   {
     // Publish the completed collection and its target as one owner-side
     // adoption. A later worker completion cannot replace this Fetch view.
+    if (m_rowMetadataLease)
+      m_rowMetadataLease->store(false);
+    m_rowMetadataLease.reset();
     m_items = std::move(m_completedResult->items);
+    m_rowMetadataLease = std::make_shared<std::atomic_bool>(true);
+    for (const auto& item : m_items)
+      item->m_directoryMetadataLease.owner.store(m_rowMetadataLease);
     m_observedMetadataRevisions.clear();
     m_observedMetadataRevisions.reserve(m_items.size());
     for (const auto& item : m_items)
@@ -680,6 +686,17 @@ bool CDirectoryProvider::Update(bool forceRefresh)
       port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
   return changed;
+}
+
+bool CDirectoryProvider::OwnsPublishedRowMetadata(const CGUIListItem& item) const
+{
+  if (typeid(*this) != typeid(CDirectoryProvider) || typeid(item) != typeid(CGUIStaticItem))
+    return false;
+  std::unique_lock lock(*m_section, std::try_to_lock);
+  if (!lock.owns_lock() || !m_rowMetadataLease || !m_rowMetadataLease->load())
+    return false;
+  const auto& row = static_cast<const CGUIStaticItem&>(item);
+  return row.m_directoryMetadataLease.owner.load().lock() == m_rowMetadataLease;
 }
 
 bool CDirectoryProvider::ItemPropertiesChanged() const
@@ -724,6 +741,10 @@ void CDirectoryProvider::ResetInternal(bool publish)
     m_lastJobStartedAt = {};
     RetireRefreshTimerLocked();
     m_completedResult.reset();
+    const bool hadPublishedRows = m_rowMetadataLease && !m_items.empty();
+    if (m_rowMetadataLease)
+      m_rowMetadataLease->store(false);
+    m_rowMetadataLease.reset();
     m_items.clear();
     m_observedMetadataRevisions.clear();
     m_itemPropertiesChanged = false;
@@ -737,7 +758,7 @@ void CDirectoryProvider::ResetInternal(bool publish)
     m_currentLimit = 0;
     m_currentBrowse = BrowseMode::AUTO;
     m_updateState = UpdateState::OK;
-    if (publish && wasUpdating)
+    if (publish && (wasUpdating || hadPublishedRows))
     {
       if (auto port = CServiceBroker::GetAppPort())
         port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);

@@ -19,7 +19,9 @@
 #include "interfaces/info/InfoBool.h"
 #include "utils/Variant.h"
 
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -87,6 +89,17 @@ public:
 
 private:
   friend class CStaticListProvider;
+  friend class CDirectoryProvider;
+  // Only an adopted directory collection can grant this lease. Unlike the
+  // static XML callback, it never accesses a provider or control from a worker.
+  struct DirectoryMetadataLease
+  {
+    DirectoryMetadataLease() = default;
+    DirectoryMetadataLease(const DirectoryMetadataLease&) {}
+    DirectoryMetadataLease& operator=(const DirectoryMetadataLease&) { return *this; }
+    std::atomic<std::weak_ptr<const std::atomic_bool>> owner;
+  };
+  DirectoryMetadataLease m_directoryMetadataLease;
   void OnMetadataChanged() override;
   // Bound once by the XML provider before rows are exposed. Copies do not
   // inherit the publication lease.

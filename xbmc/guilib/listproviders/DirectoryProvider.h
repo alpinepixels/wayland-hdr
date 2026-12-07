@@ -76,6 +76,7 @@ public:
   bool IsUpdating() const override;
   std::optional<bool> TryIsUpdating() const override;
   std::optional<bool> TryObserveUpdating() const;
+  bool OwnsPublishedRowMetadata(const CGUIListItem& item) const;
   void FreeResources(bool immediately) override;
 
   // ISubscriberCallback implementation
@@ -154,6 +155,8 @@ private:
   unsigned int m_currentLimit{0};
   BrowseMode m_currentBrowse{BrowseMode::AUTO};
   std::vector<CGUIStaticItemPtr> m_items;
+  // Authority belongs to the adopted collection, not a completed result.
+  std::shared_ptr<std::atomic_bool> m_rowMetadataLease;
   // Revisions belong to the adopted rows, not to pending worker results.
   std::vector<std::uint64_t> m_observedMetadataRevisions;
   bool m_itemPropertiesChanged{false};

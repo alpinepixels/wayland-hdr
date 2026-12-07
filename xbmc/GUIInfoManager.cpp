@@ -12277,7 +12277,9 @@ bool IsNativeNonListWindow(const CGUIWindow& window)
   return typeid(window) == typeid(CGUIWindow) || typeid(window) == typeid(CGUIWindowHome);
 }
 
-bool CanObserveAbsentSelectedMetadata(int contextWindow, const CGUIInfo& info)
+bool CanObserveSelectedMetadata(int contextWindow,
+                                const CGUIInfo& info,
+                                const CGUIListItem* selected = nullptr)
 {
   if (!GUIProcessingObservationScope::IsInformationCandidate() || !IsSelectedMetadataRead(info))
     return false;
@@ -12323,13 +12325,24 @@ bool CanObserveAbsentSelectedMetadata(int contextWindow, const CGUIInfo& info)
 
   const auto& type = typeid(*control);
   if (!info.GetData1() && type == typeid(CGUIButtonControl))
-    return !GUIINFO::GetActiveContainer(0, contextWindow);
+    return !selected && !GUIINFO::GetActiveContainer(0, contextWindow);
   if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer))
     return false;
   // A null selected item in a populated list might instead mean an
   // uninitialised layout or another incomplete selection path.
-  return GUIINFO::GetActiveContainer(info.GetData1(), contextWindow) == control &&
-         static_cast<const CGUIBaseContainer*>(control)->HasPublishedItemCount();
+  if (GUIINFO::GetActiveContainer(info.GetData1(), contextWindow) != control)
+    return false;
+  const auto* container = static_cast<const CGUIBaseContainer*>(control);
+  if (!selected)
+    return container->HasPublishedItemCount();
+  // Only the ordinary property and artwork maps have the audited setter
+  // publication contract. Music role properties can be supplied by mutable
+  // tags instead; all tag/stream reads retain their existing fallback.
+  const bool mapRead = info.GetInfo() == LISTITEM_ART ||
+                       (info.GetInfo() == LISTITEM_PROPERTY &&
+                        !StringUtils::StartsWithNoCase(info.GetData3(), "Role."));
+  return mapRead && container->GetListItem(0, info.GetInfoFlag()).get() == selected &&
+         container->OwnsPublishedDirectoryMetadata(*selected);
 }
 
 bool IsExplicitSelectedProperty(const CGUIInfo& info)
@@ -12608,7 +12621,7 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
     }
     else
     {
-      if (IsSelectedMetadataRead(info) && !CanObserveAbsentSelectedMetadata(contextWindow, info))
+      if (IsSelectedMetadataRead(info) && !CanObserveSelectedMetadata(contextWindow, info))
         GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       bReturn = false;
     }
@@ -12796,6 +12809,18 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& info,
           return value;
         return file->GetProperty(info.GetData3()).asString();
       }
+      if (m_infoProviders.HasOnlyKnownProviders() &&
+          CanObserveSelectedMetadata(contextWindow, info, item.get()))
+      {
+        // Preserve the entire provider chain. Only the manager's own map
+        // fallback is certified; a provider answer retains its own witness.
+        std::string value;
+        const auto* file = static_cast<const CFileItem*>(item.get());
+        if (m_infoProviders.GetLabel(value, file, contextWindow, info, fallback, false, true))
+          return value;
+        return info.GetInfo() == LISTITEM_ART ? file->GetArt(info.GetData3())
+                                             : file->GetProperty(info.GetData3()).asString();
+      }
       if (IsSelectedMetadataRead(info))
         GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       // Image prioritizes images over labels (in the case of music item ratings for instance)
@@ -12805,7 +12830,7 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& info,
     else
     {
       if ((info.GetInfo() == LISTITEM_PROPERTY || IsSelectedMetadataRead(info)) &&
-          !CanObserveAbsentSelectedMetadata(contextWindow, info))
+          !CanObserveSelectedMetadata(contextWindow, info))
         GUIProcessingObservationScope::ObserveUnnotifiedInformation();
       return std::string();
     }

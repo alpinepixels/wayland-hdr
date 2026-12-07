@@ -1786,6 +1786,13 @@ std::optional<bool> CGUIBaseContainer::TryObserveUpdating() const
   return std::nullopt;
 }
 
+bool CGUIBaseContainer::OwnsPublishedDirectoryMetadata(const CGUIListItem& item) const
+{
+  const auto* provider = dynamic_cast<const CDirectoryProvider*>(m_listProvider.get());
+  return provider && provider->GetParentId() == GetParentID() &&
+         provider->OwnsPublishedRowMetadata(item);
+}
+
 bool CGUIBaseContainer::OwnsConstantXmlProperty(const CGUIListItem& item,
                                                const std::string& name) const
 {

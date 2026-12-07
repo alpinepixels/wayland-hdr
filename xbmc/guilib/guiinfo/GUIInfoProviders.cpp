@@ -262,7 +262,9 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       m_guiControlsGUIInfo.CanObserveAbsentContainerLabel(contextWindow, info);
   if (!knownEmptyInput && !absentPvrFinishTime && !absentDirectoryLabel &&
       !absentContainerLabel && !(currentVideoMetadata && value.empty()) &&
-      !(managerOwnsUnansweredQuery && info.GetInfo() == LISTITEM_PROPERTY && HasOnlyKnownProviders()))
+      !(managerOwnsUnansweredQuery &&
+        (info.GetInfo() == LISTITEM_PROPERTY || info.GetInfo() == LISTITEM_ART) &&
+        HasOnlyKnownProviders()))
     unknown();
   return false;
 }

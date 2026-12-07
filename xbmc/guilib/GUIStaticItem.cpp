@@ -11,6 +11,7 @@
 #include "GUIControlFactory.h"
 #include "GUIInfoManager.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "guilib/GUIComponent.h"
 #include "messaging/ApplicationMessenger.h"
 #include "utils/StringUtils.h"
@@ -86,6 +87,15 @@ CGUIStaticItem::CGUIStaticItem(const CGUIStaticItem& other)
 
 void CGUIStaticItem::OnMetadataChanged()
 {
+  // Directory rows publish only a worker-safe work notification. The weak
+  // lease has no pointer to a provider, window or container. Retired rows
+  // cannot keep their former owner alive.
+  if (const auto lease = m_directoryMetadataLease.owner.load().lock();
+      lease && lease->load())
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
   // Do not inspect GUI topology or invoke owner callbacks from a worker.
   // The revision remains observable; worker mutation requires a separate
   // owner handoff and is not certified by this route.

@@ -2035,6 +2035,97 @@ TEST_F(TestWindowGetControl, DirectoryCompletedRowsRequireOwnerAdoption)
   EXPECT_FALSE(provider.IsUpdating());
 }
 
+TEST_F(TestWindowGetControl, AdoptedDirectoryMetadataMapsPublishAndQualify)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  ScopedPropertyWakePort port;
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 65;
+  auto* window = new CGUIWindow(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  window->AddControl(control);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    int id;
+    ~Cleanup() { manager.Remove(id); }
+  } cleanup{manager, id};
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  control->LoadLayout(layout.RootElement());
+  control->AllocResources();
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, id);
+  auto* directory = provider.get();
+  CContainerUpdatingTestAccess::Install(*control, std::move(provider));
+  auto row = std::make_shared<CGUIStaticItem>(CFileItem("row"));
+  auto second = std::make_shared<CGUIStaticItem>(CFileItem("replacement"));
+  row->SetProperty("hdrtype.2", "dolbyvision");
+  row->SetArt("fanart", "art.jpg");
+  auto property = info.Register("String.IsEqual(Container(55).ListItem.Property(hdrtype.2),dolbyvision)", id);
+  auto art = info.Register("String.IsEmpty(Container(55).ListItem.Art(fanart))", id);
+  auto tag = info.Register("String.IsEmpty(Container(55).ListItem.Duration)", id);
+  ASSERT_TRUE(property && art && tag);
+  const auto check = [&](const INFO::InfoPtr& expression, bool value, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(id), value);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto generation = [&]()
+  { return port.current->WorkAvailable().ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation; };
+  CContainerUpdatingTestAccess::StageResult(*directory, {row}, "", false);
+  EXPECT_FALSE(directory->OwnsPublishedRowMetadata(*row));
+  control->UpdateListProvider();
+  ASSERT_EQ(control->GetListItem(0).get(), row.get());
+  ASSERT_TRUE(directory->OwnsPublishedRowMetadata(*row));
+  check(property, true, true);
+  check(art, false, true);
+  check(tag, true, false);
+  auto before = generation();
+  row->SetProperty("hdrtype.2", "dolbyvision");
+  EXPECT_EQ(generation(), before);
+  row->ClearProperty("hdrtype.2");
+  EXPECT_GT(generation(), before);
+  check(property, false, true);
+  before = generation();
+  row->SetArt("fanart", "");
+  EXPECT_GT(generation(), before);
+  check(art, true, true);
+  // Worker publication does not call into the container. No simultaneous
+  // metadata access is attempted; this is a wake/lifetime test.
+  before = generation();
+  std::thread worker([&] { row->SetProperty("hdrtype.2", "dolbyvision"); });
+  worker.join();
+  EXPECT_GT(generation(), before);
+  check(property, true, true);
+  CContainerUpdatingTestAccess::StageResult(*directory, {second}, "", true);
+  control->UpdateListProvider();
+  ASSERT_NE(control->GetListItem(0).get(), second.get());
+  EXPECT_FALSE(directory->OwnsPublishedRowMetadata(*row));
+  EXPECT_FALSE(directory->OwnsPublishedRowMetadata(*second));
+  auto adopted = control->GetListItem(0);
+  ASSERT_TRUE(adopted);
+  EXPECT_TRUE(directory->OwnsPublishedRowMetadata(*adopted));
+  before = generation();
+  row->SetProperty("hdrtype.2", "hdr10");
+  second->SetProperty("hdrtype.2", "hdr10");
+  EXPECT_EQ(generation(), before);
+  check(property, false, true);
+  before = generation();
+  directory->Reset();
+  EXPECT_GT(generation(), before);
+  EXPECT_FALSE(directory->OwnsPublishedRowMetadata(*adopted));
+  before = generation();
+  adopted->SetProperty("hdrtype.2", "dolbyvision");
+  EXPECT_EQ(generation(), before);
+}
+
 TEST_F(TestWindowGetControl, DirectoryMetadataObservationFollowsAdoptedRows)
 {
   TiXmlElement content("content");
