@@ -22,6 +22,7 @@
 #include "application/Application.h"
 #include "application/ApplicationEnums.h"
 #include "application/ApplicationPlayer.h"
+#include "application/ApplicationPlay.h"
 #include "application/ApplicationPowerHandling.h"
 #include "application/ApplicationSkinHandling.h"
 #include "application/ApplicationStackHelper.h"
@@ -149,6 +150,11 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
       transaction->Complete(success);
       break;
     }
+
+    case TMSG_PLAYBACK_MIME_READY:
+      m_app.CompletePlaybackMimePreparation(
+          std::static_pointer_cast<CPlaybackMimePreparation>(pMsg->sharedPayload));
+      break;
 
     case TMSG_OUTPUT_PREPARATION_READY:
       if (auto* const winSystem = CServiceBroker::GetWinSystem())

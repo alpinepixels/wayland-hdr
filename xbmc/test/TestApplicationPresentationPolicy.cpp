@@ -5,14 +5,17 @@
 
 #include "FileItem.h"
 #include "FileItemList.h"
+#include "URL.h"
 #include "ServiceBroker.h"
 #include "application/ApplicationStackHelper.h"
+#include "filesystem/DirectoryFactory.h"
 #include "filesystem/StackDirectory.h"
 #include "profiles/ProfileManager.h"
 #include "settings/SettingsComponent.h"
 #include "video/Bookmark.h"
 #include "application/Application.h"
 #include "application/ApplicationPlayer.h"
+#include "application/ApplicationPlay.h"
 #include "application/ApplicationMessageHandling.h"
 #include "GUIUserMessages.h"
 #include "guilib/GUIMessage.h"
@@ -21,6 +24,7 @@
 #include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -1587,4 +1591,198 @@ TEST(TestApplicationPresentationPolicy, StartupGuiCompletedWitnessDoesNotConsume
   EXPECT_FALSE(CanCoalesceStartupGuiFrame(newWork, frame, false, false));
   EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, true, false));
   EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, false, true));
+}
+
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationRejectsObsoleteSamePath)
+{
+  CPlaybackMimePreparationAuthority authority;
+  CFileItem item("https://example.invalid/video.mp4", false);
+  auto first = std::make_shared<CPlaybackMimePreparation>(item, 1, "agent", false);
+  auto second = std::make_shared<CPlaybackMimePreparation>(item, 1, "agent", true);
+  EXPECT_FALSE(authority.Replace(first));
+  EXPECT_EQ(authority.Replace(second), first);
+  EXPECT_TRUE(first->cancelled.load());
+  EXPECT_FALSE(authority.Consume(first));
+  EXPECT_TRUE(authority.Consume(second));
+  EXPECT_FALSE(authority.Consume(second));
+}
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationStopRevokesPendingResult)
+{
+  CPlaybackMimePreparationAuthority authority;
+  CFileItem item("https://example.invalid/video.mp4", false);
+  auto request = std::make_shared<CPlaybackMimePreparation>(item, 1, "agent", false);
+  authority.Replace(request);
+  EXPECT_EQ(authority.Replace({}), request);
+  EXPECT_TRUE(request->cancelled.load());
+  EXPECT_FALSE(authority.Consume(request));
+}
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationRequiresExactAttemptContext)
+{
+  CFileItem item("https://example.invalid/video.mp4", false);
+  item.SetMimeType("");
+  CPlaybackMimePreparation request(item, 1, "agent", true);
+  EXPECT_FALSE(request.Matches(item, "agent"));
+  request.attempted = true;
+  EXPECT_TRUE(request.Matches(item, "agent"));
+  EXPECT_FALSE(request.Matches(item, "different-agent"));
+  CFileItem changed(item);
+  changed.SetDynPath("https://example.invalid/other.mp4");
+  EXPECT_FALSE(request.Matches(changed, "agent"));
+  changed = item;
+  changed.SetContentLookup(!item.ContentLookup());
+  EXPECT_FALSE(request.Matches(changed, "agent"));
+  changed = item;
+  changed.SetMimeType("video/mp4");
+  EXPECT_FALSE(request.Matches(changed, "agent"));
+}
+
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationLateCompletionUsesCurrentAuthority)
+{
+  class Receiver : public KODI::MESSAGING::IMessageTarget
+  {
+  public:
+    int GetMessageMask() override { return TMSG_MASK_APPLICATION; }
+    void OnApplicationMessage(KODI::MESSAGING::ThreadMessage* message) override
+    {
+      if (message->dwMessage == TMSG_PLAYBACK_MIME_READY &&
+          authority.Consume(std::static_pointer_cast<CPlaybackMimePreparation>(message->sharedPayload)))
+        ++admitted;
+    }
+    CPlaybackMimePreparationAuthority authority;
+    unsigned int admitted{0};
+  } receiver;
+
+  KODI::MESSAGING::CApplicationMessenger messenger;
+  messenger.SetGUIThread(CThread::GetCurrentThreadId());
+  messenger.RegisterReceiver(&receiver);
+  CFileItem item("https://example.invalid/video.mp4", false);
+  auto old = std::make_shared<CPlaybackMimePreparation>(item, 1, "agent", false);
+  auto next = std::make_shared<CPlaybackMimePreparation>(item, 1, "agent", true);
+  receiver.authority.Replace(old);
+  receiver.authority.Replace(next);
+  std::thread worker([&]
+  {
+    // Deliver obsolete work after the new request owns preparation, including duplicates.
+    for (const auto& request : {old, next, next})
+    {
+      KODI::MESSAGING::ThreadMessage message{TMSG_PLAYBACK_MIME_READY};
+      message.sharedPayload = request;
+      messenger.PostMsg(std::move(message));
+    }
+  });
+  worker.join();
+  messenger.ProcessMessages();
+  EXPECT_EQ(receiver.admitted, 1u);
+}
+
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationRejectsForeignProfile)
+{
+  const auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+  ASSERT_TRUE(profiles);
+  bool ran = false;
+  EXPECT_FALSE(profiles->RunPlaybackMimePreparation(std::numeric_limits<int>::min(),
+                                                     [&] { ran = true; }));
+  EXPECT_FALSE(ran);
+}
+
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationAdmitsOpaqueUnclassifiedHttp)
+{
+  CFileItem item("https://example.invalid/dld/opaque", false);
+  item.SetMimeType("");
+  item.SetContentLookup(true);
+  ASSERT_FALSE(item.HasVideoInfoTag());
+  EXPECT_TRUE(CPlaybackMimePreparation::CanPrepare(item));
+  const CFileItem posted(item);
+  EXPECT_TRUE(CPlaybackMimePreparation::CanPrepare(posted));
+}
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationHonorsDisabledLookup)
+{
+  CFileItem item("https://example.invalid/dld/opaque", false);
+  item.SetMimeType("");
+  item.SetContentLookup(false);
+  EXPECT_FALSE(CPlaybackMimePreparation::CanPrepare(item));
+  CPlaybackMimeTypeObservation observation;
+  CApplicationPlay::FillInitialMimeType(item, observation);
+  EXPECT_TRUE(item.GetMimeType().empty());
+  EXPECT_FALSE(observation.IsValid());
+  EXPECT_FALSE(item.ContentLookup());
+}
+
+TEST(TestApplicationPresentationPolicy, PostedMimePreparationPreservesMimeHintAndSpecialRoutes)
+{
+  CFileItem item("https://example.invalid/dld/opaque", false);
+  item.SetMimeType("video/mp4");
+  item.SetContentLookup(false);
+  EXPECT_FALSE(CPlaybackMimePreparation::CanPrepare(item));
+  CPlaybackMimeTypeObservation observation;
+  CApplicationPlay::FillInitialMimeType(item, observation);
+  EXPECT_EQ(item.GetMimeType(), "video/mp4");
+  EXPECT_FALSE(observation.IsValid());
+
+  CFileItem playlist("https://example.invalid/list.m3u", false);
+  playlist.SetMimeType("");
+  playlist.SetContentLookup(true);
+  EXPECT_FALSE(CPlaybackMimePreparation::CanPrepare(playlist));
+  CFileItem plugin("plugin://example.invalid/play", false);
+  plugin.SetMimeType("");
+  plugin.SetContentLookup(true);
+  EXPECT_FALSE(CPlaybackMimePreparation::CanPrepare(plugin));
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackFileDirectoryDiscoverySkipsOpaqueVideo)
+{
+  for (const auto* path : {"https://example.invalid/dld/opaque", "http://example.invalid/token"})
+  {
+    CFileItem item(path, false);
+    item.GetVideoInfoTag();
+    item.SetMimeType("");
+    item.SetContentLookup(false);
+    EXPECT_FALSE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+    item.SetContentLookup(true);
+    EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+    item.SetContentLookup(false);
+    item.SetMimeType("video/mp4");
+    EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  }
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackFileDirectoryDiscoveryPreservesSpecialRoutes)
+{
+  for (const auto* path : {"https://example.invalid/list.m3u", "https://example.invalid/file.zip",
+                          "https://example.invalid/disc.iso", "https://example.invalid/book.m4b",
+                          "https://example.invalid/movie.mkv", "https://example.invalid/folder/",
+                          "plugin://example.invalid/play", "smb://example.invalid/share/opaque"})
+  {
+    CFileItem item(path, false);
+    item.GetVideoInfoTag();
+    item.SetMimeType("");
+    item.SetContentLookup(false);
+    EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item)) << path;
+  }
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackFileDirectoryDiscoveryUsesResolvedItem)
+{
+  CFileItem item("https://example.invalid/dld/opaque", false);
+  item.SetMimeType("");
+  item.SetContentLookup(false);
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.GetVideoInfoTag();
+  EXPECT_FALSE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetDynPath("https://example.invalid/disc.iso");
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  CURL hintedUrl("https://example.invalid/opaque");
+  hintedUrl.SetOption("mimetype", "audio/x-mpegurl");
+  item.SetDynPath(hintedUrl.Get());
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetDynPath("https://example.invalid/dld/opaque");
+  item.SetFolder(true);
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
 }

@@ -38,6 +38,8 @@
 class CAction;
 class CApplicationMessageHandling;
 class CApplicationPlayer;
+struct CPlaybackMimePreparation;
+class CPlaybackMimePreparationAuthority;
 class CBookmark;
 class CFileItem;
 class CFileItemList;
@@ -213,6 +215,9 @@ public:
                                KODI::PLAYLIST::Id playlistId,
                                int track = 0);
   bool PlayFile(CFileItem item, const std::string& player, bool bRestart = false);
+  void PlayPostedFile(const CFileItem& item, bool windowed);
+  void CompletePlaybackMimePreparation(const std::shared_ptr<CPlaybackMimePreparation>& request);
+  void CancelPendingPlaybackMimePreparation();
   void StopPlaying();
   void Restart(bool bSamePosition = true);
   void DelayedPlayerRestart();
@@ -374,6 +379,10 @@ public:
   bool m_AppFocused{true};
 
 private:
+  bool PlayFilePrepared(CFileItem item, const std::string& player, bool restart,
+                        const CPlaybackMimePreparation* preparation,
+                        std::optional<bool> windowed);
+  std::unique_ptr<CPlaybackMimePreparationAuthority> m_playbackMimePreparation;
   void StartDeferredStartupVideoPlaybackIfReady();
   void DispatchOwnerProcessWork(bool notificationDriven);
   void ProcessImmediateOwnerWork(bool notificationDriven);

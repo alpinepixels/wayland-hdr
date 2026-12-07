@@ -122,30 +122,60 @@ IDirectory* CDirectoryFactory::Create(const CFileItem& item)
  */
 IDirectory* CDirectoryFactory::Create(const CURL& url)
 {
+  return Create(url, true);
+}
+
+bool CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(const CFileItem& item)
+{
+  const CURL& url = item.GetDynURL();
+  // An explicitly supplied opaque HTTP video with lookup disabled has no file
+  // extension to select an archive, playlist, audiobook or binary add-on
+  // file-directory. Keep all other sources on the discovery path, including
+  // URLs carrying MIME hints and directory-like paths.
+  return item.IsFolder() || !item.HasVideoInfoTag() || item.ContentLookup() ||
+         !item.GetMimeType().empty() || (!url.IsProtocol("http") && !url.IsProtocol("https")) ||
+         url.GetFileName().empty() || url.GetFileName().ends_with('/') ||
+         !URIUtils::GetExtension(url).empty() || url.HasOption("mimetype");
+}
+
+IDirectory* CDirectoryFactory::CreateForPlayback(const CFileItem& item)
+{
+  if (NeedsFileDirectoryDiscoveryForPlayback(item))
+    return Create(item);
+
+  CLog::LogF(LOGDEBUG, "Skipping file-directory discovery for opaque HTTP playback");
+  return Create(item.GetDynURL(), false);
+}
+
+IDirectory* CDirectoryFactory::Create(const CURL& url, bool discoverFileDirectory)
+{
   if (!CWakeOnAccess::GetInstance().WakeUpHost(url))
     return NULL;
 
-  CFileItem item(url.Get(), true);
-
-  // Load directory flag from the VFS. If the url is truly a directory, don't
-  // attempt to use a file-directory loader.
-  bool canBeFileDirectory = true;
-
-  struct __stat64 st = {};
-  static constexpr auto excludedProtocols =
-      make_set<std::string_view>({"upnp", "addons", "favourites", "sources"});
-  const bool exclude{excludedProtocols.contains(url.GetProtocol())};
-  if (!exclude && CFile::Stat(URIUtils::SubstitutePath(url), &st) == 0)
+  if (discoverFileDirectory)
   {
-    item.SetFolder(S_ISDIR(st.st_mode));
-    canBeFileDirectory = !item.IsFolder();
-  }
+    CFileItem item(url.Get(), true);
 
-  IFileDirectory* pDir = nullptr;
-  if (canBeFileDirectory)
-    pDir = CFileDirectoryFactory::Create(url, &item);
-  if (pDir)
-    return pDir;
+    // Load directory flag from the VFS. If the url is truly a directory, don't
+    // attempt to use a file-directory loader.
+    bool canBeFileDirectory = true;
+
+    struct __stat64 st = {};
+    static constexpr auto excludedProtocols =
+        make_set<std::string_view>({"upnp", "addons", "favourites", "sources"});
+    const bool exclude{excludedProtocols.contains(url.GetProtocol())};
+    if (!exclude && CFile::Stat(URIUtils::SubstitutePath(url), &st) == 0)
+    {
+      item.SetFolder(S_ISDIR(st.st_mode));
+      canBeFileDirectory = !item.IsFolder();
+    }
+
+    if (canBeFileDirectory)
+    {
+      if (IFileDirectory* dir = CFileDirectoryFactory::Create(url, &item))
+        return dir;
+    }
+  }
 
   if (!url.GetProtocol().empty() && CServiceBroker::IsAddonInterfaceUp())
   {

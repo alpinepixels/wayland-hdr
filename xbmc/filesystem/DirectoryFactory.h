@@ -38,5 +38,12 @@ class CDirectoryFactory
 public:
   static IDirectory* Create(const CURL& url);
   static IDirectory* Create(const CFileItem& item);
+
+  // Playback resolution does not require discovering file-directories for every source.
+  static IDirectory* CreateForPlayback(const CFileItem& item);
+  static bool NeedsFileDirectoryDiscoveryForPlayback(const CFileItem& item);
+
+private:
+  static IDirectory* Create(const CURL& url, bool discoverFileDirectory);
 };
 }

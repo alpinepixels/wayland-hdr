@@ -95,9 +95,6 @@ namespace XBMCAddon
       DelayedCallGuard dc(languageHook);
       if (!item.empty())
       {
-        // set fullscreen or windowed
-        CMediaSettings::GetInstance().SetMediaStartWindowed(windowed);
-
         const AddonClass::Ref<xbmcgui::ListItem> listitem(plistitem);
 
         if (listitem.isSet())
@@ -105,11 +102,16 @@ namespace XBMCAddon
           // set m_strPath to the passed url
           const auto fileItem = listitem->GetItemForNativeUse();
           fileItem->SetPath(item.c_str());
-          CServiceBroker::GetAppMessenger()->PostMsg(
-              TMSG_MEDIA_PLAY, 0, 0, static_cast<void*>(new CFileItem(*fileItem)));
+          using KODI::MESSAGING::PostedPlaybackWindowedIntent;
+          const auto intent = windowed ? PostedPlaybackWindowedIntent::WINDOWED
+                                       : PostedPlaybackWindowedIntent::FULLSCREEN;
+          CServiceBroker::GetAppMessenger()->PostMsg(KODI::MESSAGING::ThreadMessage{
+              TMSG_MEDIA_PLAY, 0, 0, static_cast<void*>(new CFileItem(*fileItem)),
+              static_cast<int64_t>(intent)});
         }
         else
         {
+          CMediaSettings::GetInstance().SetMediaStartWindowed(windowed);
           CFileItemList *l = new CFileItemList; //don't delete,
           l->Add(std::make_shared<CFileItem>(item, false));
           CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_PLAY, -1, -1,

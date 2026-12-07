@@ -309,6 +309,7 @@ CApplication::CApplication(void)
     m_itemCurrentFile(std::make_shared<CFileItem>()),
     m_legacyPlayerEvent(true, true)
 {
+  m_playbackMimePreparation = std::make_unique<CPlaybackMimePreparationAuthority>();
   TiXmlBase::SetCondenseWhiteSpace(false);
   m_systemNeutralOutputCompletionLedger =
       std::make_shared<KODI::VIDEO::SystemNeutralOutputCompletionLedger>();
@@ -3951,6 +3952,8 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
 
 bool CApplication::OnAction(const CAction& action)
 {
+  if (action.GetID() == ACTION_STOP)
+    CancelPendingPlaybackMimePreparation();
   // special case for switching between GUI & fullscreen mode.
   if (action.GetID() == ACTION_SHOW_GUI)
   { // Switch to fullscreen mode if we can
@@ -5727,6 +5730,7 @@ bool CApplication::Stop(int exitCode)
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   appPlayer->ClosePlaybackAdmission();
+  CancelPendingPlaybackMimePreparation();
   if (m_pMsgHandling)
     m_pMsgHandling->RetirePlaybackStartupIndicator();
 
@@ -5919,6 +5923,7 @@ private:
 
 bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIST::Id playlistId)
 {
+  CancelPendingPlaybackMimePreparation();
   if (!IsPlaybackAdmissionOpen())
     return false;
 
@@ -6022,7 +6027,110 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
   return PlayFile(item, player, false);
 }
 
+void CApplication::CancelPendingPlaybackMimePreparation()
+{
+  if (auto retired = m_playbackMimePreparation->Replace({}))
+  {
+    if (const auto id = retired->jobId.load(); id != 0)
+    {
+      if (auto manager = CServiceBroker::GetJobManager())
+        manager->CancelJob(id);
+    }
+  }
+}
+
+void CApplication::PlayPostedFile(const CFileItem& item, bool windowed)
+{
+  CancelPendingPlaybackMimePreparation();
+  if (!IsPlaybackAdmissionOpen())
+    return;
+
+  const bool eligible = CPlaybackMimePreparation::CanPrepare(item);
+  CLog::LogF(LOGDEBUG,
+             "Posted playback MIME decision eligible={} lookup={} mimePresent={} videoTag={}",
+             eligible, item.ContentLookup(), !item.GetMimeType().empty(), item.HasVideoInfoTag());
+  auto settings = CServiceBroker::GetSettingsComponent();
+  auto profiles = settings->GetProfileManager();
+  auto manager = CServiceBroker::GetJobManager();
+  auto messenger = CServiceBroker::GetAppMessenger();
+  if (!eligible || !profiles || !manager || !messenger)
+  {
+    CMediaSettings::GetInstance().SetMediaStartWindowed(windowed);
+    PlayFile(item, "", false);
+    return;
+  }
+
+  auto request = std::make_shared<CPlaybackMimePreparation>(
+      item, profiles->GetCurrentProfileId(), settings->GetAdvancedSettings()->m_userAgent, windowed);
+  m_playbackMimePreparation->Replace(request);
+  CLog::LogF(LOGDEBUG, "Posted playback MIME preparation admitted ({})", fmt::ptr(request.get()));
+  auto work = [request, profiles, messenger]()
+  {
+    if (request->cancelled.load())
+      return;
+    bool beganProbe = false;
+    try
+    {
+      request->profileAdmitted = profiles->RunPlaybackMimePreparation(request->profileId, [&]
+      {
+        if (!request->cancelled.load())
+        {
+          beganProbe = true;
+          CLog::Log(LOGDEBUG, "Posted playback MIME probe beginning ({})", fmt::ptr(request.get()));
+          CApplicationPlay::FillInitialMimeType(request->prepared, request->observation);
+          request->attempted = true;
+          CLog::Log(LOGDEBUG, "Posted playback MIME probe completed ({})", fmt::ptr(request.get()));
+        }
+      });
+    }
+    catch (...)
+    {
+      // Preserve the original fallback on the owner if the isolated probe threw.
+      request->profileAdmitted = beganProbe;
+      request->attempted = false;
+    }
+    // Even a refused profile lease settles the pending request on the owner. A revoked
+    // request, in contrast, has already been retired and needs no completion message.
+    if (request->cancelled.load())
+      return;
+    ThreadMessage message{TMSG_PLAYBACK_MIME_READY};
+    message.sharedPayload = request;
+    messenger->PostMsg(std::move(message));
+  };
+  const auto id = manager->AddJob(new CLambdaJob<decltype(work)>(std::move(work)), nullptr,
+                                  CJob::PRIORITY_HIGH);
+  request->jobId.store(id);
+  if (request->cancelled.load() && id != 0)
+    manager->CancelJob(id);
+  if (id == 0 && m_playbackMimePreparation->Consume(request))
+  {
+    CMediaSettings::GetInstance().SetMediaStartWindowed(windowed);
+    PlayFile(item, "", false);
+  }
+}
+
+void CApplication::CompletePlaybackMimePreparation(
+    const std::shared_ptr<CPlaybackMimePreparation>& request)
+{
+  if (!m_playbackMimePreparation->Consume(request) || !IsPlaybackAdmissionOpen() ||
+      !request->profileAdmitted)
+    return;
+  const auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+  if (profiles->GetCurrentProfileId() != request->profileId)
+    return;
+  CLog::LogF(LOGDEBUG, "Posted playback MIME result adopted ({})", fmt::ptr(request.get()));
+  PlayFilePrepared(request->original, "", false, request.get(), request->windowed);
+}
+
 bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRestart /* = false */)
+{
+  CancelPendingPlaybackMimePreparation();
+  return PlayFilePrepared(std::move(item), player, bRestart, nullptr, std::nullopt);
+}
+
+bool CApplication::PlayFilePrepared(CFileItem item, const std::string& player, bool bRestart,
+                                    const CPlaybackMimePreparation* preparation,
+                                    std::optional<bool> windowed)
 {
   if (!IsPlaybackAdmissionOpen())
     return false;
@@ -6046,7 +6154,7 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
 
   CApplicationPlay appPlay{preparedStack ? *preparedStack : *stackHelper, *appPlayer};
 
-  const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart)};
+  const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart, preparation, windowed)};
 
   if (!appPlayer->IsPlaybackAdmissionOpen() || result == RESULT_ERROR)
     return false;
@@ -6078,8 +6186,10 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   options.closeContext = stackHelper->CapturePlaybackCloseContext(resolvedItem);
   options.requestIdentity = std::make_shared<const CPlaybackRequestIdentity>();
 
-  // Reset VideoStartWindowed as it's a temp setting
-  CMediaSettings::GetInstance().SetMediaStartWindowed(false);
+  // Explicit posted requests carry their own windowed intent; they must not consume
+  // a temporary setting belonging to a different legacy request.
+  if (!windowed)
+    CMediaSettings::GetInstance().SetMediaStartWindowed(false);
 
   // For playing a new item, previous playing item's callback may already
   // pushed some delay message into the threadmessage list, they are not
@@ -6206,6 +6316,7 @@ bool CApplication::IsFullScreen()
 
 void CApplication::StopPlaying()
 {
+  CancelPendingPlaybackMimePreparation();
   CGUIComponent* gui = CServiceBroker::GetGUI();
 
   if (gui)

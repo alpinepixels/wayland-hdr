@@ -42,6 +42,26 @@
 using namespace KODI;
 using namespace XFILE;
 
+bool CPlaybackMimePreparation::CanPrepare(const CFileItem& item)
+{
+  // MIME discovery cannot require the media classification it is intended to establish.
+  // Keep unresolved, interactive and special items on their original owner route.
+  return item.GetMimeType().empty() && item.ContentLookup() &&
+         (URIUtils::IsProtocol(item.GetDynPath(), "http") ||
+          URIUtils::IsProtocol(item.GetDynPath(), "https")) &&
+         !item.IsFolder() && !item.IsStack() && !item.IsPVR() &&
+         !URIUtils::HasPluginPath(item) && !PLAYLIST::IsPlayList(item) &&
+         !VIDEO::IsDiscStub(item) && !item.IsGame();
+}
+
+void CApplicationPlay::FillInitialMimeType(CFileItem& item,
+                                           CPlaybackMimeTypeObservation& observation)
+{
+  observation.Reset();
+  if (item.GetMimeType().empty())
+    item.FillInMimeType(item.ContentLookup(), &observation);
+}
+
 bool CApplicationPlay::ResolvePath()
 {
   // Get bluray:// path for resolution if present
@@ -58,7 +78,7 @@ bool CApplicationPlay::ResolvePath()
 
     itemResolveAttempt++;
 
-    if (const std::unique_ptr<IDirectory> dir{CDirectoryFactory::Create(m_item)};
+    if (const std::unique_ptr<IDirectory> dir{CDirectoryFactory::CreateForPlayback(m_item)};
         dir && !dir->Resolve(m_item))
     {
       CLog::LogF(LOGERROR, "Error resolving item. Item '{}' is not playable.", m_item.GetDynPath());
@@ -296,11 +316,11 @@ enum class PlayMediaType : uint8_t
   VIDEO_PLAYLIST
 };
 
-bool ShouldGoFullScreen(PlayMediaType mediaType)
+bool ShouldGoFullScreen(PlayMediaType mediaType, std::optional<bool> windowed)
 {
   // Determine if we should go fullscreen based on the media type and settings
-  if (const bool windowedStart{CMediaSettings::GetInstance().DoesMediaStartWindowed()};
-      windowedStart)
+  const bool windowedStart = windowed ? *windowed : CMediaSettings::GetInstance().DoesMediaStartWindowed();
+  if (windowedStart)
     return false;
 
   const auto settings{CServiceBroker::GetSettingsComponent()};
@@ -325,7 +345,7 @@ bool ShouldGoFullScreen(PlayMediaType mediaType)
 }
 } // namespace
 
-void CApplicationPlay::DetermineFullScreen()
+void CApplicationPlay::DetermineFullScreen(std::optional<bool> windowed)
 {
   // Get current playlist info
   const auto playlistId{CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist()};
@@ -333,18 +353,19 @@ void CApplicationPlay::DetermineFullScreen()
   // Determine fullscreen status based on media type and playlist
   using enum PlayMediaType;
   if (MUSIC::IsAudio(m_item) && playlistId == PLAYLIST::Id::TYPE_MUSIC)
-    m_options.fullscreen = ShouldGoFullScreen(MUSIC_PLAYLIST);
+    m_options.fullscreen = ShouldGoFullScreen(MUSIC_PLAYLIST, windowed);
   else if (VIDEO::IsVideo(m_item) && playlistId == PLAYLIST::Id::TYPE_VIDEO &&
            CServiceBroker::GetPlaylistPlayer().GetPlaylist(playlistId).size() > 1)
   {
-    m_options.fullscreen = ShouldGoFullScreen(VIDEO_PLAYLIST);
+    m_options.fullscreen = ShouldGoFullScreen(VIDEO_PLAYLIST, windowed);
   }
   else
-    m_options.fullscreen = ShouldGoFullScreen(VIDEO);
+    m_options.fullscreen = ShouldGoFullScreen(VIDEO, windowed);
 }
 
 CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDetails(
-    const CFileItem& item, std::string player, bool restart)
+    const CFileItem& item, std::string player, bool restart,
+    const CPlaybackMimePreparation* preparation, std::optional<bool> windowed)
 {
   if (!m_admissionOwner.IsPlaybackAdmissionOpen())
     return GatherPlaybackDetailsResult::RESULT_ERROR;
@@ -375,8 +396,16 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
 
   // Ensure the MIME type has been retrieved for http:// and shout:// streams
   CPlaybackMimeTypeObservation mimeTypeObservation;
-  if (m_item.GetMimeType().empty())
-    m_item.FillInMimeType(true, &mimeTypeObservation);
+  if (!isStack && !restart && preparation &&
+      preparation->Matches(m_item, CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_userAgent))
+  {
+    // Adopt the exact attempted item (including protocol rewrite or fallback), not just a
+    // MIME string. A failed server observation remains non-reusable by the player.
+    m_item = preparation->prepared;
+    mimeTypeObservation = preparation->observation;
+  }
+  else
+    FillInitialMimeType(m_item, mimeTypeObservation);
 
   if (!m_admissionOwner.IsPlaybackAdmissionOpen())
     return GatherPlaybackDetailsResult::RESULT_ERROR;
@@ -416,7 +445,7 @@ CApplicationPlay::GatherPlaybackDetailsResult CApplicationPlay::GatherPlaybackDe
     return GatherPlaybackDetailsResult::
         RESULT_NO_PLAYLIST_SELECTED; // Playlist needed but none selected (ie. user cancelled) so abort playback
 
-  DetermineFullScreen();
+  DetermineFullScreen(windowed);
 
   if (!m_admissionOwner.IsPlaybackAdmissionOpen())
     return GatherPlaybackDetailsResult::RESULT_ERROR;

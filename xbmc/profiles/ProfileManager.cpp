@@ -273,6 +273,21 @@ void CProfileManager::PrepareLoadProfile(unsigned int profileIndex)
     networkManager.NetworkMessage(CNetworkBase::SERVICES_DOWN, 1);
 }
 
+bool CProfileManager::RunPlaybackMimePreparation(int profileId,
+                                                 const std::function<void()>& operation)
+{
+  std::shared_lock preparationLock(m_playbackMimePreparationMutex, std::try_to_lock);
+  if (!preparationLock.owns_lock())
+    return false;
+  {
+    std::unique_lock lock(m_critical);
+    if (m_currentProfile >= m_profiles.size() || m_profiles[m_currentProfile].getId() != profileId)
+      return false;
+  }
+  operation();
+  return true;
+}
+
 bool CProfileManager::LoadProfile(unsigned int index)
 {
   std::unique_lock transitionLock(m_profileTransitionMutex, std::try_to_lock);
@@ -296,6 +311,10 @@ bool CProfileManager::LoadProfile(unsigned int index)
     CLog::LogF(LOGERROR, "Profile not loaded: previous player has not retired");
     return false;
   }
+
+  // StopPlaying retired the pending request. Keep settings and stored credentials stable
+  // until any already running, noninteractive probe has left the old profile.
+  std::unique_lock mimePreparationDrain(m_playbackMimePreparationMutex);
 
   CPlaybackStatePersistence::ProfileTransition persistenceTransition;
   if (!g_application.RunWithExternalCalls([&] {
