@@ -3567,6 +3567,7 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
 
   auto& work = m_pMsgHandling->WorkAvailable();
   const auto guiWork = work.SnapshotGuiWork();
+  const auto guiWorkExceptPlayerCacheLevel = work.SnapshotGuiWorkExceptPlayerCacheLevel();
   if (!windows.CanObserveRetainedVideoComposition(false))
     return reject("gui-dialog-lifecycle");
   if (requireQuietGui && (!windows.CanObserveRetainedVideoComposition(true) ||
@@ -3622,7 +3623,8 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
           info.geometryPublication->semantic.identity, *surface, *geometry,
           gui->active->resource, guiWork, output->outputLifetimeGeneration,
           output->bindingGeneration, output->imageDescriptionGeneration, *output->encoding,
-          submission, info.workTicket, stable.targetBinding, info.compatibilitySelectionDeadline});
+          submission, info.workTicket, stable.targetBinding, info.compatibilitySelectionDeadline,
+          guiWorkExceptPlayerCacheLevel});
 }
 
 CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(
@@ -3640,9 +3642,12 @@ CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(
     auto* const render = CServiceBroker::GetRenderSystem();
     if (render && render->ConsumeGuiReconstructionRequest())
       windows.RequestGuiPublication();
+    // The quiet observation checks the full GUI work generation against the
+    // start of this compatibility pass and the live processed dirty state.
+    // Only a cache-level-only change between passes can reuse the receipt.
     else if (const auto current = ObserveGlRetainedComposition(true);
              current && KODI::APPLICATION::CanReuseGlRetainedComposition(
-                            *m_lastGlComposition, *current))
+                            *m_lastGlComposition, *current, true))
     {
       if (const auto deadline = KODI::APPLICATION::GlCompatibilityOwnerDeadline(
               std::chrono::steady_clock::now(), winSystem->GetGfxContext().GetFPS(),

@@ -65,6 +65,7 @@ struct GlRetainedCompositionWitness
   std::optional<KODI::VIDEO::PresentationTargetRealizationBinding> targetBinding;
   // Pacing only; intentionally not part of composition identity or adoption.
   std::optional<std::chrono::steady_clock::time_point> compatibilitySelectionDeadline;
+  std::optional<uint64_t> guiWorkExceptPlayerCacheLevel;
 
   [[nodiscard]] bool IsValid() const
   {
@@ -80,12 +81,17 @@ struct GlRetainedCompositionWitness
 };
 
 inline bool SameGlComposition(const GlRetainedCompositionWitness& a,
-                              const GlRetainedCompositionWitness& b)
+                              const GlRetainedCompositionWitness& b,
+                              bool allowProcessedCacheLevel = false)
 {
+  const bool sameGuiWork = a.guiWork == b.guiWork ||
+      (allowProcessedCacheLevel && b.guiWork > a.guiWork &&
+       a.guiWorkExceptPlayerCacheLevel && b.guiWorkExceptPlayerCacheLevel &&
+       a.guiWorkExceptPlayerCacheLevel == b.guiWorkExceptPlayerCacheLevel);
   return a.IsValid() && b.IsValid() && a.frame == b.frame && a.handle == b.handle &&
          a.rendererGeneration == b.rendererGeneration &&
          a.semanticGeometry == b.semanticGeometry && a.surface == b.surface &&
-         a.drawable == b.drawable && a.gui == b.gui && a.guiWork == b.guiWork &&
+         a.drawable == b.drawable && a.gui == b.gui && sameGuiWork &&
          a.outputLifetime == b.outputLifetime && a.outputBinding == b.outputBinding &&
          a.imageDescription == b.imageDescription && a.encoding == b.encoding &&
          a.workTicket == b.workTicket && a.targetBinding == b.targetBinding &&
@@ -103,10 +109,11 @@ inline bool CanAdoptGlRetainedComposition(const GlRetainedCompositionWitness& be
 }
 
 inline bool CanReuseGlRetainedComposition(const GlRetainedCompositionWitness& submitted,
-                                          const GlRetainedCompositionWitness& current)
+                                          const GlRetainedCompositionWitness& current,
+                                          bool allowProcessedCacheLevel = false)
 {
   return submitted.submission != 0 && submitted.submission == current.submission &&
-         SameGlComposition(submitted, current);
+         SameGlComposition(submitted, current, allowProcessedCacheLevel);
 }
 
 inline std::optional<std::chrono::steady_clock::duration> GlCompatibilityRefreshInterval(float hz)

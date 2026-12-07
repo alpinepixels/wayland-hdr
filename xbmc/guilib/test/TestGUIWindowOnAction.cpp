@@ -11488,6 +11488,36 @@ TEST(TestGUIWindowTransition, NativeStationaryPointerQualifiesRetainedFullscreen
     EXPECT_FALSE(pointer->HasCompleteDeferredProcessingObservation());
     EXPECT_FALSE(manager.HasStableVideoOsd(true));
   }
+  // Desktop GL keeps the ordinary pointer traversal, so it can retain the
+  // completed composition without claiming notification-driven processing.
+  class CCompatibilityGlWinSystem : public CTestWinSystem
+  {
+  public:
+    CCompatibilityGlWinSystem()
+    {
+      static_cast<CTestRenderSystem*>(GetRenderSystem())->backend = RenderBackend::OPENGL;
+    }
+    const std::string GetName() override { return "wayland"; }
+    bool CanRetainGuiForVideo() const override { return qualified; }
+    bool qualified{true};
+  };
+  {
+    CCompatibilityGlWinSystem gl;
+    CScopedWinSystemRegistration glRegistration(gl);
+    EXPECT_FALSE(pointer->HasCompleteDeferredProcessingObservation());
+    EXPECT_TRUE(manager.HasStableVideoOsd(true));
+    EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(false));
+    EXPECT_FALSE(manager.HasStableVideoOsd());
+    EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+    pointer->SetSettled(false);
+    EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(false));
+    pointer->SetSettled(true);
+    pointer->SetInvalid();
+    EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
+    pointer->SetSettled(true);
+    gl.qualified = false;
+    EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(false));
+  }
   pointer->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_POINTER);
   manager.Remove(WINDOW_DIALOG_POINTER);

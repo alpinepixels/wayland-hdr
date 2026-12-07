@@ -1885,8 +1885,17 @@ bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing, bool allowP
     else if (id == WINDOW_DIALOG_POINTER)
     {
       const auto* pointer = dynamic_cast<const CGUIWindowPointer*>(dialog.get());
+      // Compatibility GL still processes pointer visibility and controls on
+      // every owner pass. It needs a settled composition, not the stronger
+      // notification/deadline observation required to defer native processing.
+      auto* const win = CServiceBroker::GetWinSystem();
+      const auto* const render = win->GetRenderSystem();
+      const bool processedCompatibilityPointer =
+          !forProcessing && !win->UsesNativeOwnerMediaExecution() &&
+          win->GetName() == "wayland" && render &&
+          render->GetRenderBackend() == RenderBackend::OPENGL && win->CanRetainGuiForVideo();
       if (foundPointer || !pointer || pointer->IsCustom() || pointer->IsModalDialog() ||
-          !pointer->HasCompleteDeferredProcessingObservation() ||
+          (!processedCompatibilityPointer && !pointer->HasCompleteDeferredProcessingObservation()) ||
           !pointer->HasSettledVisibilityProcessingState() || !pointer->CanRetainGuiOnlyControl())
         return false;
       foundPointer = true;

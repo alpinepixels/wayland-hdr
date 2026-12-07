@@ -99,6 +99,14 @@ public:
     return SnapshotFor(GuiWorkReasons());
   }
 
+  // Only for a composition whose current full compatibility traversal has
+  // already reconciled routine cache-level notifications. The full GUI work
+  // snapshot still gates traversal races and fresh submission adoption.
+  Generation SnapshotGuiWorkExceptPlayerCacheLevel() const
+  {
+    return SnapshotFor(GuiWorkReasons() & ~ReasonBit(ApplicationWakeReason::PLAYER_CACHE_LEVEL));
+  }
+
   // A reason set observes the latest global sequence published for any member.
   // Unknown work and closure invalidate every reason set conservatively. A snapshot
   // is not an acknowledgement: the caller must reconcile authoritative work before

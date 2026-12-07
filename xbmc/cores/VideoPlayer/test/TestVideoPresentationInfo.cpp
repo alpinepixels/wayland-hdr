@@ -719,6 +719,48 @@ TEST(TestVideoPresentationInfo, GlCompositionRejectsChangedFrameAndPhysicalLifet
   reject([](auto& w) { ++w.command.qualificationGeneration; });
 }
 
+TEST(TestVideoPresentationInfo, GlCompositionReusesOnlyProcessedCacheLevelWork)
+{
+  using namespace KODI::APPLICATION;
+  CApplicationWakeSignal work;
+  work.Notify(ApplicationWakeReason::GUI_STATE);
+  auto submitted = MakeGlCompositionWitness();
+  submitted.submission = 31;
+  submitted.guiWork = work.SnapshotGuiWork();
+  submitted.guiWorkExceptPlayerCacheLevel = work.SnapshotGuiWorkExceptPlayerCacheLevel();
+
+  work.Notify(ApplicationWakeReason::PLAYER_CACHE_LEVEL);
+  auto current = submitted;
+  current.guiWork = work.SnapshotGuiWork();
+  current.guiWorkExceptPlayerCacheLevel = work.SnapshotGuiWorkExceptPlayerCacheLevel();
+  ASSERT_GT(current.guiWork, submitted.guiWork);
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, current));
+  EXPECT_TRUE(CanReuseGlRetainedComposition(submitted, current, true));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(current, submitted, true));
+  auto missing = current;
+  missing.guiWorkExceptPlayerCacheLevel.reset();
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, missing, true));
+  auto foreign = current;
+  ++foreign.gui.generation;
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, foreign, true));
+  auto fresh = current;
+  ++fresh.submission;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(submitted, fresh));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, fresh, true));
+
+  // Any non-cache GUI obligation must still revoke the witness, even if a
+  // subsequent cache notification is the most recent global generation.
+  for (const auto reason : {ApplicationWakeReason::GUI_STATE, ApplicationWakeReason::APP_INPUT,
+                           ApplicationWakeReason::MESSAGE, ApplicationWakeReason::UNSPECIFIED})
+  {
+    work.Notify(reason);
+    work.Notify(ApplicationWakeReason::PLAYER_CACHE_LEVEL);
+    current.guiWork = work.SnapshotGuiWork();
+    current.guiWorkExceptPlayerCacheLevel = work.SnapshotGuiWorkExceptPlayerCacheLevel();
+    EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, current, true));
+  }
+}
+
 TEST(TestVideoPresentationInfo, GlRetainedCompositionKeepsCompatibilityRefreshServicing)
 {
   using namespace KODI::APPLICATION;
