@@ -65,9 +65,8 @@ struct GlRetainedCompositionWitness
 
   [[nodiscard]] bool IsValid() const
   {
-    return command.IsTransportValid() && frame.IsPresentationAdmissible() &&
-           command.authorization.identity == frame && command.authorization.handle == handle &&
-           handle.HasGeneration() && rendererGeneration != 0 && semanticGeometry.IsValid() &&
+    return KODI::VIDEO::IsPresentationOutputCommandForPicture(command, frame, handle) &&
+           rendererGeneration != 0 && semanticGeometry.IsValid() &&
            surface.IsValid() && drawable.IsValid() && drawable.drawableGeneration &&
            drawable.drawableGeneration->IsValid() && gui.IsValid() && outputLifetime != 0 &&
            outputBinding != 0;

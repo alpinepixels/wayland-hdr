@@ -1442,6 +1442,15 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   {
     std::unique_lock lock(m_presentlock);
     const auto command = GetStableOutputAuthorizationCommandLocked();
+    // The earlier snapshot may have been superseded while platform facts were
+    // collected. Do not attach stable evidence to a no-longer-current frame.
+    const auto* exactCurrent = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+    if (command && exactCurrent && exactCurrent->identity == info.identity &&
+        exactCurrent->handle == info.handle)
+    {
+      info.stablePresentationOutput = ObserveStablePresentationOutput(
+          info, observedRendererExecutionGeneration, *command, m_lastQualifiedNativePresentation);
+    }
     const bool currentCommand =
         command && command->IsTransportValid() &&
         command->authorization.identity.epoch == current.identity.epoch &&

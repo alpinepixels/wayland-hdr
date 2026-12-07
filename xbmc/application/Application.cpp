@@ -3582,8 +3582,10 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
   const auto gui = win->GetGuiCompositeParticipantSnapshot();
   const auto surface = win->GetPresentationSurfaceIdentity();
   const auto geometry = win->GetPresentationGeometry();
-  if (!info.IsCurrent() || !info.qualifiedOutput || !info.qualifiedOutput->IsTransportValid() ||
-      info.executionScanState.scan != VideoSourceScanType::PROGRESSIVE ||
+  if (!info.IsCurrent() || !info.stablePresentationOutput)
+    return reject("stable-output-authority");
+  const auto& stable = *info.stablePresentationOutput;
+  if (info.executionScanState.scan != VideoSourceScanType::PROGRESSIVE ||
       info.fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE ||
       info.selectedFieldSample || !info.geometryPublication ||
       !info.geometryPublication->IsStructurallyValid() ||
@@ -3593,7 +3595,10 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
   if (!surface || !surface->IsValid() || !geometry || !geometry->IsValid() ||
       !geometry->drawableGeneration || !geometry->drawableGeneration->IsValid() ||
       !output || !output->IsActive() || !output->encoding ||
-      output->outputLifetimeGeneration == 0 || output->bindingGeneration == 0)
+      output->outputLifetimeGeneration == 0 || output->bindingGeneration == 0 ||
+      !HasSameQualifiedPhysicalAuthorization(output->authorization, stable.command.authorization) ||
+      win->ObserveQualifiedOutputPresentationReadiness(stable.command) !=
+          QualifiedOutputPresentationReadiness::READY)
     return reject("physical-output-evidence");
   if (!gui || !gui->active || !gui->activePhysicalResourceAvailable ||
       !gui->active->resource.IsValid() || gui->preparing || gui->ready || gui->requalifying ||
@@ -3601,13 +3606,13 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
     return reject("gui-resource-evidence");
 
   uint64_t submission = 0;
-  if (info.presentedOutput && IsCurrentNativePresentation(
-          *info.presentedOutput, info.identity, info.handle,
-          info.rendererCapabilities.rendererExecutionGeneration, *info.qualifiedOutput))
-    submission = info.presentedOutput->publicationGeneration;
+  if (stable.nativeSubmission && IsCurrentNativePresentation(
+          *stable.nativeSubmission, info.identity, info.handle,
+          info.rendererCapabilities.rendererExecutionGeneration, stable.command))
+    submission = stable.nativeSubmission->publicationGeneration;
   return std::make_unique<KODI::APPLICATION::GlRetainedCompositionWitness>(
       KODI::APPLICATION::GlRetainedCompositionWitness{
-          *info.qualifiedOutput, info.identity, info.handle,
+          stable.command, info.identity, info.handle,
           info.rendererCapabilities.rendererExecutionGeneration,
           info.geometryPublication->semantic.identity, *surface, *geometry,
           gui->active->resource, guiWork, output->outputLifetimeGeneration,

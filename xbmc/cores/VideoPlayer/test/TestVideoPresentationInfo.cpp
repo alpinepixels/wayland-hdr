@@ -726,3 +726,99 @@ TEST(TestVideoPresentationInfo, GlRetainedCompositionKeepsCompatibilityRefreshSe
   EXPECT_FALSE(GlCompatibilityRefreshInterval(0.0f));
   EXPECT_FALSE(GlCompatibilityRefreshInterval(-1.0f));
 }
+
+TEST(TestVideoPresentationInfo, GlCompositionAdoptsLaterPictureUnderUnchangedOutput)
+{
+  using namespace KODI::APPLICATION;
+  auto before = MakeGlCompositionWitness();
+  ++before.frame.sequence;
+  ++before.handle.generation;
+  ASSERT_TRUE(before.IsValid());
+  auto after = before;
+  after.submission = 31;
+  EXPECT_TRUE(CanAdoptGlRetainedComposition(before, after));
+  EXPECT_TRUE(CanReuseGlRetainedComposition(after, after));
+  auto next = after;
+  ++next.frame.sequence;
+  ++next.handle.generation;
+  EXPECT_TRUE(next.IsValid());
+  EXPECT_FALSE(CanReuseGlRetainedComposition(after, next));
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(after, next));
+  auto wrongTimeline = after;
+  ++wrongTimeline.frame.timelineGeneration;
+  EXPECT_FALSE(wrongTimeline.IsValid());
+  auto wrongEpoch = after;
+  ++wrongEpoch.frame.epoch;
+  EXPECT_FALSE(wrongEpoch.IsValid());
+  auto futureCommand = after;
+  futureCommand.command.authorization.identity.sequence = after.frame.sequence + 1;
+  EXPECT_FALSE(futureCommand.IsValid());
+}
+
+TEST(TestVideoPresentationInfo, StableOutputObservationKeepsPictureAndReceiptIndependent)
+{
+  const auto command = MakeObservationCommand();
+  VideoPresentationInfo info;
+  info.valid = true;
+  info.current = true;
+  info.identity = {3, 5, 5};
+  info.handle = {2, 10};
+  info.colorPolicy.disposition = PolicyDisposition::SUPPORTED;
+  info.colorPolicy.desiredOutput = command.policy.desiredOutput;
+  info.colorPolicy.rendererGeneration = command.policy.rendererGeneration;
+  info.colorPolicy.displayGeneration = command.policy.displayGeneration;
+  info.colorPolicy.settingsGeneration = command.policy.settingsGeneration;
+  info.colorPolicy.execution = command.policy.execution;
+  info.colorPolicy.safeFallbackExecution = command.policy.safeFallbackExecution;
+  info.colorPolicy.outputEnvironment = command.policy.outputEnvironment;
+  constexpr uint64_t generation = 17;
+  QualifiedNativePresentationSubmissionObservation receipt;
+  receipt.publicationGeneration = 31;
+  receipt.identity = info.identity;
+  receipt.handle = info.handle;
+  receipt.rendererExecutionGeneration = generation;
+  receipt.outputCommand = command;
+
+  const auto observation = ObserveStablePresentationOutput(info, generation, command, receipt);
+  ASSERT_TRUE(observation);
+  ASSERT_TRUE(observation->nativeSubmission);
+  EXPECT_EQ(observation->nativeSubmission->identity, info.identity);
+  EXPECT_EQ(observation->command.authorization.identity, command.authorization.identity);
+  EXPECT_FALSE(info.qualifiedOutput);
+  EXPECT_FALSE(info.presentedOutput);
+
+  const auto before = ObserveStablePresentationOutput(info, generation, command, std::nullopt);
+  ASSERT_TRUE(before);
+  EXPECT_FALSE(before->nativeSubmission);
+  const auto noReceipt = [&](auto mutate)
+  {
+    auto stale = receipt;
+    mutate(stale);
+    const auto result = ObserveStablePresentationOutput(info, generation, command, stale);
+    ASSERT_TRUE(result);
+    EXPECT_FALSE(result->nativeSubmission);
+  };
+  noReceipt([](auto& r) { --r.identity.sequence; });
+  noReceipt([](auto& r) { ++r.handle.generation; });
+  noReceipt([](auto& r) { ++r.rendererExecutionGeneration; });
+  noReceipt([](auto& r) { ++r.outputCommand.mailboxGeneration; });
+  noReceipt([](auto& r) { ++r.outputCommand.qualificationGeneration; });
+  noReceipt([](auto& r) { r.publicationGeneration = 0; });
+
+  const auto reject = [&](auto mutate)
+  {
+    auto changed = info;
+    mutate(changed);
+    EXPECT_FALSE(ObserveStablePresentationOutput(changed, generation, command, receipt));
+  };
+  reject([](auto& i) { ++i.identity.epoch; });
+  reject([](auto& i) { ++i.identity.timelineGeneration; });
+  reject([](auto& i) { i.identity.sequence = 1; });
+  reject([](auto& i) { i.current = false; });
+  reject([](auto& i) { ++i.colorPolicy.rendererGeneration; });
+  reject([](auto& i) { ++i.colorPolicy.displayGeneration; });
+  reject([](auto& i) { ++i.colorPolicy.settingsGeneration; });
+  reject([](auto& i) { i.colorPolicy.desiredOutput.renderTarget.peakLuminanceNits = 400.0F; });
+  reject([](auto& i) { i.colorPolicy.disposition = PolicyDisposition::INVALID_INPUT; });
+  EXPECT_FALSE(ObserveStablePresentationOutput(info, 0, command, receipt));
+}
