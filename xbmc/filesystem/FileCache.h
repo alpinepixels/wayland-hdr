@@ -113,6 +113,7 @@ public:
       CLOSED,
       READY,
       SEEKING,
+      ALIGNMENT_PENDING,
     };
 
     enum class SourceSeekMode
@@ -150,10 +151,20 @@ public:
       int64_t result{-1};
     };
 
+    struct PendingSourceAlignment
+    {
+      CSourceGeneration::Token generation;
+      SourceOperationIdentity operation;
+      int64_t sourcePosition{0};
+      bool required{true};
+      bool requested{false};
+    };
+
     std::unique_ptr<CCacheStrategy> m_pCache;
     int m_seekPossible = 0;
     std::unique_ptr<IFileCacheSource> m_source;
     std::string m_sourcePath;
+    bool m_exactHttpTailSeek{false};
     CEvent m_seekEvent;
     CEvent m_seekEnded;
     std::atomic<int> m_seekError{0};
@@ -172,6 +183,7 @@ public:
     std::mutex m_generationSync;
     SourceOperationState m_sourceOperationState{SourceOperationState::CLOSED};
     std::optional<PendingSourceSeek> m_pendingSourceSeek;
+    std::optional<PendingSourceAlignment> m_pendingSourceAlignment;
     std::optional<SourceSeekCompletion> m_seekCompletion;
     SourceOperationSequence m_operationSequence;
     unsigned int m_sourceReadRetryAttempt{0};

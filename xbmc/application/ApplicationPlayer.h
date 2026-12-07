@@ -47,12 +47,32 @@ public:
   // does not retire the existing player or its renderer.
   void ClosePlaybackAdmission() noexcept
   {
-    m_playbackAdmissionOpen.store(false, std::memory_order_release);
+    // Use the same sequentially consistent order as activation's exchange and
+    // admission check. A racing activation either observes closure itself or
+    // is observed here, so its waiter cannot be stranded by shutdown.
+    m_playbackAdmissionOpen.store(false);
+    if (const auto request = m_notificationRequest.load())
+      request->ResolveStartupWait(CPlaybackRequestIdentity::StartupCompletion::ADMISSION_CLOSED);
   }
 
   [[nodiscard]] bool IsPlaybackAdmissionOpen() const noexcept
   {
     return m_playbackAdmissionOpen.load(std::memory_order_acquire);
+  }
+
+  // Notification authority follows actual producer activation, not preparation admission.
+  // Null is the legacy-core contract; it invalidates prior qualified notifications.
+  void ActivatePlaybackNotificationRequest(const PlaybackRequestIdentity& request) noexcept
+  {
+    const auto previous = m_notificationRequest.exchange(request);
+    if (previous && previous != request)
+      previous->ResolveStartupWait(CPlaybackRequestIdentity::StartupCompletion::SUPERSEDED);
+    if (request && !m_playbackAdmissionOpen.load())
+      request->ResolveStartupWait(CPlaybackRequestIdentity::StartupCompletion::ADMISSION_CLOSED);
+  }
+  [[nodiscard]] bool IsPlaybackNotificationCurrent(const PlaybackRequestIdentity& request) const noexcept
+  {
+    return !request || request == m_notificationRequest.load(std::memory_order_acquire);
   }
 
   bool ClosePlayer();
@@ -306,6 +326,7 @@ private:
   bool ReleasePlayer(const std::shared_ptr<IPlayer>& player, bool close);
 
   std::atomic<bool> m_playbackAdmissionOpen{true};
+  std::atomic<PlaybackRequestIdentity> m_notificationRequest{};
 
   std::shared_ptr<IPlayer> m_pPlayer;
   mutable CCriticalSection m_playerLock;

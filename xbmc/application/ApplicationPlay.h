@@ -11,11 +11,71 @@
 #include "FileItem.h"
 #include "cores/IPlayer.h"
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <utility>
 
 class CApplicationStackHelper;
 class CApplicationPlayer;
+
+// This is preparation authority only, not player admission or active playback identity.
+struct CPlaybackMimePreparation
+{
+  static bool CanPrepare(const CFileItem& item);
+
+  CPlaybackMimePreparation(const CFileItem& item, int profile, std::string agent, bool windowed)
+    : original(item), prepared(item), profileId(profile), userAgent(std::move(agent)), windowed(windowed)
+  {
+  }
+
+  const CFileItem original;
+  CFileItem prepared;
+  CPlaybackMimeTypeObservation observation;
+  const int profileId;
+  const std::string userAgent;
+  const bool windowed;
+  std::atomic_bool cancelled{false};
+  std::atomic<unsigned int> jobId{0};
+  bool profileAdmitted{false}; // Published only by the completion message.
+  bool attempted{false};
+
+  bool Matches(const CFileItem& item, const std::string& agent) const
+  {
+    return attempted && item.GetPath() == original.GetPath() &&
+           item.GetDynPath() == original.GetDynPath() && item.GetMimeType().empty() &&
+           item.ContentLookup() == original.ContentLookup() && agent == userAgent;
+  }
+};
+
+class CPlaybackMimePreparationAuthority
+{
+public:
+  std::shared_ptr<CPlaybackMimePreparation> Replace(std::shared_ptr<CPlaybackMimePreparation> next)
+  {
+    std::lock_guard lock(m_mutex);
+    auto old = std::exchange(m_current, std::move(next));
+    if (old)
+      old->cancelled.store(true);
+    return old;
+  }
+
+  bool Consume(const std::shared_ptr<CPlaybackMimePreparation>& request)
+  {
+    std::lock_guard lock(m_mutex);
+    if (!request || request != m_current || request->cancelled.load())
+      return false;
+    m_current.reset();
+    return true;
+  }
+
+private:
+  std::mutex m_mutex;
+  std::shared_ptr<CPlaybackMimePreparation> m_current;
+};
 
 /*!
  * \brief Helper class to gather all playback details for a file item.
@@ -30,6 +90,9 @@ public:
   {
   }
   CApplicationPlay() = delete;
+
+  // The owner and the worker must obey the same content lookup contract.
+  static void FillInitialMimeType(CFileItem& item, CPlaybackMimeTypeObservation& observation);
 
   enum class GatherPlaybackDetailsResult : uint8_t
   {
@@ -50,7 +113,9 @@ public:
    */
   GatherPlaybackDetailsResult GatherPlaybackDetails(const CFileItem& item,
                                                     std::string player,
-                                                    bool restart);
+                                                    bool restart,
+                                                    const CPlaybackMimePreparation* preparation = nullptr,
+                                                    std::optional<bool> windowed = std::nullopt);
 
   /*!
    * \brief Get the resolved item, that is to be used for playback.
@@ -93,7 +158,7 @@ private:
   /*!
    * \brief Determine if playback should go fullscreen based on media type and settings
    */
-  void DetermineFullScreen();
+  void DetermineFullScreen(std::optional<bool> windowed);
 
   CApplicationStackHelper& m_stackHelper;
   const CApplicationPlayer& m_admissionOwner;

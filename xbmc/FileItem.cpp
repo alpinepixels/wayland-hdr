@@ -1184,8 +1184,20 @@ bool CFileItem::IsParentFolder() const
   return m_bIsParentFolder;
 }
 
-void CFileItem::FillInMimeType(bool lookup /*= true*/)
+namespace
 {
+std::string GetPlaybackMimeUserAgent()
+{
+  return CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_userAgent;
+}
+} // namespace
+
+void CFileItem::FillInMimeType(bool lookup /*= true*/,
+                               CPlaybackMimeTypeObservation* observation)
+{
+  if (observation)
+    observation->Reset();
+
   //! @todo adapt this to use CMime::GetMimeType()
   if (m_mimetype.empty())
   {
@@ -1201,13 +1213,16 @@ void CFileItem::FillInMimeType(bool lookup /*= true*/)
       if (!lookup)
         return;
 
-      CCurlFile::GetMimeType(GetDynURL(), m_mimetype);
+      const std::string sourceUrl = GetDynURL().Get();
+      const std::string userAgent = GetPlaybackMimeUserAgent();
+      bool lookupSucceeded = CCurlFile::GetMimeType(GetDynURL(), m_mimetype);
 
       // try to get mime-type again but with an NSPlayer User-Agent
       // in order for server to provide correct mime-type.  Allows us
       // to properly detect an MMS stream
       if (StringUtils::StartsWithNoCase(m_mimetype, "video/x-ms-"))
-        CCurlFile::GetMimeType(GetDynURL(), m_mimetype, "NSPlayer/11.00.6001.7000");
+        lookupSucceeded =
+            CCurlFile::GetMimeType(GetDynURL(), m_mimetype, "NSPlayer/11.00.6001.7000");
 
       // make sure there are no options set in mime-type
       // mime-type can look like "video/x-ms-asf ; charset=utf8"
@@ -1215,6 +1230,20 @@ void CFileItem::FillInMimeType(bool lookup /*= true*/)
       if (i != std::string::npos)
         m_mimetype.erase(i, m_mimetype.length() - i);
       StringUtils::Trim(m_mimetype);
+      const bool authoritativeMime = lookupSucceeded && !m_mimetype.empty();
+
+      // Only carry an actual successful server observation. In particular, do not make the
+      // application/octet-stream fallback or an unsuccessful Stat reusable by the player.
+      if (observation && authoritativeMime &&
+          sourceUrl.size() <= MAX_PLAYBACK_MIME_SOURCE_URL &&
+          userAgent.size() <= MAX_PLAYBACK_MIME_USER_AGENT &&
+          m_mimetype.size() <= MAX_PLAYBACK_MIME_TYPE)
+      {
+        observation->sourceUrl = sourceUrl;
+        observation->userAgent = userAgent;
+        observation->mimeType = m_mimetype;
+        observation->contentLookup = m_doContentLookup;
+      }
     }
     else
       m_mimetype = CMime::GetMimeType(*this);
@@ -1247,12 +1276,29 @@ void CFileItem::UpdateMimeType(bool lookup /*= true*/)
   FillInMimeType(lookup);
 }
 
-void CFileItem::SetMimeTypeForInternetFile()
+bool CFileItem::MatchesPlaybackMimeTypeObservation(
+    const CPlaybackMimeTypeObservation& observation) const
+{
+  return observation.IsValid() && observation.sourceUrl == GetDynURL().Get() &&
+         observation.mimeType == m_mimetype && observation.contentLookup == m_doContentLookup &&
+         observation.userAgent == GetPlaybackMimeUserAgent();
+}
+
+void CFileItem::SetMimeTypeForInternetFile(
+    const CPlaybackMimeTypeObservation* observation)
 {
   if (m_doContentLookup && NETWORK::IsInternetStream(*this))
   {
+    const bool reuseObservation =
+        observation && MatchesPlaybackMimeTypeObservation(*observation);
     SetMimeType("");
-    FillInMimeType(true);
+    if (reuseObservation)
+    {
+      SetMimeType(observation->mimeType);
+      FillInMimeType(false); // retain the existing MMS protocol rewrite without another request
+    }
+    else
+      FillInMimeType(true);
   }
 }
 

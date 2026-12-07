@@ -14,8 +14,10 @@
 #include "threads/CriticalSection.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <stdint.h>
 #include <vector>
 
@@ -57,6 +59,9 @@ public:
   void Clear();
 
   bool LoadProfile(unsigned int index);
+  // Noninteractive playback metadata preparation may use the old profile only until this
+  // lease ends. A concurrent profile transition refuses new probes and drains admitted ones.
+  bool RunPlaybackMimePreparation(int profileId, const std::function<void()>& operation);
   void LogOff();
 
   bool DeleteProfile(unsigned int index);
@@ -221,6 +226,7 @@ private:
   mutable CCriticalSection m_critical;
   // Held outside m_critical across the playback drain and profile switch.
   std::mutex m_profileTransitionMutex;
+  std::shared_mutex m_playbackMimePreparationMutex;
 
   // Event properties
   std::unique_ptr<CEventLogManager> m_eventLogs;

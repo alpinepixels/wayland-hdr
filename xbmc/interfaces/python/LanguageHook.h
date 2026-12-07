@@ -53,6 +53,7 @@ namespace XBMCAddon
       void MakePendingCalls() override;
       std::optional<bool> WaitForMonitorAbort(CEvent& event,
                                               std::chrono::milliseconds timeout) override;
+      bool WaitForSleep(std::chrono::milliseconds timeout) override;
       bool WaitForModal(CEvent& action,
                         CEvent& shutdown,
                         const std::function<bool()>& active) override;

@@ -307,8 +307,9 @@ CApplication::CApplication(void)
     m_pInertialScrollingHandler(new CInertialScrollingHandler()),
     m_WaitingExternalCalls(0),
     m_itemCurrentFile(std::make_shared<CFileItem>()),
-    m_playerEvent(true, true)
+    m_legacyPlayerEvent(true, true)
 {
+  m_playbackMimePreparation = std::make_unique<CPlaybackMimePreparationAuthority>();
   TiXmlBase::SetCondenseWhiteSpace(false);
   m_systemNeutralOutputCompletionLedger =
       std::make_shared<KODI::VIDEO::SystemNeutralOutputCompletionLedger>();
@@ -3182,6 +3183,7 @@ bool CApplication::DispatchOwnerGuiPublication()
     m_lastRenderTime = std::chrono::steady_clock::now();
     m_lastGuiRenderedFrameTime = frameTime;
     m_lastOwnerGuiPublicationWork = guiWork;
+    m_lastStartupGuiFrame.reset();
     // The publication is not a presented frame. Do not advance the display
     // clock, service capture taps, run RenderEx or call Flip here.
   }
@@ -3589,6 +3591,7 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
                              beginRender);
   if (!beginRender)
   {
+    m_lastStartupGuiFrame.reset();
     // A refused begin ran no GUI, video or presentation pass. Only the backend knows whether it
     // is waiting in steady state; without that report, retry at once as before.
     return describe(CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness(), false,
@@ -3634,6 +3637,30 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   const bool nativeVulkanRetention =
       renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
       winSystem->UsesNativeOwnerMediaExecution();
+
+  // Before the native VideoPlayer renderer is configured, GPU GUI completion
+  // can wake this compatibility pass many times at the same GUI frame time.
+  // Coalesce the GUI producer only; RenderEx, runtime progression, Flip and
+  // all backend reconstruction/admission checks still have their opportunity.
+  const auto startupSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const bool startupGuiScope = guiEnabled && nativeVulkanRetention && retainedOsdEnabled &&
+      fullscreenVideo && activeWindow == WINDOW_FULLSCREEN_VIDEO && !activeWindowUnprocessed &&
+      !m_bInitializing && m_WaitingExternalCalls == 0 && m_pMsgHandling &&
+      !m_pMsgHandling->WorkAvailable().IsClosed() && !windowManager.IsNested() &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+      !startupSettings->m_guiVisualizeDirtyRegions && !startupSettings->m_guiSmartRedraw &&
+      appPlayer->UsesNativeOwnerMediaExecution() && appPlayer->IsPlayingVideo() &&
+      !appPlayer->IsRenderingVideo() && !appPlayer->IsRenderingVideoLayer() && !appPlayer->IsInMenu();
+  std::optional<KODI::APPLICATION::StartupGuiFrameWitness> startupGuiFrame;
+  if (startupGuiScope)
+    startupGuiFrame.emplace(activeWindow, CTimeUtils::GetFrameTime(),
+                            m_pMsgHandling->WorkAvailable().SnapshotGuiWork());
+  else
+    m_lastStartupGuiFrame.reset();
+  if (KODI::APPLICATION::CanCoalesceStartupGuiFrame(
+          startupGuiFrame, m_lastStartupGuiFrame, windowManager.HasPendingInvalidation(),
+          forceGuiReconstruction || windowManager.HasPendingGuiPublication()))
+    guiWillRender = false;
 
   const char* videoGuiWorkReason = "current-video-gui-work";
   bool subtitleWork = false;
@@ -3908,6 +3935,13 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   if (endGuiReconstructionRequested)
     windowManager.RequestGuiPublication();
 
+  // A target-local reconstruction obligation handed to the window manager
+  // before Render() is consumed by that successful recording. A late request
+  // or a failed recording still requires another producer opportunity.
+  m_lastStartupGuiFrame = KODI::APPLICATION::ReconcileStartupGuiFrameWitness(
+      startupGuiFrame, m_lastStartupGuiFrame, endRender, guiWillRender, guiRenderExecuted,
+      guiReconstructionRequested, endGuiReconstructionRequested);
+
   // reset our info cache - we do this at the end of Render so that it is
   // fresh for the next process(), or after a windowclose animation (where process()
   // isn't called)
@@ -3933,6 +3967,8 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
 
 bool CApplication::OnAction(const CAction& action)
 {
+  if (action.GetID() == ACTION_STOP)
+    CancelPendingPlaybackMimePreparation();
   // special case for switching between GUI & fullscreen mode.
   if (action.GetID() == ACTION_SHOW_GUI)
   { // Switch to fullscreen mode if we can
@@ -5739,10 +5775,13 @@ bool CApplication::Stop(int exitCode)
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   appPlayer->ClosePlaybackAdmission();
+  CancelPendingPlaybackMimePreparation();
+  if (m_pMsgHandling)
+    m_pMsgHandling->RetirePlaybackStartupIndicator();
 
   // Retire any playback-start wait before stopping its
   // producer. Shutdown cancellation is not AV readiness.
-  m_playerEvent.Set();
+  m_legacyPlayerEvent.Set();
 
   CLog::Log(LOGINFO, "Stopping the application...");
   m_deferredStartupVideoPlayback = false;
@@ -5929,6 +5968,7 @@ private:
 
 bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIST::Id playlistId)
 {
+  CancelPendingPlaybackMimePreparation();
   if (!IsPlaybackAdmissionOpen())
     return false;
 
@@ -6032,7 +6072,110 @@ bool CApplication::PlayMedia(CFileItem& item, const std::string& player, PLAYLIS
   return PlayFile(item, player, false);
 }
 
+void CApplication::CancelPendingPlaybackMimePreparation()
+{
+  if (auto retired = m_playbackMimePreparation->Replace({}))
+  {
+    if (const auto id = retired->jobId.load(); id != 0)
+    {
+      if (auto manager = CServiceBroker::GetJobManager())
+        manager->CancelJob(id);
+    }
+  }
+}
+
+void CApplication::PlayPostedFile(const CFileItem& item, bool windowed)
+{
+  CancelPendingPlaybackMimePreparation();
+  if (!IsPlaybackAdmissionOpen())
+    return;
+
+  const bool eligible = CPlaybackMimePreparation::CanPrepare(item);
+  CLog::LogF(LOGDEBUG,
+             "Posted playback MIME decision eligible={} lookup={} mimePresent={} videoTag={}",
+             eligible, item.ContentLookup(), !item.GetMimeType().empty(), item.HasVideoInfoTag());
+  auto settings = CServiceBroker::GetSettingsComponent();
+  auto profiles = settings->GetProfileManager();
+  auto manager = CServiceBroker::GetJobManager();
+  auto messenger = CServiceBroker::GetAppMessenger();
+  if (!eligible || !profiles || !manager || !messenger)
+  {
+    CMediaSettings::GetInstance().SetMediaStartWindowed(windowed);
+    PlayFile(item, "", false);
+    return;
+  }
+
+  auto request = std::make_shared<CPlaybackMimePreparation>(
+      item, profiles->GetCurrentProfileId(), settings->GetAdvancedSettings()->m_userAgent, windowed);
+  m_playbackMimePreparation->Replace(request);
+  CLog::LogF(LOGDEBUG, "Posted playback MIME preparation admitted ({})", fmt::ptr(request.get()));
+  auto work = [request, profiles, messenger]()
+  {
+    if (request->cancelled.load())
+      return;
+    bool beganProbe = false;
+    try
+    {
+      request->profileAdmitted = profiles->RunPlaybackMimePreparation(request->profileId, [&]
+      {
+        if (!request->cancelled.load())
+        {
+          beganProbe = true;
+          CLog::Log(LOGDEBUG, "Posted playback MIME probe beginning ({})", fmt::ptr(request.get()));
+          CApplicationPlay::FillInitialMimeType(request->prepared, request->observation);
+          request->attempted = true;
+          CLog::Log(LOGDEBUG, "Posted playback MIME probe completed ({})", fmt::ptr(request.get()));
+        }
+      });
+    }
+    catch (...)
+    {
+      // Preserve the original fallback on the owner if the isolated probe threw.
+      request->profileAdmitted = beganProbe;
+      request->attempted = false;
+    }
+    // Even a refused profile lease settles the pending request on the owner. A revoked
+    // request, in contrast, has already been retired and needs no completion message.
+    if (request->cancelled.load())
+      return;
+    ThreadMessage message{TMSG_PLAYBACK_MIME_READY};
+    message.sharedPayload = request;
+    messenger->PostMsg(std::move(message));
+  };
+  const auto id = manager->AddJob(new CLambdaJob<decltype(work)>(std::move(work)), nullptr,
+                                  CJob::PRIORITY_HIGH);
+  request->jobId.store(id);
+  if (request->cancelled.load() && id != 0)
+    manager->CancelJob(id);
+  if (id == 0 && m_playbackMimePreparation->Consume(request))
+  {
+    CMediaSettings::GetInstance().SetMediaStartWindowed(windowed);
+    PlayFile(item, "", false);
+  }
+}
+
+void CApplication::CompletePlaybackMimePreparation(
+    const std::shared_ptr<CPlaybackMimePreparation>& request)
+{
+  if (!m_playbackMimePreparation->Consume(request) || !IsPlaybackAdmissionOpen() ||
+      !request->profileAdmitted)
+    return;
+  const auto profiles = CServiceBroker::GetSettingsComponent()->GetProfileManager();
+  if (profiles->GetCurrentProfileId() != request->profileId)
+    return;
+  CLog::LogF(LOGDEBUG, "Posted playback MIME result adopted ({})", fmt::ptr(request.get()));
+  PlayFilePrepared(request->original, "", false, request.get(), request->windowed);
+}
+
 bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRestart /* = false */)
+{
+  CancelPendingPlaybackMimePreparation();
+  return PlayFilePrepared(std::move(item), player, bRestart, nullptr, std::nullopt);
+}
+
+bool CApplication::PlayFilePrepared(CFileItem item, const std::string& player, bool bRestart,
+                                    const CPlaybackMimePreparation* preparation,
+                                    std::optional<bool> windowed)
 {
   if (!IsPlaybackAdmissionOpen())
     return false;
@@ -6040,22 +6183,23 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   const auto appPlayer{GetComponent<CApplicationPlayer>()};
   const auto stackHelper{GetComponent<CApplicationStackHelper>()};
 
+  // New items prepare privately. Restarts (including stack-part navigation) keep the
+  // existing active-stack contract until those requests have their own admission authority.
+  std::unique_ptr<CApplicationStackHelper> preparedStack;
   if (!bRestart)
   {
-    appPlayer->SetPlaySpeed(1);
-
-    m_nextPlaylistItem = -1;
-    stackHelper->Clear();
-
+    preparedStack = stackHelper->BeginPreparation();
     if (VIDEO::IsVideo(item))
       CUtil::ClearSubtitles();
   }
+  else
+    stackHelper->SupersedePreparation();
 
   using enum CApplicationPlay::GatherPlaybackDetailsResult;
 
-  CApplicationPlay appPlay{*stackHelper, *appPlayer};
+  CApplicationPlay appPlay{preparedStack ? *preparedStack : *stackHelper, *appPlayer};
 
-  const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart)};
+  const auto result{appPlay.GatherPlaybackDetails(item, player, bRestart, preparation, windowed)};
 
   if (!appPlayer->IsPlaybackAdmissionOpen() || result == RESULT_ERROR)
     return false;
@@ -6071,8 +6215,26 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   if (VIDEO::IsDiscStub(resolvedItem))
     return CServiceBroker::GetMediaManager().playStubFile(resolvedItem);
 
-  // Reset VideoStartWindowed as it's a temp setting
-  CMediaSettings::GetInstance().SetMediaStartWindowed(false);
+  // OpenFile may publish callbacks before returning, and a successful return can mean
+  // a deferred cross-core successor. Keep the existing pre-open handoff, but do not
+  // mutate the active stack while resolution or playlist selection is still pending.
+  if (!appPlayer->IsPlaybackAdmissionOpen())
+    return false;
+  if (preparedStack)
+  {
+    if (!stackHelper->PromotePreparation(*preparedStack))
+      return false;
+    appPlayer->SetPlaySpeed(1);
+    m_nextPlaylistItem = -1;
+  }
+  CPlayerOptions options{appPlay.GetPlayerOptions()};
+  options.closeContext = stackHelper->CapturePlaybackCloseContext(resolvedItem);
+  options.requestIdentity = std::make_shared<const CPlaybackRequestIdentity>();
+
+  // Explicit posted requests carry their own windowed intent; they must not consume
+  // a temporary setting belonging to a different legacy request.
+  if (!windowed)
+    CMediaSettings::GetInstance().SetMediaStartWindowed(false);
 
   // For playing a new item, previous playing item's callback may already
   // pushed some delay message into the threadmessage list, they are not
@@ -6096,8 +6258,10 @@ bool CApplication::PlayFile(CFileItem item, const std::string& player, bool bRes
   if (!appPlayer->IsPlaybackAdmissionOpen())
     return false;
 
-  appPlayer->OpenFile(resolvedItem, appPlay.GetPlayerOptions(),
-                      m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(), *this);
+  if (!appPlayer->OpenFile(resolvedItem, options,
+                           m_ServiceManager->GetPlayerCoreFactory(), appPlay.GetResolvedPlayer(),
+                           *this))
+    return false;
 
   if (!appPlayer->IsPlaybackAdmissionOpen())
     return false;
@@ -6197,6 +6361,7 @@ bool CApplication::IsFullScreen()
 
 void CApplication::StopPlaying()
 {
+  CancelPendingPlaybackMimePreparation();
   CGUIComponent* gui = CServiceBroker::GetGUI();
 
   if (gui)
@@ -6798,12 +6963,20 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
 
 std::optional<std::chrono::steady_clock::time_point> CApplication::GetApplicationMaintenanceDeadline() const
 {
-  return KODI::APPLICATION::EarliestOwnerDeadline(m_slowTimer.GetRunningDeadline(500ms),
-                                                   m_restartPlayerTimer.GetRunningDeadline(3s));
+  const auto existing = KODI::APPLICATION::EarliestOwnerDeadline(
+      m_slowTimer.GetRunningDeadline(500ms), m_restartPlayerTimer.GetRunningDeadline(3s));
+  return KODI::APPLICATION::EarliestOwnerDeadline(
+      existing, m_pMsgHandling ? m_pMsgHandling->PlaybackStartupDeadline() : std::nullopt);
 }
 
 void CApplication::ServiceApplicationMaintenance()
 {
+  if (m_bStop)
+    return;
+
+  // Startup indicators use the same owner deadline as other one-shot work.
+  if (m_pMsgHandling)
+    m_pMsgHandling->ServicePlaybackStartupIndicator();
   if (m_bStop)
     return;
 

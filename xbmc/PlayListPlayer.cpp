@@ -1003,6 +1003,7 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
     if (!appPlayer->IsPlaybackAdmissionOpen())
       return;
 
+    g_application.CancelPendingPlaybackMimePreparation();
     wakeScreensaver();
 
     // first check if we were called from the PlayFile() function
@@ -1020,7 +1021,14 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
       }
 
       CFileItem *item = static_cast<CFileItem*>(pMsg->lpVoid);
-      g_application.PlayFile(*item, "", pMsg->param1 != 0);
+      const auto intent = static_cast<PostedPlaybackWindowedIntent>(pMsg->param3);
+      CLog::LogF(LOGDEBUG, "Single-item playback route restart={} intent={}", pMsg->param1,
+                 pMsg->param3);
+      if (pMsg->param1 == 0 && (intent == PostedPlaybackWindowedIntent::FULLSCREEN ||
+                               intent == PostedPlaybackWindowedIntent::WINDOWED))
+        g_application.PlayPostedFile(*item, intent == PostedPlaybackWindowedIntent::WINDOWED);
+      else
+        g_application.PlayFile(*item, "", pMsg->param1 != 0);
       return;
     }
 
@@ -1126,6 +1134,9 @@ void PLAYLIST::CPlayListPlayer::OnApplicationMessage(KODI::MESSAGING::ThreadMess
 
     wakeScreensaver();
 
+    // A posted video request may still be preparing without an active player.
+    if (stopVideo)
+      g_application.CancelPendingPlaybackMimePreparation();
     // stop playing file
     if (appPlayer->IsPlaying())
       g_application.StopPlaying();

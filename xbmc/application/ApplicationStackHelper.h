@@ -23,11 +23,18 @@
 class CPlayerOptions;
 class CFileItem;
 class CFileItemList;
+struct CPlaybackCloseContext;
 
 class CApplicationStackHelper : public IApplicationComponent
 {
 public:
   void Clear();
+
+  // A fresh playback attempt prepares its stack without changing the active helper.
+  // The caller retains this helper on the application owner until publication or discard.
+  std::unique_ptr<CApplicationStackHelper> BeginPreparation();
+  bool PromotePreparation(CApplicationStackHelper& prepared);
+  void SupersedePreparation();
 
   void OnPlayBackStarted();
 
@@ -198,6 +205,28 @@ public:
   StackFileIdentity CaptureStackFileIdentity(const CFileItem& part, CFileItem& snapshot) const;
   bool SetStackFileIds(const StackFileIdentity& identity, int fileId);
 
+  struct CloseProfileAuthority {};
+  enum class CloseDisposition { PREPARED, LEGACY_DISC, RETIRED };
+  struct PreparedClose
+  {
+    CloseDisposition disposition{CloseDisposition::PREPARED};
+    StackFileIdentity identity;
+    Timeline timeline{};
+  };
+  // A null context preserves the legacy close contract for unqualified callers.
+  std::shared_ptr<const CPlaybackCloseContext> CapturePlaybackCloseContext(
+      const CFileItem& file) const;
+  PreparedClose PreparePlaybackClose(const CPlaybackCloseContext* context,
+                                     const CFileItem& file,
+                                     CFileItem& snapshot,
+                                     CBookmark& bookmark,
+                                     bool finished);
+
+
+  PreparedClose PrepareLegacyDiscClose(const CFileItem& file,
+                                       CFileItem& snapshot,
+                                       CBookmark& bookmark);
+
   /*!
   \brief Sets the stream details of the VideoInfoTag of the given part of the stack.
   \param item the reference to the item that is part of a stack
@@ -216,6 +245,11 @@ public:
   \sa SetStackDynPaths
   */
   void SetStackPartPath(const CFileItem& item);
+
+  // Publish one disc-navigation observation belonging to the playback preparation.
+  void UpdateDiscStack(const CPlaybackCloseContext* context,
+                       CFileItem& item,
+                       std::chrono::milliseconds length);
 
   /*!
   \brief Returns the stack:// path of the stack.
@@ -288,8 +322,17 @@ public:
 
 private:
   mutable CCriticalSection m_critSection;
+  std::shared_ptr<const CloseProfileAuthority> m_closeProfileAuthority{
+      std::make_shared<const CloseProfileAuthority>()};
 
   void NotifyGuiStateChanged() const;
+  bool ClearStackLocked();
+
+  struct PreparationAuthority {};
+  // Non-owning only for the synchronous, owner-local preparation lifetime.
+  CApplicationStackHelper* m_preparationOwner{nullptr};
+  std::shared_ptr<const PreparationAuthority> m_preparationAuthority;
+  std::weak_ptr<const PreparationAuthority> m_latestPreparation;
 
   bool ProcessNextPartInBookmark(CFileItem& item, CBookmark& bookmark);
 
@@ -303,6 +346,43 @@ private:
   };
 
   using StackMap = std::map<std::string, std::shared_ptr<StackPartInformation>, std::less<>>;
+  // Only disc close requests retain this lease. The active helper remains the sole
+  // mutable source until Clear() retires the stack; no additional GUI reader locks.
+  struct DiscCloseState
+  {
+    StackMap m_stackMap;
+    std::vector<std::string> m_stackPaths;
+    std::chrono::milliseconds m_stackTotalTime{0};
+    int m_currentStackPosition{0};
+    int m_knownStackParts{0};
+    std::string m_oldStackPath;
+    uint64_t m_stackPathGeneration{0};
+    bool m_timelineDirty{false};
+    bool m_partFinished{false};
+    bool m_seekingParts{false};
+  };
+  struct DiscCloseLease
+  {
+    std::unique_ptr<DiscCloseState> retired;
+  };
+  friend struct CPlaybackCloseContext;
+  mutable std::shared_ptr<DiscCloseLease> m_discCloseLease;
+  // Latest captured disc preparation; same-part replacements have distinct authority.
+  mutable std::weak_ptr<const CPlaybackCloseContext> m_discMutationContext;
+  bool SetStackPartPathLocked(const CFileItem& item);
+  DiscCloseState CaptureDiscCloseState() const;
+  void ApplyDiscCloseState(const DiscCloseState& state);
+  PreparedClose PrepareDiscClose(DiscCloseState& state,
+                                 int partNumber,
+                                 const CFileItem& file,
+                                 CFileItem& snapshot,
+                                 CBookmark& bookmark,
+                                 bool& changed);
+  static Timeline CaptureDiscTimeline(DiscCloseState& state,
+                                      const std::shared_ptr<StackPartInformation>& part,
+                                      const CFileItem& file,
+                                      bool& changed);
+
   StackMap m_stackMap;
   // Pending durable intent survives Clear() and is only visible to the same database/path.
   // Exact shared identity prevents an older completion from retiring a replacement.
@@ -311,7 +391,7 @@ private:
   std::shared_ptr<StackPartInformation> GetStackPartInformation(const std::string& key) const;
   std::shared_ptr<StackPartInformation> GetStackPartInformation(const CFileItem& item) const;
 
-  CFileItemList m_originalStackItems;
+  std::unique_ptr<CFileItemList> m_originalStackItems{std::make_unique<CFileItemList>()};
   std::vector<std::string> m_stackPaths;
 
   std::chrono::milliseconds m_stackTotalTime{std::chrono::milliseconds(0)};
@@ -324,4 +404,18 @@ private:
   bool m_wasDiscStack{false};
   bool m_partFinished{false};
   bool m_seekingParts{false};
+};
+
+// Immutable admission-time evidence for ordinary files and measured regular stacks.
+// Disc contexts additionally retain an originating stack retirement lease.
+// The identity is a publication lease, not a source of mutable timing or item metadata.
+struct CPlaybackCloseContext
+{
+  std::shared_ptr<const CApplicationStackHelper::CloseProfileAuthority> profile;
+  CApplicationStackHelper::StackFileIdentity identity;
+  std::shared_ptr<const CFileItem> stackSnapshot;
+  std::chrono::milliseconds start{0};
+  std::chrono::milliseconds total{0};
+  int part{-1};
+  std::shared_ptr<CApplicationStackHelper::DiscCloseLease> discLease;
 };

@@ -34,6 +34,15 @@ using namespace std::chrono_literals;
 
 CCacheStrategy::~CCacheStrategy() = default;
 
+bool CCacheStrategy::ActivateCachedPosition(int64_t iFilePosition)
+{
+  if (!IsCachedPosition(iFilePosition))
+    return false;
+
+  Reset(iFilePosition);
+  return IsCachedPosition(iFilePosition);
+}
+
 void CCacheStrategy::EndOfInput() {
   m_bEndOfInput = true;
 }
@@ -438,6 +447,21 @@ int64_t CDoubleCache::CachedDataEndPosIfSeekTo(int64_t iFilePosition)
 bool CDoubleCache::IsCachedPosition(int64_t iFilePosition)
 {
   return m_pCache->IsCachedPosition(iFilePosition) || (m_pCacheOld && m_pCacheOld->IsCachedPosition(iFilePosition));
+}
+
+bool CDoubleCache::ActivateCachedPosition(int64_t iFilePosition)
+{
+  const bool inCurrent = m_pCache->IsCachedPosition(iFilePosition);
+  const bool inOld = m_pCacheOld && m_pCacheOld->IsCachedPosition(iFilePosition);
+  if (!inCurrent && !inOld)
+    return false;
+
+  if (inOld && (!inCurrent ||
+                m_pCacheOld->CachedDataEndPos() > m_pCache->CachedDataEndPos()))
+    std::swap(m_pCache, m_pCacheOld);
+
+  m_pCache->Reset(iFilePosition);
+  return true;
 }
 
 CCacheStrategy *CDoubleCache::CreateNew()

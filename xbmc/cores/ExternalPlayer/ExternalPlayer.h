@@ -86,4 +86,5 @@ private:
   int m_playCountMinTime;
   std::vector<std::string> m_filenameReplacers;
   CFileItem m_file;
+  std::shared_ptr<const CPlaybackCloseContext> m_closeContext;
 };

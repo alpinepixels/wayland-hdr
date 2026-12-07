@@ -265,6 +265,8 @@ bool CDVDDemuxFFmpeg::IsStreaming() const
 
 bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool fileinfo)
 {
+  ClearSeekRecoveryPacket();
+
   const AVInputFormat* iformat = nullptr;
   std::string strFile;
   m_streaminfo = !pInput->IsRealtime() && !m_reopen;
@@ -735,6 +737,8 @@ bool CDVDDemuxFFmpeg::Open(const std::shared_ptr<CDVDInputStream>& pInput, bool 
 
 void CDVDDemuxFFmpeg::Dispose()
 {
+  ClearSeekRecoveryPacket();
+
   m_pkt.result = -1;
   av_packet_unref(&m_pkt.pkt);
 
@@ -775,6 +779,8 @@ bool CDVDDemuxFFmpeg::Reset()
 
 void CDVDDemuxFFmpeg::Flush()
 {
+  ClearSeekRecoveryPacket();
+
   if (m_pFormatContext)
   {
     if (m_pFormatContext->pb)
@@ -790,6 +796,26 @@ void CDVDDemuxFFmpeg::Flush()
   m_displayTime = 0;
   m_dtsAtDisplayTime = DVD_NOPTS_VALUE;
   m_seekToKeyFrame = false;
+}
+
+void CDVDDemuxFFmpeg::ClearSeekRecoveryPacket()
+{
+  CDVDDemuxUtils::FreeDemuxPacket(m_seekRecoveryPacket);
+  m_seekRecoveryPacket = nullptr;
+}
+
+bool CDVDDemuxFFmpeg::CanTransferSeekRecoveryPacket(const DemuxPacket* packet) const
+{
+  // MOV time seeks can also leave a fully materialized packet at the timestamp frontier.
+  // Keep the existing analysis/timeline contract; do not admit unknown or estimated timelines.
+  const bool movWithKnownTimeline = m_pFormatContext && m_pFormatContext->iformat &&
+                          strcmp(m_pFormatContext->iformat->name, "mov,mp4,m4a,3gp,3g2,mj2") == 0 &&
+                          m_pFormatContext->start_time != AV_NOPTS_VALUE &&
+                          m_pFormatContext->duration > 0 &&
+                          m_pFormatContext->duration_estimation_method != AVFMT_DURATION_FROM_BITRATE;
+  return packet && packet->iStreamId >= 0 && m_currentPts != DVD_NOPTS_VALUE &&
+         (m_bMatroska || movWithKnownTimeline) && !m_checkTransportStream && m_pInput &&
+         !m_pInput->IsRealtime() && !IsStreaming();
 }
 
 void CDVDDemuxFFmpeg::Abort()
@@ -1153,6 +1179,13 @@ double CDVDDemuxFFmpeg::ConvertTimestamp(int64_t pts, int den, int num)
 
 DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
 {
+  if (!keep && m_seekRecoveryPacket)
+  {
+    DemuxPacket* packet = m_seekRecoveryPacket;
+    m_seekRecoveryPacket = nullptr;
+    return packet;
+  }
+
   DemuxPacket* pPacket = NULL;
   // on some cases where the received packet is invalid we will need to return an empty packet (0 length) otherwise the main loop (in CVideoPlayer)
   // would consider this the end of stream and stop.
@@ -1424,6 +1457,8 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
   if (!m_pInput)
     return false;
 
+  ClearSeekRecoveryPacket();
+
   if (time < 0)
   {
     time = 0;
@@ -1565,6 +1600,19 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
         KODI::TIME::Sleep(10ms);
         continue;
       }
+
+      // Transfer only when this packet has established the same timestamp predicate
+      // that ends the existing recovery loop. Untimed packets and special packets retain
+      // the established recovery behavior.
+      if (CanTransferSeekRecoveryPacket(pkt))
+      {
+        m_seekRecoveryPacket = pkt;
+        std::unique_lock lock(m_critSection);
+        m_pkt.result = -1;
+        av_packet_unref(&m_pkt.pkt);
+        break;
+      }
+
       CDVDDemuxUtils::FreeDemuxPacket(pkt);
     }
   }
@@ -1592,6 +1640,8 @@ bool CDVDDemuxFFmpeg::SeekTime(double time, bool backwards, double* startpts)
 
 bool CDVDDemuxFFmpeg::SeekByte(int64_t pos)
 {
+  ClearSeekRecoveryPacket();
+
   std::unique_lock lock(m_critSection);
   int ret = av_seek_frame(m_pFormatContext, -1, pos, AVSEEK_FLAG_BYTE);
 

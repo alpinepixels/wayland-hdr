@@ -192,7 +192,15 @@ namespace XBMCAddon
     {
       XBMC_TRACE;
 
-      XbmcThreads::EndTime<> endTime{std::chrono::milliseconds(timemillis)};
+      if (timemillis <= 0)
+        return;
+
+      const std::chrono::milliseconds duration{timemillis};
+      if (auto* hook = LanguageHook::GetLanguageHook(); hook && hook->WaitForSleep(duration))
+        return;
+
+      // Compatibility for languages without an exact interpreter wake contract.
+      XbmcThreads::EndTime<> endTime{duration};
       while (!endTime.IsTimePast())
       {
         LanguageHook* lh = NULL;

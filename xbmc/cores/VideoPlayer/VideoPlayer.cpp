@@ -1215,6 +1215,16 @@ CVideoPlayer::~CVideoPlayer()
   m_platformAuthorityInvalidationRegistration.reset();
 }
 
+MsgQueueReturnCode CVideoPlayer::QueuePlaybackReplacement(const CFileItem& file,
+                                                        const CPlayerOptions& options)
+{
+  CDVDMsgOpenFile::FileParams params;
+  params.m_item = file;
+  params.m_options = options;
+  params.m_item.SetMimeTypeForInternetFile(&params.m_options.mimeTypeObservation);
+  return m_messenger.PutIfInitialized(std::make_shared<CDVDMsgOpenFile>(params), 1);
+}
+
 bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
 {
   if (HasPendingRendererShutdown())
@@ -1240,11 +1250,15 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options
 
   if (threadRunning)
   {
-    CDVDMsgOpenFile::FileParams params;
-    params.m_item = file;
-    params.m_options = options;
-    params.m_item.SetMimeTypeForInternetFile();
-    m_messenger.Put(std::make_shared<CDVDMsgOpenFile>(params), 1);
+    const auto admission = QueuePlaybackReplacement(file, options);
+    if (admission != MSGQ_OK)
+    {
+      CLog::Log(LOGINFO,
+                "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} "
+                "reason=REPLACEMENT_QUEUE_REJECTED return=0 queueResult={}",
+                attempt, static_cast<int>(admission));
+      return false;
+    }
 
     CLog::Log(LOGINFO,
               "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=QUEUED_TO_RUNNING_PLAYER "
@@ -1289,19 +1303,36 @@ bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options
     return false;
   }
 
+  BeginInitialPlaybackPublication();
   CLog::Log(LOGINFO, "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=BEGIN", attempt);
-  Create();
+  try
+  {
+    Create();
+  }
+  catch (...)
+  {
+    m_bAbortRequest = true;
+    m_error = true;
+    m_initialPlaybackPublished.Set();
+    throw;
+  }
+  const bool threadRunningAfterCreate = IsRunning();
+  if (!threadRunningAfterCreate)
+  {
+    m_messenger.End();
+    m_initialPlaybackPublished.Set();
+    CloseFile();
+    return false;
+  }
+
+  CompleteInitialPlaybackPublication(file);
   // Thread creation clears the stop flag before the producer can open streams.
   if (auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
-  const bool threadRunningAfterCreate = IsRunning();
   CLog::Log(LOGINFO,
             "VIDEOPLAYER-BOOTSTRAP phase=THREAD_CREATE attempt={} result=RETURNED "
             "threadRunningAfterCreate={}",
             attempt, threadRunningAfterCreate);
-  m_messenger.Init();
-
-  m_callback.OnPlayBackStarted(m_item);
 
   CLog::Log(LOGINFO,
             "VIDEOPLAYER-BOOTSTRAP phase=OPEN_RESULT attempt={} reason=THREAD_CREATE_RETURNED "
@@ -1439,8 +1470,75 @@ void CVideoPlayer::PublishStreamPresence(std::atomic_bool& presence, bool presen
   }
 }
 
+void CVideoPlayer::BeginInitialPlaybackPublication()
+{
+  m_initialPlaybackPublished.Reset();
+  // Init is not a worker-side operation: preparation and exit can use or
+  // retire this queue as soon as the worker is released.
+  m_messenger.Init();
+}
+
+void CVideoPlayer::CompleteInitialPlaybackPublication(const CFileItem& file)
+{
+  try
+  {
+    const auto request = m_playerOptions.requestIdentity;
+    m_callback.OnPlaybackRequestActivated(request);
+    m_callback.OnPlayBackStartedForRequest(file, request);
+  }
+  catch (...)
+  {
+    // Never strand the worker if the owner-side notification throws.
+    m_bAbortRequest = true;
+    m_error = true;
+    m_initialPlaybackPublished.Set();
+    throw;
+  }
+  m_initialPlaybackPublished.Set();
+}
+
+void CVideoPlayer::QueuePlaybackStarted()
+{
+  IPlayerCallback* cb = &m_callback;
+  cb->OnPlaybackRequestActivated(m_playerOptions.requestIdentity);
+  m_outboundEvents->Submit([cb, item = m_item, request = m_playerOptions.requestIdentity]()
+                           { cb->OnPlayBackStartedForRequest(item, request); });
+}
+
+void CVideoPlayer::QueuePlaybackReady()
+{
+  IPlayerCallback* cb = &m_callback;
+  m_outboundEvents->Submit([cb, item = m_item, request = m_playerOptions.requestIdentity]()
+                           { cb->OnAVStartedForRequest(item, request); });
+}
+
+void CVideoPlayer::QueuePlaybackAVChange()
+{
+  IPlayerCallback* cb = &m_callback;
+  m_outboundEvents->Submit([cb, request = m_playerOptions.requestIdentity]()
+                           { cb->OnAVChangeForRequest(request); });
+}
+
+void CVideoPlayer::QueuePlaybackTerminal(bool close, bool error)
+{
+  IPlayerCallback* cb = &m_callback;
+  m_outboundEvents->Submit([cb, close, error, request = m_playerOptions.requestIdentity]()
+                           {
+                             if (close)
+                               cb->OnPlayBackStoppedForRequest(request);
+                             else if (error)
+                               cb->OnPlayBackErrorForRequest(request);
+                             else
+                               cb->OnPlayBackEndedForRequest(request);
+                           });
+}
+
 void CVideoPlayer::OnStartup()
 {
+  // One startup handoff, not a timed wait on the application owner.
+  // The worker may not mutate the item or publish readiness/exit before
+  // the owner has finished publishing the initial start notification.
+  m_initialPlaybackPublished.Wait();
   m_syncStartPtsWait.reset();
   m_CurrentVideo.Clear();
   m_CurrentAudio.Clear();
@@ -2040,7 +2138,7 @@ void CVideoPlayer::Prepare()
     OpenDefaultStreams();
 
   // Update stack and offsets in fileItem (for Blurays/DVDs)
-  m_pInputStream->UpdateStack(fileItem);
+  m_pInputStream->UpdateStack(fileItem, m_playerOptions.closeContext.get());
 
   /*
    * Check to see if the demuxer should start at something other than time 0. This will be the case
@@ -2159,9 +2257,12 @@ void CVideoPlayer::Process()
   // Try to resolve the correct mime type. This can take some time, for example if a requested
   // item is located at a slow/not reachable remote source. So, do mime type detection in vp worker
   // thread, not directly when initializing the player to keep GUI responsible.
-  m_item.SetMimeTypeForInternetFile();
+  if (!m_bAbortRequest)
+    m_item.SetMimeTypeForInternetFile(&m_playerOptions.mimeTypeObservation);
 
   CServiceBroker::GetWinSystem()->RegisterRenderLoop(this);
+  if (m_bAbortRequest)
+    return;
 
   Prepare();
 
@@ -3060,9 +3161,7 @@ void CVideoPlayer::HandlePlaySpeed()
           CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
         }
 
-        IPlayerCallback* cb = &m_callback;
-        CFileItem fileItem = m_item;
-        m_outboundEvents->Submit([=]() { cb->OnAVStarted(fileItem); });
+        QueuePlaybackReady();
         m_State.streamsReady = true;
       }
     }
@@ -3629,20 +3728,8 @@ void CVideoPlayer::SendPlayerMessage(std::shared_ptr<CDVDMsg> pMsg, unsigned int
     player->SendMessage(std::move(pMsg), 0);
 }
 
-void CVideoPlayer::OnExit()
+void CVideoPlayer::ReconcileInputStreamExitState(CFileItem& fileItem)
 {
-  CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
-
-  // set event to inform openfile something went wrong in case openfile is still waiting for this event
-  SetCaching(CACHESTATE_DONE);
-
-  // close each stream
-  if (!m_bAbortRequest)
-    CLog::Log(LOGINFO, "VideoPlayer: eof, waiting for queues to empty");
-
-  CFileItem fileItem(m_item);
-  UpdateFileItemStreamDetails(fileItem, UpdateStreamDetails::UPDATE_IF_FLAGGED);
-
   // For blurays/DVDs played through the menu, the last stream may not be the main title
   // In which case get the main title stream details
   // If we determine it was stopped in a menu then m_bCloseRequest should be false (and the OnPlaybackEnded routines triggered)
@@ -3651,7 +3738,9 @@ void CVideoPlayer::OnExit()
   // For other input streams no action is taken (as NONE is returned by the default virtual function)
   constexpr double STREAM_FINISHED{std::numeric_limits<double>::max()};
   const CDVDInputStream::UpdateState updateState{
-      m_pInputStream->UpdateItemFromSavedStates(fileItem, m_State.time, m_bCloseRequest)};
+      m_pInputStream
+          ? m_pInputStream->UpdateItemFromSavedStates(fileItem, m_State.time, m_bCloseRequest)
+          : CDVDInputStream::UpdateState::NOT_PLAYED};
   switch (updateState)
   {
     using enum CDVDInputStream::UpdateState;
@@ -3664,6 +3753,19 @@ void CVideoPlayer::OnExit()
     case NONE:
       break;
   }
+}
+
+void CVideoPlayer::OnExit()
+{
+  CLog::Log(LOGINFO, "CVideoPlayer::OnExit()");
+  SetCaching(CACHESTATE_DONE);
+
+  if (!m_bAbortRequest)
+    CLog::Log(LOGINFO, "VideoPlayer: eof, waiting for queues to empty");
+
+  CFileItem fileItem(m_item);
+  UpdateFileItemStreamDetails(fileItem, UpdateStreamDetails::UPDATE_IF_FLAGGED);
+  ReconcileInputStreamExitState(fileItem);
 
   CloseStream(m_CurrentAudio, !m_bAbortRequest);
   CloseStream(m_CurrentVideo, !m_bAbortRequest);
@@ -3692,7 +3794,8 @@ void CVideoPlayer::OnExit()
   }
   bookmark.player = m_name;
   bookmark.playerState = GetPlayerState();
-  m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark); });
+  const auto closeContext{m_playerOptions.closeContext};
+  m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark, closeContext); });
 
   // destroy objects
   m_renderManager.Flush(false, {RenderFlushReason::SHUTDOWN});
@@ -3716,18 +3819,7 @@ void CVideoPlayer::OnExit()
       port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
 
-  bool error = m_error;
-  bool close = m_bCloseRequest;
-  m_outboundEvents->Submit(
-      [=]()
-      {
-        if (close)
-          cb->OnPlayBackStopped();
-        else if (error)
-          cb->OnPlayBackError();
-        else
-          cb->OnPlayBackEnded();
-      });
+  QueuePlaybackTerminal(m_bCloseRequest, m_error);
 
   PublishDisplayAdaptationEvidence(nullptr, false, true);
 }
@@ -3759,7 +3851,8 @@ void CVideoPlayer::HandleMessages()
       }
       bookmark.player = m_name;
       bookmark.playerState = GetPlayerState();
-      m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark); });
+      const auto closeContext{m_playerOptions.closeContext};
+      m_outboundEvents->Submit([=]() { cb->OnPlayerCloseFile(fileItem, bookmark, closeContext); });
 
       m_item = msg.GetItem();
       m_playerOptions = msg.GetOptions();
@@ -3769,7 +3862,9 @@ void CVideoPlayer::HandleMessages()
 
       m_processInfo->SetPlayTimes(0, 0, 0, 0);
 
-      m_outboundEvents->Submit([this]() { m_callback.OnPlayBackStarted(m_item); });
+      // The job can run after another replacement has changed m_item. Publish the
+      // item belonging to this notification, not the player's later mutable state.
+      QueuePlaybackStarted();
 
       FlushBuffers(DVD_NOPTS_VALUE, true, true);
       m_renderManager.Flush(false, {RenderFlushReason::RECONFIGURE});
@@ -4432,8 +4527,7 @@ void CVideoPlayer::HandleMessages()
         PublishDisplayAdaptationEvidence(&m_CurrentVideo.hint, false, false, true,
                                          decodedSourceScan, executionScan,
                                          presentation.configuredPresentationCadence);
-      IPlayerCallback* cb = &m_callback;
-      m_outboundEvents->Submit([=]() { cb->OnAVChange(); });
+      QueuePlaybackAVChange();
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_ABORT))
     {

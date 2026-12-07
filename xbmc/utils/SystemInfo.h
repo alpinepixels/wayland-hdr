@@ -12,6 +12,7 @@
 #include "jobs/Job.h"
 #include "settings/ISubSettings.h"
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -145,6 +146,8 @@ public:
   static std::string GetVersionGit();
   static std::string GetBuildDate();
 
+  // Unknown is distinct from a completed negative probe.
+  CSysData::INTERNET_STATE GetInternetState();
   bool HasInternet();
   bool IsAeroDisabled();
   static bool IsWindowsVersion(WindowsVersion ver);
@@ -175,12 +178,18 @@ public:
 protected:
   CJob *GetJob() const override;
   std::string TranslateInfo(int info) const override;
+  static int InternetStateLabel(CSysData::INTERNET_STATE state);
   void OnJobComplete(unsigned int jobID, bool success, CJob *job) override;
 
 private:
   // The worker publishes an immutable snapshot; readers never perform network I/O.
-  // Use the shared_ptr atomic functions for the supported platform toolchains.
+  std::shared_ptr<const CSysData> LoadSnapshot() const;
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+  std::atomic<std::shared_ptr<const CSysData>> m_info{std::make_shared<const CSysData>()};
+#else
+  // Compatibility for standard libraries without the C++20 specialization.
   std::shared_ptr<const CSysData> m_info{std::make_shared<const CSysData>()};
+#endif
   std::string m_privacyPolicy;
   static WindowsVersion m_WinVer;
   int m_iSystemTimeTotalUp; // Uptime in minutes!

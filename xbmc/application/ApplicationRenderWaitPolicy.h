@@ -15,9 +15,44 @@
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
+#include <tuple>
 
 namespace KODI::APPLICATION
 {
+//! A native startup GUI producer may coalesce only an already completed recording
+//! of the same window, animation time and GUI work generation. This does not grant
+//! presentation or renderer readiness authority; explicit work always wins.
+using StartupGuiFrameWitness = std::tuple<int, unsigned int, uint64_t>;
+inline constexpr bool CanCoalesceStartupGuiFrame(
+    const std::optional<StartupGuiFrameWitness>& current,
+    const std::optional<StartupGuiFrameWitness>& completed,
+    bool pendingInvalidation,
+    bool pendingPublication) noexcept
+{
+  return current.has_value() && current == completed && !pendingInvalidation &&
+         !pendingPublication;
+}
+
+//! Reconcile the recording witness at the actual end of the compatibility pass.
+//! An admission-time reconstruction request belongs to the acquired target;
+//! it is satisfied only by an executed recording and a successful end. A
+//! reconstruction request raised at finalization is a new outstanding obligation.
+//! This witness never grants GPU completion or presentation authority.
+inline constexpr std::optional<StartupGuiFrameWitness> ReconcileStartupGuiFrameWitness(
+    const std::optional<StartupGuiFrameWitness>& current,
+    const std::optional<StartupGuiFrameWitness>& completed,
+    bool endRender,
+    bool guiScheduled,
+    bool guiExecuted,
+    bool reconstructionAtAdmission,
+    bool reconstructionAfterRender) noexcept
+{
+  if (!current || !endRender || reconstructionAfterRender ||
+      ((guiScheduled || reconstructionAtAdmission) && !guiExecuted))
+    return std::nullopt;
+  return guiExecuted ? current : completed;
+}
+
 //! Facts remain available to the owner even while the compatibility wait policy
 //! chooses a single pacing path. No field grants resource or presentation authority.
 struct OwnerRenderPassOpportunity

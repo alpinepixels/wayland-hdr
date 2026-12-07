@@ -655,8 +655,23 @@ bool CGUIWindowManager::SendMessage(int message, int senderID, int destID, int p
   return SendMessage(msg);
 }
 
+namespace
+{
+bool IsCurrentPlaybackMessage(const PlaybackRequestIdentity& request)
+{
+  if (!request)
+    return true;
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  return player && player->IsPlaybackNotificationCurrent(request);
+}
+} // namespace
+
 bool CGUIWindowManager::SendMessage(CGUIMessage& message)
 {
+  const auto request = message.GetPlaybackRequestIdentity();
+  if (!IsCurrentPlaybackMessage(request))
+    return true; // Consume obsolete notifications without delivering them.
+
   struct CDialogRecipient
   {
     std::shared_ptr<CGUIWindow> window;
@@ -704,6 +719,8 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message)
       ~CDispatchLease() { registration->Leave(); }
     } lease{registration};
 
+    if (!IsCurrentPlaybackMessage(request))
+      return true;
     if (registration->target->OnMessage(message))
       handled = true;
   }
@@ -716,6 +733,8 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message)
       if (!IsDialogRegistrationCurrent(it->window, it->identity))
         continue;
       CGUIWindow::ScopedDispatch dispatch(*it->window);
+      if (!IsCurrentPlaybackMessage(request))
+        return true;
       it->window->OnMessage(message);
     }
 
@@ -727,6 +746,8 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message)
       if (it == m_mapWindows.end() || it->second != recipient.window)
         continue;
       CGUIWindow::ScopedDispatch dispatch(*recipient.window);
+      if (!IsCurrentPlaybackMessage(request))
+        return true;
       recipient.window->OnMessage(message);
     }
     return true;
@@ -748,12 +769,16 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message)
     {
       hasModalDialog = true;
       CGUIWindow::ScopedDispatch dispatch(*dialog);
+      if (!IsCurrentPlaybackMessage(request))
+        return true;
       if (dialog->OnMessage(message))
         modalAcceptedMessage = handled = true;
     }
     else if (!dialog->IsModalDialog())
     {
       CGUIWindow::ScopedDispatch dispatch(*dialog);
+      if (!IsCurrentPlaybackMessage(request))
+        return true;
       if (dialog->OnMessage(message))
         handled = true;
     }
@@ -769,6 +794,8 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message)
           message.GetControlId() == activeWindow->GetID() || message.GetSenderId() == 0)
       {
         CGUIWindow::ScopedDispatch dispatch(*activeWindow);
+        if (!IsCurrentPlaybackMessage(request))
+          return true;
         if (activeWindow->OnMessage(message))
           handled = true;
       }
@@ -782,6 +809,10 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message, int window)
   if (window == 0)
     return SendMessage(message);
 
+  const auto request = message.GetPlaybackRequestIdentity();
+  if (!IsCurrentPlaybackMessage(request))
+    return true;
+
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   const auto it = m_mapWindows.find(window);
   if (it == m_mapWindows.end())
@@ -790,7 +821,7 @@ bool CGUIWindowManager::SendMessage(CGUIMessage& message, int window)
   CGUIWindow::ScopedDispatch dispatch(*pWindow);
   CRestoreUniqueLock restoreLock{lock};
   lock.unlock();
-  const bool handled = pWindow->OnMessage(message);
+  const bool handled = !IsCurrentPlaybackMessage(request) || pWindow->OnMessage(message);
   lock.lock();
   return handled;
 }

@@ -13,6 +13,7 @@
 #include "interfaces/python/AddonPythonInvoker.h"
 #include "interfaces/legacy/AddonCallback.h"
 #include "interfaces/legacy/Monitor.h"
+#include "interfaces/legacy/ModuleXbmc.h"
 #include "interfaces/python/LanguageHook.h"
 
 #include <gtest/gtest.h>
@@ -1128,6 +1129,199 @@ TEST_F(TestPythonBindings, ModalEventStaleCallbackDoesNotRearmWait)
   EXPECT_LE(context.hook->opens, 2u);
   EXPECT_GE(context.hook->opens, 1u);
   context.hook->RegisterAddonClassInstance(context.monitor.get());
+}
+
+
+// Exercise the actual xbmc.sleep entry point with the managed language hook.
+TEST_F(TestPythonBindings, SleepIdleReleasesLanguageLockOnce)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  const auto start = std::chrono::steady_clock::now();
+  XBMCAddon::xbmc::sleep(350);
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(350));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+}
+
+TEST_F(TestPythonBindings, SleepNonpositiveDoesNotEnterLanguageWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  XBMCAddon::xbmc::sleep(0);
+  XBMCAddon::xbmc::sleep(-1);
+  EXPECT_EQ(context.hook->opens, 0u);
+  EXPECT_EQ(context.hook->closes, 0u);
+}
+
+TEST_F(TestPythonBindings, SleepQueuedCallbackPreservesDeadline)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.monitor->abortOnCallback = false;
+  context.monitor->OnSettingsChanged();
+  // Callback construction consumes a prepared TLS hook; install it only
+  // at the actual module entry, as the generated Python binding does.
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  ASSERT_EQ(XBMCAddon::LanguageHook::GetLanguageHook(), context.hook.get());
+  const auto start = std::chrono::steady_clock::now();
+  XBMCAddon::xbmc::sleep(350);
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(350));
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 2u);
+  EXPECT_EQ(context.hook->closes, 2u);
+}
+
+TEST_F(TestPythonBindings, SleepCallbackPublicationWakesOwningThread)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  context.monitor->abortOnCallback = false;
+  std::thread producer([&] {
+    if (context.hook->blocked.Wait(std::chrono::seconds(2)))
+      context.monitor->OnSettingsChanged();
+  });
+  const auto start = std::chrono::steady_clock::now();
+  XBMCAddon::xbmc::sleep(700);
+  producer.join();
+  EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(700));
+  EXPECT_EQ(context.monitor->callbacks, 1u);
+  EXPECT_EQ(context.hook->opens, 2u);
+  EXPECT_EQ(context.hook->closes, 2u);
+}
+
+TEST_F(TestPythonBindings, SleepTerminationBeforeWaitIsLatched)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  ASSERT_TRUE(XBMCAddon::Python::PythonLanguageHook::NotifyModalTermination(context.state->interp));
+  context.monitor->OnSettingsChanged();
+  // Callback construction consumes a prepared TLS hook; install it only
+  // at the actual module entry, as the generated Python binding does.
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  ASSERT_EQ(XBMCAddon::LanguageHook::GetLanguageHook(), context.hook.get());
+  const auto start = std::chrono::steady_clock::now();
+  XBMCAddon::xbmc::sleep(2000);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(1800));
+  EXPECT_EQ(context.hook->opens, 0u);
+  EXPECT_EQ(context.hook->closes, 0u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+}
+
+TEST_F(TestPythonBindings, SleepTerminationWakesRegisteredInterpreter)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  auto* interp = context.state->interp;
+  bool delivered = false;
+  std::thread producer([&] {
+    if (context.hook->blocked.Wait(std::chrono::seconds(2)))
+      delivered = XBMCAddon::Python::PythonLanguageHook::NotifyModalTermination(interp);
+  });
+  const auto start = std::chrono::steady_clock::now();
+  XBMCAddon::xbmc::sleep(2000);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  producer.join();
+  EXPECT_TRUE(delivered);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(1800));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+}
+
+TEST_F(TestPythonBindings, SleepStaleCallbackDoesNotRearmWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  context.hook->UnregisterAddonClassInstance(context.monitor.get());
+  context.monitor->OnSettingsChanged();
+  // Callback construction consumes a prepared TLS hook; install it only
+  // at the actual module entry, as the generated Python binding does.
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  ASSERT_EQ(XBMCAddon::LanguageHook::GetLanguageHook(), context.hook.get());
+  XBMCAddon::xbmc::sleep(350);
+  EXPECT_EQ(context.monitor->callbacks, 0u);
+  EXPECT_EQ(context.hook->opens, 2u);
+  EXPECT_EQ(context.hook->closes, 2u);
+  context.hook->RegisterAddonClassInstance(context.monitor.get());
+}
+
+TEST_F(TestPythonBindings, SleepRetirementWakesIdleWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+  std::thread producer([&] {
+    if (context.hook->blocked.Wait(std::chrono::seconds(2)))
+      context.hook->CloseCallbackAdmission();
+  });
+  const auto start = std::chrono::steady_clock::now();
+  XBMCAddon::xbmc::sleep(2000);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  producer.join();
+  EXPECT_FALSE(context.hook->IsCallbackAdmissionOpen());
+  EXPECT_LT(elapsed, std::chrono::milliseconds(1800));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+
+TEST_F(TestPythonBindings, SleepBindingUsesManagedWait)
+{
+  ASSERT_TRUE(s_pythonUp);
+  ASSERT_TRUE(s_mainImportOk);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  EXPECT_TRUE(RunPy("import xbmc\nxbmc.sleep(350)\n"));
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+}
+
+TEST_F(TestPythonBindings, SleepIgnoresCallbacksForOtherThreadStates)
+{
+  ASSERT_TRUE(s_pythonUp);
+  MonitorWaitContext context;
+  ASSERT_NE(context.state, nullptr);
+  auto* other = PyThreadState_New(context.state->interp);
+  ASSERT_NE(other, nullptr);
+  PyThreadState_Swap(other);
+  XBMCAddon::AddonClass::Ref<MonitorWaitTarget> target;
+  {
+    XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+    target = new MonitorWaitTarget;
+  }
+  target->expectedThread = other;
+  context.hook->RegisterAddonClassInstance(target.get());
+  target->OnSettingsChanged();
+  PyThreadState_Swap(context.state);
+  {
+    XBMCAddon::SetLanguageHookGuard guard(context.hook.get());
+    XBMCAddon::xbmc::sleep(350);
+  }
+  EXPECT_EQ(context.hook->opens, 1u);
+  EXPECT_EQ(context.hook->closes, 1u);
+  EXPECT_EQ(target->callbacks, 0u);
+  PyThreadState_Swap(other);
+  context.hook->MakePendingCalls();
+  EXPECT_EQ(target->callbacks, 1u);
+  context.hook->UnregisterAddonClassInstance(target.get());
+  target.reset();
+  PyThreadState_Clear(other);
+  PyThreadState_Swap(context.state);
+  PyThreadState_Delete(other);
 }
 
 TEST_F(TestPythonBindings, StopRequestRecordsIntentAndRetiresTemporaryState)

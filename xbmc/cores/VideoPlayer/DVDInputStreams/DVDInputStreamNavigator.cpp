@@ -1627,7 +1627,8 @@ CDVDInputStream::UpdateState CDVDInputStreamNavigator::UpdateItemFromSavedStates
   return UpdateItemFromPlaylistDetails(DVDSTREAM_TYPE_DVD, m_playedPlaylists, item, time, closed);
 }
 
-void CDVDInputStreamNavigator::UpdateStack(CFileItem& item)
+void CDVDInputStreamNavigator::UpdateStack(CFileItem& item,
+                                     const CPlaybackCloseContext* context)
 {
-  return UpdateStackItem(item, 0ms);
+  return UpdateStackItem(item, 0ms, context);
 }

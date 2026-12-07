@@ -131,6 +131,10 @@ MsgQueueReturnCode CDVDMessageQueue::Put(const std::shared_ptr<CDVDMsg>& pMsg,
     return MSGQ_INVALID_MSG;
   }
 
+  // Replacement admission must not succeed after this queue has been aborted.
+  if (pMsg->IsType(CDVDMsg::PLAYER_OPENFILE) && m_bAbortRequest)
+    return MSGQ_ABORT;
+
   if (priority > 0)
   {
     int prio = priority;
@@ -181,6 +185,7 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
                                          std::chrono::milliseconds timeout,
                                          int& priority)
 {
+  const auto started = std::chrono::steady_clock::now();
   std::unique_lock lock(m_section);
 
   int ret = 0;
@@ -217,21 +222,25 @@ MsgQueueReturnCode CDVDMessageQueue::Get(std::shared_ptr<CDVDMsg>& pMsg,
       ret = MSGQ_OK;
       break;
     }
-    else if (timeout == 0ms)
-    {
-      ret = MSGQ_TIMEOUT;
-      break;
-    }
     else
     {
+      // Ordinary packets can signal this event without satisfying a priority-only
+      // read. Preserve the original wait budget across those wakes rather than
+      // granting a new timeout on each notification.
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - started);
+      if (elapsed >= timeout)
+      {
+        ret = MSGQ_TIMEOUT;
+        break;
+      }
+
       m_hEvent.Reset();
       lock.unlock();
-
-      // wait for a new message
-      if (!m_hEvent.Wait(timeout))
-        return MSGQ_TIMEOUT;
-
+      m_hEvent.Wait(timeout - elapsed);
       lock.lock();
+      // Recheck eligible messages and abort under the queue lock before deciding
+      // that the budget expired, including a wake racing the end of the wait.
     }
   }
 

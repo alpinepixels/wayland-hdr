@@ -171,8 +171,8 @@ bool CDirectory::GetDirectory(const CURL& url,
     if (!pDirectory)
       return false;
 
-    // Capture the revision before reading the cache, so invalidations and other
-    // publications during the fetch cannot be overwritten by its late result.
+    // Capture path-scoped publication authority before reading the cache, so
+    // affected invalidations and publications cannot be overwritten by a late result.
     if (hints.cacheWrite)
       g_directoryCache.BeginWrite(realURL, *hints.cacheWrite);
 

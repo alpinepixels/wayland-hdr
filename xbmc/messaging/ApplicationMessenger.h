@@ -94,6 +94,7 @@
 #define TMSG_PROCESS_DELETE_AFTER_WATCH   TMSG_MASK_APPLICATION + 39
 #define TMSG_APPLICATION_PLAY_MEDIA       TMSG_MASK_APPLICATION + 40
 #define TMSG_OUTPUT_PREPARATION_READY     TMSG_MASK_APPLICATION + 41
+#define TMSG_PLAYBACK_MIME_READY           TMSG_MASK_APPLICATION + 42
 
 #define TMSG_GUI_INFOLABEL                TMSG_MASK_GUIINFOMANAGER + 0
 #define TMSG_GUI_INFOBOOL                 TMSG_MASK_GUIINFOMANAGER + 1
@@ -154,6 +155,14 @@ namespace KODI
 namespace MESSAGING
 {
 class IMessageTarget;
+
+// TMSG_MEDIA_PLAY single-item param3, used by the explicitly posted Python route.
+enum class PostedPlaybackWindowedIntent : int64_t
+{
+  UNSPECIFIED = 0,
+  FULLSCREEN = 1,
+  WINDOWED = 2,
+};
 
 struct ThreadMessageCallback
 {

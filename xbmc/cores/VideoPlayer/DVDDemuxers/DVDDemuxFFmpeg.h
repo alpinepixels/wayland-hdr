@@ -135,6 +135,8 @@ protected:
   void CreateStreams(unsigned int program = UINT_MAX);
   void DisposeStreams();
   void ParsePacket(AVPacket* pkt);
+  void ClearSeekRecoveryPacket();
+  bool CanTransferSeekRecoveryPacket(const DemuxPacket* packet) const;
   void SaveProbedStreamParameters();
   void RestoreProbedStreamParameters();
   void ClearProbedStreamParameters();
@@ -163,6 +165,7 @@ protected:
   std::map<int, CDemuxStream*> m_streams;
   std::set<int> m_runtimeDisabledStreams;
   std::map<int, std::unique_ptr<CDemuxParserFFmpeg>> m_parsers;
+  DemuxPacket* m_seekRecoveryPacket{nullptr};
 
   AVIOContext* m_ioContext;
 

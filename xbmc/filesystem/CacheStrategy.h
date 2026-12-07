@@ -52,6 +52,7 @@ public:
   virtual int64_t CachedDataStartPos() = 0;
   virtual int64_t CachedDataEndPos() = 0;
   virtual bool IsCachedPosition(int64_t iFilePosition) = 0;
+  virtual bool ActivateCachedPosition(int64_t iFilePosition);
 
   virtual CCacheStrategy *CreateNew() = 0;
 
@@ -83,7 +84,6 @@ public:
   int64_t CachedDataStartPos() override;
   int64_t CachedDataEndPos() override;
   bool IsCachedPosition(int64_t iFilePosition) override;
-
   CCacheStrategy *CreateNew() override;
 
   int64_t  GetAvailableRead();
@@ -121,6 +121,7 @@ public:
   int64_t CachedDataStartPos() override;
   int64_t CachedDataEndPos() override;
   bool IsCachedPosition(int64_t iFilePosition) override;
+  bool ActivateCachedPosition(int64_t iFilePosition) override;
 
   CCacheStrategy *CreateNew() override;
 

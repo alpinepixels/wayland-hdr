@@ -32,11 +32,14 @@
 #include <optional>
 #include <source_location>
 #include <string>
+#include <tuple>
 #include <vector>
 
 class CAction;
 class CApplicationMessageHandling;
 class CApplicationPlayer;
+struct CPlaybackMimePreparation;
+class CPlaybackMimePreparationAuthority;
 class CBookmark;
 class CFileItem;
 class CFileItemList;
@@ -212,6 +215,9 @@ public:
                                KODI::PLAYLIST::Id playlistId,
                                int track = 0);
   bool PlayFile(CFileItem item, const std::string& player, bool bRestart = false);
+  void PlayPostedFile(const CFileItem& item, bool windowed);
+  void CompletePlaybackMimePreparation(const std::shared_ptr<CPlaybackMimePreparation>& request);
+  void CancelPendingPlaybackMimePreparation();
   void StopPlaying();
   void Restart(bool bSamePosition = true);
   void DelayedPlayerRestart();
@@ -298,7 +304,15 @@ protected:
 
   void SetCurrentFileItem(std::shared_ptr<CFileItem> item) { m_itemCurrentFile = std::move(item); }
 
-  void ResetPlayerEvent() { m_playerEvent.Reset(); }
+  void ResetLegacyPlayerEvent() { m_legacyPlayerEvent.Reset(); }
+  void CompletePlaybackStartupWait(const PlaybackRequestIdentity& request,
+                                   CPlaybackRequestIdentity::StartupCompletion completion)
+  {
+    if (request)
+      request->ResolveStartupWait(completion);
+    else
+      m_legacyPlayerEvent.Set();
+  }
 
   std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_pAnnouncementManager;
   std::unique_ptr<CGUIComponent> m_pGUI;
@@ -347,6 +361,8 @@ protected:
   std::optional<int> m_ownerInputWindow;
   //! GUI frame time of the last executed GUI render; see the same-frame-time skip in FrameMove.
   std::optional<unsigned int> m_lastGuiRenderedFrameTime;
+  // Completed startup GUI recording: window, GUI frame clock and GUI work generation.
+  std::optional<std::tuple<int, unsigned int, uint64_t>> m_lastStartupGuiFrame;
   std::optional<uint64_t> m_lastOwnerGuiPublicationWork;
   bool m_skipGuiRender = false;
   bool m_lastGuiRenderHadVideoGuiWork{true};
@@ -363,6 +379,10 @@ public:
   bool m_AppFocused{true};
 
 private:
+  bool PlayFilePrepared(CFileItem item, const std::string& player, bool restart,
+                        const CPlaybackMimePreparation* preparation,
+                        std::optional<bool> windowed);
+  std::unique_ptr<CPlaybackMimePreparationAuthority> m_playbackMimePreparation;
   void StartDeferredStartupVideoPlaybackIfReady();
   void DispatchOwnerProcessWork(bool notificationDriven);
   void ProcessImmediateOwnerWork(bool notificationDriven);
@@ -447,7 +467,7 @@ private:
   KODI::APPLICATION::ExternalFrameMoveAdmission m_externalFrameMoveAdmission;
   int m_ExitCode{EXITCODE_QUIT};
   std::shared_ptr<CFileItem> m_itemCurrentFile; //!< Currently playing file
-  CEvent m_playerEvent;
+  CEvent m_legacyPlayerEvent; // Unmigrated player cores only.
   bool m_deferredStartupVideoPlayback{};
 };
 

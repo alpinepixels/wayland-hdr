@@ -74,6 +74,7 @@ using namespace winrt::Windows::System::Profile;
 #endif
 
 #include <system_error>
+#include <utility>
 
 /* Expand macro before stringify */
 #define STR_MACRO(x) #x
@@ -445,9 +446,32 @@ std::string CSysInfoJob::GetSystemUpTime(bool bTotalUptime)
   return strSystemUptime;
 }
 
+std::shared_ptr<const CSysData> CSysInfo::LoadSnapshot() const
+{
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+  return m_info.load();
+#else
+  return std::atomic_load(&m_info);
+#endif
+}
+
+int CSysInfo::InternetStateLabel(CSysData::INTERNET_STATE state)
+{
+  switch (state)
+  {
+    case CSysData::CONNECTED:
+      return 13296;
+    case CSysData::DISCONNECTED:
+      return 13297;
+    case CSysData::UNKNOWN:
+    default:
+      return 13205;
+  }
+}
+
 std::string CSysInfo::TranslateInfo(int info) const
 {
-  const auto snapshot = std::atomic_load(&m_info);
+  const auto snapshot = LoadSnapshot();
   switch(info)
   {
   case SYSTEM_VIDEO_ENCODER_INFO:
@@ -479,10 +503,8 @@ std::string CSysInfo::TranslateInfo(int info) const
   case SYSTEM_TOTALUPTIME:
     return snapshot->systemTotalUptime;
   case SYSTEM_INTERNET_STATE:
-    if (snapshot->internetState == CSysData::CONNECTED)
-      return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13296);
-    else
-      return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(13297);
+    return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
+        InternetStateLabel(snapshot->internetState));
   case SYSTEM_BATTERY_LEVEL:
     return snapshot->batteryLevel;
   default:
@@ -1125,12 +1147,17 @@ int CSysInfo::GetXbmcBitness(void)
   return static_cast<int>(sizeof(void*) * 8);
 }
 
-bool CSysInfo::HasInternet()
+CSysData::INTERNET_STATE CSysInfo::GetInternetState()
 {
   RefreshIfNeeded();
+  return LoadSnapshot()->internetState;
+}
+
+bool CSysInfo::HasInternet()
+{
   // Unknown is not a positive connectivity result. Keep the last completed
   // result during refresh; the existing worker is the only probe producer.
-  return std::atomic_load(&m_info)->internetState == CSysData::CONNECTED;
+  return GetInternetState() == CSysData::CONNECTED;
 }
 
 std::string CSysInfo::GetHddSpaceInfo(int drive, bool shortText)
@@ -1589,7 +1616,13 @@ CJob *CSysInfo::GetJob() const
 void CSysInfo::OnJobComplete(unsigned int jobID, bool success, CJob *job)
 {
   if (success)
-    std::atomic_store(&m_info,
-                      std::make_shared<const CSysData>(static_cast<CSysInfoJob*>(job)->GetData()));
+  {
+    auto snapshot = std::make_shared<const CSysData>(static_cast<CSysInfoJob*>(job)->GetData());
+#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
+    m_info.store(std::move(snapshot));
+#else
+    std::atomic_store(&m_info, std::move(snapshot));
+#endif
+  }
   CInfoLoader::OnJobComplete(jobID, success, job);
 }
