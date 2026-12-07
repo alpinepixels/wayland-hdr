@@ -749,6 +749,50 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
 }
 
+TEST(TestVideoColorPolicy, CompositorWitnessedSdrPrefersKodiToneMappingAndFallsBackToPq)
+{
+  // A compositor-managed output: PQ surfaces are accepted, but the output itself is SDR.
+  auto display = HdrDisplay();
+  display.outputWitnessedSdr = true;
+  display.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
+
+  // Kodi's own HDR-to-SDR route wins whenever it is admitted.
+  auto result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), display);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::QUALIFIED);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
+  EXPECT_EQ(result.reason, PolicyReason::NONE);
+  EXPECT_TRUE(result.sdrOutputRequested);
+  EXPECT_TRUE(result.canToneMap);
+
+  // Tone mapping Off: the compositor maps PQ itself instead of playback being refused.
+  auto off = Settings();
+  off.toneMapMethod = VideoToneMapMethod::OFF;
+  off.toneMapParameter = 1.0F;
+  result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), display, off);
+  EXPECT_NE(result.execution, ColorExecutionDisposition::REJECT);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.processing.toneMap, ToneMapMode::NONE);
+  EXPECT_EQ(result.reason, PolicyReason::COMPOSITOR_TONE_MAPPING);
+  // Still reported as an SDR output, so the tone mapping control stays offered.
+  EXPECT_TRUE(result.sdrOutputRequested);
+  EXPECT_TRUE(result.displayHdrEnabled);
+  EXPECT_FALSE(result.canToneMap);
+
+  // FORCE_SDR asks for Kodi's SDR output; it never becomes a compositor PQ hand-off.
+  off.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
+  result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), display, off);
+  EXPECT_EQ(result.disposition, PolicyDisposition::UNSUPPORTED);
+  EXPECT_EQ(result.reason, PolicyReason::TONE_MAPPING_UNAVAILABLE);
+
+  // A physical HDR output (no SDR witness) keeps the native PQ route with no compositor reason.
+  off.hdrOutputPreference = HdrOutputPreference::AUTO;
+  result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), off);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.reason, PolicyReason::NONE);
+  EXPECT_FALSE(result.sdrOutputRequested);
+}
+
 TEST(TestVideoColorPolicy, UnsupportedToneMapSelectionsFailClosedWithSpecificReason)
 {
   auto settings = Settings();

@@ -14015,7 +14015,7 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
     policy.displayHdrEnabled = snapshots.display.hdrEnabled;
     policy.sdrOutputRequested =
         snapshots.settings.hdrOutputPreference == KODI::VIDEO::HdrOutputPreference::FORCE_SDR ||
-        !snapshots.display.hdrEnabled;
+        !snapshots.display.hdrEnabled || snapshots.display.outputWitnessedSdr;
     policy.toneMapPreference = snapshots.settings.toneMapMethod;
 
     if (snapshots.hasOutputEnvironment)

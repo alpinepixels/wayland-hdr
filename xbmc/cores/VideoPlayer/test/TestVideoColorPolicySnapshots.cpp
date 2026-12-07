@@ -537,6 +537,21 @@ TEST(TestVideoColorPolicySnapshots, ConservativePqDisplayPublishesNamedTargetPea
   EXPECT_EQ(display.luminanceSource, HdrOutputLuminanceSource::PLATFORM_FALLBACK);
 }
 
+TEST(TestVideoColorPolicySnapshots, OutputSdrWitnessIsADisplayFact)
+{
+  CHDRCapabilities capabilities;
+  capabilities.SetHDR10();
+  DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
+  query.capabilities = capabilities;
+  const auto hdrOutput = MakeConservativeDisplayColorCapabilities(query, true);
+  auto witnessedSdr = hdrOutput;
+  witnessedSdr.outputWitnessedSdr = true;
+  // A witness change must republish the display snapshot even though the compositor's PQ
+  // route and its fallback luminance are unchanged.
+  EXPECT_FALSE(HasSameDisplayColorCapabilities(hdrOutput, witnessedSdr));
+  EXPECT_FALSE(hdrOutput.outputWitnessedSdr);
+}
+
 TEST(TestVideoColorPolicySnapshots, DisplayLuminanceChangeAdvancesOnlyDisplayGeneration)
 {
   VideoColorPolicySnapshotOwner owner;

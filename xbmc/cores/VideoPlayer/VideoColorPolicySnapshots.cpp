@@ -81,7 +81,7 @@ bool HasSameDisplayColorCapabilities(const DisplayColorCapabilities& left,
 {
   return left.capabilityQueryStatus == right.capabilityQueryStatus &&
          left.hdrEnabled == right.hdrEnabled && left.pqBt2020 == right.pqBt2020 &&
-         left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
+         left.outputWitnessedSdr == right.outputWitnessedSdr && left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
          left.nativeDolbyVision == right.nativeDolbyVision &&
          SameOptionalFloat(left.minimumLuminanceNits, right.minimumLuminanceNits) &&
          SameOptionalFloat(left.peakLuminanceNits, right.peakLuminanceNits) &&
@@ -302,7 +302,7 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
   return StringUtils::Format(
       "rendererGen={} import={} targetMode={} dv={} hlg={} hdr10plus={} pqToneMap={} toneMaps={} "
       "hdr10Containment={} peakDetectCap={} native={} "
-      "displayGen={} hdr={} pq={} hlg={} hdr10plus={} dv={} min={} peak={} peakSource={} "
+      "displayGen={} hdr={} pq={} sdrWitness={} hlg={} hdr10plus={} dv={} min={} peak={} peakSource={} "
       "settingsGen={} rendererPref={} "
       "hdrPref={} p81={} toneMap={} peakDetect={}",
       snapshots.renderer.generation, static_cast<int>(snapshots.renderer.sourceImport),
@@ -315,7 +315,7 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
       snapshots.renderer.hdr10SignalContainment, snapshots.renderer.peakDetection,
       snapshots.renderer.nativePlatformPresentation, snapshots.display.generation,
       snapshots.display.hdrEnabled, snapshots.display.pqBt2020,
-      static_cast<int>(snapshots.display.hlg), snapshots.display.hdr10Plus,
+      snapshots.display.outputWitnessedSdr, static_cast<int>(snapshots.display.hlg), snapshots.display.hdr10Plus,
       snapshots.display.nativeDolbyVision, snapshots.display.minimumLuminanceNits.value_or(0.0F),
       snapshots.display.peakLuminanceNits.value_or(0.0F),
       static_cast<int>(snapshots.display.luminanceSource), snapshots.settings.generation,

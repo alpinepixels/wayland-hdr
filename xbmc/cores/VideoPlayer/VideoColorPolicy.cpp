@@ -337,7 +337,8 @@ PolicyReason ImportFailureReason(SourceScanMode scanMode)
 
 bool WantsSdr(const DisplayColorCapabilities& display, const VideoColorPolicySettings& settings)
 {
-  return settings.hdrOutputPreference == HdrOutputPreference::FORCE_SDR || !display.hdrEnabled;
+  return settings.hdrOutputPreference == HdrOutputPreference::FORCE_SDR || !display.hdrEnabled ||
+         display.outputWitnessedSdr;
 }
 
 bool CanToneMap(const VideoSourceColorState& source,
@@ -687,7 +688,16 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
     result.canToneMap = canToneMap;
     return result;
   };
-  if (!WantsSdr(display, settings) && display.pqBt2020 && HasPqRouteLuminancePrerequisite(display))
+  // A compositor-managed output witnessed SDR still accepts PQ and maps it to SDR itself. Kodi's
+  // own HDR-to-SDR route is preferred there; when Kodi will not tone-map, PQ goes to the
+  // compositor instead of refusing playback. FORCE_SDR remains a request for Kodi's SDR output.
+  const bool compositorToneMapping =
+      !canToneMap && display.outputWitnessedSdr && display.hdrEnabled &&
+      settings.hdrOutputPreference != HdrOutputPreference::FORCE_SDR;
+  if (compositorToneMapping && reason == PolicyReason::NONE)
+    reason = PolicyReason::COMPOSITOR_TONE_MAPPING;
+  if ((!WantsSdr(display, settings) || compositorToneMapping) && display.pqBt2020 &&
+      HasPqRouteLuminancePrerequisite(display))
   {
     if (processing.path == ProcessingPath::NONE)
     {

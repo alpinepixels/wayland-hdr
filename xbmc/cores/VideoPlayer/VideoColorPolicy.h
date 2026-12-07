@@ -449,6 +449,9 @@ enum class PolicyReason
   NATIVE_PLATFORM_REQUIRED,
   INTERLACED_PROCESSING_UNAVAILABLE,
   TONE_MAPPING_METHOD_UNSUPPORTED,
+  // PQ handed to a compositor-managed SDR output, which maps it to SDR itself, because Kodi will
+  // not tone-map this source (method Off, or a source the HDR-to-SDR route does not admit).
+  COMPOSITOR_TONE_MAPPING,
 };
 
 struct VideoRenderTargetColorState
@@ -538,6 +541,11 @@ struct DisplayColorCapabilities
   DisplayCapabilityQueryStatus capabilityQueryStatus{DisplayCapabilityQueryStatus::NOT_QUERIED};
   bool hdrEnabled{false};
   bool pqBt2020{false};
+  // Compositor-managed outputs only: the compositor accepts PQ surfaces (hdrEnabled, pqBt2020)
+  // but its witness reports the output itself as SDR, so it would map PQ to SDR itself. The
+  // policy prefers Kodi's own HDR-to-SDR route here and hands PQ to the compositor only when
+  // Kodi will not tone-map. Never set for a physical HDR output or a non-compositor platform.
+  bool outputWitnessedSdr{false};
   HlgOutputCapability hlg{HlgOutputCapability::NONE};
   bool hdr10Plus{false};
   bool nativeDolbyVision{false};

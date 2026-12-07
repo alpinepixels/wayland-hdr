@@ -160,19 +160,21 @@ KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::ResolveVideoColorPolicyEn
   // A qualified compositor HDR surface route and a physical HDR mode change are
   // different operations. On modern Wayland the automatic switching permission and the
   // active surface encoding do not veto the advertised PQ route. The output's own
-  // witnessed SDR state does: compositors advertise PQ on SDR outputs and would tone-map
-  // it themselves, bypassing Kodi's HDR-to-SDR route. Automatic HDR switching runs on the
-  // prospective route and republishes this once the witness reports HDR. No witness keeps
-  // the advertised route.
-  const bool hdrPolicyEnabled = UsesCompositorManagedHdrOutput()
+  // witnessed SDR state is published beside it, not in place of it: compositors accept PQ
+  // on SDR outputs and tone-map it themselves, which the policy uses only when Kodi will not
+  // run its own HDR-to-SDR route. Automatic HDR switching runs on the prospective route and
+  // republishes this once the witness reports HDR. No witness keeps the advertised route.
+  const bool compositorManaged = UsesCompositorManagedHdrOutput();
+  const bool hdrPolicyEnabled = compositorManaged
                                     ? query.status == DisplayCapabilityQueryStatus::AVAILABLE &&
-                                          query.capabilities.SupportsHDR10() &&
-                                          GetObservedOutputHdrEnabled().value_or(true)
+                                          query.capabilities.SupportsHDR10()
                                     : IsHdrPolicyOutputEnabled(
                                           query.capabilities,
                                           GetOSHDRStatus() == HDR_STATUS::HDR_ON,
                                           IsHDRDisplaySettingEnabled());
   candidate.display = MakeConservativeDisplayColorCapabilities(query, hdrPolicyEnabled);
+  candidate.display.outputWitnessedSdr = compositorManaged && candidate.display.hdrEnabled &&
+                                         GetObservedOutputHdrEnabled() == std::optional<bool>{false};
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   candidate.outputEnvironment.displayQuery = query;
