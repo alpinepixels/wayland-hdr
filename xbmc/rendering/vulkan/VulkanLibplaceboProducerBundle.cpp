@@ -1423,6 +1423,23 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     const bool rolledBack = rollbackImportedSet();
     return rolledBack ? render : invalid(LibplaceboOperationStatus::BACKEND_ERROR);
   }
+  if (!render.completion)
+  {
+    // The executor attaches no completion only when the core rejected before pl_render_image,
+    // after cancelling both pre-issue reservations: no GPU work can reference this target.
+    // Committing the target to that work would retain a transaction whose completion never
+    // arrives, and every later submission would queue behind it. Release the target, the
+    // transaction-local execution and the import now, through the same pre-issue rollback.
+    if (m_core)
+      m_core->SetExecutionApi({});
+    m_execution.reset();
+    m_targetPool->Cancel(targetReservation);
+    const bool rolledBack = rollbackImportedSet();
+    // A successful render always carries its completion; without one it cannot be published.
+    if (!rolledBack || render.status == LibplaceboOperationStatus::SUCCESS)
+      return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
+    return render;
+  }
   if (!m_targetPool->Commit(targetReservation, render.work))
   {
     KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO, "VULKAN-VIDEO-SUBMIT stage=TARGET_COMMIT success=false");
