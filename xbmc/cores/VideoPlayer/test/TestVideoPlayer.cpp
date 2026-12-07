@@ -9,6 +9,7 @@
 #include "FileItem.h"
 #include "GUIUserMessages.h"
 #include "guilib/GUIMessage.h"
+#include "guilib/StereoscopicsManager.h"
 #include "jobs/JobQueue.h"
 #include "ServiceBroker.h"
 #include "application/AppInboundProtocol.h"
@@ -31,6 +32,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -1246,4 +1248,136 @@ TEST_F(TestVideoPlayer, QueueDeadlinePreservesAbortDuringPriorityWait)
   int priority = 1;
   EXPECT_EQ(MSGQ_ABORT, queue.Get(received, 2s, priority));
   EXPECT_EQ(nullptr, received);
+}
+
+TEST(TestStereoPlaybackInteraction, StopDuringChoiceDoesNotApplyOrResume)
+{
+  bool current = true;
+  int pauses = 0;
+  int applies = 0;
+  int resumes = 0;
+  KODI::GUILIB::RunStereoPlaybackInteraction(
+      [&] { return current; }, [&] { ++pauses; return true; },
+      [&] { current = false; return std::optional<int>{1}; },
+      [&](int) { ++applies; }, [&] { ++resumes; });
+  EXPECT_EQ(1, pauses);
+  EXPECT_EQ(0, applies);
+  EXPECT_EQ(0, resumes);
+}
+
+TEST(TestStereoPlaybackInteraction, SamePlayerReplacementInvalidatesChoice)
+{
+  auto player = std::make_shared<int>(0);
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  const KODI::GUILIB::StereoPlaybackIdentity original{a, player};
+  auto active = original;
+  int applies = 0;
+  int resumes = 0;
+  KODI::GUILIB::RunStereoPlaybackInteraction(
+      [&] { return original.Matches(active); }, [] { return true; },
+      [&] { active.request = b; return std::optional<int>{1}; },
+      [&](int) { ++applies; }, [&] { ++resumes; });
+  EXPECT_EQ(0, applies);
+  EXPECT_EQ(0, resumes);
+  EXPECT_FALSE(original.Matches(active));
+}
+
+TEST(TestStereoPlaybackInteraction, DoesNotOwnPlayerAndRejectsDifferentLegacyPlayer)
+{
+  auto player = std::make_shared<int>(0);
+  auto replacement = std::make_shared<int>(0);
+  const KODI::GUILIB::StereoPlaybackIdentity old{{}, player};
+  const KODI::GUILIB::StereoPlaybackIdentity next{{}, replacement};
+  EXPECT_FALSE(old.Matches(next));
+  player.reset();
+  EXPECT_TRUE(old.player.expired());
+}
+
+TEST(TestStereoPlaybackInteraction, StaleAdmissionDoesNotInvokeAnyOperation)
+{
+  int calls = 0;
+  KODI::GUILIB::RunStereoPlaybackInteraction(
+      [] { return false; }, [&] { ++calls; return true; },
+      [&] { ++calls; return std::optional<int>{1}; },
+      [&](int) { ++calls; }, [&] { ++calls; });
+  EXPECT_EQ(0, calls);
+}
+
+TEST(TestStereoPlaybackInteraction, PreservesExistingPauseAndAppliesConfirmedChoice)
+{
+  int selected = 0;
+  int resumes = 0;
+  KODI::GUILIB::RunStereoPlaybackInteraction(
+      [] { return true; }, [] { return false; }, [] { return std::optional<int>{7}; },
+      [&](int value) { selected = value; }, [&] { ++resumes; });
+  EXPECT_EQ(7, selected);
+  EXPECT_EQ(0, resumes);
+}
+
+TEST(TestStereoPlaybackInteraction, CancellationRestoresOnlyOwnedPause)
+{
+  int applies = 0;
+  int resumes = 0;
+  KODI::GUILIB::RunStereoPlaybackInteraction(
+      [] { return true; }, [] { return true; }, [] { return std::optional<int>{}; },
+      [&](int) { ++applies; }, [&] { ++resumes; });
+  EXPECT_EQ(0, applies);
+  EXPECT_EQ(1, resumes);
+}
+
+TEST(TestStereoPlaybackInteraction, RetirementDuringApplyPreventsResume)
+{
+  bool current = true;
+  int resumes = 0;
+  KODI::GUILIB::RunStereoPlaybackInteraction(
+      [&] { return current; }, [] { return true; }, [] { return std::optional<int>{1}; },
+      [&](int) { current = false; }, [&] { ++resumes; });
+  EXPECT_EQ(0, resumes);
+}
+
+TEST(TestStereoPlaybackInteraction, NativeAdmissionWaitsForStreamsReady)
+{
+  auto player = std::make_shared<int>(0);
+  const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+  const KODI::GUILIB::StereoPlaybackIdentity identity{request, player};
+  KODI::GUILIB::StereoStreamChangeAdmission admission;
+  const auto current = [&](const auto& value) { return identity.Matches(value); };
+  admission.Observe(identity, false);
+  EXPECT_FALSE(admission.TakeReady(current));
+  admission.Observe(identity, true);
+  ASSERT_TRUE(admission.TakeReady(current));
+  EXPECT_FALSE(admission.TakeReady(current));
+  admission.Observe(identity, false);
+  EXPECT_TRUE(admission.TakeReady(current));
+}
+
+TEST(TestStereoPlaybackInteraction, ReadyFromOldRequestCannotAdmitReplacement)
+{
+  auto player = std::make_shared<int>(0);
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  const KODI::GUILIB::StereoPlaybackIdentity old{a, player};
+  const KODI::GUILIB::StereoPlaybackIdentity next{b, player};
+  KODI::GUILIB::StereoStreamChangeAdmission admission;
+  admission.Observe(old, true);
+  admission.Observe(next, false);
+  const auto current = [&](const auto& value) { return next.Matches(value); };
+  EXPECT_FALSE(admission.TakeReady(current));
+  admission.Observe(next, true);
+  EXPECT_TRUE(admission.TakeReady(current));
+  admission.Reset();
+  admission.Observe(next, false);
+  EXPECT_FALSE(admission.TakeReady(current));
+}
+
+TEST(TestStereoPlaybackInteraction, RetiredPendingRequestIsDiscarded)
+{
+  auto player = std::make_shared<int>(0);
+  const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+  const KODI::GUILIB::StereoPlaybackIdentity identity{request, player};
+  KODI::GUILIB::StereoStreamChangeAdmission admission;
+  admission.Observe(identity, true);
+  EXPECT_FALSE(admission.TakeReady([](const auto&) { return false; }));
+  EXPECT_FALSE(admission.TakeReady([](const auto&) { return true; }));
 }

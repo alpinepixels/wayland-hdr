@@ -75,6 +75,16 @@ public:
     return !request || request == m_notificationRequest.load(std::memory_order_acquire);
   }
 
+  // Non-owning identity for owner-side interactions that can outlive playback.
+  [[nodiscard]] PlaybackRequestIdentity GetPlaybackNotificationRequest() const noexcept
+  {
+    return m_notificationRequest.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::weak_ptr<const IPlayer> GetPlaybackPlayerIdentity() const
+  {
+    return GetInternal();
+  }
+
   bool ClosePlayer();
   void ResetPlayer();
   std::string GetCurrentPlayer() const;

@@ -23,7 +23,6 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIMessage.h"
 #include "guilib/GUIWindowManager.h"
-#include "guilib/StereoscopicsManager.h"
 #include "interfaces/python/XBPython.h"
 #include "jobs/JobManager.h"
 #include "music/MusicFileItemClassify.h"
@@ -606,8 +605,8 @@ void CApplicationPlayerCallback::OnAVChangeForRequest(const PlaybackRequestIdent
 
   CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnAVChange(request): call");
 
-  CServiceBroker::GetGUI()->GetStereoscopicsManager().OnStreamChange();
-
+  // The outbound player job must never wait for a GUI interaction: the GUI
+  // owner can retire the player (and drain this job) from a modal loop.
   CGUIMessage msg(GUI_MSG_PLAYBACK_AVCHANGE, 0, 0);
   msg.SetPlaybackRequestIdentity(request);
   CServiceBroker::GetGUI()->GetWindowManager().SendThreadMessage(msg);

@@ -40,6 +40,7 @@
 #include "windowing/WinSystem.h"
 
 #include <stdlib.h>
+#include <utility>
 
 struct StereoModeMap
 {
@@ -404,6 +405,12 @@ bool CStereoscopicsManager::OnMessage(CGUIMessage &message)
 {
   switch (message.GetMessage())
   {
+  case GUI_MSG_PLAYBACK_AVCHANGE:
+  case GUI_MSG_PLAYBACK_AVSTARTED:
+    if (CServiceBroker::GetAppMessenger()->IsProcessThread())
+      QueueStreamChange(message.GetPlaybackRequestIdentity(),
+                        message.GetMessage() == GUI_MSG_PLAYBACK_AVSTARTED);
+    break;
   case GUI_MSG_PLAYBACK_STOPPED:
   case GUI_MSG_PLAYLISTPLAYER_STOPPED:
     OnPlaybackStopped();
@@ -544,11 +551,62 @@ std::string CStereoscopicsManager::GetVideoStereoMode() const
 
 bool CStereoscopicsManager::IsVideoStereoscopic() const
 {
-  std::string mode = GetVideoStereoMode();
-  return !mode.empty() && mode != "mono";
+  const auto mode = ConvertVideoToGuiStereoMode(GetVideoStereoMode());
+  return mode != RenderStereoMode::OFF && mode != RenderStereoMode::UNDEFINED;
 }
 
-void CStereoscopicsManager::OnStreamChange()
+bool CStereoscopicsManager::IsStreamChangeCurrent(
+    const KODI::GUILIB::StereoPlaybackIdentity& identity) const
+{
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  return player && player->IsPlaybackAdmissionOpen() && !identity.player.expired() &&
+         identity.Matches({player->GetPlaybackNotificationRequest(),
+                           player->GetPlaybackPlayerIdentity()}) &&
+         player->IsPlayingVideo() &&
+         identity.request == player->GetPlaybackNotificationRequest();
+}
+
+void CStereoscopicsManager::QueueStreamChange(const PlaybackRequestIdentity& request,
+                                               bool streamsReady)
+{
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  if (!player)
+    return;
+
+  const KODI::GUILIB::StereoPlaybackIdentity identity{request, player->GetPlaybackPlayerIdentity()};
+  if (!IsStreamChangeCurrent(identity))
+    return;
+
+  // Nested modal loops may deliver more notifications. A duplicate must not
+  // restart the active interaction; a replacement retains its own admission.
+  if (m_activeStreamChange && m_activeStreamChange->Matches(identity))
+    return;
+  m_streamChangeAdmission.Observe(identity, streamsReady);
+}
+
+void CStereoscopicsManager::ProcessPendingStreamChange()
+{
+  if (m_activeStreamChange)
+    return;
+
+  struct ResetInteraction
+  {
+    std::optional<KODI::GUILIB::StereoPlaybackIdentity>& active;
+    ~ResetInteraction() { active.reset(); }
+  } reset{m_activeStreamChange};
+
+  const auto current = [this](const auto& identity) { return IsStreamChangeCurrent(identity); };
+  while ((m_activeStreamChange = m_streamChangeAdmission.TakeReady(current)))
+  {
+    // Keep the identity independent of member state across the modal loop.
+    const auto identity = *m_activeStreamChange;
+    ProcessStreamChange(identity);
+    m_activeStreamChange.reset();
+  }
+}
+
+void CStereoscopicsManager::ProcessStreamChange(
+    const KODI::GUILIB::StereoPlaybackIdentity& identity)
 {
   STEREOSCOPIC_PLAYBACK_MODE playbackMode = static_cast<STEREOSCOPIC_PLAYBACK_MODE>(m_settings->GetInt(CSettings::SETTING_VIDEOPLAYER_STEREOSCOPICPLAYBACKMODE));
   RenderStereoMode mode = GetStereoMode();
@@ -576,6 +634,9 @@ void CStereoscopicsManager::OnStreamChange()
 
   RenderStereoMode preferred = GetPreferredPlaybackMode();
   RenderStereoMode playing = GetStereoModeOfPlayingVideo();
+  const auto* renderSystem = CServiceBroker::GetRenderSystem();
+  if (!renderSystem || !renderSystem->SupportsStereo(playing))
+    return;
 
   if (mode != RenderStereoMode::OFF)
   {
@@ -595,49 +656,64 @@ void CStereoscopicsManager::OnStreamChange()
   {
   case STEREOSCOPIC_PLAYBACK_MODE_ASK: // Ask
     {
-      CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_PAUSE);
-
-      CGUIDialogSelect* pDlgSelect = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(WINDOW_DIALOG_SELECT);
-      pDlgSelect->Reset();
-      pDlgSelect->SetHeading(
-          CVariant{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36527)});
-
-      int idx_playing   = -1;
-
-      // add choices
-      int idx_preferred = pDlgSelect->Add(
-          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36524) // preferred
-          + " (" + GetLabelForStereoMode(preferred) + ")");
-
-      int idx_mono = pDlgSelect->Add(GetLabelForStereoMode(RenderStereoMode::MONO)); // mono / 2d
-
-      if (playing != RenderStereoMode::OFF && playing != preferred &&
-          preferred != RenderStereoMode::AUTO &&
-          CServiceBroker::GetRenderSystem()->SupportsStereo(playing)) // same as movie
-        idx_playing = pDlgSelect->Add(
-            CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36532) + " (" +
-            GetLabelForStereoMode(playing) + ")");
-
-      int idx_select =
-          pDlgSelect->Add(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
-              36531)); // other / select
-
-      pDlgSelect->Open();
-
-      if (pDlgSelect->IsConfirmed())
+      auto* pDlgSelect = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogSelect>(
+          WINDOW_DIALOG_SELECT);
+      // Do not reset a selection dialog belonging to a different GUI action.
+      if (!pDlgSelect || pDlgSelect->IsDialogRunning())
       {
-        int iItem = pDlgSelect->GetSelectedItem();
-        if      (iItem == idx_preferred) mode = preferred;
-        else if (iItem == idx_mono)
-          mode = RenderStereoMode::MONO;
-        else if (iItem == idx_playing)
-          mode = RenderStereoMode::AUTO;
-        else if (iItem == idx_select)    mode = GetStereoModeByUserChoice();
-
-        SetStereoModeByUser(mode);
+        CLog::Log(LOGDEBUG, "StereoscopicsManager: selection dialog unavailable or already in use");
+        break;
       }
 
-      CServiceBroker::GetAppMessenger()->SendMsg(TMSG_MEDIA_UNPAUSE);
+      const auto current = [&] { return IsStreamChangeCurrent(identity); };
+      KODI::GUILIB::RunStereoPlaybackInteraction(
+          current,
+          // Automatic selection is non-pausing. In particular, never suspend
+          // the startup transaction before its first physical frame.
+          [] { return false; },
+          [&]() -> std::optional<RenderStereoMode>
+          {
+            pDlgSelect->Reset();
+            pDlgSelect->SetHeading(
+                CVariant{CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36527)});
+
+            int idx_playing   = -1;
+
+            // add choices
+            int idx_preferred = pDlgSelect->Add(
+                CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36524) // preferred
+                + " (" + GetLabelForStereoMode(preferred) + ")");
+
+            int idx_mono = pDlgSelect->Add(GetLabelForStereoMode(RenderStereoMode::MONO)); // mono / 2d
+
+            if (playing != RenderStereoMode::OFF && playing != preferred &&
+                preferred != RenderStereoMode::AUTO &&
+                CServiceBroker::GetRenderSystem()->SupportsStereo(playing)) // same as movie
+              idx_playing = pDlgSelect->Add(
+                  CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36532) + " (" +
+                  GetLabelForStereoMode(playing) + ")");
+
+            int idx_select =
+                pDlgSelect->Add(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
+                    36531)); // other / select
+
+            pDlgSelect->Open();
+            if (!current() || !pDlgSelect->IsConfirmed())
+              return std::nullopt;
+
+            const int item = pDlgSelect->GetSelectedItem();
+            if (item == idx_preferred)
+              return preferred;
+            if (item == idx_mono)
+              return RenderStereoMode::MONO;
+            if (item == idx_playing && idx_playing >= 0)
+              return RenderStereoMode::AUTO;
+            if (item == idx_select)
+              return GetStereoModeByUserChoice();
+            return std::nullopt;
+          },
+          [&](RenderStereoMode selected) { SetStereoModeByUser(selected); },
+          [] {});
     }
     break;
   case STEREOSCOPIC_PLAYBACK_MODE_PREFERRED: // Stereoscopic
@@ -653,6 +729,7 @@ void CStereoscopicsManager::OnStreamChange()
 
 void CStereoscopicsManager::OnPlaybackStopped(void)
 {
+  m_streamChangeAdmission.Reset();
   RenderStereoMode mode = GetStereoMode();
 
   if (m_settings->GetBool(CSettings::SETTING_VIDEOPLAYER_QUITSTEREOMODEONSTOP) &&

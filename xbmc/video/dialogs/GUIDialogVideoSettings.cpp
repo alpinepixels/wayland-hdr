@@ -702,6 +702,9 @@ bool CGUIDialogVideoSettings::Save()
     CMediaSettings::GetInstance().GetDefaultVideoSettings() = appPlayer->GetVideoSettings();
     CMediaSettings::GetInstance().GetDefaultVideoSettings().m_SubtitleStream = -1;
     CMediaSettings::GetInstance().GetDefaultVideoSettings().m_AudioStream = -1;
+    // Stereo interpretation is specific to the source, not a global default.
+    CMediaSettings::GetInstance().GetDefaultVideoSettings().m_StereoMode = 0;
+    CMediaSettings::GetInstance().GetDefaultVideoSettings().m_StereoInvert = false;
     CServiceBroker::GetSettingsComponent()->GetSettings()->Save();
   }
 

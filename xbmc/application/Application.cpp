@@ -6655,6 +6655,14 @@ void CApplication::ProcessImmediateOwnerWork(bool notificationDriven)
     ApplicationProcessTrace operation(ProcessOperation::SKIN_PENDING_RELOAD);
     GetComponent<CApplicationSkinHandling>()->ProcessPendingSkinReload();
   }
+
+  // Stereo notifications only publish pending work. A modal selection must
+  // not hold a GUI_MSG_PLAYBACK_AVCHANGE broadcast recipient on the stack.
+  if (!m_bStop)
+  {
+    if (auto* gui = CServiceBroker::GetGUI())
+      gui->GetStereoscopicsManager().ProcessPendingStreamChange();
+  }
 }
 
 bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork operation,
