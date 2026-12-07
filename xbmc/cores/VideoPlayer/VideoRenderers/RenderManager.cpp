@@ -1446,10 +1446,12 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
     // collected. Do not attach stable evidence to a no-longer-current frame.
     const auto* exactCurrent = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
     if (command && exactCurrent && exactCurrent->identity == info.identity &&
-        exactCurrent->handle == info.handle)
+        exactCurrent->handle == info.handle && exactCurrent->targetUse == info.targetUse)
     {
+      const auto stableTargetSnapshot = m_presentationTargetAuthority.Snapshot();
       info.stablePresentationOutput = ObserveStablePresentationOutput(
-          info, observedRendererExecutionGeneration, *command, m_lastQualifiedNativePresentation);
+          info, observedRendererExecutionGeneration, *command, m_lastQualifiedNativePresentation,
+          &stableTargetSnapshot, &targetRealization, &info.stablePresentationOutputRejection);
     }
     const bool currentCommand =
         command && command->IsTransportValid() &&

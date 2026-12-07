@@ -3582,9 +3582,13 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
   const auto gui = win->GetGuiCompositeParticipantSnapshot();
   const auto surface = win->GetPresentationSurfaceIdentity();
   const auto geometry = win->GetPresentationGeometry();
-  if (!info.IsCurrent() || !info.stablePresentationOutput)
-    return reject("stable-output-authority");
+  if (!info.IsCurrent())
+    return reject("stable-output-picture-not-current");
+  if (!info.stablePresentationOutput)
+    return reject(info.stablePresentationOutputRejection);
   const auto& stable = *info.stablePresentationOutput;
+  if (!stable.targetBinding)
+    return reject("current-target-binding");
   if (info.executionScanState.scan != VideoSourceScanType::PROGRESSIVE ||
       info.fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE ||
       info.selectedFieldSample || !info.geometryPublication ||
@@ -3617,7 +3621,7 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
           info.geometryPublication->semantic.identity, *surface, *geometry,
           gui->active->resource, guiWork, output->outputLifetimeGeneration,
           output->bindingGeneration, output->imageDescriptionGeneration, *output->encoding,
-          submission, info.workTicket});
+          submission, info.workTicket, stable.targetBinding});
 }
 
 CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(

@@ -62,6 +62,7 @@ struct GlRetainedCompositionWitness
   KODI::VIDEO::OutputSurfaceEncoding encoding{};
   uint64_t submission{};
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+  std::optional<KODI::VIDEO::PresentationTargetRealizationBinding> targetBinding;
 
   [[nodiscard]] bool IsValid() const
   {
@@ -69,7 +70,10 @@ struct GlRetainedCompositionWitness
            rendererGeneration != 0 && semanticGeometry.IsValid() &&
            surface.IsValid() && drawable.IsValid() && drawable.drawableGeneration &&
            drawable.drawableGeneration->IsValid() && gui.IsValid() && outputLifetime != 0 &&
-           outputBinding != 0;
+           outputBinding != 0 && targetBinding && targetBinding->IsStructurallyValid() &&
+           targetBinding->targetIdentity.surface == surface &&
+           targetBinding->targetIdentity.drawable == *drawable.drawableGeneration &&
+           targetBinding->targetIdentity.output.surfaceEncoding == encoding;
   }
 };
 
@@ -82,7 +86,7 @@ inline bool SameGlComposition(const GlRetainedCompositionWitness& a,
          a.drawable == b.drawable && a.gui == b.gui && a.guiWork == b.guiWork &&
          a.outputLifetime == b.outputLifetime && a.outputBinding == b.outputBinding &&
          a.imageDescription == b.imageDescription && a.encoding == b.encoding &&
-         a.workTicket == b.workTicket &&
+         a.workTicket == b.workTicket && a.targetBinding == b.targetBinding &&
          a.command.authorization.targetUse == b.command.authorization.targetUse &&
          KODI::VIDEO::HasSameQualifiedOutputCommand(a.command, b.command);
 }
