@@ -4096,10 +4096,10 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
     {
       if (result.drawIssued && stable.work.resource.primaryHandle)
-        importedRepresentationPublication.presentationDraw =
-            RendererPresentationDrawObservation{stable.presentation,
-                                                *stable.work.resource.primaryHandle,
-                                                authorization.rendererExecutionGeneration};
+        KODI::VIDEO::LIBPLACEBO::RecordExactLibplaceboPresentationDraw(
+            importedRepresentationPublication, authorization,
+            {stable.presentation, *stable.work.resource.primaryHandle,
+             authorization.rendererExecutionGeneration});
       return true;
     }
     KODI_VIDEO_DIAGNOSTIC_LOGF(
@@ -4384,9 +4384,9 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   if (presented.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&
       presented.drawIssued)
   {
-    importedRepresentationPublication.presentationDraw =
-        RendererPresentationDrawObservation{authorization.identity, handle,
-                                            authorization.rendererExecutionGeneration};
+    KODI::VIDEO::LIBPLACEBO::RecordExactLibplaceboPresentationDraw(
+        importedRepresentationPublication, authorization,
+        {authorization.identity, handle, authorization.rendererExecutionGeneration});
   }
   return importedRepresentationPublication;
 }
