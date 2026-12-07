@@ -17,6 +17,7 @@
 #include "application/ApplicationStackHelper.h"
 #include "cores/IPlayerCallback.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
+#include "cores/VideoPlayer/DVDMessageQueue.h"
 #include "cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
 #include "cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h"
 #include "cores/VideoPlayer/DVDInputStreams/DVDInputStream.h"
@@ -27,8 +28,11 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 
+#include <atomic>
+#include <chrono>
 #include <functional>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1156,4 +1160,90 @@ TEST_F(TestVideoPlayer, NotificationActivationPrecedesDelayedStartDelivery)
   ASSERT_EQ(2u, callback.observations.size());
   EXPECT_EQ(a, callback.observations[0].request);
   EXPECT_EQ(b, callback.observations[1].request);
+}
+
+
+TEST_F(TestVideoPlayer, PriorityQueueWaitPreservesDeadlineDuringOrdinaryTraffic)
+{
+  CDVDMessageQueue queue("priority deadline test");
+  queue.Init();
+  const auto message = std::make_shared<CDVDMsgPlayerSetSpeed>(
+      CDVDMsgPlayerSetSpeed::SpeedParams{DVD_PLAYSPEED_NORMAL, false});
+  CEvent producerReady(true);
+  std::atomic_bool producerFailed{false};
+  std::atomic_bool naturalEnd{false};
+  std::jthread producer([&](std::stop_token stop)
+  {
+    const auto end = std::chrono::steady_clock::now() + 900ms;
+    while (!stop.stop_requested() && std::chrono::steady_clock::now() < end)
+    {
+      if (queue.Put(message, 0) != MSGQ_OK)
+        producerFailed = true;
+      producerReady.Set();
+      std::this_thread::sleep_for(3ms);
+    }
+    if (!stop.stop_requested())
+      naturalEnd = true;
+  });
+  ASSERT_TRUE(producerReady.Wait(2s));
+  const auto start = std::chrono::steady_clock::now();
+  std::shared_ptr<CDVDMsg> received;
+  int priority = 1;
+  const auto result = queue.Get(received, 100ms, priority);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  const bool trafficEndedBeforeReturn = naturalEnd.load();
+  producer.request_stop();
+  producer.join();
+
+  EXPECT_FALSE(producerFailed.load());
+  EXPECT_EQ(MSGQ_TIMEOUT, result);
+  EXPECT_EQ(nullptr, received);
+  EXPECT_EQ(1, priority);
+  // A generous upper bound leaves scheduling headroom. The old implementation
+  // extends its wait until the 900 ms producer stops and then waits another 100 ms.
+  EXPECT_FALSE(trafficEndedBeforeReturn) << "ineligible traffic renewed the wait budget";
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 600)
+      << "priority-only wait exceeded its original deadline";
+  priority = 0;
+  EXPECT_EQ(MSGQ_OK, queue.Get(received, 0ms, priority));
+  EXPECT_EQ(message, received);
+}
+
+TEST_F(TestVideoPlayer, QueueDeadlinePreservesPriorityAndNonblockingReads)
+{
+  CDVDMessageQueue queue("priority control test");
+  queue.Init();
+  const auto ordinary = std::make_shared<CDVDMsgPlayerSetSpeed>(
+      CDVDMsgPlayerSetSpeed::SpeedParams{DVD_PLAYSPEED_NORMAL, false});
+  const auto control = std::make_shared<CDVDMsgPlayerSetSpeed>(
+      CDVDMsgPlayerSetSpeed::SpeedParams{DVD_PLAYSPEED_PAUSE, false});
+  ASSERT_EQ(MSGQ_OK, queue.Put(ordinary, 0));
+  std::shared_ptr<CDVDMsg> received;
+  int priority = 1;
+  EXPECT_EQ(MSGQ_TIMEOUT, queue.Get(received, 0ms, priority));
+  EXPECT_EQ(nullptr, received);
+  ASSERT_EQ(MSGQ_OK, queue.Put(control, 1));
+  EXPECT_EQ(MSGQ_OK, queue.Get(received, 0ms, priority));
+  EXPECT_EQ(control, received);
+  priority = 0;
+  EXPECT_EQ(MSGQ_OK, queue.Get(received, 0ms, priority));
+  EXPECT_EQ(ordinary, received);
+}
+
+TEST_F(TestVideoPlayer, QueueDeadlinePreservesAbortDuringPriorityWait)
+{
+  CDVDMessageQueue queue("priority abort test");
+  queue.Init();
+  const auto ordinary = std::make_shared<CDVDMsgPlayerSetSpeed>(
+      CDVDMsgPlayerSetSpeed::SpeedParams{DVD_PLAYSPEED_NORMAL, false});
+  ASSERT_EQ(MSGQ_OK, queue.Put(ordinary, 0));
+  std::jthread aborter([&]()
+  {
+    std::this_thread::sleep_for(10ms);
+    queue.Abort();
+  });
+  std::shared_ptr<CDVDMsg> received;
+  int priority = 1;
+  EXPECT_EQ(MSGQ_ABORT, queue.Get(received, 2s, priority));
+  EXPECT_EQ(nullptr, received);
 }
