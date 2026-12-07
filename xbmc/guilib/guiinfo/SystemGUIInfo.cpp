@@ -35,6 +35,8 @@
 #include "settings/SettingUtils.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "settings/lib/Setting.h"
+#include <typeinfo>
 #include "storage/MediaManager.h"
 #include "storage/discs/IDiscDriveHandler.h"
 #include "utils/AlarmClock.h"
@@ -824,9 +826,16 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
       return true;
     case SYSTEM_STEREOSCOPIC_MODE:
     {
-      int iStereoMode = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+      const auto setting = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSetting(
           CSettings::SETTING_VIDEOSCREEN_STEREOSCOPICMODE);
-      value = std::to_string(iStereoMode);
+      // Qualify the same object whose value is read, not a later lookup.
+      if (!setting || typeid(*setting) != typeid(CSettingInt) ||
+          setting->GetId() != CSettings::SETTING_VIDEOSCREEN_STEREOSCOPICMODE ||
+          setting->IsReference())
+        GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+      value = std::to_string(setting && setting->GetType() == SettingType::Integer
+                                 ? static_cast<const CSettingInt&>(*setting).GetValue()
+                                 : 0);
       return true;
     }
     case SYSTEM_GET_CORE_USAGE:
@@ -1297,7 +1306,18 @@ bool CSystemGUIInfo::GetBool(bool& value,
       value = CServiceBroker::GetCPUInfo()->SupportsCPUUsage();
       return true;
     case SYSTEM_GET_BOOL:
-      value = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(info.GetData3());
+      if (info.GetData3() == "gamesgeneral.enable")
+      {
+        const auto setting =
+            CServiceBroker::GetSettingsComponent()->GetSettings()->GetSetting(info.GetData3());
+        if (!setting || typeid(*setting) != typeid(CSettingBool) ||
+            setting->GetId() != info.GetData3() || setting->IsReference())
+          GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+        value = setting && setting->GetType() == SettingType::Boolean &&
+                static_cast<const CSettingBool&>(*setting).GetValue();
+      }
+      else
+        value = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(info.GetData3());
       return true;
     case SYSTEM_SETTING:
     {

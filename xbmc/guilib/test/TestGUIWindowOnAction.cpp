@@ -85,6 +85,9 @@
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "input/mouse/MouseStat.h"
 #include "settings/SettingsComponent.h"
+#include "settings/Settings.h"
+#include "settings/lib/SettingsManager.h"
+#include "settings/lib/SettingSection.h"
 #include "storage/DetectDVDType.h"
 #include "storage/MediaManager.h"
 #include "guilib/GUIWindowManager.h"
@@ -11166,6 +11169,97 @@ TEST(TestGUIProcessingObservation, NativeGpuTemperatureUsesResourcePublicationAu
     });
     EXPECT_FALSE(system.ObserveResourceInformation(query));
   }
+}
+
+TEST(TestGUIProcessingObservation, MeasuredSettingsUsePublishedValueChanges)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CScopedImageWakePort port;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& work = port.current->WorkAvailable();
+  auto& info = gui.GetInfoManager();
+  auto* manager = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager();
+  auto section = std::make_shared<CSettingSection>("published", manager);
+  auto category = std::make_shared<CSettingCategory>("test", manager);
+  auto group = std::make_shared<CSettingGroup>("test", manager);
+  auto games = std::make_shared<CSettingBool>("gamesgeneral.enable", 0, false, manager);
+  auto stereo = std::make_shared<CSettingInt>("videoscreen.stereoscopicmode", 0, 0, manager);
+  auto unrelated = std::make_shared<CSettingBool>("test.unrelated", 0, false, manager);
+  ASSERT_TRUE(manager->AddSetting(games, section, category, group));
+  ASSERT_TRUE(manager->AddSetting(stereo, section, category, group));
+  ASSERT_TRUE(manager->AddSetting(unrelated, section, category, group));
+  auto gamesCondition = info.Register("System.GetBool(gamesgeneral.enable)", WINDOW_ID);
+  auto stereoCondition = info.Register("Integer.IsGreater(System.StereoscopicMode,0)", WINDOW_ID);
+  auto otherCondition = info.Register("System.GetBool(test.unrelated)", WINDOW_ID);
+  ASSERT_TRUE(gamesCondition);
+  ASSERT_TRUE(stereoCondition);
+  ASSERT_TRUE(otherCondition);
+  const auto check = [&](const auto& condition, bool expected, bool complete = true)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(condition->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto changes = [&](const auto& mutate)
+  {
+    const auto generation = work.SnapshotGuiWork();
+    mutate();
+    EXPECT_GT(work.SnapshotGuiWork(), generation);
+  };
+  check(gamesCondition, false);
+  check(stereoCondition, false);
+  check(otherCondition, false, false);
+  changes([&] { games->SetDefault(true); });
+  check(gamesCondition, true);
+  changes([&] { stereo->SetDefault(2); });
+  check(stereoCondition, true);
+  auto generation = work.SnapshotGuiWork();
+  games->SetDefault(true);
+  stereo->SetDefault(2);
+  EXPECT_TRUE(games->SetValue(true));
+  EXPECT_TRUE(stereo->SetValue(2));
+  EXPECT_TRUE(unrelated->SetValue(true));
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+
+  // Deserialization changes the live value without OnSettingChanged.
+  TiXmlElement boolNode("setting");
+  auto* boolDefault = new TiXmlElement("default");
+  boolDefault->LinkEndChild(new TiXmlText("false"));
+  boolNode.LinkEndChild(boolDefault);
+  changes([&] { ASSERT_TRUE(games->Deserialize(&boolNode, true)); });
+  check(gamesCondition, false);
+  TiXmlElement intNode("setting");
+  auto* intDefault = new TiXmlElement("default");
+  intDefault->LinkEndChild(new TiXmlText("0"));
+  intNode.LinkEndChild(intDefault);
+  changes([&] { ASSERT_TRUE(stereo->Deserialize(&intNode, true)); });
+  check(stereoCondition, false);
+
+  // Reference-definition merging is another path that bypasses the callback.
+  auto boolDefinition = std::make_shared<CSettingBool>("test.bool", 0, false);
+  auto intDefinition = std::make_shared<CSettingInt>("test.int", 0, 0);
+  ASSERT_TRUE(boolDefinition->SetValue(true));
+  ASSERT_TRUE(intDefinition->SetValue(2));
+  changes([&] { games->MergeDetails(*boolDefinition); });
+  changes([&] { stereo->MergeDetails(*intDefinition); });
+  check(gamesCondition, true);
+  check(stereoCondition, true);
+  changes([&] { ASSERT_TRUE(games->SetValue(false)); });
+  changes([&] { ASSERT_TRUE(stereo->SetValue(0)); });
+  check(gamesCondition, false);
+  check(stereoCondition, false);
+  changes([&] { games->SetReferencedId("test.unrelated"); });
+  check(gamesCondition, true, false);
+  changes([&] { games->SetReferencedId(""); });
+  check(gamesCondition, false);
+  changes([&] { manager->Clear(); });
+  check(gamesCondition, false, false);
+  check(stereoCondition, false, false);
 }
 
 #if defined(HAS_OPTICAL_DRIVE) && !defined(TARGET_WINDOWS)

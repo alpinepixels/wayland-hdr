@@ -12453,7 +12453,8 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
   }
   if ((id == INTEGER_IS_EQUAL || id == INTEGER_GREATER_THAN ||
        id == INTEGER_GREATER_OR_EQUAL || id == INTEGER_LESS_THAN || id == INTEGER_LESS_OR_EQUAL) &&
-      info.GetData1() == SYSTEM_PROFILECOUNT && m_infoProviders.HasOnlyKnownProviders() &&
+      (info.GetData1() == SYSTEM_PROFILECOUNT || info.GetData1() == SYSTEM_STEREOSCOPIC_MODE) &&
+      m_infoProviders.HasOnlyKnownProviders() &&
       info.GetData2() >= MULTI_INFO_START && info.GetData2() <= MULTI_INFO_END)
     return GetMultiInfoValue(info.GetData2()) == INTEGER_VALUEOF;
 
@@ -12509,6 +12510,7 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
            info.GetInfo() == SYSTEM_HAS_RESOURCE_STATISTIC ||
            info.GetInfo() == SYSTEM_HAS_ALARM ||
            info.GetInfo() == SYSTEM_ADDON_IS_ENABLED ||
+           (info.GetInfo() == SYSTEM_GET_BOOL && info.GetData3() == "gamesgeneral.enable") ||
            info.GetInfo() == CONTROL_IS_VISIBLE || info.GetInfo() == CONTROL_IS_ENABLED ||
            info.GetInfo() == CONTROL_HAS_FOCUS || info.GetInfo() == CONTROL_GROUP_HAS_FOCUS ||
            IsSelectedMetadataRead(info) || CanObserveManagerBooleanDependency(info);

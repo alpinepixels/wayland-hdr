@@ -292,14 +292,19 @@ void CSettingsManager::Clear()
   std::unique_lock lifecycleLock(m_lifecycleCritical);
   Unload();
 
+  bool removedGuiSetting = false;
   {
     std::unique_lock lock(m_critical);
     std::unique_lock settingsLock(m_settingsCritical);
+    removedGuiSetting = FindSetting("gamesgeneral.enable") != m_settings.end() ||
+                        FindSetting("videoscreen.stereoscopicmode") != m_settings.end();
     m_settings.clear();
     m_sections.clear();
     m_initialized = false;
   }
 
+  if (removedGuiSetting)
+    CSetting::PublishGuiValueChange("gamesgeneral.enable");
   OnSettingsCleared();
 }
 
@@ -1335,6 +1340,7 @@ void CSettingsManager::AddSetting(const std::shared_ptr<CSetting>& setting)
   {
     addedSetting->second.setting = setting;
     setting->SetCallback(this);
+    CSetting::PublishGuiValueChange(setting->GetId());
   }
 }
 
@@ -1430,7 +1436,10 @@ void CSettingsManager::ResolveReferenceSettings(const std::shared_ptr<CSettingSe
             // update the setting
             const auto itReferenceSetting = FindSetting(setting->GetId());
             if (itReferenceSetting != m_settings.end())
+            {
               itReferenceSetting->second.setting = clonedReferencedSetting;
+              CSetting::PublishGuiValueChange(itReferenceSetting->first);
+            }
           }
         }
       }

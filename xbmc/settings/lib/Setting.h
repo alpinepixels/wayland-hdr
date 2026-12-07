@@ -85,7 +85,10 @@ public:
 
   bool IsReference() const { return !m_referencedId.empty(); }
   const std::string& GetReferencedId() const { return m_referencedId; }
-  void SetReferencedId(std::string_view referencedId) { m_referencedId = referencedId; }
+  void SetReferencedId(std::string_view referencedId);
+  // Only the audited GUI-visible setting IDs participate in this contract.
+  // This publication never takes the settings registry lock.
+  static void PublishGuiValueChange(std::string_view id);
   void MakeReference(const std::string& referencedId = "");
 
   bool GetVisible() const { return ISetting::IsVisible(); }

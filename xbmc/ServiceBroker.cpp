@@ -10,6 +10,7 @@
 
 #include "ServiceManager.h"
 #include "application/Application.h"
+#include "application/AppInboundProtocol.h"
 #include "cores/AudioEngine/Interfaces/AE.h"
 #include "GUIInfoManager.h"
 #include "guilib/GUIComponent.h"
@@ -161,12 +162,16 @@ PLAYLIST::CPlayListPlayer& CServiceBroker::GetPlaylistPlayer()
 
 void CServiceBroker::RegisterSettingsComponent(const std::shared_ptr<CSettingsComponent>& settings)
 {
+  if (g_serviceBroker.m_pSettingsComponent == settings)
+    return;
   g_serviceBroker.m_pSettingsComponent = settings;
+  if (auto port = GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CServiceBroker::UnregisterSettingsComponent()
 {
-  g_serviceBroker.m_pSettingsComponent.reset();
+  RegisterSettingsComponent(nullptr);
 }
 
 std::shared_ptr<CSettingsComponent> CServiceBroker::GetSettingsComponent()

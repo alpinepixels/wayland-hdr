@@ -209,7 +209,9 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
           // Selection/stream changes publish the AV mailbox before waking the owner.
           (provider == &m_videoGUIInfo && id == VIDEOPLAYER_AUDIO_LANG &&
            currentItemQuery && !info.GetData1() && HasOnlyKnownProviders()) ||
-          (provider == &m_systemGUIInfo && id == SYSTEM_PROFILECOUNT && HasOnlyKnownProviders()) ||
+          (provider == &m_systemGUIInfo &&
+           (id == SYSTEM_PROFILECOUNT || id == SYSTEM_STEREOSCOPIC_MODE) &&
+           HasOnlyKnownProviders()) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
           (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo)) ||
           (pvrClockLabel) ||
@@ -307,6 +309,7 @@ bool CGUIInfoProviders::GetInt(int& value,
       m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
   if (!HasOnlyKnownProviders() ||
       !(publishedCount || absentDirectoryFilter || id == SYSTEM_PROFILECOUNT ||
+        id == SYSTEM_STEREOSCOPIC_MODE ||
         IsPublishedPvrPlaybackCondition(info.GetInfo()) ||
         info.GetInfo() == PLAYER_IS_CHANNEL_PREVIEW_ACTIVE || absentPvrInteger))
     unknown();
@@ -370,6 +373,8 @@ bool CGUIInfoProviders::GetBool(bool& value,
           (provider == &m_systemGUIInfo &&
            (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE ||
             (id == SYSTEM_HAS_ALARM && HasOnlyKnownProviders()) ||
+            (id == SYSTEM_GET_BOOL && info.GetData3() == "gamesgeneral.enable" &&
+             HasOnlyKnownProviders()) ||
 #if !defined(TARGET_WINDOWS)
             (id == SYSTEM_MEDIA_DVD && HasOnlyKnownProviders()) ||
 #endif

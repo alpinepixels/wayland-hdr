@@ -9,6 +9,7 @@
 #include "Setting.h"
 
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "SettingDefinitions.h"
 #include "SettingsManager.h"
 #include "utils/StringUtils.h"
@@ -219,14 +220,32 @@ void CSetting::SetEnabled(bool enabled)
   OnSettingPropertyChanged(shared_from_this(), "enabled");
 }
 
+void CSetting::PublishGuiValueChange(std::string_view id)
+{
+  if (id != "gamesgeneral.enable" && id != "videoscreen.stereoscopicmode")
+    return;
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+}
+
+void CSetting::SetReferencedId(std::string_view referencedId)
+{
+  if (m_referencedId == referencedId)
+    return;
+  m_referencedId = referencedId;
+  PublishGuiValueChange(m_id);
+}
+
 void CSetting::MakeReference(const std::string& referencedId /* = "" */)
 {
+  const auto previousId = m_id;
   auto tmpReferencedId = referencedId;
   if (referencedId.empty())
     tmpReferencedId = m_id;
 
   m_id = StringUtils::Format("#{}[{}]", tmpReferencedId, StringUtils::CreateUUID());
   m_referencedId = tmpReferencedId;
+  PublishGuiValueChange(previousId);
 }
 
 bool CSetting::IsVisible() const
@@ -690,11 +709,14 @@ void CSettingBool::MergeDetails(const CSetting& other)
   if (other.GetType() != SettingType::Boolean)
     return;
 
+  const auto previousValue = m_value;
   const auto& boolSetting = static_cast<const CSettingBool&>(other);
   if (m_default == false && boolSetting.m_default == true)
     m_default = boolSetting.m_default;
   if (m_value == m_default && boolSetting.m_value != m_default)
     m_value = boolSetting.m_value;
+  if (previousValue != m_value)
+    PublishGuiValueChange(m_id);
 }
 
 bool CSettingBool::Deserialize(const TiXmlNode *node, bool update /* = false */)
@@ -707,7 +729,12 @@ bool CSettingBool::Deserialize(const TiXmlNode *node, bool update /* = false */)
   // get the default value
   bool value;
   if (XMLUtils::GetBoolean(node, SETTING_XML_ELM_DEFAULT, value))
+  {
+    const auto previousValue = m_value;
     m_value = m_default = value;
+    if (previousValue != m_value)
+      PublishGuiValueChange(m_id);
+  }
   else if (!update)
   {
     s_logger->error("error reading the default value of \"{}\"", m_id);
@@ -756,6 +783,8 @@ bool CSettingBool::SetValue(bool value)
   if (!OnSettingChanging(shared_from_base<CSettingBool>()))
   {
     m_value = oldValue;
+    // A reentrant callback may have observed the tentative value.
+    PublishGuiValueChange(m_id);
 
     // the setting couldn't be changed because one of the
     // callback handlers failed the OnSettingChanging()
@@ -767,6 +796,8 @@ bool CSettingBool::SetValue(bool value)
 
   m_changed = m_value != m_default;
   OnSettingChanged(shared_from_base<CSettingBool>());
+  if (oldValue != m_value)
+    PublishGuiValueChange(m_id);
   return true;
 }
 
@@ -774,9 +805,12 @@ void CSettingBool::SetDefault(bool value)
 {
   std::unique_lock lock(m_critical);
 
+  const auto previousValue = m_value;
   m_default = value;
   if (!m_changed)
     m_value = m_default;
+  if (previousValue != m_value)
+    PublishGuiValueChange(m_id);
 }
 
 void CSettingBool::copy(const CSettingBool &setting)
@@ -865,11 +899,14 @@ void CSettingInt::MergeDetails(const CSetting& other)
   if (other.GetType() != SettingType::Integer)
     return;
 
+  const auto previousValue = m_value;
   const auto& intSetting = static_cast<const CSettingInt&>(other);
   if (m_default == 0.0 && intSetting.m_default != 0.0)
     m_default = intSetting.m_default;
   if (m_value == m_default && intSetting.m_value != m_default)
     m_value = intSetting.m_value;
+  if (previousValue != m_value)
+    PublishGuiValueChange(m_id);
   if (m_min == 0.0 && intSetting.m_min != 0.0)
     m_min = intSetting.m_min;
   if (m_step == 1.0 && intSetting.m_step != 1.0)
@@ -901,7 +938,12 @@ bool CSettingInt::Deserialize(const TiXmlNode *node, bool update /* = false */)
   // get the default value
   int value;
   if (XMLUtils::GetInt(node, SETTING_XML_ELM_DEFAULT, value))
+  {
+    const auto previousValue = m_value;
     m_value = m_default = value;
+    if (previousValue != m_value)
+      PublishGuiValueChange(m_id);
+  }
   else if (!update)
   {
     s_logger->error("error reading the default value of \"{}\"", m_id);
@@ -1038,6 +1080,8 @@ bool CSettingInt::SetValue(int value)
   if (!OnSettingChanging(shared_from_base<CSettingInt>()))
   {
     m_value = oldValue;
+    // A reentrant callback may have observed the tentative value.
+    PublishGuiValueChange(m_id);
 
     // the setting couldn't be changed because one of the
     // callback handlers failed the OnSettingChanging()
@@ -1049,6 +1093,8 @@ bool CSettingInt::SetValue(int value)
 
   m_changed = m_value != m_default;
   OnSettingChanged(shared_from_base<CSettingInt>());
+  if (oldValue != m_value)
+    PublishGuiValueChange(m_id);
   return true;
 }
 
@@ -1056,9 +1102,12 @@ void CSettingInt::SetDefault(int value)
 {
   std::unique_lock lock(m_critical);
 
+  const auto previousValue = m_value;
   m_default = value;
   if (!m_changed)
     m_value = m_default;
+  if (previousValue != m_value)
+    PublishGuiValueChange(m_id);
 }
 
 SettingOptionsType CSettingInt::GetOptionsType() const
