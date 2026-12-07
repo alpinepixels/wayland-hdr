@@ -229,6 +229,27 @@ bool CGUIControlGroup::HasPublishedFocusTree(const CGUIControlLookup& root) cons
   });
 }
 
+bool CGUIControlGroup::HasPublishedFocusabilityTree(const CGUIControlLookup& root) const
+{
+  if (!HasPublishedFocusTree(root))
+    return false;
+  return std::all_of(m_children.begin(), m_children.end(), [&](const auto* child)
+  {
+    if (child->GetParentControl() != this)
+      return false;
+    const auto& type = typeid(*child);
+    if (type == typeid(CGUIControlGroup) || type == typeid(CGUIControlGroupList))
+      return static_cast<const CGUIControlGroup*>(child)->HasPublishedFocusabilityTree(root);
+    if (type == typeid(CGUIListContainer) || type == typeid(CGUIFixedListContainer) ||
+        type == typeid(CGUIPanelContainer) || type == typeid(CGUIWrappingListContainer))
+    {
+      const auto* container = static_cast<const CGUIBaseContainer*>(child);
+      return !container->HasEmptyItemMembership() || container->TryObserveUpdating().has_value();
+    }
+    return true;
+  });
+}
+
 bool CGUIControlGroup::OnMessage(CGUIMessage& message)
 {
   switch (message.GetMessage() )

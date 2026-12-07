@@ -267,10 +267,9 @@ void CGUIBaseContainer::ProcessItem(float posX,
 
   // Item-layout reads receive an explicit row, not the selected-container
   // route. Carry only the actual registered static provider's row witness.
-  const bool publishedStaticRow = [&]()
+  const bool publishedContainer = [&]()
   {
-    if (!KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() ||
-        !item || !OwnsPublishedStaticMetadata(*item))
+    if (!KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() || !item)
       return false;
     auto* gui = CServiceBroker::GetGUI();
     if (!gui)
@@ -278,8 +277,10 @@ void CGUIBaseContainer::ProcessItem(float posX,
     const auto* window = gui->GetWindowManager().GetWindow(GetParentID());
     return window && window->ContainsIndexedControl(*this);
   }();
+  const bool publishedStaticRow = publishedContainer && OwnsPublishedStaticMetadata(*item);
+  const bool publishedDirectoryRow = publishedContainer && OwnsPublishedDirectoryMetadata(*item);
   KODI::GUILIB::GUIProcessingObservationScope::PublishedStaticRowScope rowScope(
-      publishedStaticRow ? item.get() : nullptr);
+      publishedStaticRow ? item.get() : nullptr, publishedDirectoryRow ? item.get() : nullptr);
 
   // set the origin
   CServiceBroker::GetWinSystem()->GetGfxContext().SetOrigin(posX, posY);
@@ -1804,6 +1805,16 @@ std::optional<bool> CGUIBaseContainer::TryObserveUpdating() const
   if (typeid(*m_listProvider) == typeid(CDirectoryProvider))
     return static_cast<const CDirectoryProvider*>(m_listProvider.get())->TryObserveUpdating();
   return std::nullopt;
+}
+
+bool CGUIBaseContainer::HasPublishedItemCount() const
+{
+  // Membership is already published. NumItems additionally subtracts the
+  // first row when it is a parent folder. Only provider-owned native rows
+  // have the mutation publication for that independent predicate.
+  return m_items.empty() ||
+         (m_items.front() && (OwnsPublishedStaticMetadata(*m_items.front()) ||
+                              OwnsPublishedDirectoryMetadata(*m_items.front())));
 }
 
 bool CGUIBaseContainer::OwnsPublishedDirectoryMetadata(const CGUIListItem& item) const

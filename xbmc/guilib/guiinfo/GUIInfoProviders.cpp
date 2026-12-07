@@ -212,6 +212,9 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
            m_guiControlsGUIInfo.CanObserveIndexedControlState(contextWindow, info)) ||
           (provider == &m_skinGUIInfo && id == SKIN_STRING && HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && currentVideoMetadata) ||
+          (id == LISTITEM_DBTYPE && managerOwnsUnansweredQuery && item &&
+           item->HasPublishedDatabaseType() && HasOnlyKnownProviders() &&
+           (provider == &m_musicGUIInfo || provider == &m_videoGUIInfo)) ||
           // The ordinary audio language is the owner's AV information snapshot.
           // Selection/stream changes publish the AV mailbox before waking the owner.
           (provider == &m_videoGUIInfo && id == VIDEOPLAYER_AUDIO_LANG &&
@@ -267,6 +270,7 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       !(managerOwnsUnansweredQuery &&
         (id == LISTITEM_PROPERTY || id == LISTITEM_ART || id == LISTITEM_LABEL ||
          id == LISTITEM_SORT_LETTER ||
+         (id == LISTITEM_DBTYPE && item && item->HasPublishedDatabaseType()) ||
          (item && !item->HasMutableMediaTags() &&
           (id == LISTITEM_PREMIERED || id == LISTITEM_YEAR || id == LISTITEM_DURATION ||
            id == LISTITEM_VIDEO_CODEC || id == LISTITEM_AUDIO_CODEC ||

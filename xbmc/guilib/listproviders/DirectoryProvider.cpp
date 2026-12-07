@@ -789,15 +789,19 @@ bool CDirectoryProvider::StageCompletedResultLocked(
 
   CompletedResult completed;
   completed.target = target;
-  if (shared)
+  completed.items.reserve(items.size());
+  for (const auto& item : items)
   {
-    // Each provider needs independent row visibility and layouts.
-    completed.items.reserve(items.size());
-    for (const auto& item : items)
+    // Each shared provider needs independent row visibility and layouts.
+    // A job may also have obtained mutable media tag pointers during loading.
+    // In that case adopt a fresh deep copy instead of recertifying an escaped
+    // tag on the original instance. Shared PVR tags remain conservative.
+    if (shared || (!item->HasPublishedDatabaseType() && !item->HasPVRRecordingInfoTag() &&
+                   (item->HasMusicInfoTag() || item->HasVideoInfoTag())))
       completed.items.emplace_back(std::make_shared<CGUIStaticItem>(*item));
+    else
+      completed.items.emplace_back(item);
   }
-  else
-    completed.items = items;
   m_completedResult = std::move(completed);
   return true;
 }

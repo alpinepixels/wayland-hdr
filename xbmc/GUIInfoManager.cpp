@@ -12274,6 +12274,7 @@ bool IsSelectedMetadataRead(const CGUIInfo& info)
     case LISTITEM_AUDIO_LANGUAGE:
     case LISTITEM_SUBTITLE_LANGUAGE:
     case LISTITEM_STUDIO:
+    case LISTITEM_DBTYPE:
     case LISTITEM_IS_STEREOSCOPIC:
       return true;
     default:
@@ -12344,7 +12345,7 @@ bool CanObserveSelectedMetadata(int contextWindow,
     return false;
   const auto* container = static_cast<const CGUIBaseContainer*>(control);
   if (!selected)
-    return container->HasPublishedItemCount();
+    return container->HasEmptyItemMembership();
   // Only the ordinary property and artwork maps have the audited setter
   // publication contract. Music role properties can be supplied by mutable
   // tags instead; all tag/stream reads retain their existing fallback.
@@ -12359,6 +12360,10 @@ bool CanObserveSelectedMetadata(int contextWindow,
                            container->OwnsPublishedStaticMetadata(*selected);
   if (mapRead)
     return container->OwnsPublishedDirectoryMetadata(*selected) || ownedStatic;
+  if (info.GetInfo() == LISTITEM_DBTYPE)
+    return selected->IsFileItem() &&
+           (ownedStatic || container->OwnsPublishedDirectoryMetadata(*selected)) &&
+           static_cast<const CFileItem*>(selected)->HasPublishedDatabaseType();
   // Sort-label changes use the same effective metadata publication as direct
   // row reads; they do not depend on the contents of media tags.
   if (info.GetInfo() == LISTITEM_SORT_LETTER)
@@ -12623,7 +12628,17 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
   int condition = std::abs(info.GetInfo());
 
   if (item && CanObserveSelectedMetadataOperation(info))
-    GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  {
+    // Direct row comparisons use the supplied layout item, not a fresh
+    // selected-container lookup. Require the actual scoped ownership witness.
+    const bool ownedDatabaseType =
+        GetMultiInfo(info.GetData1()).GetInfo() == LISTITEM_DBTYPE && item->IsFileItem() &&
+        (GUIProcessingObservationScope::ObservesPublishedStaticRow(item) ||
+         GUIProcessingObservationScope::ObservesPublishedDirectoryRow(item)) &&
+        static_cast<const CFileItem*>(item)->HasPublishedDatabaseType();
+    if (!ownedDatabaseType)
+      GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+  }
 
   if (condition >= LISTITEM_START && condition <= LISTITEM_END)
   {
@@ -13120,11 +13135,14 @@ std::string CGUIInfoManager::GetMultiInfoItemLabel(const CFileItem* item,
   const auto id = info.GetInfo();
   const bool ownedRow = GUIProcessingObservationScope::ObservesPublishedStaticRow(item) &&
                         m_infoProviders.HasOnlyKnownProviders();
-  const bool ownedLabel = ownedRow &&
+  const bool ownedDatabaseType = id == LISTITEM_DBTYPE && item->HasPublishedDatabaseType() &&
+      m_infoProviders.HasOnlyKnownProviders() &&
+      (ownedRow || GUIProcessingObservationScope::ObservesPublishedDirectoryRow(item));
+  const bool ownedLabel = ownedDatabaseType || (ownedRow &&
       (id == LISTITEM_LABEL || id == LISTITEM_SORT_LETTER || id == LISTITEM_ART ||
        (!item->HasMutableMediaTags() &&
         (id == LISTITEM_VIDEO_RESOLUTION || id == LISTITEM_VIDEO_ASPECT ||
-         id == LISTITEM_AUDIO_CHANNELS)));
+         id == LISTITEM_AUDIO_CHANNELS))));
   if (!m_infoProviders.GetLabel(value, item, contextWindow, info, fallback, false, ownedLabel))
   {
     switch (info.GetInfo())

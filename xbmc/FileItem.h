@@ -258,6 +258,10 @@ public:
 
   // Presence of mutable media/PVR tags, not a guarantee about their contents.
   bool HasMutableMediaTags() const;
+  // A fresh deep copy owns its media tags. Once a mutable pointer escapes,
+  // later writes can bypass this item's publication; never recertify that
+  // instance. The caller must also establish the row's provider ownership.
+  bool HasPublishedDatabaseType() const;
 
   CVideoInfoTag* GetVideoInfoTag();
 
@@ -611,6 +615,7 @@ private:
   std::string m_mimetype;
   std::string m_extrainfo;
   bool m_doContentLookup{true};
+  bool m_mediaTagEscaped{false};
   MUSIC_INFO::CMusicInfoTag* m_musicInfoTag{nullptr};
   CVideoInfoTag* m_videoInfoTag{nullptr};
   std::shared_ptr<PVR::CPVREpgInfoTag> m_epgInfoTag;

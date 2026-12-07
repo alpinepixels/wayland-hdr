@@ -93,22 +93,36 @@ public:
   class PublishedStaticRowScope
   {
   public:
-    explicit PublishedStaticRowScope(const CGUIListItem* row) : m_previous(m_row)
+    explicit PublishedStaticRowScope(const CGUIListItem* row,
+                                     const CGUIListItem* directoryRow = nullptr)
+      : m_previous(m_row), m_previousDirectory(m_directoryRow)
     {
       m_row = row;
+      m_directoryRow = directoryRow;
     }
-    ~PublishedStaticRowScope() { m_row = m_previous; }
+    ~PublishedStaticRowScope()
+    {
+      m_row = m_previous;
+      m_directoryRow = m_previousDirectory;
+    }
     PublishedStaticRowScope(const PublishedStaticRowScope&) = delete;
     PublishedStaticRowScope& operator=(const PublishedStaticRowScope&) = delete;
   private:
     const CGUIListItem* const m_previous;
+    const CGUIListItem* const m_previousDirectory;
     inline static thread_local const CGUIListItem* m_row{nullptr};
+    inline static thread_local const CGUIListItem* m_directoryRow{nullptr};
     friend class GUIProcessingObservationScope;
   };
 
   static bool ObservesPublishedStaticRow(const CGUIListItem* row) noexcept
   {
     return IsInformationCandidate() && row && PublishedStaticRowScope::m_row == row;
+  }
+
+  static bool ObservesPublishedDirectoryRow(const CGUIListItem* row) noexcept
+  {
+    return IsInformationCandidate() && row && PublishedStaticRowScope::m_directoryRow == row;
   }
 
   class InformationReadScope

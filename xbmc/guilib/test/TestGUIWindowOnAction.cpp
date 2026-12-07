@@ -42,6 +42,7 @@
 #include "guilib/listproviders/StaticProvider.h"
 #include "guilib/GUIStaticItem.h"
 #include "guilib/GUIControlGroup.h"
+#include "guilib/GUIControlGroupList.h"
 #include "guilib/GUILabelControl.h"
 #include "guilib/GUIDialog.h"
 #include "guilib/GUIFont.h"
@@ -14663,6 +14664,88 @@ TEST(TestGUIProcessingObservation, SelectedMetadataMapsUseNativeStaticAndPanelOw
     ASSERT_TRUE(window->RemoveControl(control));
     delete control;
   }
+}
+
+TEST(TestGUIProcessingObservation, NativeGroupListCountRequiresPublishedFocusability)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* group = new CGUIControlGroupList(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, 0, 0,
+                                         VERTICAL, false, 0, CScroller(0));
+  window->AddControl(group);
+  auto* nested = new CGUIControlGroup(WINDOW_ID, DEFAULT_CONTROL_ID, 0, 0, 100, 100);
+  auto* list = new CGUIListContainer(WINDOW_ID, DEFAULT_CONTROL_ID + 50, 0, 0, 100, 100,
+                                     VERTICAL, CScroller(0), 0);
+  nested->AddControl(list);
+  group->AddControl(nested);
+  group->SetVisible(true, true);
+  nested->SetVisible(true, true);
+  list->SetVisible(true, true);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  list->LoadLayout(layout.RootElement());
+  list->AllocResources();
+  const auto expr = info.Register("Integer.IsGreater(Container(" + std::to_string(CHILD_ID) +
+                                  ").NumItems,0)", WINDOW_ID);
+  ASSERT_TRUE(expr);
+  const auto check = [&](bool expected, bool complete)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expr->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  check(false, true);
+  CXBMCTinyXML content;
+  ASSERT_TRUE(content.Parse(std::string{R"(<content><item><label>One</label></item></content>)"}));
+  auto generation = work.SnapshotGuiWork();
+  list->SetListProvider(std::make_unique<CStaticListProvider>(content.RootElement(), WINDOW_ID));
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true, true);
+  generation = work.SnapshotGuiWork();
+  list->SetEnabled(false);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false, true);
+  list->SetEnabled(true);
+  check(true, true);
+  generation = work.SnapshotGuiWork();
+  nested->SetVisible(false, true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false, true);
+  nested->SetVisible(true, true);
+  check(true, true);
+  class OpaqueList : public CGUIListContainer
+  {
+  public:
+    OpaqueList() : CGUIListContainer(WINDOW_ID, DEFAULT_CONTROL_ID + 51, 0, 0, 100, 100,
+                                    VERTICAL, CScroller(0), 0) {}
+  };
+  auto* opaque = new OpaqueList;
+  group->AddControl(opaque);
+  check(true, false);
+  ASSERT_TRUE(group->RemoveControl(opaque));
+  delete opaque;
+  check(true, true);
+  ASSERT_TRUE(window->RemoveControl(group));
+  delete group;
 }
 
 TEST(TestGUIProcessingObservation, NativeSelectedRowDisplayLabelsUsePublishedOwnership)

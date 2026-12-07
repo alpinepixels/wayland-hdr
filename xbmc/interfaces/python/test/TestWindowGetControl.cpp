@@ -35,6 +35,7 @@
 #include "interfaces/legacy/Window.h"
 #include "interfaces/legacy/WindowException.h"
 #include "messaging/ApplicationMessenger.h"
+#include "music/tags/MusicInfoTag.h"
 #include "rendering/RenderSystem.h"
 #include "utils/Variant.h"
 #include "windowing/GraphicContext.h"
@@ -2033,6 +2034,92 @@ TEST_F(TestWindowGetControl, DirectoryCompletedRowsRequireOwnerAdoption)
   provider.Fetch(rows);
   EXPECT_TRUE(rows.empty());
   EXPECT_FALSE(provider.IsUpdating());
+}
+
+TEST_F(TestWindowGetControl, PopulatedDirectoryCountAndDatabaseTypeRequirePublishedRows)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  ScopedPropertyWakePort port;
+  auto& gui = *CServiceBroker::GetGUI();
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  constexpr int id = WINDOW_ID + 65;
+  auto* window = new CGUIWindow(id, "");
+  auto* control = new CGUIListContainer(id, 55, 0, 0, 100, 100, VERTICAL, CScroller{}, 0);
+  window->AddControl(control);
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    int id;
+    ~Cleanup() { manager.Remove(id); }
+  } cleanup{manager, id};
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  control->LoadLayout(layout.RootElement());
+  control->AllocResources();
+  TiXmlElement content("content");
+  auto provider = std::make_unique<CDirectoryProvider>(&content, id);
+  auto* directory = provider.get();
+  CContainerUpdatingTestAccess::Install(*control, std::move(provider));
+  auto original = std::make_shared<CGUIStaticItem>(CFileItem("album"));
+  auto* sourceTag = original->GetMusicInfoTag();
+  sourceTag->SetType("album");
+  ASSERT_FALSE(original->HasPublishedDatabaseType());
+  CContainerUpdatingTestAccess::StageResult(*directory, {original}, "", false);
+  control->UpdateListProvider();
+  auto row = std::dynamic_pointer_cast<CFileItem>(control->GetListItem(0));
+  ASSERT_TRUE(row);
+  ASSERT_NE(row.get(), original.get());
+  ASSERT_TRUE(directory->OwnsPublishedRowMetadata(*row));
+  ASSERT_TRUE(row->HasPublishedDatabaseType());
+  const auto count = info.Register("Integer.IsGreater(Container(55).NumItems,0)", id);
+  const auto selected = info.Register("String.IsEqual(Container(55).ListItem.DBType,album)", id);
+  const auto direct = info.Register("String.IsEqual(ListItem.DBType,album)", id);
+  ASSERT_TRUE(count && selected && direct);
+  const auto check = [&](const INFO::InfoPtr& expression, const CFileItem* supplied,
+                         bool expected, bool complete, bool scoped = false)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    GUIProcessingObservationScope::PublishedStaticRowScope witness(nullptr, scoped ? supplied : nullptr);
+    EXPECT_EQ(expression->Get(id, supplied), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto generation = [&]()
+  { return port.current->WorkAvailable().ObserveExactReason(ApplicationWakeReason::GUI_STATE).generation; };
+  check(count, nullptr, true, true);
+  check(selected, nullptr, true, true);
+  check(direct, row.get(), true, true, true);
+  check(direct, row.get(), true, false);
+  sourceTag->SetType("song");
+  check(selected, nullptr, true, true);
+
+  auto before = generation();
+  row->SetLabel("..");
+  EXPECT_GT(generation(), before);
+  check(count, nullptr, false, true);
+  CFileItem replacement("replacement");
+  replacement.GetMusicInfoTag()->SetType("song");
+  before = generation();
+  *row = replacement;
+  EXPECT_GT(generation(), before);
+  check(count, nullptr, true, true);
+  check(selected, nullptr, false, true);
+  check(direct, row.get(), false, true, true);
+  before = generation();
+  auto* escaped = row->GetMusicInfoTag();
+  EXPECT_GT(generation(), before);
+  ASSERT_FALSE(row->HasPublishedDatabaseType());
+  escaped->SetType("album");
+  check(selected, nullptr, true, false);
+  check(direct, row.get(), true, false, true);
+  *row = replacement;
+  EXPECT_FALSE(row->HasPublishedDatabaseType());
+  check(selected, nullptr, false, false);
+  directory->Reset();
+  EXPECT_FALSE(directory->OwnsPublishedRowMetadata(*row));
 }
 
 TEST_F(TestWindowGetControl, AdoptedDirectoryMetadataMapsPublishAndQualify)

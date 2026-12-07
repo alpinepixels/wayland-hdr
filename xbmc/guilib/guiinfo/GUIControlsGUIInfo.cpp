@@ -231,6 +231,9 @@ bool CGUIControlsGUIInfo::CanObserveIndexedContainerGeometry(int contextWindow,
   // replacement. Foreign containers, group lists and text boxes have other
   // geometry producers. Do not certify those routes here.
   const auto& type = typeid(*control);
+  if (type == typeid(CGUIControlGroupList))
+    return label && id == CONTAINER_NUM_ITEMS && GUIINFO::GetWindow(contextWindow) == window &&
+           static_cast<const CGUIControlGroupList*>(control)->HasPublishedFocusabilityTree(*window);
   const bool panel = type == typeid(CGUIPanelContainer);
   if (!panel && type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer))
     return false;
@@ -242,9 +245,8 @@ bool CGUIControlsGUIInfo::CanObserveIndexedContainerGeometry(int contextWindow,
     case CONTAINER_NUM_ALL_ITEMS:
       return label;
     case CONTAINER_NUM_ITEMS:
-      // An empty list has no independently mutable parent-folder predicate.
-      // Nonempty rows remain conservative until that predicate has authority.
-      return label && static_cast<const CGUIBaseContainer*>(control)->HasPublishedItemCount();
+      return label && GUIINFO::GetWindow(contextWindow) == window &&
+             static_cast<const CGUIBaseContainer*>(control)->HasPublishedItemCount();
     case CONTAINER_HAS_NEXT:
     case CONTAINER_HAS_PREVIOUS:
       return !label;

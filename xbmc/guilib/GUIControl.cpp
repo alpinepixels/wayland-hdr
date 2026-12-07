@@ -439,7 +439,13 @@ void CGUIControl::NotifyControlInformationChanged() const
   // Materialised list layouts and detached clones can have parent pointers,
   // but are not independent window-indexed information producers.
   if (!GetID())
+  {
+    // Anonymous groups contribute to recursive focusability. Their own
+    // visibility/enabled state is published through structural membership.
+    if (const auto* group = dynamic_cast<const CGUIControlGroup*>(this))
+      group->NotifyGroupInformationChanged();
     return;
+  }
 
   auto port = CServiceBroker::GetAppPort();
   if (!port)
@@ -810,7 +816,10 @@ void CGUIControl::UpdateVisibility(const CGUIListItem *item)
     NotifyControlInformationChanged();
   }
 
+  const bool allowedHiddenFocus = !!m_allowHiddenFocus;
   m_allowHiddenFocus.Update(INFO::DEFAULT_CONTEXT, item);
+  if (allowedHiddenFocus != !!m_allowHiddenFocus)
+    NotifyControlInformationChanged();
   if (UpdateColors(item))
     MarkDirtyRegion();
   // and finally, update our control information (if not pushed)
@@ -845,7 +854,10 @@ void CGUIControl::SetInitialVisibility()
   // and check for conditional enabling
   if (m_enableCondition)
     m_enabledFromSkinCondition = m_enableCondition->Get(INFO::DEFAULT_CONTEXT);
+  const bool allowedHiddenFocus = !!m_allowHiddenFocus;
   m_allowHiddenFocus.Update(INFO::DEFAULT_CONTEXT);
+  if (allowedHiddenFocus != !!m_allowHiddenFocus)
+    NotifyControlInformationChanged();
   UpdateColors(nullptr);
 
   MarkDirtyRegion();
@@ -862,8 +874,9 @@ void CGUIControl::SetVisibleCondition(const std::string &expression, const std::
     m_visible = HIDDEN;
   else  // register with the infomanager for updates
     m_visibleCondition = CServiceBroker::GetGUI()->GetInfoManager().Register(expression, GetParentID());
+  const bool allowedHiddenFocus = !!m_allowHiddenFocus;
   m_allowHiddenFocus.Parse(allowHiddenFocus, GetParentID());
-  if (CGUIControl::IsVisible() != wasVisible)
+  if (CGUIControl::IsVisible() != wasVisible || allowedHiddenFocus != !!m_allowHiddenFocus)
     NotifyControlInformationChanged();
 }
 
