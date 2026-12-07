@@ -167,6 +167,11 @@ public:
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }
   [[nodiscard]] bool UsesCompositorManagedHdrOutput() const noexcept override { return true; }
+  // A retained composition does not swap every refresh. Subtracting the age of the
+  // last swap from media time would pin picture selection until another swap occurs.
+  // Use the existing display-latency estimate without a pass-age adjustment. Do not
+  // claim a refresh anchor: this backend has not qualified an independent vblank grid.
+  float GetFrameLatencyAdjustment() override { return 0.0f; }
   bool InitWindowSystem() override;
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(

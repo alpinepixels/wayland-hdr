@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <functional>
+#include <thread>
 #include <vector>
 
 namespace KODI::WINDOWING::WAYLAND
@@ -500,6 +502,38 @@ PresentationTargetIdentity FocusTestPqIdentity()
       KODI::WINDOWING::PresentationSurfaceIdentity{1},
       KODI::WINDOWING::PresentationDrawableGeneration{2}, projection,
       *BuildPresentationTargetFormatAlphaRequirements(projection));
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, SelectionTimingAdvancesWithoutSwap)
+{
+  CGeometryPublicationWindowSystem system;
+  CWinSystemBase& windowSystem = system;
+  // Sample the actual virtual timing API used by RenderManager. No EGL context,
+  // presentation, or Wayland message pump is needed to choose a successor picture.
+  const auto start = std::chrono::steady_clock::now();
+  const auto before = windowSystem.GetFrameSelectionTiming();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const auto after = windowSystem.GetFrameSelectionTiming();
+  const double elapsedMs =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+          .count();
+
+  // Model the RenderManager expression with unchanged display latency and an
+  // advancing media clock. A 24 fps successor must become due even without a swap.
+  constexpr double mediaMs = 6600.0;
+  constexpr double displayLatencyMs = 10.0;
+  const double selectedBefore = mediaMs + displayLatencyMs -
+                                static_cast<double>(before.adjustmentMs);
+  const double selectedAfter = mediaMs + elapsedMs + displayLatencyMs -
+                               static_cast<double>(after.adjustmentMs);
+  EXPECT_FLOAT_EQ(before.adjustmentMs, 0.0f);
+  EXPECT_FLOAT_EQ(after.adjustmentMs, 0.0f);
+  EXPECT_FALSE(before.anchored);
+  EXPECT_FALSE(after.anchored);
+  EXPECT_EQ(before.refreshNs, 0);
+  EXPECT_EQ(after.refreshNs, 0);
+  EXPECT_NEAR(selectedAfter - selectedBefore, elapsedMs, 0.001);
+  EXPECT_GT(selectedAfter - selectedBefore, 1000.0 / 24.0);
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle, FocusConfigurePreservesDrawableLifetime)
