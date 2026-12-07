@@ -165,7 +165,7 @@ bool CGUIControlsGUIInfo::CanObserveIndexedControlState(int contextWindow,
 
   if (info.GetInfo() == CONTROL_GET_LABEL)
     return !info.GetData2() && typeid(*control) == typeid(CGUILabelControl) &&
-           static_cast<const CGUILabelControl*>(control)->HasPublishedConstantDescription();
+           static_cast<const CGUILabelControl*>(control)->HasPublishedDescriptionDependencies();
 
   // These concrete controls use the base visibility/enabled state and the
   // indexed semantic publication contract. Page controls and foreign derived
@@ -386,6 +386,20 @@ bool CGUIControlsGUIInfo::CanObserveAbsentMediaWindow(int contextWindow) const
   };
   return nativeOrAbsent(contextWindow) && nativeOrAbsent(manager.GetActiveWindow()) &&
          GUIINFO::GetMediaWindow(contextWindow) == nullptr;
+}
+
+bool CGUIControlsGUIInfo::CanObserveAbsentContainerLabel(int contextWindow,
+                                                         const CGUIInfo& info) const
+{
+  if (!GUIProcessingObservationScope::IsInformationCandidate() || info.GetData1() ||
+      info.GetData2() || !info.GetData3().empty() ||
+      (info.GetInfo() != CONTAINER_NUM_ITEMS && info.GetInfo() != CONTAINER_CURRENT_ITEM &&
+       info.GetInfo() != CONTAINER_SORT_METHOD))
+    return false;
+
+  // Implicit labels use the media-window fallback chain. Only a published
+  // absence of that exact route makes their empty result complete.
+  return CanObserveAbsentMediaWindow(contextWindow);
 }
 
 bool CGUIControlsGUIInfo::CanObserveAbsentContainerContent(int contextWindow) const
@@ -639,6 +653,19 @@ bool CGUIControlsGUIInfo::GetLabel(std::string& value,
           int data2 = info.GetData2();
           if (data2)
             value = control->GetDescriptionByIndex(data2);
+          else if (CanObserveIndexedControlState(contextWindow, info))
+          {
+            // A dynamic label owns no separate notification contract. Observe
+            // every nested info read, including its fallback, and replay the
+            // exact dependency witness into the containing expression.
+            GUIInformationDependency dependency;
+            {
+              GUIProcessingObservationScope::InformationReadScope read(true);
+              value = control->GetDescription();
+              dependency = read.GetDependency();
+            }
+            GUIProcessingObservationScope::ReplayInformationDependency(dependency);
+          }
           else
             value = control->GetDescription();
           return true;

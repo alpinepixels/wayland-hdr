@@ -73,6 +73,7 @@ public:
 
   bool IsConstant() const;
   bool IsEmpty() const;
+  bool HasInformationFallback() const { return !m_infoFallback.empty(); }
 
   const std::string& GetFallback() const { return m_fallback; }
 

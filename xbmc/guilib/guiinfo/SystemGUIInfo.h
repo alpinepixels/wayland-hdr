@@ -22,6 +22,8 @@ namespace KODI::UTILS
 struct ResourceTelemetrySnapshot;
 }
 
+class CAlarmClock;
+
 namespace KODI::GUILIB::GUIINFO
 {
 
@@ -56,6 +58,8 @@ public:
   bool ObserveResourceInformation(const CGUIInfo& info) const;
   bool ObserveDisplayInformation(const CGUIInfo& info) const;
   bool ObserveClockInformation(const CGUIInfo& info) const;
+  bool ObserveAlarmPosition(const CGUIInfo& info) const;
+  bool ObserveAlarmPosition(const CGUIInfo& info, const CAlarmClock& alarm) const;
 
   float GetFPS() const { return m_fps; }
   void UpdateFPS();

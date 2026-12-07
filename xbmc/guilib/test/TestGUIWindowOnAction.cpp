@@ -47,6 +47,8 @@
 #include "guilib/GUIFont.h"
 #include "guilib/GUIMultiImage.h"
 #include "guilib/GUIProcessingObservation.h"
+#include "guilib/GUIRadioButtonControl.h"
+#include "guilib/GUITexture.h"
 #include "guilib/guiinfo/GUIInfoProvider.h"
 #include "guilib/guiinfo/GUIInfo.h"
 #include "guilib/guiinfo/GUIInfoLabels.h"
@@ -8353,6 +8355,29 @@ public:
   void LoadToGPU() override {}
   void BindToUnit(unsigned int unit) override {}
 };
+
+class CImageWakeTestGUITexture final : public CGUITexture
+{
+public:
+  CImageWakeTestGUITexture(float x,
+                           float y,
+                           float width,
+                           float height,
+                           const CTextureInfo& texture)
+    : CGUITexture(x, y, width, height, texture)
+  {
+  }
+
+  CGUITexture* Clone() const override
+  {
+    return new CImageWakeTestGUITexture(*this);
+  }
+
+protected:
+  void Begin(KODI::UTILS::COLOR::Color) override {}
+  void Draw(float*, float*, float*, const CRect&, const CRect&, int) override {}
+  void End() override {}
+};
 } // namespace
 
 TEST(TestGUIWindowTransition, RetainedOwnerServicesOnlyActionableFrameMoves)
@@ -9855,6 +9880,35 @@ TEST(TestGUIProcessingObservation, AlarmPresencePublishesMembershipAndQualifiesK
   EXPECT_EQ(work.SnapshotGuiWork(), generation);
 
   CGUIInfoManager info;
+  auto& alarmPositionObserver = info.GetInfoProviders().GetSystemInfoProvider();
+  const CGUIInfo alarmPosition(SYSTEM_ALARM_POS);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(alarmPositionObserver.ObserveAlarmPosition(alarmPosition, alarm));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  ASSERT_FALSE(g_alarmClock.HasAlarm("shutdowntimer"));
+  {
+    std::string value;
+    CFileItem providerItem("alarm-position-provider-route");
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    ASSERT_TRUE(info.GetInfoProviders().GetLabel(value, &providerItem, WINDOW_ID, alarmPosition,
+                                                nullptr));
+    EXPECT_TRUE(value.empty());
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  alarm.Start("shutdowntimer", 3600.f, "", true);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_FALSE(alarmPositionObserver.ObserveAlarmPosition(alarmPosition, alarm));
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  }
+  alarm.Stop("shutdowntimer", true);
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_TRUE(alarmPositionObserver.ObserveAlarmPosition(alarmPosition, alarm));
+  }
+
   auto expression = info.Register("!System.HasAlarm(qualification-presence-test)", WINDOW_ID);
   ASSERT_TRUE(expression);
   const auto check = [&](bool complete)
@@ -14585,4 +14639,143 @@ TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedX
   delete list;
   info.ResetCache();
   check(false, false);
+}
+
+TEST(TestGUIProcessingObservation, DynamicControlLabelReplaysExactNestedDependencies)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  CGUITexture::Register(
+      [](float x, float y, float width, float height, const CTextureInfo& texture)
+      { return new CImageWakeTestGUITexture(x, y, width, height, texture); },
+      {});
+  struct ResetTextureFactory
+  {
+    ~ResetTextureFactory() { CGUITexture::Register({}, {}); }
+  } resetTextureFactory;
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto* group = new CGUIControlGroup(WINDOW_ID, 2000, 0, 0, 100, 100);
+  auto* radio = new CGUIRadioButtonControl(
+      WINDOW_ID, 799, 0, 0, 10, 10, CTextureInfo{}, CTextureInfo{}, CLabelInfo{},
+      CTextureInfo{}, CTextureInfo{}, CTextureInfo{}, CTextureInfo{}, CTextureInfo{},
+      CTextureInfo{});
+  radio->SetVisible(true);
+  group->AddControl(radio);
+  window->AddControl(group);
+  auto* label = new CGUILabelControl(WINDOW_ID, 18900, 0, 0, 100, 20, CLabelInfo{}, false, false);
+  window->AddControl(label);
+
+  auto visible = info.Register("Control.IsVisible(799)", WINDOW_ID);
+  auto groupFocus = info.Register("ControlGroup(2000).HasFocus", WINDOW_ID);
+  auto labelEmpty = info.Register("String.IsEmpty(Control.GetLabel(18900))", WINDOW_ID);
+  ASSERT_TRUE(visible && groupFocus && labelEmpty);
+  std::string currentCheck;
+  const auto check = [&](const INFO::InfoPtr& expression, bool expected, bool complete)
+  {
+    SCOPED_TRACE(currentCheck);
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    // The second read uses the condition cache and must replay its witness.
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  currentCheck = "visible";
+  check(visible, true, true);
+  currentCheck = "group unfocused";
+  check(groupFocus, false, true);
+  auto generation = work.SnapshotGuiWork();
+  radio->SetFocus(true);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  currentCheck = "group focused";
+  check(groupFocus, true, true);
+
+  // A dynamic fallback is rejected because the GUIInfoLabel cache may not
+  // evaluate that fallback on the same traversal where its primary changes.
+  label->SetInfo(CGUIInfoLabel("$INFO[Container.SortMethod]",
+                               "$INFO[Container.CurrentItem]"));
+  currentCheck = "dynamic fallback";
+  check(labelEmpty, true, false);
+  for (const auto* dependency : {"Container.SortMethod", "Container.CurrentItem",
+                                 "Container.NumItems"})
+  {
+    label->SetInfo(CGUIInfoLabel("$INFO[" + std::string{dependency} + "]"));
+    currentCheck = dependency;
+    check(labelEmpty, true, true);
+  }
+
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string& value,
+                  const CFileItem*,
+                  int,
+                  const CGUIInfo& query,
+                  std::string*) const override
+    {
+      if (query.GetInfo() != CONTAINER_SORT_METHOD)
+        return false;
+      value = "foreign sort";
+      return true;
+    }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  info.RegisterInfoProvider(&foreign);
+  label->SetInfo(CGUIInfoLabel("$INFO[Container.SortMethod]"));
+  currentCheck = "foreign provider";
+  check(labelEmpty, false, false);
+  info.UnregisterInfoProvider(&foreign);
+
+  // A known empty explicit list is qualified through its published count.
+  constexpr int containerId = 6401;
+  auto* list = new CGUIListContainer(WINDOW_ID, containerId, 0, 0, 100, 100,
+                                     VERTICAL, CScroller(0), 0);
+  window->AddControl(list);
+  label->SetInfo(CGUIInfoLabel("$INFO[Container(6401).NumItems]"));
+  currentCheck = "explicit empty container";
+  check(labelEmpty, false, true);
+
+  // Populated counts and duplicate identities do not inherit absence authority.
+  CFileItemList items;
+  items.Add(std::make_shared<CFileItem>("populated row"));
+  CGUIMessage bind(GUI_MSG_LABEL_BIND, WINDOW_ID, containerId, 0, 0, &items);
+  ASSERT_TRUE(list->OnMessage(bind));
+  currentCheck = "populated explicit container";
+  check(labelEmpty, false, false);
+  auto* duplicate = new CGUIListContainer(WINDOW_ID, containerId, 0, 0, 100, 100,
+                                          VERTICAL, CScroller(0), 0);
+  window->AddControl(duplicate);
+  currentCheck = "duplicate container";
+  check(labelEmpty, false, false);
+
+  auto* duplicateRadio = new CGUIRadioButtonControl(
+      WINDOW_ID, 799, 0, 0, 10, 10, CTextureInfo{}, CTextureInfo{}, CLabelInfo{},
+      CTextureInfo{}, CTextureInfo{}, CTextureInfo{}, CTextureInfo{}, CTextureInfo{},
+      CTextureInfo{});
+  window->AddControl(duplicateRadio);
+  currentCheck = "duplicate radio";
+  check(visible, true, false);
+  auto* duplicateGroup = new CGUIControlGroup(WINDOW_ID, 2000, 0, 0, 100, 100);
+  window->AddControl(duplicateGroup);
+  currentCheck = "duplicate group";
+  check(groupFocus, true, false);
 }

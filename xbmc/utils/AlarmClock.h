@@ -37,7 +37,7 @@ public:
     return m_bIsRunning;
   }
 
-  inline bool HasAlarm(const std::string& strName)
+  inline bool HasAlarm(const std::string& strName) const
   {
     // note: strName should be lower case only here
     //       No point checking it at the moment due to it only being called

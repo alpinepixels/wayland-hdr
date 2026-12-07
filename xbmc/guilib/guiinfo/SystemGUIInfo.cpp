@@ -408,6 +408,17 @@ bool CSystemGUIInfo::ObserveClockInformation(const CGUIInfo& info) const
   }
 }
 
+bool CSystemGUIInfo::ObserveAlarmPosition(const CGUIInfo& info) const
+{
+  return ObserveAlarmPosition(info, g_alarmClock);
+}
+
+bool CSystemGUIInfo::ObserveAlarmPosition(const CGUIInfo& info, const CAlarmClock& alarm) const
+{
+  return GUIProcessingObservationScope::IsInformationCandidate() &&
+         info.GetInfo() == SYSTEM_ALARM_POS && !alarm.HasAlarm("shutdowntimer");
+}
+
 std::string CSystemGUIInfo::GetSystemHeatInfo(int info) const
 {
   KODI::UTILS::GpuTelemetrySamplingService::GetInstance().SetGpuTemperatureCommandConfigured(
@@ -770,6 +781,14 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
       return true;
 #endif
     case SYSTEM_ALARM_POS:
+      // Membership is published without reading the alarm worker's mutable
+      // event map. An absent countdown is therefore both empty and safe to
+      // report without entering GetRemaining().
+      if (!g_alarmClock.HasAlarm("shutdowntimer"))
+      {
+        value.clear();
+        return true;
+      }
       if (g_alarmClock.GetRemaining("shutdowntimer") == 0.0)
         value.clear();
       else

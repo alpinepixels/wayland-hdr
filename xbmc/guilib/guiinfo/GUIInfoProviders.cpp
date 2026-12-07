@@ -212,6 +212,8 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
           (provider == &m_systemGUIInfo &&
            (id == SYSTEM_PROFILECOUNT || id == SYSTEM_STEREOSCOPIC_MODE) &&
            HasOnlyKnownProviders()) ||
+          (provider == &m_systemGUIInfo && id == SYSTEM_ALARM_POS && HasOnlyKnownProviders() &&
+           m_systemGUIInfo.ObserveAlarmPosition(info)) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
           (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo)) ||
           (pvrClockLabel) ||
@@ -249,8 +251,10 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       (id == CONTAINER_SHOWTITLE || id == CONTAINER_PLUGINCATEGORY ||
        id == CONTAINER_FOLDERNAME) && value.empty() && HasOnlyKnownProviders() &&
       m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
+  const bool absentContainerLabel = value.empty() && HasOnlyKnownProviders() &&
+      m_guiControlsGUIInfo.CanObserveAbsentContainerLabel(contextWindow, info);
   if (!knownEmptyInput && !absentPvrFinishTime && !absentDirectoryLabel &&
-      !(currentVideoMetadata && value.empty()) &&
+      !absentContainerLabel && !(currentVideoMetadata && value.empty()) &&
       !(managerOwnsUnansweredQuery && info.GetInfo() == LISTITEM_PROPERTY && HasOnlyKnownProviders()))
     unknown();
   return false;

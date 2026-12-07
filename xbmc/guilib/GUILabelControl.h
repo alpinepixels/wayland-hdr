@@ -39,6 +39,10 @@ public:
   {
     return m_infoLabel.IsConstant() && m_infoLabel.GetFallback().empty();
   }
+  bool HasPublishedDescriptionDependencies() const
+  {
+    return !m_infoLabel.HasInformationFallback() && m_infoLabel.GetFallback().empty();
+  }
   float GetWidth() const override;
   void SetWidth(float width) override;
   CRect CalcRenderRegion() const override;

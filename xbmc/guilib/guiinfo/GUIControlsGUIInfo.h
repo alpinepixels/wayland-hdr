@@ -62,6 +62,7 @@ public:
   // In the absence of a content source, window membership/activation owns
   // changes to the negative answer. Real content producers are not qualified.
   bool CanObserveAbsentContainerContent(int contextWindow) const;
+  bool CanObserveAbsentContainerLabel(int contextWindow, const CGUIInfo& info) const;
   bool CanObserveAbsentMediaWindow(int contextWindow) const;
   bool CanObserveIndexedControlState(int contextWindow, const CGUIInfo& info) const;
   bool CanObserveIndexedContainerCursor(int contextWindow, const CGUIInfo& info) const;
