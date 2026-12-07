@@ -1658,8 +1658,23 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
           m_secondaryContributorMailbox = std::make_unique<SecondaryVideoContributorMailbox>(0);
           m_secondaryContributorDecoder =
               std::make_unique<FFmpegSecondaryContributorDecoder>(*m_secondaryContributorMailbox);
-          const auto secondaryStatus =
-              m_secondaryContributorDecoder->Initialize(*parameters, {1, AV_TIME_BASE});
+          // The primary Vulkan session is armed before either layer negotiates its
+          // pixel format. Retain the same adopted device, not a second device.
+          AVBufferRef* secondaryDevice = m_vulkanDecodeSession && m_vulkanDecodeSession->eligible
+                                             ? m_vulkanDecodeSession->deviceRef
+                                             : nullptr;
+          auto secondaryStatus = m_secondaryContributorDecoder->Initialize(
+              *parameters, {1, AV_TIME_BASE}, secondaryDevice);
+          if (secondaryDevice && secondaryStatus != FFmpegSecondaryContributorDecoderStatus::READY)
+          {
+            CLog::Log(LOGWARNING,
+                      "ENHANCED-CONTRIBUTOR Vulkan decoder open failed; retaining software EL");
+            m_secondaryContributorDecoder.reset();
+            m_secondaryContributorDecoder =
+                std::make_unique<FFmpegSecondaryContributorDecoder>(*m_secondaryContributorMailbox);
+            secondaryStatus =
+                m_secondaryContributorDecoder->Initialize(*parameters, {1, AV_TIME_BASE});
+          }
           if (secondaryStatus != FFmpegSecondaryContributorDecoderStatus::READY)
           {
             CLog::Log(LOGDEBUG,

@@ -209,6 +209,11 @@ void FakeCodecFlush(AVCodecContext*)
 class FFmpegSecondaryContributorDecoderTestAccess
 {
 public:
+  static AVPixelFormat GetVulkanFormat(AVCodecContext* context, const AVPixelFormat* formats)
+  {
+    return FFmpegSecondaryContributorDecoder::GetVulkanFormat(context, formats);
+  }
+
   static bool ConfigureFakeFfmpeg(FFmpegSecondaryContributorDecoder& decoder)
   {
     const AVBitStreamFilter* filter = av_bsf_get_by_name("null");
@@ -240,6 +245,28 @@ public:
       decoder.RecordLayeredRecoveryFact(packet, *provenance);
   }
 };
+
+TEST(TestFFmpegSecondaryContributorDecoder, VulkanSelectionPrefersHardwareAndPreservesSoftwareEl)
+{
+  AVCodecContext* context = avcodec_alloc_context3(nullptr);
+  ASSERT_NE(context, nullptr);
+  context->hw_device_ctx = av_buffer_alloc(1);
+  ASSERT_NE(context->hw_device_ctx, nullptr);
+  const AVPixelFormat offered[] = {AV_PIX_FMT_VAAPI, AV_PIX_FMT_YUV420P10LE,
+                                   AV_PIX_FMT_VULKAN, AV_PIX_FMT_NONE};
+  const AVPixelFormat fallback[] = {AV_PIX_FMT_VAAPI, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_NONE};
+  const AVPixelFormat unavailable[] = {AV_PIX_FMT_VAAPI, AV_PIX_FMT_NONE};
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVulkanFormat(context, offered),
+            AV_PIX_FMT_VULKAN);
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVulkanFormat(context, fallback),
+            AV_PIX_FMT_YUV420P10LE);
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVulkanFormat(context, unavailable),
+            AV_PIX_FMT_NONE);
+  av_buffer_unref(&context->hw_device_ctx);
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVulkanFormat(context, offered),
+            AV_PIX_FMT_YUV420P10LE);
+  avcodec_free_context(&context);
+}
 
 TEST(TestFFmpegSecondaryContributorDecoder, CapabilityGateReflectsRuntimeAvailability)
 {

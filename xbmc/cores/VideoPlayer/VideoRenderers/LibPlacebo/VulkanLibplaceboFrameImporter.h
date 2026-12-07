@@ -98,6 +98,11 @@ public:
   [[nodiscard]] LibplaceboFrameImportResult Import(
       const LibplaceboFrameImportRequest& request) override;
 
+  [[nodiscard]] LibplaceboFrameImportAdmission CanImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) const override;
+  [[nodiscard]] LibplaceboFrameImportResult ImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) override;
+
   [[nodiscard]] LibplaceboOperationStatus CanImport(
       const VulkanLibplaceboFrameImportRequest& request) const;
 
@@ -111,6 +116,10 @@ public:
 private:
   [[nodiscard]] std::optional<VulkanLibplaceboFrameImportRequest> BuildRequest(
       const LibplaceboFrameImportRequest& request) const;
+
+  [[nodiscard]] LibplaceboOperationStatus BuildSecondaryRequest(
+      const LibplaceboSecondaryContributorImportRequest& request,
+      VulkanLibplaceboFrameImportRequest& result) const;
 
   pl_gpu m_gpu{};
   GraphicsExecutionContextIdentity m_executionContext;

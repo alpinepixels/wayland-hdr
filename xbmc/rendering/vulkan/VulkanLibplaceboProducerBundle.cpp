@@ -1086,8 +1086,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 
   // Once any member of a layered set has been imported, pre-submit rollback
   // must terminalize/release the complete exact slot resource set. The
-  // primary keeps its selected importer; the mandatory EL is always imported
-  // through the graph's software-frame importer.
+  // primary and mandatory EL keep their independently selected importers.
   const auto rollbackImportedSet = [&]() noexcept
   {
     // A successor field borrowed the frame's existing slot; the slot and its import belong to

@@ -18,6 +18,8 @@
 extern "C"
 {
 #include <libavutil/opt.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
 }
 
 namespace
@@ -267,9 +269,39 @@ void FFmpegSecondaryContributorDecoder::ForgetLayeredRecoveryFact(
   m_displayAssociation.ForgetPosition(identity);
 }
 
+AVPixelFormat FFmpegSecondaryContributorDecoder::GetVulkanFormat(
+    AVCodecContext* context, const AVPixelFormat* formats)
+{
+  // FFmpeg may call again without Vulkan if hardware initialization failed.
+  // Keep the full EL in that case, selecting only an offered software format.
+  if (context->hw_device_ctx)
+  {
+    for (auto format = formats; *format != AV_PIX_FMT_NONE; ++format)
+    {
+      if (*format == AV_PIX_FMT_VULKAN)
+      {
+        CLog::Log(LOGINFO, "ENHANCED-CONTRIBUTOR decoder selected=VULKAN format=vulkan");
+        return *format;
+      }
+    }
+  }
+  for (auto format = formats; *format != AV_PIX_FMT_NONE; ++format)
+  {
+    const auto* descriptor = av_pix_fmt_desc_get(*format);
+    if (descriptor && !(descriptor->flags & AV_PIX_FMT_FLAG_HWACCEL))
+    {
+      CLog::Log(LOGWARNING, "ENHANCED-CONTRIBUTOR decoder selected=SOFTWARE fallback format={}",
+                descriptor->name);
+      return *format;
+    }
+  }
+  return AV_PIX_FMT_NONE;
+}
+
 FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Initialize(
     const AVCodecParameters& input,
-    AVRational timeBase)
+    AVRational timeBase,
+    AVBufferRef* vulkanDevice)
 {
   if (input.codec_id != AV_CODEC_ID_HEVC || !IsDoviSplitElAvailable())
     return FFmpegSecondaryContributorDecoderStatus::CAPABILITY_UNAVAILABLE;
@@ -302,6 +334,29 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Initi
 #if LIBAVCODEC_VERSION_MAJOR >= 60
   m_decoder->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 #endif
+  if (vulkanDevice)
+  {
+    const auto* device = reinterpret_cast<const AVHWDeviceContext*>(vulkanDevice->data);
+    bool supported = false;
+    for (int index = 0; const auto* config = avcodec_get_hw_config(codec, index); ++index)
+    {
+      if (config->pix_fmt == AV_PIX_FMT_VULKAN && config->device_type == AV_HWDEVICE_TYPE_VULKAN &&
+          (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+      {
+        supported = true;
+        break;
+      }
+    }
+    if (!device || device->type != AV_HWDEVICE_TYPE_VULKAN || !supported ||
+        !(m_decoder->hw_device_ctx = av_buffer_ref(vulkanDevice)))
+    {
+      avcodec_free_context(&m_decoder);
+      av_bsf_free(&m_splitter);
+      return FFmpegSecondaryContributorDecoderStatus::INITIALIZATION_FAILED;
+    }
+    // Independent codec/DPB, same adopted device and queue authority as BL.
+    m_decoder->get_format = GetVulkanFormat;
+  }
   if (avcodec_open2(m_decoder, codec, nullptr) < 0)
   {
     avcodec_free_context(&m_decoder);
@@ -498,6 +553,14 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Drain
     if (received < 0)
       return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
 
+    if (frame->format != m_lastOutputFormat)
+    {
+      m_lastOutputFormat = frame->format;
+      const char* format = av_get_pix_fmt_name(static_cast<AVPixelFormat>(frame->format));
+      CLog::Log(LOGINFO, "ENHANCED-CONTRIBUTOR decoded output format={} extent={}x{} hwFrames={}",
+                format ? format : "unknown", frame->width, frame->height,
+                frame->hw_frames_ctx != nullptr);
+    }
     const auto result = AdmitDecodedFrame(std::move(frame));
     if (result != FFmpegSecondaryContributorDecoderStatus::READY)
       return result;

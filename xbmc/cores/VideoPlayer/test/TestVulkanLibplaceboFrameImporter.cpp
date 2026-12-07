@@ -5,6 +5,7 @@
 
 #define PL_LIBAV_IMPLEMENTATION 0
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
 
 extern "C"
@@ -80,6 +81,8 @@ struct ApiCalls
   int getVulkan{};
   bool mapSucceeds{true};
   bool produceValidPlane{true};
+  bool produceSynchronization{true};
+  bool mapDovi{};
   pl_vulkan vulkan{};
   pl_tex texture{};
 } calls;
@@ -87,9 +90,16 @@ struct ApiCalls
 bool MapAvFrame(pl_gpu, pl_frame* mapped, const pl_avframe_params* params)
 {
   ++calls.map;
+  calls.mapDovi = params->map_dovi;
   if (!calls.mapSucceeds)
     return false;
 
+  if (calls.produceSynchronization)
+  {
+    mapped->acquire = [](pl_gpu, pl_frame*) { return true; };
+    mapped->release = [](pl_gpu, pl_frame*) {};
+    mapped->user_data = &calls;
+  }
   mapped->num_planes = 1;
   mapped->repr.bits.sample_depth = 8;
   mapped->repr.bits.color_depth = 8;
@@ -282,6 +292,76 @@ struct VulkanFrameFixture
   std::unique_ptr<CVulkanLibplaceboFrameImporter> genericImporter;
   std::unique_ptr<CVulkanLibplaceboFrameImporter> importer;
 };
+
+LibplaceboSecondaryContributorImportRequest MakeSecondaryRequest(VulkanFrameFixture& fixture)
+{
+  auto created = SecondaryVideoContributorFrame::Create(
+      {71, 5}, OwnedSecondaryVideoContributorFrame{av_frame_clone(fixture.picture->Frame())},
+      {}, std::nullopt, 3);
+  EXPECT_TRUE(created.IsCreated());
+  if (!created.IsCreated())
+    return {};
+  return {std::make_shared<const SecondaryVideoContributorFrame>(std::move(*created.contributor)),
+          {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+           PresentationResourceLeaseIdentity{71, 3}}, ExecutionContext, fixture.backend};
+}
+
+TEST(VulkanLibplaceboFrameImporter, SecondaryVulkanMappingRetainsExactContributorUntilRetirement)
+{
+  VulkanFrameFixture fixture;
+  ASSERT_TRUE(fixture.Initialize());
+  auto request = MakeSecondaryRequest(fixture);
+  ASSERT_TRUE(request.IsStructurallyValid());
+  std::weak_ptr<const SecondaryVideoContributorFrame> owner = request.contributor;
+  ILibplaceboFrameImporter& importer = *fixture.genericImporter;
+  EXPECT_EQ(importer.CanImportSecondary(request), LibplaceboFrameImportAdmission::ACCEPTED);
+  EXPECT_EQ(calls.map, 0);
+  auto result = importer.ImportSecondary(request);
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  EXPECT_EQ(result.imported->resource, request.resource);
+  EXPECT_EQ(result.imported->importer, LibplaceboFrameImporterKind::VULKAN_FRAME);
+  ASSERT_NE(result.imported->mappedFrame, nullptr);
+  EXPECT_NE(result.imported->mappedFrame->acquire, nullptr);
+  EXPECT_NE(result.imported->mappedFrame->release, nullptr);
+  EXPECT_FALSE(calls.mapDovi);
+  EXPECT_EQ(calls.map, 1);
+  request.contributor.reset();
+  EXPECT_FALSE(owner.expired());
+  EXPECT_EQ(importer.Retire(*result.imported, fixture.backend), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(calls.unmap, 1);
+  EXPECT_TRUE(owner.expired());
+}
+
+TEST(VulkanLibplaceboFrameImporter, SecondaryVulkanRejectsWrongLeaseAndDeviceBeforeMapping)
+{
+  VulkanFrameFixture fixture;
+  ASSERT_TRUE(fixture.Initialize());
+  auto request = MakeSecondaryRequest(fixture);
+  ASSERT_TRUE(request.IsStructurallyValid());
+  ILibplaceboFrameImporter& importer = *fixture.genericImporter;
+  request.resource.auxiliaryIdentity->lifetimeGeneration = 4;
+  EXPECT_EQ(importer.CanImportSecondary(request), LibplaceboFrameImportAdmission::INVALID_REQUEST);
+  request.resource.auxiliaryIdentity->lifetimeGeneration = 3;
+  fixture.FrameDevice().act_dev = HandleDevice(0x333);
+  EXPECT_EQ(importer.CanImportSecondary(request), LibplaceboFrameImportAdmission::STALE_CONTEXT);
+  EXPECT_EQ(calls.map, 0);
+  EXPECT_EQ(calls.unmap, 0);
+}
+
+TEST(VulkanLibplaceboFrameImporter, SecondaryVulkanRejectsAndUnmapsMissingSynchronization)
+{
+  VulkanFrameFixture fixture;
+  ASSERT_TRUE(fixture.Initialize());
+  auto request = MakeSecondaryRequest(fixture);
+  ASSERT_TRUE(request.IsStructurallyValid());
+  calls.produceSynchronization = false;
+  auto result = fixture.genericImporter->ImportSecondary(request);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_FALSE(result.imported);
+  EXPECT_EQ(calls.map, 1);
+  EXPECT_EQ(calls.unmap, 1);
+}
 
 TEST(VulkanLibplaceboFrameImporter, RejectsUnsupportedFormatBeforeMapping)
 {
