@@ -14532,7 +14532,7 @@ TEST(TestGUIProcessingObservation, SelectedMetadataMapsUseNativeStaticAndPanelOw
     check(plain, false, true);
     check(art, true, true);
     check(fanartCode, true, true);
-    check(tag, true, false);
+    check(tag, true, true);
     auto generation = work.SnapshotGuiWork();
     row->SetProperty("hdrtype.2", CVariant("dolbyvision"));
     EXPECT_GT(work.SnapshotGuiWork(), generation);
@@ -14568,6 +14568,103 @@ TEST(TestGUIProcessingObservation, SelectedMetadataMapsUseNativeStaticAndPanelOw
     ASSERT_TRUE(window->RemoveControl(control));
     delete control;
   }
+}
+
+TEST(TestGUIProcessingObservation, NativeStaticTagAbsencePublishesPresenceTransitions)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* control = new CGUIFixedListContainer(WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL,
+                                             CScroller(0), 0, 0, 0, 0, FixedListAlignY::CENTER);
+  window->AddControl(control);
+  CXBMCTinyXML layout;
+  ASSERT_TRUE(layout.Parse(std::string{
+      R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+  control->LoadLayout(layout.RootElement());
+  control->AllocResources();
+  CXBMCTinyXML content;
+  ASSERT_TRUE(content.Parse(std::string{R"(<content><item><label>Movies</label></item></content>)"}));
+  control->SetListProvider(std::make_unique<CStaticListProvider>(content.RootElement(), WINDOW_ID));
+  control->SetFocus(true);
+  CGUIMessage focused(GUI_MSG_FOCUSED, WINDOW_ID, CHILD_ID);
+  ASSERT_TRUE(window->OnMessage(focused));
+  auto row = std::dynamic_pointer_cast<CFileItem>(control->GetListItem(0));
+  ASSERT_TRUE(row);
+  ASSERT_TRUE(control->OwnsPublishedStaticMetadata(*row));
+  ASSERT_FALSE(row->HasMutableMediaTags());
+
+  const auto check = [&](const INFO::InfoPtr& expression, bool value, bool complete,
+                         const CGUIListItem* supplied = nullptr)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID, supplied), value);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  for (const auto* label : {"Premiered", "Year", "Duration", "VideoCodec", "AudioCodec",
+                            "AudioLanguage", "SubtitleLanguage", "Studio"})
+  {
+    auto expression = info.Register(std::string("String.IsEmpty(ListItem.") + label + ")", WINDOW_ID);
+    ASSERT_TRUE(expression);
+    check(expression, true, true);
+  }
+  auto year = info.Register("String.IsEmpty(ListItem.Year)", WINDOW_ID);
+  auto stereo = info.Register("ListItem.IsStereoscopic", WINDOW_ID);
+  ASSERT_TRUE(year && stereo);
+  check(stereo, false, true);
+  row->SetProperty("stereomode", CVariant("left_right"));
+  check(stereo, true, true);
+  CFileItem external;
+  check(year, true, false, &external);
+
+  auto generation = work.SnapshotGuiWork();
+  auto* tag = row->GetVideoInfoTag();
+  ASSERT_TRUE(tag);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(row->HasMutableMediaTags());
+  check(year, true, false); // Empty but mutable tag cannot certify absence.
+  tag->SetYear(2026);
+  check(year, false, false);
+  generation = work.SnapshotGuiWork();
+  EXPECT_EQ(row->GetVideoInfoTag(), tag);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  *row = CFileItem{};
+  ASSERT_FALSE(row->HasMutableMediaTags());
+  check(year, true, true);
+
+  generation = work.SnapshotGuiWork();
+  ASSERT_TRUE(row->GetMusicInfoTag());
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_TRUE(row->HasMutableMediaTags());
+  // No claim about mutable music-tag contents, even while empty.
+  auto duration = info.Register("String.IsEmpty(ListItem.Duration)", WINDOW_ID);
+  ASSERT_TRUE(duration);
+  check(duration, true, false);
+  *row = CFileItem{};
+  generation = work.SnapshotGuiWork();
+  external.GetVideoInfoTag()->SetYear(2026);
+  *row = external;
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(year, false, false);
+  ASSERT_TRUE(window->RemoveControl(control));
+  delete control;
 }
 
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)

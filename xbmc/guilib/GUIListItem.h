@@ -200,6 +200,7 @@ public:
   unsigned int GetCurrentItem() const;
 
 private:
+  friend class CFileItem; // Publish effective media-tag presence transitions.
   void MetadataChanged();
   virtual void OnMetadataChanged() {}
   std::atomic<uint64_t> m_metadataRevision{0};

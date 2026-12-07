@@ -12343,12 +12343,21 @@ bool CanObserveSelectedMetadata(int contextWindow,
   const bool mapRead = info.GetInfo() == LISTITEM_ART ||
                        (info.GetInfo() == LISTITEM_PROPERTY &&
                         !StringUtils::StartsWithNoCase(info.GetData3(), "Role."));
-  if (!mapRead || container->GetListItem(0, info.GetInfoFlag()).get() != selected)
+  if (container->GetListItem(0, info.GetInfoFlag()).get() != selected)
     return false;
   // XML menu rows and adopted directory rows have different provider leases.
   // CGUIStaticItem is used for both, so item type alone establishes neither.
-  return container->OwnsPublishedDirectoryMetadata(*selected) ||
-         (IsNativeNonListWindow(*window) && container->OwnsPublishedStaticMetadata(*selected));
+  const bool ownedStatic = IsNativeNonListWindow(*window) &&
+                           container->OwnsPublishedStaticMetadata(*selected);
+  if (mapRead)
+    return container->OwnsPublishedDirectoryMetadata(*selected) || ownedStatic;
+
+  // The measured tag queries are absent on tagless XML-owned rows. Any
+  // transition to mutable media/PVR tags publishes a metadata change. Once
+  // tags exist, their contents remain conservative, including empty tags.
+  return ownedStatic && selected->IsFileItem() && info.GetInfo() != LISTITEM_PROPERTY &&
+         info.GetInfo() != LISTITEM_ART &&
+         !static_cast<const CFileItem*>(selected)->HasMutableMediaTags();
 }
 
 bool IsExplicitSelectedProperty(const CGUIInfo& info)
@@ -12606,6 +12615,7 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
 
   if (condition >= LISTITEM_START && condition <= LISTITEM_END)
   {
+    const bool suppliedItem = item != nullptr;
     std::shared_ptr<CGUIListItem> itemPtr;
     if (!item)
     {
@@ -12615,9 +12625,17 @@ bool CGUIInfoManager::GetMultiInfoBool(const CGUIInfo& info,
     }
     if (item)
     {
-      if (IsSelectedMetadataRead(info))
+      const bool observedStereo = condition == LISTITEM_IS_STEREOSCOPIC && !suppliedItem &&
+                                  m_infoProviders.HasOnlyKnownProviders() &&
+                                  CanObserveSelectedMetadata(contextWindow, info, item);
+      if (IsSelectedMetadataRead(info) && !observedStereo)
         GUIProcessingObservationScope::ObserveUnnotifiedInformation();
-      if (condition == LISTITEM_PROPERTY)
+      if (observedStereo)
+      {
+        // Preserve the normal provider order and the stereomode property fallback.
+        m_infoProviders.GetBool(bReturn, item, contextWindow, CGUIInfo(condition), true);
+      }
+      else if (condition == LISTITEM_PROPERTY)
       {
         if (item->HasProperty(info.GetData3()))
           bReturn = item->GetProperty(info.GetData3()).asBoolean();
@@ -12824,8 +12842,13 @@ std::string CGUIInfoManager::GetMultiInfoLabel(const CGUIInfo& info,
         const auto* file = static_cast<const CFileItem*>(item.get());
         if (m_infoProviders.GetLabel(value, file, contextWindow, info, fallback, false, true))
           return value;
-        return info.GetInfo() == LISTITEM_ART ? file->GetArt(info.GetData3())
-                                             : file->GetProperty(info.GetData3()).asString();
+        if (info.GetInfo() == LISTITEM_ART)
+          return file->GetArt(info.GetData3());
+        if (info.GetInfo() == LISTITEM_PROPERTY)
+          return file->GetProperty(info.GetData3()).asString();
+        // The selected tagless row has no manager-side fallback for these
+        // measured tag labels; retain any value left by the provider chain.
+        return value;
       }
       if (IsSelectedMetadataRead(info))
         GUIProcessingObservationScope::ObserveUnnotifiedInformation();

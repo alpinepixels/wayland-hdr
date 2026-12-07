@@ -263,8 +263,12 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
   if (!knownEmptyInput && !absentPvrFinishTime && !absentDirectoryLabel &&
       !absentContainerLabel && !(currentVideoMetadata && value.empty()) &&
       !(managerOwnsUnansweredQuery &&
-        (info.GetInfo() == LISTITEM_PROPERTY || info.GetInfo() == LISTITEM_ART) &&
-        HasOnlyKnownProviders()))
+        (id == LISTITEM_PROPERTY || id == LISTITEM_ART ||
+         (item && !item->HasMutableMediaTags() &&
+          (id == LISTITEM_PREMIERED || id == LISTITEM_YEAR || id == LISTITEM_DURATION ||
+           id == LISTITEM_VIDEO_CODEC || id == LISTITEM_AUDIO_CODEC ||
+           id == LISTITEM_AUDIO_LANGUAGE || id == LISTITEM_SUBTITLE_LANGUAGE ||
+           id == LISTITEM_STUDIO))) && HasOnlyKnownProviders()))
     unknown();
   return false;
 }
@@ -398,6 +402,9 @@ bool CGUIInfoProviders::GetBool(bool& value,
            HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && id == VIDEOPLAYER_IS_STEREOSCOPIC &&
            HasOnlyKnownProviders()) ||
+          (provider == &m_videoGUIInfo && id == LISTITEM_IS_STEREOSCOPIC &&
+           managerOwnsUnansweredQuery && item && item->IsFileItem() &&
+           !static_cast<const CFileItem*>(item)->HasMutableMediaTags() && HasOnlyKnownProviders()) ||
           (currentItemMetadata && provider == &m_videoGUIInfo && id == VIDEOPLAYER_CONTENT) ||
           (currentItemMetadata && provider == &m_musicGUIInfo && id == MUSICPLAYER_CONTENT) ||
           (provider == &m_guiControlsGUIInfo &&

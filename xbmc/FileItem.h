@@ -256,6 +256,9 @@ public:
 
   bool HasVideoInfoTag() const;
 
+  // Presence of mutable media/PVR tags, not a guarantee about their contents.
+  bool HasMutableMediaTags() const;
+
   CVideoInfoTag* GetVideoInfoTag();
 
   const CVideoInfoTag* GetVideoInfoTag() const;

@@ -416,6 +416,7 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
   if (this == &item)
     return *this;
 
+  const bool hadTags = HasMutableMediaTags();
   CGUIListItem::operator=(item);
   m_bLabelPreformatted=item.m_bLabelPreformatted;
   FreeMemory();
@@ -502,6 +503,8 @@ CFileItem& CFileItem::operator=(const CFileItem& item)
   m_specialSort = item.m_specialSort;
   m_bIsAlbum = item.m_bIsAlbum;
   m_doContentLookup = item.m_doContentLookup;
+  if (hadTags != HasMutableMediaTags())
+    MetadataChanged();
   return *this;
 }
 
@@ -1352,6 +1355,7 @@ void CFileItem::UpdateInfo(const CFileItem& item,
                            bool replaceLabels /* = true */,
                            MultipleEpisodes replaceEpisodes /* = DONT_GROUP_MULTIPLE_EPISODES */)
 {
+  const bool hadTags = HasMutableMediaTags();
   if (item.HasVideoInfoTag())
   { // copy info across
     //! @todo premiered info is normally stored in m_dateTime by the db
@@ -1448,10 +1452,13 @@ void CFileItem::UpdateInfo(const CFileItem& item,
   SetContentLookup(item.m_doContentLookup);
   SetMimeType(item.m_mimetype);
   UpdateMimeType(m_doContentLookup);
+  if (hadTags != HasMutableMediaTags())
+    MetadataChanged();
 }
 
 void CFileItem::MergeInfo(const CFileItem& item)
 {
+  const bool hadTags = HasMutableMediaTags();
   // TODO: Currently merge the metadata/art info is implemented for video case only
   if (item.HasVideoInfoTag())
   {
@@ -1527,6 +1534,8 @@ void CFileItem::MergeInfo(const CFileItem& item)
   SetContentLookup(item.m_doContentLookup);
   SetMimeType(item.m_mimetype);
   UpdateMimeType(m_doContentLookup);
+  if (hadTags != HasMutableMediaTags())
+    MetadataChanged();
 }
 
 void CFileItem::SetFromVideoInfoTag(const CVideoInfoTag &video)
@@ -1546,10 +1555,13 @@ void CFileItem::SetFromVideoInfoTag(const CVideoInfoTag &video)
     SetFolder(false);
   }
 
+  const bool hadTags = HasMutableMediaTags();
   if (m_videoInfoTag)
     *m_videoInfoTag = video;
   else
     m_videoInfoTag = new CVideoInfoTag(video);
+  if (hadTags != HasMutableMediaTags())
+    MetadataChanged();
 
   if (video.m_iSeason == 0)
     SetProperty("isspecial", "true");
@@ -2366,13 +2378,25 @@ bool CFileItem::HasVideoInfoTag() const
   return m_pvrRecordingInfoTag != nullptr || m_videoInfoTag != nullptr;
 }
 
+bool CFileItem::HasMutableMediaTags() const
+{
+  return HasVideoInfoTag() || HasMusicInfoTag() || HasEPGInfoTag() ||
+         HasPVRChannelGroupMemberInfoTag() || HasPVRTimerInfoTag() ||
+         HasPVRProviderInfoTag() || HasEPGSearchFilter();
+}
+
 CVideoInfoTag* CFileItem::GetVideoInfoTag()
 {
   // Note: CPVRRecording is derived from CVideoInfoTag
   if (m_pvrRecordingInfoTag)
     return m_pvrRecordingInfoTag.get();
   else if (!m_videoInfoTag)
+  {
+    const bool hadTags = HasMutableMediaTags();
     m_videoInfoTag = new CVideoInfoTag;
+    if (!hadTags)
+      MetadataChanged();
+  }
 
   return m_videoInfoTag;
 }
@@ -2394,7 +2418,12 @@ CPictureInfoTag* CFileItem::GetPictureInfoTag()
 MUSIC_INFO::CMusicInfoTag* CFileItem::GetMusicInfoTag()
 {
   if (!m_musicInfoTag)
+  {
+    const bool hadTags = HasMutableMediaTags();
     m_musicInfoTag = new MUSIC_INFO::CMusicInfoTag;
+    if (!hadTags)
+      MetadataChanged();
+  }
 
   return m_musicInfoTag;
 }
