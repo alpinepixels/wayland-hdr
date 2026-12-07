@@ -2992,6 +2992,29 @@ public:
         targetVblankNs));
   }
 
+  static int ObserveCompatibilitySelection(CRenderManager& manager,
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      std::chrono::steady_clock::time_point sample)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentLock(manager.m_presentlock);
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+    manager.m_showVideo.store(true);
+    manager.m_clockSync.m_policyDisplayPeriod = snapshot.timing.FrameDuration();
+    CRenderManager::CClockSync proposal = manager.m_clockSync;
+    proposal.m_enabled = false;
+    return static_cast<int>(manager.EvaluateAndApplySchedulerSnapshot(
+        snapshot, &proposal, std::nullopt, 0, sample));
+  }
+
+  static std::optional<std::chrono::steady_clock::time_point> CompatibilitySelectionDeadline(
+      CRenderManager& manager)
+  {
+    std::unique_lock stateLock(manager.m_statelock);
+    std::unique_lock presentLock(manager.m_presentlock);
+    return manager.ObserveCompatibilitySelectionDeadlineLocked(manager.GetCurrentPresentation());
+  }
+
   static void ServiceFrameMoveSelection(CRenderManager& manager)
   {
     std::unique_lock lock(manager.m_presentlock);
@@ -19490,6 +19513,63 @@ TEST(TestRenderManagerSchedulerBoundary, Hdr10LateCadenceSelectionWitnessRequire
   const auto foreignObservation = manager.ObserveEarlyVideoSelectionWindow(current.identity);
   ASSERT_TRUE(foreignObservation);
   EXPECT_FALSE(foreignObservation->lateHdr10CadenceSide);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, CompatibilitySelectionWakeMatchesExactFrontier)
+{
+  using Access = CTestRenderManagerFlushAccess;
+  using namespace std::chrono_literals;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, nullptr);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(Access::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  const double mediaNow = clock.GetTimingSnapshot().mediaTime;
+  const auto current = Access::MakeFrame(1, 201, mediaNow - 10'000.0);
+  const auto next = Access::MakeFrame(2, 202, mediaNow + 40'000.0);
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  const auto snapshot = Access::SchedulerSnapshot(manager, 6944.0);
+  ASSERT_TRUE(snapshot);
+  const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
+  ASSERT_EQ(decision.reason, KODI::VIDEO::PresentationDecisionReason::EARLY);
+  ASSERT_TRUE(decision.nextSelectionAfterPts);
+  const auto sample = std::chrono::steady_clock::time_point{} + 1s;
+  ASSERT_EQ(Access::ObserveCompatibilitySelection(manager, *snapshot, sample), Access::NoAction());
+  const double gap = *decision.nextSelectionAfterPts -
+      (snapshot->timing.MediaTime() + snapshot->timing.DisplayLatency());
+  const auto expected = sample + std::chrono::ceil<std::chrono::microseconds>(
+      std::chrono::duration<double, std::micro>{gap}) + 1us;
+  EXPECT_EQ(Access::CompatibilitySelectionDeadline(manager), expected);
+  EXPECT_EQ(Access::OwnerSelectionGeneration(manager), 0u);
+  const auto evaluations = Access::SchedulerEvaluationCount(manager);
+  EXPECT_EQ(Access::CompatibilitySelectionDeadline(manager), expected);
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations);
+
+  // Both picture identities and the queued resource generation are required.
+  auto changedHead = next;
+  changedHead.identity.sequence += 100;
+  Access::ReplaceQueuedBackendGeneration(manager, changedHead);
+  EXPECT_FALSE(Access::CompatibilitySelectionDeadline(manager));
+  Access::ReplaceQueuedBackendGeneration(manager, next);
+  EXPECT_EQ(Access::CompatibilitySelectionDeadline(manager), expected);
+
+  // Changing current without a matching scheduler decision invalidates the hint.
+  auto replaced = current;
+  replaced.identity.sequence += 100;
+  Access::SetCurrent(manager, replaced);
+  EXPECT_FALSE(Access::CompatibilitySelectionDeadline(manager));
+  Access::SetCurrent(manager, current);
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(Access::CompatibilitySelectionDeadline(manager));
 }
 
 TEST(TestRenderManagerSchedulerBoundary, EarlyVideoSelectionObservationIsExactAndSingleUse)

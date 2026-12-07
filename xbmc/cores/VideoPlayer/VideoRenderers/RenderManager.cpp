@@ -1321,6 +1321,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   VideoSourceLifetimeIdentity configuredCadenceSourceLifetime;
   PresentationFrame current;
   std::optional<VideoColorPolicySnapshots> publishedColor;
+  std::optional<std::chrono::steady_clock::time_point> compatibilitySelectionDeadline;
 
   {
     std::unique_lock stateLock(m_statelock);
@@ -1375,6 +1376,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
     else
       current = PresentationFrame::ReservedPresentation();
     publishedColor = m_colorPolicySnapshotOwner.GetPublished();
+    compatibilitySelectionDeadline = ObserveCompatibilitySelectionDeadlineLocked(current);
   }
 
   VideoPresentationInfo info;
@@ -1395,6 +1397,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   info.presentationEligibilityReason = current.presentationEligibilityReason;
   info.identity = current.identity;
   info.handle = current.handle;
+  info.compatibilitySelectionDeadline = compatibilitySelectionDeadline;
   info.workTicket = current.workTicket;
   info.fieldRequirement = current.fieldRequirement;
   info.selectedFieldSample = current.selectedFieldSample;
@@ -7936,6 +7939,38 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrent(
   return IsEarlyVideoSelectionWindowCurrentLocked(observed);
 }
 
+std::optional<std::chrono::steady_clock::time_point>
+CRenderManager::ObserveCompatibilitySelectionDeadlineLocked(const PresentationFrame& current) const
+{
+  if (!m_compatibilitySelectionWake || m_renderState != STATE_CONFIGURED || !m_pRenderer ||
+      !m_showVideo || !m_acceptingPresentations || m_ownershipInvariantFailed ||
+      m_terminalShutdownPending || m_admissionClosurePendingRevocation || m_forceNext ||
+      m_clockSync.m_enabled || m_ownerVideoSelectionGeneration != 0 || m_bTriggerUpdateResolution || m_processingReexecutionRequested.load() ||
+      m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+      m_presentstep != PRESENT_READY || m_queued.empty() || !m_ownerRetirementHandles.empty())
+    return std::nullopt;
+
+  const auto& wake = *m_compatibilitySelectionWake;
+  const auto* head = FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED);
+  if (!head || wake.lifecycleGeneration != m_schedulerLifecycleGeneration ||
+      wake.displayPeriodUs != m_clockSync.m_policyDisplayPeriod ||
+      m_current != wake.current.handle || current.handle != wake.current.handle ||
+      current.identity != wake.current.identity || head->handle != wake.next.handle ||
+      head->identity != wake.next.identity || head->pts != wake.next.pts ||
+      m_backendHandles[current.handle.index] != current.handle ||
+      m_backendHandles[head->handle.index] != head->handle ||
+      current.presentMethod != PRESENT_METHOD_SINGLE || head->presentMethod != PRESENT_METHOD_SINGLE ||
+      current.request != PresentationRequestType::NORMAL || head->request != PresentationRequestType::NORMAL)
+    return std::nullopt;
+
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (clock.timelineGeneration != wake.current.identity.timelineGeneration ||
+      clock.playbackStateGeneration != wake.playbackGeneration || clock.paused ||
+      clock.playbackSpeed != 1.0)
+    return std::nullopt;
+  return wake.deadline;
+}
+
 bool CRenderManager::IsOrdinaryHdr10CadenceFrame(const PresentationFrame* frame)
 {
   using namespace KODI::VIDEO;
@@ -8494,6 +8529,7 @@ bool CRenderManager::ProtectsCurrentPresentationReleaseLocked(
 void CRenderManager::ServiceFrameMoveSelectionLocked(
     const std::optional<KODI::VIDEO::VideoPresentationReleaseHold>& hold)
 {
+  m_compatibilitySelectionWake.reset();
   // An independent selection can leave the last queued frame in PRESENT_FLIP.
   // Do not erase that committed selection before consuming its flip.
   if (m_queued.empty() && m_presentstep != PRESENT_FLIP)
@@ -18009,7 +18045,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
     const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
     const CClockSync* proposedClockSync,
     std::optional<double> unadjustedRenderPts,
-    int64_t targetVblankNs)
+    int64_t targetVblankNs,
+    std::optional<std::chrono::steady_clock::time_point> compatibilitySampleTime)
 {
   const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
   if (!snapshot.queue.empty())
@@ -18047,6 +18084,41 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
   ++m_schedulerEvaluationCount;
   const SchedulerApplicationResult result =
       ApplySchedulerDecision(snapshot, decision, proposedClockSync);
+  // The compatibility lane uses the scheduler's actual EARLY boundary, not
+  // frame rate or last-swap age. Do not commit the native selection witness:
+  // every subsequent compatibility pass still runs the normal scheduler.
+  if (compatibilitySampleTime)
+  {
+    m_compatibilitySelectionWake.reset();
+    if (result == SchedulerApplicationResult::NO_ACTION && proposedClockSync &&
+        !proposedClockSync->m_enabled &&
+        snapshot.lifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+        snapshot.playback.mode == KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD &&
+        !snapshot.timing.HasDiscontinuity() && !snapshot.timing.IsRecovering() &&
+        decision.type == KODI::VIDEO::PresentationDecisionType::WAIT &&
+        decision.reason == KODI::VIDEO::PresentationDecisionReason::EARLY &&
+        decision.nextSelectionAfterPts && decision.selected && snapshot.current &&
+        decision.selected->method == KODI::VIDEO::PresentationMethod::SINGLE &&
+        snapshot.current->method == KODI::VIDEO::PresentationMethod::SINGLE &&
+        !snapshot.resources.RetirementPending())
+    {
+      const double distanceUs = *decision.nextSelectionAfterPts -
+          (snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency());
+      // Bound the conversion to a representable, useful media horizon. The
+      // application separately bounds the compatibility-service interval.
+      if (std::isfinite(distanceUs) && distanceUs >= 0.0 && distanceUs <= 1'000'000.0)
+      {
+        // The near-due comparison is strict (>), so do not wake exactly at
+        // equality. The sample was captured before sampling the DVD clock.
+        const auto offset = std::chrono::ceil<std::chrono::microseconds>(
+            std::chrono::duration<double, std::micro>{distanceUs}) + std::chrono::microseconds(1);
+        m_compatibilitySelectionWake = CompatibilitySelectionWake{
+            *snapshot.current, *decision.selected, snapshot.observedLifecycleGeneration,
+            snapshot.timing.PlaybackStateGeneration(), snapshot.timing.FrameDuration(),
+            *compatibilitySampleTime + offset};
+      }
+    }
+  }
   // A deadline may be derived only from an accepted, ordinary EARLY decision.
   // Use the selection time before cadence hold. The near-due threshold is
   // exactly one display period before the same queued PTS used by cadence hold;
@@ -18219,6 +18291,7 @@ void CRenderManager::PrepareNextRender()
     return;
   }
 
+  const auto selectionSampleTime = std::chrono::steady_clock::now();
   const DVDClockTimingSnapshot clock = m_dvdClock.GetTimingSnapshot();
   auto* const winSystem = CServiceBroker::GetWinSystem();
   const double displayLatency = winSystem->GetGfxContext().GetDisplayLatency();
@@ -18369,10 +18442,17 @@ void CRenderManager::PrepareNextRender()
   }
 
   const bool captureEarlySelection = selectionTiming.anchored && policyMatches;
+  const auto* const renderSystem = CServiceBroker::GetRenderSystem();
+  const bool captureCompatibilitySelection =
+      policyMatches && !selectionTiming.anchored && selectionTiming.adjustmentMs == 0.0f &&
+      !proposedClockSync.m_enabled && !winSystem->UsesNativeOwnerMediaExecution() &&
+      renderSystem && renderSystem->GetRenderBackend() == RenderBackend::OPENGL &&
+      winSystem->GetName() == "wayland";
   EvaluateAndApplySchedulerSnapshot(
       *snapshot, &proposedClockSync,
       captureEarlySelection ? std::optional<double>{unadjustedRenderPts} : std::nullopt,
-      selectionTiming.targetVblankNs);
+      selectionTiming.targetVblankNs,
+      captureCompatibilitySelection ? std::optional{selectionSampleTime} : std::nullopt);
 }
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {

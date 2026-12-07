@@ -732,6 +732,28 @@ TEST(TestVideoPresentationInfo, GlRetainedCompositionKeepsCompatibilityRefreshSe
   EXPECT_FALSE(GlCompatibilityRefreshInterval(-1.0f));
 }
 
+TEST(TestVideoPresentationInfo, GlCompatibilityWaitUsesExactSelectionAndServiceBound)
+{
+  using namespace KODI::APPLICATION;
+  using namespace std::chrono_literals;
+  const auto now = std::chrono::steady_clock::time_point{} + 1s;
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now + 12ms), now + 12ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now + 40ms), now + 15ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now + 2ms), now + 2ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now - 1ms), now - 1ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, std::nullopt),
+            now + *GlCompatibilityRefreshInterval(144.0f));
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 24.0f, now + 80ms),
+            now + *GlCompatibilityRefreshInterval(24.0f));
+  EXPECT_FALSE(GlCompatibilityOwnerDeadline(now, 0.0f, now + 10ms));
+
+  auto submitted = MakeGlCompositionWitness();
+  submitted.submission = 10;
+  auto current = submitted;
+  current.compatibilitySelectionDeadline = now + 12ms;
+  EXPECT_TRUE(CanReuseGlRetainedComposition(submitted, current));
+}
+
 TEST(TestVideoPresentationInfo, GlCompositionAdoptsLaterPictureUnderUnchangedOutput)
 {
   using namespace KODI::APPLICATION;

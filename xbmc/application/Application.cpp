@@ -3621,7 +3621,7 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
           info.geometryPublication->semantic.identity, *surface, *geometry,
           gui->active->resource, guiWork, output->outputLifetimeGeneration,
           output->bindingGeneration, output->imageDescriptionGeneration, *output->encoding,
-          submission, info.workTicket, stable.targetBinding});
+          submission, info.workTicket, stable.targetBinding, info.compatibilitySelectionDeadline});
 }
 
 CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(
@@ -3643,15 +3643,21 @@ CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(
              current && KODI::APPLICATION::CanReuseGlRetainedComposition(
                             *m_lastGlComposition, *current))
     {
-      if (const auto interval = KODI::APPLICATION::GlCompatibilityRefreshInterval(
-              winSystem->GetGfxContext().GetFPS()))
+      if (const auto deadline = KODI::APPLICATION::GlCompatibilityOwnerDeadline(
+              std::chrono::steady_clock::now(), winSystem->GetGfxContext().GetFPS(),
+              current->compatibilitySelectionDeadline))
       {
         GetComponent<CApplicationPowerHandling>()->ResetScreenSaver();
         ResetOwnerGuiInfoCache();
         CTimeUtils::UpdateFrameTime(false);
         RenderPassOpportunity pass;
         pass.compatibilityRetainedComposition = true;
-        pass.ownerDeadline = std::chrono::steady_clock::now() + *interval;
+        pass.ownerDeadline = *deadline;
+        KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+            "GL-COMPATIBILITY-WAIT source={} remainingUs={}",
+            current->compatibilitySelectionDeadline ? "scheduler" : "refresh",
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                *deadline - std::chrono::steady_clock::now()).count());
         KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
             "GL-COMPOSITION-RETAINED submission={} frame={}:{}:{}",
             current->submission, current->frame.epoch, current->frame.sequence,

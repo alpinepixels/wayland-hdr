@@ -228,6 +228,9 @@ struct VideoPresentationInfo
   // Separate from exact-picture qualifiedOutput/presentedOutput reporting.
   // Physical readiness still belongs to the window-system owner.
   std::optional<StablePresentationOutputObservation> stablePresentationOutput;
+  // Advisory wake boundary from an accepted ordinary compatibility scheduler
+  // WAIT. It is neither a presentation permit nor a committed native hold.
+  std::optional<std::chrono::steady_clock::time_point> compatibilitySelectionDeadline;
   // Static diagnostic reason only; never an authorization.
   const char* stablePresentationOutputRejection{"stable-output-no-current-command"};
   // Exact candidate execution route captured when this frame was admitted. A newer preparation

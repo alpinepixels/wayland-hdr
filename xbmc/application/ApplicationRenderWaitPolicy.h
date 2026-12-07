@@ -63,6 +63,8 @@ struct GlRetainedCompositionWitness
   uint64_t submission{};
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
   std::optional<KODI::VIDEO::PresentationTargetRealizationBinding> targetBinding;
+  // Pacing only; intentionally not part of composition identity or adoption.
+  std::optional<std::chrono::steady_clock::time_point> compatibilitySelectionDeadline;
 
   [[nodiscard]] bool IsValid() const
   {
@@ -115,6 +117,25 @@ inline std::optional<std::chrono::steady_clock::duration> GlCompatibilityRefresh
   // servicing, not refresh-paced drawing. The wake port may interrupt earlier.
   return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
       std::chrono::duration<double>(1.0 / static_cast<double>(hz)));
+}
+
+//! A qualified future selection may extend the refresh-paced compatibility
+//! wait, but unnotified input/maintenance still needs service. Use the same
+//! 15 ms service interval as the non-rendering owner; do not increase wakeups
+//! merely because a low-refresh display has a longer established interval.
+inline std::optional<std::chrono::steady_clock::time_point> GlCompatibilityOwnerDeadline(
+    std::chrono::steady_clock::time_point now,
+    float hz,
+    std::optional<std::chrono::steady_clock::time_point> selection)
+{
+  const auto refresh = GlCompatibilityRefreshInterval(hz);
+  if (!refresh)
+    return std::nullopt;
+  if (!selection)
+    return now + *refresh;
+  const auto serviceInterval = std::max(*refresh,
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(15)));
+  return std::min(*selection, now + serviceInterval);
 }
 
 enum class OwnerRenderBoundary
