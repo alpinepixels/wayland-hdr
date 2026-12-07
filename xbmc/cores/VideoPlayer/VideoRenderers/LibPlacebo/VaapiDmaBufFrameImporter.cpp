@@ -4,9 +4,17 @@
  */
 
 #include "VaapiDmaBufExportAdapter.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+
+extern "C"
+{
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
+}
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
@@ -42,6 +50,23 @@ public:
 private:
   VAAPI::CVaapiRenderPicture* m_picture{};
   void (*m_releasePicture)(VAAPI::CVaapiRenderPicture&){};
+};
+
+// Keep both the exact decoded contributor and any exporter-owned references
+// beneath the same imported bundle until the renderer retires the textures.
+class CSecondaryVaapiImportedSourceLifetime final : public IImportedSourceLifetime
+{
+public:
+  CSecondaryVaapiImportedSourceLifetime(
+      std::shared_ptr<const SecondaryVideoContributorFrame> contributor,
+      std::unique_ptr<IImportedSourceLifetime> exported)
+    : m_contributor(std::move(contributor)), m_exported(std::move(exported))
+  {
+  }
+
+private:
+  std::shared_ptr<const SecondaryVideoContributorFrame> m_contributor;
+  std::unique_ptr<IImportedSourceLifetime> m_exported;
 };
 
 VAStatus ExportSurface(VADisplay display,
@@ -126,6 +151,60 @@ bool IsQualifiedHardwareSourceLayout(
   return true;
 }
 
+struct SecondaryVaapiSurface
+{
+  VADisplay display{};
+  VASurfaceID surface{VA_INVALID_ID};
+  ExternalImageDeviceDomainIdentity domain;
+  VideoSourceLayout layout;
+};
+
+std::optional<SecondaryVaapiSurface> DescribeSecondaryVaapiSurface(
+    const AVFrame* frame,
+    ExternalImageDeviceDomainIdentity (*deviceIdentity)(const AVBufferRef*))
+{
+  // The FEL shader samples the EL using BL crop and texture dimensions.
+  // Admit only the uncropped, exact P010 geometry qualified by the native probe.
+  if (!frame || frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx ||
+      !frame->hw_frames_ctx->data || frame->hw_frames_ctx->size < sizeof(AVHWFramesContext) ||
+      frame->width <= 0 || frame->height <= 0 || frame->crop_left || frame->crop_top ||
+      frame->crop_right || frame->crop_bottom || !frame->buf[0])
+    return std::nullopt;
+  const auto* frames = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
+  if (frames->format != AV_PIX_FMT_VAAPI || frames->sw_format != AV_PIX_FMT_P010 ||
+      frames->width != frame->width || frames->height != frame->height || !frames->device_ctx ||
+      !frames->device_ref || frames->device_ref->size < sizeof(AVHWDeviceContext) ||
+      frames->device_ref->data != reinterpret_cast<const uint8_t*>(frames->device_ctx))
+    return std::nullopt;
+  if (frames->device_ctx->type != AV_HWDEVICE_TYPE_VAAPI || !frames->device_ctx->hwctx)
+    return std::nullopt;
+  const auto domain = deviceIdentity(frames->device_ref);
+  if (!domain.IsValid())
+    return std::nullopt;
+  const auto* device = static_cast<const AVVAAPIDeviceContext*>(frames->device_ctx->hwctx);
+  const auto surfaceValue = reinterpret_cast<uintptr_t>(frame->data[3]);
+  if (!device || !device->display || surfaceValue >= VA_INVALID_ID)
+    return std::nullopt;
+  auto layout = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+      frame->width, frame->height, frame->width, frame->height, AV_PIX_FMT_P010).layout;
+  layout.kind = VideoSourceLayoutKind::HARDWARE_PLANES;
+  if (!IsQualifiedHardwareSourceLayout(layout))
+    return std::nullopt;
+  return SecondaryVaapiSurface{device->display, static_cast<VASurfaceID>(surfaceValue),
+                               domain, std::move(layout)};
+}
+
+class CSecondaryVaapiFrameLifetime final : public IImportedSourceLifetime
+{
+public:
+  explicit CSecondaryVaapiFrameLifetime(OwnedSecondaryVideoContributorFrame frame)
+    : m_frame(std::move(frame))
+  {
+  }
+private:
+  OwnedSecondaryVideoContributorFrame m_frame;
+};
+
 VaapiDmaBufExportResult ExportFailure(LibplaceboOperationStatus status)
 {
   return {status, std::nullopt, std::nullopt, {}, {}, {}, {}};
@@ -139,6 +218,8 @@ CVaapiDmaBufExportAdapter::CVaapiDmaBufExportAdapter()
 
 CVaapiDmaBufExportAdapter::CVaapiDmaBufExportAdapter(VaapiDmaBufExportApi api) : m_api(api)
 {
+  if (!m_api.secondaryDeviceIdentity)
+    m_api.secondaryDeviceIdentity = VAAPI::CDecoder::SecondaryDecodeDeviceIdentity;
 }
 
 uint64_t CVaapiDmaBufExportAdapter::NextExportSequence()
@@ -220,41 +301,57 @@ CVaapiDmaBufExportAdapter::Export(
             UNSUPPORTED_SOURCE_RESOURCE);
   }
 
-  auto decodedImage =
-      KODI::VIDEO::DescribeDecodedImage(
-          layout);
-
-  if (!decodedImage)
-  {
-    return ExportFailure(
-        LibplaceboOperationStatus::
-            UNSUPPORTED_SOURCE_RESOURCE);
-  }
-
-  const ExternalImageExportIdentity
-      exportIdentity{
-          NextExportSequence(),
-          static_cast<uint64_t>(
-              picture->procPic.videoSurface)};
-
-  // Decoder-surface reuse barrier.
-  // Ownership semantics are unchanged.
   m_api.acquirePicture(*picture);
+  auto lifetime = std::make_unique<CVaapiImportedSourceLifetime>(*picture, m_api.releasePicture);
+  return ExportNative(picture->vadsp, picture->procPic.videoSurface, picture->procPic.fourcc,
+                      picture->renderNodeDeviceIdentity, std::move(lifetime), layout, resource,
+                      false);
+}
 
-  std::unique_ptr<IImportedSourceLifetime>
-      lifetime{
-          std::make_unique<
-              CVaapiImportedSourceLifetime>(
-              *picture,
-              m_api.releasePicture)};
+LibplaceboFrameImportAdmission CVaapiDmaBufExportAdapter::CanExportSecondary(
+    const SecondaryVideoContributorFrame& contributor) const
+{
+  return DescribeSecondaryVaapiSurface(contributor.GetDecodedFrame(),
+                                       m_api.secondaryDeviceIdentity)
+             ? LibplaceboFrameImportAdmission::ACCEPTED
+             : LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+}
+
+VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::ExportSecondary(
+    const SecondaryVideoContributorFrame& contributor, const LibplaceboResourceIdentity& resource)
+{
+  const auto surface = DescribeSecondaryVaapiSurface(contributor.GetDecodedFrame(),
+                                                     m_api.secondaryDeviceIdentity);
+  if (!surface)
+    return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+  OwnedSecondaryVideoContributorFrame frame{av_frame_clone(contributor.GetDecodedFrame())};
+  if (!frame)
+    return ExportFailure(LibplaceboOperationStatus::EXTERNAL_EXPORT_FAILED);
+  auto lifetime = std::make_unique<CSecondaryVaapiFrameLifetime>(std::move(frame));
+  return ExportNative(surface->display, surface->surface, VA_FOURCC_P010, surface->domain,
+                      std::move(lifetime), surface->layout, resource, true);
+}
+
+VaapiDmaBufExportResult CVaapiDmaBufExportAdapter::ExportNative(
+    VADisplay display, VASurfaceID surface, uint32_t fourcc,
+    const ExternalImageDeviceDomainIdentity& decodeDomain,
+    std::unique_ptr<IImportedSourceLifetime> lifetime,
+    const VideoSourceLayout& layout, const LibplaceboResourceIdentity& resource,
+    bool requireExactExtent)
+{
+  auto decodedImage = KODI::VIDEO::DescribeDecodedImage(layout);
+  if (!decodedImage)
+    return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+  const ExternalImageExportIdentity exportIdentity{NextExportSequence(),
+                                                    static_cast<uint64_t>(surface)};
 
   VADRMPRIMESurfaceDescriptor
       vaDescriptor{};
 
   const VAStatus exportStatus =
       m_api.exportSurface(
-          picture->vadsp,
-          picture->procPic.videoSurface,
+          display,
+          surface,
           VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
           VA_EXPORT_SURFACE_READ_ONLY |
               VA_EXPORT_SURFACE_SEPARATE_LAYERS,
@@ -335,8 +432,8 @@ CVaapiDmaBufExportAdapter::Export(
 
   const VAStatus syncStatus =
       m_api.syncSurface(
-          picture->vadsp,
-          picture->procPic.videoSurface);
+          display,
+          surface);
 
   if (syncStatus != VA_STATUS_SUCCESS)
   {
@@ -349,7 +446,7 @@ CVaapiDmaBufExportAdapter::Export(
   // the exported VA extent is physical and may include alignment padding.
   if (vaDescriptor.fourcc !=
           static_cast<uint32_t>(
-              picture->procPic.fourcc) ||
+              fourcc) ||
       vaDescriptor.width <
           decodedImage->decodedWidth ||
       vaDescriptor.height <
@@ -366,7 +463,7 @@ CVaapiDmaBufExportAdapter::Export(
                               "transportFourcc={} exportedFourcc={} "
                               "sourcePlanes={} exportedLayers={} "
                               "decoded={}x{} exported={}x{}",
-                              picture->procPic.fourcc, vaDescriptor.fourcc,
+                              fourcc, vaDescriptor.fourcc,
                               decodedImage->planes.size(), vaDescriptor.num_layers,
                               decodedImage->decodedWidth, decodedImage->decodedHeight,
                               vaDescriptor.width, vaDescriptor.height);
@@ -388,6 +485,8 @@ CVaapiDmaBufExportAdapter::Export(
   if (vaDescriptor.width != decodedImage->decodedWidth ||
       vaDescriptor.height != decodedImage->decodedHeight)
   {
+    if (requireExactExtent)
+      return ExportFailure(LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY);
     auto allocation = layout;
     allocation.cropRight +=
         vaDescriptor.width - layout.decodedWidth;
@@ -493,11 +592,6 @@ CVaapiDmaBufExportAdapter::Export(
             MALFORMED_EXTERNAL_DESCRIPTOR);
   }
 
-  const ExternalImageDeviceDomainIdentity
-      decodeDomain{
-          picture
-              ->renderNodeDeviceIdentity};
-
   if (!decodeDomain.IsValid())
   {
     return ExportFailure(
@@ -565,15 +659,62 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
   auto exported =
       m_exporter.Export(*request.picture->videoBuffer, request.picture->sourceColorState.layout,
                         request.resource);
-  if (exported.status != LibplaceboOperationStatus::SUCCESS || !exported.descriptor ||
-      !exported.decodedImage || !exported.sourceLifetime)
+  return RealizeExport(std::move(exported), request.resource,
+                       request.expectedExecutionContext, request.backend);
+}
+
+LibplaceboFrameImportAdmission CVaapiDmaBufFrameImporter::CanImportSecondary(
+    const LibplaceboSecondaryContributorImportRequest& request) const
+{
+  if (!request.IsStructurallyValid() || !request.contributor->IsValid() ||
+      !request.resource.auxiliaryIdentity ||
+      request.resource.auxiliaryIdentity->resourceId !=
+          request.contributor->GetIdentity().packetSequence ||
+      request.resource.auxiliaryIdentity->lifetimeGeneration !=
+          request.contributor->GetFacts().decoderEpoch)
+    return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+
+  const AVFrame* frame = request.contributor->GetDecodedFrame();
+  if (!frame || frame->format != AV_PIX_FMT_VAAPI || !frame->hw_frames_ctx)
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  return m_exporter.CanExportSecondary(*request.contributor);
+}
+
+LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::ImportSecondary(
+    const LibplaceboSecondaryContributorImportRequest& request)
+{
+  const auto admission = CanImportSecondary(request);
+  if (admission != LibplaceboFrameImportAdmission::ACCEPTED)
+    return {admission == LibplaceboFrameImportAdmission::STALE_CONTEXT
+                ? LibplaceboOperationStatus::STALE_CONTEXT
+            : admission == LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE
+                ? LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE
+                : LibplaceboOperationStatus::INVALID_REQUEST,
+            std::nullopt};
+
+  auto exported = m_exporter.ExportSecondary(*request.contributor, request.resource);
+  if (exported.status == LibplaceboOperationStatus::SUCCESS && exported.sourceLifetime)
+    exported.sourceLifetime = std::make_unique<CSecondaryVaapiImportedSourceLifetime>(
+        request.contributor, std::move(exported.sourceLifetime));
+  return RealizeExport(std::move(exported), request.resource,
+                       request.expectedExecutionContext, request.backend);
+}
+
+LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::RealizeExport(
+    VaapiDmaBufExportResult exported, const LibplaceboResourceIdentity& resource,
+    const GraphicsExecutionContextIdentity& expectedContext,
+    const LibplaceboBackendSnapshot& backend)
+{
+  if (exported.status != LibplaceboOperationStatus::SUCCESS)
     return {exported.status, std::nullopt};
+  if (!exported.descriptor || !exported.decodedImage || !exported.sourceLifetime)
+    return {LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
 
   const auto liveBackend = m_backend.Snapshot();
-  if (!liveBackend.IsReady() || liveBackend.executionContext != request.expectedExecutionContext ||
-      liveBackend.executionDomain != request.backend.executionDomain)
+  if (!liveBackend.IsReady() || liveBackend.executionContext != expectedContext ||
+      liveBackend.executionDomain != backend.executionDomain)
     return {LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
-  const auto executionLease = m_backend.AcquireExecutionLease(request.expectedExecutionContext,
+  const auto executionLease = m_backend.AcquireExecutionLease(expectedContext,
                                                               liveBackend.executionDomain);
   if (!executionLease.IsAccepted())
   {
@@ -599,17 +740,17 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
   }
 
   const auto readinessAdmission = ValidateProducerReadiness(
-      exported.readiness ? &*exported.readiness : nullptr, request.resource, importDomain,
-      request.expectedExecutionContext, exported.exportIdentity);
+      exported.readiness ? &*exported.readiness : nullptr, resource, importDomain,
+      expectedContext, exported.exportIdentity);
   if (readinessAdmission != ProducerReadinessValidation::READY)
     return {LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED, std::nullopt};
 
   const auto executionContextObservation = m_contextObserver.Observe();
-  if (!executionContextObservation.IsCurrentFor(request.expectedExecutionContext))
+  if (!executionContextObservation.IsCurrentFor(expectedContext))
     return {LibplaceboOperationStatus::STALE_CONTEXT, std::nullopt};
 
   LibplaceboDmaBufImportRequest directRequest{
-      &*exported.descriptor, request.resource, request.expectedExecutionContext,
+      &*exported.descriptor, resource, expectedContext,
       liveBackend,           executionLease,   importDomain,
       *exported.decodedImage, executionContextObservation, exported.exportIdentity,
       exported.readiness};
@@ -627,7 +768,12 @@ LibplaceboFrameImportResult CVaapiDmaBufFrameImporter::Import(
 LibplaceboOperationStatus CVaapiDmaBufFrameImporter::Retire(
     LibplaceboImportedResourceBundle& imported, const LibplaceboBackendSnapshot& backend)
 {
-  return m_realizer->Retire(imported, backend);
+  const auto status = m_realizer->Retire(imported, backend);
+  // A failed retirement cannot discharge the source-surface ownership.
+  if (status == LibplaceboOperationStatus::SUCCESS && imported.resource.IsPresentation() &&
+      imported.resource.presentation.role == PresentationResourceRole::ENHANCEMENT_LAYER)
+    imported.sourceLifetime.reset();
+  return status;
 }
 
 } // namespace KODI::VIDEO::LIBPLACEBO

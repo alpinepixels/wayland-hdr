@@ -978,6 +978,10 @@ protected:
   [[nodiscard]] bool ValidatePresentationTargetUse(
       const RendererPresentationAuthorization& authorization) const;
 
+  // Called with both state and presentation locks held. This only observes a
+  // current wait boundary; it cannot consume a selection or release a resource.
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point>
+  ObserveCompatibilitySelectionDeadlineLocked(const PresentationFrame& current) const;
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrentLocked(
       const EarlyVideoSelectionWindow& observed, const char** blocker = nullptr) const;
   [[nodiscard]] bool HasIndependentSelectionReservationLocked(
@@ -1015,7 +1019,8 @@ protected:
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const CClockSync* proposedClockSync = nullptr,
       std::optional<double> unadjustedRenderPts = std::nullopt,
-      int64_t targetVblankNs = 0);
+      int64_t targetVblankNs = 0,
+      std::optional<std::chrono::steady_clock::time_point> compatibilitySampleTime = std::nullopt);
   SchedulerCycleDiagnostic BuildSchedulerCycleDiagnostic(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision,
@@ -1762,6 +1767,18 @@ protected:
   uint64_t m_earlyVideoSelectionGeneration{};
   uint64_t m_ownerVideoSelectionGeneration{};
   std::optional<EarlyVideoSelectionWindow> m_earlyVideoSelection;
+  // Read-only projection of the last accepted compatibility WAIT. Invalidated
+  // at the next media selection pass and checked against the live frontier.
+  struct CompatibilitySelectionWake
+  {
+    KODI::VIDEO::PresentationUnit current;
+    KODI::VIDEO::PresentationUnit next;
+    uint64_t lifecycleGeneration{};
+    uint64_t playbackGeneration{};
+    double displayPeriodUs{};
+    std::chrono::steady_clock::time_point deadline;
+  };
+  std::optional<CompatibilitySelectionWake> m_compatibilitySelectionWake; // m_presentlock
   uint64_t m_frameMoveCount{0};
   uint64_t m_prepareNextRenderCount{0};
   uint64_t m_schedulerEvaluationCount{0};

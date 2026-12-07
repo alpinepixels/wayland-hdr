@@ -1,3 +1,4 @@
+#include "guilib/GUIProgressControl.h"
 #include "guilib/GUITexture.h"
 
 #include <gtest/gtest.h>
@@ -11,6 +12,23 @@ public:
 
   CGUITexture* Clone() const override { return nullptr; }
   using CGUITexture::ConsumeDrawItem;
+
+  // Geometry-only resident frame: Process/CalculateSize use the array size and
+  // dimensions, not GPU pixels. No texture manager or backend registration needed.
+  void LoadStaticFrameForLayout()
+  {
+    m_texture.Reset();
+    m_texture.m_textures.emplace_back();
+    m_texture.m_width = m_texture.m_texWidth = 16;
+    m_texture.m_height = m_texture.m_texHeight = 8;
+    m_frameWidth = 16.0f;
+    m_frameHeight = 8.0f;
+    m_isAllocated = NORMAL;
+    m_lastReadyState.reset();
+    m_invalid = true;
+  }
+
+  bool VisibleForLayout() const { return m_visible; }
 
   int beginCount{0};
   int drawCount{0};
@@ -30,6 +48,14 @@ protected:
     drawnOrientation = orientation;
   }
   void End() override { ++endCount; }
+};
+
+// Expose the exact helper used by both non-reveal progress layout branches,
+// without replacing the application's global GUI texture factory.
+class ProgressFillLayout : public CGUIProgressControl
+{
+public:
+  using CGUIProgressControl::UpdateFillTextureWidth;
 };
 
 GUITextureDrawItem MakeItem()
@@ -86,4 +112,60 @@ TEST(GUITextureDrawItem, BlendPoliciesAreSemanticAndDistinct)
 {
   EXPECT_NE(GUITextureBlendPolicy::OPAQUE, GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER);
   EXPECT_NE(GUITextureBlendPolicy::ACCUMULATOR_SOURCE_OVER, GUITextureBlendPolicy::HDR_SOURCE_OVER);
+}
+
+TEST(GUITextureDrawItem, EmptyProgressFillDoesNotReinvalidateAfterLayout)
+{
+  TestGUITexture texture;
+  texture.LoadStaticFrameForLayout();
+  texture.Process(1);
+
+  EXPECT_TRUE(ProgressFillLayout::UpdateFillTextureWidth(texture, 0.0f));
+  texture.Process(2);
+  EXPECT_FALSE(texture.VisibleForLayout());
+  for (unsigned int time = 3; time < 8; ++time)
+  {
+    // Before the fix SetWidth(0) and CalculateSize repeatedly disagree.
+    EXPECT_FALSE(ProgressFillLayout::UpdateFillTextureWidth(texture, 0.0f));
+    EXPECT_FALSE(texture.Process(time));
+  }
+}
+
+TEST(GUITextureDrawItem, ProgressFillTransitionsAndResourceRecreation)
+{
+  TestGUITexture texture;
+  texture.LoadStaticFrameForLayout();
+  texture.Process(1);
+
+  EXPECT_TRUE(ProgressFillLayout::UpdateFillTextureWidth(texture, 25.0f));
+  EXPECT_TRUE(texture.Process(2));
+  EXPECT_TRUE(texture.VisibleForLayout());
+  EXPECT_FLOAT_EQ(texture.GetRenderRect().Width(), 25.0f);
+  EXPECT_FALSE(ProgressFillLayout::UpdateFillTextureWidth(texture, 25.0f));
+  EXPECT_FALSE(texture.Process(3));
+
+  EXPECT_TRUE(ProgressFillLayout::UpdateFillTextureWidth(texture, 0.0f));
+  texture.Process(4);
+  EXPECT_FALSE(texture.VisibleForLayout());
+
+  // Recreate the static frame while empty; one resource invalidation is allowed,
+  // but the next identical layout must not start the autosizing loop again.
+  texture.LoadStaticFrameForLayout();
+  texture.Process(5);
+  EXPECT_FALSE(ProgressFillLayout::UpdateFillTextureWidth(texture, 0.0f));
+  EXPECT_FALSE(texture.Process(6));
+  EXPECT_FALSE(texture.VisibleForLayout());
+
+  EXPECT_TRUE(ProgressFillLayout::UpdateFillTextureWidth(texture, 0.5f));
+  EXPECT_TRUE(texture.Process(7));
+  EXPECT_TRUE(texture.VisibleForLayout());
+  EXPECT_FLOAT_EQ(texture.GetRenderRect().Width(), 0.5f);
+  EXPECT_FALSE(ProgressFillLayout::UpdateFillTextureWidth(texture, 0.5f));
+  EXPECT_FALSE(texture.Process(8));
+
+  EXPECT_TRUE(ProgressFillLayout::UpdateFillTextureWidth(texture, -1.0f));
+  texture.Process(9);
+  EXPECT_FALSE(texture.VisibleForLayout());
+  EXPECT_FALSE(ProgressFillLayout::UpdateFillTextureWidth(texture, -1.0f));
+  EXPECT_FALSE(texture.Process(10));
 }

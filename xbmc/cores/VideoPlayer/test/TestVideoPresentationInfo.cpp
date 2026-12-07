@@ -6,6 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoPresentationInfo.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoSettingsCapabilities.h"
@@ -631,4 +632,384 @@ TEST(TestVideoPresentationInfo, DolbyVisionSourceMetadataCopiesByValue)
   const auto copy = source;
   EXPECT_EQ(copy.color.dolbyVisionSignal.signalEotf, 2084);
   EXPECT_EQ(copy.color.dolbyVisionSignal.sourceDiagonal, 42);
+}
+
+namespace
+{
+KODI::APPLICATION::GlRetainedCompositionWitness MakeGlCompositionWitness()
+{
+  KODI::APPLICATION::GlRetainedCompositionWitness witness;
+  witness.command = MakeObservationCommand();
+  witness.frame = witness.command.authorization.identity;
+  witness.handle = witness.command.authorization.handle;
+  witness.rendererGeneration = 17;
+  witness.semanticGeometry = {18};
+  witness.surface = {19};
+  witness.drawable.configuredExtent = {3840, 2160};
+  witness.drawable.logicalSurfaceExtent = {3840, 2160};
+  witness.drawable.drawableExtent = {3840, 2160};
+  witness.drawable.generation = KODI::WINDOWING::PresentationGeneration{20};
+  witness.drawable.drawableGeneration = KODI::WINDOWING::PresentationDrawableGeneration{21};
+  witness.gui = GuiCompositeResourceIdentity{22};
+  witness.guiWork = 23;
+  witness.outputLifetime = 24;
+  witness.outputBinding = 25;
+  witness.imageDescription = 26;
+  witness.encoding = OutputSurfaceEncoding::PQ;
+  const auto use = PhysicalOutputTarget(19, 21, 30);
+  witness.targetBinding = PresentationTargetRealizationBinding{
+      use.targetGeneration, use.targetIdentity,
+      {{KODI::RENDERING::GraphicsBackendType::OPENGL,
+        KODI::RENDERING::GraphicsPhysicalDeviceIdentity{7}, 8}, 9}};
+  return witness;
+}
+} // unnamed namespace
+
+TEST(TestVideoPresentationInfo, GlCompositionRequiresFreshExactNativeSubmission)
+{
+  using namespace KODI::APPLICATION;
+  const auto before = MakeGlCompositionWitness();
+  ASSERT_TRUE(before.IsValid());
+  auto after = before;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(before, after));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(before, after));
+  after.submission = 31;
+  EXPECT_TRUE(CanAdoptGlRetainedComposition(before, after));
+  EXPECT_TRUE(CanReuseGlRetainedComposition(after, after));
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(after, after));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(after, before));
+  auto stale = after;
+  --stale.submission;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(after, stale));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(after, stale));
+  GlRetainedCompositionWitness invalid;
+  auto invalidAfter = invalid;
+  invalidAfter.submission = 1;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(invalid, invalidAfter));
+}
+
+TEST(TestVideoPresentationInfo, GlCompositionRejectsChangedFrameAndPhysicalLifetimes)
+{
+  using namespace KODI::APPLICATION;
+  auto before = MakeGlCompositionWitness();
+  before.submission = 31;
+  const auto reject = [&](auto mutate)
+  {
+    auto next = before;
+    mutate(next);
+    EXPECT_FALSE(CanReuseGlRetainedComposition(before, next));
+    ++next.submission;
+    EXPECT_FALSE(CanAdoptGlRetainedComposition(before, next));
+  };
+  reject([](auto& w) { ++w.frame.sequence; ++w.command.authorization.identity.sequence; });
+  reject([](auto& w) { ++w.frame.timelineGeneration; ++w.command.authorization.identity.timelineGeneration; });
+  reject([](auto& w) { ++w.handle.generation; ++w.command.authorization.handle.generation; });
+  reject([](auto& w) { ++w.rendererGeneration; });
+  reject([](auto& w) { ++w.semanticGeometry.value; });
+  reject([](auto& w) { ++w.surface.generation; });
+  reject([](auto& w) { ++w.drawable.drawableGeneration->value; });
+  reject([](auto& w) { w.drawable.drawableExtent = {1920, 1080}; });
+  reject([](auto& w) { ++w.gui.generation; });
+  reject([](auto& w) { ++w.guiWork; });
+  reject([](auto& w) { ++w.outputLifetime; });
+  reject([](auto& w) { ++w.outputBinding; });
+  reject([](auto& w) { ++w.imageDescription; });
+  reject([](auto& w) { w.encoding = OutputSurfaceEncoding::SDR; });
+  reject([](auto& w) { ++w.command.mailboxGeneration; });
+  reject([](auto& w) { ++w.command.qualificationGeneration; });
+}
+
+TEST(TestVideoPresentationInfo, GlCompositionReusesOnlyProcessedCacheLevelWork)
+{
+  using namespace KODI::APPLICATION;
+  CApplicationWakeSignal work;
+  work.Notify(ApplicationWakeReason::GUI_STATE);
+  auto submitted = MakeGlCompositionWitness();
+  submitted.submission = 31;
+  submitted.guiWork = work.SnapshotGuiWork();
+  submitted.guiWorkExceptPlayerCacheLevel = work.SnapshotGuiWorkExceptPlayerCacheLevel();
+
+  work.Notify(ApplicationWakeReason::PLAYER_CACHE_LEVEL);
+  auto current = submitted;
+  current.guiWork = work.SnapshotGuiWork();
+  current.guiWorkExceptPlayerCacheLevel = work.SnapshotGuiWorkExceptPlayerCacheLevel();
+  ASSERT_GT(current.guiWork, submitted.guiWork);
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, current));
+  EXPECT_TRUE(CanReuseGlRetainedComposition(submitted, current, true));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(current, submitted, true));
+  auto missing = current;
+  missing.guiWorkExceptPlayerCacheLevel.reset();
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, missing, true));
+  auto foreign = current;
+  ++foreign.gui.generation;
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, foreign, true));
+  auto fresh = current;
+  ++fresh.submission;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(submitted, fresh));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, fresh, true));
+
+  // Any non-cache GUI obligation must still revoke the witness, even if a
+  // subsequent cache notification is the most recent global generation.
+  for (const auto reason : {ApplicationWakeReason::GUI_STATE, ApplicationWakeReason::APP_INPUT,
+                           ApplicationWakeReason::MESSAGE, ApplicationWakeReason::UNSPECIFIED})
+  {
+    work.Notify(reason);
+    work.Notify(ApplicationWakeReason::PLAYER_CACHE_LEVEL);
+    current.guiWork = work.SnapshotGuiWork();
+    current.guiWorkExceptPlayerCacheLevel = work.SnapshotGuiWorkExceptPlayerCacheLevel();
+    EXPECT_FALSE(CanReuseGlRetainedComposition(submitted, current, true));
+  }
+}
+
+TEST(TestVideoPresentationInfo, GlRetainedCompositionKeepsCompatibilityRefreshServicing)
+{
+  using namespace KODI::APPLICATION;
+  const auto high = GlCompatibilityRefreshInterval(144.0f);
+  const auto low = GlCompatibilityRefreshInterval(24.0f);
+  ASSERT_TRUE(high);
+  ASSERT_TRUE(low);
+  EXPECT_NEAR((std::chrono::duration<double, std::milli>(*high).count()), 1000.0 / 144.0, 0.001);
+  EXPECT_NEAR((std::chrono::duration<double, std::milli>(*low).count()), 1000.0 / 24.0, 0.001);
+  EXPECT_FALSE(GlCompatibilityRefreshInterval(0.0f));
+  EXPECT_FALSE(GlCompatibilityRefreshInterval(-1.0f));
+}
+
+TEST(TestVideoPresentationInfo, GlCompatibilityWaitUsesExactSelectionAndServiceBound)
+{
+  using namespace KODI::APPLICATION;
+  using namespace std::chrono_literals;
+  const auto now = std::chrono::steady_clock::time_point{} + 1s;
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now + 12ms), now + 12ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now + 40ms), now + 15ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now + 2ms), now + 2ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, now - 1ms), now - 1ms);
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 144.0f, std::nullopt),
+            now + *GlCompatibilityRefreshInterval(144.0f));
+  EXPECT_EQ(GlCompatibilityOwnerDeadline(now, 24.0f, now + 80ms),
+            now + *GlCompatibilityRefreshInterval(24.0f));
+  EXPECT_FALSE(GlCompatibilityOwnerDeadline(now, 0.0f, now + 10ms));
+
+  auto submitted = MakeGlCompositionWitness();
+  submitted.submission = 10;
+  auto current = submitted;
+  current.compatibilitySelectionDeadline = now + 12ms;
+  EXPECT_TRUE(CanReuseGlRetainedComposition(submitted, current));
+}
+
+TEST(TestVideoPresentationInfo, GlCompositionAdoptsLaterPictureUnderUnchangedOutput)
+{
+  using namespace KODI::APPLICATION;
+  auto before = MakeGlCompositionWitness();
+  ++before.frame.sequence;
+  ++before.handle.generation;
+  ASSERT_TRUE(before.IsValid());
+  auto after = before;
+  after.submission = 31;
+  EXPECT_TRUE(CanAdoptGlRetainedComposition(before, after));
+  EXPECT_TRUE(CanReuseGlRetainedComposition(after, after));
+  auto next = after;
+  ++next.frame.sequence;
+  ++next.handle.generation;
+  EXPECT_TRUE(next.IsValid());
+  EXPECT_FALSE(CanReuseGlRetainedComposition(after, next));
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(after, next));
+  auto wrongTimeline = after;
+  ++wrongTimeline.frame.timelineGeneration;
+  EXPECT_FALSE(wrongTimeline.IsValid());
+  auto wrongEpoch = after;
+  ++wrongEpoch.frame.epoch;
+  EXPECT_FALSE(wrongEpoch.IsValid());
+  auto futureCommand = after;
+  futureCommand.command.authorization.identity.sequence = after.frame.sequence + 1;
+  EXPECT_FALSE(futureCommand.IsValid());
+}
+
+TEST(TestVideoPresentationInfo, StableOutputObservationKeepsPictureAndReceiptIndependent)
+{
+  const auto command = MakeObservationCommand();
+  VideoPresentationInfo info;
+  info.valid = true;
+  info.current = true;
+  info.identity = {3, 5, 5};
+  info.handle = {2, 10};
+  info.colorPolicy.disposition = PolicyDisposition::SUPPORTED;
+  info.colorPolicy.desiredOutput = command.policy.desiredOutput;
+  info.colorPolicy.rendererGeneration = command.policy.rendererGeneration;
+  info.colorPolicy.displayGeneration = command.policy.displayGeneration;
+  info.colorPolicy.settingsGeneration = command.policy.settingsGeneration;
+  info.colorPolicy.execution = command.policy.execution;
+  info.colorPolicy.safeFallbackExecution = command.policy.safeFallbackExecution;
+  info.colorPolicy.outputEnvironment = command.policy.outputEnvironment;
+  constexpr uint64_t generation = 17;
+  QualifiedNativePresentationSubmissionObservation receipt;
+  receipt.publicationGeneration = 31;
+  receipt.identity = info.identity;
+  receipt.handle = info.handle;
+  receipt.rendererExecutionGeneration = generation;
+  receipt.outputCommand = command;
+
+  const auto observation = ObserveStablePresentationOutput(info, generation, command, receipt);
+  ASSERT_TRUE(observation);
+  ASSERT_TRUE(observation->nativeSubmission);
+  EXPECT_EQ(observation->nativeSubmission->identity, info.identity);
+  EXPECT_EQ(observation->command.authorization.identity, command.authorization.identity);
+  EXPECT_FALSE(info.qualifiedOutput);
+  EXPECT_FALSE(info.presentedOutput);
+
+  const auto before = ObserveStablePresentationOutput(info, generation, command, std::nullopt);
+  ASSERT_TRUE(before);
+  EXPECT_FALSE(before->nativeSubmission);
+  const auto noReceipt = [&](auto mutate)
+  {
+    auto stale = receipt;
+    mutate(stale);
+    const auto result = ObserveStablePresentationOutput(info, generation, command, stale);
+    ASSERT_TRUE(result);
+    EXPECT_FALSE(result->nativeSubmission);
+  };
+  noReceipt([](auto& r) { --r.identity.sequence; });
+  noReceipt([](auto& r) { ++r.handle.generation; });
+  noReceipt([](auto& r) { ++r.rendererExecutionGeneration; });
+  noReceipt([](auto& r) { ++r.outputCommand.mailboxGeneration; });
+  noReceipt([](auto& r) { ++r.outputCommand.qualificationGeneration; });
+  noReceipt([](auto& r) { r.publicationGeneration = 0; });
+
+  const auto reject = [&](auto mutate)
+  {
+    auto changed = info;
+    mutate(changed);
+    EXPECT_FALSE(ObserveStablePresentationOutput(changed, generation, command, receipt));
+  };
+  reject([](auto& i) { ++i.identity.epoch; });
+  reject([](auto& i) { ++i.identity.timelineGeneration; });
+  reject([](auto& i) { i.identity.sequence = 1; });
+  reject([](auto& i) { i.current = false; });
+  reject([](auto& i) { ++i.colorPolicy.rendererGeneration; });
+  reject([](auto& i) { ++i.colorPolicy.displayGeneration; });
+  reject([](auto& i) { ++i.colorPolicy.settingsGeneration; });
+  reject([](auto& i) { i.colorPolicy.desiredOutput.renderTarget.peakLuminanceNits = 400.0F; });
+  reject([](auto& i) { i.colorPolicy.disposition = PolicyDisposition::INVALID_INPUT; });
+  EXPECT_FALSE(ObserveStablePresentationOutput(info, 0, command, receipt));
+}
+
+TEST(TestVideoPresentationInfo, StableOutputAdmitsLaterTargetUseUnderUnchangedCommand)
+{
+  const auto command = MakeObservationCommand();
+  ASSERT_FALSE(command.authorization.targetUse);
+  VideoPresentationInfo info;
+  info.valid = true;
+  info.current = true;
+  info.identity = {3, 5, 5};
+  info.handle = {2, 10};
+  info.colorPolicy.disposition = PolicyDisposition::SUPPORTED;
+  info.colorPolicy.desiredOutput = command.policy.desiredOutput;
+  info.colorPolicy.rendererGeneration = command.policy.rendererGeneration;
+  info.colorPolicy.displayGeneration = command.policy.displayGeneration;
+  info.colorPolicy.settingsGeneration = command.policy.settingsGeneration;
+  info.colorPolicy.execution = command.policy.execution;
+  info.colorPolicy.safeFallbackExecution = command.policy.safeFallbackExecution;
+  info.colorPolicy.outputEnvironment = command.policy.outputEnvironment;
+  constexpr uint64_t generation = 17;
+  info.targetUse = PhysicalOutputTarget(19, 21, 30);
+  ASSERT_TRUE(info.targetUse->IsValid());
+  const PresentationTargetRealizationBinding binding{
+      info.targetUse->targetGeneration, info.targetUse->targetIdentity,
+      {{KODI::RENDERING::GraphicsBackendType::OPENGL,
+        KODI::RENDERING::GraphicsPhysicalDeviceIdentity{7}, 8}, 9}};
+  ASSERT_TRUE(binding.IsStructurallyValid());
+  info.presentationTarget.emplace();
+  info.presentationTarget->active = PresentationTargetInstance{
+      binding.targetIdentity, binding.targetGeneration, PresentationTargetLifecycle::ACTIVE,
+      PresentationTargetUseAdmission::OPEN};
+  info.targetRealization.emplace();
+  info.targetRealization->participation = PresentationTargetRealizationParticipation::PARTICIPATING;
+  info.targetRealization->current = true;
+  info.targetRealization->rendererExecutionGeneration = generation;
+  info.targetRealization->realizationIdentity = binding.realizationIdentity;
+  info.targetRealization->realization = PresentationTargetRealizationObservation{
+      binding, PresentationTargetRealizationLifecycle::READY, true};
+  QualifiedNativePresentationSubmissionObservation receipt;
+  receipt.publicationGeneration = 31;
+  receipt.identity = info.identity;
+  receipt.handle = info.handle;
+  receipt.rendererExecutionGeneration = generation;
+  receipt.outputCommand = command;
+  const auto observation = ObserveStablePresentationOutput(info, generation, command, receipt);
+  ASSERT_TRUE(observation);
+  ASSERT_TRUE(observation->nativeSubmission);
+  EXPECT_EQ(observation->nativeSubmission->identity, info.identity);
+  EXPECT_FALSE(observation->command.authorization.targetUse);
+  ASSERT_TRUE(observation->targetBinding);
+  EXPECT_EQ(*observation->targetBinding, binding);
+
+  // Exercise the exact explicit snapshots supplied by RenderManager, not just
+  // the optional reporting fields on VideoPresentationInfo.
+  const auto target = *info.presentationTarget;
+  const auto participant = *info.targetRealization;
+  info.presentationTarget.reset();
+  info.targetRealization.reset();
+  const auto before = ObserveStablePresentationOutput(info, generation, command, std::nullopt,
+                                                       &target, &participant);
+  ASSERT_TRUE(before);
+  ASSERT_TRUE(before->targetBinding);
+  EXPECT_FALSE(before->nativeSubmission);
+  const auto after = ObserveStablePresentationOutput(info, generation, command, receipt,
+                                                      &target, &participant);
+  ASSERT_TRUE(after);
+  ASSERT_TRUE(after->nativeSubmission);
+  ASSERT_TRUE(after->targetBinding);
+  auto witnessBefore = MakeGlCompositionWitness();
+  witnessBefore.frame = info.identity;
+  witnessBefore.handle = info.handle;
+  witnessBefore.command = before->command;
+  witnessBefore.targetBinding = before->targetBinding;
+  auto witnessAfter = witnessBefore;
+  witnessAfter.command = after->command;
+  witnessAfter.targetBinding = after->targetBinding;
+  witnessAfter.submission = after->nativeSubmission->publicationGeneration;
+  ASSERT_TRUE(witnessBefore.IsValid());
+  EXPECT_TRUE(KODI::APPLICATION::CanAdoptGlRetainedComposition(witnessBefore, witnessAfter));
+  EXPECT_TRUE(KODI::APPLICATION::CanReuseGlRetainedComposition(witnessAfter, witnessAfter));
+  auto replaced = witnessAfter;
+  ++replaced.targetBinding->realizationIdentity.targetGeneration;
+  EXPECT_FALSE(KODI::APPLICATION::CanReuseGlRetainedComposition(witnessAfter, replaced));
+  replaced = witnessAfter;
+  ++replaced.targetBinding->targetGeneration.value;
+  EXPECT_FALSE(KODI::APPLICATION::CanReuseGlRetainedComposition(witnessAfter, replaced));
+  replaced = witnessAfter;
+  replaced.targetBinding.reset();
+  EXPECT_FALSE(replaced.IsValid());
+
+  EXPECT_FALSE(ObserveStablePresentationOutput(info, generation, command, receipt));
+  auto closed = target;
+  closed.active->useAdmission = PresentationTargetUseAdmission::CLOSED;
+  EXPECT_FALSE(ObserveStablePresentationOutput(info, generation, command, receipt, &closed,
+                                               &participant));
+  auto changedTarget = target;
+  ++changedTarget.active->generation.value;
+  EXPECT_FALSE(ObserveStablePresentationOutput(info, generation, command, receipt, &changedTarget,
+                                               &participant));
+  const auto rejectParticipant = [&](auto mutate)
+  {
+    auto changed = participant;
+    mutate(changed);
+    EXPECT_FALSE(ObserveStablePresentationOutput(info, generation, command, receipt, &target,
+                                                 &changed));
+  };
+  rejectParticipant([](auto& p) { ++p.rendererExecutionGeneration; });
+  rejectParticipant([](auto& p) { p.current = false; });
+  rejectParticipant([](auto& p) { p.realization->current = false; });
+  rejectParticipant([](auto& p) { p.realization->lifecycle = PresentationTargetRealizationLifecycle::RETIRING; });
+  rejectParticipant([](auto& p) { ++p.realizationIdentity->targetGeneration; });
+  rejectParticipant([](auto& p) { p.realizationIdentity.reset(); });
+  auto wrongCommand = command;
+  wrongCommand.authorization.targetUse = PhysicalOutputTarget(19, 21, 31);
+  EXPECT_FALSE(ObserveStablePresentationOutput(info, generation, wrongCommand, receipt, &target,
+                                               &participant));
+  auto stale = receipt;
+  --stale.identity.sequence;
+  const auto staleObservation = ObserveStablePresentationOutput(info, generation, command, stale,
+                                                                &target, &participant);
+  ASSERT_TRUE(staleObservation);
+  EXPECT_FALSE(staleObservation->nativeSubmission);
 }

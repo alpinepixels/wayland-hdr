@@ -53,6 +53,18 @@ public:
   [[nodiscard]] virtual VaapiDmaBufExportResult Export(CVideoBuffer& buffer,
                                                        const VideoSourceLayout& layout,
                                                        const LibplaceboResourceIdentity& resource) = 0;
+  // Native secondary export must qualify its own frame and device. Default
+  // to unsupported until the concrete exporter can prove those facts.
+  [[nodiscard]] virtual LibplaceboFrameImportAdmission CanExportSecondary(
+      const SecondaryVideoContributorFrame&) const
+  {
+    return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+  }
+  [[nodiscard]] virtual VaapiDmaBufExportResult ExportSecondary(
+      const SecondaryVideoContributorFrame&, const LibplaceboResourceIdentity&)
+  {
+    return {};
+  }
 };
 
 /*!
@@ -77,10 +89,18 @@ public:
       const LibplaceboFrameImportRequest& request) const override;
   [[nodiscard]] LibplaceboFrameImportResult Import(
       const LibplaceboFrameImportRequest& request) override;
+  [[nodiscard]] LibplaceboFrameImportAdmission CanImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) const override;
+  [[nodiscard]] LibplaceboFrameImportResult ImportSecondary(
+      const LibplaceboSecondaryContributorImportRequest& request) override;
   [[nodiscard]] LibplaceboOperationStatus Retire(LibplaceboImportedResourceBundle& imported,
                                                  const LibplaceboBackendSnapshot& backend) override;
 
 private:
+  [[nodiscard]] LibplaceboFrameImportResult RealizeExport(
+      VaapiDmaBufExportResult exported, const LibplaceboResourceIdentity& resource,
+      const GraphicsExecutionContextIdentity& expectedContext,
+      const LibplaceboBackendSnapshot& backend);
   ILibplaceboBackend& m_backend;
   const IExternalImageDeviceDomainProvider& m_importDomain;
   IVaapiDmaBufExportAdapter& m_exporter;

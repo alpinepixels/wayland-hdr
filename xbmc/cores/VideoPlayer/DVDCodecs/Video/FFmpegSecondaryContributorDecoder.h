@@ -142,7 +142,8 @@ public:
 
   [[nodiscard]] static bool IsDoviSplitElAvailable() noexcept;
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus Initialize(const AVCodecParameters& input,
-                                                                    AVRational timeBase);
+                                                                    AVRational timeBase,
+                                                                    AVBufferRef* hardwareDevice = nullptr);
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus Submit(OwnedFFmpegVideoPacket packet);
   [[nodiscard]] bool HasReservedSubmission(
       const SourceContributorIdentity& identity) const noexcept
@@ -197,6 +198,9 @@ public:
 private:
   friend class FFmpegSecondaryContributorDecoderTestAccess;
 
+  static AVPixelFormat GetVulkanFormat(AVCodecContext* context, const AVPixelFormat* formats);
+  static AVPixelFormat GetVaapiFormat(AVCodecContext* context, const AVPixelFormat* formats);
+
   struct FfmpegOperations
   {
     int (*bsfSendPacket)(AVBSFContext*, AVPacket*){av_bsf_send_packet};
@@ -245,6 +249,7 @@ private:
   AVBSFContext* m_splitter{nullptr};
   AVCodecContext* m_decoder{nullptr};
   AVRational m_timeBase{0, 1};
+  int m_lastOutputFormat{AV_PIX_FMT_NONE};
   uint32_t m_activeDecoderEpoch{0};
   uint64_t m_inputsSinceReset{0};
   FFmpegSecondaryContributorSubmissionGuard m_submissionGuard;

@@ -316,9 +316,28 @@ LibplaceboFrameBuildResult CLibplaceboSourceFrameBuilder::BuildPrimary(
 
     const auto& importedEnhancement = enhancementBorrow.Bundle();
     pl_frame enhancementFrame{};
-    enhancementFrame.num_planes = importedEnhancement.planes.size();
-    for (std::size_t index = 0; index < importedEnhancement.planes.size(); ++index)
-      enhancementFrame.planes[index] = importedEnhancement.planes[index].plane;
+    if (importedEnhancement.importer == LibplaceboFrameImporterKind::VULKAN_FRAME)
+    {
+      const auto& mapped = importedEnhancement.mappedFrame;
+      if (!mapped || !mapped->acquire || !mapped->release || !mapped->user_data ||
+          mapped->num_planes != static_cast<int>(importedEnhancement.planes.size()))
+        return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
+
+      // The contributor borrow keeps the original mapping alive. libplacebo
+      // independently acquires and releases this non-owning EL frame copy.
+      enhancementFrame = *mapped;
+      for (std::size_t index = 0; index < importedEnhancement.planes.size(); ++index)
+      {
+        if (enhancementFrame.planes[index].texture != importedEnhancement.planes[index].texture)
+          return {LibplaceboFrameBuildStatus::INVALID_IMPORTED_RESOURCE, std::nullopt};
+      }
+    }
+    else
+    {
+      enhancementFrame.num_planes = importedEnhancement.planes.size();
+      for (std::size_t index = 0; index < importedEnhancement.planes.size(); ++index)
+        enhancementFrame.planes[index] = importedEnhancement.planes[index].plane;
+    }
     if (PopulateLibplaceboEnhancementLayerDescription(importedEnhancement.layout,
                                                        enhancementFrame) !=
         LibplaceboSourceFrameDescriptionStatus::SUCCESS)

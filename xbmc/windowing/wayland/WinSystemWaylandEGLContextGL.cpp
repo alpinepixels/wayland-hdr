@@ -369,14 +369,33 @@ void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime()
 }
 
 void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime(
-    CSizeInt physicalExtent)
+    CSizeInt physicalExtent, bool replacement)
 {
-  const auto context = m_openGLContextLifetime.Snapshot();
-  if (!context.IsCurrent() || physicalExtent.Width() <= 0 || physicalExtent.Height() <= 0 ||
-      m_nextOpenGLRenderSurfaceGeneration == std::numeric_limits<uint64_t>::max())
+  UpdateOpenGLRenderSurfaceLifetime(m_openGLContextLifetime.Snapshot(), physicalExtent,
+                                    replacement);
+}
+
+void CWinSystemWaylandEGLContextGL::UpdateOpenGLRenderSurfaceLifetime(
+    const OpenGLContextLifetimeSnapshot& context, CSizeInt physicalExtent, bool replacement)
+{
+  if (!context.IsCurrent() || physicalExtent.Width() <= 0 || physicalExtent.Height() <= 0)
   {
     // A missing drawable is not an old drawable. Consumers fail closed until
     // the window system publishes a new committed lifetime.
+    m_openGLRenderSurfaceLifetime = {};
+    return;
+  }
+
+  // Shell activation/configure notifications can repeat the same committed size.
+  // Only the owner of an actual replacement may advance a same-size lifetime.
+  if (!replacement && m_openGLRenderSurfaceLifetime.IsCurrent() &&
+      m_openGLRenderSurfaceLifetime.contextGeneration == context.generation &&
+      m_openGLRenderSurfaceLifetime.pixelWidth == static_cast<uint32_t>(physicalExtent.Width()) &&
+      m_openGLRenderSurfaceLifetime.pixelHeight == static_cast<uint32_t>(physicalExtent.Height()))
+    return;
+
+  if (m_nextOpenGLRenderSurfaceGeneration == std::numeric_limits<uint64_t>::max())
+  {
     m_openGLRenderSurfaceLifetime = {};
     return;
   }
@@ -390,6 +409,30 @@ void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime(
              m_openGLRenderSurfaceLifetime.pixelWidth, m_openGLRenderSurfaceLifetime.pixelHeight);
 }
 
+KODI::VIDEO::PresentationTargetCoordinatorResult
+CWinSystemWaylandEGLContextGL::PublishGuiPresentationTarget(
+    const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+    const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable)
+{
+  using namespace KODI::VIDEO;
+  // This hook observes geometry, not output intent. A repeated configure must
+  // not nominate an SDR compatibility target over an already active/preparing
+  // HDR target for the exact same drawable. RenderManager's correlated output
+  // reconciliation remains responsible for real encoding transitions.
+  if (surface && drawable && surface->IsValid() && drawable->IsValid())
+  {
+    const auto targets = GetPresentationTargetAuthority().Snapshot();
+    const auto matchesHdrDrawable = [&](const auto& target) {
+      return target && target->identity.surface == *surface &&
+             target->identity.drawable == *drawable &&
+             target->identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR;
+    };
+    if (matchesHdrDrawable(targets.active) || matchesHdrDrawable(targets.preparing))
+      return PresentationTargetCoordinatorResult::ACCEPTED;
+  }
+  return CWinSystemBase::PublishGuiPresentationTarget(surface, drawable);
+}
+
 void CWinSystemWaylandEGLContextGL::SetContextSize(CSizeInt size)
 {
   CWinSystemWaylandEGLContext::SetContextSize(size);
@@ -401,9 +444,8 @@ void CWinSystemWaylandEGLContextGL::SetContextSize(CSizeInt size)
     CRenderSystemGL::ResetRenderSystem(size.Width(), size.Height());
   }
 
-  // A committed Wayland drawable resize is a replacement lifetime even where
-  // a native EGL surface happens to retain the same handle.
-  PublishOpenGLRenderSurfaceLifetime(size);
+  // This is a size observation, not an explicit EGL surface replacement.
+  PublishOpenGLRenderSurfaceLifetime(size, false);
 }
 
 void CWinSystemWaylandEGLContextGL::SetVSyncImpl(bool enable)
@@ -501,6 +543,81 @@ void CWinSystemWaylandEGLContextGL::PresentRenderImpl(bool rendered)
   }
 
   PresentFrame(rendered);
+  ReconcileExternalVideoOutput();
+}
+
+void CWinSystemWaylandEGLContextGL::ReconcileExternalVideoOutput()
+{
+  using namespace KODI::VIDEO;
+  auto& service = GetVideoOutputTransitionService();
+  std::optional<CurrentOutputAuthorizationCommand> command;
+  std::optional<OutputTransitionCorrelation> correlation;
+  std::vector<OutputOwnerResourceBinding> retiring;
+  {
+    std::lock_guard lock(service.Mutex());
+    auto& observer = service.Observer();
+    const auto& pending = observer.Coordinator().GetPending();
+    if (pending && service.Mailbox().Empty() && !service.Mailbox().ActivationDeferred())
+    {
+      command = observer.CurrentCommand();
+      correlation = observer.Coordinator().Correlate(pending->transitionGeneration);
+    }
+    if (!observer.Coordinator().GetRetiring().empty())
+    {
+      for (const auto& binding : observer.OwnerBindings())
+      {
+        if (binding.lifecycle == OutputOwnerBindingLifecycle::RETIRING &&
+          binding.requirement.HasToken() && binding.ownerResourceGeneration &&
+          !binding.ownerInstanceIdentity &&
+          (binding.kind == OutputResourceKind::METADATA || binding.kind == OutputResourceKind::GUI_COMPOSITE))
+          retiring.push_back(binding);
+      }
+    }
+  }
+  // Query platform lifetime authorities without holding the shadow mutex. Only report terminal
+  // evidence for the exact resource, not the fact that a newer generation is active.
+  for (const auto& binding : retiring)
+  {
+    const bool terminal = binding.kind == OutputResourceKind::METADATA
+        ? IsImageDescriptionResourceTerminal(*binding.ownerResourceGeneration)
+        : IsGuiCompositeResourceTerminal(GuiCompositeResourceIdentity{*binding.ownerResourceGeneration});
+    if (!terminal)
+      continue;
+    if (binding.currentOwner.IsValid())
+      static_cast<void>(service.CompleteOwnerResourceRetirement(binding.currentOwner, binding.kind,
+          *binding.requirement.token, OutputResourceCompletion::TERMINAL_SUCCESS));
+    else if (binding.correlation)
+      static_cast<void>(service.CompleteOwnerResourceRetirement(*binding.correlation, binding.kind,
+          *binding.requirement.token, OutputResourceCompletion::TERMINAL_SUCCESS));
+  }
+  if (!command || !correlation || !command->preparation || !m_externalOutputSurfaceOwner)
+    return;
+
+  ExternalOutputActivationEvidence evidence;
+  evidence.surfaceOwner = *m_externalOutputSurfaceOwner;
+  if (!ObserveExternalOutputSurfaceEvidence(*command, evidence))
+    return;
+  if (command->preparation->gui.preparedResourceGeneration != 0)
+  {
+    const auto gui = GetGuiCompositeParticipantSnapshot();
+    if (!gui || !gui->active || !gui->activePhysicalResourceAvailable || !command->guiPreparation ||
+        !SameGuiCompositePreparationRequest(gui->active->request, *command->guiPreparation) ||
+        !m_activeModernGuiResource || m_activeModernGuiResource->identity != gui->active->resource)
+      return;
+    evidence.gui = gui->active->resource;
+  }
+  // Platform execution is on the GL owner thread. Recheck the mailbox and exact shadow
+  // correlation after querying the physical owners, so a newer command cannot inherit this proof.
+  std::lock_guard lock(service.Mutex());
+  if (!service.Mailbox().Empty() || service.Mailbox().ActivationDeferred() ||
+      service.Mailbox().QualificationGeneration() != command->qualificationGeneration)
+    return;
+  const auto result = service.Observer().ReconcileExternalOutputActivation(*correlation, *command, evidence);
+  if (result == OutputOwnerBindingStatus::BOUND)
+    CLog::Log(LOGINFO, "GL-OUTPUT-ACTIVATION correlation={}:{} surface={} metadata={} gui={} result=ACTIVE",
+              correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration,
+              evidence.surfaceGeneration, evidence.metadataGeneration,
+              evidence.gui ? evidence.gui->generation : 0);
 }
 
 KODI::VIDEO::GuiCompositePreparationProducerSnapshot

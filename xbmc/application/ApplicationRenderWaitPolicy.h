@@ -6,6 +6,7 @@
 #pragma once
 
 #include "application/ApplicationWakeSignal.h"
+#include "cores/VideoPlayer/VideoPresentationInfo.h"
 #include "guilib/GUIProcessingObservation.h"
 #include "windowing/WinSystem.h"
 
@@ -73,8 +74,111 @@ struct OwnerRenderPassOpportunity
   bool ownerExecutionBlocked{false};
   bool ownerProducerIdle{false};
   bool ownerReobserve{false};
+  bool compatibilityRetainedComposition{false};
   std::optional<std::chrono::steady_clock::time_point> ownerDeadline;
 };
+
+//! Read-only join of an existing qualified EGL submission and the physical/GUI
+//! lifetimes used by that composition. This is not a new presentation owner.
+struct GlRetainedCompositionWitness
+{
+  KODI::VIDEO::CurrentOutputAuthorizationCommand command;
+  ::VideoPictureIdentity frame;
+  RenderFrameHandle handle;
+  uint64_t rendererGeneration{};
+  KODI::VIDEO::VideoPresentationGeometryIdentity semanticGeometry;
+  KODI::WINDOWING::PresentationSurfaceIdentity surface;
+  KODI::WINDOWING::PresentationGeometry drawable;
+  KODI::VIDEO::GuiCompositeResourceIdentity gui;
+  uint64_t guiWork{};
+  uint64_t outputLifetime{};
+  uint64_t outputBinding{};
+  uint64_t imageDescription{};
+  KODI::VIDEO::OutputSurfaceEncoding encoding{};
+  uint64_t submission{};
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
+  std::optional<KODI::VIDEO::PresentationTargetRealizationBinding> targetBinding;
+  // Pacing only; intentionally not part of composition identity or adoption.
+  std::optional<std::chrono::steady_clock::time_point> compatibilitySelectionDeadline;
+  std::optional<uint64_t> guiWorkExceptPlayerCacheLevel;
+
+  [[nodiscard]] bool IsValid() const
+  {
+    return KODI::VIDEO::IsPresentationOutputCommandForPicture(command, frame, handle) &&
+           rendererGeneration != 0 && semanticGeometry.IsValid() &&
+           surface.IsValid() && drawable.IsValid() && drawable.drawableGeneration &&
+           drawable.drawableGeneration->IsValid() && gui.IsValid() && outputLifetime != 0 &&
+           outputBinding != 0 && targetBinding && targetBinding->IsStructurallyValid() &&
+           targetBinding->targetIdentity.surface == surface &&
+           targetBinding->targetIdentity.drawable == *drawable.drawableGeneration &&
+           targetBinding->targetIdentity.output.surfaceEncoding == encoding;
+  }
+};
+
+inline bool SameGlComposition(const GlRetainedCompositionWitness& a,
+                              const GlRetainedCompositionWitness& b,
+                              bool allowProcessedCacheLevel = false)
+{
+  const bool sameGuiWork = a.guiWork == b.guiWork ||
+      (allowProcessedCacheLevel && b.guiWork > a.guiWork &&
+       a.guiWorkExceptPlayerCacheLevel && b.guiWorkExceptPlayerCacheLevel &&
+       a.guiWorkExceptPlayerCacheLevel == b.guiWorkExceptPlayerCacheLevel);
+  return a.IsValid() && b.IsValid() && a.frame == b.frame && a.handle == b.handle &&
+         a.rendererGeneration == b.rendererGeneration &&
+         a.semanticGeometry == b.semanticGeometry && a.surface == b.surface &&
+         a.drawable == b.drawable && a.gui == b.gui && sameGuiWork &&
+         a.outputLifetime == b.outputLifetime && a.outputBinding == b.outputBinding &&
+         a.imageDescription == b.imageDescription && a.encoding == b.encoding &&
+         a.workTicket == b.workTicket && a.targetBinding == b.targetBinding &&
+         a.command.authorization.targetUse == b.command.authorization.targetUse &&
+         KODI::VIDEO::HasSameQualifiedOutputCommand(a.command, b.command);
+}
+
+inline bool CanAdoptGlRetainedComposition(const GlRetainedCompositionWitness& before,
+                                          const GlRetainedCompositionWitness& after)
+{
+  // A successful, newly observed swap is mandatory. A historical submission
+  // cannot certify a draw which failed or never reached the EGL swap boundary.
+  return after.submission != 0 && after.submission > before.submission &&
+         SameGlComposition(before, after);
+}
+
+inline bool CanReuseGlRetainedComposition(const GlRetainedCompositionWitness& submitted,
+                                          const GlRetainedCompositionWitness& current,
+                                          bool allowProcessedCacheLevel = false)
+{
+  return submitted.submission != 0 && submitted.submission == current.submission &&
+         SameGlComposition(submitted, current, allowProcessedCacheLevel);
+}
+
+inline std::optional<std::chrono::steady_clock::duration> GlCompatibilityRefreshInterval(float hz)
+{
+  if (!std::isfinite(hz) || hz < 1.0f || hz > 1000.0f)
+    return std::nullopt;
+  // Until compatibility selection is replaced, preserve refresh-paced owner
+  // servicing, not refresh-paced drawing. The wake port may interrupt earlier.
+  return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(1.0 / static_cast<double>(hz)));
+}
+
+//! A qualified future selection may extend the refresh-paced compatibility
+//! wait, but unnotified input/maintenance still needs service. Use the same
+//! 15 ms service interval as the non-rendering owner; do not increase wakeups
+//! merely because a low-refresh display has a longer established interval.
+inline std::optional<std::chrono::steady_clock::time_point> GlCompatibilityOwnerDeadline(
+    std::chrono::steady_clock::time_point now,
+    float hz,
+    std::optional<std::chrono::steady_clock::time_point> selection)
+{
+  const auto refresh = GlCompatibilityRefreshInterval(hz);
+  if (!refresh)
+    return std::nullopt;
+  if (!selection)
+    return now + *refresh;
+  const auto serviceInterval = std::max(*refresh,
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(15)));
+  return std::min(*selection, now + serviceInterval);
+}
 
 enum class OwnerRenderBoundary
 {

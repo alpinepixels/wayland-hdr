@@ -26,6 +26,11 @@
 
 #include <wayland-egl.hpp>
 
+namespace KODI::VIDEO
+{
+struct ExternalOutputActivationEvidence;
+}
+
 namespace KODI
 {
 namespace WINDOWING
@@ -111,6 +116,12 @@ protected:
   [[nodiscard]] QualifiedOutputSurfaceTransitionStatus TransitionQualifiedOutputSurface(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
 
+  // Read a command-qualified physical EGL snapshot under the surface authority's lock.
+  // The caller separately supplies its backend owner and GUI resource evidence.
+  [[nodiscard]] bool ObserveExternalOutputSurfaceEvidence(
+      const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+      KODI::VIDEO::ExternalOutputActivationEvidence& evidence) const;
+
   wayland::egl_window_t m_nativeWindow;
 
 private:
@@ -148,6 +159,7 @@ private:
       m_outputPreparationSurfaceOwner;
   CWaylandEglSurfaceCapabilityState m_eglSurfaceCapabilities;
   uint64_t m_eglDisplayGeneration{0};
+  uint64_t m_lastDestroyedOutputSurfaceGeneration{0};
   // Serializes the physical EGL mutation itself. Command admission owns the
   // semantic ordering; this also keeps legacy bootstrap recreation from
   // interleaving an admitted contract transition.

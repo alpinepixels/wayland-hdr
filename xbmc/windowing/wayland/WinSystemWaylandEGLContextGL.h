@@ -167,6 +167,11 @@ public:
   // Implementation of CWinSystemBase via CWinSystemWaylandEGLContext
   CRenderSystemBase *GetRenderSystem() override { return this; }
   [[nodiscard]] bool UsesCompositorManagedHdrOutput() const noexcept override { return true; }
+  // A retained composition does not swap every refresh. Subtracting the age of the
+  // last swap from media time would pin picture selection until another swap occurs.
+  // Use the existing display-latency estimate without a pass-age adjustment. Do not
+  // claim a refresh anchor: this backend has not qualified an independent vblank grid.
+  float GetFrameLatencyAdjustment() override { return 0.0f; }
   bool InitWindowSystem() override;
   KODI::VIDEO::CurrentOutputAuthorizationCommandDeliveryStatus
   SubmitCurrentOutputAuthorizationCommandWithStatus(
@@ -174,6 +179,9 @@ public:
   bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
+  KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
+      const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+      const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable) override;
   [[nodiscard]] bool PreservesPresentationTargetOnVideoDetach() const noexcept override
   {
     return true;
@@ -264,13 +272,20 @@ protected:
    // published only after the GL context is bound, and retired before EGL
    // destroys that exact context.
    COpenGLContextLifetime m_openGLContextLifetime;
+   const std::optional<KODI::VIDEO::OutputOwnerInstanceIdentity> m_externalOutputSurfaceOwner{
+       KODI::VIDEO::AllocateOutputOwnerInstanceIdentity()};
+   void ReconcileExternalVideoOutput();
    // This is the sole producer of the default-drawable lifetime used by the
    // standalone renderer presentation adapter.  It is not an output-policy
    // generation and owns no EGL/GL object.
    OpenGLRenderSurfaceLifetimeSnapshot m_openGLRenderSurfaceLifetime;
    uint64_t m_nextOpenGLRenderSurfaceGeneration{};
    void PublishOpenGLRenderSurfaceLifetime();
-   void PublishOpenGLRenderSurfaceLifetime(CSizeInt physicalExtent);
+   void PublishOpenGLRenderSurfaceLifetime(CSizeInt physicalExtent,
+                                           bool replacement = true);
+   void UpdateOpenGLRenderSurfaceLifetime(const OpenGLContextLifetimeSnapshot& context,
+                                          CSizeInt physicalExtent,
+                                          bool replacement);
 
    // GL-only physical bundle. This remains below VideoGuiCompositeParticipant:
    // the common model sees only its backend-issued generation and typed

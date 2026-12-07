@@ -358,7 +358,8 @@ struct ImportedSlot
     if (layered)
     {
       auto enhancement =
-          MakeBundle(request, resources.auxiliaryResources.front(), Context(), 8, 4);
+          MakeBundle(request, resources.auxiliaryResources.front(), Context(), 8, 4,
+                     importerKind);
       EXPECT_EQ(slots.AttachImportedResource(slot, resources.auxiliaryResources.front(), Context(),
                                              enhancement, importer, Backend()),
                 RendererSlotImportStatus::ACCEPTED);
@@ -883,6 +884,51 @@ TEST(LibplaceboSourceFrameBuilderTest,
   EXPECT_EQ(enhancementFrame.crop.x1, 8.0F);
   EXPECT_EQ(enhancementFrame.crop.y1, 4.0F);
   EXPECT_EQ(enhancementFrame.repr.bits.color_depth, 10);
+  EXPECT_EQ(enhancementFrame.acquire, nullptr);
+  EXPECT_EQ(enhancementFrame.release, nullptr);
+#else
+  GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
+#endif
+}
+
+TEST(LibplaceboSourceFrameBuilderTest, Profile7FelPreservesMappedEnhancementSynchronization)
+{
+#if PL_API_VER >= 367 && defined(PL_HAVE_DOVI)
+  ImportedSlot fixture{AV_PIX_FMT_P010LE, true, LibplaceboFrameImporterKind::VULKAN_FRAME};
+  ConfigureQualifiedProfile7Fel(fixture.request);
+  auto primary = fixture.Borrow();
+  auto enhancement = fixture.BorrowEnhancement();
+  ASSERT_TRUE(primary.IsAccepted());
+  ASSERT_TRUE(enhancement.IsAccepted());
+  const auto* mapped = enhancement.borrow->Bundle().mappedFrame.get();
+  ASSERT_NE(mapped, nullptr);
+  ASSERT_NE(mapped->acquire, nullptr);
+  ASSERT_NE(mapped->release, nullptr);
+  ASSERT_NE(mapped->user_data, nullptr);
+  QualifiedVideoExecutionContributors contributors;
+  contributors.primary = {71, fixture.request.identity.timelineGeneration};
+  contributors.enhancement = {{71, fixture.request.identity.timelineGeneration}, 5, 0.0, 0.0,
+                              std::nullopt};
+  const auto execution = QualifiedVideoExecution::Process(fixture.request, contributors);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+
+  auto result = CLibplaceboSourceFrameBuilder{}.BuildPrimary(
+      {std::move(*primary.borrow), nullptr, &execution, {}, std::move(*enhancement.borrow)});
+  ASSERT_TRUE(result.IsSuccess());
+  ASSERT_EQ(result.prepared->Frames().size(), 2U);
+  const auto& el = result.prepared->Frames()[1].Frame();
+  EXPECT_EQ(result.prepared->Frames()[0].Frame().enhancement_layer, &el);
+  EXPECT_EQ(el.acquire, mapped->acquire);
+  EXPECT_EQ(el.release, mapped->release);
+  EXPECT_EQ(el.user_data, mapped->user_data);
+  ASSERT_EQ(el.num_planes, mapped->num_planes);
+  ASSERT_EQ(el.num_planes, 2);
+  EXPECT_EQ(el.planes[0].texture, mapped->planes[0].texture);
+  EXPECT_EQ(el.planes[1].texture, mapped->planes[1].texture);
+  EXPECT_EQ(el.planes[1].flipped, mapped->planes[1].flipped);
+  EXPECT_EQ(el.repr.bits.sample_depth, 16);
+  EXPECT_EQ(el.repr.bits.color_depth, 10);
+  EXPECT_EQ(el.repr.bits.bit_shift, 6);
 #else
   GTEST_SKIP() << "pinned libplacebo lacks the FEL frame API";
 #endif

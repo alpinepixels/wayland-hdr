@@ -150,6 +150,31 @@ struct VideoSelectionDeadline
   std::chrono::steady_clock::time_point deadline;
 };
 
+// A stable output command may originate from an earlier picture. It never
+// grants current-frame selection or a native submission by itself.
+[[nodiscard]] inline bool IsPresentationOutputCommandForPicture(
+    const CurrentOutputAuthorizationCommand& command,
+    const VideoPictureIdentity& picture,
+    const RenderFrameHandle& handle)
+{
+  const auto& origin = command.authorization.identity;
+  return command.IsTransportValid() &&
+         command.authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
+         picture.IsPresentationAdmissible() && handle.HasGeneration() &&
+         origin.epoch == picture.epoch && origin.timelineGeneration == picture.timelineGeneration &&
+         origin.sequence <= picture.sequence &&
+         (origin.sequence != picture.sequence || command.authorization.handle == handle);
+}
+
+struct StablePresentationOutputObservation
+{
+  CurrentOutputAuthorizationCommand command;
+  // Only an exact receipt for the separately observed current frame.
+  std::optional<QualifiedNativePresentationSubmissionObservation> nativeSubmission;
+  // Exact independently qualified current target and renderer allocation.
+  std::optional<PresentationTargetRealizationBinding> targetBinding;
+};
+
 struct VideoPresentationInfo
 {
   bool valid{false};
@@ -200,6 +225,14 @@ struct VideoPresentationInfo
   // Qualified output remains a separate owner domain from renderer
   // execution and platform realization.
   std::optional<CurrentOutputAuthorizationCommand> qualifiedOutput;
+  // Separate from exact-picture qualifiedOutput/presentedOutput reporting.
+  // Physical readiness still belongs to the window-system owner.
+  std::optional<StablePresentationOutputObservation> stablePresentationOutput;
+  // Advisory wake boundary from an accepted ordinary compatibility scheduler
+  // WAIT. It is neither a presentation permit nor a committed native hold.
+  std::optional<std::chrono::steady_clock::time_point> compatibilitySelectionDeadline;
+  // Static diagnostic reason only; never an authorization.
+  const char* stablePresentationOutputRejection{"stable-output-no-current-command"};
   // Exact candidate execution route captured when this frame was admitted. A newer preparation
   // intent may advance the candidate scope while this already-admitted frame remains valid.
   std::optional<CandidateFrameExecutionAuthorization> candidateFrameExecutionAuthorization;
@@ -280,6 +313,71 @@ struct VideoPresentationPreparationSnapshot
          observation.handle == handle &&
          observation.rendererExecutionGeneration == rendererExecutionGeneration &&
          HasSameQualifiedOutputCommand(observation.outputCommand, command);
+}
+
+// Read-only join: the stable command must still describe the current picture's
+// output policy. A receipt is optional before Flip and exact afterwards.
+[[nodiscard]] inline std::optional<StablePresentationOutputObservation>
+ObserveStablePresentationOutput(
+    const VideoPresentationInfo& info,
+    uint64_t rendererExecutionGeneration,
+    const CurrentOutputAuthorizationCommand& command,
+    const std::optional<QualifiedNativePresentationSubmissionObservation>& receipt,
+    const PresentationTargetCoordinatorSnapshot* targetSnapshot = nullptr,
+    const PresentationTargetRealizationParticipantObservation* participant = nullptr,
+    const char** rejection = nullptr)
+{
+  const auto reject = [&](const char* reason) -> std::optional<StablePresentationOutputObservation>
+  {
+    if (rejection)
+      *rejection = reason;
+    return std::nullopt;
+  };
+  const auto& color = info.colorPolicy;
+  if (!info.IsCurrent() || rendererExecutionGeneration == 0 ||
+      !IsPresentationOutputCommandForPicture(command, info.identity, info.handle) ||
+      (color.disposition != PolicyDisposition::SUPPORTED &&
+       color.disposition != PolicyDisposition::SAFE_FALLBACK))
+    return reject("stable-output-picture-or-command");
+  VideoOutputPolicyContract policy{color.desiredOutput, color.rendererGeneration,
+                                  color.displayGeneration, color.settingsGeneration,
+                                  color.outputEnvironment};
+  policy.execution = color.execution;
+  policy.safeFallbackExecution = color.safeFallbackExecution;
+  if (!HasSameQualifiedOutputPolicyContract(command.policy, policy))
+    return reject("stable-output-policy-contract");
+
+  // The output command may have been issued before the first target use was
+  // authorized. Never synthesize or mutate that immutable command. Qualify the
+  // current picture's target independently, using the coordinator and renderer.
+  StablePresentationOutputObservation result{command, std::nullopt, std::nullopt};
+  if (info.targetUse)
+  {
+    if (!targetSnapshot && info.presentationTarget)
+      targetSnapshot = &*info.presentationTarget;
+    if (!participant && info.targetRealization)
+      participant = &*info.targetRealization;
+    if (!info.targetUse->IsValid() || !targetSnapshot || !participant)
+      return reject("stable-output-target-evidence-missing");
+    if (QualifyPresentationTargetUse(*targetSnapshot, info.targetUse, *participant,
+                                    rendererExecutionGeneration) !=
+        PresentationTargetUseQualification::AUTHORIZED)
+      return reject("stable-output-target-not-authorized");
+    if (!participant->realization || !participant->realization->IsStructurallyValid() ||
+        !participant->realizationIdentity ||
+        *participant->realizationIdentity != participant->realization->binding.realizationIdentity)
+      return reject("stable-output-realization-mismatch");
+    if (command.authorization.targetUse && command.authorization.targetUse != info.targetUse)
+      return reject("stable-output-command-target-conflict");
+    result.targetBinding = participant->realization->binding;
+  }
+  if (receipt && IsCurrentNativePresentation(*receipt, info.identity, info.handle,
+                                             rendererExecutionGeneration, command) &&
+      receipt->outputCommand.authorization.targetUse == command.authorization.targetUse)
+    result.nativeSubmission = receipt;
+  if (rejection)
+    *rejection = "stable-output-qualified";
+  return result;
 }
 
 [[nodiscard]] inline bool IsCurrentGuiCompositeObservation(

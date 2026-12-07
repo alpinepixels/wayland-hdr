@@ -14,6 +14,9 @@
 #include "FFmpegVideoPacket.h"
 #include "FFmpegVideoPacketProvenance.h"
 #include "VaapiSettingsPolicy.h"
+#if defined(HAVE_LIBVA)
+#include "VAAPI.h"
+#endif
 #include "VideoColorStateFFmpeg.h"
 #include "VideoDecodeOverride.h"
 #include "cores/VideoPlayer/FelVideoCapture.h"
@@ -1658,8 +1661,39 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
           m_secondaryContributorMailbox = std::make_unique<SecondaryVideoContributorMailbox>(0);
           m_secondaryContributorDecoder =
               std::make_unique<FFmpegSecondaryContributorDecoder>(*m_secondaryContributorMailbox);
-          const auto secondaryStatus =
-              m_secondaryContributorDecoder->Initialize(*parameters, {1, AV_TIME_BASE});
+          // The primary Vulkan session is armed before either layer negotiates its
+          // pixel format. Retain the same adopted device, not a second device.
+          AVBufferRef* secondaryDevice = m_vulkanDecodeSession && m_vulkanDecodeSession->eligible
+                                             ? m_vulkanDecodeSession->deviceRef
+                                             : nullptr;
+          AVBufferRef* ownedVaapiDevice = nullptr;
+#if defined(HAVE_LIBVA)
+          // VAAPI primary format negotiation occurs later. Use the registered
+          // renderer's exact node rather than borrowing a future primary surface pool.
+          if (!secondaryDevice && m_integratedPlaybackSelection && !forceSoftware &&
+              KODI::VIDEO::DECODE::AllowsHardwareCandidate(decodeOverride, "vaapi"))
+          {
+            const auto accelerators = CDVDFactoryCodec::GetHWAccels();
+            if (std::find(accelerators.begin(), accelerators.end(), "vaapi-integrated") !=
+                accelerators.end())
+              ownedVaapiDevice = VAAPI::CDecoder::CreateSecondaryDecodeDevice();
+            secondaryDevice = ownedVaapiDevice;
+          }
+#endif
+          const bool hardwareRequested = secondaryDevice != nullptr;
+          auto secondaryStatus = m_secondaryContributorDecoder->Initialize(
+              *parameters, {1, AV_TIME_BASE}, secondaryDevice);
+          av_buffer_unref(&ownedVaapiDevice);
+          if (hardwareRequested && secondaryStatus != FFmpegSecondaryContributorDecoderStatus::READY)
+          {
+            CLog::Log(LOGWARNING,
+                      "ENHANCED-CONTRIBUTOR hardware decoder open failed; retaining software EL");
+            m_secondaryContributorDecoder.reset();
+            m_secondaryContributorDecoder =
+                std::make_unique<FFmpegSecondaryContributorDecoder>(*m_secondaryContributorMailbox);
+            secondaryStatus =
+                m_secondaryContributorDecoder->Initialize(*parameters, {1, AV_TIME_BASE});
+          }
           if (secondaryStatus != FFmpegSecondaryContributorDecoderStatus::READY)
           {
             CLog::Log(LOGDEBUG,

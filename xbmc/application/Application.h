@@ -54,6 +54,7 @@ class CWinSystemBase;
 namespace KODI::APPLICATION
 {
 struct OwnerRenderPassOpportunity;
+struct GlRetainedCompositionWitness;
 enum class OwnerNativeWork;
 
 // Acknowledgement of one external guard acquisition (or withdrawal), not a
@@ -366,6 +367,10 @@ protected:
   std::optional<uint64_t> m_lastOwnerGuiPublicationWork;
   bool m_skipGuiRender = false;
   bool m_lastGuiRenderHadVideoGuiWork{true};
+  std::unique_ptr<KODI::APPLICATION::GlRetainedCompositionWitness> m_lastGlComposition;
+  std::unique_ptr<KODI::APPLICATION::GlRetainedCompositionWitness>
+  ObserveGlRetainedComposition(bool requireQuietGui);
+
 
   std::unique_ptr<MUSIC_INFO::CMusicInfoScanner> m_musicInfoScanner;
 
@@ -413,8 +418,9 @@ private:
       bool selectedPublication);
   void ResetOwnerGuiInfoCache();
   [[nodiscard]] RenderPassOpportunity DispatchCompatibilityRender(
-      bool ownerGuiConsidered = false, std::optional<bool> ownerPermission = std::nullopt);
-  [[nodiscard]] RenderPassOpportunity RenderFrame(bool ownerGuiConsidered);
+      bool ownerGuiConsidered = false, std::optional<bool> ownerPermission = std::nullopt,
+      bool allowGlRetention = false);
+  [[nodiscard]] RenderPassOpportunity RenderFrame(bool ownerGuiConsidered, bool allowGlRetention);
   bool DispatchOwnerPresentationWork(bool allowReadyRelease,
                                      bool* nativeProgressed = nullptr,
                                      bool* selectedPublication = nullptr);

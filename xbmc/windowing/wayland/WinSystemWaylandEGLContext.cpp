@@ -13,6 +13,7 @@
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/PresentationCadenceTrace.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+#include "cores/VideoPlayer/VideoOutputShadow.h"
 #include "utils/FlightRecorder.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
@@ -140,6 +141,27 @@ CWinSystemWaylandEGLContext::ObserveQualifiedOutputPresentationReadiness(
   return QualifyQualifiedOutputPresentationReadiness(command, admission, currentCommand,
                                                      activeOutput, currentSurface,
                                                      qualifiedLifetime);
+}
+
+bool CWinSystemWaylandEGLContext::ObserveExternalOutputSurfaceEvidence(
+    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
+    KODI::VIDEO::ExternalOutputActivationEvidence& evidence) const
+{
+  std::scoped_lock lock(m_videoOutputSurfaceMutex);
+  const auto active = GetQualifiedActiveOutputSnapshot();
+  const auto surface = m_outputPreparationSurfaceOwner.GetSnapshot();
+  if (QualifyQualifiedOutputPresentationReadiness(
+          command, m_outputPresentationAdmission.load(std::memory_order_acquire),
+          m_lastQualifiedSurfaceCommand, active, surface, m_qualifiedPhysicalSurfaceLifetime) !=
+          KODI::VIDEO::QualifiedOutputPresentationReadiness::READY ||
+      !active || !surface.facts.range)
+    return false;
+
+  evidence.surfaceGeneration = surface.publicationGeneration;
+  evidence.surface = {surface.facts.encoding, surface.facts.channelDepth, *surface.facts.range};
+  evidence.destroyedSurfaceGeneration = m_lastDestroyedOutputSurfaceGeneration;
+  evidence.metadataGeneration = active->identity.GetPreparedResourceGeneration();
+  return true;
 }
 
 bool CWinSystemWaylandEGLContext::StageQualifiedVideoDrawForNextPresent(
@@ -666,6 +688,7 @@ CWinSystemWaylandEGLContext::RecreateVideoOutputSurface(
     return PhysicalSurfaceTransitionResult::FAILED_AFTER_REPLACEMENT;
   }
 
+  m_lastDestroyedOutputSurfaceGeneration = current.publicationGeneration;
   const auto activeEncoding = replacement == EGLPlatformSurfaceReplacementStatus::RESTORED
                                   ? current.facts.encoding
                                   : encoding;

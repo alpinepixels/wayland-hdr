@@ -1,6 +1,7 @@
 #include "VulkanRuntimeVideoGraph.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
@@ -1150,8 +1151,18 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   admissionSpan.Finish();
   KODI::UTILS::FlightVideoSpan producerSpan{
       KODI::UTILS::FlightVideoStage::PRODUCER_EXECUTE_PRODUCTION, traceIdentity};
+  // Secondary storage is negotiated independently of the primary decode route.
+  const AVFrame* enhancement = picture.enhancementContributor
+                                   ? picture.enhancementContributor->GetDecodedFrame()
+                                   : nullptr;
+  KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* secondaryImporter =
+      enhancement && enhancement->format == AV_PIX_FMT_VULKAN
+          ? m_vulkanImporter.get()
+          : enhancement && enhancement->format == AV_PIX_FMT_VAAPI
+                ? m_vaapiImporter.get()
+                : m_softwareImporter.get();
   auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
-                                              height, m_runtimeGeneration, m_softwareImporter.get(),
+                                              height, m_runtimeGeneration, secondaryImporter,
                                               &m_preparationOwner);
   producerSpan.SetResult(static_cast<uint16_t>(result.status));
   producerSpan.Finish();

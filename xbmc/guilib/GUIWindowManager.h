@@ -128,6 +128,9 @@ public:
   // survives multiple Process calls while the backend declines admission.
   static bool IsRetainedVideoOsdEnabled();
   bool HasStableVideoOsd(bool allowEmpty = false) const;
+  //! GUI-side admission only. A completed composition still requires backend
+  //! publication and native submission evidence; reuse also requires quiet GUI work.
+  bool CanObserveRetainedVideoComposition(bool requireQuietGui) const;
   //! Current clean fullscreen lifecycle gate for bounded processing deferral.
   //! Publication demand and render history are not control-processing obligations.
   //! When Process Info is required, an empty dialog set cannot qualify.

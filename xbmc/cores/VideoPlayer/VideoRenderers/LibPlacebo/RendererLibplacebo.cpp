@@ -1902,38 +1902,43 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
       const auto& enhancementLease = resources.auxiliaryResources.front();
       const KODI::VIDEO::LIBPLACEBO::LibplaceboSecondaryContributorImportRequest enhancementRequest{
           sourceInputs.EnhancementImportOwner(), enhancementLease, backend.executionContext, backend};
-      if (graph.softwareImporter->CanImportSecondary(enhancementRequest) !=
+      const auto* decodedEnhancement = sourceInputs.EnhancementImportOwner()->GetDecodedFrame();
+      KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* secondaryImporter =
+          decodedEnhancement && decodedEnhancement->format == AV_PIX_FMT_VAAPI
+              ? graph.vaapiImporter.get() : graph.softwareImporter.get();
+      const auto secondaryRoute = ClassifyLibplaceboImporterRoute(secondaryImporter->Kind());
+      if (secondaryImporter->CanImportSecondary(enhancementRequest) !=
           KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::ACCEPTED)
       {
         return retirePreGpuFailure(
             RendererFrameRealizationFailureReason::UNSUPPORTED_SOURCE,
             RendererRouteFailureReason::IMPORT_ROUTE_UNAVAILABLE,
-            RendererRealizationRouteKind::HOST_PLANES,
+            secondaryRoute,
             RendererRealizationResourceRole::AUXILIARY);
       }
 
-      auto enhancement = graph.softwareImporter->ImportSecondary(enhancementRequest);
+      auto enhancement = secondaryImporter->ImportSecondary(enhancementRequest);
       if (enhancement.status != KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS ||
           !enhancement.imported)
       {
         return retirePreGpuFailure(
             RendererFrameRealizationFailureReason::IMPORT_FAILED,
             ClassifyLibplaceboRouteFailure(enhancement.status),
-            RendererRealizationRouteKind::HOST_PLANES,
+            secondaryRoute,
             RendererRealizationResourceRole::AUXILIARY);
       }
 
       const auto enhancementAttach = graph.slots->AttachImportedResource(
           slot, enhancementLease, backend.executionContext, *enhancement.imported,
-          *graph.softwareImporter, backend);
+          *secondaryImporter, backend);
       if (enhancementAttach != KODI::VIDEO::LIBPLACEBO::RendererSlotImportStatus::ACCEPTED)
       {
         if (enhancement.imported->HasValidPlanes())
-          static_cast<void>(graph.softwareImporter->Retire(*enhancement.imported, backend));
+          static_cast<void>(secondaryImporter->Retire(*enhancement.imported, backend));
         return retirePreGpuFailure(
             RendererFrameRealizationFailureReason::IMPORT_PUBLICATION_FAILED,
             ClassifyRendererSlotImportFailure(enhancementAttach),
-            RendererRealizationRouteKind::HOST_PLANES,
+            secondaryRoute,
             RendererRealizationResourceRole::AUXILIARY);
       }
 
@@ -3846,6 +3851,16 @@ bool CRendererLibplacebo::VideoBypassesFramebuffer()
   return false;
 }
 
+bool CRendererLibplacebo::SupportsIndependentPlayerGuiReuse() const
+{
+  const auto* windowSystem =
+      dynamic_cast<const CWinSystemWaylandEGLContextGL*>(CServiceBroker::GetWinSystem());
+  // Video is drawn by RenderEx on the composited path. Neither direct nor
+  // blocked output qualifies independent GUI reuse. This is not a plane claim.
+  return windowSystem && windowSystem->GetGuiCompositeRenderDisposition() ==
+                             GuiCompositeRenderDisposition::COMPOSITED;
+}
+
 CRenderInfo CRendererLibplacebo::GetRenderInfo()
 {
   CRenderInfo info;
@@ -4081,10 +4096,10 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
     if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
     {
       if (result.drawIssued && stable.work.resource.primaryHandle)
-        importedRepresentationPublication.presentationDraw =
-            RendererPresentationDrawObservation{stable.presentation,
-                                                *stable.work.resource.primaryHandle,
-                                                authorization.rendererExecutionGeneration};
+        KODI::VIDEO::LIBPLACEBO::RecordExactLibplaceboPresentationDraw(
+            importedRepresentationPublication, authorization,
+            {stable.presentation, *stable.work.resource.primaryHandle,
+             authorization.rendererExecutionGeneration});
       return true;
     }
     KODI_VIDEO_DIAGNOSTIC_LOGF(
@@ -4369,9 +4384,9 @@ RendererFrameRealizationResult CRendererLibplacebo::RenderUpdate(
   if (presented.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS &&
       presented.drawIssued)
   {
-    importedRepresentationPublication.presentationDraw =
-        RendererPresentationDrawObservation{authorization.identity, handle,
-                                            authorization.rendererExecutionGeneration};
+    KODI::VIDEO::LIBPLACEBO::RecordExactLibplaceboPresentationDraw(
+        importedRepresentationPublication, authorization,
+        {authorization.identity, handle, authorization.rendererExecutionGeneration});
   }
   return importedRepresentationPublication;
 }

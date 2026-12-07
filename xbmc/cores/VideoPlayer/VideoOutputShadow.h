@@ -834,6 +834,18 @@ struct PreparedVideoOutputShadowEvent
 [[nodiscard]] PreparedVideoOutputShadowEvent PrepareVideoOutputShadowEvent(
     const CurrentOutputMailboxEvent& event);
 
+// Evidence from a compatibility backend that has already installed its physical output.
+// No native runtime output pool is involved. All generations name real producer lifetimes.
+struct ExternalOutputActivationEvidence
+{
+  OutputOwnerInstanceIdentity surfaceOwner;
+  uint64_t surfaceGeneration{0};
+  PhysicalOutputSurfaceContract surface;
+  uint64_t metadataGeneration{0};
+  std::optional<GuiCompositeResourceIdentity> gui;
+  uint64_t destroyedSurfaceGeneration{0};
+};
+
 class VideoOutputShadowObserver
 {
 public:
@@ -854,6 +866,12 @@ public:
   [[nodiscard]] VideoOutputCoordinator& Coordinator() { return m_coordinator; }
   [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
   [[nodiscard]] uint64_t OwnerBindingRevision() const noexcept { return m_ownerBindingRevision; }
+  // Caller holds the transition service mutex and has independently qualified the current
+  // physical output. Never call this for a native runtime candidate.
+  [[nodiscard]] OutputOwnerBindingStatus ReconcileExternalOutputActivation(
+      OutputTransitionCorrelation correlation,
+      const CurrentOutputAuthorizationCommand& command,
+      const ExternalOutputActivationEvidence& evidence);
   [[nodiscard]] OutputCoordinatorResult PrepareCoordinatorActivation(
       OutputTransitionCorrelation correlation,
       std::optional<OutputResourceToken> surfaceToken,

@@ -7141,6 +7141,28 @@ TEST(TestGUIWindowTransition, InactiveStandardOsdDoesNotBlockCleanGui)
   manager.Remove(WINDOW_FULLSCREEN_VIDEO);
 }
 
+TEST(TestGUIWindowTransition, QualifiedWaylandCompositeEnablesRetainedVideoOsd)
+{
+  class CCompositedWinSystem : public CTestWinSystem
+  {
+  public:
+    const std::string GetName() override { return name; }
+    bool CanRetainGuiForVideo() const override { return qualified; }
+    std::string name{"wayland"};
+    bool qualified{false};
+  } winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  EXPECT_FALSE(CGUIWindowManager::IsRetainedVideoOsdEnabled());
+  winSystem.qualified = true;
+  EXPECT_TRUE(CGUIWindowManager::IsRetainedVideoOsdEnabled())
+      << "Qualified Wayland composite must enable retention by default";
+  winSystem.name = "unqualified";
+  EXPECT_FALSE(CGUIWindowManager::IsRetainedVideoOsdEnabled());
+  winSystem.name = "wayland-vulkan";
+  winSystem.qualified = false;
+  EXPECT_TRUE(CGUIWindowManager::IsRetainedVideoOsdEnabled());
+}
+
 TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
 {
   class CProcessedDialog : public CTestRunningDialog
@@ -7211,10 +7233,15 @@ TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
 
   EXPECT_TRUE(manager.HasStableVideoOsd())
       << "Processed Media Information alone must qualify";
+  EXPECT_EQ(manager.GetTopmostDialog(), WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(false))
+      << "A processed dialog is not itself a composition obligation";
 
   // Loss of processed state must fail closed.
   mediaInfo->SetProcessed(false);
   EXPECT_FALSE(manager.HasStableVideoOsd());
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(false));
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
 
   mediaInfo->SetProcessed(true);
 
@@ -7225,6 +7252,8 @@ TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
 
   EXPECT_FALSE(manager.HasStableVideoOsd());
   EXPECT_FALSE(manager.HasStableVideoOsd(true));
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(false));
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
 
   unrelated->SetRunning(false);
   manager.RemoveDialog(5490);
@@ -7960,6 +7989,9 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   settle();
   ASSERT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
   EXPECT_TRUE(manager.HasStableVideoOsd());
+  EXPECT_EQ(manager.GetTopmostDialog(), WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(false));
+  EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(true));
 
   // A forced zero-age reconstruction of already processed content needs no
   // global invalidation (for example, a new subtitle publication).
@@ -7969,6 +8001,7 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   manager.RequestGuiPublication();
   manager.RequestGuiPublication();
   ASSERT_TRUE(manager.HasPendingGuiPublication());
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
   EXPECT_FALSE(manager.HasPendingInvalidation());
   EXPECT_FALSE(fullscreen->IsControlDirty());
   EXPECT_FALSE(info->IsControlDirty());
@@ -7996,11 +8029,15 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   info->SetInvalid();
   // Lifecycle stability alone is not current processing authority.
   EXPECT_TRUE(manager.HasStableVideoOsd());
+  EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(false));
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
   settle();
   EXPECT_TRUE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(true));
   manager.MarkDirty();
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
 
@@ -8015,9 +8052,11 @@ TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
   // Closing the information dialog retains the independent invalidation.
   info->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
+  EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
   settle();
   EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing(true));
+  EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(true));
 
   manager.Remove(WINDOW_DIALOG_PLAYER_PROCESS_INFO);
   settle();
@@ -12001,6 +12040,36 @@ TEST(TestGUIWindowTransition, NativeStationaryPointerQualifiesRetainedFullscreen
     CScopedWinSystemRegistration legacyRegistration(legacy);
     EXPECT_FALSE(pointer->HasCompleteDeferredProcessingObservation());
     EXPECT_FALSE(manager.HasStableVideoOsd(true));
+  }
+  // Desktop GL keeps the ordinary pointer traversal, so it can retain the
+  // completed composition without claiming notification-driven processing.
+  class CCompatibilityGlWinSystem : public CTestWinSystem
+  {
+  public:
+    CCompatibilityGlWinSystem()
+    {
+      static_cast<CTestRenderSystem*>(GetRenderSystem())->backend = RenderBackend::OPENGL;
+    }
+    const std::string GetName() override { return "wayland"; }
+    bool CanRetainGuiForVideo() const override { return qualified; }
+    bool qualified{true};
+  };
+  {
+    CCompatibilityGlWinSystem gl;
+    CScopedWinSystemRegistration glRegistration(gl);
+    EXPECT_FALSE(pointer->HasCompleteDeferredProcessingObservation());
+    EXPECT_TRUE(manager.HasStableVideoOsd(true));
+    EXPECT_TRUE(manager.CanObserveRetainedVideoComposition(false));
+    EXPECT_FALSE(manager.HasStableVideoOsd());
+    EXPECT_FALSE(manager.CanDeferFullscreenVideoProcessing());
+    pointer->SetSettled(false);
+    EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(false));
+    pointer->SetSettled(true);
+    pointer->SetInvalid();
+    EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(true));
+    pointer->SetSettled(true);
+    gl.qualified = false;
+    EXPECT_FALSE(manager.CanObserveRetainedVideoComposition(false));
   }
   pointer->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_POINTER);

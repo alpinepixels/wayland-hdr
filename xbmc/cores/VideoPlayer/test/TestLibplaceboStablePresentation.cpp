@@ -145,3 +145,68 @@ TEST(LibplaceboStablePresentationTest, StableFallbackDrawEvidenceKeepsStableIden
       RendererPresentationDrawObservation{current, currentHandle, 9};
   EXPECT_TRUE(fallback.HasPresentationDraw());
 }
+
+TEST(LibplaceboStablePresentationTest, ExactStableRedrawReportsCompleteDrawEvidence)
+{
+  const auto stable = MakeStable(10, 20, 30, 40);
+  const auto handle = *stable.work.resource.primaryHandle;
+  const RendererPresentationAuthorization authorization{stable.presentation, handle, 9, {}};
+  const RendererPresentationDrawObservation draw{stable.presentation, handle, 9};
+
+  // A stable repeat does not import another picture. The realization envelope
+  // starts empty, but the native draw still has an exact selected-picture identity.
+  RendererFrameRealizationResult result;
+  RecordExactLibplaceboPresentationDraw(result, authorization, draw);
+  EXPECT_TRUE(result.HasPresentationDraw());
+  EXPECT_EQ(result.identity, stable.presentation);
+  EXPECT_EQ(result.handle, handle);
+  EXPECT_EQ(result.rendererExecutionGeneration, 9u);
+  EXPECT_FALSE(result.HasImportedRepresentation());
+  EXPECT_EQ(result.status, RendererFrameRealizationStatus::NOT_REPORTED);
+}
+
+TEST(LibplaceboStablePresentationTest, ExactDrawEvidenceRejectsForeignOrFailedRealization)
+{
+  const auto stable = MakeStable(10, 20, 30, 40);
+  const auto handle = *stable.work.resource.primaryHandle;
+  const RendererPresentationAuthorization authorization{stable.presentation, handle, 9, {}};
+  const RendererPresentationDrawObservation draw{stable.presentation, handle, 9};
+  RendererFrameRealizationResult result;
+  auto foreign = draw;
+  ++foreign.identity.sequence;
+  RecordExactLibplaceboPresentationDraw(result, authorization, foreign);
+  EXPECT_FALSE(result.presentationDraw);
+  foreign = draw;
+  ++foreign.handle.generation;
+  RecordExactLibplaceboPresentationDraw(result, authorization, foreign);
+  EXPECT_FALSE(result.presentationDraw);
+  foreign = draw;
+  ++foreign.rendererExecutionGeneration;
+  RecordExactLibplaceboPresentationDraw(result, authorization, foreign);
+  EXPECT_FALSE(result.presentationDraw);
+
+  // Existing provenance must not be rewritten to make a mismatched result valid.
+  result.handle = handle;
+  result.identity = {2, 11, 3};
+  result.rendererExecutionGeneration = 9;
+  RecordExactLibplaceboPresentationDraw(result, authorization, draw);
+  EXPECT_FALSE(result.presentationDraw);
+  EXPECT_EQ(result.identity.sequence, 11u);
+  EXPECT_FALSE(result.HasPresentationDraw());
+
+  RendererFrameRealizationResult failed;
+  failed.status = RendererFrameRealizationStatus::PRE_GPU_FAILURE;
+  failed.identity = draw.identity;
+  failed.handle = draw.handle;
+  failed.rendererExecutionGeneration = draw.rendererExecutionGeneration;
+  RecordExactLibplaceboPresentationDraw(failed, authorization, draw);
+  EXPECT_FALSE(failed.presentationDraw);
+  EXPECT_EQ(failed.status, RendererFrameRealizationStatus::PRE_GPU_FAILURE);
+
+  RendererFrameRealizationResult existing;
+  existing.identity = draw.identity;
+  existing.handle = draw.handle;
+  existing.rendererExecutionGeneration = draw.rendererExecutionGeneration;
+  RecordExactLibplaceboPresentationDraw(existing, authorization, draw);
+  EXPECT_TRUE(existing.HasPresentationDraw());
+}

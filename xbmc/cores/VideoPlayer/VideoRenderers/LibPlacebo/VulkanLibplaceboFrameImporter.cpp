@@ -6,6 +6,7 @@
 #include "VulkanLibplaceboFrameImporter.h"
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "utils/VideoDiagnosticControl.h"
 
 extern "C"
@@ -245,6 +246,19 @@ DescribeMappedVulkanLayout(
   return layout;
 }
 
+class CSecondaryVulkanImportLifetime final : public IImportedSourceLifetime
+{
+public:
+  explicit CSecondaryVulkanImportLifetime(
+      std::shared_ptr<const ::SecondaryVideoContributorFrame> contributor)
+    : m_contributor(std::move(contributor))
+  {
+  }
+
+private:
+  std::shared_ptr<const ::SecondaryVideoContributorFrame> m_contributor;
+};
+
 void ClearBorrowedPlanes(
     LibplaceboImportedResourceBundle& imported)
 {
@@ -362,6 +376,76 @@ CVulkanLibplaceboFrameImporter::Import(
   return Import(*vulkanRequest);
 }
 
+LibplaceboOperationStatus CVulkanLibplaceboFrameImporter::BuildSecondaryRequest(
+    const LibplaceboSecondaryContributorImportRequest& request,
+    VulkanLibplaceboFrameImportRequest& result) const
+{
+  if (!request.IsStructurallyValid() || !request.contributor->IsValid() ||
+      !request.resource.auxiliaryIdentity ||
+      request.resource.auxiliaryIdentity->resourceId !=
+          request.contributor->GetIdentity().packetSequence ||
+      request.resource.auxiliaryIdentity->lifetimeGeneration !=
+          request.contributor->GetFacts().decoderEpoch)
+    return LibplaceboOperationStatus::INVALID_REQUEST;
+
+  const AVFrame* frame = request.contributor->GetDecodedFrame();
+  if (!frame || frame->format != AV_PIX_FMT_VULKAN)
+    return LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+  if (!m_backend)
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+
+  result.executionLease = m_backend->AcquireExecutionLease(
+      request.expectedExecutionContext, request.backend.executionDomain);
+  if (!result.executionLease.IsAccepted())
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+  result.picture = VulkanDecodedPicture::Retain(frame);
+  if (!result.picture)
+    return LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE;
+  result.resource = request.resource;
+  result.expectedExecutionContext = request.expectedExecutionContext;
+  result.backend = request.backend;
+  return CanImport(result);
+}
+
+LibplaceboFrameImportAdmission CVulkanLibplaceboFrameImporter::CanImportSecondary(
+    const LibplaceboSecondaryContributorImportRequest& request) const
+{
+  VulkanLibplaceboFrameImportRequest candidate;
+  switch (BuildSecondaryRequest(request, candidate))
+  {
+    case LibplaceboOperationStatus::SUCCESS:
+      return LibplaceboFrameImportAdmission::ACCEPTED;
+    case LibplaceboOperationStatus::INVALID_REQUEST:
+      return LibplaceboFrameImportAdmission::INVALID_REQUEST;
+    case LibplaceboOperationStatus::STALE_CONTEXT:
+      return LibplaceboFrameImportAdmission::STALE_CONTEXT;
+    case LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE:
+      return LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE;
+    default:
+      return LibplaceboFrameImportAdmission::UNSUPPORTED_CONTEXT;
+  }
+}
+
+LibplaceboFrameImportResult CVulkanLibplaceboFrameImporter::ImportSecondary(
+    const LibplaceboSecondaryContributorImportRequest& request)
+{
+  VulkanLibplaceboFrameImportRequest candidate;
+  const auto status = BuildSecondaryRequest(request, candidate);
+  if (status != LibplaceboOperationStatus::SUCCESS)
+    return {status, std::nullopt};
+
+  auto lifetime = std::make_unique<CSecondaryVulkanImportLifetime>(request.contributor);
+  auto result = Import(candidate);
+  if (result.status == LibplaceboOperationStatus::SUCCESS && result.imported)
+  {
+    result.imported->sourceLifetime = std::move(lifetime);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+                              "PLAYBACK-FEL enhancement import qualified format=vulkan planes={}",
+                              result.imported->planes.size());
+  }
+  return result;
+}
+
 LibplaceboOperationStatus
 CVulkanLibplaceboFrameImporter::CanImport(
     const VulkanLibplaceboFrameImportRequest& request) const
@@ -433,7 +517,8 @@ CVulkanLibplaceboFrameImporter::Import(
 
   pl_avframe_params params{};
   params.frame = request.picture->Frame();
-  params.map_dovi = true;
+  params.map_dovi =
+      request.resource.presentation.role != PresentationResourceRole::ENHANCEMENT_LAYER;
 
   if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(KODI::UTILS::VideoDiagnosticCategory::VIDEO))
     LogVd5ImportBegin(
@@ -479,6 +564,10 @@ CVulkanLibplaceboFrameImporter::Import(
             status,
             std::nullopt};
       };
+
+  if (request.resource.presentation.role == PresentationResourceRole::ENHANCEMENT_LAYER &&
+      (!mapped->acquire || !mapped->release || !mapped->user_data))
+    return failMapped(LibplaceboOperationStatus::BACKEND_ERROR);
 
   const auto layout =
       DescribeMappedVulkanLayout(
@@ -600,6 +689,7 @@ CVulkanLibplaceboFrameImporter::Retire(
                                imported.resource.presentation.primaryHandle->ToString());
 
   imported.mappedFrame.reset();
+  imported.sourceLifetime.reset();
 
   ClearBorrowedPlanes(imported);
   imported.images.clear();

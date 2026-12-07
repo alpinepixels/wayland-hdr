@@ -50,6 +50,7 @@ public:
   void UpdateInfo(const CGUIListItem *item = NULL) override;
   bool UpdateLayout(void);
 protected:
+  static bool UpdateFillTextureWidth(CGUITexture& texture, float width);
   bool UpdateColors(const CGUIListItem* item) override;
   std::unique_ptr<CGUITexture> m_guiBackground;
   std::unique_ptr<CGUITexture> m_guiLeft;

@@ -7,8 +7,19 @@
 
 #include <optional>
 
+struct RendererFrameRealizationResult;
+struct RendererPresentationAuthorization;
+struct RendererPresentationDrawObservation;
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
+// Report an actual native draw only for the exact selected picture. A stable
+// fallback of a different picture is not current-picture presentation evidence.
+void RecordExactLibplaceboPresentationDraw(
+    RendererFrameRealizationResult& result,
+    const RendererPresentationAuthorization& authorization,
+    const RendererPresentationDrawObservation& draw);
+
 
 // Stable fallback may redraw a different frame from the same decoder source
 // lifecycle, but never a frame from a different decoder epoch or timeline.
