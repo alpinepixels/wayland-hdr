@@ -2191,6 +2191,76 @@ public:
     EXPECT_FALSE(manager.IsRunning("reusable-script"));
   }
 
+  static void QualifyStandalonePreservesDirectoryReuse()
+  {
+    auto directory = std::make_shared<ControlledReusableInvoker>();
+    auto playback = std::make_shared<ControlledReusableInvoker>();
+    auto unrelated = std::make_shared<ControlledReusableInvoker>();
+    auto replacement = std::make_shared<ControlledReusableInvoker>();
+    CEvent firstDone(true), playbackDone(true), unrelatedDone(true), secondDone(true),
+        replacementDone(true);
+    CScriptInvocationManager manager;
+    const auto admit = [&](const std::string& script, const auto& invoker, bool reusable, int handle)
+    {
+      std::unique_lock lock(manager.m_critSection);
+      return manager.AdmitExecutionLocked(script, invoker, {}, {}, reusable, handle);
+    };
+    const int first = admit("directory-script", directory, true, 17);
+    ASSERT_GE(first, 0);
+    manager.ObserveCompletion(first, firstDone);
+    ASSERT_TRUE(directory->entered.Wait(5s));
+    directory->proceed.Set();
+    ASSERT_TRUE(firstDone.Wait(5s));
+    EXPECT_EQ(manager.GetReusablePluginHandle("directory-script"), 17);
+
+    // Same script, explicitly opted into reuse, but no directory result handle.
+    const int transient = admit("directory-script", playback, true, -1);
+    ASSERT_GT(transient, first);
+    manager.ObserveCompletion(transient, playbackDone);
+    ASSERT_TRUE(playback->entered.Wait(5s));
+    EXPECT_EQ(manager.GetReusablePluginHandle("directory-script"), 17);
+    EXPECT_FALSE(directory->retired.Signaled());
+    playback->proceed.Set();
+    ASSERT_TRUE(playbackDone.Wait(5s));
+    EXPECT_TRUE(playback->retired.Signaled());
+    manager.Process();
+    EXPECT_EQ(manager.GetReusablePluginHandle("directory-script"), 17);
+
+    // Unrelated non-reusable standalone work cannot evict the same slot either.
+    const int other = admit("other-script", unrelated, false, -1);
+    ASSERT_GT(other, transient);
+    manager.ObserveCompletion(other, unrelatedDone);
+    ASSERT_TRUE(unrelated->entered.Wait(5s));
+    ASSERT_TRUE(manager.Stop(other, true));
+    EXPECT_TRUE(unrelatedDone.Signaled());
+    manager.Process();
+    EXPECT_EQ(manager.GetReusablePluginHandle("directory-script"), 17);
+    EXPECT_FALSE(directory->retired.Signaled());
+
+    const int second = admit("directory-script", directory, true, 17);
+    ASSERT_GT(second, other);
+    manager.ObserveCompletion(second, secondDone);
+    ASSERT_TRUE(directory->entered.Wait(5s));
+    EXPECT_EQ(directory->GetId(), first);
+    EXPECT_EQ(directory->executions.load(), 2);
+    EXPECT_FALSE(manager.Stop(first));
+    directory->proceed.Set();
+    ASSERT_TRUE(secondDone.Wait(5s));
+
+    // A different directory still replaces the one bounded slot.
+    const int next = admit("replacement-script", replacement, true, 23);
+    ASSERT_GT(next, second);
+    manager.ObserveCompletion(next, replacementDone);
+    ASSERT_TRUE(replacement->entered.Wait(5s));
+    EXPECT_TRUE(directory->retired.Wait(5s));
+    EXPECT_EQ(manager.GetReusablePluginHandle("directory-script"), -1);
+    replacement->proceed.Set();
+    ASSERT_TRUE(replacementDone.Wait(5s));
+    EXPECT_EQ(manager.GetReusablePluginHandle("replacement-script"), 23);
+    manager.Uninitialize();
+    EXPECT_TRUE(replacement->retired.Signaled());
+  }
+
   static void QualifyBackgroundRefreshPresentation()
   {
     auto invoker = std::make_shared<ControlledPresentationInvoker>();
@@ -2462,6 +2532,11 @@ TEST(TestApplicationScriptWork, PythonBusyBuiltinProtectsCancellableDialog)
 TEST(TestApplicationScriptWork, BackgroundRefreshBusyPolicyFollowsExactExecution)
 {
   CTestScriptInvocationManagerAccess::QualifyBackgroundRefreshPresentation();
+}
+
+TEST(TestApplicationScriptWork, StandaloneExecutionPreservesCompletedDirectoryInterpreter)
+{
+  CTestScriptInvocationManagerAccess::QualifyStandalonePreservesDirectoryReuse();
 }
 
 TEST(TestApplicationScriptWork, ReusedInterpreterHasExactExecutionAuthority)
