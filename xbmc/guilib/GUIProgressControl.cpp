@@ -230,6 +230,17 @@ std::string CGUIProgressControl::GetDescription() const
   return StringUtils::Format("{:1.0f}", m_fPercent);
 }
 
+bool CGUIProgressControl::UpdateFillTextureWidth(CGUITexture& texture, float width)
+{
+  // Zero is the texture's intrinsic-size sentinel, not an empty fill.
+  // Hide the middle image for an empty span without writing that sentinel.
+  const bool visible = width > 0.0f;
+  bool changed = texture.SetVisible(visible);
+  if (visible)
+    changed |= texture.SetWidth(width);
+  return changed;
+}
+
 bool CGUIProgressControl::UpdateLayout(void)
 {
   bool bChanged(false);
@@ -274,7 +285,7 @@ bool CGUIProgressControl::UpdateLayout(void)
     }
     else
     {
-      bChanged |= m_guiMid->SetWidth(width);
+      bChanged |= UpdateFillTextureWidth(*m_guiMid, width);
       m_guiMidClipRect = CRect();
     }
   }
@@ -312,7 +323,7 @@ bool CGUIProgressControl::UpdateLayout(void)
     }
     else
     {
-      bChanged |= m_guiMid->SetWidth(fScaleX * fWidth);
+      bChanged |= UpdateFillTextureWidth(*m_guiMid, fScaleX * fWidth);
       m_guiMidClipRect = CRect();
     }
 
