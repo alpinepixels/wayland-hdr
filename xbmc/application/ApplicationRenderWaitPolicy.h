@@ -33,6 +33,26 @@ inline constexpr bool CanCoalesceStartupGuiFrame(
          !pendingPublication;
 }
 
+//! Reconcile the recording witness at the actual end of the compatibility pass.
+//! An admission-time reconstruction request belongs to the acquired target;
+//! it is satisfied only by an executed recording and a successful end. A
+//! reconstruction request raised at finalization is a new outstanding obligation.
+//! This witness never grants GPU completion or presentation authority.
+inline constexpr std::optional<StartupGuiFrameWitness> ReconcileStartupGuiFrameWitness(
+    const std::optional<StartupGuiFrameWitness>& current,
+    const std::optional<StartupGuiFrameWitness>& completed,
+    bool endRender,
+    bool guiScheduled,
+    bool guiExecuted,
+    bool reconstructionAtAdmission,
+    bool reconstructionAfterRender) noexcept
+{
+  if (!current || !endRender || reconstructionAfterRender ||
+      ((guiScheduled || reconstructionAtAdmission) && !guiExecuted))
+    return std::nullopt;
+  return guiExecuted ? current : completed;
+}
+
 //! Facts remain available to the owner even while the compatibility wait policy
 //! chooses a single pacing path. No field grants resource or presentation authority.
 struct OwnerRenderPassOpportunity

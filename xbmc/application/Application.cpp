@@ -3919,13 +3919,12 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   if (endGuiReconstructionRequested)
     windowManager.RequestGuiPublication();
 
-  // A refused or incomplete producer cannot become a same-frame witness.
-  // Work arriving during recording changes the next observation's generation.
-  if (!startupGuiFrame || !endRender || guiReconstructionRequested ||
-      endGuiReconstructionRequested || (guiWillRender && !guiRenderExecuted))
-    m_lastStartupGuiFrame.reset();
-  else if (guiRenderExecuted)
-    m_lastStartupGuiFrame = startupGuiFrame;
+  // A target-local reconstruction obligation handed to the window manager
+  // before Render() is consumed by that successful recording. A late request
+  // or a failed recording still requires another producer opportunity.
+  m_lastStartupGuiFrame = KODI::APPLICATION::ReconcileStartupGuiFrameWitness(
+      startupGuiFrame, m_lastStartupGuiFrame, endRender, guiWillRender, guiRenderExecuted,
+      guiReconstructionRequested, endGuiReconstructionRequested);
 
   // reset our info cache - we do this at the end of Render so that it is
   // fresh for the next process(), or after a windowclose animation (where process()

@@ -1544,3 +1544,47 @@ TEST(TestApplicationPresentationPolicy, StartupGuiExplicitObligationsBypassCoale
   EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, false, true));
   EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, true, true));
 }
+
+
+TEST(TestApplicationPresentationPolicy, StartupGuiTargetReconstructionConsumedByRecording)
+{
+  using namespace KODI::APPLICATION;
+  const std::optional<StartupGuiFrameWitness> frame{{12005, 38844, 100}};
+  // Native front/back target admission requests full reconstruction. The
+  // window manager consumes it in this recording, before successful EndRender.
+  const auto completed = ReconcileStartupGuiFrameWitness(
+      frame, std::nullopt, true, true, true, true, false);
+  EXPECT_EQ(completed, frame);
+  EXPECT_TRUE(CanCoalesceStartupGuiFrame(frame, completed, false, false));
+  // A completion wake alone must not reopen a producer for the same frame.
+  const auto retained = ReconcileStartupGuiFrameWitness(
+      frame, completed, true, false, false, false, false);
+  EXPECT_EQ(retained, frame);
+  EXPECT_TRUE(CanCoalesceStartupGuiFrame(frame, retained, false, false));
+}
+
+TEST(TestApplicationPresentationPolicy, StartupGuiUnresolvedReconstructionRevokesWitness)
+{
+  using namespace KODI::APPLICATION;
+  const std::optional<StartupGuiFrameWitness> frame{{12005, 38844, 100}};
+  EXPECT_FALSE(ReconcileStartupGuiFrameWitness(frame, frame, false, true, true, true, false));
+  EXPECT_FALSE(ReconcileStartupGuiFrameWitness(frame, frame, true, true, false, true, false));
+  EXPECT_FALSE(ReconcileStartupGuiFrameWitness(frame, frame, true, false, false, true, false));
+  EXPECT_FALSE(ReconcileStartupGuiFrameWitness(frame, frame, true, true, true, true, true));
+  EXPECT_FALSE(ReconcileStartupGuiFrameWitness(frame, frame, true, true, false, false, false));
+  EXPECT_FALSE(ReconcileStartupGuiFrameWitness(std::nullopt, frame, true, false, false, false, false));
+}
+
+TEST(TestApplicationPresentationPolicy, StartupGuiCompletedWitnessDoesNotConsumeLaterWork)
+{
+  using namespace KODI::APPLICATION;
+  const std::optional<StartupGuiFrameWitness> frame{{12005, 38844, 100}};
+  const std::optional<StartupGuiFrameWitness> newWork{{12005, 38844, 101}};
+  EXPECT_EQ(ReconcileStartupGuiFrameWitness(frame, std::nullopt, true, true, true, false, false),
+            frame);
+  EXPECT_EQ(ReconcileStartupGuiFrameWitness(newWork, frame, true, true, true, false, false),
+            newWork);
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(newWork, frame, false, false));
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, true, false));
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, false, true));
+}
