@@ -1601,8 +1601,9 @@ void RenderDialogWithOsdDiagnostic(CGUIWindow& window, const char* pass)
 
 bool CGUIWindowManager::IsRetainedVideoOsdEnabled()
 {
-  // Enable retention by default on native Wayland Vulkan. Preserve the explicit
-  // override for comparison flights and the existing opt-in on other backends.
+  // Native Wayland Vulkan and a qualified Wayland composite can retain the
+  // GUI publication. Direct framebuffer paths must keep ordinary production.
+  // Preserve the explicit override for comparison flights.
   static const auto overrideEnabled = []() -> std::optional<bool>
   {
     const char* value = std::getenv("KODI_GUI_RETAIN_CLEAN_OSD");
@@ -1614,7 +1615,9 @@ bool CGUIWindowManager::IsRetainedVideoOsdEnabled()
     return *overrideEnabled;
 
   auto* const winSystem = CServiceBroker::GetWinSystem();
-  return winSystem && winSystem->GetName() == "wayland-vulkan";
+  return winSystem &&
+         (winSystem->GetName() == "wayland-vulkan" ||
+          (winSystem->GetName() == "wayland" && winSystem->CanRetainGuiForVideo()));
 }
 
 bool CGUIWindowManager::HasUnrenderedGuiChanges() const

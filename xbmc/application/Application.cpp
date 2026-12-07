@@ -3634,6 +3634,10 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   const bool nativeVulkanRetention =
       renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
       winSystem->UsesNativeOwnerMediaExecution();
+  const bool compositedGlRetention = retainedOsdEnabled &&
+      renderSystem->GetRenderBackend() == RenderBackend::OPENGL &&
+      winSystem->GetName() == "wayland" && !windowManager.IsNested() &&
+      winSystem->CanRetainGuiForVideo();
 
   const char* videoGuiWorkReason = "current-video-gui-work";
   bool subtitleWork = false;
@@ -3641,7 +3645,8 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   {
     // Native Vulkan's framebuffer classification is not an obligation
     // to reconstruct the GUI image. Consult the exact player-side work
-    // authority instead, while preserving the established GL policy.
+    // authority instead. A qualified GL composite can likewise separate
+    // video drawing from GUI production, but retains the overlay vetoes.
     if (nativeVulkanRetention)
     {
       if (!appPlayer->CanSkipPlayerGuiPassForRetainedVideo(&subtitleWork))
@@ -3653,6 +3658,14 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
       // The native player has qualified the current subtitle publication.
       // Visibility or the enable switch is not itself a reconstruction obligation.
       return false;
+    }
+    else if (compositedGlRetention)
+    {
+      if (!appPlayer->CanSkipPlayerGuiPassForRetainedVideo())
+      {
+        videoGuiWorkReason = "player-gui-pass-required";
+        return true;
+      }
     }
     else if (appPlayer->IsRenderingGuiLayer())
     {
@@ -3728,7 +3741,8 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
                   RetentionPredicate::OUTPUT_NOT_BLOCKED) &&
       probe.Check(!windowManager.HasUnrenderedGuiChanges(), "unrendered-gui-changes",
                   RetentionPredicate::NO_UNRENDERED_GUI_CHANGES) &&
-      probe.Check(windowManager.HasStableVideoOsd(nativeVulkanRetention), "unstable-osd",
+      probe.Check(windowManager.HasStableVideoOsd(nativeVulkanRetention || compositedGlRetention),
+                  "unstable-osd",
                   RetentionPredicate::STABLE_OSD) &&
       probe.Check(winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF,
                   "stereo-active", RetentionPredicate::STEREO_OFF) &&

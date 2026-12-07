@@ -7113,6 +7113,28 @@ TEST(TestGUIWindowTransition, InactiveStandardOsdDoesNotBlockCleanGui)
   manager.Remove(WINDOW_FULLSCREEN_VIDEO);
 }
 
+TEST(TestGUIWindowTransition, QualifiedWaylandCompositeEnablesRetainedVideoOsd)
+{
+  class CCompositedWinSystem : public CTestWinSystem
+  {
+  public:
+    const std::string GetName() override { return name; }
+    bool CanRetainGuiForVideo() const override { return qualified; }
+    std::string name{"wayland"};
+    bool qualified{false};
+  } winSystem;
+  CScopedWinSystemRegistration registration(winSystem);
+  EXPECT_FALSE(CGUIWindowManager::IsRetainedVideoOsdEnabled());
+  winSystem.qualified = true;
+  EXPECT_TRUE(CGUIWindowManager::IsRetainedVideoOsdEnabled())
+      << "Qualified Wayland composite must enable retention by default";
+  winSystem.name = "unqualified";
+  EXPECT_FALSE(CGUIWindowManager::IsRetainedVideoOsdEnabled());
+  winSystem.name = "wayland-vulkan";
+  winSystem.qualified = false;
+  EXPECT_TRUE(CGUIWindowManager::IsRetainedVideoOsdEnabled());
+}
+
 TEST(TestGUIWindowTransition, StableMediaInformationQualifiesForRetention)
 {
   class CProcessedDialog : public CTestRunningDialog

@@ -140,6 +140,7 @@ public:
   RendererTerminalPhysicalOwnershipTransferStatus TransferTerminalPhysicalOwnership() override;
   bool IsGuiLayer() override;
   bool VideoBypassesFramebuffer() override;
+  bool SupportsIndependentPlayerGuiReuse() const override;
   CRenderInfo GetRenderInfo() override;
   void Update() override;
   void RenderUpdate(

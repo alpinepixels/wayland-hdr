@@ -3851,6 +3851,16 @@ bool CRendererLibplacebo::VideoBypassesFramebuffer()
   return false;
 }
 
+bool CRendererLibplacebo::SupportsIndependentPlayerGuiReuse() const
+{
+  const auto* windowSystem =
+      dynamic_cast<const CWinSystemWaylandEGLContextGL*>(CServiceBroker::GetWinSystem());
+  // Video is drawn by RenderEx on the composited path. Neither direct nor
+  // blocked output qualifies independent GUI reuse. This is not a plane claim.
+  return windowSystem && windowSystem->GetGuiCompositeRenderDisposition() ==
+                             GuiCompositeRenderDisposition::COMPOSITED;
+}
+
 CRenderInfo CRendererLibplacebo::GetRenderInfo()
 {
   CRenderInfo info;

@@ -98,6 +98,8 @@ public:
   }
 
   bool nativeOwnerMediaExecution{false};
+  bool CanRetainGuiForVideo() const override { return retainedGuiComposite; }
+  bool retainedGuiComposite{false};
   bool IsFrameLatencyAdjustmentRefreshAnchored() const override { return selectionAnchored; }
   float GetDisplayLatency() override
   {
@@ -523,7 +525,15 @@ public:
   }
   bool IsConfigured() override { return true; }
   bool IsGuiLayer() override { return !independentPlayerGuiReuse; }
-  bool HasVideoPlane() override { return independentPlayerGuiReuse; }
+  bool HasVideoPlane() override
+  {
+    return independentPlayerGuiReuse && !compositedPlayerGuiReuse;
+  }
+  bool VideoBypassesFramebuffer() override
+  {
+    return !compositedPlayerGuiReuse && CBaseRenderer::VideoBypassesFramebuffer();
+  }
+  bool compositedPlayerGuiReuse{false};
   bool SupportsIndependentPlayerGuiReuse() const override
   {
     return independentPlayerGuiReuse;
@@ -14411,6 +14421,63 @@ TEST(TestRenderManagerQueueAdmission,
   clock.SetTimelineGeneration(2);
   EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo())
       << "The previously selected picture no longer belongs to the current timeline";
+}
+
+TEST(TestRenderManagerQueueAdmission, CompositedGlPlayerGuiReusePreservesFramebufferTopology)
+{
+  CScopedProcessThreadMessenger processThreadMessenger;
+  ASSERT_TRUE(CServiceBroker::GetAppMessenger()->IsProcessThread());
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.windowSystemName = "wayland";
+  CScopedWinSystemRegistration registration(&winSystem);
+  using Access = CTestRenderManagerFlushAccess;
+
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  Access::ConfigurePool(manager, 4);
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  struct DetachRenderer
+  {
+    CRenderManager& manager;
+    ~DetachRenderer() { Access::SetRenderer(manager, nullptr); }
+  } detach{manager};
+  Access::SetConfigured(manager, true);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  renderer.independentPlayerGuiReuse = true;
+  renderer.compositedPlayerGuiReuse = true;
+  const auto frame = Access::MakeFrame(1, 101);
+  Access::SetCurrent(manager, frame);
+  ASSERT_FALSE(renderer.HasVideoPlane());
+  ASSERT_FALSE(renderer.VideoBypassesFramebuffer());
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+
+  winSystem.retainedGuiComposite = true;
+  EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo())
+      << "Qualified composited GL must not require a separate video plane";
+  EXPECT_EQ(Access::Current(manager).handle, frame.handle);
+  EXPECT_EQ(Access::Current(manager).identity, frame.identity);
+
+  Access::SetRetainedGuiPlayerFacts(manager, true, true, false, false);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  Access::SetRetainedGuiAdmissionFaults(manager, false, true);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  Access::SetRetainedGuiAdmissionFaults(manager, false, false);
+  winSystem.nativeOwnerMediaExecution = true;
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  winSystem.nativeOwnerMediaExecution = false;
+  winSystem.windowSystemName = "unqualified";
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  winSystem.windowSystemName = "wayland";
+  renderer.independentPlayerGuiReuse = false;
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
+  renderer.independentPlayerGuiReuse = true;
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.CanSkipPlayerGuiPassForRetainedVideo());
 }
 
 TEST(TestRenderManagerQueueAdmission, G5A5BPlayerGuiReuseRequiresCurrentSubtitlePublication)

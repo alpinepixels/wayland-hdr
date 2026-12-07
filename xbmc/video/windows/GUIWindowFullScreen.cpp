@@ -392,14 +392,25 @@ void CGUIWindowFullScreen::Process(unsigned int currentTime, CDirtyRegionList &d
   // Single-plane: MarkDirtyRegion every frame so the render pass keeps
   // running and draws the next video frame. D2P video plane updates
   // independently.
-  const auto* winSystem = CServiceBroker::GetWinSystem();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  const bool compositedGlRetention = winSystem->GetName() == "wayland" &&
+      !windowManager.IsNested() && winSystem->CanRetainGuiForVideo();
   const bool retainedComposite = !appPlayer->IsRenderingVideoLayer() &&
                                  CGUIWindowManager::IsRetainedVideoOsdEnabled() &&
                                  appPlayer->IsRenderingVideo() && !appPlayer->IsInMenu() &&
-                                 !appPlayer->IsRenderingGuiLayer() &&
                                  !appPlayer->HasVisibleOverlay() && !appPlayer->GetSubtitleVisible() &&
-                                 CServiceBroker::GetGUI()->GetWindowManager().HasStableVideoOsd() &&
-                                 winSystem->CanRetainGuiForVideo();
+                                 windowManager.HasStableVideoOsd(compositedGlRetention) &&
+                                 winSystem->CanRetainGuiForVideo() &&
+                                 (compositedGlRetention
+                                      ? (!winSystem->IsVideoOutputPresentationBlocked() &&
+                                         winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+                                         !CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw &&
+                                         !CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiVisualizeDirtyRegions &&
+                                         appPlayer->CanSkipPlayerGuiPassForRetainedVideo())
+                                      : !appPlayer->IsRenderingGuiLayer());
+  // Suppress only the synthetic per-video-frame GUI invalidation. Real control
+  // processing and invalidations still run below; RenderEx still draws video.
   if (!appPlayer->IsRenderingVideoLayer() && !retainedComposite)
     MarkDirtyRegion();
 

@@ -12513,16 +12513,27 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) co
   if (!ValidateRendererLifecycleThread())
     return false;
 
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const bool qualifiedComposite = winSystem && !winSystem->UsesNativeOwnerMediaExecution() &&
+                                  winSystem->GetName() == "wayland" &&
+                                  winSystem->CanRetainGuiForVideo();
+
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
 
   if (m_renderState != STATE_CONFIGURED || !m_pRenderer ||
-      !m_pRenderer->SupportsIndependentPlayerGuiReuse() ||
-      m_pRenderer->IsGuiLayer() || !m_pRenderer->HasVideoPlane() ||
+      !m_pRenderer->SupportsIndependentPlayerGuiReuse() || m_pRenderer->IsGuiLayer() ||
       !m_acceptingPresentations || m_terminalShutdownPending ||
       m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
       !m_showVideo.load())
+    return false;
+
+  // An independently composed GUI target does not imply a video plane.
+  // Keep native plane admission unchanged and require the exact backend
+  // publication for compatibility compositing into the main framebuffer.
+  if (!m_pRenderer->HasVideoPlane() &&
+      (!qualifiedComposite || m_pRenderer->VideoBypassesFramebuffer()))
     return false;
 
   const auto current = GetCurrentPresentation();
@@ -12532,7 +12543,6 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) co
       current.identity.timelineGeneration != m_dvdClock.GetTimelineGeneration())
     return false;
 
-  auto* winSystem = CServiceBroker::GetWinSystem();
   auto* renderSystem = CServiceBroker::GetRenderSystem();
   const bool nativeSubtitleRetention = winSystem && renderSystem &&
       winSystem->UsesNativeOwnerMediaExecution() &&
