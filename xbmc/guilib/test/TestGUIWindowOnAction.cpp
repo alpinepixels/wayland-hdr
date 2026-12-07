@@ -14470,6 +14470,106 @@ TEST(TestGUIProcessingObservation, SelectedMetadataAbsenceRequiresPublishedSelec
   check(indexed, true, true);
 }
 
+TEST(TestGUIProcessingObservation, SelectedMetadataMapsUseNativeStaticAndPanelOwnership)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+
+  auto plain = info.Register("String.IsEqual(ListItem.Property(hdrtype.2),dolbyvision)", WINDOW_ID);
+  auto art = info.Register("String.IsEmpty(Container.ListItem.Art(fanart))", WINDOW_ID);
+  auto fanartCode = info.Register("String.IsEmpty(Container.ListItem.Property(fanartcode))", WINDOW_ID);
+  auto tag = info.Register("String.IsEmpty(ListItem.Duration)", WINDOW_ID);
+  ASSERT_TRUE(plain && art && fanartCode && tag);
+  const auto check = [&](const INFO::InfoPtr& expression, bool value, bool complete,
+                         const CGUIListItem* supplied = nullptr)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID, supplied), value);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  for (bool panel : {false, true})
+  {
+    SCOPED_TRACE(panel ? "panel" : "fixed list");
+    CGUIBaseContainer* control = panel
+        ? static_cast<CGUIBaseContainer*>(new CGUIPanelContainer(
+              WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0))
+        : static_cast<CGUIBaseContainer*>(new CGUIFixedListContainer(
+              WINDOW_ID, CHILD_ID, 0, 0, 100, 100, VERTICAL, CScroller(0), 0,
+              0, 0, 0, FixedListAlignY::CENTER));
+    window->AddControl(control);
+    CXBMCTinyXML layout;
+    ASSERT_TRUE(layout.Parse(std::string{
+        R"(<control><itemlayout width="100" height="20"/><focusedlayout width="100" height="20"/></control>)"}));
+    control->LoadLayout(layout.RootElement());
+    control->AllocResources();
+    CXBMCTinyXML content;
+    ASSERT_TRUE(content.Parse(std::string{R"(<content><item><label>Movies</label></item><item><label>TV</label></item></content>)"}));
+    control->SetListProvider(std::make_unique<CStaticListProvider>(content.RootElement(), WINDOW_ID));
+    control->SetFocus(true);
+    CGUIMessage focused(GUI_MSG_FOCUSED, WINDOW_ID, CHILD_ID);
+    ASSERT_TRUE(window->OnMessage(focused));
+    auto row = control->GetListItem(0);
+    ASSERT_TRUE(row);
+    ASSERT_TRUE(control->OwnsPublishedStaticMetadata(*row));
+    check(plain, false, true);
+    check(art, true, true);
+    check(fanartCode, true, true);
+    check(tag, true, false);
+    auto generation = work.SnapshotGuiWork();
+    row->SetProperty("hdrtype.2", CVariant("dolbyvision"));
+    EXPECT_GT(work.SnapshotGuiWork(), generation);
+    check(plain, true, true);
+    generation = work.SnapshotGuiWork();
+    row->SetProperty("hdrtype.2", CVariant("dolbyvision"));
+    EXPECT_EQ(work.SnapshotGuiWork(), generation);
+    // Worker wake only, not simultaneous metadata access.
+    std::thread worker([&] { row->SetArt("fanart", "image.jpg"); });
+    worker.join();
+    EXPECT_GT(work.SnapshotGuiWork(), generation);
+    check(art, false, true);
+    generation = work.SnapshotGuiWork();
+    row->SetProperty("fanartcode", CVariant("new"));
+    EXPECT_GT(work.SnapshotGuiWork(), generation);
+    check(fanartCode, false, true);
+    CFileItem external("External");
+    external.SetProperty("hdrtype.2", CVariant("dolbyvision"));
+    check(plain, true, false, &external);
+    CGUIMessage select(GUI_MSG_ITEM_SELECT, WINDOW_ID, CHILD_ID, 1);
+    ASSERT_TRUE(control->OnMessage(select));
+    ASSERT_NE(control->GetListItem(0), row);
+    check(plain, false, true);
+    check(art, true, true);
+    check(fanartCode, true, true);
+    std::vector<CGUIStaticItemPtr> supplied{std::make_shared<CGUIStaticItem>(external)};
+    control->SetListProvider(std::make_unique<CStaticListProvider>(supplied));
+    EXPECT_FALSE(control->OwnsPublishedStaticMetadata(*row));
+    generation = work.SnapshotGuiWork();
+    row->ClearProperty("hdrtype.2");
+    EXPECT_EQ(work.SnapshotGuiWork(), generation);
+    check(plain, true, false);
+    ASSERT_TRUE(window->RemoveControl(control));
+    delete control;
+  }
+}
+
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

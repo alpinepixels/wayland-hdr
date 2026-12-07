@@ -162,6 +162,13 @@ std::optional<bool> CStaticListProvider::TryIsUpdating() const
   return false;
 }
 
+bool CStaticListProvider::OwnsPublishedRowMetadata(const CGUIListItem& item) const
+{
+  return m_xmlOwned && typeid(*this) == typeid(CStaticListProvider) && m_metadataWake &&
+         std::ranges::any_of(m_items, [&](const auto& owned)
+         { return owned.get() == &item && owned->m_metadataWake.callback.lock() == m_metadataWake; });
+}
+
 bool CStaticListProvider::OwnsConstantXmlProperty(const CGUIListItem& item,
                                                 const std::string& name) const
 {

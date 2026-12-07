@@ -23,6 +23,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIFixedListContainer.h"
 #include "guilib/GUIListContainer.h"
+#include "guilib/GUIPanelContainer.h"
 #include "guilib/GUIProcessingObservation.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/guiinfo/GUIInfo.h"
@@ -12326,7 +12327,8 @@ bool CanObserveSelectedMetadata(int contextWindow,
   const auto& type = typeid(*control);
   if (!info.GetData1() && type == typeid(CGUIButtonControl))
     return !selected && !GUIINFO::GetActiveContainer(0, contextWindow);
-  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer))
+  if (type != typeid(CGUIListContainer) && type != typeid(CGUIFixedListContainer) &&
+      type != typeid(CGUIPanelContainer))
     return false;
   // A null selected item in a populated list might instead mean an
   // uninitialised layout or another incomplete selection path.
@@ -12341,8 +12343,12 @@ bool CanObserveSelectedMetadata(int contextWindow,
   const bool mapRead = info.GetInfo() == LISTITEM_ART ||
                        (info.GetInfo() == LISTITEM_PROPERTY &&
                         !StringUtils::StartsWithNoCase(info.GetData3(), "Role."));
-  return mapRead && container->GetListItem(0, info.GetInfoFlag()).get() == selected &&
-         container->OwnsPublishedDirectoryMetadata(*selected);
+  if (!mapRead || container->GetListItem(0, info.GetInfoFlag()).get() != selected)
+    return false;
+  // XML menu rows and adopted directory rows have different provider leases.
+  // CGUIStaticItem is used for both, so item type alone establishes neither.
+  return container->OwnsPublishedDirectoryMetadata(*selected) ||
+         (IsNativeNonListWindow(*window) && container->OwnsPublishedStaticMetadata(*selected));
 }
 
 bool IsExplicitSelectedProperty(const CGUIInfo& info)

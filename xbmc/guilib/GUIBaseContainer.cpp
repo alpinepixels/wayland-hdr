@@ -1793,6 +1793,13 @@ bool CGUIBaseContainer::OwnsPublishedDirectoryMetadata(const CGUIListItem& item)
          provider->OwnsPublishedRowMetadata(item);
 }
 
+bool CGUIBaseContainer::OwnsPublishedStaticMetadata(const CGUIListItem& item) const
+{
+  const auto* provider = dynamic_cast<const CStaticListProvider*>(m_listProvider.get());
+  return provider && provider->GetParentId() == GetParentID() &&
+         provider->OwnsPublishedRowMetadata(item);
+}
+
 bool CGUIBaseContainer::OwnsConstantXmlProperty(const CGUIListItem& item,
                                                const std::string& name) const
 {

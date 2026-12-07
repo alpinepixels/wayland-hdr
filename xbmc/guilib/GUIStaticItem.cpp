@@ -96,14 +96,18 @@ void CGUIStaticItem::OnMetadataChanged()
     if (auto port = CServiceBroker::GetAppPort())
       port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
   }
-  // Do not inspect GUI topology or invoke owner callbacks from a worker.
-  // The revision remains observable; worker mutation requires a separate
-  // owner handoff and is not certified by this route.
+  // The XML provider binds this lease before exposing its rows. A worker may
+  // only publish generic work, never retain or invoke the owner callback.
+  // A retirement race can cause a redundant wake, not access to retired GUI.
   if (m_metadataWake.callback.expired())
     return;
   const auto messenger = CServiceBroker::GetAppMessenger();
   if (!messenger || !messenger->IsProcessThread())
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
     return;
+  }
   if (const auto wake = m_metadataWake.callback.lock())
     (*wake)();
 }

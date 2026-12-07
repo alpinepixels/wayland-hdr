@@ -39,6 +39,7 @@ public:
   // Bind only the exact native XML provider, before Fetch exposes its rows.
   void BindMetadataWake(std::function<void()> wake);
   bool OwnsConstantXmlProperty(const CGUIListItem& item, const std::string& name) const;
+  bool OwnsPublishedRowMetadata(const CGUIListItem& item) const;
 
 protected:
   using Clock = std::chrono::steady_clock;
