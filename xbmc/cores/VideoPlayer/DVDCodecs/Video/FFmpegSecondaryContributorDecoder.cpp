@@ -269,18 +269,23 @@ void FFmpegSecondaryContributorDecoder::ForgetLayeredRecoveryFact(
   m_displayAssociation.ForgetPosition(identity);
 }
 
-AVPixelFormat FFmpegSecondaryContributorDecoder::GetVulkanFormat(
-    AVCodecContext* context, const AVPixelFormat* formats)
+namespace
 {
-  // FFmpeg may call again without Vulkan if hardware initialization failed.
+AVPixelFormat SelectSecondaryHardwareFormat(AVCodecContext* context,
+                                            const AVPixelFormat* formats,
+                                            AVPixelFormat desired,
+                                            const char* backend)
+{
+  // FFmpeg may call again without the requested format if hardware initialization failed.
   // Keep the full EL in that case, selecting only an offered software format.
   if (context->hw_device_ctx)
   {
     for (auto format = formats; *format != AV_PIX_FMT_NONE; ++format)
     {
-      if (*format == AV_PIX_FMT_VULKAN)
+      if (*format == desired)
       {
-        CLog::Log(LOGINFO, "ENHANCED-CONTRIBUTOR decoder selected=VULKAN format=vulkan");
+        CLog::Log(LOGINFO, "ENHANCED-CONTRIBUTOR decoder selected={} format={}",
+                  backend, av_get_pix_fmt_name(desired));
         return *format;
       }
     }
@@ -298,10 +303,24 @@ AVPixelFormat FFmpegSecondaryContributorDecoder::GetVulkanFormat(
   return AV_PIX_FMT_NONE;
 }
 
+} // namespace
+
+AVPixelFormat FFmpegSecondaryContributorDecoder::GetVulkanFormat(
+    AVCodecContext* context, const AVPixelFormat* formats)
+{
+  return SelectSecondaryHardwareFormat(context, formats, AV_PIX_FMT_VULKAN, "VULKAN");
+}
+
+AVPixelFormat FFmpegSecondaryContributorDecoder::GetVaapiFormat(
+    AVCodecContext* context, const AVPixelFormat* formats)
+{
+  return SelectSecondaryHardwareFormat(context, formats, AV_PIX_FMT_VAAPI, "VAAPI");
+}
+
 FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Initialize(
     const AVCodecParameters& input,
     AVRational timeBase,
-    AVBufferRef* vulkanDevice)
+    AVBufferRef* hardwareDevice)
 {
   if (input.codec_id != AV_CODEC_ID_HEVC || !IsDoviSplitElAvailable())
     return FFmpegSecondaryContributorDecoderStatus::CAPABILITY_UNAVAILABLE;
@@ -334,28 +353,34 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Initi
 #if LIBAVCODEC_VERSION_MAJOR >= 60
   m_decoder->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
 #endif
-  if (vulkanDevice)
+  if (hardwareDevice)
   {
-    const auto* device = reinterpret_cast<const AVHWDeviceContext*>(vulkanDevice->data);
+    const auto* device = hardwareDevice->size >= sizeof(AVHWDeviceContext)
+                             ? reinterpret_cast<const AVHWDeviceContext*>(hardwareDevice->data)
+                             : nullptr;
+    const auto type = device ? device->type : AV_HWDEVICE_TYPE_NONE;
+    const auto desired = type == AV_HWDEVICE_TYPE_VULKAN ? AV_PIX_FMT_VULKAN
+                         : type == AV_HWDEVICE_TYPE_VAAPI ? AV_PIX_FMT_VAAPI
+                                                         : AV_PIX_FMT_NONE;
     bool supported = false;
     for (int index = 0; const auto* config = avcodec_get_hw_config(codec, index); ++index)
     {
-      if (config->pix_fmt == AV_PIX_FMT_VULKAN && config->device_type == AV_HWDEVICE_TYPE_VULKAN &&
+      if (config->pix_fmt == desired && config->device_type == type &&
           (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
       {
         supported = true;
         break;
       }
     }
-    if (!device || device->type != AV_HWDEVICE_TYPE_VULKAN || !supported ||
-        !(m_decoder->hw_device_ctx = av_buffer_ref(vulkanDevice)))
+    if (!device || desired == AV_PIX_FMT_NONE || !supported ||
+        !(m_decoder->hw_device_ctx = av_buffer_ref(hardwareDevice)))
     {
       avcodec_free_context(&m_decoder);
       av_bsf_free(&m_splitter);
       return FFmpegSecondaryContributorDecoderStatus::INITIALIZATION_FAILED;
     }
-    // Independent codec/DPB, same adopted device and queue authority as BL.
-    m_decoder->get_format = GetVulkanFormat;
+    // Independent codec/DPB. Vulkan retains the BL device; VAAPI retains its own display.
+    m_decoder->get_format = desired == AV_PIX_FMT_VULKAN ? GetVulkanFormat : GetVaapiFormat;
   }
   if (avcodec_open2(m_decoder, codec, nullptr) < 0)
   {

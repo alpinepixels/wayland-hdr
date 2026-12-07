@@ -30,6 +30,7 @@
 #include <optional>
 
 #include <drm_fourcc.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
@@ -1725,6 +1726,90 @@ void CDecoder::Register(IVaapiWinSystem* winSystem,
     CDVDFactoryCodec::RegisterHWAccel("vaapi", CDecoder::CreateInspection);
   }
   config.context->Release(nullptr);
+}
+
+namespace
+{
+struct SecondaryVaapiDeviceOwner
+{
+  int fd{-1};
+  VADisplay display{};
+  bool initialized{};
+  KODI::RENDERING::GraphicsPhysicalDeviceIdentity identity;
+
+  ~SecondaryVaapiDeviceOwner()
+  {
+    if (initialized)
+      vaTerminate(display);
+    if (fd >= 0)
+      close(fd);
+  }
+};
+
+void FreeSecondaryVaapiDevice(AVHWDeviceContext* context)
+{
+  delete static_cast<SecondaryVaapiDeviceOwner*>(context->user_opaque);
+  context->user_opaque = nullptr;
+}
+} // namespace
+
+AVBufferRef* CDecoder::CreateSecondaryDecodeDevice()
+{
+  // Do not choose an arbitrary GPU if the registered renderer cannot name its node.
+  if (!m_pWinSystem || !GetCaps().Supports(AV_PIX_FMT_P010))
+    return nullptr;
+  const auto path = m_pWinSystem->GetRenderNodePath();
+  const auto expected = m_pWinSystem->GetGraphicsDeviceIdentity();
+  if (path.empty())
+    return nullptr;
+
+  auto owner = std::make_unique<SecondaryVaapiDeviceOwner>();
+  owner->fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+  struct stat node{};
+  if (owner->fd < 0 || fstat(owner->fd, &node) != 0 || !S_ISCHR(node.st_mode))
+    return nullptr;
+  owner->identity = KODI::RENDERING::GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(
+      major(node.st_rdev), minor(node.st_rdev));
+  if (!owner->identity.IsValid() || (expected.IsValid() && owner->identity != expected))
+    return nullptr;
+  owner->display = vaGetDisplayDRM(owner->fd);
+  int majorVersion{}, minorVersion{};
+  if (!owner->display ||
+      vaInitialize(owner->display, &majorVersion, &minorVersion) != VA_STATUS_SUCCESS)
+    return nullptr;
+  owner->initialized = true;
+
+  AVBufferRef* ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
+  if (!ref)
+    return nullptr;
+  auto* context = reinterpret_cast<AVHWDeviceContext*>(ref->data);
+  auto* vaapi = static_cast<AVVAAPIDeviceContext*>(context->hwctx);
+  vaapi->display = owner->display;
+  context->free = FreeSecondaryVaapiDevice;
+  context->user_opaque = owner.release();
+  if (av_hwdevice_ctx_init(ref) < 0)
+  {
+    av_buffer_unref(&ref);
+    return nullptr;
+  }
+  CLog::Log(LOGINFO, "ENHANCED-CONTRIBUTOR VAAPI device node={} identity={}", path,
+            SecondaryDecodeDeviceIdentity(ref).value);
+  return ref;
+}
+
+KODI::RENDERING::GraphicsPhysicalDeviceIdentity CDecoder::SecondaryDecodeDeviceIdentity(
+    const AVBufferRef* device)
+{
+  if (!device || !device->data || device->size < sizeof(AVHWDeviceContext))
+    return {};
+  const auto* context = reinterpret_cast<const AVHWDeviceContext*>(device->data);
+  if (context->type != AV_HWDEVICE_TYPE_VAAPI || context->free != FreeSecondaryVaapiDevice ||
+      !context->user_opaque || !context->hwctx)
+    return {};
+  const auto* owner = static_cast<const SecondaryVaapiDeviceOwner*>(context->user_opaque);
+  const auto* vaapi = static_cast<const AVVAAPIDeviceContext*>(context->hwctx);
+  return owner->initialized && owner->display == vaapi->display ? owner->identity
+                                                               : KODI::RENDERING::GraphicsPhysicalDeviceIdentity{};
 }
 
 bool CDecoder::RegisterVulkan(IVaapiWinSystem* winSystem)

@@ -24,6 +24,12 @@
 #include <unistd.h>
 #include <va/va_drmcommon.h>
 
+extern "C"
+{
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
+}
+
 using namespace KODI::VIDEO;
 using namespace KODI::VIDEO::LIBPLACEBO;
 
@@ -1553,7 +1559,7 @@ TEST_F(VaapiDmaBufFrameImporterTest, SecondaryRejectsWrongLeaseAndUnqualifiedDev
   EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
 }
 
-TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryExportRemainsClosedUntilQualified)
+TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryExportRejectsUnqualifiedFrameContext)
 {
   CVaapiDmaBufExportAdapter exporter{VaapiApi()};
   CBackend backend;
@@ -1565,4 +1571,161 @@ TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryExportRemainsClosedUntilQual
   EXPECT_EQ(importer.ImportSecondary(request).status,
             LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
   EXPECT_TRUE(g_events.empty());
+}
+
+namespace
+{
+// Only the native call boundary is mocked. Real FFmpeg refs exercise frame
+// ownership through the same exporter as production, without a live VA display.
+LibplaceboSecondaryContributorImportRequest NativeSecondaryRequest(bool cropped = false)
+{
+  OwnedSecondaryVideoContributorFrame frame{av_frame_alloc()};
+  if (!frame)
+    return {};
+  AVBufferRef* device = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
+  if (!device)
+    return {};
+  auto* hw = reinterpret_cast<AVHWDeviceContext*>(device->data);
+  static_cast<AVVAAPIDeviceContext*>(hw->hwctx)->display = reinterpret_cast<VADisplay>(uintptr_t{1});
+  frame->hw_frames_ctx = av_hwframe_ctx_alloc(device);
+  av_buffer_unref(&device);
+  if (!frame->hw_frames_ctx)
+    return {};
+  auto* frames = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
+  frames->format = AV_PIX_FMT_VAAPI;
+  frames->sw_format = AV_PIX_FMT_P010;
+  frames->width = frame->width = 16;
+  frames->height = frame->height = 8;
+  frame->format = AV_PIX_FMT_VAAPI;
+  frame->crop_right = cropped ? 2 : 0;
+  frame->buf[0] = av_buffer_alloc(1);
+  if (!frame->buf[0])
+    return {};
+  frame->data[3] = reinterpret_cast<uint8_t*>(uintptr_t{7});
+  auto created = SecondaryVideoContributorFrame::Create(
+      {71, 5}, std::move(frame), {}, std::nullopt, 3);
+  if (!created.IsCreated())
+    return {};
+  return {std::make_shared<const SecondaryVideoContributorFrame>(std::move(*created.contributor)),
+          {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+           PresentationResourceLeaseIdentity{71, 3}}, Context(), MakeBackendSnapshot()};
+}
+
+VaapiDmaBufExportApi SecondaryVaapiApi()
+{
+  auto api = VaapiApi();
+  api.secondaryDeviceIdentity = [](const AVBufferRef*) { return ExternalImageDeviceDomainIdentity{19}; };
+  return api;
+}
+} // namespace
+
+TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryExportsExactP010AndRetainsSurface)
+{
+  ConfigureVaapiDescriptor(true);
+  const int exportedFd = g_vaapi.descriptor.objects[0].fd;
+  CVaapiDmaBufExportAdapter adapter{SecondaryVaapiApi()};
+  auto request = NativeSecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  const auto* frame = request.contributor->GetDecodedFrame();
+  ASSERT_NE(frame, nullptr);
+  AVBufferRef* observer = av_buffer_ref(frame->buf[0]);
+  ASSERT_NE(observer, nullptr);
+  EXPECT_EQ(adapter.CanExportSecondary(*request.contributor), LibplaceboFrameImportAdmission::ACCEPTED);
+  auto result = adapter.ExportSecondary(*request.contributor, request.resource);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  if (result.status != LibplaceboOperationStatus::SUCCESS)
+  {
+    av_buffer_unref(&observer);
+    close(exportedFd);
+    return;
+  }
+  ASSERT_TRUE(result.decodedImage);
+  EXPECT_EQ(result.decodedImage->packing.sampleDepth, 10U);
+  EXPECT_EQ(result.decodedImage->packing.storageDepth, 16U);
+  EXPECT_EQ(result.decodedImage->packing.bitShift, 6U);
+  EXPECT_EQ(result.decodedImage->planes.size(), 2U);
+  EXPECT_EQ(result.decodeDeviceDomain, ExternalImageDeviceDomainIdentity{19});
+  EXPECT_TRUE(result.readiness);
+  EXPECT_EQ(g_events, std::vector<Event>({Event::EXPORT, Event::SYNC}));
+  EXPECT_EQ(g_vaapi.acquired, 0);
+  request.contributor.reset();
+  EXPECT_EQ(av_buffer_get_ref_count(observer), 2);
+  result.sourceLifetime.reset();
+  EXPECT_EQ(av_buffer_get_ref_count(observer), 1);
+  av_buffer_unref(&observer);
+  result.descriptor.reset();
+  EXPECT_EQ(fcntl(exportedFd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryRejectsCropAndExportPadding)
+{
+  CVaapiDmaBufExportAdapter adapter{SecondaryVaapiApi()};
+  auto cropped = NativeSecondaryRequest(true);
+  ASSERT_TRUE(cropped.IsStructurallyValid());
+  EXPECT_EQ(adapter.CanExportSecondary(*cropped.contributor),
+            LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
+  EXPECT_TRUE(g_events.empty());
+  ConfigureVaapiDescriptor(true);
+  const int exportedFd = g_vaapi.descriptor.objects[0].fd;
+  g_vaapi.descriptor.height = 16;
+  auto request = NativeSecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  const auto result = adapter.ExportSecondary(*request.contributor, request.resource);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::UNSUPPORTED_EXTERNAL_TOPOLOGY);
+  EXPECT_FALSE(result.sourceLifetime);
+  EXPECT_EQ(g_events, std::vector<Event>({Event::EXPORT, Event::SYNC}));
+  EXPECT_EQ(fcntl(exportedFd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondarySyncFailureRetiresExport)
+{
+  CVaapiDmaBufExportAdapter adapter{SecondaryVaapiApi()};
+  ConfigureVaapiDescriptor(true);
+  const int exportedFd = g_vaapi.descriptor.objects[0].fd;
+  g_vaapi.syncStatus = VA_STATUS_ERROR_OPERATION_FAILED;
+  auto request = NativeSecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  const auto result = adapter.ExportSecondary(*request.contributor, request.resource);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::EXTERNAL_SYNC_FAILED);
+  EXPECT_FALSE(result.sourceLifetime);
+  EXPECT_FALSE(result.readiness);
+  EXPECT_EQ(g_events, std::vector<Event>({Event::EXPORT, Event::SYNC}));
+  EXPECT_EQ(fcntl(exportedFd, F_GETFD), -1);
+  EXPECT_EQ(errno, EBADF);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryRejectsForeignDeviceOwner)
+{
+  CVaapiDmaBufExportAdapter adapter{VaapiApi()};
+  auto request = NativeSecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  EXPECT_EQ(adapter.CanExportSecondary(*request.contributor),
+            LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
+  EXPECT_TRUE(g_events.empty());
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryImportRetiresExactFrameAndTextures)
+{
+  ConfigureVaapiDescriptor(true);
+  CVaapiDmaBufExportAdapter exporter{SecondaryVaapiApi()};
+  CBackend backend;
+  CDomain domain;
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
+  auto request = NativeSecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  std::weak_ptr<const SecondaryVideoContributorFrame> owner = request.contributor;
+  auto result = importer.ImportSecondary(request);
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  EXPECT_EQ(result.imported->layout.bitShift, 6U);
+  EXPECT_EQ(result.imported->planes.size(), 2U);
+  request.contributor.reset();
+  EXPECT_FALSE(owner.expired());
+  EXPECT_EQ(importer.Retire(*result.imported, MakeBackendSnapshot(4)),
+            LibplaceboOperationStatus::STALE_CONTEXT);
+  EXPECT_FALSE(owner.expired());
+  EXPECT_EQ(importer.Retire(*result.imported, backend.snapshot), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_TRUE(owner.expired());
 }

@@ -1158,7 +1158,9 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
   KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* secondaryImporter =
       enhancement && enhancement->format == AV_PIX_FMT_VULKAN
           ? m_vulkanImporter.get()
-          : m_softwareImporter.get();
+          : enhancement && enhancement->format == AV_PIX_FMT_VAAPI
+                ? m_vaapiImporter.get()
+                : m_softwareImporter.get();
   auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
                                               height, m_runtimeGeneration, secondaryImporter,
                                               &m_preparationOwner);

@@ -626,6 +626,11 @@ public:
                                                    DecoderSelectionPath selectionPath);
   //! Register the decoder only after the exact native VA display qualifies NV12 export.
   static bool RegisterVulkan(IVaapiWinSystem* winSystem);
+  //! Independently owned FFmpeg device on the registered graphics render node.
+  [[nodiscard]] static AVBufferRef* CreateSecondaryDecodeDevice();
+  //! Only returns identity for devices created by CreateSecondaryDecodeDevice.
+  [[nodiscard]] static KODI::RENDERING::GraphicsPhysicalDeviceIdentity
+  SecondaryDecodeDeviceIdentity(const AVBufferRef* device);
   static void Unregister(IVaapiWinSystem* winSystem) noexcept;
 
   // Importable surface caps. Populated by the renderer probe before

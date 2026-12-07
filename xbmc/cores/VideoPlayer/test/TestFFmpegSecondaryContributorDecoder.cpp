@@ -209,6 +209,11 @@ void FakeCodecFlush(AVCodecContext*)
 class FFmpegSecondaryContributorDecoderTestAccess
 {
 public:
+  static AVPixelFormat GetVaapiFormat(AVCodecContext* context, const AVPixelFormat* formats)
+  {
+    return FFmpegSecondaryContributorDecoder::GetVaapiFormat(context, formats);
+  }
+
   static AVPixelFormat GetVulkanFormat(AVCodecContext* context, const AVPixelFormat* formats)
   {
     return FFmpegSecondaryContributorDecoder::GetVulkanFormat(context, formats);
@@ -264,6 +269,28 @@ TEST(TestFFmpegSecondaryContributorDecoder, VulkanSelectionPrefersHardwareAndPre
             AV_PIX_FMT_NONE);
   av_buffer_unref(&context->hw_device_ctx);
   EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVulkanFormat(context, offered),
+            AV_PIX_FMT_YUV420P10LE);
+  avcodec_free_context(&context);
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, VaapiSelectionPrefersHardwareAndPreservesSoftwareEl)
+{
+  AVCodecContext* context = avcodec_alloc_context3(nullptr);
+  ASSERT_NE(context, nullptr);
+  context->hw_device_ctx = av_buffer_alloc(1);
+  ASSERT_NE(context->hw_device_ctx, nullptr);
+  const AVPixelFormat offered[] = {AV_PIX_FMT_VULKAN, AV_PIX_FMT_YUV420P10LE,
+                                   AV_PIX_FMT_VAAPI, AV_PIX_FMT_NONE};
+  const AVPixelFormat fallback[] = {AV_PIX_FMT_VULKAN, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_NONE};
+  const AVPixelFormat unavailable[] = {AV_PIX_FMT_VULKAN, AV_PIX_FMT_NONE};
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVaapiFormat(context, offered),
+            AV_PIX_FMT_VAAPI);
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVaapiFormat(context, fallback),
+            AV_PIX_FMT_YUV420P10LE);
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVaapiFormat(context, unavailable),
+            AV_PIX_FMT_NONE);
+  av_buffer_unref(&context->hw_device_ctx);
+  EXPECT_EQ(FFmpegSecondaryContributorDecoderTestAccess::GetVaapiFormat(context, offered),
             AV_PIX_FMT_YUV420P10LE);
   avcodec_free_context(&context);
 }

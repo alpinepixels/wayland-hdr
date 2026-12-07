@@ -10,6 +10,11 @@
 #include <va/va.h>
 #include <va/va_drmcommon.h>
 
+extern "C"
+{
+#include <libavutil/buffer.h>
+}
+
 namespace VAAPI
 {
 class CVaapiRenderPicture;
@@ -27,6 +32,8 @@ struct VaapiDmaBufExportApi
   VAStatus (*syncSurface)(VADisplay, VASurfaceID);
   void (*acquirePicture)(VAAPI::CVaapiRenderPicture&);
   void (*releasePicture)(VAAPI::CVaapiRenderPicture&);
+  // Optional injected native-device identity observer, for deterministic tests.
+  ExternalImageDeviceDomainIdentity (*secondaryDeviceIdentity)(const AVBufferRef*){};
 };
 
 class CVaapiDmaBufExportAdapter final : public IVaapiDmaBufExportAdapter
@@ -41,7 +48,19 @@ public:
                                                const VideoSourceLayout& layout,
                                                const LibplaceboResourceIdentity& resource = {}) override;
 
+  [[nodiscard]] LibplaceboFrameImportAdmission CanExportSecondary(
+      const SecondaryVideoContributorFrame& contributor) const override;
+  [[nodiscard]] VaapiDmaBufExportResult ExportSecondary(
+      const SecondaryVideoContributorFrame& contributor,
+      const LibplaceboResourceIdentity& resource) override;
+
 private:
+  [[nodiscard]] VaapiDmaBufExportResult ExportNative(
+      VADisplay display, VASurfaceID surface, uint32_t fourcc,
+      const ExternalImageDeviceDomainIdentity& decodeDomain,
+      std::unique_ptr<IImportedSourceLifetime> lifetime,
+      const VideoSourceLayout& layout, const LibplaceboResourceIdentity& resource,
+      bool requireExactExtent);
   [[nodiscard]] uint64_t NextExportSequence();
 
   VaapiDmaBufExportApi m_api;
