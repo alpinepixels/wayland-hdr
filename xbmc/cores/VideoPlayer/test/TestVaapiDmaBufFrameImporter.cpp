@@ -4,6 +4,7 @@
  */
 
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VAAPI.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
@@ -401,6 +402,19 @@ public:
   bool publishReadiness{true};
   bool exported{};
 
+  LibplaceboFrameImportAdmission CanExportSecondary(
+      const SecondaryVideoContributorFrame&) const override
+  {
+    return admission;
+  }
+
+  VaapiDmaBufExportResult ExportSecondary(
+      const SecondaryVideoContributorFrame&, const LibplaceboResourceIdentity& resource) override
+  {
+    CTestBuffer buffer;
+    return Export(buffer, {}, resource);
+  }
+
   LibplaceboFrameImportAdmission CanExport(const CVideoBuffer*,
                                            const VideoSourceLayout&) const override
   {
@@ -505,6 +519,24 @@ void DestroyTexture(pl_gpu, pl_tex* texture)
 LibplaceboFrameImportRequest Request(VideoPicture& picture)
 {
   return {&picture, PresentationResourceLease::Primary({1, 2}), Context(), MakeBackendSnapshot(), {}};
+}
+
+LibplaceboSecondaryContributorImportRequest SecondaryRequest()
+{
+  OwnedSecondaryVideoContributorFrame frame{av_frame_alloc()};
+  if (!frame)
+    return {};
+  frame->format = AV_PIX_FMT_VAAPI;
+  frame->hw_frames_ctx = av_buffer_alloc(1); // Opaque token for the mock exporter.
+  if (!frame->hw_frames_ctx)
+    return {};
+  auto created = SecondaryVideoContributorFrame::Create(
+      {71, 5}, std::move(frame), {}, std::nullopt, 3);
+  if (!created.IsCreated())
+    return {};
+  return {std::make_shared<const SecondaryVideoContributorFrame>(std::move(*created.contributor)),
+          {PresentationResourceRole::ENHANCEMENT_LAYER, std::nullopt,
+           PresentationResourceLeaseIdentity{71, 3}}, Context(), MakeBackendSnapshot()};
 }
 
 std::unique_ptr<IExternalImageRealizer> DirectImporter()
@@ -1472,4 +1504,65 @@ TEST_F(VaapiDmaBufFrameImporterTest, AdapterPublishesMonotonicExportSequenceAndE
   EXPECT_EQ(second.exportIdentity.sequence, 2U);
   EXPECT_GT(second.exportIdentity.sequence, first.exportIdentity.sequence);
   EXPECT_EQ(second.exportIdentity.sourceResourceId, 23U);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, SecondaryImportRetainsContributorThroughRetirement)
+{
+  CExporter exporter;
+  exporter.p010 = true;
+  CBackend backend;
+  CDomain domain;
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
+  auto request = SecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  std::weak_ptr<const SecondaryVideoContributorFrame> owner = request.contributor;
+  EXPECT_EQ(importer.CanImportSecondary(request), LibplaceboFrameImportAdmission::ACCEPTED);
+  EXPECT_FALSE(exporter.exported);
+  auto result = importer.ImportSecondary(request);
+  ASSERT_EQ(result.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(result.imported);
+  EXPECT_EQ(result.imported->resource, request.resource);
+  EXPECT_EQ(result.imported->planes.size(), 2U);
+  request.contributor.reset();
+  EXPECT_FALSE(owner.expired());
+  auto stale = MakeBackendSnapshot(4);
+  EXPECT_EQ(importer.Retire(*result.imported, stale), LibplaceboOperationStatus::STALE_CONTEXT);
+  EXPECT_FALSE(owner.expired());
+  EXPECT_EQ(importer.Retire(*result.imported, backend.snapshot), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_TRUE(owner.expired());
+  EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, SecondaryRejectsWrongLeaseAndUnqualifiedDevice)
+{
+  CExporter exporter;
+  CBackend backend;
+  CDomain domain;
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
+  auto request = SecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  request.resource.auxiliaryIdentity->lifetimeGeneration = 4;
+  EXPECT_EQ(importer.CanImportSecondary(request), LibplaceboFrameImportAdmission::INVALID_REQUEST);
+  EXPECT_FALSE(exporter.exported);
+  request.resource.auxiliaryIdentity->lifetimeGeneration = 3;
+  exporter.domain = ExternalImageDeviceDomainIdentity{20};
+  auto result = importer.ImportSecondary(request);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::INCOMPATIBLE_EXTERNAL_DEVICE_DOMAIN);
+  EXPECT_FALSE(result.imported);
+  EXPECT_EQ(std::count(g_events.begin(), g_events.end(), Event::TEXTURE), 0);
+  EXPECT_EQ(g_events.back(), Event::LIFETIME_RELEASE);
+}
+
+TEST_F(VaapiDmaBufFrameImporterTest, NativeSecondaryExportRemainsClosedUntilQualified)
+{
+  CVaapiDmaBufExportAdapter exporter{VaapiApi()};
+  CBackend backend;
+  CDomain domain;
+  CVaapiDmaBufFrameImporter importer{backend, domain, exporter, DirectImporter(), contextObserver};
+  auto request = SecondaryRequest();
+  ASSERT_TRUE(request.IsStructurallyValid());
+  EXPECT_EQ(importer.CanImportSecondary(request), LibplaceboFrameImportAdmission::UNSUPPORTED_SOURCE);
+  EXPECT_EQ(importer.ImportSecondary(request).status,
+            LibplaceboOperationStatus::UNSUPPORTED_SOURCE_RESOURCE);
+  EXPECT_TRUE(g_events.empty());
 }
