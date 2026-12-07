@@ -15,6 +15,8 @@
 #include <memory>
 #include <optional>
 
+class CGUIListItem;
+
 namespace KODI::UTILS
 {
 struct ResourceTelemetrySnapshot;
@@ -87,6 +89,27 @@ public:
   GUIProcessingObservationScope& operator=(const GUIProcessingObservationScope&) = delete;
 
   GUIProcessingObservation GetObservation() const { return m_observation; }
+
+  class PublishedStaticRowScope
+  {
+  public:
+    explicit PublishedStaticRowScope(const CGUIListItem* row) : m_previous(m_row)
+    {
+      m_row = row;
+    }
+    ~PublishedStaticRowScope() { m_row = m_previous; }
+    PublishedStaticRowScope(const PublishedStaticRowScope&) = delete;
+    PublishedStaticRowScope& operator=(const PublishedStaticRowScope&) = delete;
+  private:
+    const CGUIListItem* const m_previous;
+    inline static thread_local const CGUIListItem* m_row{nullptr};
+    friend class GUIProcessingObservationScope;
+  };
+
+  static bool ObservesPublishedStaticRow(const CGUIListItem* row) noexcept
+  {
+    return IsInformationCandidate() && row && PublishedStaticRowScope::m_row == row;
+  }
 
   class InformationReadScope
   {

@@ -145,7 +145,11 @@ bool CGUIControlsGUIInfo::CanObserveIndexedControlState(int contextWindow,
     return window->HasPublishedCachedFocusID();
 
   const auto* control = window->GetControl(info.GetData1());
-  if (!control || !window->HasUniqueIndexedControl(*control))
+  if (!control)
+    return (info.GetInfo() == CONTROL_IS_VISIBLE || info.GetInfo() == CONTROL_GET_LABEL) &&
+           GUIINFO::GetWindow(contextWindow) == window &&
+           (typeid(*window) == typeid(CGUIWindow) || typeid(*window) == typeid(CGUIWindowHome));
+  if (!window->HasUniqueIndexedControl(*control))
     return false;
 
   if (info.GetInfo() == CONTROL_GROUP_HAS_FOCUS)

@@ -98,6 +98,7 @@ protected:
   void NotifyGroupInformationChanged() const;
   bool m_renderFocusedLast;
 private:
+  friend class CGUIControl;
   typedef std::vector< std::vector<CGUIControl *> * > COLLECTORTYPE;
 
   struct IDCollectorList

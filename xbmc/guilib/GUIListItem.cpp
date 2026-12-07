@@ -52,7 +52,7 @@ void CGUIListItem::SetLabel(const std::string& strLabel)
     return;
   m_strLabel = strLabel;
   if (m_sortLabel.empty())
-    SetSortLabel(strLabel);
+    CCharsetConverter::utf8ToW(strLabel, m_sortLabel, false);
   MetadataChanged();
 }
 
@@ -76,13 +76,17 @@ const std::string& CGUIListItem::GetLabel2() const
 
 void CGUIListItem::SetSortLabel(const std::string &label)
 {
-  CCharsetConverter::utf8ToW(label, m_sortLabel, false);
-  // no need to invalidate - this is never shown in the UI
+  std::wstring converted;
+  CCharsetConverter::utf8ToW(label, converted, false);
+  SetSortLabel(converted);
 }
 
 void CGUIListItem::SetSortLabel(const std::wstring &label)
 {
+  if (m_sortLabel == label)
+    return;
   m_sortLabel = label;
+  MetadataChanged();
 }
 
 const std::wstring& CGUIListItem::GetSortLabel() const
@@ -215,7 +219,7 @@ CGUIListItem& CGUIListItem::operator =(const CGUIListItem& item)
     return *this;
 
   const bool metadataChanged = m_strLabel != item.m_strLabel ||
-                               m_strLabel2 != item.m_strLabel2 ||
+                               m_strLabel2 != item.m_strLabel2 || m_sortLabel != item.m_sortLabel ||
                                m_mapProperties != item.m_mapProperties || m_art != item.m_art ||
                                m_artFallbacks != item.m_artFallbacks;
   m_strLabel2 = item.m_strLabel2;
@@ -270,6 +274,7 @@ void CGUIListItem::Archive(CArchive &ar)
   {
     const auto oldLabel = m_strLabel;
     const auto oldLabel2 = m_strLabel2;
+    const auto oldSortLabel = m_sortLabel;
     const auto oldArt = m_art;
     const auto oldFallbacks = m_artFallbacks;
     ar >> m_bIsFolder;
@@ -311,7 +316,8 @@ void CGUIListItem::Archive(CArchive &ar)
       m_artFallbacks.try_emplace(key, value);
     }
     ar >> m_currentItem;
-    if (oldLabel != m_strLabel || oldLabel2 != m_strLabel2 || oldArt != m_art ||
+    if (oldLabel != m_strLabel || oldLabel2 != m_strLabel2 || oldSortLabel != m_sortLabel ||
+        oldArt != m_art ||
         oldFallbacks != m_artFallbacks)
       MetadataChanged();
     else

@@ -13093,7 +13093,17 @@ std::string CGUIInfoManager::GetMultiInfoItemLabel(const CFileItem* item,
   {
     return GetMultiInfoItemLabel(item, contextWindow, GetMultiInfo(info.GetInfo()), fallback);
   }
-  else if (!m_infoProviders.GetLabel(value, item, contextWindow, info, fallback))
+  // Only a materialised row owned by the actual traversing static container
+  // can certify the direct item-label fallback. No arbitrary supplied item.
+  const auto id = info.GetInfo();
+  const bool ownedRow = GUIProcessingObservationScope::ObservesPublishedStaticRow(item) &&
+                        m_infoProviders.HasOnlyKnownProviders();
+  const bool ownedLabel = ownedRow &&
+      (id == LISTITEM_LABEL || id == LISTITEM_SORT_LETTER || id == LISTITEM_ART ||
+       (!item->HasMutableMediaTags() &&
+        (id == LISTITEM_VIDEO_RESOLUTION || id == LISTITEM_VIDEO_ASPECT ||
+         id == LISTITEM_AUDIO_CHANNELS)));
+  if (!m_infoProviders.GetLabel(value, item, contextWindow, info, fallback, false, ownedLabel))
   {
     switch (info.GetInfo())
     {

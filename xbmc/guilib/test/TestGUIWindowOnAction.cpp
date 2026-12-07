@@ -14625,6 +14625,25 @@ TEST(TestGUIProcessingObservation, NativeStaticTagAbsencePublishesPresenceTransi
     ASSERT_TRUE(expression);
     check(expression, true, true);
   }
+  const auto readDirect = [&](int label, bool complete, bool scoped)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    GUIProcessingObservationScope::PublishedStaticRowScope rowScope(scoped ? row.get() : nullptr);
+    info.GetItemLabel(row.get(), WINDOW_ID, label);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  for (const auto label : {LISTITEM_LABEL, LISTITEM_SORT_LETTER, LISTITEM_VIDEO_RESOLUTION,
+                           LISTITEM_VIDEO_ASPECT, LISTITEM_AUDIO_CHANNELS})
+  {
+    readDirect(label, true, true);
+    readDirect(label, false, false);
+  }
+  auto sortGeneration = work.SnapshotGuiWork();
+  row->SetSortLabel(std::wstring(L"New sort label"));
+  EXPECT_GT(work.SnapshotGuiWork(), sortGeneration);
+  sortGeneration = work.SnapshotGuiWork();
+  row->SetSortLabel(std::wstring(L"New sort label"));
+  EXPECT_EQ(work.SnapshotGuiWork(), sortGeneration);
   auto year = info.Register("String.IsEmpty(ListItem.Year)", WINDOW_ID);
   auto stereo = info.Register("ListItem.IsStereoscopic", WINDOW_ID);
   ASSERT_TRUE(year && stereo);
@@ -14665,6 +14684,67 @@ TEST(TestGUIProcessingObservation, NativeStaticTagAbsencePublishesPresenceTransi
   check(year, false, false);
   ASSERT_TRUE(window->RemoveControl(control));
   delete control;
+}
+
+TEST(TestGUIProcessingObservation, AnonymousFocusAndAbsentControlUsePublishedTopology)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  auto& info = gui.GetInfoManager();
+  auto& work = port.current->WorkAvailable();
+  auto* window = new CGUIWindow(WINDOW_ID, "");
+  ASSERT_TRUE(manager.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_ID); }
+  } cleanup{manager};
+  auto* group = new CGUIControlGroup(WINDOW_ID, GROUP_ID, 0, 0, 100, 100);
+  window->AddControl(group);
+  auto* label = new CGUILabelControl(WINDOW_ID, 0, 0, 0, 100, 100, CLabelInfo{}, false, false);
+  group->AddControl(label);
+  const auto check = [&](const std::string& text, bool expected, bool complete)
+  {
+    auto expression = info.Register(text, WINDOW_ID);
+    ASSERT_TRUE(expression);
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(expression->Get(WINDOW_ID), expected) << text;
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete) << text;
+  };
+  const auto focus = "ControlGroup(" + std::to_string(GROUP_ID) + ").HasFocus(0)";
+  check(focus, false, true);
+  auto generation = work.SnapshotGuiWork();
+  label->SetFocus(true); // even non-focusable controls inherit mutable SetFocus
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(focus, true, true);
+  generation = work.SnapshotGuiWork();
+  label->SetFocus(true);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  ASSERT_TRUE(group->RemoveControl(label));
+  check(focus, false, true);
+  generation = work.SnapshotGuiWork();
+  label->SetFocus(false);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  delete label;
+  const std::string visible = "Control.IsVisible(799)";
+  check(visible, false, true);
+  check("String.IsEmpty(Control.GetLabel(799))", true, true);
+  auto* added = new CGUILabelControl(WINDOW_ID, 799, 0, 0, 100, 100, CLabelInfo{}, false, false);
+  generation = work.SnapshotGuiWork();
+  group->AddControl(added);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(visible, true, true);
+  ASSERT_TRUE(group->RemoveControl(added));
+  delete added;
+  check(visible, false, true);
 }
 
 TEST(TestGUIProcessingObservation, IndexedStaticPropertyDependencyRequiresOwnedXmlItem)

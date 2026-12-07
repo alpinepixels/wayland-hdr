@@ -8,6 +8,10 @@
 
 #include "GUIBaseContainer.h"
 
+#include "GUIComponent.h"
+#include "GUIWindow.h"
+#include "GUIWindowManager.h"
+
 #include "FileItem.h"
 #include "FileItemList.h"
 #include "GUIInfoManager.h"
@@ -260,6 +264,22 @@ void CGUIBaseContainer::ProcessItem(float posX,
                                     CDirtyRegionList& dirtyregions)
 {
   if (!m_focusedLayout || !m_layout) return;
+
+  // Item-layout reads receive an explicit row, not the selected-container
+  // route. Carry only the actual registered static provider's row witness.
+  const bool publishedStaticRow = [&]()
+  {
+    if (!KODI::GUILIB::GUIProcessingObservationScope::IsInformationCandidate() ||
+        !item || !OwnsPublishedStaticMetadata(*item))
+      return false;
+    auto* gui = CServiceBroker::GetGUI();
+    if (!gui)
+      return false;
+    const auto* window = gui->GetWindowManager().GetWindow(GetParentID());
+    return window && window->ContainsIndexedControl(*this);
+  }();
+  KODI::GUILIB::GUIProcessingObservationScope::PublishedStaticRowScope rowScope(
+      publishedStaticRow ? item.get() : nullptr);
 
   // set the origin
   CServiceBroker::GetWinSystem()->GetGfxContext().SetOrigin(posX, posY);

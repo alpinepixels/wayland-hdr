@@ -14,6 +14,7 @@
 #include "GUIFixedListContainer.h"
 #include "GUIImage.h"
 #include "GUILabelControl.h"
+#include "GUITextBox.h"
 #include "GUIListContainer.h"
 #include "GUIPanelContainer.h"
 #include "GUIRadioButtonControl.h"
@@ -211,13 +212,17 @@ bool CGUIControlGroup::HasPublishedFocusTree(const CGUIControlLookup& root) cons
     if (childType == typeid(CGUIControlGroup) || childType == typeid(CGUIControlGroupList))
       return static_cast<const CGUIControlGroup*>(child)->HasPublishedFocusTree(root);
 
-    // Focus mutations of these exact leaf implementations use the indexed
-    // base-control notification. Anonymous leaves and foreign overrides do not.
+    // Anonymous native leaves are structurally owned by this group. Their
+    // inherited SetFocus publishes through the actual parent membership.
+    if (!child->GetID())
+      return child->GetParentControl() == this &&
+             (childType == typeid(CGUITextBox) || childType == typeid(CGUIImage) ||
+              childType == typeid(CGUILabelControl));
     return root.ContainsIndexedControl(*child) &&
            (childType == typeid(CGUIButtonControl) ||
             childType == typeid(CGUIRadioButtonControl) ||
             childType == typeid(CGUIImage) || childType == typeid(CGUILabelControl) ||
-            childType == typeid(CGUIListContainer) ||
+            childType == typeid(CGUITextBox) || childType == typeid(CGUIListContainer) ||
             childType == typeid(CGUIFixedListContainer) ||
             childType == typeid(CGUIPanelContainer) ||
             childType == typeid(CGUIWrappingListContainer));

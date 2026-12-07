@@ -260,15 +260,19 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
   const bool absentContainerLabel = value.empty() && HasOnlyKnownProviders() &&
       m_guiControlsGUIInfo.CanObserveAbsentContainerLabel(contextWindow, info);
-  if (!knownEmptyInput && !absentPvrFinishTime && !absentDirectoryLabel &&
+  const bool absentControlLabel = id == CONTROL_GET_LABEL && value.empty() &&
+      HasOnlyKnownProviders() && m_guiControlsGUIInfo.CanObserveIndexedControlState(contextWindow, info);
+  if (!knownEmptyInput && !absentPvrFinishTime && !absentDirectoryLabel && !absentControlLabel &&
       !absentContainerLabel && !(currentVideoMetadata && value.empty()) &&
       !(managerOwnsUnansweredQuery &&
-        (id == LISTITEM_PROPERTY || id == LISTITEM_ART ||
+        (id == LISTITEM_PROPERTY || id == LISTITEM_ART || id == LISTITEM_LABEL ||
+         id == LISTITEM_SORT_LETTER ||
          (item && !item->HasMutableMediaTags() &&
           (id == LISTITEM_PREMIERED || id == LISTITEM_YEAR || id == LISTITEM_DURATION ||
            id == LISTITEM_VIDEO_CODEC || id == LISTITEM_AUDIO_CODEC ||
            id == LISTITEM_AUDIO_LANGUAGE || id == LISTITEM_SUBTITLE_LANGUAGE ||
-           id == LISTITEM_STUDIO))) && HasOnlyKnownProviders()))
+           id == LISTITEM_STUDIO || id == LISTITEM_VIDEO_RESOLUTION ||
+           id == LISTITEM_VIDEO_ASPECT || id == LISTITEM_AUDIO_CHANNELS))) && HasOnlyKnownProviders()))
     unknown();
   return false;
 }
@@ -453,7 +457,9 @@ bool CGUIInfoProviders::GetBool(bool& value,
   const bool absentDirectoryCondition =
       (id == CONTAINER_FILTERED || id == CONTAINER_SORT_METHOD) && HasOnlyKnownProviders() &&
       m_guiControlsGUIInfo.CanObserveAbsentMediaWindow(contextWindow);
-  if (!managerOwnsUnansweredQuery && !absentDirectoryCondition)
+  const bool absentControl = id == CONTROL_IS_VISIBLE && HasOnlyKnownProviders() &&
+      m_guiControlsGUIInfo.CanObserveIndexedControlState(contextWindow, info);
+  if (!managerOwnsUnansweredQuery && !absentDirectoryCondition && !absentControl)
     unknown();
   return false;
 }

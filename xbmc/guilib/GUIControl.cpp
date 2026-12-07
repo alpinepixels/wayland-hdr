@@ -29,6 +29,7 @@
 #include "windowing/WinSystem.h"
 #include "guilib/WindowIDs.h"
 
+#include <algorithm>
 #include <cstdlib>
 
 using namespace KODI;
@@ -423,7 +424,12 @@ void CGUIControl::SetFocus(bool focus)
   if (m_bHasFocus != focus)
   {
     m_bHasFocus = focus;
-    NotifyControlInformationChanged();
+    if (GetID())
+      NotifyControlInformationChanged();
+    else if (const auto* group = dynamic_cast<const CGUIControlGroup*>(GetParentControl());
+             group && std::find(group->m_children.begin(), group->m_children.end(), this) !=
+                          group->m_children.end())
+      group->NotifyGroupInformationChanged();
   }
 }
 
