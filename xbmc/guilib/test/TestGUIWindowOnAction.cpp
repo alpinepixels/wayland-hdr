@@ -80,6 +80,7 @@
 #include "settings/lib/SettingDefinitions.h"
 #include "settings/dialogs/GUIDialogSettingsBase.h"
 #include "cores/DataCacheCore.h"
+#include "cores/VideoPlayer/Interface/StreamInfo.h"
 #include "cores/VideoPlayer/VideoPlayer.h"
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "input/mouse/MouseStat.h"
@@ -11163,6 +11164,71 @@ TEST(TestGUIProcessingObservation, NativeGpuTemperatureUsesResourcePublicationAu
     });
     EXPECT_FALSE(system.ObserveResourceInformation(query));
   }
+}
+
+TEST(TestGUIProcessingObservation, AudioLanguageUsesPublishedAVSnapshot)
+{
+  using namespace KODI::GUILIB::GUIINFO;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  CScopedImageWakePort port;
+  auto& work = port.current->WorkAvailable();
+  CDataCacheCore cache;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& info = gui.GetInfoManager();
+  auto& providers = info.GetInfoProviders();
+  AudioStreamInfo audio;
+  const auto check = [&](const char* expression, bool expected, bool complete = true)
+  {
+    SCOPED_TRACE(expression);
+    const auto condition = info.Register(expression, WINDOW_ID);
+    ASSERT_TRUE(condition);
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(condition->Get(WINDOW_ID), expected);
+    EXPECT_EQ(scope.GetObservation().informationDependenciesComplete, complete);
+  };
+  const auto publish = [&](const char* language)
+  {
+    audio.language = KODI::UTILS::CLanguageTag::Parse(language);
+    const auto generation = work.SnapshotGuiWork();
+    cache.SignalAudioInfoChange();
+    EXPECT_GT(work.SnapshotGuiWork(), generation);
+    const auto pendingGeneration = work.SnapshotGuiWork();
+    cache.SignalAudioInfoChange();
+    EXPECT_EQ(work.SnapshotGuiWork(), pendingGeneration);
+    EXPECT_TRUE(cache.HasAVInfoChanges());
+    EXPECT_FALSE(cache.HasAVInfoChanges());
+    // Model owner adoption through the real provider entry point. The owner
+    // consumes the mailbox before the next GUI evaluation/cache reset.
+    providers.UpdateAVInfo(audio, VideoStreamInfo{}, SubtitleStreamInfo{});
+  };
+  publish("eng");
+  check("String.IsEqual(VideoPlayer.AudioLanguage,eng)", true);
+  check("String.IsEmpty(VideoPlayer.AudioLanguage)", false);
+  publish("fra");
+  check("String.IsEqual(VideoPlayer.AudioLanguage,eng)", false);
+  check("String.IsEqual(VideoPlayer.AudioLanguage,fre)", true);
+  audio = AudioStreamInfo{};
+  providers.UpdateAVInfo(audio, VideoStreamInfo{}, SubtitleStreamInfo{});
+  // Preserve the library's default language-tag semantics rather than
+  // assuming its representation for an unknown language is always empty.
+  check("String.IsEmpty(VideoPlayer.AudioLanguage)", audio.language.AsIso6392B().empty());
+
+  class ForeignProvider : public CGUIInfoProvider
+  {
+  public:
+    bool InitCurrentItem(CFileItem*) override { return false; }
+    bool GetLabel(std::string&, const CFileItem*, int, const CGUIInfo&, std::string*) const override
+    { return false; }
+    bool GetInt(int&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+    bool GetBool(bool&, const CGUIListItem*, int, const CGUIInfo&) const override { return false; }
+  } foreign;
+  providers.RegisterProvider(&foreign, false);
+  check("String.IsEmpty(VideoPlayer.AudioLanguage)", audio.language.AsIso6392B().empty(), false);
+  providers.UnregisterProvider(&foreign);
 }
 
 TEST(TestGUIProcessingObservation, EnabledAddonMembershipUsesPublishedState)

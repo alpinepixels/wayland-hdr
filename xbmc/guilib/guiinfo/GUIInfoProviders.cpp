@@ -205,6 +205,10 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
            m_guiControlsGUIInfo.CanObserveIndexedControlState(contextWindow, info)) ||
           (provider == &m_skinGUIInfo && id == SKIN_STRING && HasOnlyKnownProviders()) ||
           (provider == &m_videoGUIInfo && currentVideoMetadata) ||
+          // The ordinary audio language is the owner's AV information snapshot.
+          // Selection/stream changes publish the AV mailbox before waking the owner.
+          (provider == &m_videoGUIInfo && id == VIDEOPLAYER_AUDIO_LANG &&
+           currentItemQuery && !info.GetData1() && HasOnlyKnownProviders()) ||
           (provider == &m_systemGUIInfo && id == SYSTEM_PROFILECOUNT && HasOnlyKnownProviders()) ||
           (provider == &m_systemGUIInfo && m_systemGUIInfo.ObserveResourceInformation(info)) ||
           (id == PVR_CHANNEL_NUMBER_INPUT && typeid(*provider) == typeid(PVR::CPVRGUIInfo)) ||

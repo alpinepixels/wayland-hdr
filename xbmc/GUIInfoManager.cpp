@@ -12418,6 +12418,11 @@ bool CGUIInfoManager::CanObserveManagerBooleanDependency(const CGUIInfo& info) c
       m_infoProviders.HasOnlyKnownProviders() && directoryLabel(info.GetData1()) &&
       (id == STRING_IS_EMPTY || info.GetData2() >= 0 || directoryLabel(-info.GetData2())))
     return true;
+  // Admit only the direct published AV label and literal comparisons. The
+  // normal label route must still independently establish producer authority.
+  if (info.GetData1() == VIDEOPLAYER_AUDIO_LANG && m_infoProviders.HasOnlyKnownProviders() &&
+      (id == STRING_IS_EMPTY || (id == STRING_IS_EQUAL && info.GetData2() >= 0)))
+    return true;
   if (id == STRING_IS_EMPTY)
   {
     const int operand = info.GetData1();
