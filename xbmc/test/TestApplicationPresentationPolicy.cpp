@@ -1180,3 +1180,51 @@ TEST(TestPlaybackCloseContext, PreparedStackRejectsForeignAndRetiredProfile)
   EXPECT_FALSE(helper.PromotePreparation(*prepared));
   EXPECT_EQ(path, helper.GetStackDynPath());
 }
+
+
+TEST(TestApplicationPresentationPolicy, PlaybackNotificationAuthorityFollowsActivation)
+{
+  CApplicationPlayer player;
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  EXPECT_FALSE(player.IsPlaybackNotificationCurrent(a));
+  player.ActivatePlaybackNotificationRequest(a);
+  EXPECT_TRUE(player.IsPlaybackNotificationCurrent(a));
+  // Merely allocating a successor does not invalidate the terminal notification
+  // required to advance a deferred cross-core request.
+  EXPECT_FALSE(player.IsPlaybackNotificationCurrent(b));
+  player.ActivatePlaybackNotificationRequest(b);
+  EXPECT_FALSE(player.IsPlaybackNotificationCurrent(a));
+  EXPECT_TRUE(player.IsPlaybackNotificationCurrent(b));
+  player.ActivatePlaybackNotificationRequest({});
+  EXPECT_FALSE(player.IsPlaybackNotificationCurrent(a));
+  EXPECT_FALSE(player.IsPlaybackNotificationCurrent(b));
+  EXPECT_TRUE(player.IsPlaybackNotificationCurrent({}));
+}
+
+TEST(TestApplicationPresentationPolicy, ObsoletePlaybackNotificationsAreConsumedBeforeApplicationEffects)
+{
+  CApplication application;
+  CApplicationMessageHandling handler(application);
+  const auto player = application.GetComponent<CApplicationPlayer>();
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  player->ActivatePlaybackNotificationRequest(a);
+  auto item = std::make_shared<CFileItem>("/video/same-path.mkv", false);
+  CGUIMessage start(GUI_MSG_PLAYBACK_STARTED, 0, 0, 0, 0, item);
+  start.SetPlaybackRequestIdentity(a);
+  // The identity carried in an already-copied message must be rechecked after promotion.
+  EXPECT_TRUE(player->IsPlaybackNotificationCurrent(start.GetPlaybackRequestIdentity()));
+  player->ActivatePlaybackNotificationRequest(b);
+  EXPECT_FALSE(player->IsPlaybackNotificationCurrent(start.GetPlaybackRequestIdentity()));
+  EXPECT_TRUE(handler.OnMessage(start));
+  for (const int type : {GUI_MSG_PLAYBACK_AVSTARTED, GUI_MSG_PLAYBACK_AVCHANGE,
+                         GUI_MSG_PLAYBACK_STOPPED, GUI_MSG_PLAYBACK_ENDED,
+                         GUI_MSG_PLAYBACK_ERROR})
+  {
+    CGUIMessage message(type, 0, 0);
+    message.SetPlaybackRequestIdentity(a);
+    EXPECT_TRUE(handler.OnMessage(message));
+    EXPECT_TRUE(player->IsPlaybackNotificationCurrent(b));
+  }
+}

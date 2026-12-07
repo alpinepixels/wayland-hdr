@@ -285,6 +285,11 @@ public:
     std::string path;
   };
   std::vector<Observation> observations;
+  std::vector<PlaybackRequestIdentity> activations;
+  void OnPlaybackRequestActivated(const PlaybackRequestIdentity& request) override
+  {
+    activations.push_back(request);
+  }
 
   void OnPlayBackStartedForRequest(const CFileItem& file,
                                    const PlaybackRequestIdentity& request) override
@@ -348,6 +353,8 @@ TEST_F(TestVideoPlayer, InitialStartNotificationCarriesExactRequestIdentity)
   player.SetRequestIdentity(request);
   player.BeginInitialStart();
   player.CompleteInitialStart(file);
+  ASSERT_EQ(1u, callback.activations.size());
+  EXPECT_EQ(request, callback.activations.front());
   ASSERT_EQ(1u, callback.observations.size());
   EXPECT_EQ("started", callback.observations[0].event);
   EXPECT_EQ(request, callback.observations[0].request);
@@ -1126,4 +1133,27 @@ TEST_F(TestVideoPlayer, StreamPresencePublishesEffectiveChanges)
   generation = work.SnapshotGuiWork();
   player.InvokeUpdateHasVideoAudio();
   EXPECT_EQ(work.SnapshotGuiWork(), generation);
+}
+
+
+TEST_F(TestVideoPlayer, NotificationActivationPrecedesDelayedStartDelivery)
+{
+  CEvent release{true, false};
+  CRequestRecordingCallback callback;
+  CTestVideoPlayer player(callback);
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  player.SetItem(CFileItem("/video/same-path.mkv", false));
+  player.BlockOutbound(release);
+  player.SetRequestIdentity(a);
+  player.PublishQueuedStart();
+  player.SetRequestIdentity(b);
+  player.PublishQueuedStart();
+  const auto activatedBeforeRelease = callback.activations;
+  release.Set();
+  ASSERT_TRUE(player.DrainOutbound());
+  EXPECT_EQ((std::vector<PlaybackRequestIdentity>{a, b}), activatedBeforeRelease);
+  ASSERT_EQ(2u, callback.observations.size());
+  EXPECT_EQ(a, callback.observations[0].request);
+  EXPECT_EQ(b, callback.observations[1].request);
 }

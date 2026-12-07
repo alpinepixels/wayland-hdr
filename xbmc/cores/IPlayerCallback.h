@@ -47,6 +47,9 @@ public:
   virtual void OnPlayBackSpeedChanged(int iSpeed) {}
   virtual void OnAVChange() {}
   virtual void OnAVStarted(const CFileItem& file) {}
+  // Actual producer activation, before any start notification is queued. A queued
+  // replacement alone does not transfer notification authority.
+  virtual void OnPlaybackRequestActivated(const PlaybackRequestIdentity& request) {}
   // Request-aware lifecycle notifications. Legacy cores and callback recipients retain
   // their existing contract until they are migrated. Identity is captured at production,
   // not inferred by the recipient from the current item or player.

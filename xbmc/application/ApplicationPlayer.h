@@ -55,6 +55,17 @@ public:
     return m_playbackAdmissionOpen.load(std::memory_order_acquire);
   }
 
+  // Notification authority follows actual producer activation, not preparation admission.
+  // Null is the legacy-core contract; it invalidates prior qualified notifications.
+  void ActivatePlaybackNotificationRequest(const PlaybackRequestIdentity& request) noexcept
+  {
+    m_notificationRequest.store(request, std::memory_order_release);
+  }
+  [[nodiscard]] bool IsPlaybackNotificationCurrent(const PlaybackRequestIdentity& request) const noexcept
+  {
+    return !request || request == m_notificationRequest.load(std::memory_order_acquire);
+  }
+
   bool ClosePlayer();
   void ResetPlayer();
   std::string GetCurrentPlayer() const;
@@ -304,6 +315,7 @@ private:
   bool ReleasePlayer(const std::shared_ptr<IPlayer>& player, bool close);
 
   std::atomic<bool> m_playbackAdmissionOpen{true};
+  std::atomic<PlaybackRequestIdentity> m_notificationRequest{};
 
   std::shared_ptr<IPlayer> m_pPlayer;
   mutable CCriticalSection m_playerLock;

@@ -479,6 +479,10 @@ void CApplicationMessageHandling::OnApplicationMessage(MESSAGING::ThreadMessage*
 
 bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 {
+  const auto request = message.GetPlaybackRequestIdentity();
+  if (request && !m_app.GetComponent<CApplicationPlayer>()->IsPlaybackNotificationCurrent(request))
+    return true;
+
   switch (message.GetMessage())
   {
     case GUI_MSG_NOTIFY_ALL:
@@ -589,8 +593,13 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       if (!m_app.IsPlaybackAdmissionOpen())
         return true;
 
-      // we don't want a busy dialog when switching channels
+      // A notification recipient may have reentered playback during the preceding calls.
+      // Do not establish a wait for an obsolete request.
       const auto appPlayer = m_app.GetComponent<CApplicationPlayer>();
+      if (!appPlayer->IsPlaybackNotificationCurrent(request))
+        return true;
+
+      // we don't want a busy dialog when switching channels
       if (!m_app.CurrentFileItem().IsLiveTV() ||
           (!appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingAudio()))
         CGUIDialogBusy::WaitOnEvent(m_app.m_playerEvent, 100, true,

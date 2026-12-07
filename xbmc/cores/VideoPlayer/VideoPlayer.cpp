@@ -1483,6 +1483,7 @@ void CVideoPlayer::CompleteInitialPlaybackPublication(const CFileItem& file)
   try
   {
     const auto request = m_playerOptions.requestIdentity;
+    m_callback.OnPlaybackRequestActivated(request);
     m_callback.OnPlayBackStartedForRequest(file, request);
   }
   catch (...)
@@ -1499,6 +1500,7 @@ void CVideoPlayer::CompleteInitialPlaybackPublication(const CFileItem& file)
 void CVideoPlayer::QueuePlaybackStarted()
 {
   IPlayerCallback* cb = &m_callback;
+  cb->OnPlaybackRequestActivated(m_playerOptions.requestIdentity);
   m_outboundEvents->Submit([cb, item = m_item, request = m_playerOptions.requestIdentity]()
                            { cb->OnPlayBackStartedForRequest(item, request); });
 }

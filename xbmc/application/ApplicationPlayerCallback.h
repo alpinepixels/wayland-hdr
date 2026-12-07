@@ -43,6 +43,7 @@ public:
   void OnPlayBackSpeedChanged(int iSpeed) override;
   void OnAVChange() override;
   void OnAVStarted(const CFileItem& file) override;
+  void OnPlaybackRequestActivated(const PlaybackRequestIdentity& request) override;
   void OnPlayBackStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request) override;
   void OnAVStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request) override;
   void OnPlayBackEndedForRequest(const PlaybackRequestIdentity& request) override;

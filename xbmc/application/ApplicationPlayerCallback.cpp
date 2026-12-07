@@ -51,6 +51,24 @@ CApplicationPlayerCallback::~CApplicationPlayerCallback()
   DrainPlaybackStatePersistence();
 }
 
+namespace
+{
+bool IsCurrentPlaybackNotification(const PlaybackRequestIdentity& request)
+{
+  if (!request)
+    return true; // Unmigrated player cores retain the legacy notification contract.
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  return player && player->IsPlaybackNotificationCurrent(request);
+}
+} // namespace
+
+void CApplicationPlayerCallback::OnPlaybackRequestActivated(const PlaybackRequestIdentity& request)
+{
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  if (player)
+    player->ActivatePlaybackNotificationRequest(request);
+}
+
 void CApplicationPlayerCallback::OnPlayBackEnded()
 {
   OnPlayBackEndedForRequest({});
@@ -58,6 +76,9 @@ void CApplicationPlayerCallback::OnPlayBackEnded()
 
 void CApplicationPlayerCallback::OnPlayBackEndedForRequest(const PlaybackRequestIdentity& request)
 {
+  if (!IsCurrentPlaybackNotification(request))
+    return;
+
   CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnPlayBackEnded(request): call");
   KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StopPlaybackSession();
 
@@ -97,11 +118,15 @@ bool ShouldUpdateStreamDetails(const CFileItem& file)
 
 void CApplicationPlayerCallback::OnPlayBackStarted(const CFileItem& file)
 {
+  OnPlaybackRequestActivated({});
   OnPlayBackStartedForRequest(file, {});
 }
 
 void CApplicationPlayerCallback::OnPlayBackStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request)
 {
+  if (!IsCurrentPlaybackNotification(request))
+    return;
+
   CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnPlayBackStarted(request): call");
   static_cast<void>(KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StartPlaybackSession());
   std::shared_ptr<CFileItem> itemCurrentFile;
@@ -491,6 +516,9 @@ void CApplicationPlayerCallback::OnPlayBackStopped()
 
 void CApplicationPlayerCallback::OnPlayBackStoppedForRequest(const PlaybackRequestIdentity& request)
 {
+  if (!IsCurrentPlaybackNotification(request))
+    return;
+
   CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnPlayBackStopped(request): call");
   KODI::UTILS::GpuTelemetrySamplingService::GetInstance().StopPlaybackSession();
 
@@ -506,6 +534,9 @@ void CApplicationPlayerCallback::OnPlayBackError()
 
 void CApplicationPlayerCallback::OnPlayBackErrorForRequest(const PlaybackRequestIdentity& request)
 {
+  if (!IsCurrentPlaybackNotification(request))
+    return;
+
   //@todo Playlists can be continued by calling OnPlaybackEnded instead
   // open error dialog
   CGUIMessage msg(GUI_MSG_PLAYBACK_ERROR, 0, 0);
@@ -563,6 +594,9 @@ void CApplicationPlayerCallback::OnAVChange()
 
 void CApplicationPlayerCallback::OnAVChangeForRequest(const PlaybackRequestIdentity& request)
 {
+  if (!IsCurrentPlaybackNotification(request))
+    return;
+
   CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnAVChange(request): call");
 
   CServiceBroker::GetGUI()->GetStereoscopicsManager().OnStreamChange();
@@ -579,6 +613,9 @@ void CApplicationPlayerCallback::OnAVStarted(const CFileItem& file)
 
 void CApplicationPlayerCallback::OnAVStartedForRequest(const CFileItem& file, const PlaybackRequestIdentity& request)
 {
+  if (!IsCurrentPlaybackNotification(request))
+    return;
+
   CLog::Log(LOGDEBUG, "CApplicationPlayerCallback::OnAVStarted(request): call");
 
   CGUIMessage msg(GUI_MSG_PLAYBACK_AVSTARTED, 0, 0);
