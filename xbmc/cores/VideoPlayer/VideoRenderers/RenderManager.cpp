@@ -12561,34 +12561,42 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) co
     return false;
 
   auto* winSystem = CServiceBroker::GetWinSystem();
-  const bool qualifiedComposite = winSystem && !winSystem->UsesNativeOwnerMediaExecution() &&
-                                  winSystem->GetName() == "wayland" &&
-                                  winSystem->CanRetainGuiForVideo();
+  const bool compatibilityWayland = winSystem && !winSystem->UsesNativeOwnerMediaExecution() &&
+                                    winSystem->GetName() == "wayland";
+  const bool qualifiedComposite = compatibilityWayland && winSystem->CanRetainGuiForVideo();
+  const auto reject = [compatibilityWayland](const char* reason)
+  {
+    if (compatibilityWayland)
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG, "GL-PLAYER-GUI-RETENTION result=REJECT reason={}", reason);
+    return false;
+  };
 
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
 
-  if (m_renderState != STATE_CONFIGURED || !m_pRenderer ||
-      !m_pRenderer->SupportsIndependentPlayerGuiReuse() || m_pRenderer->IsGuiLayer() ||
-      !m_acceptingPresentations || m_terminalShutdownPending ||
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer)
+    return reject("renderer-unconfigured");
+  if (!m_pRenderer->SupportsIndependentPlayerGuiReuse() || m_pRenderer->IsGuiLayer())
+    return reject("renderer-gui-ordering");
+  if (!m_acceptingPresentations || m_terminalShutdownPending ||
       m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
       !m_showVideo.load())
-    return false;
+    return reject("scheduler-lifecycle");
 
   // An independently composed GUI target does not imply a video plane.
   // Keep native plane admission unchanged and require the exact backend
   // publication for compatibility compositing into the main framebuffer.
   if (!m_pRenderer->HasVideoPlane() &&
       (!qualifiedComposite || m_pRenderer->VideoBypassesFramebuffer()))
-    return false;
+    return reject("composite-or-framebuffer-topology");
 
   const auto current = GetCurrentPresentation();
   if (!current.handle.QueueIndexValid(m_QueueSize) ||
       !current.handle.HasGeneration() ||
       !current.identity.IsPresentationAdmissible() ||
       current.identity.timelineGeneration != m_dvdClock.GetTimelineGeneration())
-    return false;
+    return reject("current-picture");
 
   auto* renderSystem = CServiceBroker::GetRenderSystem();
   const bool nativeSubtitleRetention = winSystem && renderSystem &&
@@ -12608,12 +12616,18 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) co
       return false;
   }
   else if (m_overlays.HasVisibleOverlay(current.handle.index))
-    return false;
+    return reject("visible-player-overlay");
 
-  if (m_renderDebug || m_renderedDebugOverlay || m_bTriggerUpdateResolution ||
-      (qualifiedComposite && (m_forceNext || m_hasCaptures.load(std::memory_order_acquire) ||
-                               m_processingReexecutionRequested.load(std::memory_order_acquire))))
-    return false;
+  if (m_renderDebug || m_renderedDebugOverlay)
+    return reject("player-debug-overlay");
+  if (m_bTriggerUpdateResolution)
+    return reject("resolution-change");
+  if (qualifiedComposite && m_forceNext)
+    return reject("forced-selection");
+  if (qualifiedComposite && m_hasCaptures.load(std::memory_order_acquire))
+    return reject("player-capture");
+  if (qualifiedComposite && m_processingReexecutionRequested.load(std::memory_order_acquire))
+    return reject("processing-reexecution");
 
   // Preserve the GUI-side output-preparation collector whenever the
   // output shadow has unresolved transition or mailbox obligations.
@@ -12621,10 +12635,15 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) co
   std::lock_guard shadowLock(m_outputShadowMutex);
   const auto& coordinator = m_outputShadowObserver.Coordinator();
 
-  return !coordinator.GetPending() &&
-         coordinator.GetRetiring().empty() &&
-         m_outputAuthorizationMailbox.PendingCount() == 0 &&
-         !m_outputAuthorizationMailbox.ActivationDeferral();
+  if (coordinator.GetPending())
+    return reject("output-pending");
+  if (!coordinator.GetRetiring().empty())
+    return reject("output-retiring");
+  if (m_outputAuthorizationMailbox.PendingCount() != 0)
+    return reject("output-mailbox-pending");
+  if (m_outputAuthorizationMailbox.ActivationDeferral())
+    return reject("output-activation-deferred");
+  return true;
 }
 
 bool CRenderManager::HasVisibleOverlay() const

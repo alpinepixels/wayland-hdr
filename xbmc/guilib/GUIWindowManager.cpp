@@ -1814,6 +1814,34 @@ bool CGUIWindowManager::HasStableVideoOsd(bool allowEmpty) const
   return (allowEmpty && m_activeDialogs.empty()) || HasQualifiedVideoDialogs(false, allowEmpty);
 }
 
+bool CGUIWindowManager::CanObserveRetainedVideoComposition(bool requireQuietGui) const
+{
+  // Processed ordinary OSD / Process Info and their already qualified companions
+  // share the same GUI lifecycle contract as an empty fullscreen window. Opening,
+  // closing, unknown and nested dialogs retain the ordinary rendering path.
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (IsNested() || !HasStableVideoOsd(true))
+    return false;
+
+  if (!requireQuietGui)
+    return true;
+
+  if (HasPendingGuiPublication() || HasPendingInvalidation() || HasUnrenderedGuiChanges())
+    return false;
+
+  // SetInvalid() can invalidate a visible control before Process turns that
+  // invalidation into dirty-region work. Qualify the live dialog control tree
+  // as well as the published dirty state before reusing a composition.
+  // Keep the established dialog-free fullscreen admission unchanged.
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (dialog->IsDialogRunning() && !dialog->CanRetainGuiOnlyControl())
+      return false;
+  }
+
+  return true;
+}
+
 bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing, bool allowPointerOnly) const
 {
   // The caller holds the graphics lock and has qualified the fullscreen window.

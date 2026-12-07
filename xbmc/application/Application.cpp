@@ -3554,7 +3554,6 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
       !CGUIWindowManager::IsRetainedVideoOsdEnabled() || windows.IsNested() ||
       windows.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO ||
       m_lastProcessedActiveWindow != WINDOW_FULLSCREEN_VIDEO ||
-      windows.GetTopmostDialog() != WINDOW_INVALID || !windows.HasStableVideoOsd(true) ||
       !win->GetGfxContext().IsFullScreenVideo() ||
       win->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
       settings->m_guiSmartRedraw || settings->m_guiVisualizeDirtyRegions ||
@@ -3568,8 +3567,10 @@ CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
 
   auto& work = m_pMsgHandling->WorkAvailable();
   const auto guiWork = work.SnapshotGuiWork();
-  if (requireQuietGui && (windows.HasPendingGuiPublication() || windows.HasPendingInvalidation() ||
-                          windows.HasUnrenderedGuiChanges() || guiWork != m_guiWorkAtPassStart))
+  if (!windows.CanObserveRetainedVideoComposition(false))
+    return reject("gui-dialog-lifecycle");
+  if (requireQuietGui && (!windows.CanObserveRetainedVideoComposition(true) ||
+                          guiWork != m_guiWorkAtPassStart))
     return reject("gui-work-changed");
   using KODI::RENDERING::CAPTURE::CaptureContent;
   if (const auto capture = CServiceBroker::GetCaptureService();
@@ -3923,6 +3924,13 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   }
   osdEligibility.Record(ownerGuiConsidered ? (ownerGuiReuse ? "owner-reuse" : "owner-reuse-refused")
                                            : probe.Reason());
+  if (!retainedGui && renderSystem->GetRenderBackend() == RenderBackend::OPENGL &&
+      winSystem->GetName() == "wayland" && fullscreenVideo)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+        "GL-GUI-RETENTION result=REJECT reason={} playerGuiWork={} playerReason={} qualifiedComposite={}",
+        probe.Reason(), videoGuiWork, videoGuiWorkReason, compositedGlRetention);
+  }
   if (KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(
         KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
@@ -4083,8 +4091,16 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
                                                                  videoLayer, hasRendered);
   // Observe the exact composition immediately before Flip. Do not infer
   // submission from a draw, retained GUI, or an EGL callback alone.
-  const auto glBefore = allowGlRetention && retainedGui && compositing && endRender && hasRendered &&
-                                !guiReconstructionRequested && !endGuiReconstructionRequested
+  // A completed GUI reconstruction is also eligible to establish a new witness.
+  // Requiring a second video draw with a retained GUI would discard the actual
+  // submitted composition whenever a label or focus state changed.
+  const bool completedGlGui = retainedGui ||
+      (guiRenderExecuted && !windowManager.HasPendingGuiPublication() &&
+       !windowManager.HasPendingInvalidation());
+  const auto glBefore = allowGlRetention && completedGlGui && compositing && endRender &&
+                                hasRendered && renderSystem->GetRenderBackend() == RenderBackend::OPENGL &&
+                                winSystem->GetName() == "wayland" && !guiReconstructionRequested &&
+                                !endGuiReconstructionRequested
                             ? ObserveGlRetainedComposition(false)
                             : nullptr;
   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered, videoLayer);
