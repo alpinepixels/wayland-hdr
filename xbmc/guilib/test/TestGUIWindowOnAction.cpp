@@ -11080,6 +11080,101 @@ TEST(TestGUIProcessingObservation, NativeHomeDirectoryAbsenceUsesPublishedWindow
   check("String.IsEmpty(Container.ShowTitle)", mediaId, true, false);
 }
 
+TEST(TestGUIProcessingObservation, NativeHomeObservationRetiresOnlyCompleteMaintenance)
+{
+  using namespace std::chrono_literals;
+  using KODI::GUILIB::GUIProcessingObservation;
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using KODI::APPLICATION::CanReuseFullscreenGuiObservation;
+  using KODI::APPLICATION::FullscreenGuiMaintenanceDeadline;
+  class NativeWinSystem : public CTestWinSystem
+  {
+  public:
+    bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
+    const std::string GetName() override { return "wayland-vulkan"; }
+  };
+  NativeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  struct AnnouncementRegistration
+  {
+    std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> previous =
+        CServiceBroker::GetAnnouncementManager();
+    AnnouncementRegistration()
+    {
+      CServiceBroker::RegisterAnnouncementManager(
+          std::make_shared<ANNOUNCEMENT::CAnnouncementManager>());
+    }
+    ~AnnouncementRegistration()
+    {
+      if (previous)
+        CServiceBroker::RegisterAnnouncementManager(previous);
+      else
+        CServiceBroker::UnregisterAnnouncementManager();
+    }
+  } announcements;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_HOME); }
+  } cleanup{manager};
+  ASSERT_TRUE(manager.Add(new CGUIWindowHome));
+  EXPECT_TRUE(manager.CanObserveCompleteInformationDependencies(WINDOW_HOME));
+  EXPECT_FALSE(manager.CanObserveCompleteInformationDependencies(WINDOW_INVALID));
+
+  const auto start = GUIProcessingObservation::Clock::time_point{};
+  const auto generation = uint64_t{7};
+  const auto collect = [&](bool unknown, bool timed, bool nested)
+  {
+    GUIProcessingObservationScope scope(
+        std::nullopt, manager.CanObserveCompleteInformationDependencies(WINDOW_HOME));
+    if (unknown)
+      GUIProcessingObservationScope::ObserveUnnotifiedInformation();
+    if (timed)
+      GUIProcessingObservationScope::ObserveDeadline(start + 1s);
+    if (nested)
+    {
+      GUIProcessingObservationScope inner;
+    }
+    return scope.GetObservation();
+  };
+  const auto quiet = collect(false, false, false);
+  EXPECT_TRUE(quiet.informationDependenciesComplete);
+  const auto quietDeadline = FullscreenGuiMaintenanceDeadline(quiet, start);
+  EXPECT_FALSE(quietDeadline);
+  EXPECT_TRUE(CanReuseFullscreenGuiObservation(quiet, quietDeadline, start + 2s,
+                                               true, generation, generation));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(quiet, quietDeadline, start + 2s,
+                                                true, generation, generation + 1));
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(quiet, quietDeadline, start + 2s,
+                                                false, generation, generation));
+
+  const auto timed = collect(false, true, false);
+  const auto deadline = FullscreenGuiMaintenanceDeadline(timed, start);
+  EXPECT_EQ(deadline, start + 1s);
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(timed, deadline, start + 1s,
+                                                true, generation, generation));
+  const auto incomplete = collect(true, true, false);
+  EXPECT_FALSE(incomplete.informationDependenciesComplete);
+  EXPECT_EQ(FullscreenGuiMaintenanceDeadline(incomplete, start), start + 32ms);
+  const auto nested = collect(false, false, true);
+  EXPECT_TRUE(nested.skippedOrNestedTraversal);
+  EXPECT_FALSE(CanReuseFullscreenGuiObservation(nested, std::nullopt, start,
+                                                true, generation, generation));
+  {
+    CTestWinSystem legacy;
+    CScopedWinSystemRegistration legacyRegistration(legacy);
+    EXPECT_FALSE(manager.CanObserveCompleteInformationDependencies(WINDOW_HOME));
+  }
+  manager.Remove(WINDOW_HOME);
+  ASSERT_TRUE(manager.Add(new CTestAnimatedWindow(WINDOW_HOME, true)));
+  EXPECT_FALSE(manager.CanObserveCompleteInformationDependencies(WINDOW_HOME));
+}
+
 TEST(TestGUIProcessingObservation, AbsentContainerContentUsesWindowAuthority)
 {
   using KODI::GUILIB::GUIProcessingObservationScope;

@@ -135,6 +135,9 @@ public:
   //! Owner-thread eligibility for retaining a settled, qualified GUI-only publication.
   //! Does not establish backend publication or presentation authority.
   bool CanRetainGuiOnlyWindow() const;
+  //! Candidate traversal capability, not a certificate of information completeness.
+  //! Called on the GUI owner; the current traversal must still prove its dependencies.
+  bool CanObserveCompleteInformationDependencies(int windowId) const;
   //! Qualified ordinary window with actual offscreen reconstruction demand.
   bool HasQualifiedGuiOnlyPublicationWork() const;
   bool HasUnrenderedGuiChanges() const;

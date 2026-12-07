@@ -1962,6 +1962,24 @@ void CGUIWindowManager::AssignRenderDepth(CGUIWindow* window)
   }
 }
 
+bool CGUIWindowManager::CanObserveCompleteInformationDependencies(int windowId) const
+{
+  const auto* winSystem = CServiceBroker::GetWinSystem();
+  if (!winSystem || !winSystem->UsesNativeOwnerMediaExecution())
+    return false;
+
+  const auto* window = GetWindow(windowId);
+  if (!window || window->IsCustom() || window->IsDialog())
+    return false;
+
+  // Only the audited native traversal implementations can start a complete
+  // observation. The controls, providers and dialogs actually visited may
+  // revoke that completeness. Neither a skin ID nor recording is authority.
+  return (windowId == WINDOW_FULLSCREEN_VIDEO &&
+          dynamic_cast<const CGUIWindowFullScreen*>(window) != nullptr) ||
+         (windowId == WINDOW_HOME && typeid(*window) == typeid(CGUIWindowHome));
+}
+
 KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int currentTime)
 {
   KODI::UTILS::FlightDiagnosticSpan processSpan(
@@ -1985,30 +2003,11 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
       nextAnimationDeadline = now +
           std::chrono::nanoseconds(phase->refreshNs - phase->sinceVblankNs);
   }
-  // Only the built-in fullscreen window is eligible for a complete static
-  // observation. Providers and opaque dialog processing below can revoke it.
-  const bool observeCompleteInformationDependencies =
-      winSystem->UsesNativeOwnerMediaExecution() &&
-      GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO &&
-      dynamic_cast<CGUIWindowFullScreen*>(GetWindow(WINDOW_FULLSCREEN_VIDEO)) != nullptr;
-  // Audit the built-in home window through the same dependency collectors.
-  // Do not yet grant a home traversal authority to retire its maintenance
-  // deadline: the notification coverage of its providers is not qualified.
-  // Keep the attribution-only route off in ordinary, non-instrumented runs.
-  const bool observeHomeInformationDependencies = [&]()
-  {
-    if (!KODI::UTILS::CAUSAL::Enabled() || !winSystem->UsesNativeOwnerMediaExecution() ||
-        GetActiveWindow() != WINDOW_HOME)
-      return false;
-    const auto* home = GetWindow(WINDOW_HOME);
-    const auto skin = CServiceBroker::GetGUI()->GetSkinInfo();
-    return home && typeid(*home) == typeid(CGUIWindowHome) && skin &&
-           skin->ID() == "skin.estuary";
-  }();
+  // Collect the same dependency witness in production and diagnostic runs.
+  // Incomplete information, cadence and skipped/nested traversal continue to
+  // be handled by the existing maintenance deadline and generation policy.
   KODI::GUILIB::GUIProcessingObservationScope processingObservation(
-      nextAnimationDeadline,
-      observeCompleteInformationDependencies || observeHomeInformationDependencies,
-      observeCompleteInformationDependencies);
+      nextAnimationDeadline, CanObserveCompleteInformationDependencies(GetActiveWindow()));
   m_dirtyregions.clear();
   const bool recordDiagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   uint64_t inactiveDialogCalls = 0;
