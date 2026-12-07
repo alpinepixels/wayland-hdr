@@ -47,7 +47,12 @@ public:
   // does not retire the existing player or its renderer.
   void ClosePlaybackAdmission() noexcept
   {
-    m_playbackAdmissionOpen.store(false, std::memory_order_release);
+    // Use the same sequentially consistent order as activation's exchange and
+    // admission check. A racing activation either observes closure itself or
+    // is observed here, so its waiter cannot be stranded by shutdown.
+    m_playbackAdmissionOpen.store(false);
+    if (const auto request = m_notificationRequest.load())
+      request->ResolveStartupWait(CPlaybackRequestIdentity::StartupCompletion::ADMISSION_CLOSED);
   }
 
   [[nodiscard]] bool IsPlaybackAdmissionOpen() const noexcept
@@ -59,7 +64,11 @@ public:
   // Null is the legacy-core contract; it invalidates prior qualified notifications.
   void ActivatePlaybackNotificationRequest(const PlaybackRequestIdentity& request) noexcept
   {
-    m_notificationRequest.store(request, std::memory_order_release);
+    const auto previous = m_notificationRequest.exchange(request);
+    if (previous && previous != request)
+      previous->ResolveStartupWait(CPlaybackRequestIdentity::StartupCompletion::SUPERSEDED);
+    if (request && !m_playbackAdmissionOpen.load())
+      request->ResolveStartupWait(CPlaybackRequestIdentity::StartupCompletion::ADMISSION_CLOSED);
   }
   [[nodiscard]] bool IsPlaybackNotificationCurrent(const PlaybackRequestIdentity& request) const noexcept
   {

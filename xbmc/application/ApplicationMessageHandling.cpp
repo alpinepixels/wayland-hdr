@@ -544,7 +544,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 #endif
       m_app.SetCurrentFileItem(
           std::make_shared<CFileItem>(*std::static_pointer_cast<CFileItem>(message.GetItem())));
-      m_app.ResetPlayerEvent();
+      if (!request)
+        m_app.ResetLegacyPlayerEvent();
 
       CServiceBroker::GetPVRManager().OnPlaybackStarted(m_app.CurrentFileItem());
 
@@ -602,7 +603,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       // we don't want a busy dialog when switching channels
       if (!m_app.CurrentFileItem().IsLiveTV() ||
           (!appPlayer->IsPlayingVideo() && !appPlayer->IsPlayingAudio()))
-        CGUIDialogBusy::WaitOnEvent(m_app.m_playerEvent, 100, true,
+        CGUIDialogBusy::WaitOnEvent(request ? request->GetStartupWaitEvent() : m_app.m_legacyPlayerEvent,
+                                   100, true,
                                    CGUIDialogBusy::InitialWaitPolicy::ADMIT_EXTERNAL_CALLS);
 
       return true;
@@ -715,7 +717,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
 
       const CPlaycountIncrementedHandler playCountIncrementedHandler{m_app.CurrentFileItem()};
 
-      m_app.m_playerEvent.Set();
+      m_app.CompletePlaybackStartupWait(
+          request, CPlaybackRequestIdentity::StartupCompletion::TERMINAL);
       m_app.ResetCurrentItem();
       m_app.PlaybackCleanup();
 
@@ -737,7 +740,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
       CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnStop",
                                                          m_app.CurrentFileItemPtr(), data);
 
-      m_app.m_playerEvent.Set();
+      m_app.CompletePlaybackStartupWait(
+          request, CPlaybackRequestIdentity::StartupCompletion::TERMINAL);
 
       if (const auto stackHelper{m_app.GetComponent<CApplicationStackHelper>()};
           m_app.IsPlaybackAdmissionOpen() &&
@@ -794,7 +798,8 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
           static_cast<int>(CServiceBroker::GetPlaylistPlayer().GetCurrentPlaylist());
       CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::Player, "OnAVStart",
                                                          m_app.CurrentFileItemPtr(), param);
-      m_app.m_playerEvent.Set();
+      m_app.CompletePlaybackStartupWait(
+          request, CPlaybackRequestIdentity::StartupCompletion::AV_STARTED);
 #ifdef HAS_PYTHON
       // informs python script currently running playback has started
       // (does nothing if python is not loaded)
@@ -876,6 +881,11 @@ bool CApplicationMessageHandling::OnMessage(const CGUIMessage& message)
     }
 
     case GUI_MSG_PLAYBACK_ERROR:
+      // The modal error dialog must not precede release of the originating
+      // startup wait. Legacy errors still complete through their stop message.
+      if (request)
+        m_app.CompletePlaybackStartupWait(
+            request, CPlaybackRequestIdentity::StartupCompletion::TERMINAL);
       MESSAGING::HELPERS::ShowOKDialogText(CVariant{16026}, CVariant{16027});
       return true;
 

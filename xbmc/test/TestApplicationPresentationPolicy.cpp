@@ -22,6 +22,7 @@
 #include "cores/VideoPlayer/VideoOutputShadow.h"
 
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1226,5 +1227,126 @@ TEST(TestApplicationPresentationPolicy, ObsoletePlaybackNotificationsAreConsumed
     message.SetPlaybackRequestIdentity(a);
     EXPECT_TRUE(handler.OnMessage(message));
     EXPECT_TRUE(player->IsPlaybackNotificationCurrent(b));
+  }
+}
+
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupCompletionIsStickyAndRequestOwned)
+{
+  using namespace std::chrono_literals;
+  using Completion = CPlaybackRequestIdentity::StartupCompletion;
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  EXPECT_FALSE(a->GetStartupWaitEvent().Wait(0ms));
+  EXPECT_FALSE(b->GetStartupWaitEvent().Wait(0ms));
+  a->ResolveStartupWait(Completion::AV_STARTED);
+  // Readiness may precede the start recipient's wait. Both a late waiter and
+  // another observation must see the same manual-reset completion.
+  EXPECT_TRUE(a->GetStartupWaitEvent().Wait(0ms));
+  EXPECT_TRUE(a->GetStartupWaitEvent().Wait(0ms));
+  a->ResolveStartupWait(Completion::TERMINAL);
+  EXPECT_EQ(Completion::AV_STARTED, a->GetStartupCompletion());
+  EXPECT_EQ(Completion::PENDING, b->GetStartupCompletion());
+  EXPECT_FALSE(b->GetStartupWaitEvent().Wait(0ms));
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupTerminalBeforeReadyStaysTerminal)
+{
+  using namespace std::chrono_literals;
+  using Completion = CPlaybackRequestIdentity::StartupCompletion;
+  const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+  request->ResolveStartupWait(Completion::TERMINAL);
+  request->ResolveStartupWait(Completion::AV_STARTED);
+  request->ResolveStartupWait(Completion::TERMINAL);
+  EXPECT_EQ(Completion::TERMINAL, request->GetStartupCompletion());
+  EXPECT_TRUE(request->GetStartupWaitEvent().Wait(0ms));
+  EXPECT_TRUE(request->GetStartupWaitEvent().Wait(0ms));
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackActivationReleasesOnlySupersededStartupWait)
+{
+  using namespace std::chrono_literals;
+  using Completion = CPlaybackRequestIdentity::StartupCompletion;
+  CApplicationPlayer player;
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  player.ActivatePlaybackNotificationRequest(a);
+  EXPECT_FALSE(a->GetStartupWaitEvent().Wait(0ms));
+  // Allocation of a queued request is not activation.
+  EXPECT_EQ(Completion::PENDING, a->GetStartupCompletion());
+  player.ActivatePlaybackNotificationRequest(b);
+  EXPECT_EQ(Completion::SUPERSEDED, a->GetStartupCompletion());
+  EXPECT_TRUE(a->GetStartupWaitEvent().Wait(0ms));
+  EXPECT_FALSE(b->GetStartupWaitEvent().Wait(0ms));
+  player.ActivatePlaybackNotificationRequest(b);
+  EXPECT_EQ(Completion::PENDING, b->GetStartupCompletion());
+  a->ResolveStartupWait(Completion::AV_STARTED);
+  EXPECT_EQ(Completion::SUPERSEDED, a->GetStartupCompletion());
+  EXPECT_FALSE(b->GetStartupWaitEvent().Wait(0ms));
+  // Actual activation of a legacy core also retires the qualified predecessor.
+  player.ActivatePlaybackNotificationRequest({});
+  EXPECT_EQ(Completion::SUPERSEDED, b->GetStartupCompletion());
+  EXPECT_TRUE(b->GetStartupWaitEvent().Wait(0ms));
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupObsoleteMessagesCannotReleaseSuccessor)
+{
+  using namespace std::chrono_literals;
+  using Completion = CPlaybackRequestIdentity::StartupCompletion;
+  CApplication application;
+  CApplicationMessageHandling handler(application);
+  const auto player = application.GetComponent<CApplicationPlayer>();
+  const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+  const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+  player->ActivatePlaybackNotificationRequest(a);
+  player->ActivatePlaybackNotificationRequest(b);
+  for (const int type : {GUI_MSG_PLAYBACK_AVSTARTED, GUI_MSG_PLAYBACK_STOPPED,
+                         GUI_MSG_PLAYBACK_ENDED, GUI_MSG_PLAYBACK_ERROR})
+  {
+    CGUIMessage message(type, 0, 0);
+    message.SetPlaybackRequestIdentity(a);
+    EXPECT_TRUE(handler.OnMessage(message));
+    EXPECT_EQ(Completion::SUPERSEDED, a->GetStartupCompletion());
+    EXPECT_EQ(Completion::PENDING, b->GetStartupCompletion());
+    EXPECT_FALSE(b->GetStartupWaitEvent().Wait(0ms));
+  }
+}
+
+TEST(TestApplicationPresentationPolicy, PlaybackStartupShutdownReleasesCurrentAndRacingActivation)
+{
+  using namespace std::chrono_literals;
+  using Completion = CPlaybackRequestIdentity::StartupCompletion;
+  {
+    CApplicationPlayer player;
+    const auto a = std::make_shared<const CPlaybackRequestIdentity>();
+    const auto b = std::make_shared<const CPlaybackRequestIdentity>();
+    player.ActivatePlaybackNotificationRequest(a);
+    player.ClosePlaybackAdmission();
+    EXPECT_EQ(Completion::ADMISSION_CLOSED, a->GetStartupCompletion());
+    EXPECT_TRUE(a->GetStartupWaitEvent().Wait(0ms));
+    player.ActivatePlaybackNotificationRequest(b);
+    EXPECT_EQ(Completion::ADMISSION_CLOSED, b->GetStartupCompletion());
+    EXPECT_TRUE(b->GetStartupWaitEvent().Wait(0ms));
+  }
+  for (int i = 0; i < 16; ++i)
+  {
+    CApplicationPlayer player;
+    const auto request = std::make_shared<const CPlaybackRequestIdentity>();
+    CEvent go{true, false};
+    std::thread activate([&]
+    {
+      go.Wait();
+      player.ActivatePlaybackNotificationRequest(request);
+    });
+    std::thread close([&]
+    {
+      go.Wait();
+      player.ClosePlaybackAdmission();
+    });
+    go.Set();
+    activate.join();
+    close.join();
+    EXPECT_EQ(Completion::ADMISSION_CLOSED, request->GetStartupCompletion());
+    EXPECT_TRUE(request->GetStartupWaitEvent().Wait(0ms));
   }
 }

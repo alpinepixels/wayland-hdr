@@ -298,7 +298,15 @@ protected:
 
   void SetCurrentFileItem(std::shared_ptr<CFileItem> item) { m_itemCurrentFile = std::move(item); }
 
-  void ResetPlayerEvent() { m_playerEvent.Reset(); }
+  void ResetLegacyPlayerEvent() { m_legacyPlayerEvent.Reset(); }
+  void CompletePlaybackStartupWait(const PlaybackRequestIdentity& request,
+                                   CPlaybackRequestIdentity::StartupCompletion completion)
+  {
+    if (request)
+      request->ResolveStartupWait(completion);
+    else
+      m_legacyPlayerEvent.Set();
+  }
 
   std::shared_ptr<ANNOUNCEMENT::CAnnouncementManager> m_pAnnouncementManager;
   std::unique_ptr<CGUIComponent> m_pGUI;
@@ -446,7 +454,7 @@ private:
   KODI::APPLICATION::ExternalFrameMoveAdmission m_externalFrameMoveAdmission;
   int m_ExitCode{EXITCODE_QUIT};
   std::shared_ptr<CFileItem> m_itemCurrentFile; //!< Currently playing file
-  CEvent m_playerEvent;
+  CEvent m_legacyPlayerEvent; // Unmigrated player cores only.
   bool m_deferredStartupVideoPlayback{};
 };
 

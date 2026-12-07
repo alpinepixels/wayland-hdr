@@ -307,7 +307,7 @@ CApplication::CApplication(void)
     m_pInertialScrollingHandler(new CInertialScrollingHandler()),
     m_WaitingExternalCalls(0),
     m_itemCurrentFile(std::make_shared<CFileItem>()),
-    m_playerEvent(true, true)
+    m_legacyPlayerEvent(true, true)
 {
   TiXmlBase::SetCondenseWhiteSpace(false);
   m_systemNeutralOutputCompletionLedger =
@@ -5697,7 +5697,7 @@ bool CApplication::Stop(int exitCode)
 
   // Retire any playback-start wait before stopping its
   // producer. Shutdown cancellation is not AV readiness.
-  m_playerEvent.Set();
+  m_legacyPlayerEvent.Set();
 
   CLog::Log(LOGINFO, "Stopping the application...");
   m_deferredStartupVideoPlayback = false;

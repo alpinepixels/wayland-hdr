@@ -9,9 +9,11 @@
 #pragma once
 
 #include "VideoSettings.h"
+#include "threads/Event.h"
 #include "windowing/DisplayAdaptation.h"
 
 #include <stdint.h>
+#include <atomic>
 #include <memory>
 
 class CFileItem;
@@ -20,7 +22,42 @@ struct CPlaybackCloseContext;
 
 // Identity of one admitted-to-preparation playback attempt, not a media path or a core.
 // Copies retain identity across queueing; a fresh request receives a distinct allocation.
-struct CPlaybackRequestIdentity final {};
+struct CPlaybackRequestIdentity final
+{
+  enum class StartupCompletion
+  {
+    PENDING,
+    AV_STARTED,
+    TERMINAL,
+    SUPERSEDED,
+    ADMISSION_CLOSED
+  };
+
+  // The first resolution is sticky. In particular a delayed GUI start must
+  // never reset a completed or retired request. Completion is not necessarily
+  // AV readiness (terminal, supersession and shutdown also release a waiter).
+  void ResolveStartupWait(StartupCompletion completion) const
+  {
+    if (completion == StartupCompletion::PENDING)
+      return;
+    auto expected = StartupCompletion::PENDING;
+    if (m_startupCompletion.compare_exchange_strong(expected, completion))
+      m_startupWait.Set();
+  }
+
+  [[nodiscard]] StartupCompletion GetStartupCompletion() const noexcept
+  {
+    return m_startupCompletion.load(std::memory_order_acquire);
+  }
+
+  // The existing busy dialog borrows this event while retaining the identity.
+  // It may wait on it, but must never reset or signal it directly.
+  [[nodiscard]] CEvent& GetStartupWaitEvent() const noexcept { return m_startupWait; }
+
+private:
+  mutable std::atomic<StartupCompletion> m_startupCompletion{StartupCompletion::PENDING};
+  mutable CEvent m_startupWait{true, false};
+};
 using PlaybackRequestIdentity = std::shared_ptr<const CPlaybackRequestIdentity>;
 
 class IPlayerCallback
