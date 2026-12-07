@@ -6,6 +6,7 @@
  *  See LICENSES/README.md for more information.
  */
 
+#include "application/ApplicationRenderWaitPolicy.h"
 #include "cores/VideoPlayer/VideoPresentationInfo.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/VideoSettingsCapabilities.h"
@@ -631,4 +632,97 @@ TEST(TestVideoPresentationInfo, DolbyVisionSourceMetadataCopiesByValue)
   const auto copy = source;
   EXPECT_EQ(copy.color.dolbyVisionSignal.signalEotf, 2084);
   EXPECT_EQ(copy.color.dolbyVisionSignal.sourceDiagonal, 42);
+}
+
+namespace
+{
+KODI::APPLICATION::GlRetainedCompositionWitness MakeGlCompositionWitness()
+{
+  KODI::APPLICATION::GlRetainedCompositionWitness witness;
+  witness.command = MakeObservationCommand();
+  witness.frame = witness.command.authorization.identity;
+  witness.handle = witness.command.authorization.handle;
+  witness.rendererGeneration = 17;
+  witness.semanticGeometry = {18};
+  witness.surface = {19};
+  witness.drawable.configuredExtent = {3840, 2160};
+  witness.drawable.logicalSurfaceExtent = {3840, 2160};
+  witness.drawable.drawableExtent = {3840, 2160};
+  witness.drawable.generation = KODI::WINDOWING::PresentationGeneration{20};
+  witness.drawable.drawableGeneration = KODI::WINDOWING::PresentationDrawableGeneration{21};
+  witness.gui = GuiCompositeResourceIdentity{22};
+  witness.guiWork = 23;
+  witness.outputLifetime = 24;
+  witness.outputBinding = 25;
+  witness.imageDescription = 26;
+  witness.encoding = OutputSurfaceEncoding::PQ;
+  return witness;
+}
+} // unnamed namespace
+
+TEST(TestVideoPresentationInfo, GlCompositionRequiresFreshExactNativeSubmission)
+{
+  using namespace KODI::APPLICATION;
+  const auto before = MakeGlCompositionWitness();
+  ASSERT_TRUE(before.IsValid());
+  auto after = before;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(before, after));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(before, after));
+  after.submission = 31;
+  EXPECT_TRUE(CanAdoptGlRetainedComposition(before, after));
+  EXPECT_TRUE(CanReuseGlRetainedComposition(after, after));
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(after, after));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(after, before));
+  auto stale = after;
+  --stale.submission;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(after, stale));
+  EXPECT_FALSE(CanReuseGlRetainedComposition(after, stale));
+  GlRetainedCompositionWitness invalid;
+  auto invalidAfter = invalid;
+  invalidAfter.submission = 1;
+  EXPECT_FALSE(CanAdoptGlRetainedComposition(invalid, invalidAfter));
+}
+
+TEST(TestVideoPresentationInfo, GlCompositionRejectsChangedFrameAndPhysicalLifetimes)
+{
+  using namespace KODI::APPLICATION;
+  auto before = MakeGlCompositionWitness();
+  before.submission = 31;
+  const auto reject = [&](auto mutate)
+  {
+    auto next = before;
+    mutate(next);
+    EXPECT_FALSE(CanReuseGlRetainedComposition(before, next));
+    ++next.submission;
+    EXPECT_FALSE(CanAdoptGlRetainedComposition(before, next));
+  };
+  reject([](auto& w) { ++w.frame.sequence; ++w.command.authorization.identity.sequence; });
+  reject([](auto& w) { ++w.frame.timelineGeneration; ++w.command.authorization.identity.timelineGeneration; });
+  reject([](auto& w) { ++w.handle.generation; ++w.command.authorization.handle.generation; });
+  reject([](auto& w) { ++w.rendererGeneration; });
+  reject([](auto& w) { ++w.semanticGeometry.value; });
+  reject([](auto& w) { ++w.surface.generation; });
+  reject([](auto& w) { ++w.drawable.drawableGeneration->value; });
+  reject([](auto& w) { w.drawable.drawableExtent = {1920, 1080}; });
+  reject([](auto& w) { ++w.gui.generation; });
+  reject([](auto& w) { ++w.guiWork; });
+  reject([](auto& w) { ++w.outputLifetime; });
+  reject([](auto& w) { ++w.outputBinding; });
+  reject([](auto& w) { ++w.imageDescription; });
+  reject([](auto& w) { w.encoding = OutputSurfaceEncoding::SDR; });
+  reject([](auto& w) { ++w.command.mailboxGeneration; });
+  reject([](auto& w) { ++w.command.qualificationGeneration; });
+}
+
+TEST(TestVideoPresentationInfo, GlRetainedCompositionKeepsCompatibilityRefreshServicing)
+{
+  using namespace KODI::APPLICATION;
+  const auto high = GlCompatibilityRefreshInterval(144.0f);
+  const auto low = GlCompatibilityRefreshInterval(24.0f);
+  ASSERT_TRUE(high);
+  ASSERT_TRUE(low);
+  EXPECT_NEAR((std::chrono::duration<double, std::milli>(*high).count()), 1000.0 / 144.0, 0.001);
+  EXPECT_NEAR((std::chrono::duration<double, std::milli>(*low).count()), 1000.0 / 24.0, 0.001);
+  EXPECT_FALSE(GlCompatibilityRefreshInterval(0.0f));
+  EXPECT_FALSE(GlCompatibilityRefreshInterval(-1.0f));
 }

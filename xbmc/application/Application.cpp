@@ -343,6 +343,7 @@ CApplication::~CApplication(void)
 
 void CApplication::RetireGraphicsSessionAuthority()
 {
+  m_lastGlComposition.reset();
   if (!m_graphicsSessionAuthority)
     return;
 
@@ -1765,6 +1766,13 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     }
     return bounded;
   };
+  if (pass.compatibilityRetainedComposition && pass.ownerDeadline && appWakePort)
+  {
+    const auto deadline = boundDeadline(*pass.ownerDeadline);
+    if (std::chrono::steady_clock::now() < deadline)
+      static_cast<void>(waitOnOwnerPort(wakeGeneration, deadline, false));
+    return;
+  }
   // A historical render timestamp cannot certify current GUI work. Only a fresh
   // clean traversal or a still-current deferred traversal can relax a fallback
   // bound. Unknown and nested scopes retain conservative cadence.
@@ -3449,7 +3457,7 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
           "VULKAN-FRAME-DISPATCH OWNER_COMPATIBILITY iteration={} lifecycle={} work={}",
           KODI::UTILS::CurrentFlightApplicationIteration(), ownerLifecycle.has_value(),
           static_cast<int>(compatibilityWork));
-      auto pass = DispatchCompatibilityRender(ownerGuiConsidered, ownerLifecycle);
+      auto pass = DispatchCompatibilityRender(ownerGuiConsidered, ownerLifecycle, !notificationDriven);
       // Compatibility may have accepted a new PQ output after the early wait
       // observation. Reobserve once, before the outer pass arms completion.
       // Keep lifecycle, callback, nested and dirty GUI scopes conservative.
@@ -3517,12 +3525,134 @@ void CApplication::ResetOwnerGuiInfoCache()
   info.GetInfoProviders().GetGUIControlsInfoProvider().ResetContainerMovingCache();
 }
 
+std::unique_ptr<KODI::APPLICATION::GlRetainedCompositionWitness>
+CApplication::ObserveGlRetainedComposition(bool requireQuietGui)
+{
+  using namespace KODI::VIDEO;
+  const auto reject = [requireQuietGui](const char* reason)
+      -> std::unique_ptr<KODI::APPLICATION::GlRetainedCompositionWitness>
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG, "GL-COMPOSITION-WITNESS result=REJECT reason={} quiet={}",
+                               reason, requireQuietGui);
+    return {};
+  };
+  auto* const win = CServiceBroker::GetWinSystem();
+  auto* const render = CServiceBroker::GetRenderSystem();
+  if (!win || !render || render->GetRenderBackend() != RenderBackend::OPENGL ||
+      win->GetName() != "wayland" || win->UsesNativeOwnerMediaExecution() ||
+      !m_pMsgHandling || m_pMsgHandling->WorkAvailable().IsClosed() || m_bInitializing ||
+      !m_AppFocused || m_bStop || m_WaitingExternalCalls != 0 ||
+      win->RequiresDisplayAdaptationPoll() || win->IsVideoOutputPresentationBlocked() ||
+      !win->CanRetainGuiForVideo())
+    return reject("backend-or-lifecycle");
+
+  const auto player = GetComponent<CApplicationPlayer>();
+  const auto power = GetComponent<CApplicationPowerHandling>();
+  const auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  if (!power->GetRenderGUI() || power->IsInScreenSaver() || power->IsDPMSActive() ||
+      !CGUIWindowManager::IsRetainedVideoOsdEnabled() || windows.IsNested() ||
+      windows.GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO ||
+      m_lastProcessedActiveWindow != WINDOW_FULLSCREEN_VIDEO ||
+      windows.GetTopmostDialog() != WINDOW_INVALID || !windows.HasStableVideoOsd(true) ||
+      !win->GetGfxContext().IsFullScreenVideo() ||
+      win->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF ||
+      settings->m_guiSmartRedraw || settings->m_guiVisualizeDirtyRegions ||
+      !player->IsPlayingVideo() || !player->IsRenderingVideo() || player->IsRenderingVideoLayer() ||
+      player->IsPausedPlayback() || player->GetPlaySpeed() != 1.0f || player->IsCaching() ||
+      player->IsInMenu() || player->GetSeekHandler().InProgress() || player->GetSubtitleVisible() ||
+      player->HasVisibleOverlay() || m_pInertialScrollingHandler->IsScrolling() ||
+      CGUIDialogKaiToast::HasPendingNotifications() ||
+      !player->CanSkipPlayerGuiPassForRetainedVideo())
+    return reject("player-or-gui-obligation");
+
+  auto& work = m_pMsgHandling->WorkAvailable();
+  const auto guiWork = work.SnapshotGuiWork();
+  if (requireQuietGui && (windows.HasPendingGuiPublication() || windows.HasPendingInvalidation() ||
+                          windows.HasUnrenderedGuiChanges() || guiWork != m_guiWorkAtPassStart))
+    return reject("gui-work-changed");
+  using KODI::RENDERING::CAPTURE::CaptureContent;
+  if (const auto capture = CServiceBroker::GetCaptureService();
+      capture && (!capture->TakeActive(CaptureContent::COMPOSITE).empty() ||
+                  !capture->TakeActive(CaptureContent::VIDEO).empty()))
+    return reject("capture");
+
+  const auto info = player->GetVideoPresentationInfo();
+  const auto output = win->GetVideoRealizedOutputObservation();
+  const auto gui = win->GetGuiCompositeParticipantSnapshot();
+  const auto surface = win->GetPresentationSurfaceIdentity();
+  const auto geometry = win->GetPresentationGeometry();
+  if (!info.IsCurrent() || !info.qualifiedOutput || !info.qualifiedOutput->IsTransportValid() ||
+      info.executionScanState.scan != VideoSourceScanType::PROGRESSIVE ||
+      info.fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::NONE ||
+      info.selectedFieldSample || !info.geometryPublication ||
+      !info.geometryPublication->IsStructurallyValid() ||
+      info.geometryPublication->frame != info.identity ||
+      info.rendererCapabilities.rendererExecutionGeneration == 0)
+    return reject("video-or-geometry-evidence");
+  if (!surface || !surface->IsValid() || !geometry || !geometry->IsValid() ||
+      !geometry->drawableGeneration || !geometry->drawableGeneration->IsValid() ||
+      !output || !output->IsActive() || !output->encoding ||
+      output->outputLifetimeGeneration == 0 || output->bindingGeneration == 0)
+    return reject("physical-output-evidence");
+  if (!gui || !gui->active || !gui->activePhysicalResourceAvailable ||
+      !gui->active->resource.IsValid() || gui->preparing || gui->ready || gui->requalifying ||
+      !gui->retiring.empty() || work.SnapshotGuiWork() != guiWork)
+    return reject("gui-resource-evidence");
+
+  uint64_t submission = 0;
+  if (info.presentedOutput && IsCurrentNativePresentation(
+          *info.presentedOutput, info.identity, info.handle,
+          info.rendererCapabilities.rendererExecutionGeneration, *info.qualifiedOutput))
+    submission = info.presentedOutput->publicationGeneration;
+  return std::make_unique<KODI::APPLICATION::GlRetainedCompositionWitness>(
+      KODI::APPLICATION::GlRetainedCompositionWitness{
+          *info.qualifiedOutput, info.identity, info.handle,
+          info.rendererCapabilities.rendererExecutionGeneration,
+          info.geometryPublication->semantic.identity, *surface, *geometry,
+          gui->active->resource, guiWork, output->outputLifetimeGeneration,
+          output->bindingGeneration, output->imageDescriptionGeneration, *output->encoding,
+          submission, info.workTicket});
+}
+
 CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(
-    bool ownerGuiConsidered, std::optional<bool> ownerPermission)
+    bool ownerGuiConsidered, std::optional<bool> ownerPermission, bool allowGlRetention)
 {
   if (m_bStop)
     return {};
   auto* const winSystem = CServiceBroker::GetWinSystem();
+  // Retain a submitted composition before acquiring a callback grant or
+  // touching the default framebuffer. Compatibility media/GUI processing has
+  // already run; no draw, swap, synthetic callback commit or 40 ms GL sleep.
+  if (allowGlRetention && m_lastGlComposition && !ownerGuiConsidered && !ownerPermission.has_value())
+  {
+    auto& windows = CServiceBroker::GetGUI()->GetWindowManager();
+    auto* const render = CServiceBroker::GetRenderSystem();
+    if (render && render->ConsumeGuiReconstructionRequest())
+      windows.RequestGuiPublication();
+    else if (const auto current = ObserveGlRetainedComposition(true);
+             current && KODI::APPLICATION::CanReuseGlRetainedComposition(
+                            *m_lastGlComposition, *current))
+    {
+      if (const auto interval = KODI::APPLICATION::GlCompatibilityRefreshInterval(
+              winSystem->GetGfxContext().GetFPS()))
+      {
+        GetComponent<CApplicationPowerHandling>()->ResetScreenSaver();
+        ResetOwnerGuiInfoCache();
+        CTimeUtils::UpdateFrameTime(false);
+        RenderPassOpportunity pass;
+        pass.compatibilityRetainedComposition = true;
+        pass.ownerDeadline = std::chrono::steady_clock::now() + *interval;
+        KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+            "GL-COMPOSITION-RETAINED submission={} frame={}:{}:{}",
+            current->submission, current->frame.epoch, current->frame.sequence,
+            current->frame.timelineGeneration);
+        return pass;
+      }
+    }
+    // Any changed or unqualified observation revokes this local witness.
+    m_lastGlComposition.reset();
+  }
   // Resolve the gate once. A lifecycle grant is already a consumed one-shot
   // permission; neither ordinary nor nested callers may query it again.
   if (!KODI::APPLICATION::ResolveOwnerRenderPermission(
@@ -3533,10 +3663,11 @@ CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(
     pass.pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();
     return pass;
   }
-  return RenderFrame(ownerGuiConsidered);
+  return RenderFrame(ownerGuiConsidered, allowGlRetention);
 }
 
-CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsidered)
+CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsidered,
+                                                                bool allowGlRetention)
 {
   KODI::UTILS::FlightDiagnosticSpan renderSpan(KODI::UTILS::FlightGuiPathReason::APPLICATION_RENDER,
                                                {m_bStop, m_skipGuiRender, 0, 0, 0, 0, 0, 0, 0});
@@ -3555,6 +3686,10 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
     }
     return pass;
   };
+
+  // Every real traversal may overwrite the default framebuffer. Only the
+  // qualified swap receipt below may establish another retention witness.
+  m_lastGlComposition.reset();
 
   // Opt-in only. This reserves the render-pass/swap correlation before GUI
   // and video rendering begin; it does not affect dirty-region or Flip logic.
@@ -3931,7 +4066,25 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
 
   KODI::VIDEO::CPresentationCadenceTrace::RecordApplicationState(appPlayer->IsRenderingVideo(),
                                                                  videoLayer, hasRendered);
+  // Observe the exact composition immediately before Flip. Do not infer
+  // submission from a draw, retained GUI, or an EGL callback alone.
+  const auto glBefore = allowGlRetention && retainedGui && compositing && endRender && hasRendered &&
+                                !guiReconstructionRequested && !endGuiReconstructionRequested
+                            ? ObserveGlRetainedComposition(false)
+                            : nullptr;
   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered, videoLayer);
+  if (glBefore)
+  {
+    auto glAfter = ObserveGlRetainedComposition(false);
+    const bool adopted = glAfter &&
+                         KODI::APPLICATION::CanAdoptGlRetainedComposition(*glBefore, *glAfter);
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGDEBUG,
+        "GL-COMPOSITION-WITNESS result={} before={} after={}",
+        adopted ? "ADOPTED" : "NO_FRESH_EXACT_SWAP", glBefore->submission,
+        glAfter ? glAfter->submission : 0);
+    if (adopted)
+      m_lastGlComposition = std::move(glAfter);
+  }
 
   CTimeUtils::UpdateFrameTime(hasRendered);
   // Flip() ran the backend presentation pass. If it had nothing to present and nothing to

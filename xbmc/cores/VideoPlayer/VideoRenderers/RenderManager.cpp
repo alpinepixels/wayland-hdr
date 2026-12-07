@@ -12563,7 +12563,9 @@ bool CRenderManager::CanSkipPlayerGuiPassForRetainedVideo(bool* subtitleWork) co
   else if (m_overlays.HasVisibleOverlay(current.handle.index))
     return false;
 
-  if (m_renderDebug || m_renderedDebugOverlay || m_bTriggerUpdateResolution)
+  if (m_renderDebug || m_renderedDebugOverlay || m_bTriggerUpdateResolution ||
+      (qualifiedComposite && (m_forceNext || m_hasCaptures.load(std::memory_order_acquire) ||
+                               m_processingReexecutionRequested.load(std::memory_order_acquire))))
     return false;
 
   // Preserve the GUI-side output-preparation collector whenever the
