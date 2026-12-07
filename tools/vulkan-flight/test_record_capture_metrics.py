@@ -37,7 +37,9 @@ class CaptureMetricsTest(unittest.TestCase):
             "rchar: 101\nwchar: 202\nsyscr: 3\nsyscw: 4\nread_bytes: 5\n"
             "write_bytes: 6\ncancelled_write_bytes: 7\n"
         )
-        (self.proc / "123/status").write_text("VmRSS:\t1024 kB\nVmHWM:\t2048 kB\n")
+        (self.proc / "123/status").write_text(
+            "VmRSS:\t1024 kB\nVmHWM:\t2048 kB\nVmData:\t512 kB\n"
+            "RssAnon:\t384 kB\nRssFile:\t512 kB\nRssShmem:\t128 kB\n")
         self.sidecar = self.root / "flightbin"
         self.sidecar.write_bytes(struct.pack("<8sIIQQQQQQQII", b"KODIFLT1", 4, 136, 4,
                                              999, 8, 3, 0, 7, 4, 8, 1) + bytes(8))
@@ -52,7 +54,10 @@ class CaptureMetricsTest(unittest.TestCase):
         self.assertEqual(row["nr_writeback_pages"], 4)
         self.assertEqual(row["io_pressure"]["some"]["total"], 440)
         self.assertEqual(row["process_io_bytes_and_calls"]["write_bytes"], 6)
-        self.assertEqual(row["process_memory_kib"], {"VmRSS": 1024, "VmHWM": 2048})
+        self.assertEqual(row["process_memory_kib"], {
+            "VmRSS": 1024, "VmHWM": 2048, "VmData": 512,
+            "RssAnon": 384, "RssFile": 512, "RssShmem": 128,
+        })
         self.assertEqual(row["capture_storage_filesystem"], "tmpfs")
         self.assertEqual(row["capture_storage_available_bytes"],
                          os.statvfs(self.runtime).f_bavail * os.statvfs(self.runtime).f_frsize)

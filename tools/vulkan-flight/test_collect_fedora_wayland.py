@@ -44,7 +44,7 @@ class CollectorTest(unittest.TestCase):
             "if os.environ.get('KODI_STUB_PROVISIONAL_RENDERER')=='1': renderer='RENDERER-SELECTION candidate=wayland-vulkan backend=VULKAN qualification=PROVISIONAL'\n"
             "(profile/'temp/kodi.log').write_text('Starting Kodi (stub) Git:stub-id\\n'+renderer+'\\n'+decoder+'\\nGUI-OUTPUT resolved=SDR result=ACCEPTED\\n')\n"
             "profile_name=os.environ.get('KODI_VULKAN_FLIGHT_PROFILE','FULL') # GUI_NAVIGATION\n"
-            "profile_codes={'FULL':0,'CLOCK_CADENCE':1,'VULKAN_PRESENTATION':2,'SHUTDOWN_OWNERSHIP':3,'SLOT_ADMISSION':4,'OWNER_PROGRESS':5,'RENDERER_COMPARISON':6,'GUI_NAVIGATION':7,'VIDEO_QUALIFICATION':8,'AV_STARTUP_QUALIFICATION':9,'GUI_CAUSALITY':10,'APPLICATION_LATENCY':11}\n"
+            "profile_codes={'FULL':0,'CLOCK_CADENCE':1,'VULKAN_PRESENTATION':2,'SHUTDOWN_OWNERSHIP':3,'SLOT_ADMISSION':4,'OWNER_PROGRESS':5,'RENDERER_COMPARISON':6,'GUI_NAVIGATION':7,'VIDEO_QUALIFICATION':8,'AV_STARTUP_QUALIFICATION':9,'GUI_CAUSALITY':10,'APPLICATION_LATENCY':11,'DATABASE_PERFORMANCE':12,'MEMORY_PERFORMANCE':13}\n"
             "records=[{'component':10,'event':1,'reason':0}]\n"
             "if profile_name=='GUI_NAVIGATION':\n"
             " records += [{'component':21,'event':12,'reason':23},{'component':21,'event':12,'reason':42},{'component':21,'event':12,'reason':43},{'component':13,'event':12,'reason':44},{'component':13,'event':3,'reason':45},{'component':13,'event':4,'reason':46},{'component':5,'event':3,'reason':47},{'component':5,'event':4,'reason':48},{'component':6,'event':3,'reason':49},{'component':6,'event':4,'reason':0},{'component':6,'event':5,'reason':0}]\n"
@@ -52,6 +52,9 @@ class CollectorTest(unittest.TestCase):
             " records += [{'component':2,'event':12,'reason':500},{'component':2,'event':12,'reason':501},{'component':2,'event':12,'reason':502},{'component':15,'event':13,'reason':28},{'component':16,'event':12,'reason':245},{'component':16,'event':12,'reason':246},{'component':16,'event':12,'reason':247},{'component':16,'event':12,'reason':248},{'component':18,'event':3,'reason':1},{'component':5,'event':3,'reason':0},{'component':5,'event':4,'reason':0},{'component':6,'event':3,'reason':112,'facts':[2,123,7,0,0,44,901,5,7,2,31,0]},{'component':6,'event':4,'reason':0}]\n"
             "if profile_name=='AV_STARTUP_QUALIFICATION':\n"
             " records += [{'component':2,'event':12,'reason':500},{'component':2,'event':12,'reason':501},{'component':2,'event':12,'reason':502},{'component':15,'event':13,'reason':28},{'component':16,'event':12,'reason':245},{'component':16,'event':12,'reason':246},{'component':16,'event':12,'reason':247},{'component':16,'event':12,'reason':248},{'component':18,'event':3,'reason':1},{'component':5,'event':3,'reason':0},{'component':5,'event':4,'reason':0},{'component':6,'event':3,'reason':112,'facts':[2,123,7,0,0,44,901,5,7,2,31,0]},{'component':6,'event':4,'reason':0},{'component':14,'event':12,'reason':600},{'component':14,'event':12,'reason':601},{'component':14,'event':3,'reason':602},{'component':8,'event':12,'reason':603},{'component':8,'event':12,'reason':604},{'component':8,'event':1,'reason':605},{'component':8,'event':1,'reason':606},{'component':8,'event':3,'reason':607},{'component':8,'event':1,'reason':608},{'component':8,'event':1,'reason':609},{'component':8,'event':3,'reason':10},{'component':8,'event':3,'reason':20},{'component':8,'event':3,'reason':22},{'component':8,'event':1,'reason':610,'facts':[700,701,23,702,2,8589934595,0,3,8589934595,1,4294967296,123456]},{'component':8,'event':12,'reason':610,'facts':[700,701,23,702,2,8589934595,1,3,8589934595,1,4294967296,123456]},{'component':8,'event':12,'reason':611},{'component':8,'event':12,'reason':612},{'component':8,'event':12,'reason':613,'result':1,'facts':[4,12,34,7,3,4]}]\n"
+            "if profile_name=='DATABASE_PERFORMANCE': records += [{'component':29,'event':12,'reason':1,'result':0,'facts':[1,2,3,1,10,2,0,0,0,0,0,10]},{'component':29,'event':12,'reason':65535,'result':0,'facts':[1,0,0,1024]+[0]*8}]\n"
+            "if profile_name=='MEMORY_PERFORMANCE': records += [{'component':30,'event':12,'reason':6,'result':0,'facts':[1,2,3,1,10,2,4,5,6,7,8,10]},{'component':30,'event':12,'reason':65535,'result':0,'facts':[1,0,0,1024]+[0]*8}]\n"
+            "if os.environ.get('KODI_STUB_OMIT_PERFORMANCE_HEALTH')=='1': records=[r for r in records if r.get('reason')!=65535]\n"
             "if os.environ.get('KODI_STUB_NO_RECORDER')=='1': sys.exit(0)\n"
             "omit=os.environ.get('KODI_STUB_OMIT_GUI_NAV_FAMILY')\n"
             "records=[r for r in records if str(r.get('reason'))!=omit]\n"
@@ -85,7 +88,8 @@ class CollectorTest(unittest.TestCase):
             "#include <stdlib.h>\n#include <unistd.h>\n"
             "static const char *profiles[] __attribute__((used)) = {"
             "\"GUI_NAVIGATION\",\"VIDEO_QUALIFICATION\","
-            "\"AV_STARTUP_QUALIFICATION\",\"GUI_CAUSALITY\",\"APPLICATION_LATENCY\"};\n"
+            "\"AV_STARTUP_QUALIFICATION\",\"GUI_CAUSALITY\",\"APPLICATION_LATENCY\","
+            "\"DATABASE_PERFORMANCE\",\"MEMORY_PERFORMANCE\"};\n"
             "int main(int argc, char **argv) {\n"
             "  char **args = calloc((size_t)argc + 2, sizeof(char *));\n"
             f"  args[0] = {python}; args[1] = {script};\n"
@@ -216,6 +220,37 @@ class CollectorTest(unittest.TestCase):
         self.assertIn("recorder_capacity=20000", result.stdout)
         self.assertIn("binary_sha256=", result.stdout)
         self.assertIn("source_diff_sha256=", result.stdout)
+
+    def test_database_and_memory_profiles_capture_bounded_aggregates(self) -> None:
+        for profile in ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
+            with self.subTest(profile=profile):
+                result = self.run_capture(
+                    KODI_VULKAN_FLIGHT_PROFILE=profile,
+                    KODI_FLIGHT_SCENARIO="performance_profile_test",
+                    KODI_STUB_SLEEP="0.1")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                evidence = self.evidence_dir(result.stdout)
+                summary = json.loads((evidence / "qualification-summary.json").read_text())
+                integrity = (evidence / "kodi/recorder-integrity.txt").read_text()
+                self.assertEqual(profile, summary["profile"])
+                self.assertEqual("PERFORMANCE_CAPTURE", summary["capture_mode"])
+                self.assertEqual("COMPLETE", summary["performance_status"])
+                self.assertEqual(1, summary["performance_aggregate_rows"])
+                self.assertIn("PERFORMANCE_TRACE_INTEGRITY_VALID", integrity)
+                config = (evidence / "kodi/flight-recorder-config.txt").read_text()
+                self.assertIn("profile-specific aggregate rows", config)
+                self.assertIn("capacity=1024", config)
+
+    def test_performance_capture_rejects_missing_aggregation_health(self) -> None:
+        result = self.run_capture(
+            KODI_VULKAN_FLIGHT_PROFILE="DATABASE_PERFORMANCE",
+            KODI_FLIGHT_SCENARIO="performance_missing_health_test",
+            KODI_STUB_OMIT_PERFORMANCE_HEALTH="1",
+            KODI_STUB_SLEEP="0.1")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        evidence = self.evidence_dir(result.stdout)
+        self.assertIn("PERFORMANCE_AGGREGATION_INCOMPLETE",
+                      (evidence / "kodi/recorder-integrity.txt").read_text())
 
     def test_standard_profile_defaults_to_full_without_navigation_families(self) -> None:
         result = subprocess.run(

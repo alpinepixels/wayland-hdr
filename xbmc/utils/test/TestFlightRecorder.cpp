@@ -1,8 +1,12 @@
 #include "utils/FlightRecorder.h"
+#include "utils/FlightOwnerCausality.h"
 #include "utils/RenderEligibilityDiagnostics.h"
+#include "FileItem.h"
+#include "FileItemList.h"
 #include "interfaces/python/PythonFlightRecorder.h"
 
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -125,6 +129,317 @@ TEST(TestFlightRecorder, MeasuresDisabledAndEnabledEventCallCostInIsolatedChildr
                static_cast<long long>(enabled) - static_cast<long long>(disabled));
   std::remove(path.c_str());
   std::remove((path + ".flightbin").c_str());
+}
+
+TEST(TestFlightRecorder, PerformanceProfilesAreAppendOnlyAndIsolated)
+{
+  using namespace KODI::UTILS;
+  bool valid{};
+  EXPECT_EQ(12, static_cast<int>(FlightRecorderProfile::DATABASE_PERFORMANCE));
+  EXPECT_EQ(13, static_cast<int>(FlightRecorderProfile::MEMORY_PERFORMANCE));
+  EXPECT_EQ(FlightRecorderProfile::DATABASE_PERFORMANCE,
+            ParseFlightRecorderProfile("database_performance", valid));
+  EXPECT_TRUE(valid);
+  EXPECT_STREQ("DATABASE_PERFORMANCE",
+               FlightRecorderProfileName(FlightRecorderProfile::DATABASE_PERFORMANCE));
+  EXPECT_EQ(FlightRecorderProfile::MEMORY_PERFORMANCE,
+            ParseFlightRecorderProfile("MEMORY_PERFORMANCE", valid));
+  EXPECT_TRUE(valid);
+  EXPECT_STREQ("MEMORY_PERFORMANCE",
+               FlightRecorderProfileName(FlightRecorderProfile::MEMORY_PERFORMANCE));
+
+  const auto databaseAllows = [](FlightComponent component, FlightEvent event, uint16_t reason)
+  {
+    return FlightRecorderProfileAllows(FlightRecorderProfile::DATABASE_PERFORMANCE, component,
+                                       event, reason);
+  };
+  const auto memoryAllows = [](FlightComponent component, FlightEvent event, uint16_t reason)
+  {
+    return FlightRecorderProfileAllows(FlightRecorderProfile::MEMORY_PERFORMANCE, component,
+                                       event, reason);
+  };
+  EXPECT_TRUE(databaseAllows(FlightComponent::DATABASE_PERFORMANCE, FlightEvent::STATE, 2));
+  EXPECT_TRUE(databaseAllows(FlightComponent::DATABASE_PERFORMANCE, FlightEvent::STATE,
+                             FLIGHT_PERFORMANCE_AGGREGATION_STATUS_REASON));
+  EXPECT_FALSE(databaseAllows(FlightComponent::MEMORY_PERFORMANCE, FlightEvent::STATE, 1));
+  EXPECT_FALSE(databaseAllows(FlightComponent::DATABASE_PERFORMANCE, FlightEvent::SUBMIT, 2));
+  EXPECT_TRUE(memoryAllows(FlightComponent::MEMORY_PERFORMANCE, FlightEvent::STATE, 1));
+  EXPECT_FALSE(memoryAllows(FlightComponent::DATABASE_PERFORMANCE, FlightEvent::STATE, 1));
+
+  // Existing capture profiles retain their original isolated behavior.
+  EXPECT_FALSE(FlightRecorderProfileAllows(FlightRecorderProfile::APPLICATION_LATENCY,
+                                           FlightComponent::DATABASE_PERFORMANCE,
+                                           FlightEvent::STATE, 1));
+  EXPECT_TRUE(FlightRecorderProfileAllows(FlightRecorderProfile::FULL,
+                                          FlightComponent::DATABASE_PERFORMANCE,
+                                          FlightEvent::STATE, 1));
+}
+
+TEST(TestFlightRecorder, SqlQueryFamilyFingerprintExcludesLiteralAndCommentPayloads)
+{
+  using KODI::UTILS::CAUSAL::SqlQueryFamilyFingerprint;
+  const auto first = SqlQueryFamilyFingerprint(
+      "SELECT title FROM movie WHERE id = 42 AND path = 'private://secret' -- user value\n");
+  const auto second = SqlQueryFamilyFingerprint(
+      "select title FROM movie WHERE id = 987 AND path = 'different URL' /* comment */");
+  EXPECT_EQ(first, second);
+  EXPECT_NE(first, SqlQueryFamilyFingerprint("SELECT title FROM episode WHERE id=42"));
+}
+
+TEST(TestFlightRecorder, PerformanceAggregateSaturatesAndReportsBoundedOverflow)
+{
+#if defined(__unix__) || defined(__APPLE__)
+  using namespace KODI::UTILS;
+  std::atomic<uint64_t> counter{UINT64_MAX - 2};
+  EXPECT_TRUE(FlightRecorderSaturatingAdd(counter, 2));
+  EXPECT_EQ(UINT64_MAX, counter.load());
+  EXPECT_FALSE(FlightRecorderSaturatingAdd(counter, 1));
+
+#if defined(__linux__)
+  constexpr const char* childMode = "KODI_TEST_PERFORMANCE_AGGREGATE_CHILD";
+  if (const char* mode = std::getenv(childMode); mode && std::strcmp(mode, "1") == 0)
+  {
+    constexpr uint64_t saturationKey = 0xfee1deadbeef0000ULL;
+    ASSERT_TRUE(AccumulateFlightPerformanceAggregate(
+        FlightComponent::MEMORY_PERFORMANCE,
+        static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY),
+        saturationKey, 17, 19, {1, 0, 0, 0, 0, 0, 0, 0}, 0));
+    ASSERT_TRUE(AccumulateFlightPerformanceAggregate(
+        FlightComponent::MEMORY_PERFORMANCE,
+        static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY),
+        saturationKey, 17, 19, {UINT64_MAX, 0, 0, 0, 0, 0, 0, 0}, 0));
+
+    uint64_t inserted = 0;
+    bool reachedCapacity = false;
+    for (uint64_t i = 0; i <= FLIGHT_PERFORMANCE_AGGREGATE_CAPACITY; ++i)
+    {
+      if (!AccumulateFlightPerformanceAggregate(
+              FlightComponent::MEMORY_PERFORMANCE,
+              static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY),
+              0x100000000ULL + i, 31, 37, {1, 0, 0, 0, 0, 0, 0, 0}, 0))
+      {
+        reachedCapacity = true;
+        break;
+      }
+      ++inserted;
+    }
+    EXPECT_GT(inserted, 0);
+    EXPECT_TRUE(reachedCapacity);
+    return;
+  }
+
+  const std::string path = FlightRecorderTestPath("performance-aggregate");
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0)
+  {
+    setenv("KODI_VULKAN_FLIGHT_RECORDER", path.c_str(), 1);
+    setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "1100", 1);
+    setenv("KODI_VULKAN_FLIGHT_PROFILE", "MEMORY_PERFORMANCE", 1);
+    setenv(childMode, "1", 1);
+    execl("/proc/self/exe", "kodi-test",
+          "--gtest_filter=TestFlightRecorder.PerformanceAggregateSaturatesAndReportsBoundedOverflow",
+          static_cast<char*>(nullptr));
+    _exit(127);
+  }
+  int status{};
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(0, WEXITSTATUS(status));
+
+  std::ifstream trace(path);
+  ASSERT_TRUE(trace.good());
+  bool sawSaturatedAggregate = false;
+  bool sawIncompleteStatus = false;
+  std::string line;
+  while (std::getline(trace, line))
+  {
+    if (line.find("\"component\":30") == std::string::npos)
+      continue;
+    constexpr uint64_t saturationKey = 0xfee1deadbeef0000ULL;
+    const std::string saturationFacts =
+        "\"facts\":[" + std::to_string(saturationKey) + ",17,19,18446744073709551615";
+    if (line.find("\"reason\":1") != std::string::npos &&
+        line.find(saturationFacts) != std::string::npos)
+      sawSaturatedAggregate = true;
+    if (line.find("\"reason\":65535") != std::string::npos &&
+        line.find("\"result\":1") != std::string::npos &&
+        line.find("\"facts\":[1024,1,1,1024") != std::string::npos)
+      sawIncompleteStatus = true;
+  }
+  EXPECT_TRUE(sawSaturatedAggregate);
+  EXPECT_TRUE(sawIncompleteStatus);
+  std::remove(path.c_str());
+  std::remove((path + ".flightbin").c_str());
+#else
+  GTEST_SKIP() << "performance aggregate subprocess test requires Linux exec isolation";
+#endif
+#else
+  GTEST_SKIP() << "isolated recorder child test requires POSIX";
+#endif
+}
+
+TEST(TestFlightRecorder, MemoryProfileAccountsNestedFileItemAndListCopies)
+{
+#if defined(__linux__)
+  using namespace KODI::UTILS;
+  constexpr const char* childMode = "KODI_TEST_MEMORY_COPY_ACCOUNTING_CHILD";
+  if (const char* mode = std::getenv(childMode); mode && *mode)
+  {
+    if (std::strcmp(mode, "work") != 0)
+      return;
+    CFileItem source(std::string_view{"memory://source"}, false);
+    CFileItem directCopy(source);
+    CFileItem assigned;
+    assigned = source;
+
+    CFileItemList originalList;
+    originalList.Add(CFileItem(std::string_view{"memory://list-entry"}, false));
+    CFileItemList copiedList;
+    ASSERT_TRUE(copiedList.Copy(originalList, true));
+    ASSERT_EQ(1, copiedList.Size());
+    return;
+  }
+
+  const auto runChild = [&](const char* mode, const std::string& path)
+  {
+    std::remove(path.c_str());
+    std::remove((path + ".flightbin").c_str());
+    const pid_t child = fork();
+    if (child == 0)
+    {
+      setenv("KODI_VULKAN_FLIGHT_RECORDER", path.c_str(), 1);
+      setenv("KODI_VULKAN_FLIGHT_RECORDER_EVENTS", "4096", 1);
+      setenv("KODI_VULKAN_FLIGHT_PROFILE", "MEMORY_PERFORMANCE", 1);
+      setenv(childMode, mode, 1);
+      execl("/proc/self/exe", "kodi-test",
+            "--gtest_filter=TestFlightRecorder.MemoryProfileAccountsNestedFileItemAndListCopies",
+            static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    if (child < 0)
+      return false;
+    int status{};
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      return false;
+    return true;
+  };
+
+  const std::string baselinePath = FlightRecorderTestPath("memory-copy-baseline");
+  const std::string workPath = FlightRecorderTestPath("memory-copy-accounting");
+  ASSERT_TRUE(runChild("baseline", baselinePath));
+  ASSERT_TRUE(runChild("work", workPath));
+
+  const auto findAggregate = [](const std::string& path, uint64_t reason, uint64_t key0,
+                                uint64_t key1)
+  {
+    std::array<uint64_t, 12> result{};
+    std::ifstream trace(path);
+    std::string line;
+    while (std::getline(trace, line))
+    {
+      if (line.find("\"component\":30") == std::string::npos)
+        continue;
+      const std::size_t reasonPosition = line.find("\"reason\":");
+      const std::size_t factsPosition = line.find("\"facts\":[");
+      if (reasonPosition == std::string::npos || factsPosition == std::string::npos)
+        continue;
+      uint64_t observedReason{};
+      const auto parsedReason = std::from_chars(line.data() + reasonPosition + 9,
+                                                line.data() + line.size(), observedReason);
+      if (parsedReason.ec != std::errc{} || observedReason != reason)
+        continue;
+      std::array<uint64_t, 12> facts{};
+      std::size_t position = factsPosition + 9;
+      bool factsValid = true;
+      for (std::size_t i = 0; i < facts.size(); ++i)
+      {
+        const auto parsedFact = std::from_chars(line.data() + position, line.data() + line.size(),
+                                                facts[i]);
+        if (parsedFact.ec != std::errc{})
+        {
+          factsValid = false;
+          break;
+        }
+        position = static_cast<std::size_t>(parsedFact.ptr - line.data());
+        if (i + 1 < facts.size())
+        {
+          if (position >= line.size() || line[position] != ',')
+          {
+            factsValid = false;
+            break;
+          }
+          ++position;
+        }
+      }
+      if (factsValid && (key0 == UINT64_MAX || facts[0] == key0) &&
+          (key1 == UINT64_MAX || facts[1] == key1))
+        result = facts;
+    }
+    return result;
+  };
+
+  const auto lifetimeBaseline = findAggregate(
+      baselinePath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY),
+      0, 0);
+  const auto lifetimeWork = findAggregate(
+      workPath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY), 0,
+      0);
+  const auto constructionBaseline = findAggregate(
+      baselinePath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_COPY_SUMMARY),
+      0, 0);
+  const auto constructionWork = findAggregate(
+      workPath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_COPY_SUMMARY), 0, 0);
+  const auto assignmentBaseline = findAggregate(
+      baselinePath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_COPY_SUMMARY),
+      1, 0);
+  const auto assignmentWork = findAggregate(
+      workPath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_COPY_SUMMARY), 1, 0);
+  const auto listCopyBaseline = findAggregate(
+      baselinePath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIST_SUMMARY), 1,
+      1);
+  const auto listCopyWork = findAggregate(
+      workPath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIST_SUMMARY), 1, 1);
+  const auto listAddBaseline = findAggregate(
+      baselinePath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIST_SUMMARY), 2,
+      0);
+  const auto listAddWork = findAggregate(
+      workPath, static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIST_SUMMARY), 2, 0);
+  const auto guiCopyBaseline = findAggregate(
+      baselinePath, static_cast<uint16_t>(FlightMemoryPerformanceReason::GUI_LIST_ITEM_COPY_SUMMARY),
+      0, 0);
+  const auto guiCopyWork = findAggregate(
+      workPath, static_cast<uint16_t>(FlightMemoryPerformanceReason::GUI_LIST_ITEM_COPY_SUMMARY), 0,
+      0);
+
+  EXPECT_GE(lifetimeWork[3], lifetimeBaseline[3] + 8);
+  EXPECT_GE(lifetimeWork[4], lifetimeBaseline[4] + 8);
+  EXPECT_GE(constructionWork[3], constructionBaseline[3] + 3);
+  EXPECT_GE(assignmentWork[3], assignmentBaseline[3] + 5);
+  EXPECT_GE(listCopyWork[3], listCopyBaseline[3] + 1);
+  EXPECT_GE(listCopyWork[6], listCopyBaseline[6] + 1);
+  EXPECT_GE(listAddWork[3], listAddBaseline[3] + 1);
+  EXPECT_GE(listAddWork[6], listAddBaseline[6] + 1);
+  EXPECT_GE(guiCopyWork[3], guiCopyBaseline[3] + 3);
+  EXPECT_GE(guiCopyWork[6], guiCopyBaseline[6] + 3);
+
+  for (const auto& path : {baselinePath, workPath})
+  {
+    const auto health = findAggregate(path, FLIGHT_PERFORMANCE_AGGREGATION_STATUS_REASON,
+                                      UINT64_MAX, UINT64_MAX);
+    EXPECT_EQ(1024, health[3]);
+    EXPECT_EQ(0, health[1]);
+    EXPECT_EQ(0, health[2]);
+  }
+
+  for (const auto& path : {baselinePath, workPath})
+  {
+    std::remove(path.c_str());
+    std::remove((path + ".flightbin").c_str());
+  }
+#else
+  GTEST_SKIP() << "isolated memory copy accounting test requires Linux exec isolation";
+#endif
 }
 #endif
 

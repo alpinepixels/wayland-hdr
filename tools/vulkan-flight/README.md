@@ -6,12 +6,25 @@ JSONL output path to enable recording; `KODI_VULKAN_FLIGHT_RECORDER_EVENTS` sele
 (default 500,000, maximum 4,000,000). `KODI_VULKAN_FLIGHT_PROFILE` selects `FULL` (general
 troubleshooting default), `OWNER_PROGRESS`, `CLOCK_CADENCE`, `VULKAN_PRESENTATION`,
 `SHUTDOWN_OWNERSHIP`, `SLOT_ADMISSION`, `RENDERER_COMPARISON`, `GUI_NAVIGATION`, `VIDEO_QUALIFICATION`, or
-`AV_STARTUP_QUALIFICATION`; focused profiles filter before
+`AV_STARTUP_QUALIFICATION`, `DATABASE_PERFORMANCE`, or `MEMORY_PERFORMANCE`; focused profiles filter before
 timestamping and recorder reservation. The fixed-size records use a bounded prefix plus rolling
 tail. Schema-4 headers reconcile attempted, selected, filtered, recorded, overwritten, dropped,
 writer-failure and peak-occupancy counts. Any overwrite, drop, invalid profile, counter mismatch,
 or incomplete row count makes a qualification capture invalid; intentional filtering is counted
 separately and never described as event loss.
+`DATABASE_PERFORMANCE` (profile ID 12) and `MEMORY_PERFORMANCE` (ID 13) are isolated diagnostic
+profiles. They aggregate into a fixed 1,024-key table and emit summaries plus one health record at
+normal recorder shutdown. The health row must report the exact occupied-slot count, zero overflow,
+zero saturation and the 1,024-slot capacity. Duplicate same-key slots caused by simultaneous slot
+initialization are merged by the offline analyser; the raw occupied count remains visible. These
+captures are not video or playback qualification. They contain no raw SQL, database paths, item
+labels or paths. SQLite query families and database families are one-way numeric digests; caller
+IDs denote instrumentation API paths, not application call sites. SQLite statement counters are
+sampled before finalize. Kodi's MySQL backend does not yet expose equivalent query-stage,
+statement-counter or per-caller measurements; MySQL measurements must not be inferred from the
+SQLite profile. The memory report's texture byte values estimate manager-tracked width×height×4
+plus object size; they are not allocator totals or GPU VRAM. Nested FileItem/tag copy timings are
+inclusive and must not be summed.
 `GUI_NAVIGATION` is an explicit diagnostic profile; it is not selected by the standard default.
 Both `CLOCK_CADENCE` and `VULKAN_PRESENTATION` include the existing
 `SDR_OUTPUT_LIFECYCLE` and `PQ_GUI_COORDINATOR` events so selected-source traces retain the
@@ -60,6 +73,10 @@ occupancy. In recorder schema 4, `attempted = selected + filtered` and
 the sidecar. Selected sequence numbers are allocated after filtering, so intentional profile
 filtering cannot create sequence gaps. Qualification fails on any overwritten, dropped, or failed
 mandatory record.
+Every general analysis run also writes `analysis_stage_timings.csv` and
+`analysis_stage_timings.json`. Named report-builder durations include nested builders; CSV write
+durations overlap their parent stage and must not be summed. The largest observed stages are also
+listed in `report.md`, so scaling problems can be localized without profiling the entire analyser.
 The `VULKAN_PRESENTATION` profile omits routine per-predicate Wayland `CanPresent` STATE records
 (reason 283), but its cross-profile safety rule still retains REJECT/REVOKE events for that reason.
 The incomplete Track-B flight therefore contains reason-283 REJECT rows. `SLOT_ADMISSION` filters
@@ -217,6 +234,13 @@ closed if that sidecar does not match the launched executable and current source
 preserves a raw archive first, then writes `qualification-summary.json` and a status that separates
 `CAPTURED` from `VALID_FOR_QUALIFICATION`; zero loss and complete evidence are required for the
 latter.
+
+Database and memory performance captures retain the collector's once-per-second process and
+system metrics. /proc process status records VmRSS, VmHWM, VmData, and the kernel's RssAnon,
+RssFile, and RssShmem buckets; DRM fdinfo and supported driver telemetry are captured separately
+for per-process and device GPU-memory evidence. These kernel accounting buckets are resident-memory
+observations, not allocator attribution. Use the separate heaptrack capture for allocation stacks
+and live-allocation attribution; its timings are not production baselines.
 
 On POSIX, a sibling `<path>.flightbin` is a preallocated `MAP_SHARED` sidecar. The recorder
 persists its format header at initialization and then uses ordinary mapped stores and atomic

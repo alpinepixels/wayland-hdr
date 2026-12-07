@@ -32,12 +32,24 @@ def main() -> int:
             counts = {}
             barrier_seen = False
             barrier_admit = False
+            performance_rows = 0
+            performance_health = []
             rows = 0
             for line in stream:
                 if not line.strip():
                     continue
                 event = json.loads(line)
                 rows += 1
+                performance_component = (29 if args.profile == "DATABASE_PERFORMANCE" else
+                                         30 if args.profile == "MEMORY_PERFORMANCE" else None)
+                if (performance_component is not None and
+                        event.get("component") == performance_component and
+                        event.get("event") == 12):
+                    if event.get("reason") == 65535:
+                        performance_health.append(event)
+                    elif event.get("reason") in (
+                            range(1, 6) if performance_component == 29 else range(1, 7)):
+                        performance_rows += 1
                 if event.get("component") == 8 and event.get("reason") == 610:
                     barrier_seen = True
                     barrier_admit |= event.get("event") == 1
@@ -52,6 +64,7 @@ def main() -> int:
         trace_error = f"TRACE_MISSING_OR_MALFORMED:{exc}"
         header, counts, rows = {}, {}, 0
         barrier_seen = barrier_admit = False
+        performance_rows, performance_health = 0, []
     try:
         build = json.loads(args.build_provenance.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -123,6 +136,15 @@ def main() -> int:
             qualification_missing.append("AUDIO_SYNC_BARRIER_SOURCE_UNVERIFIED")
         if args.capture_mode == "strict":
             required_missing.extend(qualification_missing)
+    performance_profile = args.profile in ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE")
+    health = performance_health[0] if len(performance_health) == 1 else {}
+    health_facts = health.get("facts", [])
+    performance_complete = (not performance_profile or (
+        health.get("result") == 0 and len(health_facts) == 12 and
+        health_facts[0] == performance_rows and health_facts[1] == 0 and
+        health_facts[2] == 0 and health_facts[3] == 1024 and performance_rows > 0))
+    if performance_profile and not performance_complete:
+        required_missing.append("PERFORMANCE_AGGREGATION_INCOMPLETE")
     if trace_error:
         required_missing.append(trace_error)
     trace_complete = counters_ok and profile_ok and args.kodi_exit_status == 0 and \
@@ -150,6 +172,7 @@ def main() -> int:
     summary = {
         "schema": 2,
         "capture_mode": ("NON_QUALIFICATION_DIAGNOSTIC" if diagnostic_only else
+                         "PERFORMANCE_CAPTURE" if performance_profile else
                          "STRICT_QUALIFICATION" if qualification_profile else
                          "STANDARD_CAPTURE"),
         "diagnostic_status": ("VALID_DIAGNOSTIC_CAPTURE" if diagnostic_ok else
@@ -186,6 +209,9 @@ def main() -> int:
         "barrier_status": bstatus,
         "barrier_event_count": counts.get("AUDIO_SYNC_BARRIER", 0),
         "family_counts": counts,
+        "performance_status": ("COMPLETE" if performance_complete and performance_profile else
+                               "INCOMPLETE" if performance_profile else "NOT_APPLICABLE"),
+        "performance_aggregate_rows": performance_rows,
         "qualification_missing_families": qualification_missing,
         "missing_required_families": required_missing,
         "provenance_errors": provenance_errors,
@@ -219,6 +245,7 @@ def main() -> int:
         f"kodi_exit_status={args.kodi_exit_status}\n"
         f"qualification_status={summary['qualification_status']}\n"
         f"diagnostic_status={summary['diagnostic_status']}\n"
+        f"performance_status={summary['performance_status']}\n"
         f"recorder_initialization={'FAILED' if 'recorder_initialization=FAILED' in prior_capture_status else 'INITIALIZED_OR_NOT_RECORDED'}\n"
         f"barrier_status={bstatus}\n"
         f"source_provenance={'VERIFIED' if source_verified else 'SOURCE_UNVERIFIED'}\n"
@@ -233,7 +260,9 @@ def main() -> int:
           f"overwritten={overwritten} dropped={dropped} write_failures={write_failures}")
     if diagnostic_only and not diagnostic_ok:
         return 1
-    return 0 if qualification_ok or diagnostic_ok or not qualification_profile else 1
+    return 0 if (qualification_ok or diagnostic_ok or
+                  (not qualification_profile and
+                   (not performance_profile or performance_complete))) else 1
 
 
 if __name__ == "__main__":

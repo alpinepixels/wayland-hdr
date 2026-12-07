@@ -50,9 +50,63 @@ from analyze import build_wayland_output_routes
 from analyze import build_video_color_policy_decisions
 from analyze import build_wayland_image_description_presentations
 from analyze import build_gui_causality_reports, build_gui_application_causality
+from analyze import build_database_memory_performance_reports
 
 
 class FlightAnalyzerTest(unittest.TestCase):
+    def test_database_performance_merges_duplicate_aggregate_keys_and_requires_clean_health(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            def row(seq, facts, reason=2):
+                return {"seq": seq, "mono_ns": seq, "component": 29, "event": 12,
+                        "reason": reason, "result": 0, "facts": facts}
+
+            facts_a = [11, 2, 187, 1, 100, 20, 10, 30, 40, 50, 60, 70]
+            facts_b = [11, 2, 187, 2, 200, 40, 20, 60, 80, 100, 120, 80]
+            health = [2, 0, 0, 1024] + [0] * 8
+            summary = build_database_memory_performance_reports(
+                {"profile": "DATABASE_PERFORMANCE"},
+                [row(1, facts_a), row(2, facts_b), row(3, health, reason=65535)], out)
+
+            self.assertEqual("COMPLETE", summary["status"])
+            self.assertEqual(2, summary["aggregate_slots_reported"])
+            self.assertEqual(1, summary["aggregate_keys"])
+            self.assertEqual(1, summary["duplicate_key_slots_merged"])
+            with (out / "database_performance.csv").open(encoding="utf-8", newline="") as source:
+                report = next(csv.DictReader(source))
+            self.assertEqual("187", report["query_family_hash"])
+            self.assertEqual("3", report["count"])
+            self.assertEqual("300", report["wall_ns"])
+            self.assertEqual("60", report["thread_cpu_ns"])
+            self.assertEqual("80", report["max_ns"])
+
+            incomplete = build_database_memory_performance_reports(
+                {"profile": "DATABASE_PERFORMANCE"},
+                [row(1, facts_a), row(2, [2, 1, 0, 1024] + [0] * 8, reason=65535)], out)
+            self.assertEqual("INCOMPLETE", incomplete["status"])
+
+    def test_memory_performance_rejects_saturated_or_missing_health_record(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            aggregate = {"seq": 1, "mono_ns": 1, "component": 30, "event": 12,
+                         "reason": 6, "result": 0,
+                         "facts": [1, 2, 0, 3, 100, 20, 4, 8, 2, 1000, 400, 1400]}
+            health_event = {"seq": 2, "mono_ns": 2, "component": 30, "event": 12,
+                            "reason": 65535, "result": 1,
+                            "facts": [1, 1, 1, 1024] + [0] * 8}
+            summary = build_database_memory_performance_reports(
+                {"profile": "MEMORY_PERFORMANCE"}, [aggregate, health_event], out)
+            self.assertEqual("INCOMPLETE", summary["status"])
+            self.assertEqual(1, summary["overflow_count"])
+            self.assertEqual(1, summary["saturation_count"])
+            with (out / "memory_performance.csv").open(encoding="utf-8", newline="") as source:
+                report = next(csv.DictReader(source))
+            self.assertEqual("texture_lifecycle", report["reason"])
+            self.assertEqual("1000", report["active_manager_estimated_bytes_sum"])
+            missing_health = build_database_memory_performance_reports(
+                {"profile": "MEMORY_PERFORMANCE"}, [aggregate], out)
+            self.assertEqual("INCOMPLETE", missing_health["status"])
+
     def test_gui_causality_reports_distinguish_rejected_unevaluated_and_missing(self):
         facts = [11, 90, 1, 0x3ff, 0x1ff, 9, 0, 1, 100, 1, 0, 0]
         reports = build_gui_causality_reports([
@@ -2470,7 +2524,8 @@ class FlightAnalyzerTest(unittest.TestCase):
             report = analyze(trace, root / "out")
             self.assertTrue(report["trace_complete"])
             self.assertEqual(report["gpu_exact_attribution"]["c2a_unresolved_timestamp_intervals"], 0)
-            self.assertEqual(len(list((root / "out").glob("*.csv"))), 122)
+            # Per-stage analysis timing is an intentional additional CSV artifact.
+            self.assertEqual(len(list((root / "out").glob("*.csv"))), 123)
             self.assertTrue((root / "out" / "gpu_exact_attribution_coverage.csv").exists())
             self.assertTrue((root / "out" / "gpu_unresolved_command_instances.csv").exists())
             self.assertTrue((root / "out" / "gpu_execution_stage_summary.csv").exists())
@@ -3307,6 +3362,19 @@ class FlightAnalyzerTest(unittest.TestCase):
             self.assertTrue(parsed["profile_valid"])
             self.assertEqual(len(events), 1)
 
+    def test_v4_decodes_database_and_memory_performance_profile_identities(self):
+        for code, expected in ((12, "DATABASE_PERFORMANCE"),
+                               (13, "MEMORY_PERFORMANCE")):
+            with self.subTest(profile=expected), tempfile.TemporaryDirectory() as temp:
+                trace = Path(temp) / "events.jsonl"
+                binary = Path(str(trace) + ".flightbin")
+                binary.write_bytes(struct.pack("<8sIIQQQQQQQII", b"KODIFLT1", 4, 136,
+                                                0, 93, 0, 0, 0, 0, 0, code, 1))
+                trace.write_text(json.dumps({"schema": 4}) + "\n", encoding="utf-8")
+                parsed, events = read_trace(trace)
+                self.assertEqual(expected, parsed["profile"])
+                self.assertEqual([], events)
+
     def test_nonterminal_output_slot_reports_exact_owner_frame_and_dependency(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -3796,6 +3864,15 @@ class FlightAnalyzerTest(unittest.TestCase):
                                                          newline="") as source:
                 row = next(csv.DictReader(source))
             self.assertEqual(row["reason_detail"], "SNAPSHOT_UNAVAILABLE")
+            with (root / "out" / "analysis_stage_timings.csv").open(
+                    encoding="utf-8", newline="") as source:
+                timing_rows = list(csv.DictReader(source))
+            stages = {row["stage"] for row in timing_rows}
+            self.assertIn("read_trace", stages)
+            self.assertIn("build_resource_admission_reports", stages)
+            self.assertIn("csv_write:timeline.csv", stages)
+            summary = json.loads((root / "out" / "summary.json").read_text(encoding="utf-8"))
+            self.assertIn("inclusive", summary["analysis_stage_timing_note"])
 
     def test_no_producer_candidate_observation_preserves_absent_ticket_and_owner_context(self):
         with tempfile.TemporaryDirectory() as temp:

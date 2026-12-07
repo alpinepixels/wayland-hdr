@@ -8,6 +8,7 @@
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -107,6 +108,325 @@ enum class DatabaseOperation : uint64_t
   SQLITE_TRANSACTION_ROLLBACK = 5,
   VIDEO_CACHE_INVALIDATION = 6,
   VIDEO_DATE_ADDED = 7,
+};
+
+enum class DatabasePerformanceOperation : uint64_t
+{
+  LOGICAL_OPEN = 1,
+  LOGICAL_CLOSE = 2,
+  PHYSICAL_CONNECT = 3,
+  CONNECTION_INITIALIZE = 4,
+  PHYSICAL_DISCONNECT = 5,
+  STATEMENT_PREPARE = 6,
+  STATEMENT_EXECUTE = 7,
+  STATEMENT_FINALIZE = 8,
+  TRANSACTION_BEGIN = 9,
+  TRANSACTION_COMMIT = 10,
+  TRANSACTION_ROLLBACK = 11,
+  SQLITE_BUSY_CALLBACK = 12,
+  DATABASE_FAILURE = 13,
+};
+
+inline bool DatabasePerformanceEnabled()
+{
+  return FlightRecorderProfileIsEnabled(FlightRecorderProfile::DATABASE_PERFORMANCE);
+}
+
+inline bool MemoryPerformanceEnabled()
+{
+  return FlightRecorderProfileIsEnabled(FlightRecorderProfile::MEMORY_PERFORMANCE);
+}
+
+// FNV-1a over a bounded, already-safe caller token. Only the digest is recorded.
+inline uint64_t PerformanceTokenFingerprint(std::string_view token) noexcept
+{
+  uint64_t hash = 14695981039346656037ULL;
+  for (const unsigned char ch : token)
+  {
+    hash ^= ch;
+    hash *= 1099511628211ULL;
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+// Conservative SQL family fingerprint. Literal strings, numeric literals, named parameters and
+// comments are replaced/removed while identifiers and operators remain in the digest. The input
+// is never copied or emitted. Call only after DatabasePerformanceEnabled() succeeds.
+inline uint64_t SqlQueryFamilyFingerprint(std::string_view sql) noexcept
+{
+  uint64_t hash = 14695981039346656037ULL;
+  bool pendingSpace = false;
+  auto emit = [&hash](unsigned char ch)
+  {
+    if (ch >= 'A' && ch <= 'Z')
+      ch = static_cast<unsigned char>(ch - 'A' + 'a');
+    hash ^= ch;
+    hash *= 1099511628211ULL;
+  };
+  auto emitSpace = [&]
+  {
+    if (pendingSpace)
+    {
+      emit(' ');
+      pendingSpace = false;
+    }
+  };
+
+  for (std::size_t i = 0; i < sql.size();)
+  {
+    const auto ch = static_cast<unsigned char>(sql[i]);
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v')
+    {
+      pendingSpace = true;
+      ++i;
+      continue;
+    }
+    if (ch == '-' && i + 1 < sql.size() && sql[i + 1] == '-')
+    {
+      i += 2;
+      while (i < sql.size() && sql[i] != '\n')
+        ++i;
+      pendingSpace = true;
+      continue;
+    }
+    if (ch == '/' && i + 1 < sql.size() && sql[i + 1] == '*')
+    {
+      i += 2;
+      while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/'))
+        ++i;
+      i = std::min(i + 2, sql.size());
+      pendingSpace = true;
+      continue;
+    }
+    emitSpace();
+    if (ch == '\'')
+    {
+      emit('?');
+      ++i;
+      while (i < sql.size())
+      {
+        if (sql[i++] == '\'' && (i >= sql.size() || sql[i] != '\''))
+          break;
+        if (i < sql.size() && sql[i] == '\'')
+          ++i;
+      }
+      continue;
+    }
+    if (ch == '?' || ch == ':' || ch == '@' || ch == '$')
+    {
+      emit('?');
+      ++i;
+      while (i < sql.size())
+      {
+        const unsigned char next = static_cast<unsigned char>(sql[i]);
+        if (!((next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') ||
+              (next >= '0' && next <= '9') || next == '_'))
+          break;
+        ++i;
+      }
+      continue;
+    }
+    if (ch >= '0' && ch <= '9')
+    {
+      emit('?');
+      ++i;
+      while (i < sql.size())
+      {
+        const unsigned char next = static_cast<unsigned char>(sql[i]);
+        if (!((next >= '0' && next <= '9') || (next >= 'A' && next <= 'Z') ||
+              (next >= 'a' && next <= 'z') || next == '.' || next == '_'))
+          break;
+        ++i;
+      }
+      continue;
+    }
+    emit(ch);
+    ++i;
+  }
+  return hash == 0 ? 1 : hash;
+}
+
+inline void RecordDatabasePerformanceOperation(DatabasePerformanceOperation operation,
+                                               uint64_t databaseFamily,
+                                               uint64_t callerIdentity,
+                                               uint64_t wallNs,
+                                               uint64_t cpuNs,
+                                               bool failed = false) noexcept
+{
+  static_cast<void>(AccumulateFlightPerformanceAggregate(
+      FlightComponent::DATABASE_PERFORMANCE,
+      static_cast<uint16_t>(FlightDatabasePerformanceReason::OPERATION_SUMMARY),
+      databaseFamily, static_cast<uint64_t>(operation), callerIdentity,
+      {1, wallNs, cpuNs, failed ? 1ULL : 0ULL, 0, 0, 0, 0}, wallNs));
+}
+
+inline void RecordDatabaseQueryPerformance(uint64_t databaseFamily,
+                                           uint64_t callerIdentity,
+                                           uint64_t queryFamily,
+                                           uint64_t totalCpuNs,
+                                           uint64_t totalWallNs,
+                                           uint64_t prepareNs,
+                                           uint64_t executeNs,
+                                           uint64_t materializeNs,
+                                           uint64_t finalizeNs,
+                                           bool failed,
+                                           uint64_t totalNs) noexcept
+{
+  static_cast<void>(AccumulateFlightPerformanceAggregate(
+      FlightComponent::DATABASE_PERFORMANCE,
+      static_cast<uint16_t>(FlightDatabasePerformanceReason::QUERY_SUMMARY), databaseFamily,
+      callerIdentity, queryFamily,
+      {1, totalWallNs, totalCpuNs, prepareNs, executeNs, materializeNs, finalizeNs,
+       failed ? 1ULL : 0ULL},
+      totalNs));
+}
+
+inline void RecordDatabaseQueryDetails(uint64_t databaseFamily,
+                                       uint64_t callerIdentity,
+                                       uint64_t queryFamily,
+                                       uint64_t rows,
+                                       uint64_t fields,
+                                       uint64_t rowNavigationCalls,
+                                       uint64_t resultReleaseCount,
+                                       uint64_t releasedRows,
+                                       uint64_t releasedFields,
+                                       uint64_t maxCursor) noexcept
+{
+  static_cast<void>(AccumulateFlightPerformanceAggregate(
+      FlightComponent::DATABASE_PERFORMANCE,
+      static_cast<uint16_t>(FlightDatabasePerformanceReason::QUERY_DETAIL_SUMMARY),
+      databaseFamily, callerIdentity, queryFamily,
+      {1, rows, fields, rowNavigationCalls, resultReleaseCount, releasedRows, releasedFields,
+       maxCursor}, 0));
+}
+
+inline void RecordDatabaseResultLifetime(uint64_t databaseFamily,
+                                         uint64_t callerIdentity,
+                                         uint64_t queryFamily,
+                                         uint64_t releases,
+                                         uint64_t releasedRows,
+                                         uint64_t releasedColumns,
+                                         uint64_t rowNavigationCalls,
+                                         uint64_t cursorPosition) noexcept
+{
+  static_cast<void>(AccumulateFlightPerformanceAggregate(
+      FlightComponent::DATABASE_PERFORMANCE,
+      static_cast<uint16_t>(FlightDatabasePerformanceReason::RESULT_LIFETIME_SUMMARY),
+      databaseFamily, callerIdentity, queryFamily,
+      {releases, releasedRows, releasedColumns, rowNavigationCalls, cursorPosition, 0, 0, 0},
+      0));
+}
+
+inline void RecordSqliteStatementCounters(uint64_t databaseFamily,
+                                          uint64_t callerIdentity,
+                                          uint64_t queryFamily,
+                                          uint64_t vmSteps,
+                                          uint64_t fullScanSteps,
+                                          uint64_t sortOperations,
+                                          uint64_t automaticIndexOperations,
+                                          uint64_t reprepareCount,
+                                          uint64_t statementMemoryBytes) noexcept
+{
+  static_cast<void>(AccumulateFlightPerformanceAggregate(
+      FlightComponent::DATABASE_PERFORMANCE,
+      static_cast<uint16_t>(FlightDatabasePerformanceReason::SQLITE_COUNTER_SUMMARY),
+      databaseFamily, callerIdentity, queryFamily,
+      {1, vmSteps, fullScanSteps, sortOperations, automaticIndexOperations, reprepareCount,
+       statementMemoryBytes, 0}, statementMemoryBytes));
+}
+
+class DatabasePerformanceSpan
+{
+public:
+  DatabasePerformanceSpan(DatabasePerformanceOperation operation,
+                          std::string_view databaseFamily,
+                          uint64_t callerIdentity = 0) noexcept
+    : m_active(DatabasePerformanceEnabled()), m_operation(operation),
+      m_databaseFamily(m_active ? PerformanceTokenFingerprint(databaseFamily) : 0),
+      m_callerIdentity(callerIdentity),
+      m_start(m_active ? FlightRecorderMonotonicNowNs() : 0),
+      m_cpuStart(m_active ? CpuNs() : 0)
+  {
+  }
+
+  void SetFailed() noexcept { m_failed = true; }
+
+  ~DatabasePerformanceSpan()
+  {
+    if (!m_active)
+      return;
+    const uint64_t end = FlightRecorderMonotonicNowNs();
+    const uint64_t cpuEnd = CpuNs();
+    RecordDatabasePerformanceOperation(
+        m_operation, m_databaseFamily, m_callerIdentity, end >= m_start ? end - m_start : 0,
+        cpuEnd >= m_cpuStart ? cpuEnd - m_cpuStart : 0, m_failed);
+  }
+
+private:
+  bool m_active{};
+  DatabasePerformanceOperation m_operation;
+  uint64_t m_databaseFamily{};
+  uint64_t m_callerIdentity{};
+  uint64_t m_start{};
+  uint64_t m_cpuStart{};
+  bool m_failed{};
+};
+
+inline void RecordMemoryPerformance(FlightMemoryPerformanceReason reason,
+                                   uint64_t key0,
+                                   uint64_t key1,
+                                   uint64_t key2,
+                                   const std::array<uint64_t, 8>& values,
+                                   uint64_t maximum = 0) noexcept
+{
+  if (!MemoryPerformanceEnabled())
+    return;
+  static_cast<void>(AccumulateFlightPerformanceAggregate(
+      FlightComponent::MEMORY_PERFORMANCE, static_cast<uint16_t>(reason), key0, key1, key2,
+      values, maximum));
+}
+
+// Timed memory-profile work uses an inclusive span for the exact named operation. Nested
+// CFileItem/GUIListItem spans are deliberately separate; reports must not sum their durations.
+class MemoryPerformanceSpan
+{
+public:
+  MemoryPerformanceSpan(FlightMemoryPerformanceReason reason,
+                        uint64_t key0,
+                        uint64_t key1 = 0,
+                        uint64_t key2 = 0) noexcept
+    : m_active(MemoryPerformanceEnabled()), m_reason(reason), m_key0(key0), m_key1(key1),
+      m_key2(key2), m_start(m_active ? FlightRecorderMonotonicNowNs() : 0),
+      m_cpuStart(m_active ? CpuNs() : 0)
+  {
+  }
+
+  bool Enabled() const noexcept { return m_active; }
+
+  void SetAmount(uint64_t amount) noexcept { m_amount = amount; }
+
+  ~MemoryPerformanceSpan()
+  {
+    if (!m_active)
+      return;
+    const uint64_t end = FlightRecorderMonotonicNowNs();
+    const uint64_t cpuEnd = CpuNs();
+    const uint64_t wallNs = end >= m_start ? end - m_start : 0;
+    RecordMemoryPerformance(m_reason, m_key0, m_key1, m_key2,
+                            {1, wallNs, cpuEnd >= m_cpuStart ? cpuEnd - m_cpuStart : 0,
+                             m_amount, 0, 0, 0, 0},
+                            m_amount);
+  }
+
+private:
+  bool m_active{};
+  FlightMemoryPerformanceReason m_reason;
+  uint64_t m_key0{};
+  uint64_t m_key1{};
+  uint64_t m_key2{};
+  uint64_t m_start{};
+  uint64_t m_cpuStart{};
+  uint64_t m_amount{};
 };
 
 class DatabaseOperationSpan

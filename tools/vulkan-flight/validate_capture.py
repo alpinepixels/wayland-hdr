@@ -16,7 +16,7 @@ from qualification_contract import (AV_FAMILIES, AV_REQUIRED_WHEN_EXERCISED, VID
 PROFILES = {"FULL", "CLOCK_CADENCE", "VULKAN_PRESENTATION", "SHUTDOWN_OWNERSHIP",
             "SLOT_ADMISSION", "OWNER_PROGRESS", "RENDERER_COMPARISON", "GUI_NAVIGATION",
             "VIDEO_QUALIFICATION", "AV_STARTUP_QUALIFICATION", "GUI_CAUSALITY",
-            "APPLICATION_LATENCY"}
+            "APPLICATION_LATENCY", "DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"}
 COUNTERS = ("attempted", "recorded", "overwritten", "uncommitted", "write_failures", "dropped")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 
@@ -66,6 +66,22 @@ def validate_summary(summary):
             errors.append("embedded Kodi build identity does not match the launched executable")
         if summary.get("qualification_status") != "VALID_FOR_QUALIFICATION":
             errors.append("qualification summary does not report VALID_FOR_QUALIFICATION")
+    elif profile in ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
+        if summary.get("capture_mode") != "PERFORMANCE_CAPTURE":
+            errors.append("performance profile must declare PERFORMANCE_CAPTURE mode")
+        if summary.get("performance_status") != "COMPLETE":
+            errors.append("bounded performance aggregates are missing or incomplete")
+        if (type(summary.get("performance_aggregate_rows")) is not int or
+                summary.get("performance_aggregate_rows", 0) <= 0):
+            errors.append("performance profile has no aggregate rows")
+        if summary.get("source_verified") is not True:
+            errors.append("performance executable/source provenance is SOURCE_UNVERIFIED")
+        for field in ("binary_path", "binary_sha256", "elf_build_id", "embedded_build_identity",
+                      "source_revision", "dirty_source_fingerprint"):
+            if not isinstance(summary.get(field), str) or not summary.get(field):
+                errors.append(f"performance summary lacks {field}")
+        if summary.get("embedded_build_identity_match") is not True:
+            errors.append("embedded Kodi build identity does not match the launched executable")
     if summary.get("profile_valid") is not True:
         errors.append("profile_valid must be true")
     if summary.get("trace_complete") is not True:
@@ -174,7 +190,8 @@ def validate_archive(archive, expected_sha, expected_head, capture_mode="strict"
     if capture_mode != expected_mode:
         errors.append(f"validator mode mismatch: requested={capture_mode} archive={expected_mode}")
     qualification_capture = summary.get("profile") in (
-        "VIDEO_QUALIFICATION", "AV_STARTUP_QUALIFICATION")
+        "VIDEO_QUALIFICATION", "AV_STARTUP_QUALIFICATION",
+        "DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE")
     if qualification_capture:
         names.update({
             "sidecar": find("/kodi/vulkan-flight.jsonl.flightbin"),
@@ -204,7 +221,9 @@ def validate_archive(archive, expected_sha, expected_head, capture_mode="strict"
         errors.append("flight trace has no supported recorder header")
     if len(trace_events) != summary.get("event_count"):
         errors.append("flight trace event count does not match analyzer summary")
-    if not diagnostic_only and not any(event.get("component") in (10, 15) for event in trace_events):
+    if (not diagnostic_only and summary.get("profile") not in
+            ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE") and
+            not any(event.get("component") in (10, 15) for event in trace_events)):
         errors.append("flight trace contains no decoder or video-producer playback events")
     if not diagnostic_only and summary.get("profile") == "VIDEO_QUALIFICATION":
         for family, predicate in VIDEO_FAMILIES.items():
@@ -283,7 +302,8 @@ def validate_archive(archive, expected_sha, expected_head, capture_mode="strict"
         errors.append("archived executable SHA-256 differs from the independently supplied hash")
     if f"head={expected_head}" not in provenance and f"head={expected_head.lower()}" not in provenance.lower():
         errors.append("source-tree provenance does not identify the expected HEAD")
-    if summary.get("profile") in ("VIDEO_QUALIFICATION", "AV_STARTUP_QUALIFICATION"):
+    if summary.get("profile") in ("VIDEO_QUALIFICATION", "AV_STARTUP_QUALIFICATION",
+                                    "DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
         try:
             build_provenance = json.loads(_member_text(archive, names["build_provenance"]))
             source_verification = json.loads(_member_text(archive, names["source_verification"]))
@@ -338,7 +358,8 @@ def validate_archive(archive, expected_sha, expected_head, capture_mode="strict"
                              "OWNER_PROGRESS": 5, "RENDERER_COMPARISON": 6,
                              "GUI_NAVIGATION": 7, "VIDEO_QUALIFICATION": 8,
                              "AV_STARTUP_QUALIFICATION": 9, "GUI_CAUSALITY": 10,
-                             "APPLICATION_LATENCY": 11}
+                             "APPLICATION_LATENCY": 11, "DATABASE_PERFORMANCE": 12,
+                             "MEMORY_PERFORMANCE": 13}
             expected_sidecar_bytes = 80 + sidecar_capacity * sidecar_header[2]
             if len(sidecar) != expected_sidecar_bytes:
                 errors.append("recorder sidecar byte length does not match capacity")
@@ -366,6 +387,11 @@ def validate_archive(archive, expected_sha, expected_head, capture_mode="strict"
                     errors.append("capture status incorrectly promotes a diagnostic capture")
                 if "diagnostic_status=VALID_DIAGNOSTIC_CAPTURE" not in capture_status:
                     errors.append("capture status does not mark diagnostic integrity valid")
+            elif summary.get("profile") in ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
+                if "capture_mode=PERFORMANCE_CAPTURE" not in capture_status:
+                    errors.append("capture status does not identify a performance capture")
+                if "performance_status=COMPLETE" not in capture_status:
+                    errors.append("capture status does not report complete bounded aggregates")
             elif "qualification_status=VALID_FOR_QUALIFICATION" not in capture_status:
                 errors.append("capture status does not mark the archive valid for qualification")
             if "capture_qualification=FAILED" in integrity:

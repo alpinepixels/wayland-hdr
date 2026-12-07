@@ -77,11 +77,26 @@ struct Recorder
   size_t durableMappingBytes{};
 #endif
 };
+struct PerformanceAggregateSlot
+{
+  // 0=empty, 1=being initialized, 2=published. Duplicate keys can occur only if two threads
+  // encounter the same slot while it is being initialized; the offline analyser merges them.
+  std::atomic<uint8_t> state{0};
+  uint16_t component{};
+  uint16_t reason{};
+  uint64_t keys[3]{};
+  std::array<std::atomic<uint64_t>, 8> values{};
+  std::atomic<uint64_t> maximum{0};
+};
 Recorder& State()
 {
   static Recorder recorder;
   return recorder;
 }
+std::array<PerformanceAggregateSlot, FLIGHT_PERFORMANCE_AGGREGATE_CAPACITY>
+    g_performanceAggregates{};
+std::atomic<uint64_t> g_performanceAggregateOverflows{0};
+std::atomic<uint64_t> g_performanceAggregateSaturations{0};
 thread_local FlightVideoTraceScope* g_activeVideoTraceScope{};
 thread_local uint64_t g_applicationIterationIdentity{};
 thread_local uint64_t g_inputEventIdentity{};
@@ -125,6 +140,86 @@ uint64_t MonotonicNs() noexcept
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count());
 #endif
+}
+
+bool SaturatingAdd(std::atomic<uint64_t>& target, uint64_t value) noexcept
+{
+  uint64_t previous = target.load(std::memory_order_relaxed);
+  while (true)
+  {
+    const bool fits = value <= UINT64_MAX - previous;
+    const uint64_t next = fits ? previous + value : UINT64_MAX;
+    if (target.compare_exchange_weak(previous, next, std::memory_order_relaxed,
+                                     std::memory_order_relaxed))
+      return fits;
+  }
+}
+
+void RaiseMaximum(std::atomic<uint64_t>& target, uint64_t value) noexcept
+{
+  uint64_t previous = target.load(std::memory_order_relaxed);
+  while (previous < value &&
+         !target.compare_exchange_weak(previous, value, std::memory_order_relaxed,
+                                       std::memory_order_relaxed))
+  {
+  }
+}
+
+uint64_t AggregateHash(FlightComponent component,
+                       uint16_t reason,
+                       uint64_t key0,
+                       uint64_t key1,
+                       uint64_t key2) noexcept
+{
+  uint64_t hash = 14695981039346656037ULL;
+  const std::array<uint64_t, 5> values{static_cast<uint16_t>(component), reason,
+                                      key0, key1, key2};
+  for (uint64_t value : values)
+  {
+    for (unsigned int i = 0; i < 8; ++i)
+    {
+      hash ^= static_cast<uint8_t>(value >> (i * 8));
+      hash *= 1099511628211ULL;
+    }
+  }
+  return hash % FLIGHT_PERFORMANCE_AGGREGATE_CAPACITY;
+}
+
+void FlushPerformanceAggregates() noexcept
+{
+  auto& recorder = State();
+  if (!recorder.enabled ||
+      (recorder.profile != FlightRecorderProfile::DATABASE_PERFORMANCE &&
+       recorder.profile != FlightRecorderProfile::MEMORY_PERFORMANCE))
+    return;
+
+  uint64_t occupied{};
+  for (const auto& slot : g_performanceAggregates)
+  {
+    if (slot.state.load(std::memory_order_acquire) != 2)
+      continue;
+    ++occupied;
+    std::array<uint64_t, 12> facts{};
+    facts[0] = slot.keys[0];
+    facts[1] = slot.keys[1];
+    facts[2] = slot.keys[2];
+    for (std::size_t i = 0; i < slot.values.size(); ++i)
+      facts[i + 3] = slot.values[i].load(std::memory_order_acquire);
+    facts[11] = slot.maximum.load(std::memory_order_acquire);
+    RecordFlightEvent(static_cast<FlightComponent>(slot.component), FlightEvent::STATE, 0,
+                      slot.reason, facts);
+  }
+
+  const auto profile = recorder.profile;
+  const auto component = profile == FlightRecorderProfile::DATABASE_PERFORMANCE
+                             ? FlightComponent::DATABASE_PERFORMANCE
+                             : FlightComponent::MEMORY_PERFORMANCE;
+  const uint64_t overflows = g_performanceAggregateOverflows.load(std::memory_order_acquire);
+  const uint64_t saturations = g_performanceAggregateSaturations.load(std::memory_order_acquire);
+  RecordFlightEvent(component, FlightEvent::STATE, (overflows || saturations) ? 1 : 0,
+                    FLIGHT_PERFORMANCE_AGGREGATION_STATUS_REASON,
+                    {occupied, overflows, saturations,
+                     FLIGHT_PERFORMANCE_AGGREGATE_CAPACITY});
 }
 
 bool IsRepeatedQualificationObservation(FlightRecorderProfile profile,
@@ -230,6 +325,9 @@ void WriteAtExit() noexcept
   auto& state = State();
   if (!state.enabled || state.path.empty())
     return;
+  // Summary rows are emitted after producer work has stopped, using the same bounded recorder
+  // ring and fixed schema. Incomplete aggregation is reported by a final health row.
+  FlushPerformanceAggregates();
   FILE* file = std::fopen(state.path.c_str(), "wb");
   if (!file)
     return;
@@ -450,6 +548,10 @@ FlightRecorderProfile ParseFlightRecorderProfile(std::string_view value, bool& v
     return FlightRecorderProfile::GUI_CAUSALITY;
   if (equals("APPLICATION_LATENCY"))
     return FlightRecorderProfile::APPLICATION_LATENCY;
+  if (equals("DATABASE_PERFORMANCE"))
+    return FlightRecorderProfile::DATABASE_PERFORMANCE;
+  if (equals("MEMORY_PERFORMANCE"))
+    return FlightRecorderProfile::MEMORY_PERFORMANCE;
   valid = false;
   return FlightRecorderProfile::FULL;
 }
@@ -482,6 +584,10 @@ const char* FlightRecorderProfileName(FlightRecorderProfile profile) noexcept
       return "GUI_CAUSALITY";
     case FlightRecorderProfile::APPLICATION_LATENCY:
       return "APPLICATION_LATENCY";
+    case FlightRecorderProfile::DATABASE_PERFORMANCE:
+      return "DATABASE_PERFORMANCE";
+    case FlightRecorderProfile::MEMORY_PERFORMANCE:
+      return "MEMORY_PERFORMANCE";
   }
   return "FULL";
 }
@@ -988,6 +1094,23 @@ bool FlightRecorderProfileAllows(FlightRecorderProfile profile,
       return false; // Handled by the dedicated GUI/application causality allowlist above.
     case FlightRecorderProfile::APPLICATION_LATENCY:
       return false; // Handled by the selective application-latency allowlist above.
+    case FlightRecorderProfile::DATABASE_PERFORMANCE:
+      return component == FlightComponent::DATABASE_PERFORMANCE && event == FlightEvent::STATE &&
+             (reason == static_cast<uint16_t>(FlightDatabasePerformanceReason::OPERATION_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightDatabasePerformanceReason::QUERY_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightDatabasePerformanceReason::SQLITE_COUNTER_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightDatabasePerformanceReason::RESULT_LIFETIME_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightDatabasePerformanceReason::QUERY_DETAIL_SUMMARY) ||
+              reason == FLIGHT_PERFORMANCE_AGGREGATION_STATUS_REASON);
+    case FlightRecorderProfile::MEMORY_PERFORMANCE:
+      return component == FlightComponent::MEMORY_PERFORMANCE && event == FlightEvent::STATE &&
+             (reason == static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIFETIME_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_COPY_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightMemoryPerformanceReason::MEDIA_TAG_COPY_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightMemoryPerformanceReason::FILE_ITEM_LIST_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightMemoryPerformanceReason::GUI_LIST_ITEM_COPY_SUMMARY) ||
+              reason == static_cast<uint16_t>(FlightMemoryPerformanceReason::TEXTURE_LIFECYCLE) ||
+              reason == FLIGHT_PERFORMANCE_AGGREGATION_STATUS_REASON);
   }
   return false;
 }
@@ -1543,6 +1666,67 @@ bool FlightRecorderProfileIsEnabled(FlightRecorderProfile profile) noexcept
   InitializeFlightRecorder();
   const auto& state = State();
   return state.enabled && state.profile == profile;
+}
+
+bool FlightRecorderSaturatingAdd(std::atomic<uint64_t>& target, uint64_t value) noexcept
+{
+  return SaturatingAdd(target, value);
+}
+
+bool AccumulateFlightPerformanceAggregate(FlightComponent component,
+                                         uint16_t reason,
+                                         uint64_t key0,
+                                         uint64_t key1,
+                                         uint64_t key2,
+                                         const std::array<uint64_t, 8>& values,
+                                         uint64_t maximum) noexcept
+{
+  InitializeFlightRecorder();
+  auto& recorder = State();
+  if (!recorder.enabled ||
+      (recorder.profile != FlightRecorderProfile::DATABASE_PERFORMANCE &&
+       recorder.profile != FlightRecorderProfile::MEMORY_PERFORMANCE) ||
+      !FlightRecorderProfileAllows(recorder.profile, component, FlightEvent::STATE, reason))
+    return false;
+
+  const auto start = AggregateHash(component, reason, key0, key1, key2);
+  for (std::size_t probe = 0; probe < g_performanceAggregates.size(); ++probe)
+  {
+    auto& slot = g_performanceAggregates[(start + probe) % g_performanceAggregates.size()];
+    uint8_t slotState = slot.state.load(std::memory_order_acquire);
+    if (slotState == 0)
+    {
+      uint8_t expected = 0;
+      if (slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                             std::memory_order_acquire))
+      {
+        slot.component = static_cast<uint16_t>(component);
+        slot.reason = reason;
+        slot.keys[0] = key0;
+        slot.keys[1] = key1;
+        slot.keys[2] = key2;
+        slot.state.store(2, std::memory_order_release);
+        slotState = 2;
+      }
+      else
+        slotState = expected;
+    }
+    if (slotState != 2)
+      continue;
+    if (slot.component != static_cast<uint16_t>(component) || slot.reason != reason ||
+        slot.keys[0] != key0 || slot.keys[1] != key1 || slot.keys[2] != key2)
+      continue;
+
+    bool saturated = false;
+    for (std::size_t i = 0; i < values.size(); ++i)
+      saturated |= !SaturatingAdd(slot.values[i], values[i]);
+    RaiseMaximum(slot.maximum, maximum);
+    if (saturated)
+      static_cast<void>(SaturatingAdd(g_performanceAggregateSaturations, 1));
+    return true;
+  }
+  static_cast<void>(SaturatingAdd(g_performanceAggregateOverflows, 1));
+  return false;
 }
 
 bool FlightGuiNavigationSnapshotTraceEnabled() noexcept

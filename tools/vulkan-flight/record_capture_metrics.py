@@ -56,12 +56,12 @@ def read_pressure(path: Path) -> dict[str, dict[str, float | int]]:
 
 
 def read_memory_status(path: Path) -> dict[str, int]:
-    """Return current and high-water resident memory in KiB when available."""
+    """Return resident/high-water and anonymous/file/shared RSS buckets in KiB."""
     result: dict[str, int] = {}
     try:
         for line in path.read_text().splitlines():
             key, _, value = line.partition(":")
-            if key in ("VmRSS", "VmHWM"):
+            if key in ("VmRSS", "VmHWM", "VmData", "RssAnon", "RssFile", "RssShmem"):
                 parts = value.split()
                 if parts:
                     result[key] = int(parts[0])

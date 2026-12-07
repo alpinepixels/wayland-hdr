@@ -45,6 +45,8 @@ enum class FlightComponent : uint16_t
   RESOURCE_ADMISSION = 26,
   PYTHON_LIFECYCLE = 27,
   VULKAN_RESOURCE = 28,
+  DATABASE_PERFORMANCE = 29,
+  MEMORY_PERFORMANCE = 30,
 };
 
 // Exact Vulkan image and command-resource observations. These records describe resources and
@@ -686,6 +688,58 @@ enum class FlightRecorderProfile : uint32_t
   AV_STARTUP_QUALIFICATION = 9,
   GUI_CAUSALITY = 10,
   APPLICATION_LATENCY = 11,
+  DATABASE_PERFORMANCE = 12,
+  MEMORY_PERFORMANCE = 13,
+};
+
+// Performance aggregates are emitted once at normal recorder shutdown. The key is three
+// opaque numeric identities; values are saturating sums. No raw SQL, path, label, or user data
+// is stored. The fixed aggregate table bounds memory independently of workload size.
+inline constexpr std::size_t FLIGHT_PERFORMANCE_AGGREGATE_CAPACITY = 1024;
+inline constexpr uint16_t FLIGHT_PERFORMANCE_AGGREGATION_STATUS_REASON = 65535;
+
+enum class FlightDatabasePerformanceReason : uint16_t
+{
+  // All reasons use facts[0..2] as opaque grouping keys, facts[3..10] as saturating sums,
+  // and facts[11] as a maximum. No SQL text, database path, or result value is recorded.
+  // OPERATION_SUMMARY keys: database-family hash, operation ID, caller ID; values:
+  // count, wall ns, thread CPU ns, failures, then four reserved zeros; max wall ns.
+  // QUERY_SUMMARY keys: database-family hash, caller ID, query-family hash; values:
+  // count, wall ns, thread CPU ns, prepare ns, SQLite execute ns, Kodi materialize ns,
+  // finalize ns, failures; max total wall ns.
+  // SQLITE_COUNTER_SUMMARY uses the same keys; values: count, VM steps, full-scan steps,
+  // sort operations, automatic-index operations, reprepares, statement-memory bytes sum,
+  // reserved zero; max single statement-memory sample.
+  // RESULT_LIFETIME_SUMMARY uses the same keys; values: releases, rows, columns,
+  // navigation calls, cursor position, then three reserved zeros.
+  // QUERY_DETAIL_SUMMARY uses the same keys; values: count, result rows, columns,
+  // navigation calls, release count, released rows, released fields, maximum cursor.
+  OPERATION_SUMMARY = 1,
+  QUERY_SUMMARY = 2,
+  SQLITE_COUNTER_SUMMARY = 3,
+  RESULT_LIFETIME_SUMMARY = 4,
+  QUERY_DETAIL_SUMMARY = 5,
+};
+
+enum class FlightMemoryPerformanceReason : uint16_t
+{
+  // All reasons use facts[0..2] as grouping keys, facts[3..10] as saturating sums, and
+  // facts[11] as a maximum. FILE_ITEM_LIFETIME keys are reserved zeros; values are constructed,
+  // destroyed, then six reserved zeros. FILE_ITEM_COPY uses key0=construction(0)/assignment(1),
+  // with amount 1; values are count, wall ns, thread CPU ns, amount, then four zeros.
+  // MEDIA_TAG_COPY keys are tag-family ID and allocated/detached outcome; values are count,
+  // allocation outcomes, then six zeros. FILE_ITEM_LIST keys are copy(1)/rvalue-add(2) and
+  // copy-enabled; values are count, wall ns, CPU ns, number of list items, then four zeros.
+  // GUI_LIST_ITEM_COPY uses amount 1 with the same timing values. TEXTURE_LIFECYCLE keys are
+  // operation, outcome, reserved zero; values are count, wall ns, CPU ns, active map count,
+  // unused map count, active estimated bytes, unused estimated bytes, operation amount.
+  // Texture byte values are manager estimates, not measured heap size or GPU VRAM.
+  FILE_ITEM_LIFETIME_SUMMARY = 1,
+  FILE_ITEM_COPY_SUMMARY = 2,
+  MEDIA_TAG_COPY_SUMMARY = 3,
+  FILE_ITEM_LIST_SUMMARY = 4,
+  GUI_LIST_ITEM_COPY_SUMMARY = 5,
+  TEXTURE_LIFECYCLE = 6,
 };
 
 [[nodiscard]] constexpr bool FlightRecorderProfileIncludesGuiNavigation(
@@ -791,6 +845,18 @@ enum class FlightWaylandCandidateProgressResult : uint16_t
                                                FlightComponent component,
                                                FlightEvent event,
                                                uint16_t reason) noexcept;
+// Accumulate bounded, allocation-free performance facts. Callsites must gate expensive fact
+// collection (clocks, hashing, snapshots) with FlightRecorderProfileIsEnabled first.
+[[nodiscard]] bool AccumulateFlightPerformanceAggregate(
+    FlightComponent component,
+    uint16_t reason,
+    uint64_t key0,
+    uint64_t key1,
+    uint64_t key2,
+    const std::array<uint64_t, 8>& values,
+    uint64_t maximum = 0) noexcept;
+[[nodiscard]] bool FlightRecorderSaturatingAdd(std::atomic<uint64_t>& target,
+                                               uint64_t value) noexcept;
 
 // WAYLAND_PRESENT reason 117's result is this source-derived first presenter gate. Values 1-8
 // are pre-WSI deferrals/failures; 9 is SUBMITTED; 10 means this was not a deferred/first-present

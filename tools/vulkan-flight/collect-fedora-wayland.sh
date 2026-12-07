@@ -77,7 +77,7 @@ PERF_KERNEL=${KODI_FLIGHT_PERF_KERNEL:-0}
 PERF_SECONDS=${KODI_FLIGHT_PERF_SECONDS:-30}
 if [[ $CAPTURE_ONLY == 1 ]]; then RUN_ANALYSIS=0; fi
 case "$FLIGHT_PROFILE" in
-  FULL|CLOCK_CADENCE|VULKAN_PRESENTATION|SHUTDOWN_OWNERSHIP|SLOT_ADMISSION|OWNER_PROGRESS|RENDERER_COMPARISON|GUI_NAVIGATION|VIDEO_QUALIFICATION|AV_STARTUP_QUALIFICATION|GUI_CAUSALITY|APPLICATION_LATENCY) ;;
+  FULL|CLOCK_CADENCE|VULKAN_PRESENTATION|SHUTDOWN_OWNERSHIP|SLOT_ADMISSION|OWNER_PROGRESS|RENDERER_COMPARISON|GUI_NAVIGATION|VIDEO_QUALIFICATION|AV_STARTUP_QUALIFICATION|GUI_CAUSALITY|APPLICATION_LATENCY|DATABASE_PERFORMANCE|MEMORY_PERFORMANCE) ;;
   *)
     printf 'Unsupported KODI_VULKAN_FLIGHT_PROFILE: %s\n' "$FLIGHT_PROFILE" >&2
     exit 2
@@ -178,7 +178,7 @@ if [[ -n ${KODI_FLIGHT_GUI_NAVIGATION_PERFORMED:-} &&
   printf 'KODI_FLIGHT_GUI_NAVIGATION_PERFORMED must be 0 or 1 when supplied.\n' >&2
   exit 2
 fi
-if [[ "$FLIGHT_PROFILE" == GUI_NAVIGATION || "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]]; then
+if [[ "$FLIGHT_PROFILE" == GUI_NAVIGATION || "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION || "$FLIGHT_PROFILE" == DATABASE_PERFORMANCE || "$FLIGHT_PROFILE" == MEMORY_PERFORMANCE ]]; then
   if ! command -v strings >/dev/null 2>&1 || ! strings -a "$BIN" | grep -F "$FLIGHT_PROFILE" >/dev/null; then
     printf 'Preflight failed: this Kodi binary does not contain the %s recorder profile. Rebuild from the current source before capture.\n' "$FLIGHT_PROFILE" >&2
     exit 2
@@ -333,6 +333,10 @@ if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
       printf 'event_family=%s enabled=yes\n' "$family"
     done < <(python3 "$SCRIPT_DIR/qualification_contract.py" AV_STARTUP_QUALIFICATION)
     printf 'event_budget_estimate=bounded_video_lineage_plus_packet_scoped_audio_and_state_transitions\n'
+  elif [[ "$FLIGHT_PROFILE" == DATABASE_PERFORMANCE || "$FLIGHT_PROFILE" == MEMORY_PERFORMANCE ]]; then
+    printf 'event_family=BOUNDED_PERFORMANCE_AGGREGATES enabled=yes capacity=1024\n'
+    printf 'event_family=AGGREGATION_HEALTH enabled=yes overflow_and_saturation_must_be_zero\n'
+    printf 'performance_scope=SQLite/Kodi database boundaries and object/texture lifecycle; no raw SQL or paths\n'
   fi
   printf 'command='
   printf '%q ' "$BIN" "${KODI_ARGS[@]}"
@@ -842,6 +846,10 @@ fi
     printf 'required_event_families=%s\n' \
       "$(python3 "$SCRIPT_DIR/qualification_contract.py" AV_STARTUP_QUALIFICATION --manifest)"
   fi
+  if [[ "$FLIGHT_PROFILE" == DATABASE_PERFORMANCE || "$FLIGHT_PROFILE" == MEMORY_PERFORMANCE ]]; then
+    printf 'required_event_families=profile-specific aggregate rows, one aggregation-health row, zero overflow/saturation\n'
+    printf 'aggregate_capacity=1024\nraw_sql_paths_and_labels=not_recorded\n'
+  fi
   printf 'profile_data_root=%s\n' "${KODI_DATA:-$HOME/.kodi}"
   printf 'recording_window=KODI_PROCESS_LIFETIME\n'
   printf 'recording_activation=recorder_init_before_first_event;profile_filter_before_reservation\n'
@@ -1036,6 +1044,8 @@ families = {
 }
 video_families = VIDEO_FAMILIES
 av_families = AV_REQUIRED_FAMILIES
+performance_aggregates = 0
+performance_health = []
 try:
     barrier_seen = False
     barrier_admission = False
@@ -1046,6 +1056,8 @@ try:
         counts = {name: 0 for name in families}
         video_counts = {name: 0 for name in video_families}
         av_counts = {name: 0 for name in av_families}
+        performance_aggregates = 0
+        performance_health = []
         for line in stream:
             if not line.strip():
                 continue
@@ -1065,6 +1077,13 @@ try:
                 video_counts[name] += bool(predicate(event))
             for name, predicate in av_families.items():
                 av_counts[name] += bool(predicate(event))
+            if requested_profile in ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
+                perf_component = 29 if requested_profile == "DATABASE_PERFORMANCE" else 30
+                if event.get("component") == perf_component and event.get("event") == 12:
+                    if event.get("reason") == 65535:
+                        performance_health.append(event)
+                    elif event.get("reason") in (range(1, 6) if perf_component == 29 else range(1, 7)):
+                        performance_aggregates += 1
 except (OSError, StopIteration, json.JSONDecodeError):
     print("capture_qualification=FAILED reason=TRACE_MISSING_OR_MALFORMED")
     raise SystemExit(1)
@@ -1086,7 +1105,8 @@ else:
         reasons.append("ATTEMPTED_SELECTED_FILTERED_MISMATCH")
     if header["selected"] != header["recorded"] + header["overwritten"] + header["dropped"]:
         reasons.append("SELECTED_RECORDED_OVERWRITTEN_DROPPED_MISMATCH")
-if video_events == 0 and not non_qualification:
+if video_events == 0 and not non_qualification and requested_profile not in (
+        "DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
     reasons.append("NO_VIDEO_PATH_EVENTS")
 try:
     with open(sidecar_path, "rb") as sidecar:
@@ -1099,7 +1119,8 @@ try:
                    "SHUTDOWN_OWNERSHIP":3,"SLOT_ADMISSION":4,"OWNER_PROGRESS":5,
                    "RENDERER_COMPARISON":6,"GUI_NAVIGATION":7,"VIDEO_QUALIFICATION":8,
                    "AV_STARTUP_QUALIFICATION":9,"GUI_CAUSALITY":10,
-                   "APPLICATION_LATENCY":11}
+                   "APPLICATION_LATENCY":11,"DATABASE_PERFORMANCE":12,
+                   "MEMORY_PERFORMANCE":13}
     if magic != b"KODIFLT1" or version != 4 or record_bytes != 136 or \
        sidecar_bytes != 80 + capacity * record_bytes or capacity != header.get("capacity"):
         reasons.append("SIDECAR_LAYOUT_OR_CAPACITY")
@@ -1172,6 +1193,17 @@ if requested_profile == "AV_STARTUP_QUALIFICATION":
         print("av_startup_family=AUDIO_SYNC_BARRIER status=NOT_EXERCISED count=0")
     for name, count in av_counts.items():
         print(f"av_startup_family={name} count={count}")
+if requested_profile in ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
+    health = performance_health[0] if len(performance_health) == 1 else {}
+    facts = health.get("facts", [])
+    performance_complete = (
+        health.get("result") == 0 and len(facts) == 12 and facts[0] == performance_aggregates and
+        facts[1] == 0 and facts[2] == 0 and facts[3] == 1024 and performance_aggregates > 0)
+    if not performance_complete:
+        reasons.append("PERFORMANCE_AGGREGATION_INCOMPLETE")
+    print(f"performance_aggregate_rows={performance_aggregates} "
+          f"health_records={len(performance_health)} "
+          f"status={'COMPLETE' if performance_complete else 'INCOMPLETE'}")
 print(f"schema={header.get('schema')} capacity={header.get('capacity')} attempted={header.get('attempted')} selected={header.get('selected')} recorded={header.get('recorded')} rows={rows} filtered={header.get('filtered')} overwritten={header.get('overwritten')} write_failures={header.get('write_failures')} dropped={header.get('dropped')} highest_occupancy={header.get('highest_occupancy')} video_path_events={video_events}")
 if reasons:
     print("capture_qualification=FAILED reasons=" + ",".join(reasons))
@@ -1181,6 +1213,8 @@ if non_qualification:
     print("diagnostic_capture_integrity=VALID; renderer-family completeness and source qualification are not claimed")
 elif requested_profile == "AV_STARTUP_QUALIFICATION":
     print("capture_qualification=RECORDER_INTEGRITY_AND_AV_STARTUP_TRACE_VALID")
+elif requested_profile in ("DATABASE_PERFORMANCE", "MEMORY_PERFORMANCE"):
+    print("capture_qualification=PERFORMANCE_TRACE_INTEGRITY_VALID; playback qualification is not claimed")
 else:
     print("capture_qualification=RECORDER_INTEGRITY_AND_VIDEO_TRACE_VALID")
 PY
@@ -1227,7 +1261,7 @@ FINAL_ARCHIVE="$ARCHIVE.partial"
 tar --zstd -cf "$FINAL_ARCHIVE" -C "$(dirname "$OUT")" "$(basename "$OUT")"
 mv -f "$FINAL_ARCHIVE" "$ARCHIVE"
 ARCHIVE_VALIDATION_STATUS=0
-if [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION ]]; then
+if [[ "$FLIGHT_PROFILE" == VIDEO_QUALIFICATION || "$FLIGHT_PROFILE" == AV_STARTUP_QUALIFICATION || "$FLIGHT_PROFILE" == DATABASE_PERFORMANCE || "$FLIGHT_PROFILE" == MEMORY_PERFORMANCE ]]; then
   set +e
   python3 "$SCRIPT_DIR/validate_capture.py" "$ARCHIVE" \
     --expected-sha "$BIN_SHA256" --expected-head "$(cat "$OUT/source-head.txt")" \

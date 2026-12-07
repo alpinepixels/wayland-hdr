@@ -6,10 +6,13 @@ import json
 import math
 import statistics
 import struct
+import time
 from collections import defaultdict, deque
 from pathlib import Path
 
 import native_causality
+
+_ACTIVE_ANALYSIS_STAGE_TIMINGS = None
 
 COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
               4: "vulkan_command", 5: "vulkan_output", 6: "wayland_present",
@@ -21,6 +24,22 @@ COMPONENTS = {1: "render_manager", 2: "video_renderer", 3: "libplacebo",
               21: "gui_application", 22: "gui_output_lifecycle",
               23: "pq_gui_coordinator", 24: "sdr_output_lifecycle",
               25: "gui_only_pq_handoff", 26: "resource_admission", 27: "python_lifecycle"}
+COMPONENTS.update({29: "database_performance", 30: "memory_performance"})
+DATABASE_REASONS = {
+    1: "operation_summary", 2: "query_summary", 3: "sqlite_counter_summary",
+    4: "result_lifetime_summary", 5: "query_detail_summary",
+}
+MEMORY_REASONS = {
+    1: "file_item_lifetime", 2: "file_item_copy", 3: "media_tag_copy",
+    4: "file_item_list", 5: "gui_list_item_copy", 6: "texture_lifecycle",
+}
+DATABASE_OPERATIONS = {
+    1: "logical_open", 2: "logical_close", 3: "physical_connect",
+    4: "connection_initialize", 5: "physical_disconnect", 6: "statement_prepare",
+    7: "statement_execute", 8: "statement_finalize", 9: "transaction_begin",
+    10: "transaction_commit", 11: "transaction_rollback", 12: "sqlite_busy_callback",
+    13: "database_failure",
+}
 VIDEO_SOURCE_CLASSES = {0: "UNKNOWN", 1: "CONTRADICTORY", 2: "SDR", 3: "HDR10",
                         4: "HLG", 5: "HDR10_PLUS", 6: "DOLBY_VISION_PROFILE_5",
                         7: "DOLBY_VISION_PROFILE_7", 8: "DOLBY_VISION_PROFILE_8_1",
@@ -499,7 +518,8 @@ def read_trace(path):
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
                        9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY",
-                       11: "APPLICATION_LATENCY"}.get(profile_code, "UNKNOWN")
+                       11: "APPLICATION_LATENCY", 12: "DATABASE_PERFORMANCE",
+                       13: "MEMORY_PERFORMANCE"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         elif version == 4:
             (magic, version, record_bytes, capacity, session, selected, overwritten,
@@ -511,7 +531,8 @@ def read_trace(path):
                        5: "OWNER_PROGRESS", 6: "RENDERER_COMPARISON",
                        7: "GUI_NAVIGATION", 8: "VIDEO_QUALIFICATION",
                        9: "AV_STARTUP_QUALIFICATION", 10: "GUI_CAUSALITY",
-                       11: "APPLICATION_LATENCY"}.get(profile_code, "UNKNOWN")
+                       11: "APPLICATION_LATENCY", 12: "DATABASE_PERFORMANCE",
+                       13: "MEMORY_PERFORMANCE"}.get(profile_code, "UNKNOWN")
             profile_valid = profile_valid_code == 1
         events = []
         for slot in range(capacity):
@@ -556,10 +577,57 @@ def read_trace(path):
 
 
 def write_csv(path, rows, fields):
-    with path.open("w", newline="", encoding="utf-8") as output:
-        writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
+    start_ns = time.perf_counter_ns()
+    try:
+        with path.open("w", newline="", encoding="utf-8") as output:
+            writer = csv.DictWriter(output, fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+    finally:
+        if _ACTIVE_ANALYSIS_STAGE_TIMINGS is not None and path.name != "analysis_stage_timings.csv":
+            try:
+                row_count = len(rows)
+            except TypeError:
+                row_count = -1
+            _ACTIVE_ANALYSIS_STAGE_TIMINGS.append({
+                "stage": f"csv_write:{path.name}",
+                "elapsed_ns": time.perf_counter_ns() - start_ns,
+                "rows": row_count,
+                "timing_scope": "CSV_WRITE",
+            })
+
+
+def _measure_analysis_stage(name, function, *args, **kwargs):
+    start_ns = time.perf_counter_ns()
+    try:
+        return function(*args, **kwargs)
+    finally:
+        if _ACTIVE_ANALYSIS_STAGE_TIMINGS is not None:
+            _ACTIVE_ANALYSIS_STAGE_TIMINGS.append({
+                "stage": name, "elapsed_ns": time.perf_counter_ns() - start_ns, "rows": -1,
+                "timing_scope": "INCLUSIVE_FUNCTION",
+            })
+
+
+def _install_analysis_builder_timers():
+    """Time named report builders only during analyze(), with no clock reads otherwise."""
+    for name, function in tuple(globals().items()):
+        if (not callable(function) or not name.startswith(("build_", "write_", "summarize_")) or
+                name in ("write_csv",) or getattr(function, "_analysis_timed", False) or
+                getattr(function, "__module__", None) != __name__):
+            continue
+
+        def make_wrapper(stage_name, original):
+            def wrapped(*args, **kwargs):
+                if _ACTIVE_ANALYSIS_STAGE_TIMINGS is None:
+                    return original(*args, **kwargs)
+                return _measure_analysis_stage(stage_name, original, *args, **kwargs)
+            wrapped.__name__ = original.__name__
+            wrapped.__doc__ = original.__doc__
+            wrapped._analysis_timed = True
+            return wrapped
+
+        globals()[name] = make_wrapper(name, function)
 
 
 def build_renderer_comparison_timeline(events):
@@ -8841,10 +8909,178 @@ def build_resource_admission_reports(events, outdir):
     return attempt_rows, slot_rows, summary, owner_states
 
 
+def build_database_memory_performance_reports(header, events, outdir):
+    """Decode bounded database or memory aggregate rows without inferring lost facts."""
+    profile = header.get("profile", "FULL")
+    component = 29 if profile == "DATABASE_PERFORMANCE" else (
+        30 if profile == "MEMORY_PERFORMANCE" else None)
+    summary = {
+        "profile": profile, "applicable": component is not None,
+        "status": "NOT_APPLICABLE" if component is None else "INCOMPLETE",
+        "aggregate_capacity": 1024, "aggregate_slots_reported": 0,
+        "aggregate_keys": 0, "duplicate_key_slots_merged": 0,
+        "overflow_count": 0, "saturation_count": 0,
+        "database_row_count": 0, "memory_row_count": 0,
+        "limitations": [
+            "SQLite sqlite3_exec timing includes its callback result materialisation; it is not split into SQLite execution and Kodi row conversion.",
+            "Texture bytes are the texture manager's width×height×4 plus object-size estimate, not measured heap or GPU allocation bytes.",
+            "Database and query identities are one-way 64-bit digests; caller IDs identify instrumentation API paths, not application call sites.",
+            "Per-query stage durations are inclusive within their named phase; do not sum nested FileItem and GUIListItem copy durations.",
+        ],
+    }
+    if component is None:
+        (outdir / "database_memory_summary.json").write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        return summary
+
+    aggregate_reason_names = DATABASE_REASONS if component == 29 else MEMORY_REASONS
+    raw_rows = []
+    health = []
+    for event in events:
+        if event.get("component") != component or event.get("event") != 12:
+            continue
+        reason = event.get("reason")
+        facts = event.get("facts", [])
+        if reason == 65535:
+            if len(facts) >= 4:
+                health.append({"result": event.get("result", 1), "occupied": facts[0],
+                               "overflow": facts[1], "saturations": facts[2],
+                               "capacity": facts[3]})
+            continue
+        if reason not in aggregate_reason_names or len(facts) != 12:
+            continue
+        raw_rows.append(event)
+
+    summary["aggregate_slots_reported"] = len(raw_rows)
+    summary["aggregation_health_records"] = len(health)
+    if health:
+        summary["overflow_count"] = sum(row["overflow"] for row in health)
+        summary["saturation_count"] = sum(row["saturations"] for row in health)
+        summary["health"] = health
+
+    merged = {}
+    for event in raw_rows:
+        facts = event["facts"]
+        key = (event["reason"], facts[0], facts[1], facts[2])
+        if key not in merged:
+            merged[key] = {"values": [0] * 8, "maximum": 0}
+        target = merged[key]
+        for index in range(8):
+            target["values"][index] = min((1 << 64) - 1,
+                                           target["values"][index] + facts[index + 3])
+        target["maximum"] = max(target["maximum"], facts[11])
+    summary["aggregate_keys"] = len(merged)
+    summary["duplicate_key_slots_merged"] = len(raw_rows) - len(merged)
+    healthy = (len(health) == 1 and health[0]["result"] == 0 and
+               health[0]["overflow"] == 0 and health[0]["saturations"] == 0 and
+               health[0]["capacity"] == 1024 and health[0]["occupied"] == len(raw_rows))
+    summary["status"] = "COMPLETE" if healthy and merged else "INCOMPLETE"
+
+    if component == 29:
+        rows = []
+        for (reason, database_hash, key1, key2), item in merged.items():
+            values = item["values"]
+            row = {
+                "reason": DATABASE_REASONS[reason],
+                "database_family_hash": database_hash,
+                "key1": key1, "key2": key2,
+                "operation": "", "caller_id": "", "query_family_hash": "",
+                "count": 0, "wall_ns": 0, "thread_cpu_ns": 0,
+                "prepare_ns": 0, "sqlite_execution_ns": 0,
+                "kodi_materialization_ns": 0, "finalize_ns": 0,
+                "failed_count": 0, "max_ns": item["maximum"],
+                "vm_steps": 0, "full_scan_steps": 0, "sort_operations": 0,
+                "automatic_index_operations": 0, "reprepare_count": 0,
+                "statement_memory_bytes_sum": 0, "statement_memory_bytes_max": 0,
+                "rows": 0, "columns": 0, "row_navigation_calls": 0,
+                "released_rows": 0, "released_fields": 0, "max_cursor": 0,
+            }
+            if reason == 1:
+                row.update(operation=DATABASE_OPERATIONS.get(key1, f"UNKNOWN_{key1}"),
+                           caller_id=key2, count=values[0], wall_ns=values[1],
+                           thread_cpu_ns=values[2], failed_count=values[3])
+            elif reason == 2:
+                row.update(caller_id=key1, query_family_hash=key2, count=values[0],
+                           wall_ns=values[1], thread_cpu_ns=values[2],
+                           prepare_ns=values[3], sqlite_execution_ns=values[4],
+                           kodi_materialization_ns=values[5], finalize_ns=values[6],
+                           failed_count=values[7])
+                if key1 == 2:
+                    row["kodi_materialization_ns"] = 0
+                    row["sqlite_execution_ns"] = values[4]
+            elif reason == 3:
+                row.update(caller_id=key1, query_family_hash=key2, count=values[0],
+                           vm_steps=values[1], full_scan_steps=values[2],
+                           sort_operations=values[3], automatic_index_operations=values[4],
+                           reprepare_count=values[5], statement_memory_bytes_sum=values[6],
+                           statement_memory_bytes_max=item["maximum"])
+            elif reason == 4:
+                row.update(caller_id=key1, query_family_hash=key2, count=values[0],
+                           released_rows=values[1], released_fields=values[2],
+                           row_navigation_calls=values[3], max_cursor=values[4])
+            elif reason == 5:
+                row.update(caller_id=key1, query_family_hash=key2, count=values[0],
+                           rows=values[1], columns=values[2],
+                           row_navigation_calls=values[3], released_rows=values[5],
+                           released_fields=values[6], max_cursor=values[7])
+            rows.append(row)
+        rows.sort(key=lambda row: (row["wall_ns"], row["thread_cpu_ns"]), reverse=True)
+        write_csv(outdir / "database_performance.csv", rows, list(rows[0]) if rows else [
+            "reason", "database_family_hash", "key1", "key2", "operation", "caller_id",
+            "query_family_hash", "count", "wall_ns", "thread_cpu_ns", "prepare_ns",
+            "sqlite_execution_ns", "kodi_materialization_ns", "finalize_ns", "failed_count",
+            "max_ns", "vm_steps", "full_scan_steps", "sort_operations",
+            "automatic_index_operations", "reprepare_count", "statement_memory_bytes_sum",
+            "statement_memory_bytes_max", "rows", "columns", "row_navigation_calls",
+            "released_rows", "released_fields", "max_cursor"])
+        summary["database_row_count"] = len(rows)
+        summary["top_database_costs"] = rows[:20]
+    else:
+        rows = []
+        for (reason, key0, key1, key2), item in merged.items():
+            values = item["values"]
+            rows.append({
+                "reason": MEMORY_REASONS[reason], "operation": key0,
+                "outcome_or_allocated": key1, "key2": key2,
+                "count": values[0], "wall_ns": values[1], "thread_cpu_ns": values[2],
+                "amount": values[3], "active_texture_maps_sum": values[4],
+                "unused_texture_maps_sum": values[5],
+                "active_manager_estimated_bytes_sum": values[6],
+                "unused_manager_estimated_bytes_sum": values[7],
+                "max_manager_estimated_bytes": item["maximum"],
+            })
+        rows.sort(key=lambda row: (row["thread_cpu_ns"], row["wall_ns"]), reverse=True)
+        write_csv(outdir / "memory_performance.csv", rows, list(rows[0]) if rows else [
+            "reason", "operation", "outcome_or_allocated", "key2", "count", "wall_ns",
+            "thread_cpu_ns", "amount", "active_texture_maps_sum",
+            "unused_texture_maps_sum", "active_manager_estimated_bytes_sum",
+            "unused_manager_estimated_bytes_sum", "max_manager_estimated_bytes"])
+        summary["memory_row_count"] = len(rows)
+        summary["top_memory_costs"] = rows[:20]
+
+    (outdir / "database_memory_summary.json").write_text(
+        json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (outdir / "database_memory_report.md").write_text(
+        "# Database and memory performance summary\n\n"
+        f"- Profile: `{profile}`\n- Aggregate evidence: **{summary['status']}**\n"
+        f"- Aggregate slots: {summary['aggregate_slots_reported']} / 1024\n"
+        f"- Distinct keys after merging same-key slots: {summary['aggregate_keys']}\n"
+        f"- Overflow: {summary['overflow_count']}; saturation: {summary['saturation_count']}\n\n"
+        "## Measurement limits\n\n" +
+        "\n".join(f"- {item}" for item in summary["limitations"]) + "\n",
+        encoding="utf-8")
+    return summary
+
+
 def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
             gui_timeline_iterations=None, gui_retention_rejection_reason=None):
-    header, events = read_trace(trace)
+    global _ACTIVE_ANALYSIS_STAGE_TIMINGS
+    stage_timings = []
+    _ACTIVE_ANALYSIS_STAGE_TIMINGS = stage_timings
+    _install_analysis_builder_timers()
+    header, events = _measure_analysis_stage("read_trace", read_trace, trace)
     outdir.mkdir(parents=True, exist_ok=True)
+    database_memory_performance = build_database_memory_performance_reports(header, events, outdir)
     gui_causality_reports = build_gui_causality_reports(events, outdir)
     gui_application_causality = build_gui_application_causality(
         events, outdir, gui_timeline_iterations, gui_retention_rejection_reason)
@@ -10318,6 +10554,7 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
         "session": header.get("session"), "capacity": header.get("capacity"),
         "profile": header.get("profile", "FULL"),
         "profile_valid": header.get("profile_valid", True),
+        "database_memory_performance": database_memory_performance,
         "recorded": header.get("recorded"), "attempted": header.get("attempted"),
         "selected": header.get("selected", header.get("attempted")),
         "highest_occupancy": header.get("highest_occupancy"),
@@ -10596,6 +10833,18 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
             "Scheduler PTS and media-time values use DVD clock units; elapsed stage durations use the shared recorder monotonic clock.",
         ],
     }
+    stage_timings.sort(key=lambda row: row["elapsed_ns"], reverse=True)
+    report["analysis_stage_timings"] = stage_timings
+    report["analysis_stage_timing_note"] = (
+        "Named builder durations are inclusive and overlap nested builder/CSV-write rows; "
+        "compare individual rows and do not sum them.")
+    _ACTIVE_ANALYSIS_STAGE_TIMINGS = None
+    write_csv(outdir / "analysis_stage_timings.csv", stage_timings,
+              ["stage", "elapsed_ns", "rows", "timing_scope"])
+    (outdir / "analysis_stage_timings.json").write_text(
+        json.dumps({"stages": stage_timings,
+                    "note": report["analysis_stage_timing_note"]}, indent=2) + "\n",
+        encoding="utf-8")
     (outdir / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (outdir / "producer_consumer_progression.csv").write_text(
         "seq,mono_ns,component,event,result,reason,facts\n" + "".join(
@@ -10625,6 +10874,12 @@ def analyze(trace, outdir, presentation_start_ns=None, presentation_end_ns=None,
         f"- Scheduler decision snapshots: {len(scheduler_rows):,} (older captures may have none)",
         f"- Explicit user pause/play transitions: {len(playback_control_rows):,}",
         f"- Playback intervals (explicit applied controls + scheduler observations): {len(playback_segments):,}",
+        "",
+        "## Analysis stage timings",
+        "",
+        "Builder durations are inclusive and may overlap nested builder and CSV-write records; do not sum them.",
+        *[f"- `{row['stage']}`: {row['elapsed_ns'] / 1_000_000:.3f} ms"
+          for row in stage_timings[:15]],
         "",
         "## Source-qualified progress",
         "",
