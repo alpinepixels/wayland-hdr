@@ -267,6 +267,9 @@ protected:
    // published only after the GL context is bound, and retired before EGL
    // destroys that exact context.
    COpenGLContextLifetime m_openGLContextLifetime;
+   const std::optional<KODI::VIDEO::OutputOwnerInstanceIdentity> m_externalOutputSurfaceOwner{
+       KODI::VIDEO::AllocateOutputOwnerInstanceIdentity()};
+   void ReconcileExternalVideoOutput();
    // This is the sole producer of the default-drawable lifetime used by the
    // standalone renderer presentation adapter.  It is not an output-policy
    // generation and owns no EGL/GL object.

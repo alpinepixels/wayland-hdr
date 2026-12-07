@@ -543,6 +543,81 @@ void CWinSystemWaylandEGLContextGL::PresentRenderImpl(bool rendered)
   }
 
   PresentFrame(rendered);
+  ReconcileExternalVideoOutput();
+}
+
+void CWinSystemWaylandEGLContextGL::ReconcileExternalVideoOutput()
+{
+  using namespace KODI::VIDEO;
+  auto& service = GetVideoOutputTransitionService();
+  std::optional<CurrentOutputAuthorizationCommand> command;
+  std::optional<OutputTransitionCorrelation> correlation;
+  std::vector<OutputOwnerResourceBinding> retiring;
+  {
+    std::lock_guard lock(service.Mutex());
+    auto& observer = service.Observer();
+    const auto& pending = observer.Coordinator().GetPending();
+    if (pending && service.Mailbox().Empty() && !service.Mailbox().ActivationDeferred())
+    {
+      command = observer.CurrentCommand();
+      correlation = observer.Coordinator().Correlate(pending->transitionGeneration);
+    }
+    if (!observer.Coordinator().GetRetiring().empty())
+    {
+      for (const auto& binding : observer.OwnerBindings())
+      {
+        if (binding.lifecycle == OutputOwnerBindingLifecycle::RETIRING &&
+          binding.requirement.HasToken() && binding.ownerResourceGeneration &&
+          !binding.ownerInstanceIdentity &&
+          (binding.kind == OutputResourceKind::METADATA || binding.kind == OutputResourceKind::GUI_COMPOSITE))
+          retiring.push_back(binding);
+      }
+    }
+  }
+  // Query platform lifetime authorities without holding the shadow mutex. Only report terminal
+  // evidence for the exact resource, not the fact that a newer generation is active.
+  for (const auto& binding : retiring)
+  {
+    const bool terminal = binding.kind == OutputResourceKind::METADATA
+        ? IsImageDescriptionResourceTerminal(*binding.ownerResourceGeneration)
+        : IsGuiCompositeResourceTerminal(GuiCompositeResourceIdentity{*binding.ownerResourceGeneration});
+    if (!terminal)
+      continue;
+    if (binding.currentOwner.IsValid())
+      static_cast<void>(service.CompleteOwnerResourceRetirement(binding.currentOwner, binding.kind,
+          *binding.requirement.token, OutputResourceCompletion::TERMINAL_SUCCESS));
+    else if (binding.correlation)
+      static_cast<void>(service.CompleteOwnerResourceRetirement(*binding.correlation, binding.kind,
+          *binding.requirement.token, OutputResourceCompletion::TERMINAL_SUCCESS));
+  }
+  if (!command || !correlation || !command->preparation || !m_externalOutputSurfaceOwner)
+    return;
+
+  ExternalOutputActivationEvidence evidence;
+  evidence.surfaceOwner = *m_externalOutputSurfaceOwner;
+  if (!ObserveExternalOutputSurfaceEvidence(*command, evidence))
+    return;
+  if (command->preparation->gui.preparedResourceGeneration != 0)
+  {
+    const auto gui = GetGuiCompositeParticipantSnapshot();
+    if (!gui || !gui->active || !gui->activePhysicalResourceAvailable || !command->guiPreparation ||
+        !SameGuiCompositePreparationRequest(gui->active->request, *command->guiPreparation) ||
+        !m_activeModernGuiResource || m_activeModernGuiResource->identity != gui->active->resource)
+      return;
+    evidence.gui = gui->active->resource;
+  }
+  // Platform execution is on the GL owner thread. Recheck the mailbox and exact shadow
+  // correlation after querying the physical owners, so a newer command cannot inherit this proof.
+  std::lock_guard lock(service.Mutex());
+  if (!service.Mailbox().Empty() || service.Mailbox().ActivationDeferred() ||
+      service.Mailbox().QualificationGeneration() != command->qualificationGeneration)
+    return;
+  const auto result = service.Observer().ReconcileExternalOutputActivation(*correlation, *command, evidence);
+  if (result == OutputOwnerBindingStatus::BOUND)
+    CLog::Log(LOGINFO, "GL-OUTPUT-ACTIVATION correlation={}:{} surface={} metadata={} gui={} result=ACTIVE",
+              correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration,
+              evidence.surfaceGeneration, evidence.metadataGeneration,
+              evidence.gui ? evidence.gui->generation : 0);
 }
 
 KODI::VIDEO::GuiCompositePreparationProducerSnapshot

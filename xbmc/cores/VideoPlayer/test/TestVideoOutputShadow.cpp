@@ -465,6 +465,60 @@ TEST(TestVideoOutputShadow, MailboxQualifiesCommandsAndInvalidatesUndrainedWork)
   EXPECT_FALSE(observer.Coordinator().GetActive());
 }
 
+TEST(TestVideoOutputShadow, ExternalOutputActivationRequiresExactPhysicalEvidence)
+{
+  CurrentOutputAuthorizationMailbox mailbox;
+  auto command = Command();
+  command.preparation->gui.preparedResourceGeneration = 22;
+  ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
+  const auto event = mailbox.Take();
+  ASSERT_TRUE(event);
+  VideoOutputShadowObserver observer;
+  const auto observed = observer.Observe(*event, mailbox.QualificationGeneration());
+  ASSERT_TRUE(observed.correlation);
+  ASSERT_TRUE(observer.CurrentCommand());
+  const auto qualified = *observer.CurrentCommand();
+  ExternalOutputActivationEvidence evidence{{42}, 33,
+      {OutputSurfaceEncoding::PQ, 10, OutputColorRange::FULL}, 15,
+      GuiCompositeResourceIdentity{22}, 0};
+  auto wrong = evidence;
+  wrong.metadataGeneration = 16;
+  EXPECT_EQ(observer.ReconcileExternalOutputActivation(*observed.correlation, qualified, wrong),
+            OutputOwnerBindingStatus::INVALID);
+  wrong = evidence;
+  wrong.gui = GuiCompositeResourceIdentity{23};
+  EXPECT_EQ(observer.ReconcileExternalOutputActivation(*observed.correlation, qualified, wrong),
+            OutputOwnerBindingStatus::INVALID);
+  wrong = evidence;
+  wrong.surface.channelDepth = 8;
+  EXPECT_EQ(observer.ReconcileExternalOutputActivation(*observed.correlation, qualified, wrong),
+            OutputOwnerBindingStatus::INVALID);
+  auto stale = qualified;
+  ++stale.mailboxGeneration;
+  EXPECT_EQ(observer.ReconcileExternalOutputActivation(*observed.correlation, stale, evidence),
+            OutputOwnerBindingStatus::STALE_TRANSITION);
+  ASSERT_TRUE(observer.Coordinator().GetPending());
+  EXPECT_FALSE(observer.Coordinator().GetActive());
+  ASSERT_EQ(observer.ReconcileExternalOutputActivation(*observed.correlation, qualified, evidence),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_FALSE(observer.Coordinator().GetPending());
+  const auto& active = observer.Coordinator().GetActive();
+  ASSERT_TRUE(active);
+  ASSERT_TRUE(active->resources.runtimeOutputTarget);
+  EXPECT_EQ(active->resources.runtimeOutputTarget->state, OutputResourceRequirementState::NOT_REQUIRED);
+  EXPECT_TRUE(active->resources.metadata.HasToken());
+  EXPECT_TRUE(active->resources.gui.HasToken());
+  EXPECT_TRUE(active->resources.surface.has_value());
+  const auto bindings = observer.OwnerBindingsFor(active->ownerIdentity);
+  EXPECT_TRUE(std::any_of(bindings.begin(), bindings.end(), [](const auto& b)
+  {
+    return b.kind == OutputResourceKind::SURFACE && b.ownerResourceGeneration == 33 &&
+           b.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
+  }));
+  EXPECT_EQ(observer.ReconcileExternalOutputActivation(*observed.correlation, qualified, evidence),
+            OutputOwnerBindingStatus::STALE_TRANSITION);
+}
+
 TEST(TestVideoOutputShadow, RuntimeGuiCandidateUsesCanonicalServiceAndPreservesActivePredecessor)
 {
   VideoOutputTransitionService service;
