@@ -645,8 +645,12 @@ void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
     ReleaseLastInvokerLocked();
   }
 
-  // Do not traverse the mutable registry or retain its lock
-  // while calling into script termination.
+  // Request cancellation for every live execution before waiting on any one.
+  // Independent scripts can wind down together. Keep Stop() as the sole
+  // owner of the existing stop/completion barrier and escalation policy.
+  // Neither pass holds the registry lock across language-specific calls.
+  for (const int id : scripts)
+    RequestStop(id);
   for (const int id : scripts)
     Stop(id, wait);
   // Preserve the stop barrier for admitted operations in this snapshot.

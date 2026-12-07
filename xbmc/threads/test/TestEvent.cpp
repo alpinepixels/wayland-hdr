@@ -2191,6 +2191,70 @@ public:
     EXPECT_FALSE(manager.IsRunning("reusable-script"));
   }
 
+  static void QualifyShutdownRequestsAllScriptsBeforeWaiting()
+  {
+    class ShutdownInvoker : public ControlledReusableInvoker
+    {
+    public:
+      ShutdownInvoker(CEvent& requested, CEvent& peerRequested)
+        : m_requested(requested), m_peerRequested(peerRequested)
+      {
+      }
+      bool peerRequestedAtStop{false};
+      int requests{0};
+
+    protected:
+      void requestStop() override
+      {
+        ++requests;
+        m_requested.Set();
+      }
+      bool stop(bool wait) override
+      {
+        // Observe ordering, not an arbitrary wall-clock threshold. Neither
+        // script finishes on request alone: the ordinary stop barrier remains.
+        peerRequestedAtStop = m_peerRequested.Signaled();
+        return ControlledReusableInvoker::stop(wait);
+      }
+
+    private:
+      CEvent& m_requested;
+      CEvent& m_peerRequested;
+    };
+
+    CEvent firstRequested(true), secondRequested(true), firstDone(true), secondDone(true);
+    auto first = std::make_shared<ShutdownInvoker>(firstRequested, secondRequested);
+    auto second = std::make_shared<ShutdownInvoker>(secondRequested, firstRequested);
+    CScriptInvocationManager manager;
+    int firstId, secondId;
+    {
+      std::unique_lock lock(manager.m_critSection);
+      firstId = manager.AdmitExecutionLocked("shutdown-first", first, {}, {}, false, -1);
+      secondId = manager.AdmitExecutionLocked("shutdown-second", second, {}, {}, false, -1);
+    }
+    ASSERT_GE(firstId, 0);
+    ASSERT_GT(secondId, firstId);
+    manager.ObserveCompletion(firstId, firstDone);
+    manager.ObserveCompletion(secondId, secondDone);
+    ASSERT_TRUE(first->entered.Wait(5s));
+    ASSERT_TRUE(second->entered.Wait(5s));
+
+    manager.StopRunningScripts(true);
+    EXPECT_EQ(first->requests, 1);
+    EXPECT_EQ(second->requests, 1);
+    EXPECT_TRUE(first->peerRequestedAtStop);
+    EXPECT_TRUE(second->peerRequestedAtStop);
+    EXPECT_EQ(first->stops.load(), 1);
+    EXPECT_EQ(second->stops.load(), 1);
+    EXPECT_TRUE(firstDone.Signaled());
+    EXPECT_TRUE(secondDone.Signaled());
+    EXPECT_TRUE(first->retired.Signaled());
+    EXPECT_TRUE(second->retired.Signaled());
+    manager.Process();
+    EXPECT_FALSE(manager.IsRunning(firstId));
+    EXPECT_FALSE(manager.IsRunning(secondId));
+  }
+
   static void QualifyStandalonePreservesDirectoryReuse()
   {
     auto directory = std::make_shared<ControlledReusableInvoker>();
@@ -2532,6 +2596,11 @@ TEST(TestApplicationScriptWork, PythonBusyBuiltinProtectsCancellableDialog)
 TEST(TestApplicationScriptWork, BackgroundRefreshBusyPolicyFollowsExactExecution)
 {
   CTestScriptInvocationManagerAccess::QualifyBackgroundRefreshPresentation();
+}
+
+TEST(TestApplicationScriptWork, ShutdownRequestsAllScriptsBeforeWaiting)
+{
+  CTestScriptInvocationManagerAccess::QualifyShutdownRequestsAllScriptsBeforeWaiting();
 }
 
 TEST(TestApplicationScriptWork, StandaloneExecutionPreservesCompletedDirectoryInterpreter)
