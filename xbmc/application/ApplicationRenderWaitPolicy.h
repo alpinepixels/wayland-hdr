@@ -15,9 +15,24 @@
 #include <cstdint>
 #include <initializer_list>
 #include <optional>
+#include <tuple>
 
 namespace KODI::APPLICATION
 {
+//! A native startup GUI producer may coalesce only an already completed recording
+//! of the same window, animation time and GUI work generation. This does not grant
+//! presentation or renderer readiness authority; explicit work always wins.
+using StartupGuiFrameWitness = std::tuple<int, unsigned int, uint64_t>;
+inline constexpr bool CanCoalesceStartupGuiFrame(
+    const std::optional<StartupGuiFrameWitness>& current,
+    const std::optional<StartupGuiFrameWitness>& completed,
+    bool pendingInvalidation,
+    bool pendingPublication) noexcept
+{
+  return current.has_value() && current == completed && !pendingInvalidation &&
+         !pendingPublication;
+}
+
 //! Facts remain available to the owner even while the compatibility wait policy
 //! chooses a single pacing path. No field grants resource or presentation authority.
 struct OwnerRenderPassOpportunity

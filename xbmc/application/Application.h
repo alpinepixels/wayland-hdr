@@ -32,6 +32,7 @@
 #include <optional>
 #include <source_location>
 #include <string>
+#include <tuple>
 #include <vector>
 
 class CAction;
@@ -355,6 +356,8 @@ protected:
   std::optional<int> m_ownerInputWindow;
   //! GUI frame time of the last executed GUI render; see the same-frame-time skip in FrameMove.
   std::optional<unsigned int> m_lastGuiRenderedFrameTime;
+  // Completed startup GUI recording: window, GUI frame clock and GUI work generation.
+  std::optional<std::tuple<int, unsigned int, uint64_t>> m_lastStartupGuiFrame;
   std::optional<uint64_t> m_lastOwnerGuiPublicationWork;
   bool m_skipGuiRender = false;
   bool m_lastGuiRenderHadVideoGuiWork{true};

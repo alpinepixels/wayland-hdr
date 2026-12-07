@@ -1515,3 +1515,32 @@ TEST(TestApplicationPresentationPolicy, PlaybackStartupIndicatorReentrantBeginCa
   f.Service();
   EXPECT_TRUE(f.visible);
 }
+
+
+TEST(TestApplicationPresentationPolicy, StartupGuiCoalescesOnlyCompletedIdenticalFrame)
+{
+  using namespace KODI::APPLICATION;
+  const std::optional<StartupGuiFrameWitness> frame{{12005, 38844, 100}};
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, std::nullopt, false, false));
+  EXPECT_TRUE(CanCoalesceStartupGuiFrame(frame, frame, false, false));
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(std::nullopt, frame, false, false));
+}
+
+TEST(TestApplicationPresentationPolicy, StartupGuiNewTimeWindowOrWorkRequiresRecording)
+{
+  using namespace KODI::APPLICATION;
+  const std::optional<StartupGuiFrameWitness> completed{{12005, 38844, 100}};
+  for (const auto& next : {StartupGuiFrameWitness{12005, 38851, 100},
+                           StartupGuiFrameWitness{10000, 38844, 100},
+                           StartupGuiFrameWitness{12005, 38844, 101}})
+    EXPECT_FALSE(CanCoalesceStartupGuiFrame(next, completed, false, false));
+}
+
+TEST(TestApplicationPresentationPolicy, StartupGuiExplicitObligationsBypassCoalescing)
+{
+  using namespace KODI::APPLICATION;
+  const std::optional<StartupGuiFrameWitness> frame{{12005, 38844, 100}};
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, true, false));
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, false, true));
+  EXPECT_FALSE(CanCoalesceStartupGuiFrame(frame, frame, true, true));
+}

@@ -3167,6 +3167,7 @@ bool CApplication::DispatchOwnerGuiPublication()
     m_lastRenderTime = std::chrono::steady_clock::now();
     m_lastGuiRenderedFrameTime = frameTime;
     m_lastOwnerGuiPublicationWork = guiWork;
+    m_lastStartupGuiFrame.reset();
     // The publication is not a presented frame. Do not advance the display
     // clock, service capture taps, run RenderEx or call Flip here.
   }
@@ -3574,6 +3575,7 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
                              beginRender);
   if (!beginRender)
   {
+    m_lastStartupGuiFrame.reset();
     // A refused begin ran no GUI, video or presentation pass. Only the backend knows whether it
     // is waiting in steady state; without that report, retry at once as before.
     return describe(CServiceBroker::GetWinSystem()->ConsumeOwnerPresentationReadiness(), false,
@@ -3619,6 +3621,30 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   const bool nativeVulkanRetention =
       renderSystem->GetRenderBackend() == RenderBackend::VULKAN &&
       winSystem->UsesNativeOwnerMediaExecution();
+
+  // Before the native VideoPlayer renderer is configured, GPU GUI completion
+  // can wake this compatibility pass many times at the same GUI frame time.
+  // Coalesce the GUI producer only; RenderEx, runtime progression, Flip and
+  // all backend reconstruction/admission checks still have their opportunity.
+  const auto startupSettings = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  const bool startupGuiScope = guiEnabled && nativeVulkanRetention && retainedOsdEnabled &&
+      fullscreenVideo && activeWindow == WINDOW_FULLSCREEN_VIDEO && !activeWindowUnprocessed &&
+      !m_bInitializing && m_WaitingExternalCalls == 0 && m_pMsgHandling &&
+      !m_pMsgHandling->WorkAvailable().IsClosed() && !windowManager.IsNested() &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+      !startupSettings->m_guiVisualizeDirtyRegions && !startupSettings->m_guiSmartRedraw &&
+      appPlayer->UsesNativeOwnerMediaExecution() && appPlayer->IsPlayingVideo() &&
+      !appPlayer->IsRenderingVideo() && !appPlayer->IsRenderingVideoLayer() && !appPlayer->IsInMenu();
+  std::optional<KODI::APPLICATION::StartupGuiFrameWitness> startupGuiFrame;
+  if (startupGuiScope)
+    startupGuiFrame.emplace(activeWindow, CTimeUtils::GetFrameTime(),
+                            m_pMsgHandling->WorkAvailable().SnapshotGuiWork());
+  else
+    m_lastStartupGuiFrame.reset();
+  if (KODI::APPLICATION::CanCoalesceStartupGuiFrame(
+          startupGuiFrame, m_lastStartupGuiFrame, windowManager.HasPendingInvalidation(),
+          forceGuiReconstruction || windowManager.HasPendingGuiPublication()))
+    guiWillRender = false;
 
   const char* videoGuiWorkReason = "current-video-gui-work";
   bool subtitleWork = false;
@@ -3892,6 +3918,14 @@ CApplication::RenderPassOpportunity CApplication::RenderFrame(bool ownerGuiConsi
   const bool endGuiReconstructionRequested = renderSystem->ConsumeGuiReconstructionRequest();
   if (endGuiReconstructionRequested)
     windowManager.RequestGuiPublication();
+
+  // A refused or incomplete producer cannot become a same-frame witness.
+  // Work arriving during recording changes the next observation's generation.
+  if (!startupGuiFrame || !endRender || guiReconstructionRequested ||
+      endGuiReconstructionRequested || (guiWillRender && !guiRenderExecuted))
+    m_lastStartupGuiFrame.reset();
+  else if (guiRenderExecuted)
+    m_lastStartupGuiFrame = startupGuiFrame;
 
   // reset our info cache - we do this at the end of Render so that it is
   // fresh for the next process(), or after a windowclose animation (where process()
