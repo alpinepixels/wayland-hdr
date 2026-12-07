@@ -24,7 +24,6 @@ namespace PYFlight = KODI::PYTHON::FLIGHT;
 #include "utils/FileUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
-#include "utils/XTimeUtils.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -438,26 +437,35 @@ int CScriptInvocationManager::ExecuteSync(
   if (scriptId < 0)
     return -1;
 
-  bool timeout = timeoutMs > 0;
-  while ((!timeout || timeoutMs > 0) && IsRunning(scriptId))
-  {
-    unsigned int sleepMs = 100U;
-    if (timeout && timeoutMs < sleepMs)
-      sleepMs = timeoutMs;
-
-    KODI::TIME::Sleep(std::chrono::milliseconds(sleepMs));
-
-    if (timeout)
-      timeoutMs -= sleepMs;
-  }
-
-  if (IsRunning(scriptId))
+  if (!WaitForExecutionCompletion(scriptId, timeoutMs) && IsRunning(scriptId))
   {
     Stop(scriptId, waitShutdown);
     return ETIMEDOUT;
   }
 
   return 0;
+}
+
+bool CScriptInvocationManager::WaitForExecutionCompletion(int scriptId, uint32_t timeoutMs)
+{
+  CEvent completed{true};
+  // Removal serializes with completion publication and registry teardown.
+  // The observer must be detached before its stack event is destroyed.
+  struct ObserverLifetime
+  {
+    CScriptInvocationManager& manager;
+    int id;
+    CEvent& event;
+    ~ObserverLifetime() { manager.RemoveCompletionObserver(id, event); }
+  } observer{*this, scriptId, completed};
+
+  ObserveCompletion(scriptId, completed);
+  if (timeoutMs == 0)
+  {
+    completed.Wait();
+    return true;
+  }
+  return completed.Wait(std::chrono::milliseconds(timeoutMs));
 }
 
 void CScriptInvocationManager::PerformStop(CLanguageInvokerThread& thread,

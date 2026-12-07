@@ -194,6 +194,7 @@ private:
                           int executionId,
                           bool wait);
   static bool WaitForStop(StopOperation& operation);
+  bool WaitForExecutionCompletion(int scriptId, uint32_t timeoutMs);
 
   LanguageInvocationHandlerMap m_invocationHandlers;
   LanguageInvokerThreadMap m_scripts;

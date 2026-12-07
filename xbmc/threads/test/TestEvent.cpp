@@ -2056,6 +2056,65 @@ public:
     EXPECT_FALSE(manager.HasPendingOwnerWork());
   }
 
+  static void QualifySynchronousCompletionWait()
+  {
+    CScriptInvocationManager manager;
+    const auto add = [&](int id)
+    {
+      manager.m_scripts.emplace(id, CScriptInvocationManager::LanguageInvokerThread{
+                                        nullptr, "sync-test", false});
+    };
+    add(71);
+    manager.OnExecutionDone(71);
+    EXPECT_TRUE(manager.WaitForExecutionCompletion(71, 20));
+    EXPECT_TRUE(manager.WaitForExecutionCompletion(999, 20));
+
+    add(72);
+    EXPECT_FALSE(manager.WaitForExecutionCompletion(72, 5));
+    EXPECT_TRUE(manager.m_scripts.at(72).completionObservers.empty());
+    manager.OnExecutionDone(72); // Must not access the expired stack event.
+
+    add(73);
+    add(74);
+    std::promise<bool> result;
+    auto future = result.get_future();
+    std::thread waiter([&] { result.set_value(manager.WaitForExecutionCompletion(73, 2000)); });
+    const auto registered = [&]
+    {
+      std::unique_lock lock(manager.m_critSection);
+      return !manager.m_scripts.at(73).completionObservers.empty();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!registered() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::yield();
+    EXPECT_TRUE(registered());
+    manager.OnExecutionDone(74);
+    EXPECT_EQ(future.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    manager.OnExecutionDone(73);
+    waiter.join();
+    EXPECT_TRUE(future.get());
+    EXPECT_TRUE(manager.m_scripts.at(73).completionObservers.empty());
+
+    add(75);
+    std::promise<bool> shutdownResult;
+    auto shutdownFuture = shutdownResult.get_future();
+    std::thread shutdownWaiter([&] {
+      shutdownResult.set_value(manager.WaitForExecutionCompletion(75, 0));
+    });
+    const auto shutdownRegistered = [&]
+    {
+      std::unique_lock lock(manager.m_critSection);
+      return !manager.m_scripts.at(75).completionObservers.empty();
+    };
+    const auto shutdownDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!shutdownRegistered() && std::chrono::steady_clock::now() < shutdownDeadline)
+      std::this_thread::yield();
+    EXPECT_TRUE(shutdownRegistered());
+    manager.Uninitialize();
+    shutdownWaiter.join();
+    EXPECT_TRUE(shutdownFuture.get());
+  }
+
   static void QualifyCompletionObservers()
   {
     CScriptInvocationManager manager;
@@ -2423,6 +2482,11 @@ TEST(TestApplicationScriptWork, ReusedPluginHandleCannotReplaceLiveRequest)
 TEST(TestApplicationScriptWork, UnknownHandlersKeepCompatibilityAndObservedHandlersQuiesce)
 {
   CTestScriptInvocationManagerAccess::QualifyHandlerDemand();
+}
+
+TEST(TestApplicationScriptWork, SynchronousCompletionWaitUsesExactNotification)
+{
+  CTestScriptInvocationManagerAccess::QualifySynchronousCompletionWait();
 }
 
 TEST(TestApplicationScriptWork, CompletionObserversWakeExactlyAndDetach)
