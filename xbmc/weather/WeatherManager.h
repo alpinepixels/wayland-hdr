@@ -79,7 +79,9 @@ public:
    \param property the full name of the property (e.g. Current.Temperature, Hourly.1.Temperature)
    \return the property value
    */
-  std::string GetProperty(const std::string& property) const;
+  std::string GetProperty(
+      const std::string& property,
+      std::optional<std::chrono::steady_clock::time_point>* refreshDeadline = nullptr) const;
 
   /*!
    \brief Retrieve the value for the given "day" weather property
@@ -133,6 +135,7 @@ protected:
   std::string TranslateInfo(int info) const override;
   std::string BusyInfo(int info) const override;
   void OnJobComplete(unsigned int jobID, bool success, CJob* job) override;
+  void OnRefreshRequested() override;
 
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;

@@ -10,6 +10,9 @@
 
 #include "guilib/guiinfo/GUIInfoProvider.h"
 
+#include <chrono>
+#include <optional>
+
 namespace KODI::GUILIB::GUIINFO
 {
 
@@ -20,6 +23,10 @@ class CWeatherGUIInfo : public CGUIInfoProvider
 public:
   CWeatherGUIInfo() = default;
   ~CWeatherGUIInfo() override = default;
+
+  bool GetDataLabel(std::string& value,
+                    const CGUIInfo& info,
+                    std::optional<std::chrono::steady_clock::time_point>* refreshDeadline) const;
 
   // KODI::GUILIB::GUIINFO::IGUIInfoProvider implementation
   bool InitCurrentItem(CFileItem* item) override;

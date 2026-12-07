@@ -26,6 +26,15 @@ bool CWeatherGUIInfo::InitCurrentItem(CFileItem* item)
   return false;
 }
 
+bool CWeatherGUIInfo::GetDataLabel(
+    std::string& value,
+    const CGUIInfo& info,
+    std::optional<std::chrono::steady_clock::time_point>* refreshDeadline) const
+{
+  value = CServiceBroker::GetWeatherManager().GetProperty(info.GetData3(), refreshDeadline);
+  return true;
+}
+
 bool CWeatherGUIInfo::GetLabel(std::string& value,
                                const CFileItem* item,
                                int contextWindow,
@@ -38,8 +47,7 @@ bool CWeatherGUIInfo::GetLabel(std::string& value,
     // WEATHER_*
     ///////////////////////////////////////////////////////////////////////////////////////////////
     case WEATHER_DATA:
-      value = CServiceBroker::GetWeatherManager().GetProperty(info.GetData3());
-      return true;
+      return GetDataLabel(value, info, nullptr);
     case WEATHER_LAST_UPDATED:
       value = CServiceBroker::GetWeatherManager().GetLastUpdateTime();
       return true;

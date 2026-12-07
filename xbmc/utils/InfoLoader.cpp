@@ -27,8 +27,9 @@ void CInfoLoader::OnJobComplete(unsigned int jobID, bool success, CJob *job)
 
 void CInfoLoader::OnJobAbort(unsigned int jobID, CJob* job)
 {
-  Refresh();
+  m_refreshTime.store(Clock::now());
   m_busy.store(false);
+  OnRefreshRequested();
 }
 
 bool CInfoLoader::RefreshIfNeeded()
@@ -78,8 +79,19 @@ std::string CInfoLoader::TranslateInfo(int info) const
   return "";
 }
 
+std::optional<std::chrono::steady_clock::time_point> CInfoLoader::GetIdleRefreshDeadline() const
+{
+  if (m_busy.load())
+    return std::nullopt;
+  const auto deadline = m_refreshTime.load();
+  if (deadline <= Clock::now())
+    return std::nullopt;
+  return deadline;
+}
+
 void CInfoLoader::Refresh()
 {
   m_refreshTime.store(Clock::now());
+  OnRefreshRequested();
 }
 

@@ -15,6 +15,7 @@
 #include "addons/AddonManager.h"
 #include "addons/addoninfo/AddonType.h"
 #include "addons/gui/GUIDialogAddonSettings.h"
+#include "application/AppInboundProtocol.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "guilib/WindowIDs.h"
@@ -92,8 +93,12 @@ CWeatherManager::~CWeatherManager()
   settings->GetSettingsManager()->UnregisterCallback(this);
 }
 
-std::string CWeatherManager::GetProperty(const std::string& property) const
+std::string CWeatherManager::GetProperty(
+    const std::string& property,
+    std::optional<std::chrono::steady_clock::time_point>* refreshDeadline) const
 {
+  if (refreshDeadline)
+    refreshDeadline->reset();
   // Note: We must not access window manager while holding our lock!
   CGUIComponent* gui{CServiceBroker::GetGUI()};
   const CGUIWindow* window{gui != nullptr ? gui->GetWindowManager().GetWindow(WINDOW_WEATHER)
@@ -107,13 +112,19 @@ std::string CWeatherManager::GetProperty(const std::string& property) const
   // Check whether this is a known property and in case return respective value.
   const auto it{m_infoV2.find(property)};
   if (it != m_infoV2.cend())
+  {
+    if (refreshDeadline)
+      *refreshDeadline = GetIdleRefreshDeadline();
     return (*it).second;
+  }
 
   if (window != nullptr && !IsUpdating()) // window props are in undefined state while updating.
   {
     // Fetch the value from respective weather window property and store.
     const std::string val{window->GetProperty(property).asString()};
     m_infoV2.try_emplace(property, val);
+    if (refreshDeadline)
+      *refreshDeadline = GetIdleRefreshDeadline();
     return val;
   }
   return {};
@@ -287,6 +298,14 @@ void CWeatherManager::OnJobComplete(unsigned int jobID, bool success, CJob* job)
   // Send a message that we're done.
   CGUIMessage msg(GUI_MSG_NOTIFY_ALL, 0, 0, GUI_MSG_WEATHER_FETCHED);
   CServiceBroker::GetAppMessenger()->SendGUIMessage(msg, WINDOW_INVALID, true);
+}
+
+void CWeatherManager::OnRefreshRequested()
+{
+  // The observed future deadline has been superseded. The owner must service
+  // the next read without waiting for the former weather refresh deadline.
+  if (auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
 }
 
 void CWeatherManager::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)

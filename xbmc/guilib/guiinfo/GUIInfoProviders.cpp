@@ -169,9 +169,15 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       currentItemQuery && !info.GetData1() && IsObservableCurrentItem(item);
   for (const auto& provider : m_providers)
   {
-    if (provider->GetLabel(value, item, contextWindow, info, fallback))
+    std::optional<std::chrono::steady_clock::time_point> weatherDeadline;
+    const bool weatherData = provider == &m_weatherGUIInfo && info.GetInfo() == WEATHER_DATA;
+    if (weatherData ? m_weatherGUIInfo.GetDataLabel(value, info, &weatherDeadline)
+                    : provider->GetLabel(value, item, contextWindow, info, fallback))
     {
       const auto id = info.GetInfo();
+      const bool qualifiedWeather = weatherData && weatherDeadline && HasOnlyKnownProviders();
+      if (qualifiedWeather)
+        GUIProcessingObservationScope::ObserveDeadline(*weatherDeadline);
       const bool pvrClockLabel = typeid(*provider) == typeid(PVR::CPVRGUIInfo) &&
           HasOnlyKnownProviders() &&
           (id == PVR_EPG_EVENT_ELAPSED_TIME || id == PVR_EPG_EVENT_REMAINING_TIME ||
@@ -179,6 +185,7 @@ bool CGUIInfoProviders::GetLabel(std::string& value,
       if (pvrClockLabel)
         GUIProcessingObservationScope::ObserveNextWallClockSecond();
       const bool qualified =
+          qualifiedWeather ||
           (provider == &m_guiControlsGUIInfo && id == WINDOW_PROPERTY &&
            ((info.GetData1() && info.GetData1() != WINDOW_INVALID) ||
             (!info.GetData1() && contextWindow != 0 && contextWindow != WINDOW_INVALID))) ||

@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <string>
 
 class CInfoLoader : public IJobCallback
@@ -28,6 +29,10 @@ public:
   void OnJobAbort(unsigned int jobID, CJob* job) override;
 protected:
   bool RefreshIfNeeded();
+  // Only a future deadline of an idle loader is sufficient for extended GUI sleep.
+  // Busy or unsuccessful due admission must keep the conservative obligation.
+  std::optional<std::chrono::steady_clock::time_point> GetIdleRefreshDeadline() const;
+  virtual void OnRefreshRequested() {}
   virtual CJob *GetJob() const=0;
   virtual std::string TranslateInfo(int info) const;
   virtual std::string BusyInfo(int info) const;

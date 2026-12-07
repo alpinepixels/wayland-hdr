@@ -65,6 +65,7 @@
 #include "GUIUserMessages.h"
 #include "guilib/GUIWindow.h"
 #include "guilib/WindowIDs.h"
+#include "weather/WeatherManager.h"
 #include "games/controllers/ControllerManager.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
@@ -14778,4 +14779,113 @@ TEST(TestGUIProcessingObservation, DynamicControlLabelReplaysExactNestedDependen
   window->AddControl(duplicateGroup);
   currentCheck = "duplicate group";
   check(groupFocus, true, false);
+}
+
+TEST(TestGUIProcessingObservation, WeatherDataUsesIdleRefreshDeadline)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using namespace KODI::GUILIB::GUIINFO;
+  using Clock = std::chrono::steady_clock;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  // Weather registers callbacks before reading the addon setting. Populate the
+  // isolated registry first so registration cannot create null setting entries.
+  auto* settings = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager();
+  auto section = std::make_shared<CSettingSection>("weather", settings);
+  auto category = std::make_shared<CSettingCategory>("test", settings);
+  auto group = std::make_shared<CSettingGroup>("test", settings);
+  ASSERT_TRUE(settings->AddSetting(
+      std::make_shared<CSettingInt>(CSettings::SETTING_WEATHER_CURRENTLOCATION, 0, 1, settings),
+      section, category, group));
+  ASSERT_TRUE(settings->AddSetting(
+      std::make_shared<CSettingString>(CSettings::SETTING_WEATHER_ADDON, 0, "", settings),
+      section, category, group));
+  ASSERT_TRUE(settings->AddSetting(
+      std::make_shared<CSettingAction>(CSettings::SETTING_WEATHER_ADDONSETTINGS, 0, settings),
+      section, category, group));
+  CScopedAppMessengerRegistration messengerRegistration;
+  CScopedImageWakePort port;
+  CTestGUIComponent gui;
+  auto& work = port.current->WorkAvailable();
+  class TestServices : public CServiceManager
+  {
+  public:
+    TestServices()
+    {
+      m_addonMgr = std::make_unique<ADDON::CAddonMgr>();
+      m_weatherManager = std::make_unique<CWeatherManager>(*m_addonMgr);
+    }
+  };
+  struct RestoreServices
+  {
+    RestoreServices() : previous(std::move(g_application.m_ServiceManager))
+    {
+      g_application.m_ServiceManager = std::make_unique<TestServices>();
+    }
+    ~RestoreServices()
+    {
+      g_application.m_ServiceManager.reset();
+      g_application.m_ServiceManager = std::move(previous);
+    }
+    std::unique_ptr<CServiceManager> previous;
+  } restore;
+  struct RestoreJobs
+  {
+    RestoreJobs() { CServiceBroker::UnregisterJobManager(); }
+    ~RestoreJobs()
+    {
+      if (previous)
+        CServiceBroker::RegisterJobManager(previous);
+    }
+    std::shared_ptr<CJobManager> previous{CServiceBroker::GetJobManager()};
+  } restoreJobs;
+  auto& weather = CServiceBroker::GetWeatherManager();
+  auto& windows = gui.GetWindowManager();
+  auto* window = new CGUIWindow(WINDOW_WEATHER, "");
+  ASSERT_TRUE(windows.Add(window));
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup() { manager.Remove(WINDOW_WEATHER); }
+  } cleanup{windows};
+  window->SetProperty("Current.Temperature", CVariant("12"));
+  auto& providers = gui.GetInfoManager().GetInfoProviders();
+  const CGUIInfo query(WEATHER_DATA, std::string("Current.Temperature"));
+  // The normal information-manager route always supplies a current file item.
+  // Earlier providers inspect its tags even for a weather query.
+  const CFileItem currentItem;
+  const auto check = [&](bool complete)
+  {
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    std::string value;
+    EXPECT_TRUE(providers.GetLabel(value, &currentItem, WINDOW_ID, query, nullptr, true));
+    EXPECT_EQ(value, "12");
+    const auto observation = scope.GetObservation();
+    EXPECT_EQ(observation.informationDependenciesComplete, complete);
+    return observation.earliestDeadline;
+  };
+  const auto interval = std::chrono::milliseconds(CWeatherManager::WEATHER_REFRESH_INTERVAL_MS);
+  const auto before = Clock::now();
+  // Seed the loader's completion deadline only. No live weather job is needed.
+  weather.CInfoLoader::OnJobComplete(0, true, nullptr);
+  const auto after = Clock::now();
+  const auto deadline = check(true);
+  ASSERT_TRUE(deadline);
+  EXPECT_GE(*deadline, before + interval);
+  EXPECT_LE(*deadline, after + interval);
+  EXPECT_EQ(check(true), deadline);
+
+  auto generation = work.SnapshotGuiWork();
+  weather.Refresh();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  // Job admission is deliberately unavailable. The due read must not certify sleep.
+  EXPECT_FALSE(check(false));
+  weather.CInfoLoader::OnJobComplete(0, true, nullptr);
+  EXPECT_TRUE(check(true));
+  generation = work.SnapshotGuiWork();
+  weather.OnJobAbort(0, nullptr);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  EXPECT_FALSE(check(false));
 }
