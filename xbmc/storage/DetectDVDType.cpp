@@ -10,6 +10,7 @@
 
 #include "GUIUserMessages.h"
 #include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
 #include "cdioSupport.h"
@@ -121,6 +122,17 @@ void CDetectDVDMedia::OnExit()
 {
 }
 
+void CDetectDVDMedia::PublishDriveState(DriveState state)
+{
+  const auto previous = m_DriveState.exchange(state);
+  if ((previous == DriveState::CLOSED_MEDIA_PRESENT) !=
+      (state == DriveState::CLOSED_MEDIA_PRESENT))
+  {
+    if (auto port = CServiceBroker::GetAppPort())
+      port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
+  }
+}
+
 // Gets state of the DVD drive
 void CDetectDVDMedia::UpdateDvdrom()
 {
@@ -150,7 +162,7 @@ void CDetectDVDMedia::UpdateDvdrom()
         Clear();
         // Update drive state - under the lock, so readers cannot see the cleared
         // disc info still paired with the previous drive state
-        m_DriveState = DriveState::OPEN;
+        PublishDriveState(DriveState::OPEN);
         waitLock.unlock();
         return;
       }
@@ -160,7 +172,7 @@ void CDetectDVDMedia::UpdateDvdrom()
         // Drive is not ready (closing, opening)
         SetNewDVDShareUrl(CServiceBroker::GetMediaManager().TranslateDevicePath(""), false,
                           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(503));
-        m_DriveState = DriveState::NOT_READY;
+        PublishDriveState(DriveState::NOT_READY);
         // DVD-ROM in undefined state - discard the details of the old disc
         Clear();
         waitLock.unlock();
@@ -177,7 +189,7 @@ void CDetectDVDMedia::UpdateDvdrom()
         // Nothing in there...
         SetNewDVDShareUrl(CServiceBroker::GetMediaManager().TranslateDevicePath(""), false,
                           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(504));
-        m_DriveState = DriveState::CLOSED_NO_MEDIA;
+        PublishDriveState(DriveState::CLOSED_NO_MEDIA);
         // Nothing in the drive, so discard the details of the old disc
         Clear();
         // Send Message to GUI that disc has changed
@@ -196,7 +208,7 @@ void CDetectDVDMedia::UpdateDvdrom()
       {
         if (m_DriveState != DriveState::CLOSED_MEDIA_PRESENT)
         {
-          m_DriveState = DriveState::CLOSED_MEDIA_PRESENT;
+          PublishDriveState(DriveState::CLOSED_MEDIA_PRESENT);
           waitLock.unlock(); // Locking occurs in DetectMediaType()
           // Detect ISO9660(mode1/mode2) or CDDA filesystem
           DetectMediaType();

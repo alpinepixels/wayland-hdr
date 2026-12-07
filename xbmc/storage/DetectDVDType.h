@@ -70,6 +70,9 @@ protected:
   void Clear();
 
 private:
+  friend struct CDiscPresenceGuiDependencyTestAccess;
+  static void PublishDriveState(DriveState state);
+
   //! \brief Guards the published detection results (label, path, disc and CD info)
   static CCriticalSection m_muReadingMedia;
 

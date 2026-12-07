@@ -85,6 +85,8 @@
 #include "cores/VideoPlayer/Process/ProcessInfo.h"
 #include "input/mouse/MouseStat.h"
 #include "settings/SettingsComponent.h"
+#include "storage/DetectDVDType.h"
+#include "storage/MediaManager.h"
 #include "guilib/GUIWindowManager.h"
 #include "resources/ResourcesComponent.h"
 #include "threads/Thread.h"
@@ -11165,6 +11167,78 @@ TEST(TestGUIProcessingObservation, NativeGpuTemperatureUsesResourcePublicationAu
     EXPECT_FALSE(system.ObserveResourceInformation(query));
   }
 }
+
+#if defined(HAS_OPTICAL_DRIVE) && !defined(TARGET_WINDOWS)
+namespace MEDIA_DETECT
+{
+struct CDiscPresenceGuiDependencyTestAccess
+{
+  static void Publish(DriveState state) { CDetectDVDMedia::PublishDriveState(state); }
+};
+} // namespace MEDIA_DETECT
+
+TEST(TestGUIProcessingObservation, DiscPresenceUsesPublishedDriveState)
+{
+  using KODI::GUILIB::GUIProcessingObservationScope;
+  using MEDIA_DETECT::CDetectDVDMedia;
+  using Access = MEDIA_DETECT::CDiscPresenceGuiDependencyTestAccess;
+  CScopedImageWakePort port;
+  auto& work = port.current->WorkAvailable();
+  // Restore the static drive observation even when an assertion fails.
+  struct RestoreDrive
+  {
+    DriveState previous{CDetectDVDMedia::GetDriveState()};
+    ~RestoreDrive() { Access::Publish(previous); }
+  } restoreDrive;
+  class TestServices : public CServiceManager
+  {
+  public:
+    TestServices() { m_mediaManager = std::make_unique<CMediaManager>(); }
+  };
+  struct RestoreServices
+  {
+    RestoreServices() : previous(std::move(g_application.m_ServiceManager))
+    {
+      g_application.m_ServiceManager = std::make_unique<TestServices>();
+    }
+    ~RestoreServices()
+    {
+      g_application.m_ServiceManager.reset();
+      g_application.m_ServiceManager = std::move(previous);
+    }
+    std::unique_ptr<CServiceManager> previous;
+  } restoreServices;
+  CTestWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CTestGUIComponent gui;
+  auto& info = gui.GetInfoManager();
+  auto condition = info.Register("System.HasMediaDVD", WINDOW_ID);
+  ASSERT_TRUE(condition);
+  const auto check = [&](bool expected)
+  {
+    info.ResetCache();
+    GUIProcessingObservationScope scope(std::nullopt, true);
+    EXPECT_EQ(condition->Get(WINDOW_ID), expected);
+    EXPECT_TRUE(scope.GetObservation().informationDependenciesComplete);
+  };
+  Access::Publish(DriveState::CLOSED_NO_MEDIA);
+  check(false);
+  auto generation = work.SnapshotGuiWork();
+  Access::Publish(DriveState::OPEN);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  std::thread worker([] { Access::Publish(DriveState::CLOSED_MEDIA_PRESENT); });
+  worker.join();
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(true);
+  generation = work.SnapshotGuiWork();
+  Access::Publish(DriveState::CLOSED_MEDIA_PRESENT);
+  EXPECT_EQ(work.SnapshotGuiWork(), generation);
+  Access::Publish(DriveState::NOT_READY);
+  EXPECT_GT(work.SnapshotGuiWork(), generation);
+  check(false);
+}
+#endif
 
 TEST(TestGUIProcessingObservation, AudioLanguageUsesPublishedAVSnapshot)
 {

@@ -12534,6 +12534,9 @@ bool CGUIInfoManager::CanObserveBooleanInformationDependency(int condition) cons
           condition <= static_cast<int>(PLAYER_REWINDING_32x)) ||
          (condition >= static_cast<int>(PLAYER_FORWARDING_2x) &&
           condition <= static_cast<int>(PLAYER_FORWARDING_32x)) ||
+#if !defined(TARGET_WINDOWS)
+         condition == SYSTEM_MEDIA_DVD ||
+#endif
          condition == SYSTEM_HAS_ACTIVE_MODAL_DIALOG ||
          condition == SYSTEM_ALWAYS_TRUE || condition == SYSTEM_ALWAYS_FALSE;
 }

@@ -370,6 +370,9 @@ bool CGUIInfoProviders::GetBool(bool& value,
           (provider == &m_systemGUIInfo &&
            (id == SYSTEM_ALWAYS_TRUE || id == SYSTEM_ALWAYS_FALSE ||
             (id == SYSTEM_HAS_ALARM && HasOnlyKnownProviders()) ||
+#if !defined(TARGET_WINDOWS)
+            (id == SYSTEM_MEDIA_DVD && HasOnlyKnownProviders()) ||
+#endif
             m_systemGUIInfo.ObserveResourceInformation(info) ||
             m_systemGUIInfo.ObserveDisplayInformation(info) ||
             m_systemGUIInfo.ObserveClockInformation(info))) ||
