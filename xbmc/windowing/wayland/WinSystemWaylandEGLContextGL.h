@@ -174,6 +174,9 @@ public:
   bool SubmitCurrentOutputAuthorizationCommand(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command) override;
   bool SetVideoOutput(const VideoPicture* videoPicture) override;
+  KODI::VIDEO::PresentationTargetCoordinatorResult PublishGuiPresentationTarget(
+      const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+      const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable) override;
   [[nodiscard]] bool PreservesPresentationTargetOnVideoDetach() const noexcept override
   {
     return true;
@@ -270,7 +273,11 @@ protected:
    OpenGLRenderSurfaceLifetimeSnapshot m_openGLRenderSurfaceLifetime;
    uint64_t m_nextOpenGLRenderSurfaceGeneration{};
    void PublishOpenGLRenderSurfaceLifetime();
-   void PublishOpenGLRenderSurfaceLifetime(CSizeInt physicalExtent);
+   void PublishOpenGLRenderSurfaceLifetime(CSizeInt physicalExtent,
+                                           bool replacement = true);
+   void UpdateOpenGLRenderSurfaceLifetime(const OpenGLContextLifetimeSnapshot& context,
+                                          CSizeInt physicalExtent,
+                                          bool replacement);
 
    // GL-only physical bundle. This remains below VideoGuiCompositeParticipant:
    // the common model sees only its backend-issued generation and typed

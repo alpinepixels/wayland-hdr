@@ -23,6 +23,14 @@ class CTestWaylandGuiCompositeGlLifecycleAccess
 public:
   using WinSystem = CWinSystemWaylandEGLContextGL;
 
+  static void ObserveDrawable(WinSystem& system,
+                              const OpenGLContextLifetimeSnapshot& context,
+                              CSizeInt extent,
+                              bool replacement = false)
+  {
+    system.UpdateOpenGLRenderSurfaceLifetime(context, extent, replacement);
+  }
+
   static void SetHooks(WinSystem& system, WinSystem::GuiCompositeBackendTestHooks hooks)
   {
     system.SetGuiCompositeBackendTestHooks(std::move(hooks));
@@ -475,6 +483,124 @@ void Activate(Fixture& fixture,
   ASSERT_EQ(fixture.participant.Commit(lease, request.authorization),
             GuiCompositeParticipantStatus::COMMITTED);
   CTestWaylandGuiCompositeGlLifecycleAccess::Synchronize(fixture.system);
+}
+
+class CGeometryPublicationWindowSystem : public CWinSystemWaylandEGLContextGL
+{
+public:
+  bool UseLimitedColor() override { return false; }
+};
+
+PresentationTargetIdentity FocusTestPqIdentity()
+{
+  const PresentationTargetOutputProjection projection{
+      OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020, OutputColorTransfer::PQ,
+      OutputColorRange::FULL, OutputEncoding::PQ_BT2020};
+  return *BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{1},
+      KODI::WINDOWING::PresentationDrawableGeneration{2}, projection,
+      *BuildPresentationTargetFormatAlphaRequirements(projection));
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, FocusConfigurePreservesDrawableLifetime)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CGeometryPublicationWindowSystem system;
+  const OpenGLContextLifetimeSnapshot context{1, OpenGLContextLifetimeState::CURRENT};
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, context, {3840, 2160}, true);
+  const auto first = system.GetOpenGLRenderSurfaceLifetimeSnapshot();
+  ASSERT_TRUE(first.IsCurrent());
+  for (int i = 0; i < 2; ++i)
+  {
+    CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, context, {3840, 2160});
+    EXPECT_EQ(system.GetOpenGLRenderSurfaceLifetimeSnapshot().surfaceGeneration,
+              first.surfaceGeneration);
+  }
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, DrawableResizeAndReplacementAdvanceLifetime)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  CGeometryPublicationWindowSystem system;
+  const OpenGLContextLifetimeSnapshot context{1, OpenGLContextLifetimeState::CURRENT};
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, context, {3840, 2160}, true);
+  const auto first = system.GetOpenGLRenderSurfaceLifetimeSnapshot();
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, context, {1920, 1080});
+  const auto resized = system.GetOpenGLRenderSurfaceLifetimeSnapshot();
+  EXPECT_GT(resized.surfaceGeneration, first.surfaceGeneration);
+  EXPECT_EQ(resized.pixelWidth, 1920U);
+  EXPECT_EQ(resized.pixelHeight, 1080U);
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, context, {1920, 1080}, true);
+  const auto replaced = system.GetOpenGLRenderSurfaceLifetimeSnapshot();
+  EXPECT_GT(replaced.surfaceGeneration, resized.surfaceGeneration);
+  const OpenGLContextLifetimeSnapshot next{2, OpenGLContextLifetimeState::CURRENT};
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, next, {1920, 1080});
+  const auto recreated = system.GetOpenGLRenderSurfaceLifetimeSnapshot();
+  EXPECT_GT(recreated.surfaceGeneration, replaced.surfaceGeneration);
+  EXPECT_EQ(recreated.contextGeneration, 2U);
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, {}, {1920, 1080});
+  EXPECT_FALSE(system.GetOpenGLRenderSurfaceLifetimeSnapshot().IsCurrent());
+  CTestWaylandGuiCompositeGlLifecycleAccess::ObserveDrawable(system, next, {1920, 1080});
+  EXPECT_GT(system.GetOpenGLRenderSurfaceLifetimeSnapshot().surfaceGeneration,
+            recreated.surfaceGeneration);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, FocusConfigurePreservesActivePqTarget)
+{
+  CGeometryPublicationWindowSystem system;
+  auto& authority = system.GetPresentationTargetAuthority();
+  const auto identity = FocusTestPqIdentity();
+  ASSERT_EQ(authority.PublishSemanticTarget(identity), PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto before = authority.Snapshot();
+  ASSERT_TRUE(before.active);
+  for (int i = 0; i < 2; ++i)
+  {
+    EXPECT_EQ(system.PublishGuiPresentationTarget(identity.surface, identity.drawable),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    const auto after = authority.Snapshot();
+    ASSERT_TRUE(after.active);
+    EXPECT_EQ(after.active->generation, before.active->generation);
+    EXPECT_EQ(after.active->identity, identity);
+    EXPECT_TRUE(after.active->AdmitsNewUse());
+    EXPECT_FALSE(after.retiring);
+    EXPECT_FALSE(after.preparing);
+  }
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, FocusConfigurePreservesPreparingPqTarget)
+{
+  CGeometryPublicationWindowSystem system;
+  auto& authority = system.GetPresentationTargetAuthority();
+  const auto identity = FocusTestPqIdentity();
+  const auto preparing = authority.BeginPreparing(identity);
+  ASSERT_TRUE(preparing);
+  EXPECT_EQ(system.PublishGuiPresentationTarget(identity.surface, identity.drawable),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto after = authority.Snapshot();
+  EXPECT_FALSE(after.active);
+  ASSERT_TRUE(after.preparing);
+  EXPECT_EQ(after.preparing->generation, *preparing);
+  EXPECT_EQ(after.preparing->identity, identity);
+  EXPECT_FALSE(after.retiring);
+}
+
+TEST(TestWaylandGuiCompositeGlLifecycle, ChangedDrawableStillPublishesCompatibilitySuccessor)
+{
+  CGeometryPublicationWindowSystem system;
+  auto& authority = system.GetPresentationTargetAuthority();
+  const auto identity = FocusTestPqIdentity();
+  ASSERT_EQ(authority.PublishSemanticTarget(identity), PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto active = authority.Snapshot().active;
+  ASSERT_TRUE(active);
+  const KODI::WINDOWING::PresentationDrawableGeneration next{3};
+  EXPECT_EQ(system.PublishGuiPresentationTarget(identity.surface, next),
+            PresentationTargetCoordinatorResult::ACCEPTED);
+  const auto after = authority.Snapshot();
+  ASSERT_TRUE(after.active);
+  EXPECT_EQ(after.active->identity.drawable, next);
+  EXPECT_NE(after.active->generation, active->generation);
+  ASSERT_TRUE(after.retiring);
+  EXPECT_EQ(after.retiring->generation, active->generation);
 }
 
 TEST(TestWaylandGuiCompositeGlLifecycle,

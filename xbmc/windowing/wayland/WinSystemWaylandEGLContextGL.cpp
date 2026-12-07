@@ -369,14 +369,33 @@ void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime()
 }
 
 void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime(
-    CSizeInt physicalExtent)
+    CSizeInt physicalExtent, bool replacement)
 {
-  const auto context = m_openGLContextLifetime.Snapshot();
-  if (!context.IsCurrent() || physicalExtent.Width() <= 0 || physicalExtent.Height() <= 0 ||
-      m_nextOpenGLRenderSurfaceGeneration == std::numeric_limits<uint64_t>::max())
+  UpdateOpenGLRenderSurfaceLifetime(m_openGLContextLifetime.Snapshot(), physicalExtent,
+                                    replacement);
+}
+
+void CWinSystemWaylandEGLContextGL::UpdateOpenGLRenderSurfaceLifetime(
+    const OpenGLContextLifetimeSnapshot& context, CSizeInt physicalExtent, bool replacement)
+{
+  if (!context.IsCurrent() || physicalExtent.Width() <= 0 || physicalExtent.Height() <= 0)
   {
     // A missing drawable is not an old drawable. Consumers fail closed until
     // the window system publishes a new committed lifetime.
+    m_openGLRenderSurfaceLifetime = {};
+    return;
+  }
+
+  // Shell activation/configure notifications can repeat the same committed size.
+  // Only the owner of an actual replacement may advance a same-size lifetime.
+  if (!replacement && m_openGLRenderSurfaceLifetime.IsCurrent() &&
+      m_openGLRenderSurfaceLifetime.contextGeneration == context.generation &&
+      m_openGLRenderSurfaceLifetime.pixelWidth == static_cast<uint32_t>(physicalExtent.Width()) &&
+      m_openGLRenderSurfaceLifetime.pixelHeight == static_cast<uint32_t>(physicalExtent.Height()))
+    return;
+
+  if (m_nextOpenGLRenderSurfaceGeneration == std::numeric_limits<uint64_t>::max())
+  {
     m_openGLRenderSurfaceLifetime = {};
     return;
   }
@@ -390,6 +409,30 @@ void CWinSystemWaylandEGLContextGL::PublishOpenGLRenderSurfaceLifetime(
              m_openGLRenderSurfaceLifetime.pixelWidth, m_openGLRenderSurfaceLifetime.pixelHeight);
 }
 
+KODI::VIDEO::PresentationTargetCoordinatorResult
+CWinSystemWaylandEGLContextGL::PublishGuiPresentationTarget(
+    const std::optional<KODI::WINDOWING::PresentationSurfaceIdentity>& surface,
+    const std::optional<KODI::WINDOWING::PresentationDrawableGeneration>& drawable)
+{
+  using namespace KODI::VIDEO;
+  // This hook observes geometry, not output intent. A repeated configure must
+  // not nominate an SDR compatibility target over an already active/preparing
+  // HDR target for the exact same drawable. RenderManager's correlated output
+  // reconciliation remains responsible for real encoding transitions.
+  if (surface && drawable && surface->IsValid() && drawable->IsValid())
+  {
+    const auto targets = GetPresentationTargetAuthority().Snapshot();
+    const auto matchesHdrDrawable = [&](const auto& target) {
+      return target && target->identity.surface == *surface &&
+             target->identity.drawable == *drawable &&
+             target->identity.output.surfaceEncoding != OutputSurfaceEncoding::SDR;
+    };
+    if (matchesHdrDrawable(targets.active) || matchesHdrDrawable(targets.preparing))
+      return PresentationTargetCoordinatorResult::ACCEPTED;
+  }
+  return CWinSystemBase::PublishGuiPresentationTarget(surface, drawable);
+}
+
 void CWinSystemWaylandEGLContextGL::SetContextSize(CSizeInt size)
 {
   CWinSystemWaylandEGLContext::SetContextSize(size);
@@ -401,9 +444,8 @@ void CWinSystemWaylandEGLContextGL::SetContextSize(CSizeInt size)
     CRenderSystemGL::ResetRenderSystem(size.Width(), size.Height());
   }
 
-  // A committed Wayland drawable resize is a replacement lifetime even where
-  // a native EGL surface happens to retain the same handle.
-  PublishOpenGLRenderSurfaceLifetime(size);
+  // This is a size observation, not an explicit EGL surface replacement.
+  PublishOpenGLRenderSurfaceLifetime(size, false);
 }
 
 void CWinSystemWaylandEGLContextGL::SetVSyncImpl(bool enable)
