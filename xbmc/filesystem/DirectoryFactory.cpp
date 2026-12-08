@@ -62,6 +62,7 @@
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
 #include "utils/log.h"
+#include "video/VideoInfoTag.h"
 
 #ifdef TARGET_POSIX
 #include "platform/posix/filesystem/PosixDirectory.h"
@@ -128,14 +129,26 @@ IDirectory* CDirectoryFactory::Create(const CURL& url)
 bool CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(const CFileItem& item)
 {
   const CURL& url = item.GetDynURL();
-  // An explicitly supplied opaque HTTP video with lookup disabled has no file
-  // extension to select an archive, playlist, audiobook or binary add-on
-  // file-directory. Keep all other sources on the discovery path, including
-  // URLs carrying MIME hints and directory-like paths.
-  return item.IsFolder() || !item.HasVideoInfoTag() || item.ContentLookup() ||
-         !item.GetMimeType().empty() || (!url.IsProtocol("http") && !url.IsProtocol("https")) ||
-         url.GetFileName().empty() || url.GetFileName().ends_with('/') ||
-         !URIUtils::GetExtension(url).empty() || url.HasOption("mimetype");
+  // Preserve the existing opaque HTTP video contract and all MIME hints.
+  if (item.IsFolder() || !item.HasVideoInfoTag() || item.ContentLookup() ||
+      !item.GetMimeType().empty() || (!url.IsProtocol("http") && !url.IsProtocol("https")) ||
+      url.GetFileName().empty() || url.GetFileName().ends_with('/') || url.HasOption("mimetype"))
+    return true;
+
+  if (URIUtils::GetExtension(url).empty())
+    return false;
+
+  // A named item requires stronger evidence than an opaque URL: explicit
+  // playable video metadata, no music tag, and no applicable file-directory
+  // handler. Keep path substitution on the existing discovery path.
+  const auto& mediaType = item.GetVideoInfoTag()->m_type;
+  if (item.HasMusicInfoTag() ||
+      (mediaType != "movie" && mediaType != "episode" && mediaType != "musicvideo" &&
+       mediaType != "video") ||
+      CURL(URIUtils::SubstitutePath(url)).Get() != url.Get())
+    return true;
+
+  return !CFileDirectoryFactory::CanSkipNamedVideoDiscovery(url);
 }
 
 IDirectory* CDirectoryFactory::CreateForPlayback(const CFileItem& item)
@@ -143,7 +156,10 @@ IDirectory* CDirectoryFactory::CreateForPlayback(const CFileItem& item)
   if (NeedsFileDirectoryDiscoveryForPlayback(item))
     return Create(item);
 
-  CLog::LogF(LOGDEBUG, "Skipping file-directory discovery for opaque HTTP playback");
+  if (URIUtils::GetExtension(item.GetDynURL()).empty())
+    CLog::LogF(LOGDEBUG, "Skipping file-directory discovery for opaque HTTP playback");
+  else
+    CLog::LogF(LOGDEBUG, "Skipping file-directory discovery for named HTTP video playback");
   return Create(item.GetDynURL(), false);
 }
 

@@ -22,5 +22,8 @@ public:
   CFileDirectoryFactory(void);
   virtual ~CFileDirectoryFactory(void);
   static IFileDirectory* Create(const CURL& url, CFileItem* pItem, const std::string& strMask="");
+
+  // Metadata-only check for the explicitly supported named video route. No VFS I/O.
+  static bool CanSkipNamedVideoDiscovery(const CURL& url);
 };
 }

@@ -8,6 +8,7 @@
 
 #include "FileItem.h"
 #include "FileItemList.h"
+#include "URL.h"
 #include "filesystem/Directory.h"
 #include "filesystem/DirectoryFactory.h"
 #include "filesystem/IDirectory.h"
@@ -91,3 +92,75 @@ TEST(TestDirectory, BlurayResolve)
   }
 }
 #endif
+
+TEST(TestDirectory, PlaybackDiscoverySkipsExplicitNamedMatroska)
+{
+  for (const auto* path : {"https://example.invalid/media/episode.mkv",
+                          "http://example.invalid/media/EPISODE.MKV",
+                          "https://example.invalid/media/episode.mkv?token=test"})
+  {
+    CFileItem item(path, false);
+    item.GetVideoInfoTag()->m_type = "episode";
+    item.SetContentLookup(false);
+    item.SetMimeType("");
+    EXPECT_FALSE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item)) << path;
+  }
+}
+
+TEST(TestDirectory, PlaybackDiscoveryPreservesNamedAmbiguousRoutes)
+{
+  CFileItem item("https://example.invalid/media/movie.mkv", false);
+  item.SetMimeType("");
+  item.SetContentLookup(false);
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.GetVideoInfoTag(); // Merely allocating a video tag is not explicit classification.
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.GetVideoInfoTag()->m_type = "movie";
+  EXPECT_FALSE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetContentLookup(true);
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetContentLookup(false);
+  item.SetMimeType("video/x-matroska");
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetMimeType("");
+  CURL hinted("https://example.invalid/media/movie.mkv");
+  hinted.SetOption("mimetype", "audio/x-mpegurl");
+  item.SetDynPath(hinted.Get());
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetDynPath("https://example.invalid/media/movie.mkv");
+  item.SetFolder(true);
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetFolder(false);
+  item.GetMusicInfoTag();
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+}
+
+TEST(TestDirectory, PlaybackDiscoveryPreservesSpecialNamedExtensions)
+{
+  for (const auto* path : {"https://example.invalid/list.m3u8", "https://example.invalid/list.m3u",
+                          "https://example.invalid/archive.zip", "https://example.invalid/archive.rar",
+                          "https://example.invalid/disc.iso", "https://example.invalid/book.m4b",
+                          "https://example.invalid/book.mka", "https://example.invalid/file.mp4",
+                          "https://example.invalid/unknown.ext", "https://example.invalid/movie.mkv/",
+                          "smb://example.invalid/share/movie.mkv", "plugin://example.invalid/movie.mkv"})
+  {
+    CFileItem item(path, false);
+    item.GetVideoInfoTag()->m_type = "episode";
+    item.SetMimeType("");
+    item.SetContentLookup(false);
+    EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item)) << path;
+  }
+}
+
+TEST(TestDirectory, PlaybackDiscoveryUsesCurrentNamedResolvedPath)
+{
+  CFileItem item("plugin://example.invalid/play", false);
+  item.GetVideoInfoTag()->m_type = "episode";
+  item.SetMimeType("");
+  item.SetContentLookup(false);
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetDynPath("https://example.invalid/media/episode.mkv");
+  EXPECT_FALSE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+  item.SetDynPath("https://example.invalid/media/playlist.m3u8");
+  EXPECT_TRUE(XFILE::CDirectoryFactory::NeedsFileDirectoryDiscoveryForPlayback(item));
+}

@@ -92,6 +92,39 @@ CFileDirectoryFactory::CFileDirectoryFactory(void) = default;
 
 CFileDirectoryFactory::~CFileDirectoryFactory(void) = default;
 
+bool CFileDirectoryFactory::CanSkipNamedVideoDiscovery(const CURL& url)
+{
+  // Initially qualify Matroska only. Unlike arbitrary video extensions, its
+  // built-in file-directory route is explicitly limited to Music sources below.
+  std::string extension = URIUtils::GetExtension(url);
+  StringUtils::ToLower(extension);
+  if (extension != ".mkv" || IsUnderMusicSource(url.Get()))
+    return false;
+
+  // Match the extension dispatch in Create(). A registered track decoder or
+  // file-directory VFS add-on may reinterpret even a recognised video suffix.
+  // Do not instantiate/probe either handler just to decide whether to skip I/O.
+  if (CServiceBroker::IsAddonInterfaceUp())
+  {
+    if (!CServiceBroker::GetExtsMimeSupportList()
+             .GetExtensionSupportedAddonInfos(extension, CExtsMimeSupportList::FilterSelect::hasTracks)
+             .empty())
+      return false;
+
+    for (const auto& vfsAddon : CServiceBroker::GetVFSAddonCache().GetAddonInstances())
+    {
+      if (vfsAddon->HasFileDirectories())
+      {
+        const auto extensions = StringUtils::Split(vfsAddon->GetExtensions(), "|");
+        if (std::ranges::find(extensions, extension) != extensions.end())
+          return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 // return NULL + set pItem->IsFolder() to remove it completely from list.
 IFileDirectory* CFileDirectoryFactory::Create(const CURL& url, CFileItem* pItem, const std::string& strMask)
 {
