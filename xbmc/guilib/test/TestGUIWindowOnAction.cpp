@@ -7429,6 +7429,235 @@ TEST(TestGUIWindowTransition, DormantDialogsDoNotProcessButCloseAndPollingObliga
   dormant->ClearVisibilityCondition();
 }
 
+TEST(TestGUIWindowTransition, EmptyProcessedRegionsDoNotPublishGuiWork)
+{
+  class CZeroAgeWinSystem : public CTestWinSystem
+  {
+  public:
+    CZeroAgeWinSystem()
+    {
+      static_cast<CTestRenderSystem*>(GetRenderSystem())->backend = RenderBackend::VULKAN;
+    }
+    const std::string GetName() override { return "wayland-vulkan"; }
+    int GetBufferAge() override { return 0; }
+  };
+
+  // Model an external dialog whose processing continues while it is inactive.
+  // Processing must still run, even when none of its regions cover pixels.
+  class CExternalDialog : public CGUIWindow
+  {
+  public:
+    CExternalDialog() : CGUIWindow(5494, "") {}
+    bool IsDialog() const override { return true; }
+    void DoProcess(unsigned int, CDirtyRegionList& regions) override
+    {
+      ++calls;
+      if (!emit)
+        return;
+      regions.emplace_back();
+      regions.emplace_back(4.0f, 8.0f, 4.0f, 20.0f);
+      regions.emplace_back(4.0f, 8.0f, 20.0f, 8.0f);
+      if (realRegion)
+        regions.emplace_back(4.25f, 8.25f, 4.75f, 8.75f);
+    }
+    bool emit{false};
+    bool realRegion{false};
+    unsigned int calls{0};
+  };
+
+  CZeroAgeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  struct CRegisteredWindowCleanup
+  {
+    CGUIWindowManager& manager;
+    ~CRegisteredWindowCleanup()
+    {
+      for (const int id : {5494, WINDOW_DIALOG_VIDEO_OSD, WINDOW_FULLSCREEN_VIDEO})
+      {
+        if (manager.GetWindow(id))
+          manager.Remove(id);
+      }
+    }
+  } cleanup{manager};
+
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
+  auto* external = new CExternalDialog();
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(osd));
+  ASSERT_TRUE(manager.Add(external));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  unsigned int time = 1;
+  for (unsigned int i = 0; i < 4; ++i)
+  {
+    manager.Process(time++);
+    ASSERT_TRUE(manager.Render());
+    manager.AfterRender();
+  }
+  ASSERT_FALSE(manager.HasDirtyRegions());
+  ASSERT_FALSE(manager.HasUnrenderedGuiChanges());
+  ASSERT_FALSE(external->IsDialogRunning());
+
+  external->emit = true;
+  const auto before = external->calls;
+  for (unsigned int i = 0; i < 3; ++i)
+  {
+    manager.Process(time++);
+    EXPECT_FALSE(manager.HasDirtyRegions()) << "Empty processed regions";
+    EXPECT_FALSE(manager.HasUnrenderedGuiChanges()) << "Empty processed regions";
+  }
+  EXPECT_EQ(external->calls, before + 3);
+
+  // Preserve real geometry, even subpixel geometry, in a mixed contribution.
+  external->realRegion = true;
+  manager.Process(time++);
+  EXPECT_TRUE(manager.HasDirtyRegions());
+  EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  external->realRegion = false;
+  manager.Process(time++);
+  EXPECT_FALSE(manager.HasDirtyRegions()) << "Empty processed regions";
+  // A subsequent empty traversal cannot retire the prior real obligation.
+  EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
+
+  // Explicit publication and invalidation are separate authorities.
+  manager.RequestGuiPublication();
+  manager.Process(time++);
+  EXPECT_TRUE(manager.HasPendingGuiPublication());
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  EXPECT_FALSE(manager.HasPendingGuiPublication());
+  manager.MarkDirty();
+  manager.Process(time++);
+  EXPECT_TRUE(manager.HasPendingInvalidation());
+  EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  EXPECT_FALSE(manager.HasPendingInvalidation());
+  EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
+}
+
+TEST(TestGUIWindowTransition, DetachedPythonDialogDoesNotPublishPrivateAnimationDamage)
+{
+  // Model a Python-owned dialog which remains in the window registry and
+  // processes an animated image even though it cannot be rendered.
+  class CExternalDialog : public CGUIWindow
+  {
+  public:
+    CExternalDialog() : CGUIWindow(WINDOW_PYTHON_START, "") {}
+    bool IsDialog() const override { return true; }
+    bool IsDialogRunning() const override { return running; }
+    void DoProcess(unsigned int, CDirtyRegionList& dirtyregions) override
+    {
+      ++calls;
+      if (onProcess)
+        onProcess();
+      if (emit)
+        dirtyregions.emplace_back(CRect(1420, 1094, 1499, 1173));
+    }
+    bool running{false};
+    bool emit{false};
+    unsigned int calls{0};
+    std::function<void()> onProcess;
+  };
+  class CZeroAgeWinSystem : public CTestWinSystem
+  {
+  public:
+    CZeroAgeWinSystem()
+    {
+      static_cast<CTestRenderSystem*>(GetRenderSystem())->backend = RenderBackend::VULKAN;
+    }
+    const std::string GetName() override { return "wayland-vulkan"; }
+    int GetBufferAge() override { return 0; }
+  };
+
+  CZeroAgeWinSystem winSystem;
+  CScopedWinSystemRegistration winRegistration(winSystem);
+  CScopedGUIRegistration guiRegistration;
+  CScopedSettingsComponentRegistration settingsRegistration;
+  CScopedAppMessengerRegistration messengerRegistration;
+  CTestGUIComponent gui;
+  auto& manager = gui.GetWindowManager();
+  struct Cleanup
+  {
+    CGUIWindowManager& manager;
+    ~Cleanup()
+    {
+      manager.RemoveDialog(WINDOW_PYTHON_START);
+      for (const int id : {WINDOW_PYTHON_START, WINDOW_DIALOG_VIDEO_OSD, WINDOW_FULLSCREEN_VIDEO})
+      {
+        if (manager.GetWindow(id))
+          manager.Remove(id);
+      }
+    }
+  } cleanup{manager};
+  auto* fullscreen = new CTestAnimatedWindow(WINDOW_FULLSCREEN_VIDEO);
+  auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
+  auto* dialog = new CExternalDialog;
+  ASSERT_TRUE(manager.Add(fullscreen));
+  ASSERT_TRUE(manager.Add(osd));
+  ASSERT_TRUE(manager.Add(dialog));
+  manager.ActivateWindow(WINDOW_FULLSCREEN_VIDEO);
+  unsigned int time = 1;
+  for (unsigned int i = 0; i < 4; ++i)
+  {
+    manager.Process(time++);
+    ASSERT_TRUE(manager.Render());
+    manager.AfterRender();
+  }
+  ASSERT_FALSE(manager.HasDirtyRegions());
+  ASSERT_FALSE(manager.HasUnrenderedGuiChanges());
+  const auto before = dialog->calls;
+  dialog->emit = true;
+
+  manager.Process(time++);
+  EXPECT_EQ(dialog->calls, before + 1u);
+  EXPECT_FALSE(manager.HasDirtyRegions()) << "Detached animation is not screen damage";
+  EXPECT_FALSE(manager.HasUnrenderedGuiChanges()) << "Detached animation is not screen damage";
+  manager.Process(time++);
+  EXPECT_EQ(dialog->calls, before + 2u);
+  EXPECT_FALSE(manager.HasDirtyRegions()) << "Detached animation is not screen damage";
+  EXPECT_FALSE(manager.HasUnrenderedGuiChanges()) << "Detached animation is not screen damage";
+
+  // A dialog becoming registered during the same traversal must publish its
+  // region. The conservative path also retains registered inactive damage.
+  dialog->onProcess = [&]() { manager.RegisterDialog(dialog); };
+  manager.Process(time++);
+  EXPECT_TRUE(manager.HasDirtyRegions());
+  dialog->onProcess = {};
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  manager.Process(time++);
+  EXPECT_TRUE(manager.HasDirtyRegions());
+
+  dialog->running = true;
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  manager.Process(time++);
+  EXPECT_TRUE(manager.HasDirtyRegions());
+
+  // Explicit removal invalidates the previous composition independently of
+  // the dialog's local dirty list; subsequent dormant passes are quiet.
+  dialog->running = false;
+  manager.RemoveDialog(WINDOW_PYTHON_START);
+  manager.Process(time++);
+  EXPECT_TRUE(manager.HasPendingInvalidation());
+  EXPECT_TRUE(manager.HasDirtyRegions());
+  ASSERT_TRUE(manager.Render());
+  manager.AfterRender();
+  manager.Process(time++);
+  EXPECT_EQ(dialog->calls, before + 7u);
+  EXPECT_FALSE(manager.HasDirtyRegions()) << "Detached animation is not screen damage";
+  EXPECT_FALSE(manager.HasUnrenderedGuiChanges()) << "Detached animation is not screen damage";
+}
+
 TEST(TestGUIWindowTransition, ProcessingSnapshotSurvivesDialogReplacement)
 {
   class CTrackedDialog : public CGUIWindow

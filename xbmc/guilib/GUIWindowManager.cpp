@@ -2187,7 +2187,30 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
       if (!visibilityOnly && !settled && !completeObservation)
         observeOpaque();
       const size_t before = recordDiagnostics ? m_dirtyregions.size() : 0;
-      window->DoProcess(currentTime, m_dirtyregions);
+      // Python dialogs outside the active dialog registry may continue to
+      // process controls (including animations) without taking part in the
+      // rendered composition. Keep their processing and dependency observations,
+      // but do not turn private dirty regions into screen publication demand.
+      // Native dialogs retain their explicit final close-region contract.
+      const auto detachedPythonDialog = [&]()
+      {
+        return !dialog && IsPythonWindow(window->GetID()) && !IsNested() &&
+               window->GetID() != GetActiveWindow() && !window->m_dialogRegistrationIdentity &&
+               !window->IsDialogRunning() && !window->IsWindowClosing();
+      };
+      if (detachedPythonDialog())
+      {
+        CDirtyRegionList privateDirtyRegions;
+        window->DoProcess(currentTime, privateDirtyRegions);
+        // Visibility callbacks can register or activate a dialog while it is
+        // being processed. Preserve all contributions in that case. Explicit
+        // invalidation and registration/removal still have their own latches.
+        if (!detachedPythonDialog())
+          m_dirtyregions.insert(m_dirtyregions.end(), privateDirtyRegions.begin(),
+                                privateDirtyRegions.end());
+      }
+      else
+        window->DoProcess(currentTime, m_dirtyregions);
       if ((visibilityOnly && !dialog->HasDormantVisibilityOnlyState()) ||
           (settled && !dialog->HasSettledVisibilityProcessingState()) ||
           (completeObservation && !dialog->HasCompleteDeferredProcessingObservation()))
@@ -2223,6 +2246,15 @@ KODI::GUILIB::GUIProcessingObservation CGUIWindowManager::Process(unsigned int c
     AssignRenderDepth(pWindow);
   }
   m_renderDepthDeferred = deferDepth;
+
+  // A processing contribution is not necessarily a pixel invalidation. Match
+  // the dirty-region tracker's admission rule before publishing GUI work:
+  // empty regions (including those from inactive or animated controls) cannot
+  // require a new image. Keep control traversal, prior unrendered work and
+  // explicit publication/invalidation requests independent of this filter.
+  m_dirtyregions.erase(std::remove_if(m_dirtyregions.begin(), m_dirtyregions.end(),
+                                     [](const CDirtyRegion& region) { return region.IsEmpty(); }),
+                       m_dirtyregions.end());
 
   if (!m_dirtyregions.empty())
   {
