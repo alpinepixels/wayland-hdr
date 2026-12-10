@@ -22,6 +22,7 @@ struct State
   VkResult flushResult{VK_SUCCESS};
   VkResult samplerResult{VK_SUCCESS};
   VkResult descriptorResult{VK_SUCCESS};
+  VkDeviceSize imageAllocationBytes{};
   int imageCreates{};
   int imageDestroys{};
   int imageViews{};
@@ -69,7 +70,7 @@ inline VkResult VKAPI_PTR CreateImage(VkDevice d, const VkImageCreateInfo* i,
 inline void VKAPI_PTR DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks* a)
 { ++g_state->imageDestroys; if (!g_state->logicalDeviceValid) ++g_state->invalidNativeDestructions; TEST::DestroyImage(d, i, a); }
 inline void VKAPI_PTR ImageRequirements(VkDevice d, VkImage i, VkMemoryRequirements* p)
-{ TEST::Requirements(d, i, p); }
+{ TEST::Requirements(d, i, p); if (g_state->imageAllocationBytes) p->size = g_state->imageAllocationBytes; }
 inline VkResult VKAPI_PTR AllocateImageMemory(VkDevice d, const VkMemoryAllocateInfo* i,
                                               const VkAllocationCallbacks* a, VkDeviceMemory* p)
 {
@@ -169,7 +170,7 @@ public:
   std::unique_ptr<VulkanGuiTextureResolver> resolver;
   bool valid{true};
 
-  explicit Fixture(std::size_t descriptorCapacity = 8)
+  explicit Fixture(std::size_t descriptorCapacity = 8, VkDeviceSize residentImageBudget = 0)
   {
     state.command.counter = 0;
     g_state = &state; TEST::g_state = &state.command;
@@ -184,21 +185,22 @@ public:
     valid = samplers->Initialize() == VulkanGuiSamplerBankStatus::SUCCESS && valid;
     valid = descriptors->Initialize() == VulkanGuiDescriptorPoolStatus::SUCCESS && valid;
     resolver = std::make_unique<VulkanGuiTextureResolver>(Identity(), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
-                                                           *commandPool, *completion, *samplers, *descriptors, UploadApi());
+                                                           *commandPool, *completion, *samplers, *descriptors, UploadApi(), residentImageBudget);
   }
   ~Fixture() { resolver.reset(); descriptors.reset(); samplers.reset(); completion.reset(); commandPool.reset(); queue.reset(); TEST::g_state = nullptr; g_state = nullptr; }
-  VulkanGuiTextureSourceSnapshot Source(uint32_t width = 2, uint32_t height = 2)
+  VulkanGuiTextureSourceSnapshot Source(uint32_t width = 2, uint32_t height = 2,
+                                        XB_FMT format = XB_FMT_RGBA8)
   {
     ScopedVulkanGuiTextureTestServices services;
     class SourceTexture final : public CTexture
     {
     public:
-      SourceTexture(uint32_t w, uint32_t h) : CTexture(w, h, XB_FMT_RGBA8) {}
+      SourceTexture(uint32_t w, uint32_t h, XB_FMT format) : CTexture(w, h, format) {}
       void CreateTextureObject() override {} void DestroyTextureObject() override {} void LoadToGPU() override {}
       void BindToUnit(unsigned int) override {}
-    } texture(width, height);
+    } texture(width, height, format);
     std::vector<uint8_t> pixels(static_cast<size_t>(texture.GetTextureWidth()) * texture.GetTextureHeight() * 4, 7);
-    texture.Update(width, height, texture.GetTextureWidth() * 4, XB_FMT_RGBA8, pixels.data(), false);
+    texture.Update(width, height, texture.GetTextureWidth() * 4, format, pixels.data(), false);
     return CaptureVulkanGuiTextureSourceSnapshot(texture).snapshot;
   }
   void Complete() { state.command.counter = completion->LastAllocatedValue(); }

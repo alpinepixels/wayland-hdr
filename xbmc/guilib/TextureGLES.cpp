@@ -337,8 +337,7 @@ void CGLESTexture::LoadToGPU()
 
   if (!m_bCacheMemory && !CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention())
   {
-    KODI::MEMORY::AlignedFree(m_pixels);
-    m_pixels = NULL;
+    ReleasePixels();
   }
 
   m_loadedToGPU = true;
@@ -436,7 +435,7 @@ TextureFormat CGLESTexture::GetFormatGLES20(KD_TEX_FMT textureFormat)
     else
 #endif
     {
-      SwapBlueRed(m_pixels, m_textureHeight, GetPitch());
+      SwapBlueRed(GetPixels(), m_textureHeight, GetPitch());
       glFormat.format = glFormat.internalFormat = GL_RGBA;
     }
   }

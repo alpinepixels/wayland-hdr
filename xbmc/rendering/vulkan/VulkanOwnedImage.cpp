@@ -94,6 +94,7 @@ VulkanOwnedImage::VulkanOwnedImage(VkPhysicalDevice physicalDevice,
                                    VkImage image,
                                    VkDeviceMemory memory,
                                    VkImageView view,
+                                   VkDeviceSize allocationBytes,
                                    VulkanOwnedImageNativeApi api) noexcept
   : m_physicalDevice(physicalDevice),
     m_device(device),
@@ -105,6 +106,7 @@ VulkanOwnedImage::VulkanOwnedImage(VkPhysicalDevice physicalDevice,
     m_image(image),
     m_memory(memory),
     m_view(view),
+    m_allocationBytes(allocationBytes),
     m_api(api)
 {
 }
@@ -126,6 +128,7 @@ VulkanOwnedImage::VulkanOwnedImage(VulkanOwnedImage&& other) noexcept
     m_image(std::exchange(other.m_image, VK_NULL_HANDLE)),
     m_memory(std::exchange(other.m_memory, VK_NULL_HANDLE)),
     m_view(std::exchange(other.m_view, VK_NULL_HANDLE)),
+    m_allocationBytes(std::exchange(other.m_allocationBytes, 0)),
     m_api(other.m_api)
 {
   other.m_executionContext = {};
@@ -147,6 +150,7 @@ VulkanOwnedImage& VulkanOwnedImage::operator=(VulkanOwnedImage&& other) noexcept
     m_image = std::exchange(other.m_image, VK_NULL_HANDLE);
     m_memory = std::exchange(other.m_memory, VK_NULL_HANDLE);
     m_view = std::exchange(other.m_view, VK_NULL_HANDLE);
+    m_allocationBytes = std::exchange(other.m_allocationBytes, 0);
     m_api = other.m_api;
     other.m_executionContext = {};
   }
@@ -170,6 +174,7 @@ void VulkanOwnedImage::Reset() noexcept
   m_image = VK_NULL_HANDLE;
   m_memory = VK_NULL_HANDLE;
   m_generation = 0;
+  m_allocationBytes = 0;
 }
 
 void VulkanOwnedImage::CommitCompletedLayout(VkImageLayout expectedOld,
@@ -192,6 +197,7 @@ void VulkanOwnedImage::AbandonForDeviceTeardown() noexcept
   m_device = VK_NULL_HANDLE;
   m_physicalDevice = VK_NULL_HANDLE;
   m_generation = 0;
+  m_allocationBytes = 0;
 }
 
 VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& api,
@@ -328,7 +334,7 @@ VulkanOwnedImageResult CreateVulkanOwnedImage(const VulkanOwnedImageNativeApi& a
   const uint64_t generation = NextGeneration();
   result.image = std::unique_ptr<VulkanOwnedImage>(new VulkanOwnedImage(
       physicalDevice, device, request.executionContext, generation, request.format,
-      request.extent, request.usage, image, memory, view, api));
+      request.extent, request.usage, image, memory, view, requirements.size, api));
   TraceImage(KODI::UTILS::FlightVulkanResourceReason::IMAGE_ALLOCATED,
              KODI::UTILS::FlightEvent::ADMIT, generation, request.executionContext, request.format,
              request.extent, request.usage, requirements.size, requirements.memoryTypeBits,

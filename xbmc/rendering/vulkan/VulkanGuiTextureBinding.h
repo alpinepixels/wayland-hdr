@@ -47,6 +47,13 @@ public:
   void AbandonForDeviceTeardown() const noexcept;
 
 private:
+  friend class VulkanGuiTextureResolver;
+  // Only the resolver may retain a completed image across lease-free descriptor eviction.
+  [[nodiscard]] std::unique_ptr<VulkanGuiTextureResource> RetainCompletedResource() const
+  {
+    return std::unique_ptr<VulkanGuiTextureResource>(new VulkanGuiTextureResource(
+        m_resource->m_image, m_resource->ExecutionContext(), m_resource->GuiResourceGeneration()));
+  }
   friend VulkanGuiTextureBindingStatus CreateVulkanGuiTextureBinding(
       std::unique_ptr<VulkanGuiTextureResource>&,
       VulkanGuiSamplerBank&,

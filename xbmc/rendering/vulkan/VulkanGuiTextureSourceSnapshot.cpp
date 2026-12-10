@@ -2,8 +2,11 @@
 
 #include "guilib/Texture.h"
 #include <atomic>
+#include <openssl/sha.h>
+#include <algorithm>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -25,11 +28,54 @@ uint64_t AllocateIdentity() noexcept
 }
 } // namespace
 
+std::optional<VulkanGuiTextureSourceSnapshot>
+VulkanGuiTextureSourceSnapshot::AuthenticatedMetadata() const noexcept
+{
+  if (!IsValid())
+    return std::nullopt;
+  auto metadata = WithoutDecodedPixels();
+  // Qualified artwork already has a digest recorded on the loading worker.
+  if (metadata.m_recoveryDigest)
+    return metadata;
+  std::array<uint8_t, 32> digest{};
+  if (!SHA256(Pixels().data(), Pixels().size(), digest.data()))
+    return std::nullopt;
+  metadata.m_recoveryDigest = digest;
+  return metadata;
+}
+
+std::optional<VulkanGuiTextureSourceSnapshot>
+VulkanGuiTextureSourceSnapshot::WithAuthenticatedPixels(
+    std::shared_ptr<const uint8_t> pixels, size_t bytes) const noexcept
+{
+  if (!pixels || bytes != ExpectedPixelBytes() ||
+      !MatchesRecoveredPixels({pixels.get(), bytes}))
+    return std::nullopt;
+  auto restored = *this;
+  restored.m_pixels = std::move(pixels);
+  return restored;
+}
+
+bool VulkanGuiTextureSourceSnapshot::MatchesRecoveredPixels(
+    std::span<const uint8_t> pixels) const noexcept
+{
+  if (!HasValidMetadata() || pixels.size() != ExpectedPixelBytes() || !pixels.data())
+    return false;
+  if (HasDecodedPixels())
+    return std::equal(Pixels().begin(), Pixels().end(), pixels.begin());
+  if (!m_recoveryDigest)
+    return false;
+  std::array<uint8_t, 32> digest{};
+  return SHA256(pixels.data(), pixels.size(), digest.data()) && digest == *m_recoveryDigest;
+}
+
 VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
-    const CTexture& texture) noexcept
+    const CTexture& texture, bool encodedOnly) noexcept
 {
   VulkanGuiTextureSourceSnapshotResult result;
-  if (texture.GetPixels() == nullptr || texture.GetTextureWidth() == 0 || texture.GetTextureHeight() == 0)
+  const bool retired = texture.HasRetiredArtwork();
+  if ((!encodedOnly && !retired && texture.GetPixelsReadOnly() == nullptr) ||
+      texture.GetTextureWidth() == 0 || texture.GetTextureHeight() == 0)
   {
     result.status = VulkanGuiTextureSourceSnapshotStatus::SOURCE_UNAVAILABLE;
     return result;
@@ -75,6 +121,11 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
 
   const auto width = texture.GetTextureWidth();
   const auto height = texture.GetTextureHeight();
+  if (static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / 4)
+  {
+    result.status = VulkanGuiTextureSourceSnapshotStatus::INVALID_SOURCE;
+    return result;
+  }
   const auto rowBytes = static_cast<size_t>(width) * 4;
   const auto sourcePitch = static_cast<size_t>(texture.GetPitch());
   if (rowBytes == 0 || sourcePitch < rowBytes ||
@@ -94,27 +145,56 @@ VulkanGuiTextureSourceSnapshotResult CaptureVulkanGuiTextureSourceSnapshot(
       return result;
     }
     result.snapshot.m_extent = {width, height};
+    result.snapshot.m_format = format == XB_FMT_RGBA8 ? VK_FORMAT_R8G8B8A8_UNORM
+                                                     : VK_FORMAT_B8G8R8A8_UNORM;
     result.snapshot.m_policy = policy;
     result.snapshot.m_sourceColorDomain = KODI::VIDEO::GuiSourceColorDomain::KodiGuiConvention();
-    result.snapshot.m_pixels.resize(rowBytes * height);
-    for (uint32_t y = 0; y < height; ++y)
+    result.snapshot.m_pixelBytes = rowBytes * height;
+    if (encodedOnly || retired)
     {
-      const auto* source = texture.GetPixels() + y * sourcePitch;
-      auto* destination = result.snapshot.m_pixels.data() + y * rowBytes;
-      if (format == XB_FMT_RGBA8)
+      // A retired texture can be recaptured for a new runtime or sampling
+      // generation using only its current immutable encoded authority.
+      if (format != XB_FMT_A8R8G8B8 || sourcePitch != rowBytes ||
+          (!retired && !texture.SharedImmutablePixels(result.snapshot.m_pixelBytes)))
       {
+        result = {};
+        result.status = VulkanGuiTextureSourceSnapshotStatus::SOURCE_UNAVAILABLE;
+        return result;
+      }
+      result.snapshot.m_encodedRecovery = texture.AcquireEncodedArtworkRecovery();
+      result.snapshot.m_recoveryDigest = texture.EncodedArtworkDigest();
+      if (!result.snapshot.m_encodedRecovery || !result.snapshot.m_recoveryDigest ||
+          !result.snapshot.HasValidMetadata())
+      {
+        result = {};
+        result.status = VulkanGuiTextureSourceSnapshotStatus::SOURCE_UNAVAILABLE;
+        return result;
+      }
+      result.status = VulkanGuiTextureSourceSnapshotStatus::SUCCESS;
+      return result;
+    }
+    if (sourcePitch == rowBytes)
+      result.snapshot.m_pixels = texture.SharedImmutablePixels(result.snapshot.m_pixelBytes);
+
+    if (result.snapshot.m_pixels)
+    {
+      result.snapshot.m_encodedRecovery = texture.AcquireEncodedArtworkRecovery();
+      result.snapshot.m_recoveryDigest = texture.EncodedArtworkDigest();
+    }
+
+    if (!result.snapshot.m_pixels)
+    {
+      // Dynamic, borrowed and otherwise unqualified sources retain the old
+      // independent snapshot behaviour, including row repacking.
+      auto copied = std::make_shared<std::vector<uint8_t>>(result.snapshot.m_pixelBytes);
+      for (uint32_t y = 0; y < height; ++y)
+      {
+        const auto* source = texture.GetPixelsReadOnly() + y * sourcePitch;
+        auto* destination = copied->data() + y * rowBytes;
         std::memcpy(destination, source, rowBytes);
       }
-      else
-      {
-        for (uint32_t x = 0; x < width; ++x)
-        {
-          destination[x * 4 + 0] = source[x * 4 + 2];
-          destination[x * 4 + 1] = source[x * 4 + 1];
-          destination[x * 4 + 2] = source[x * 4 + 0];
-          destination[x * 4 + 3] = source[x * 4 + 3];
-        }
-      }
+      const auto* data = copied->data();
+      result.snapshot.m_pixels = std::shared_ptr<const uint8_t>(std::move(copied), data);
     }
   }
   catch (...)

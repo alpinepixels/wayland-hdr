@@ -188,6 +188,23 @@ bool CGUITexture::AllocateOnDemand()
 {
   if (m_visible)
   { // visible, so make sure we're allocated
+    if (m_isAllocated == LARGE &&
+        std::ranges::any_of(m_texture.m_textures, [](const auto& texture) {
+          return texture && texture->NeedsArtworkReload();
+        }))
+    {
+      // Preserve the existing manager reference and requested geometry.
+      // AllocResources observes the replacement with firstRequest=false.
+      if (m_diffuse.size())
+        CServiceBroker::GetGUI()->GetTextureManager().ReleaseTexture(m_info.diffuse);
+      m_diffuse.Reset();
+      m_texture.Reset();
+      ResetAnimState();
+      Free();
+      m_invalid = true;
+      (void)AllocResources();
+      return true;
+    }
     if (!IsAllocated() || (m_isAllocated == LARGE && !m_texture.size()))
       return AllocResources();
   }

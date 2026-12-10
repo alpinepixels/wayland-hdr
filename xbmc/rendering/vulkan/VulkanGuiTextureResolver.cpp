@@ -28,8 +28,9 @@ VulkanGuiTextureResolver::VulkanGuiTextureResolver(
     GraphicsExecutionContextIdentity identity, VkPhysicalDevice physicalDevice, VkDevice device,
     VulkanCommandPool& commandPool, VulkanCompletionAuthority& completion,
     VulkanGuiSamplerBank& samplers, VulkanGuiDescriptorPool& descriptors,
-    VulkanGuiTextureUploadNativeApi uploadApi)
-  : m_identity(identity),
+    VulkanGuiTextureUploadNativeApi uploadApi, VkDeviceSize residentImageBudget)
+  : m_residentImageBudget(residentImageBudget),
+    m_identity(identity),
     m_physicalDevice(physicalDevice),
     m_device(device),
     m_commandPool(&commandPool),
@@ -54,7 +55,7 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::Resolve(
   if (!source)
     return {};
   const auto& snapshot = *source;
-  return ResolveInternal(snapshot, false, std::move(source));
+  return ResolveInternal(snapshot, false);
 }
 
 VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveForDraw(
@@ -69,13 +70,25 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveForDraw(
   if (!source)
     return {};
   const auto& snapshot = *source;
-  return ResolveInternal(snapshot, true, std::move(source));
+  return ResolveInternal(snapshot, true);
+}
+
+VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveRecovered(
+    std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source,
+    std::shared_ptr<const uint8_t> pixels, size_t bytes) noexcept
+{
+  if (!source || !source->HasValidMetadata() || !pixels ||
+      bytes != source->ExpectedPixelBytes() ||
+      !source->MatchesRecoveredPixels({pixels.get(), bytes}))
+    return {};
+  const auto& snapshot = *source;
+  return ResolveInternal(snapshot, false, std::move(pixels));
 }
 
 VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
     const VulkanGuiTextureSourceSnapshot& source,
     bool allowPendingDependency,
-    std::shared_ptr<const VulkanGuiTextureSourceSnapshot> sourceOwner) noexcept
+    std::shared_ptr<const uint8_t> recoveredPixels) noexcept
 {
   VulkanGuiTextureResolveResult result;
   const auto finish = [&](VulkanGuiTextureResolveStatus status) {
@@ -106,8 +119,8 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
       result.status = VulkanGuiTextureResolveStatus::PENDING;
     return std::move(result);
   };
-  if (!source.IsValid() || source.Identity() == 0)
-    return invalidSource("snapshot_invalid_or_zero_identity");
+  if (!source.HasValidMetadata())
+    return invalidSource("snapshot_metadata_invalid");
   if (m_retiredSources.contains(source.Identity()))
     return invalidSource("source_identity_retired");
   if (source.Extent().width == 0 || source.Extent().height == 0)
@@ -135,6 +148,13 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
       m_identity != m_samplers->ExecutionContext() || m_identity != m_descriptors->ExecutionContext())
     return finish(VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE);
 
+  // A metadata-only miss must not evict unrelated GPU resources or allocate
+  // native staging. The association must supply an authorized payload first.
+  if (!source.HasDecodedPixels() && !recoveredPixels &&
+      std::none_of(m_residentImages.begin(), m_residentImages.end(),
+                   [&](const auto& image) { return image.identity == source.Identity(); }))
+    return finish(VulkanGuiTextureResolveStatus::PIXELS_REQUIRED);
+
   // Permit one in-progress/deferred publication beyond the bounded binding
   // capacity. This allows a completed upload to be retained under pressure,
   // while preventing an unbounded queue of distinct source resources.
@@ -150,41 +170,47 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
   }
   if (activeEntries >= activeLimit)
   {
-    const uint64_t candidateIdentity = SelectEvictionCandidate(source.Identity());
-    if (candidateIdentity == 0)
-    {
+    uint64_t evictedIdentity{};
+    const auto eviction = EvictLeaseFreeReadyEntry(source.Identity(), evictedIdentity);
+    if (eviction == ReadyEvictionAttempt::NO_CANDIDATE)
       return finish(VulkanGuiTextureResolveStatus::PENDING);
-    }
-    const auto candidate = m_entries.find(candidateIdentity);
-    if (candidate == m_entries.end() || !candidate->second.binding ||
-        candidate->second.binding.use_count() != 1)
-      return finish(VulkanGuiTextureResolveStatus::PENDING);
-    const auto outstandingBefore = m_descriptors->Outstanding();
-    candidate->second.binding.reset();
-    if (m_descriptors->Outstanding() >= outstandingBefore)
-    {
-      RecordEntryLifecycle(candidateIdentity, candidate->second.state,
-                           VulkanGuiTextureResolverEntryState::ABSENT, static_cast<uint16_t>(
-                               KODI::UTILS::FlightGuiResolverOperation::EVICTION_FAILED), 0,
-                           &candidate->second);
-      m_entries.erase(candidate);
+    if (eviction == ReadyEvictionAttempt::FAILED)
       return finish(VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE);
-    }
-    RecordEntryLifecycle(candidateIdentity, candidate->second.state,
-                         VulkanGuiTextureResolverEntryState::ABSENT, static_cast<uint16_t>(
-                             KODI::UTILS::FlightGuiResolverOperation::READY_ENTRY_EVICTED), 1,
-                         &candidate->second);
-    m_entries.erase(candidate);
   }
 
   Entry entry;
   try
   {
-    entry.source = sourceOwner ? std::move(sourceOwner)
-                               : std::make_shared<const VulkanGuiTextureSourceSnapshot>(source);
+    entry.sourceIdentity = source.Identity();
+    entry.samplingPolicy = source.SamplingPolicy();
+    if (auto cached = TakeCachedImage(source.Identity()))
+    {
+      entry.completedResource = std::move(cached);
+      entry.state = VulkanGuiTextureResolverEntryState::PUBLICATION_PENDING;
+      const auto [inserted, ok] = m_entries.emplace(source.Identity(), std::move(entry));
+      if (!ok)
+        return finish(VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE);
+      const auto publication = TryPublishBinding(source.Identity(), inserted->second);
+      if (publication == PublicationAttempt::READY)
+      {
+        result.lease = VulkanGuiTextureBindingLease(inserted->second.binding);
+        return finish(VulkanGuiTextureResolveStatus::READY);
+      }
+      if (publication == PublicationAttempt::DEFERRED)
+        return finish(VulkanGuiTextureResolveStatus::PENDING);
+      m_entries.erase(inserted);
+      return finish(VulkanGuiTextureResolveStatus::FAILED_PRE_ISSUE);
+    }
+    // Capacity eviction above may itself have displaced the cached image.
+    // Never construct a native upload with a missing CPU payload.
+    if (!source.HasDecodedPixels() && !recoveredPixels)
+      return finish(VulkanGuiTextureResolveStatus::PIXELS_REQUIRED);
+    const bool recovered = bool(recoveredPixels);
     VulkanGuiTextureUploadRequest request{m_identity, m_physicalDevice, m_device, source.Extent(),
-                                          source.Pixels().data(), source.Pixels().size(),
-                                          static_cast<size_t>(source.Extent().width) * 4, 256};
+                                          recovered ? recoveredPixels.get() : source.Pixels().data(),
+                                          source.ExpectedPixelBytes(),
+                                          static_cast<size_t>(source.Extent().width) * 4, 256,
+                                          source.Format(), std::move(recoveredPixels)};
     entry.upload = std::make_shared<VulkanGuiTextureUpload>(request, *m_commandPool, *m_completion,
                                                             m_uploadApi);
     entry.upload->SetCommandOrigin(m_commandOrigin);
@@ -202,6 +228,8 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
       else
         return finish(result.status);
     }
+    entry.recoveredUpload = recovered && begin == VulkanGuiTextureUploadStatus::SUCCESS;
+    entry.uploadRecordingIdentity = entry.upload->PendingRecordingIdentity();
     const auto identity = source.Identity();
     const auto state = entry.state;
     const auto [inserted, ok] = m_entries.emplace(identity, std::move(entry));
@@ -211,6 +239,15 @@ VulkanGuiTextureResolveResult VulkanGuiTextureResolver::ResolveInternal(
                            static_cast<uint16_t>(KODI::UTILS::FlightGuiResolverOperation::
                                                      ENTRY_CREATED),
                            static_cast<uint16_t>(begin), &inserted->second);
+      if (recovered && begin == VulkanGuiTextureUploadStatus::SUCCESS)
+      {
+        try
+        {
+          CLog::Log(LOGINFO, "ARTWORK_RECOVERED_UPLOAD op=accepted id={} bytes={}",
+                    identity, source.ExpectedPixelBytes());
+        }
+        catch (...) {}
+      }
       return pendingDependency(identity, inserted->second);
     }
   }
@@ -311,6 +348,7 @@ VulkanGuiTextureResolverPollStatus VulkanGuiTextureResolver::Poll() noexcept
         continue;
       }
       entry.completedResource = std::move(resource);
+      entry.uploadCompleted = true;
       const auto previous = entry.state;
       entry.state = VulkanGuiTextureResolverEntryState::PUBLICATION_PENDING;
       RecordEntryLifecycle(it->first, previous, entry.state, 8,
@@ -363,6 +401,14 @@ VulkanGuiTextureResolverPollStatus VulkanGuiTextureResolver::Poll() noexcept
   return result;
 }
 
+bool VulkanGuiTextureResolver::HasReadyUploadWitness(uint64_t sourceIdentity) const noexcept
+{
+  const auto it = m_entries.find(sourceIdentity);
+  return it != m_entries.end() && !it->second.retired && it->second.uploadCompleted &&
+         it->second.state == VulkanGuiTextureResolverEntryState::READY &&
+         it->second.binding && it->second.binding->IsValid();
+}
+
 bool VulkanGuiTextureResolver::HasOutstandingWork() const noexcept
 {
   for (const auto& [identity, entry] : m_entries)
@@ -376,9 +422,14 @@ bool VulkanGuiTextureResolver::HasOutstandingWork() const noexcept
 
 void VulkanGuiTextureResolver::AbandonForDeviceTeardown() noexcept
 {
+  for (auto& resident : m_residentImages)
+    resident.resource->AbandonForDeviceTeardown();
+  m_residentImages.clear();
+  m_residentImageBytes = 0;
   for (auto& [identity, entry] : m_entries)
   {
     static_cast<void>(identity);
+    entry.uploadCompleted = false;
     if (entry.pendingBinding)
       entry.pendingBinding->AbandonForDeviceTeardown();
     if (entry.binding)
@@ -468,6 +519,7 @@ bool VulkanGuiTextureResolver::RetireSourceInternal(uint64_t sourceIdentity, boo
   if (sourceIdentity == 0)
     return false;
   m_retiredSources[sourceIdentity] = true;
+  static_cast<void>(TakeCachedImage(sourceIdentity, true));
   const auto it = m_entries.find(sourceIdentity);
   if (it == m_entries.end())
     return true;
@@ -518,7 +570,7 @@ VulkanGuiTextureResolver::PublicationAttempt VulkanGuiTextureResolver::TryPublis
     std::unique_ptr<VulkanGuiTextureBinding> binding;
     const auto status = CreateVulkanGuiTextureBinding(entry.completedResource, *m_samplers,
                                                        *m_descriptors,
-                                                       entry.source->SamplingPolicy(), binding);
+                                                       entry.samplingPolicy, binding);
     if (status == VulkanGuiTextureBindingStatus::SUCCESS)
     {
       try
@@ -572,7 +624,7 @@ bool VulkanGuiTextureResolver::TryCreatePendingBinding(uint64_t sourceIdentity,
                                   VulkanGuiTexturePendingBindingAdmission::UPLOAD_NOT_SUBMITTED);
     return false;
   }
-  if (!entry.source || entry.source->Identity() != sourceIdentity)
+  if (entry.sourceIdentity == 0 || entry.sourceIdentity != sourceIdentity)
   {
     RecordPendingBindingAdmission(
         sourceIdentity, entry,
@@ -608,7 +660,7 @@ bool VulkanGuiTextureResolver::TryCreatePendingBinding(uint64_t sourceIdentity,
       break;
     entry.pendingBinding = CreateVulkanGuiTexturePendingBinding(
         std::move(image), m_identity, sourceIdentity, entry.upload->GuiResourceGeneration(),
-        dependency, *m_samplers, *m_descriptors, entry.source->SamplingPolicy(), &createFailure,
+        dependency, *m_samplers, *m_descriptors, entry.samplingPolicy, &createFailure,
         &nativeResult);
     if (entry.pendingBinding ||
         createFailure != VulkanGuiTexturePendingBindingCreateFailure::DESCRIPTOR_POOL_EXHAUSTED ||
@@ -675,6 +727,23 @@ void VulkanGuiTextureResolver::RecordEntryLifecycle(
     uint16_t result,
     const Entry* entry) const noexcept
 {
+  // The recovered-upload admission log is not a GPU completion witness.
+  // Emit transitions at the existing authoritative lifecycle boundary, even
+  // with the full flight recorder disabled. Do not log recurring polls.
+  if (entry && entry->recoveredUpload && operation != 17 && operation != 16)
+  {
+    try
+    {
+      CLog::Log(LOGINFO,
+                "ARTWORK_RECOVERED_GPU id={} recording={} owner={} runtime={} context={} "
+                "operation={} result={} completed={} retired={} before={} after={}",
+                sourceIdentity, entry->uploadRecordingIdentity, m_commandOrigin.ownerIdentity,
+                m_commandOrigin.runtimeGeneration, m_identity.contextGeneration, operation, result,
+                entry->uploadCompleted, entry->retired, static_cast<unsigned>(before),
+                static_cast<unsigned>(after));
+    }
+    catch (...) {}
+  }
   if (!KODI::UTILS::FlightRecorderIsEnabled())
     return;
   const auto uploadState = entry && entry->upload
@@ -729,17 +798,71 @@ VulkanGuiTextureResolver::ReadyEvictionAttempt
 VulkanGuiTextureResolver::EvictLeaseFreeReadyEntry(uint64_t protectedSourceIdentity,
                                                     uint64_t& evictedIdentity) noexcept
 {
+  return EvictExactReadyEntry(SelectEvictionCandidate(protectedSourceIdentity),
+                              evictedIdentity, true);
+}
+
+bool VulkanGuiTextureResolver::CanAdmitRecovery(uint64_t sourceIdentity) const noexcept
+{
+  if (!m_descriptors || m_retiredSources.contains(sourceIdentity))
+    return false;
+  size_t active{};
+  for (const auto& [identity, entry] : m_entries)
+  {
+    (void)identity;
+    if (entry.state == VulkanGuiTextureResolverEntryState::UPLOAD_PENDING ||
+        entry.state == VulkanGuiTextureResolverEntryState::PUBLICATION_PENDING ||
+        entry.state == VulkanGuiTextureResolverEntryState::READY)
+      ++active;
+  }
+  return active < m_descriptors->Capacity() + 1 || SelectEvictionCandidate(sourceIdentity) != 0;
+}
+
+bool VulkanGuiTextureResolver::EvictForRecoveryQualification(uint64_t sourceIdentity) noexcept
+{
+  if (!sourceIdentity || m_retiredSources.contains(sourceIdentity))
+    return false;
+  if (m_entries.contains(sourceIdentity))
+  {
+    uint64_t evictedIdentity{};
+    if (EvictExactReadyEntry(sourceIdentity, evictedIdentity, false) !=
+        ReadyEvictionAttempt::EVICTED)
+      return false;
+    // Normally a live entry and a resident image are mutually exclusive.
+    static_cast<void>(TakeCachedImage(sourceIdentity));
+    return true;
+  }
+  return static_cast<bool>(TakeCachedImage(sourceIdentity));
+}
+
+VulkanGuiTextureResolver::ReadyEvictionAttempt
+VulkanGuiTextureResolver::EvictExactReadyEntry(uint64_t candidateIdentity,
+                                              uint64_t& evictedIdentity,
+                                              bool retainImage) noexcept
+{
   evictedIdentity = 0;
-  const uint64_t candidateIdentity = SelectEvictionCandidate(protectedSourceIdentity);
   if (candidateIdentity == 0)
     return ReadyEvictionAttempt::NO_CANDIDATE;
 
   const auto candidate = m_entries.find(candidateIdentity);
-  if (candidate == m_entries.end() || candidate->second.state !=
-                                          VulkanGuiTextureResolverEntryState::READY ||
-      !candidate->second.binding || candidate->second.binding.use_count() != 1)
+  if (candidate == m_entries.end() || candidate->second.retired ||
+      candidate->second.state != VulkanGuiTextureResolverEntryState::READY ||
+      !candidate->second.binding || !candidate->second.binding->IsValid() ||
+      candidate->second.binding.use_count() != 1)
     return ReadyEvictionAttempt::FAILED;
 
+  std::unique_ptr<VulkanGuiTextureResource> resident;
+  if (retainImage && m_residentImageBudget != 0)
+  {
+    try
+    {
+      resident = candidate->second.binding->RetainCompletedResource();
+    }
+    catch (...)
+    {
+      // Optional retention must not prevent ordinary descriptor retirement.
+    }
+  }
   const auto outstandingBefore = m_descriptors->Outstanding();
   candidate->second.binding.reset();
   if (m_descriptors->Outstanding() >= outstandingBefore)
@@ -756,8 +879,68 @@ VulkanGuiTextureResolver::EvictLeaseFreeReadyEntry(uint64_t protectedSourceIdent
                        VulkanGuiTextureResolverEntryState::ABSENT,
                        static_cast<uint16_t>(KODI::UTILS::FlightGuiResolverOperation::READY_ENTRY_EVICTED),
                        1, &candidate->second);
+  CacheImage(candidateIdentity, std::move(resident));
   m_entries.erase(candidate);
   evictedIdentity = candidateIdentity;
   return ReadyEvictionAttempt::EVICTED;
+}
+// Residency events use a separate reason so existing upload lifecycle consumers
+// never mistake a descriptor-only rebind for a newly submitted upload.
+void VulkanGuiTextureResolver::RecordResidency(
+    uint64_t identity, uint16_t operation, const VulkanGuiTextureResource& resource) const noexcept
+{
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+    KODI::UTILS::RecordFlightEvent(
+        KODI::UTILS::FlightComponent::RUNTIME, KODI::UTILS::FlightEvent::STATE, operation,
+        static_cast<uint16_t>(KODI::UTILS::FlightGuiOwnershipReason::RESIDENT_IMAGE),
+        {m_commandOrigin.ownerIdentity, m_commandOrigin.runtimeGeneration,
+         m_identity.contextGeneration, identity, resource.ImageGeneration(),
+         resource.AllocationBytes(), m_residentImageBytes, m_residentImageBudget});
+}
+
+void VulkanGuiTextureResolver::CacheImage(
+    uint64_t identity, std::unique_ptr<VulkanGuiTextureResource> resource) noexcept
+{
+  if (!resource || !resource->IsValid())
+    return;
+  const auto bytes = resource->AllocationBytes();
+  if (!bytes || bytes > m_residentImageBudget)
+    return;
+  // The list is ordered by last descriptor eviction, with a secondary entry
+  // bound to limit CPU bookkeeping even for very small native allocations.
+  while (!m_residentImages.empty() &&
+         (m_residentImageBytes > m_residentImageBudget - bytes || m_residentImages.size() >= 256))
+  {
+    const auto& oldest = m_residentImages.front();
+    m_residentImageBytes -= oldest.resource->AllocationBytes();
+    RecordResidency(oldest.identity, 2, *oldest.resource);
+    m_residentImages.pop_front();
+  }
+  try
+  {
+    m_residentImages.push_back({identity, std::move(resource)});
+    m_residentImageBytes += bytes;
+    RecordResidency(identity, 1, *m_residentImages.back().resource);
+  }
+  catch (...)
+  {
+    // Cache allocation failure is not a rendering failure.
+  }
+}
+
+std::unique_ptr<VulkanGuiTextureResource> VulkanGuiTextureResolver::TakeCachedImage(
+    uint64_t identity, bool retiring) noexcept
+{
+  for (auto it = m_residentImages.begin(); it != m_residentImages.end(); ++it)
+  {
+    if (it->identity != identity)
+      continue;
+    m_residentImageBytes -= it->resource->AllocationBytes();
+    auto resource = std::move(it->resource);
+    m_residentImages.erase(it);
+    RecordResidency(identity, retiring ? 4 : 3, *resource);
+    return resource;
+  }
+  return {};
 }
 } // namespace KODI::RENDERING::VULKAN

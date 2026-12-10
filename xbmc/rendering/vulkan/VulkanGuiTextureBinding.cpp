@@ -51,7 +51,7 @@ VulkanGuiTextureBindingStatus CreateVulkanGuiTextureBinding(
     std::unique_ptr<VulkanGuiTextureBinding>& binding) noexcept
 {
   binding.reset();
-  if (!resource || !resource->IsValid() || resource->Format() != VK_FORMAT_R8G8B8A8_UNORM ||
+  if (!resource || !resource->IsValid() || !IsVulkanGuiTextureFormat(resource->Format()) ||
       resource->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
       resource->GuiResourceGeneration() == 0 || resource->ImageGeneration() == 0)
     return VulkanGuiTextureBindingStatus::INVALID_RESOURCE;

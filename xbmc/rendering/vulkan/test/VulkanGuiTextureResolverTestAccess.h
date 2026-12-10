@@ -13,11 +13,13 @@ public:
     retirement.DestroyAfterTerminalAuthority();
   }
 
-  [[nodiscard]] static std::shared_ptr<const VulkanGuiTextureSourceSnapshot> RetainedSource(
-      const VulkanGuiTextureResolver& resolver, uint64_t sourceIdentity) noexcept
+  [[nodiscard]] static bool HasSourceMetadata(
+      const VulkanGuiTextureResolver& resolver, uint64_t sourceIdentity,
+      VulkanGuiSamplingPolicy policy) noexcept
   {
     const auto it = resolver.m_entries.find(sourceIdentity);
-    return it == resolver.m_entries.end() ? nullptr : it->second.source;
+    return it != resolver.m_entries.end() && it->second.sourceIdentity == sourceIdentity &&
+           it->second.samplingPolicy == policy;
   }
 };
 } // namespace KODI::RENDERING::VULKAN

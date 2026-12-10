@@ -181,8 +181,7 @@ void CDXTexture::LoadToGPU()
 
   if (!m_bCacheMemory && !CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention())
   {
-    KODI::MEMORY::AlignedFree(m_pixels);
-    m_pixels = nullptr;
+    ReleasePixels();
   }
 
   m_loadedToGPU = true;

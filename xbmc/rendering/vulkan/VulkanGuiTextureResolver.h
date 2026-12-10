@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <memory>
+#include <list>
 #include <unordered_map>
 #include <vector>
 
@@ -31,6 +32,7 @@ enum class VulkanGuiTextureResolveStatus
   UNSUPPORTED,
   FAILED_PRE_ISSUE,
   CONTAINED,
+  PIXELS_REQUIRED, // Valid metadata; no reusable GPU resource or upload payload.
 };
 
 struct VulkanGuiTextureResolveResult
@@ -73,7 +75,8 @@ public:
                            VulkanCompletionAuthority& completion,
                            VulkanGuiSamplerBank& samplers,
                            VulkanGuiDescriptorPool& descriptors,
-                           VulkanGuiTextureUploadNativeApi uploadApi = {});
+                           VulkanGuiTextureUploadNativeApi uploadApi = {},
+                           VkDeviceSize residentImageBudget = 0);
   ~VulkanGuiTextureResolver();
 
   VulkanGuiTextureResolver(const VulkanGuiTextureResolver&) = delete;
@@ -89,13 +92,26 @@ public:
       const VulkanGuiTextureSourceSnapshot& source) noexcept;
   [[nodiscard]] VulkanGuiTextureResolveResult ResolveForDraw(
       std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source) noexcept;
+  // Qualification: stage the exact recovered bytes, preserving source identity.
+  [[nodiscard]] VulkanGuiTextureResolveResult ResolveRecovered(
+      std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source,
+      std::shared_ptr<const uint8_t> pixels, size_t bytes) noexcept;
   [[nodiscard]] VulkanGuiTextureResolverPollStatus Poll() noexcept;
+  // True only for a live binding published after host-observed native completion.
+  [[nodiscard]] bool HasReadyUploadWitness(uint64_t sourceIdentity) const noexcept;
+  // Non-mutating admission observation: avoid reconstruction while all native
+  // entry capacity is occupied by resources that cannot be evicted.
+  [[nodiscard]] bool CanAdmitRecovery(uint64_t sourceIdentity) const noexcept;
+  // Qualification only: remove exactly one unleased GPU resource without
+  // semantically retiring its source or disturbing other cached images.
+  [[nodiscard]] bool EvictForRecoveryQualification(uint64_t sourceIdentity) noexcept;
   //! Semantic revocation (for example, a superseded source generation).
   [[nodiscard]] bool RetireSource(uint64_t sourceIdentity) noexcept;
   //! End CPU-source admission without revoking immutable dependencies already issued.
   [[nodiscard]] bool RetireDestroyedSource(uint64_t sourceIdentity) noexcept;
   [[nodiscard]] GraphicsExecutionContextIdentity ExecutionContext() const noexcept { return m_identity; }
   [[nodiscard]] std::size_t EntryCount() const noexcept { return m_entries.size(); }
+  [[nodiscard]] VkDeviceSize ResidentImageBytes() const noexcept { return m_residentImageBytes; }
   [[nodiscard]] bool HasOutstandingWork() const noexcept;
   //! Terminal device-loss containment; revokes native handles without issuing Vulkan frees.
   void AbandonForDeviceTeardown() noexcept;
@@ -112,7 +128,9 @@ private:
 
   struct Entry
   {
-    std::shared_ptr<const VulkanGuiTextureSourceSnapshot> source;
+    // GPU publication needs identity and sampling policy, not CPU pixels.
+    uint64_t sourceIdentity{};
+    VulkanGuiSamplingPolicy samplingPolicy{VulkanGuiSamplingPolicy::LINEAR_CLAMP};
     std::shared_ptr<VulkanGuiTextureUpload> upload;
     std::unique_ptr<VulkanGuiTextureResource> completedResource;
     std::shared_ptr<const VulkanGuiTextureBinding> binding;
@@ -120,6 +138,9 @@ private:
     VulkanGuiTextureResolverEntryState state{VulkanGuiTextureResolverEntryState::UPLOAD_PENDING};
     uint64_t accessOrdinal{};
     bool retired{false};
+    bool uploadCompleted{false};
+    bool recoveredUpload{false};
+    uint64_t uploadRecordingIdentity{};
   };
 
   enum class PublicationAttempt
@@ -146,7 +167,7 @@ private:
   [[nodiscard]] VulkanGuiTextureResolveResult ResolveInternal(
       const VulkanGuiTextureSourceSnapshot& source,
       bool allowPendingDependency,
-      std::shared_ptr<const VulkanGuiTextureSourceSnapshot> sourceOwner = {}) noexcept;
+      std::shared_ptr<const uint8_t> recoveredPixels = {}) noexcept;
   void RecordEntryLifecycle(uint64_t sourceIdentity,
                             VulkanGuiTextureResolverEntryState before,
                             VulkanGuiTextureResolverEntryState after,
@@ -157,7 +178,21 @@ private:
   [[nodiscard]] uint64_t SelectEvictionCandidate(uint64_t protectedSourceIdentity) const noexcept;
   [[nodiscard]] ReadyEvictionAttempt EvictLeaseFreeReadyEntry(
       uint64_t protectedSourceIdentity, uint64_t& evictedIdentity) noexcept;
+  [[nodiscard]] ReadyEvictionAttempt EvictExactReadyEntry(
+      uint64_t candidateIdentity, uint64_t& evictedIdentity, bool retainImage) noexcept;
 
+  struct ResidentImage
+  {
+    uint64_t identity;
+    std::unique_ptr<VulkanGuiTextureResource> resource;
+  };
+  void CacheImage(uint64_t identity, std::unique_ptr<VulkanGuiTextureResource> resource) noexcept;
+  [[nodiscard]] std::unique_ptr<VulkanGuiTextureResource> TakeCachedImage(uint64_t identity, bool retiring = false) noexcept;
+  void RecordResidency(uint64_t identity, uint16_t operation,
+                       const VulkanGuiTextureResource& resource) const noexcept;
+  std::list<ResidentImage> m_residentImages;
+  VkDeviceSize m_residentImageBudget{};
+  VkDeviceSize m_residentImageBytes{};
   GraphicsExecutionContextIdentity m_identity;
   VkPhysicalDevice m_physicalDevice{};
   VkDevice m_device{};

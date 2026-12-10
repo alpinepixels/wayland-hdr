@@ -9,6 +9,11 @@ namespace KODI::RENDERING::VULKAN
 {
 class VulkanGuiTextureUpload;
 
+[[nodiscard]] constexpr bool IsVulkanGuiTextureFormat(VkFormat format) noexcept
+{
+  return format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM;
+}
+
 class VulkanGuiTextureResource
 {
 public:
@@ -20,6 +25,10 @@ public:
   VulkanGuiTextureResource(VulkanGuiTextureResource&&) noexcept = default;
   VulkanGuiTextureResource& operator=(VulkanGuiTextureResource&&) noexcept = default;
 
+  [[nodiscard]] VkDeviceSize AllocationBytes() const noexcept
+  {
+    return m_image ? m_image->AllocationBytes() : 0;
+  }
   [[nodiscard]] VkImageView ImageView() const noexcept
   {
     return m_image ? m_image->View() : VK_NULL_HANDLE;
@@ -52,6 +61,7 @@ public:
 
 private:
   friend class VulkanGuiTextureUpload;
+  friend class VulkanGuiTextureBinding;
   VulkanGuiTextureResource(std::shared_ptr<VulkanOwnedImage> image,
                            GraphicsExecutionContextIdentity executionContext,
                            uint64_t guiGeneration) noexcept

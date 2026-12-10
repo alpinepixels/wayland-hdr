@@ -159,6 +159,7 @@ TEST_F(VulkanOwnedImageTest, ValidRequestPublishesExactResource)
   EXPECT_NE(result.image->Generation(), 0U);
   EXPECT_EQ(state.allocationInfo.memoryTypeIndex, 1U);
   EXPECT_EQ(state.allocationInfo.allocationSize, 4096U);
+  EXPECT_EQ(result.image->AllocationBytes(), 4096U);
 }
 
 TEST_F(VulkanOwnedImageTest, ExactNativeCreateParameters)

@@ -20,6 +20,9 @@ struct VulkanGuiTextureUploadRequest
   std::size_t pixelBytes{};
   std::size_t rowPitch{};
   VkDeviceSize nonCoherentAtomSize{1};
+  VkFormat format{VK_FORMAT_R8G8B8A8_UNORM};
+  // Optional ownership for a recovered CPU allocation, until the staging copy.
+  std::shared_ptr<const uint8_t> recoveredPixels{};
 };
 
 enum class VulkanGuiTextureUploadState

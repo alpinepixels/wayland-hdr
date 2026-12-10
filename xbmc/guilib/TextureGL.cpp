@@ -273,8 +273,7 @@ void CGLTexture::LoadToGPU()
 
   if (!m_bCacheMemory && !CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention())
   {
-    KODI::MEMORY::AlignedFree(m_pixels);
-    m_pixels = NULL;
+    ReleasePixels();
   }
 
   m_loadedToGPU = true;

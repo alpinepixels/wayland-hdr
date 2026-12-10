@@ -1911,8 +1911,7 @@ public:
   }
   void MakeCpuPixelsUnavailable()
   {
-    KODI::MEMORY::AlignedFree(m_pixels);
-    m_pixels = nullptr;
+    ReleasePixels();
   }
   void CreateTextureObject() override {}
   void DestroyTextureObject() override {}

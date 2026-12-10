@@ -1,5 +1,7 @@
 #include "VulkanGuiTexturePendingDependencyLease.h"
 
+#include "VulkanGuiTextureResource.h"
+
 #include <new>
 #include <utility>
 
@@ -37,7 +39,7 @@ bool VulkanGuiTexturePendingBinding::IsValid() const noexcept
   const auto& token = m_dependency.Token();
   return m_image && m_image->IsValid() && m_executionContext.IsValid() &&
          m_image->ExecutionContext() == m_executionContext &&
-         m_image->Format() == VK_FORMAT_R8G8B8A8_UNORM &&
+         IsVulkanGuiTextureFormat(m_image->Format()) &&
          (m_image->Usage() & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 && m_sourceIdentity != 0 &&
          m_uploadGeneration != 0 && m_dependency.IsValid() &&
          token.executionContext == m_executionContext && m_set != VK_NULL_HANDLE && m_pool &&
@@ -61,7 +63,7 @@ std::shared_ptr<const VulkanGuiTexturePendingBinding> CreateVulkanGuiTexturePend
     *failure = VulkanGuiTexturePendingBindingCreateFailure::NONE;
   if (nativeResult)
     *nativeResult = VK_SUCCESS;
-  if (!image || !image->IsValid() || image->Format() != VK_FORMAT_R8G8B8A8_UNORM ||
+  if (!image || !image->IsValid() || !IsVulkanGuiTextureFormat(image->Format()) ||
       (image->Usage() & VK_IMAGE_USAGE_SAMPLED_BIT) == 0)
     return reject(VulkanGuiTexturePendingBindingCreateFailure::IMAGE_INVALID);
   if (image->ExecutionContext() != executionContext)

@@ -12,12 +12,16 @@
 #include "guilib/TextureBase.h"
 #include "guilib/TextureFormats.h"
 
+#include <array>
+#include <optional>
+#include <vector>
 #include <atomic>
 #include <cstddef>
 #include <memory>
 #include <string>
 
 class IImage;
+struct EncodedArtworkRecovery;
 
 
 #pragma pack(1)
@@ -46,6 +50,30 @@ public:
   //! Lazily published token for caches that must retire observations when this texture dies.
   [[nodiscard]] std::shared_ptr<const char> SourceLifetimeToken() const;
 
+  //! Capture only the encoded owner matching the current decoded content revision.
+  //! Requires the same source observation serialization as pixel snapshot capture.
+  [[nodiscard]] std::shared_ptr<const EncodedArtworkRecovery> AcquireEncodedArtworkRecovery() const noexcept;
+
+  [[nodiscard]] std::optional<std::array<uint8_t, 32>> EncodedArtworkDigest() const noexcept;
+  // Serialized Vulkan owner only, after exact ready publication. Rejects
+  // unqualified storage, stale identities and outstanding external pixel leases.
+  [[nodiscard]] bool RetireDecodedArtwork(const uint8_t* exactPixels, size_t bytes) const noexcept;
+
+  // Terminal recovery requests a new asynchronous loader publication.
+  [[nodiscard]] bool RequestArtworkReload() const noexcept
+  {
+    return HasRetiredArtwork() &&
+           !m_artworkReloadRequested.exchange(true, std::memory_order_acq_rel);
+  }
+  [[nodiscard]] bool NeedsArtworkReload() const noexcept
+  {
+    return HasRetiredArtwork() && m_artworkReloadRequested.load(std::memory_order_acquire);
+  }
+
+  // CPU-only reconstruction. The result is staging data, never a GPU texture.
+  static std::unique_ptr<CTexture> RecoverEncodedArtwork(
+      const std::shared_ptr<const EncodedArtworkRecovery>& owner);
+
   static std::unique_ptr<CTexture> CreateTexture(unsigned int width = 0,
                                                  unsigned int height = 0,
                                                  XB_FMT format = XB_FMT_A8R8G8B8);
@@ -65,7 +93,8 @@ public:
       unsigned int idealWidth = 0,
       unsigned int idealHeight = 0,
       CAspectRatio::AspectRatio aspectRatio = CAspectRatio::CENTER,
-      const std::string& strMimeType = "");
+      const std::string& strMimeType = "",
+      bool qualifyEncodedRecovery = false);
 
   /*! \brief Load a texture from a file in memory
    Loads a texture from a file in memory, restricting in size if needed based on maxHeight and maxWidth.
@@ -126,7 +155,11 @@ public:
 
   // Call after directly modifying CPU-visible pixel contents so cached
   // renderer snapshots keyed by SourceIdentity() observe the new contents.
-  void MarkPixelsModified() noexcept { MarkSemanticMutation(); }
+  void MarkPixelsModified()
+  {
+    RestoreRetiredArtwork();
+    MarkSemanticMutation();
+  }
 
   /*! 
    * \brief Uploads the texture to the GPU. 
@@ -157,6 +190,8 @@ private:
   CTexture(const CTexture& copy) = delete;
 
 protected:
+  struct CpuOnlyConstruction {};
+  explicit CTexture(CpuOnlyConstruction) noexcept {}
   bool LoadFromFileInMem(unsigned char* buffer,
                          size_t size,
                          const std::string& mimeType,
@@ -167,15 +202,29 @@ protected:
                             unsigned int idealWidth,
                             unsigned int idealHeight,
                             CAspectRatio::AspectRatio aspectRatio,
-                            const std::string& strMimeType = "");
+                            const std::string& strMimeType = "",
+                            bool qualifyEncodedRecovery = false);
   bool LoadIImage(IImage* pImage,
                   unsigned char* buffer,
                   unsigned int bufSize,
                   unsigned int idealWidth,
                   unsigned int idealHeight,
-                  CAspectRatio::AspectRatio aspectRatio);
+                  CAspectRatio::AspectRatio aspectRatio,
+                  const CpuAllocationPolicy* policy = nullptr);
+  // Called for eligible built-in decoder output. Stores the original digest;
+  // reconstruction must authenticate even when the diagnostic comparison is skipped.
+  void RetainQualifiedEncodedArtwork(std::vector<uint8_t> encoded, const std::string& mime,
+                                    unsigned int idealWidth, unsigned int idealHeight,
+                                    CAspectRatio::AspectRatio aspect,
+                                    const CpuAllocationPolicy& policy);
+  static std::unique_ptr<CTexture> DecodeCpuArtwork(
+      const uint8_t* bytes, size_t size, const std::string& mime,
+      unsigned int idealWidth, unsigned int idealHeight,
+      CAspectRatio::AspectRatio aspect, const CpuAllocationPolicy& policy);
 
 private:
+  mutable std::atomic_bool m_artworkReloadRequested{false};
+  std::shared_ptr<const EncodedArtworkRecovery> m_encodedArtworkRecovery;
   TextureSourceInstanceIdentity m_sourceInstanceIdentity{AllocateTextureSourceInstanceIdentity()};
   mutable std::atomic<std::shared_ptr<const char>> m_sourceLifetimeToken;
 };

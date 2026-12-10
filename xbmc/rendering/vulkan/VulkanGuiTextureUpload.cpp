@@ -97,8 +97,11 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::Initialize() noexcept
       m_api.cmdCopyBufferToImage == nullptr || m_api.cmdPipelineBarrier == nullptr)
     return VulkanGuiTextureUploadStatus::INVALID_REQUEST;
 
+  if (!IsVulkanGuiTextureFormat(m_request.format))
+    return VulkanGuiTextureUploadStatus::UNSUPPORTED_FORMAT;
+
   VulkanOwnedImageRequest imageRequest{m_request.executionContext,
-                                       VK_FORMAT_R8G8B8A8_UNORM,
+                                       m_request.format,
                                        m_request.extent,
                                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
   auto image = CreateVulkanOwnedImage(m_api.image, m_request.physicalDevice, m_request.device,
@@ -168,6 +171,10 @@ VulkanGuiTextureUploadStatus VulkanGuiTextureUpload::Initialize() noexcept
     }
   }
   m_api.unmapMemory(m_request.device, m_memory);
+  // Staging now owns the transfer bytes. No CPU payload may be accessed
+  // by subsequent native submission, completion or retirement.
+  m_request.pixels = nullptr;
+  m_request.recoveredPixels.reset();
   m_guiGeneration = NextGeneration();
   m_state = VulkanGuiTextureUploadState::READY_TO_BEGIN;
   return VulkanGuiTextureUploadStatus::SUCCESS;

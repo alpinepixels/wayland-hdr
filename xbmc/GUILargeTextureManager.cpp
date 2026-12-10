@@ -15,6 +15,7 @@
 #include "guilib/GUIComponent.h"
 #include "guilib/Texture.h"
 #include "jobs/JobManager.h"
+#include "rendering/RenderSystem.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/SettingsComponent.h"
 #include "utils/TimeUtils.h"
@@ -22,8 +23,11 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <mutex>
 
@@ -31,9 +35,11 @@ CImageLoader::CImageLoader(const std::string& path,
                            unsigned int targetWidth,
                            unsigned int targetHeight,
                            CAspectRatio::AspectRatio aspectRatio,
-                           const bool useCache)
+                           const bool useCache,
+                           bool allowRecovery)
   : m_path(path),
     m_texture(nullptr),
+    m_allowRecovery(allowRecovery),
     m_targetWidth(targetWidth),
     m_targetHeight(targetHeight),
     m_aspectRatio(aspectRatio)
@@ -61,7 +67,16 @@ bool CImageLoader::DoWork()
   {
     // direct route - load the image
     auto start = std::chrono::steady_clock::now();
-    m_texture = CTexture::LoadFromFile(loadPath, m_targetWidth, m_targetHeight, m_aspectRatio);
+    const char* recoveryProbe = std::getenv("KODI_ARTWORK_RECOVERY_PROBE");
+    const char* encodedOwnership = std::getenv("KODI_ARTWORK_ENCODED_OWNERSHIP");
+    const char* singleDecode = std::getenv("KODI_ARTWORK_SINGLE_DECODE");
+    const bool diagnostic = recoveryProbe && std::strcmp(recoveryProbe, "1") == 0;
+    const bool retainWithoutProbe = (!encodedOwnership || std::strcmp(encodedOwnership, "1") == 0) &&
+                                    (!singleDecode || std::strcmp(singleDecode, "1") == 0);
+    const bool qualifyRecovery = m_allowRecovery && (diagnostic || retainWithoutProbe) &&
+                                 CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention();
+    m_texture = CTexture::LoadFromFile(loadPath, m_targetWidth, m_targetHeight, m_aspectRatio,
+                                       "", qualifyRecovery);
 
     auto end = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
@@ -76,6 +91,9 @@ bool CImageLoader::DoWork()
 
       if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAsyncTextureUpload)
         m_texture->LoadToGPUAsync();
+
+      if (CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention())
+        (void)m_texture->PublishImmutablePixels();
 
       return true;
     }
@@ -96,6 +114,9 @@ bool CImageLoader::DoWork()
 
   if (CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiAsyncTextureUpload)
     m_texture->LoadToGPUAsync();
+
+  if (CServiceBroker::GetRenderSystem()->RequiresTextureSourceRetention())
+    (void)m_texture->PublishImmutablePixels();
 
   return true;
 }
@@ -160,6 +181,20 @@ void CGUILargeTextureManager::CLargeTexture::SetTexture(std::unique_ptr<CTexture
   }
 }
 
+bool CGUILargeTextureManager::CLargeTexture::NeedsArtworkReload() const
+{
+  return std::ranges::any_of(m_texture.m_textures, [](const auto& texture) {
+    return texture && texture->NeedsArtworkReload();
+  });
+}
+
+void CGUILargeTextureManager::CLargeTexture::DiscardFailedArtwork()
+{
+  assert(NeedsArtworkReload());
+  // Clients retain shared ownership until they observe the replacement.
+  m_texture.Reset();
+}
+
 CGUILargeTextureManager::CGUILargeTextureManager() = default;
 
 CGUILargeTextureManager::~CGUILargeTextureManager() = default;
@@ -198,6 +233,33 @@ bool CGUILargeTextureManager::GetImage(const std::string& path,
     {
       if (firstRequest)
         image->AddRef();
+      if (image->NeedsArtworkReload())
+      {
+        // Preserve the entry and its existing reference count. One new load
+        // serves all clients; this replacement cannot retire decoded storage.
+        auto manager = CServiceBroker::GetJobManager();
+        auto loader = std::make_unique<CImageLoader>(path, width, height, aspectRatio,
+                                                      useCache, false);
+        if (!manager)
+        {
+          image->DiscardFailedArtwork();
+          texture.Reset();
+          return false;
+        }
+        m_queued.emplace_back(0, image);
+        image->DiscardFailedArtwork();
+        texture.Reset();
+        const auto jobID = manager->AddJob(loader.release(), this, CJob::PRIORITY_NORMAL);
+        if (!jobID)
+        {
+          m_queued.pop_back();
+          return false;
+        }
+        m_queued.back().first = jobID;
+        m_allocated.erase(it);
+        CLog::Log(LOGINFO, "ARTWORK_RELOAD op=queued job={}", jobID);
+        return true;
+      }
       texture = image->GetTexture();
       return texture.size() > 0;
     }
@@ -282,6 +344,13 @@ void CGUILargeTextureManager::OnJobComplete(unsigned int jobID, bool success, CJ
     { // found our job
       CImageLoader *loader = static_cast<CImageLoader*>(job);
       CLargeTexture *image = it->second;
+      if (loader->IsRecoveryReplacement())
+      {
+        CLog::Log(LOGINFO, "ARTWORK_RELOAD op=publish job={} success={} instance={} recoverable={}",
+                  jobID, bool(loader->m_texture),
+                  loader->m_texture ? loader->m_texture->SourceInstanceIdentity().value : 0,
+                  loader->m_texture && bool(loader->m_texture->AcquireEncodedArtworkRecovery()));
+      }
       image->SetTexture(std::move(loader->m_texture));
       loader->m_texture = NULL; // we want to keep the texture, and jobs are auto-deleted.
       m_queued.erase(it);

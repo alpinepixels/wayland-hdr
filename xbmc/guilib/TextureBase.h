@@ -12,9 +12,12 @@
 #include "guilib/TextureScaling.h"
 #include "guilib/TextureSourceIdentity.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+
+struct EncodedArtworkRecovery;
 
 /*!
 \ingroup textures
@@ -30,7 +33,13 @@ public:
   bool HasAlpha() const { return m_textureAlpha != KD_TEX_ALPHA_OPAQUE; }
   void SetAlpha(bool hasAlpha)
   {
-    m_textureAlpha = hasAlpha ? KD_TEX_ALPHA_STRAIGHT : KD_TEX_ALPHA_OPAQUE;
+    const auto alpha = hasAlpha ? KD_TEX_ALPHA_STRAIGHT : KD_TEX_ALPHA_OPAQUE;
+    if (m_textureAlpha != alpha)
+    {
+      RestoreRetiredArtwork();
+      m_textureAlpha = alpha;
+      MarkSemanticMutation();
+    }
   }
 
   /*! \brief sets mipmapping. do not use in new code. will be replaced with proper scaling. */
@@ -44,16 +53,60 @@ public:
   TEXTURE_SCALING GetScalingMethod() const { return m_scalingMethod; }
   [[nodiscard]] TextureSourceGeneration SourceGeneration() const noexcept { return m_sourceGeneration; }
 
+  [[nodiscard]] uint64_t RecoveryContentRevision() const noexcept { return m_recoveryContentRevision; }
+
+  // Weak-only observation of this exact immutable content and rendering generation.
+  // Acquire under the existing serialized texture observation contract. Workers
+  // may test expiry, but must never lock or retain a strong reference to the token.
+  [[nodiscard]] std::weak_ptr<const char> RecoveryObservationToken() const;
+
   int32_t GetOrientation() const { return m_orientation; }
-  void SetOrientation(int orientation) { m_orientation = orientation; }
+  void SetOrientation(int orientation)
+  {
+    if (m_orientation != orientation)
+    {
+      RestoreRetiredArtwork();
+      m_orientation = orientation;
+      MarkSemanticMutation();
+    }
+  }
 
   /*! \brief retains a shadow copy of the texture on the CPU side. */
-  void SetCacheMemory(bool bCacheMemory) { m_bCacheMemory = bCacheMemory; }
+  void SetCacheMemory(bool bCacheMemory)
+  {
+    if (bCacheMemory && m_retiredArtwork)
+    {
+      RestoreRetiredArtwork();
+      MarkSemanticMutation();
+    }
+    m_bCacheMemory = bCacheMemory;
+  }
   /*! \brief returns true if a shadow copy is kept on the CPU side. */
   bool GetCacheMemory() const { return m_bCacheMemory; }
 
-  /*! \brief returns a pointer to the staging texture. */
-  uint8_t* GetPixels() const { return m_pixels; }
+  /*! \brief Legacy writable access. Detaches published immutable storage before exposing it. */
+  uint8_t* GetPixels() const
+  {
+    if (m_retiredArtwork)
+    {
+      RestoreRetiredArtwork();
+      MarkSemanticMutation();
+      return m_pixels;
+    }
+    if (m_sharedPixels)
+      DetachSharedPixels();
+    else
+      MarkRecoveryContentMutation();
+    return m_pixels;
+  }
+  // Storage observation only; does not materialize retired artwork.
+  [[nodiscard]] const uint8_t* GetPixelsReadOnly() const noexcept { return m_pixels; }
+  [[nodiscard]] bool HasRetiredArtwork() const noexcept { return bool(m_retiredArtwork); }
+
+  // Only call at a completed artwork publication boundary, with no outstanding
+  // writable aliases. Failure leaves the ordinary owned staging allocation intact.
+  [[nodiscard]] bool PublishImmutablePixels() noexcept;
+  [[nodiscard]] std::shared_ptr<const uint8_t> SharedImmutablePixels(size_t bytes) const noexcept;
 
   /*! \brief return the size of one row in bytes. */
   uint32_t GetPitch() const { return GetPitch(m_textureWidth); }
@@ -88,6 +141,14 @@ public:
       uint8_t* pixels, uint32_t height, uint32_t pitch, uint32_t elements = 4, uint32_t offset = 0);
 
 protected:
+  struct CpuAllocationPolicy
+  {
+    uint32_t maxTextureSize;
+    bool supportsNPOT;
+  };
+  void AllocateWithPolicy(uint32_t width, uint32_t height, XB_FMT format,
+                          const CpuAllocationPolicy* policy);
+
   // helpers for computation of texture parameters for compressed textures
   uint32_t GetPitch(uint32_t width) const;
   uint32_t GetRows(uint32_t height) const;
@@ -97,7 +158,13 @@ protected:
   uint32_t GetBlockSize() const;
 
   void SetKDFormat(XB_FMT xbFMT);
-  void MarkSemanticMutation() noexcept;
+  void MarkSemanticMutation() const noexcept;
+  void MarkRecoveryContentMutation() const noexcept;
+  void ReleasePixels() noexcept;
+  void DetachSharedPixels() const;
+  // Exceptional explicit CPU access only. Normal Vulkan draws never call this.
+  void RestoreRetiredArtwork() const;
+  void ClearRetiredArtwork(const char* reason) const noexcept;
 
   /*! \brief Textures might be in a single/dual channel format with L/A/I/LA swizzle. DX and GLES 2.0 don't 
   handle some/all at the moment. This function can convert the texture into a traditional BGRA format.*/
@@ -110,7 +177,11 @@ protected:
   uint32_t m_originalWidth{0}; ///< original image width before scaling or cropping
   uint32_t m_originalHeight{0}; ///< original image height before scaling or cropping
 
-  uint8_t* m_pixels{nullptr};
+  mutable uint8_t* m_pixels{nullptr};
+  // Nonzero only for a known owned allocation from Allocate(), excluding SIMD padding.
+  size_t m_pixelAllocationBytes{0};
+  mutable std::shared_ptr<const uint8_t> m_sharedPixels;
+  mutable std::shared_ptr<const EncodedArtworkRecovery> m_retiredArtwork;
   bool m_loadedToGPU{false};
 
   KD_TEX_FMT m_textureFormat{KD_TEX_FMT_UNKNOWN}; // new Kodi texture format
@@ -124,6 +195,8 @@ protected:
   bool m_mipmapping{false};
   TEXTURE_SCALING m_scalingMethod{TEXTURE_SCALING::LINEAR};
   bool m_bCacheMemory{false};
-  TextureSourceGeneration m_sourceGeneration{1};
+  mutable TextureSourceGeneration m_sourceGeneration{1};
+  mutable uint64_t m_recoveryContentRevision{1};
+  mutable std::shared_ptr<const char> m_recoveryObservationToken;
   bool m_sourceInitialized{false};
 };

@@ -64,7 +64,11 @@ public:
   [[nodiscard]] VulkanGuiFrameStatus EndFrame(VulkanGuiTargetPool& pool) noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame() noexcept;
   [[nodiscard]] VulkanGuiFrameStatus CancelFrame(VulkanGuiTargetPool& pool) noexcept;
-  void PrepareForTerminalTeardown() noexcept { m_frame.PrepareForTerminalTeardown(); }
+  void PrepareForTerminalTeardown() noexcept
+  {
+    m_association.RevokeArtworkRecovery();
+    m_frame.PrepareForTerminalTeardown();
+  }
   [[nodiscard]] VulkanGuiConsumerStatus Poll() noexcept;
   [[nodiscard]] VulkanGuiConsumerStatus Poll(
       VulkanGuiTargetPool& pool, std::optional<VulkanGuiCompletedTargetLease>& lease) noexcept;

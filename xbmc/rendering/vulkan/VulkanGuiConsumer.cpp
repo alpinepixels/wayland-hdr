@@ -294,6 +294,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ResolveStatus(
     case VulkanGuiTextureResolveStatus::PENDING:
       return VulkanGuiConsumerStatus::PENDING;
     case VulkanGuiTextureResolveStatus::INVALID_SOURCE:
+    case VulkanGuiTextureResolveStatus::PIXELS_REQUIRED:
       return VulkanGuiConsumerStatus::SOURCE_UNAVAILABLE;
     case VulkanGuiTextureResolveStatus::UNSUPPORTED:
       return VulkanGuiConsumerStatus::UNSUPPORTED;
@@ -328,7 +329,7 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
       const auto* texture = item.texture;
       const auto source = texture ? texture->SourceIdentity() : GUITextureSourceIdentity{};
       const auto snapshotIdentity = texture ? m_association.SnapshotIdentity(source) : 0;
-      const auto* pixels = texture ? texture->GetPixels() : nullptr;
+      const auto* pixels = texture ? texture->GetPixelsReadOnly() : nullptr;
       const auto textureWidth = texture ? texture->GetTextureWidth() : 0;
       const auto textureHeight = texture ? texture->GetTextureHeight() : 0;
       float minX = 0.0f;
@@ -448,6 +449,8 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
       reason = "resolver_invalid_source";
     else if (resolved.status == VulkanGuiTextureResolveStatus::PENDING)
       reason = "resolver_pending";
+    else if (resolved.status == VulkanGuiTextureResolveStatus::PIXELS_REQUIRED)
+      reason = "resolver_pixels_required";
     else if (resolved.status == VulkanGuiTextureResolveStatus::UNSUPPORTED)
       reason = "resolver_unsupported";
     else if (resolved.status == VulkanGuiTextureResolveStatus::CONTAINED)
@@ -614,6 +617,8 @@ VulkanGuiConsumerStatus VulkanGuiConsumer::ConsumeDrawItem(const GUITextureDrawI
           const auto offset =
               (static_cast<std::size_t>(sourceSampleY) * extent.width + sourceSampleX) * 4;
           std::copy_n(snapshot->Pixels().data() + offset, 4, sourceRgba.data());
+          if (snapshot->Format() == VK_FORMAT_B8G8R8A8_UNORM)
+            std::swap(sourceRgba[0], sourceRgba[2]);
           for (int dy = -1; dy <= 1; ++dy)
           {
             for (int dx = -1; dx <= 1; ++dx)

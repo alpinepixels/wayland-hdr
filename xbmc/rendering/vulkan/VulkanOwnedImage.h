@@ -72,6 +72,7 @@ public:
   VulkanOwnedImage(VulkanOwnedImage&& other) noexcept;
   VulkanOwnedImage& operator=(VulkanOwnedImage&& other) noexcept;
 
+  [[nodiscard]] VkDeviceSize AllocationBytes() const noexcept { return m_allocationBytes; }
   [[nodiscard]] VkImage Image() const noexcept { return m_image; }
   [[nodiscard]] VkDeviceMemory Memory() const noexcept { return m_memory; }
   [[nodiscard]] VkImageView View() const noexcept { return m_view; }
@@ -118,6 +119,7 @@ private:
                    VkImage image,
                    VkDeviceMemory memory,
                    VkImageView view,
+                   VkDeviceSize allocationBytes,
                    VulkanOwnedImageNativeApi api) noexcept;
   void Reset() noexcept;
   void CommitCompletedLayout(VkImageLayout expectedOld, VkImageLayout newLayout) noexcept;
@@ -134,6 +136,7 @@ private:
   VkImage m_image{};
   VkDeviceMemory m_memory{};
   VkImageView m_view{};
+  VkDeviceSize m_allocationBytes{};
   VulkanOwnedImageNativeApi m_api;
 };
 

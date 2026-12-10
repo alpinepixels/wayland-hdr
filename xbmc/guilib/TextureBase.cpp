@@ -20,18 +20,122 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
+#include <new>
 #include <utility>
 
-void CTextureBase::MarkSemanticMutation() noexcept
+std::weak_ptr<const char> CTextureBase::RecoveryObservationToken() const
 {
+  if ((!m_sharedPixels && !m_retiredArtwork) || m_sourceGeneration.value == UINT64_MAX ||
+      m_recoveryContentRevision == UINT64_MAX)
+    return {};
+  if (!m_recoveryObservationToken)
+    m_recoveryObservationToken = std::make_shared<const char>(0);
+  return m_recoveryObservationToken;
+}
+
+void CTextureBase::MarkRecoveryContentMutation() const noexcept
+{
+  m_recoveryObservationToken.reset();
+  if (m_recoveryContentRevision != UINT64_MAX)
+    ++m_recoveryContentRevision;
+}
+
+void CTextureBase::MarkSemanticMutation() const noexcept
+{
+  MarkRecoveryContentMutation();
   if (m_sourceGeneration.value != UINT64_MAX)
     ++m_sourceGeneration.value;
+}
+
+namespace
+{
+constexpr size_t PIXEL_SIMD_PADDING{32};
+
+// Allocate the owner before transferring the raw allocation. In particular, a
+// control-block allocation failure must not free the texture's existing pixels.
+struct ImmutablePixelOwner
+{
+  uint8_t* pixels{nullptr};
+  ~ImmutablePixelOwner() { KODI::MEMORY::AlignedFree(pixels); }
+};
+} // namespace
+
+void CTextureBase::ReleasePixels() noexcept
+{
+  MarkRecoveryContentMutation();
+  ClearRetiredArtwork("release");
+  if (m_sharedPixels)
+    m_sharedPixels.reset();
+  else
+    KODI::MEMORY::AlignedFree(m_pixels);
+  m_pixels = nullptr;
+  m_pixelAllocationBytes = 0;
+}
+
+bool CTextureBase::PublishImmutablePixels() noexcept
+{
+  if (!m_pixels || m_pixelAllocationBytes == 0 ||
+      (m_format != XB_FMT_RGBA8 && m_format != XB_FMT_A8R8G8B8) ||
+      m_textureSwizzle != KD_TEX_SWIZ_RGBA || m_textureColorspace != KD_TEX_COL_REC709 ||
+      m_textureTransfer != KD_TEX_TRANSFER_SRGB || m_mipmapping ||
+      m_textureWidth == 0 || m_textureHeight == 0)
+    return false;
+
+  const size_t pitch = GetPitch();
+  const size_t rows = GetRows();
+  if (pitch == 0 || rows != m_textureHeight ||
+      static_cast<size_t>(m_textureWidth) > std::numeric_limits<size_t>::max() / 4 ||
+      pitch != static_cast<size_t>(m_textureWidth) * 4 ||
+      rows > std::numeric_limits<size_t>::max() / pitch ||
+      pitch * rows != m_pixelAllocationBytes)
+    return false;
+
+  if (m_sharedPixels)
+    return true;
+
+  try
+  {
+    auto owner = std::make_shared<ImmutablePixelOwner>();
+    owner->pixels = m_pixels;
+    m_sharedPixels = std::shared_ptr<const uint8_t>(std::move(owner), m_pixels);
+    return true;
+  }
+  catch (...)
+  {
+    return false;
+  }
+}
+
+std::shared_ptr<const uint8_t> CTextureBase::SharedImmutablePixels(size_t bytes) const noexcept
+{
+  if (bytes == 0 || bytes != m_pixelAllocationBytes || m_sharedPixels.get() != m_pixels)
+    return {};
+  return m_sharedPixels;
+}
+
+void CTextureBase::DetachSharedPixels() const
+{
+  if (m_sharedPixels)
+  {
+    // Preserve the old bytes and generation for any existing snapshot. Writable
+    // access to published artwork is exceptional; the normal read path never copies.
+    auto* replacement = static_cast<uint8_t*>(
+        KODI::MEMORY::AlignedMalloc(m_pixelAllocationBytes + PIXEL_SIMD_PADDING, 32));
+    if (!replacement)
+      throw std::bad_alloc();
+    std::memcpy(replacement, m_pixels, m_pixelAllocationBytes + PIXEL_SIMD_PADDING);
+    m_pixels = replacement;
+    m_sharedPixels.reset();
+    MarkSemanticMutation();
+  }
 }
 
 void CTextureBase::SetMipmapping()
 {
   if (!m_mipmapping)
   {
+    RestoreRetiredArtwork();
     m_mipmapping = true;
     MarkSemanticMutation();
   }
@@ -41,16 +145,28 @@ void CTextureBase::SetScalingMethod(TEXTURE_SCALING scalingMethod)
 {
   if (m_scalingMethod != scalingMethod)
   {
+    if (scalingMethod != TEXTURE_SCALING::UNKNOWN &&
+        scalingMethod != TEXTURE_SCALING::NEAREST && scalingMethod != TEXTURE_SCALING::LINEAR)
+      RestoreRetiredArtwork();
     m_scalingMethod = scalingMethod;
-    MarkSemanticMutation();
+    // Sampling policy affects GPU identity, not the encoded pixel representation.
+    m_recoveryObservationToken.reset();
+    if (m_sourceGeneration.value != UINT64_MAX)
+      ++m_sourceGeneration.value;
   }
 }
 
 void CTextureBase::Allocate(uint32_t width, uint32_t height, XB_FMT format)
 {
+  AllocateWithPolicy(width, height, format, nullptr);
+}
+
+void CTextureBase::AllocateWithPolicy(uint32_t width, uint32_t height, XB_FMT format,
+                                      const CpuAllocationPolicy* policy)
+{
   const bool semanticChanged = m_sourceInitialized &&
                                 (m_imageWidth != width || m_imageHeight != height || m_format != format);
-  if (semanticChanged)
+  if (semanticChanged || m_sharedPixels || m_retiredArtwork)
     MarkSemanticMutation();
 
   SetKDFormat(format);
@@ -62,8 +178,9 @@ void CTextureBase::Allocate(uint32_t width, uint32_t height, XB_FMT format)
   m_textureWidth = m_imageWidth;
   m_textureHeight = m_imageHeight;
 
-  if (!CServiceBroker::GetRenderSystem()->SupportsNPOT((m_textureFormat & KD_TEX_FMT_TYPE_MASK) ==
-                                                       KD_TEX_FMT_S3TC))
+  if (!(policy ? policy->supportsNPOT :
+                 CServiceBroker::GetRenderSystem()->SupportsNPOT(
+                     (m_textureFormat & KD_TEX_FMT_TYPE_MASK) == KD_TEX_FMT_S3TC)))
   {
     m_textureWidth = PadPow2(m_textureWidth);
     m_textureHeight = PadPow2(m_textureHeight);
@@ -77,30 +194,35 @@ void CTextureBase::Allocate(uint32_t width, uint32_t height, XB_FMT format)
   }
 
   // check for max texture size
-  m_textureWidth = std::min(m_textureWidth, CServiceBroker::GetRenderSystem()->GetMaxTextureSize());
+  m_textureWidth = std::min(m_textureWidth, policy ? policy->maxTextureSize :
+                                         CServiceBroker::GetRenderSystem()->GetMaxTextureSize());
   m_textureHeight =
-      std::min(m_textureHeight, CServiceBroker::GetRenderSystem()->GetMaxTextureSize());
+      std::min(m_textureHeight, policy ? policy->maxTextureSize :
+                                          CServiceBroker::GetRenderSystem()->GetMaxTextureSize());
   m_imageWidth = std::min(m_imageWidth, m_textureWidth);
   m_imageHeight = std::min(m_imageHeight, m_textureHeight);
 
-  KODI::MEMORY::AlignedFree(m_pixels);
-  m_pixels = NULL;
+  ReleasePixels();
 
-  size_t size = GetPitch() * GetRows();
-
-  if (size == 0)
+  const size_t pitch = GetPitch();
+  const size_t rows = GetRows();
+  if (pitch == 0 || rows == 0 ||
+      rows > (std::numeric_limits<size_t>::max() - PIXEL_SIMD_PADDING) / pitch)
     return;
+  const size_t size = pitch * rows;
 
   // Allocate extra padding bytes beyond the texture data. SIMD-optimized scaling
   // filters (e.g. ffmpeg sws_scale with AVX2/SSE) can write a few bytes past the
   // end of the output buffer. Without padding this corrupts adjacent heap metadata.
   // See also CPicture::CacheTexture which adds equivalent padding for sws_scale.
-  constexpr size_t simdPadding{32};
-  m_pixels = static_cast<unsigned char*>(KODI::MEMORY::AlignedMalloc(size + simdPadding, 32));
+  m_pixels = static_cast<unsigned char*>(
+      KODI::MEMORY::AlignedMalloc(size + PIXEL_SIMD_PADDING, 32));
 
   if (m_pixels == nullptr)
     CLog::Log(LOGERROR, "{} - Could not allocate {} bytes. Out of memory.", __FUNCTION__,
-              size + simdPadding);
+              size + PIXEL_SIMD_PADDING);
+  else
+    m_pixelAllocationBytes = size;
 
   m_sourceInitialized = true;
 }
@@ -140,6 +262,9 @@ void CTextureBase::ClampToEdge()
   uint32_t imageRows = GetRows(m_imageHeight);
   uint32_t texturePitch = GetPitch(m_textureWidth);
   uint32_t textureRows = GetRows(m_textureHeight);
+
+  if (imagePitch < texturePitch || imageRows < textureRows)
+    GetPixels(); // detach before modifying any published pixel storage
 
   if (imagePitch < texturePitch)
   {

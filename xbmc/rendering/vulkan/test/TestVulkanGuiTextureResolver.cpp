@@ -28,6 +28,25 @@ TEST(VulkanGuiTextureResolverTest, CacheMissStartsOnePendingUpload)
   EXPECT_EQ(fixture.state.descriptorAllocations, 0);
 }
 
+TEST(VulkanGuiTextureResolverTest, NativeBgraSurvivesResolverPublication)
+{
+  Fixture fixture;
+  const auto source = fixture.Source(2, 2, XB_FMT_A8R8G8B8);
+  ASSERT_TRUE(source.IsValid());
+  ASSERT_EQ(source.Format(), VK_FORMAT_B8G8R8A8_UNORM);
+  auto pending = fixture.resolver->ResolveForDraw(source);
+  ASSERT_EQ(pending.status, VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY);
+  ASSERT_TRUE(pending.dependencyLease.IsValid());
+  EXPECT_EQ(pending.dependencyLease.Format(), source.Format());
+  pending.dependencyLease = {};
+  fixture.Complete();
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  const auto ready = fixture.resolver->Resolve(source);
+  ASSERT_EQ(ready.status, VulkanGuiTextureResolveStatus::READY);
+  ASSERT_TRUE(ready.lease.IsValid());
+  EXPECT_EQ(ready.lease.Format(), source.Format());
+}
+
 TEST(VulkanGuiTextureResolverTest, PendingResolveReusesUpload)
 {
   Fixture fixture;
@@ -728,4 +747,385 @@ TEST(VulkanGuiTextureResolverTest, ResolverDestructionReleasesReadyBindingsAndDe
   fixture.resolver.reset();
   EXPECT_EQ(fixture.descriptors->Outstanding(), 0U);
   EXPECT_EQ(fixture.state.imageDestroys, 2);
+}
+
+TEST(VulkanGuiTextureResolverTest, ResidentImageRebindPreservesNativeGeneration)
+{
+  Fixture fixture(1, 4096);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  uint64_t generation{};
+  {
+    auto ready = fixture.resolver->Resolve(a);
+    ASSERT_TRUE(ready.lease.IsValid());
+    generation = ready.lease.ImageGeneration();
+  }
+  ASSERT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 4096U);
+  EXPECT_FALSE(fixture.resolver->HasOutstandingWork());
+  auto rebound = fixture.resolver->Resolve(a);
+  ASSERT_EQ(rebound.status, VulkanGuiTextureResolveStatus::READY);
+  ASSERT_TRUE(rebound.lease.IsValid());
+  EXPECT_EQ(rebound.lease.ImageGeneration(), generation);
+  EXPECT_EQ(fixture.state.imageCreates, 2);
+  EXPECT_EQ(fixture.state.uploadCopies, 2);
+  EXPECT_EQ(fixture.state.imageDestroys, 0);
+  EXPECT_EQ(fixture.descriptors->Outstanding(), 1U);
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 4096U);
+}
+
+TEST(VulkanGuiTextureResolverTest, ResidentImageBudgetRejectsOversizedAllocation)
+{
+  Fixture fixture(1, 4095);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 0U);
+  EXPECT_EQ(fixture.resolver->Resolve(a).status, VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_EQ(fixture.state.imageCreates, 3);
+  fixture.Complete();
+  static_cast<void>(fixture.resolver->Poll());
+}
+
+TEST(VulkanGuiTextureResolverTest, ResidentImageBudgetEvictsOldestAndRetiresSource)
+{
+  Fixture fixture(1, 4096);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  const auto c = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.CompleteUpload(c), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 4096U);
+  EXPECT_EQ(fixture.state.imageDestroys, 1);
+  ASSERT_TRUE(fixture.resolver->RetireDestroyedSource(b.Identity()));
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 0U);
+  EXPECT_EQ(fixture.state.imageDestroys, 2);
+  EXPECT_EQ(fixture.resolver->Resolve(b).status, VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.resolver->Resolve(a).status, VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_EQ(fixture.state.imageCreates, 4);
+  fixture.Complete();
+  static_cast<void>(fixture.resolver->Poll());
+}
+
+TEST(VulkanGuiTextureResolverTest, ResidentImagesAreContainedOnDeviceLoss)
+{
+  Fixture fixture(1, 4096);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.resolver->ResidentImageBytes(), 4096U);
+  const auto destroys = fixture.state.imageDestroys;
+  const auto frees = fixture.state.memoryFrees;
+  fixture.resolver->AbandonForDeviceTeardown();
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 0U);
+  fixture.resolver.reset();
+  EXPECT_EQ(fixture.state.imageDestroys, destroys);
+  EXPECT_EQ(fixture.state.memoryFrees, frees);
+}
+
+TEST(VulkanGuiTextureResolverTest, ResidentImagePolicyCannotEvictLiveDrawLease)
+{
+  Fixture fixture(1, 4096);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  auto lease = fixture.resolver->Resolve(a);
+  ASSERT_TRUE(lease.lease.IsValid());
+  EXPECT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::PENDING);
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 0U);
+  EXPECT_EQ(fixture.descriptors->Outstanding(), 1U);
+  EXPECT_TRUE(lease.lease.IsValid());
+  lease.lease = {};
+  EXPECT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 4096U);
+}
+
+
+TEST(VulkanGuiTextureResolverTest, RecoveredUploadStagesExactBytesAndReleasesCpuLease)
+{
+  Fixture fixture;
+  auto source = std::make_shared<const VulkanGuiTextureSourceSnapshot>(fixture.Source());
+  auto storage = std::make_shared<std::vector<uint8_t>>(source->Pixels().begin(),
+                                                        source->Pixels().end());
+  std::weak_ptr<std::vector<uint8_t>> lifetime = storage;
+  auto pixels = std::shared_ptr<const uint8_t>(storage, storage->data());
+  storage.reset();
+  ASSERT_EQ(fixture.resolver->ResolveRecovered(source, std::move(pixels),
+                                               source->Pixels().size()).status,
+            VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_TRUE(std::equal(source->Pixels().begin(), source->Pixels().end(),
+                         fixture.state.mapped.begin()));
+  EXPECT_EQ(fixture.state.uploadCopies, 1);
+  fixture.Complete();
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_EQ(fixture.resolver->Resolve(source).status, VulkanGuiTextureResolveStatus::READY);
+  EXPECT_EQ(fixture.state.imageCreates, 1);
+}
+
+TEST(VulkanGuiTextureResolverTest, RecoveredUploadRejectsMismatchAndRetiredSource)
+{
+  Fixture fixture;
+  auto source = std::make_shared<const VulkanGuiTextureSourceSnapshot>(fixture.Source());
+  auto storage = std::make_shared<std::vector<uint8_t>>(source->Pixels().begin(),
+                                                        source->Pixels().end());
+  auto pixels = std::shared_ptr<const uint8_t>(storage, storage->data());
+  (*storage)[0] ^= 1;
+  EXPECT_EQ(fixture.resolver->ResolveRecovered(source, pixels, storage->size()).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.state.imageCreates, 0);
+  (*storage)[0] ^= 1;
+  EXPECT_EQ(fixture.resolver->ResolveRecovered(source, pixels, storage->size() - 1).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.state.imageCreates, 0);
+  ASSERT_EQ(fixture.resolver->Resolve(source).status, VulkanGuiTextureResolveStatus::PENDING);
+  ASSERT_TRUE(fixture.resolver->RetireSource(source->Identity()));
+  EXPECT_EQ(fixture.resolver->ResolveRecovered(source, pixels, storage->size()).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.state.imageCreates, 1);
+  fixture.Complete();
+  static_cast<void>(fixture.resolver->Poll());
+}
+
+TEST(VulkanGuiTextureResolverTest, ReadyUploadWitnessRequiresExactCompletionAndLiveSource)
+{
+  Fixture fixture;
+  auto source = std::make_shared<const VulkanGuiTextureSourceSnapshot>(fixture.Source());
+  const auto id = source->Identity();
+  EXPECT_FALSE(fixture.resolver->HasReadyUploadWitness(id));
+  ASSERT_EQ(fixture.resolver->Resolve(source).status, VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_FALSE(fixture.resolver->HasReadyUploadWitness(id));
+  fixture.Complete();
+  EXPECT_FALSE(fixture.resolver->HasReadyUploadWitness(id));
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(id));
+  ASSERT_TRUE(fixture.resolver->RetireSource(id));
+  EXPECT_FALSE(fixture.resolver->HasReadyUploadWitness(id));
+}
+
+TEST(VulkanGuiTextureResolverTest, RetiredPendingUploadCannotEstablishReadyWitness)
+{
+  Fixture fixture;
+  auto source = std::make_shared<const VulkanGuiTextureSourceSnapshot>(fixture.Source());
+  const auto id = source->Identity();
+  ASSERT_EQ(fixture.resolver->Resolve(source).status, VulkanGuiTextureResolveStatus::PENDING);
+  ASSERT_TRUE(fixture.resolver->RetireSource(id));
+  fixture.Complete();
+  static_cast<void>(fixture.resolver->Poll());
+  EXPECT_FALSE(fixture.resolver->HasReadyUploadWitness(id));
+}
+
+TEST(VulkanGuiTextureResolverTest, MetadataOnlySourceUsesExactPendingAndReadyGpuResource)
+{
+  Fixture fixture;
+  const auto source = fixture.Source();
+  const auto metadata = source.WithoutDecodedPixels();
+  ASSERT_TRUE(metadata.HasValidMetadata());
+  EXPECT_FALSE(metadata.HasDecodedPixels());
+  EXPECT_TRUE(metadata.Pixels().empty());
+  EXPECT_EQ(metadata.Identity(), source.Identity());
+  EXPECT_EQ(metadata.ExpectedPixelBytes(), source.Pixels().size());
+  ASSERT_EQ(fixture.resolver->Resolve(source).status, VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_EQ(fixture.resolver->Resolve(metadata).status, VulkanGuiTextureResolveStatus::PENDING);
+  fixture.Complete();
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  const auto ready = fixture.resolver->Resolve(metadata);
+  ASSERT_EQ(ready.status, VulkanGuiTextureResolveStatus::READY);
+  EXPECT_TRUE(ready.lease.IsValid());
+  EXPECT_EQ(fixture.state.imageCreates, 1);
+  EXPECT_EQ(fixture.state.uploadCopies, 1);
+}
+
+TEST(VulkanGuiTextureResolverTest, MetadataOnlySourceRebindsResidentImageWithoutUpload)
+{
+  Fixture fixture(1, 4096);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  uint64_t generation{};
+  {
+    auto ready = fixture.resolver->Resolve(a);
+    ASSERT_TRUE(ready.lease.IsValid());
+    generation = ready.lease.ImageGeneration();
+  }
+  ASSERT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.resolver->ResidentImageBytes(), 4096U);
+  const auto rebound = fixture.resolver->Resolve(a.WithoutDecodedPixels());
+  ASSERT_EQ(rebound.status, VulkanGuiTextureResolveStatus::READY);
+  ASSERT_TRUE(rebound.lease.IsValid());
+  EXPECT_EQ(rebound.lease.ImageGeneration(), generation);
+  EXPECT_EQ(fixture.state.imageCreates, 2);
+  EXPECT_EQ(fixture.state.uploadCopies, 2);
+}
+
+TEST(VulkanGuiTextureResolverTest, MetadataOnlyMissDoesNotAllocateOrEvict)
+{
+  Fixture fixture(1);
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  const auto metadata = b.WithoutDecodedPixels();
+  EXPECT_EQ(fixture.resolver->Resolve(metadata).status,
+            VulkanGuiTextureResolveStatus::PIXELS_REQUIRED);
+  EXPECT_EQ(fixture.state.imageCreates, 1);
+  EXPECT_EQ(fixture.state.uploadCopies, 1);
+  EXPECT_EQ(fixture.resolver->EntryCount(), 1U);
+  EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(a.Identity()));
+  // A metadata-only view does not authenticate arbitrary recovered bytes.
+  auto pixels = std::make_shared<std::vector<uint8_t>>(b.Pixels().begin(), b.Pixels().end());
+  auto payload = std::shared_ptr<const uint8_t>(pixels, pixels->data());
+  EXPECT_EQ(fixture.resolver->ResolveRecovered(
+                std::make_shared<const VulkanGuiTextureSourceSnapshot>(metadata),
+                payload, pixels->size()).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.state.imageCreates, 1);
+  ASSERT_TRUE(fixture.resolver->RetireSource(b.Identity()));
+  EXPECT_EQ(fixture.resolver->Resolve(metadata).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+}
+
+TEST(VulkanGuiTextureResolverTest, AuthenticatedMetadataUploadsWithoutOriginalPixels)
+{
+  Fixture fixture;
+  auto source = fixture.Source();
+  auto storage = std::make_shared<std::vector<uint8_t>>(source.Pixels().begin(),
+                                                        source.Pixels().end());
+  auto metadata = source.AuthenticatedMetadata();
+  ASSERT_TRUE(metadata);
+  EXPECT_FALSE(metadata->HasDecodedPixels());
+  const auto id = source.Identity();
+  source = {};
+  auto payload = std::shared_ptr<const uint8_t>(storage, storage->data());
+  auto snapshot = std::make_shared<const VulkanGuiTextureSourceSnapshot>(*metadata);
+  EXPECT_EQ(fixture.resolver->Resolve(snapshot).status, VulkanGuiTextureResolveStatus::PIXELS_REQUIRED);
+  ASSERT_EQ(fixture.resolver->ResolveRecovered(snapshot, payload, storage->size()).status,
+            VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_EQ(fixture.state.uploadCopies, 1);
+  EXPECT_TRUE(std::equal(storage->begin(), storage->end(), fixture.state.mapped.begin()));
+  fixture.Complete();
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(id));
+  EXPECT_EQ(fixture.resolver->Resolve(snapshot).status, VulkanGuiTextureResolveStatus::READY);
+}
+
+TEST(VulkanGuiTextureResolverTest, AuthenticatedMetadataRejectsAlteredAndRetiredPayloads)
+{
+  Fixture fixture;
+  auto source = fixture.Source();
+  auto storage = std::make_shared<std::vector<uint8_t>>(source.Pixels().begin(),
+                                                        source.Pixels().end());
+  auto metadata = source.AuthenticatedMetadata();
+  ASSERT_TRUE(metadata);
+  source = {};
+  auto snapshot = std::make_shared<const VulkanGuiTextureSourceSnapshot>(*metadata);
+  auto payload = std::shared_ptr<const uint8_t>(storage, storage->data());
+  (*storage)[0] ^= 1;
+  EXPECT_EQ(fixture.resolver->ResolveRecovered(snapshot, payload, storage->size()).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  (*storage)[0] ^= 1;
+  EXPECT_EQ(fixture.resolver->ResolveRecovered(snapshot, payload, storage->size() - 1).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  EXPECT_EQ(fixture.state.imageCreates, 0);
+  ASSERT_TRUE(fixture.resolver->ResolveRecovered(snapshot, payload, storage->size()).status ==
+              VulkanGuiTextureResolveStatus::PENDING);
+  ASSERT_TRUE(fixture.resolver->RetireSource(snapshot->Identity()));
+  EXPECT_EQ(fixture.resolver->ResolveRecovered(snapshot, payload, storage->size()).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+  fixture.Complete();
+  static_cast<void>(fixture.resolver->Poll());
+  EXPECT_FALSE(fixture.resolver->HasReadyUploadWitness(snapshot->Identity()));
+}
+
+TEST(VulkanGuiTextureResolverTest, PendingAndReadyUploadDoNotRetainCpuSnapshot)
+{
+  Fixture fixture;
+  auto source = std::make_shared<const VulkanGuiTextureSourceSnapshot>(fixture.Source());
+  auto metadata = source->WithoutDecodedPixels();
+  std::weak_ptr<const VulkanGuiTextureSourceSnapshot> lifetime = source;
+  auto pending = fixture.resolver->ResolveForDraw(source);
+  ASSERT_EQ(pending.status, VulkanGuiTextureResolveStatus::PENDING_DEPENDENCY);
+  ASSERT_TRUE(pending.dependencyLease.IsValid());
+  source.reset();
+  EXPECT_TRUE(lifetime.expired());
+  EXPECT_EQ(fixture.state.uploadCopies, 1);
+  pending.dependencyLease = {};
+  fixture.Complete();
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(metadata.Identity()));
+  EXPECT_EQ(fixture.resolver->Resolve(metadata).status, VulkanGuiTextureResolveStatus::READY);
+  EXPECT_EQ(fixture.state.uploadCopies, 1);
+}
+
+TEST(VulkanGuiTextureResolverTest, QualificationEvictionRespectsLeasesAndPreservesIdentity)
+{
+  Fixture fixture(2, 8192);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  auto metadata = a.AuthenticatedMetadata();
+  ASSERT_TRUE(metadata);
+  const auto id = a.Identity();
+  ASSERT_EQ(fixture.resolver->Resolve(a).status, VulkanGuiTextureResolveStatus::PENDING);
+  EXPECT_FALSE(fixture.resolver->EvictForRecoveryQualification(id));
+  fixture.Complete();
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::READY);
+  {
+    const auto leased = fixture.resolver->Resolve(a);
+    ASSERT_TRUE(leased.lease.IsValid());
+    EXPECT_FALSE(fixture.resolver->EvictForRecoveryQualification(id));
+    EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(id));
+  }
+  ASSERT_TRUE(fixture.resolver->EvictForRecoveryQualification(id));
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 0U);
+  EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(b.Identity()));
+  EXPECT_EQ(fixture.resolver->Resolve(*metadata).status,
+            VulkanGuiTextureResolveStatus::PIXELS_REQUIRED);
+  EXPECT_EQ(fixture.state.uploadCopies, 2);
+  auto storage = std::make_shared<std::vector<uint8_t>>(a.Pixels().begin(), a.Pixels().end());
+  auto pixels = std::shared_ptr<const uint8_t>(storage, storage->data());
+  ASSERT_EQ(fixture.resolver->ResolveRecovered(
+                std::make_shared<const VulkanGuiTextureSourceSnapshot>(*metadata),
+                pixels, storage->size()).status,
+            VulkanGuiTextureResolveStatus::PENDING);
+  fixture.Complete();
+  ASSERT_EQ(fixture.resolver->Poll(), VulkanGuiTextureResolverPollStatus::READY);
+  EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(id));
+  EXPECT_EQ(fixture.state.uploadCopies, 3);
+  ASSERT_TRUE(fixture.resolver->RetireSource(id));
+  EXPECT_FALSE(fixture.resolver->EvictForRecoveryQualification(id));
+  EXPECT_EQ(fixture.resolver->Resolve(*metadata).status,
+            VulkanGuiTextureResolveStatus::INVALID_SOURCE);
+}
+
+TEST(VulkanGuiTextureResolverTest, QualificationEvictionDropsOnlyExactResidentImage)
+{
+  Fixture fixture(1, 8192);
+  fixture.state.imageAllocationBytes = 4096;
+  const auto a = fixture.Source();
+  const auto b = fixture.Source();
+  const auto c = fixture.Source();
+  ASSERT_EQ(fixture.CompleteUpload(a), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.CompleteUpload(b), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.CompleteUpload(c), VulkanGuiTextureResolverPollStatus::READY);
+  ASSERT_EQ(fixture.resolver->ResidentImageBytes(), 8192U);
+  ASSERT_TRUE(fixture.resolver->EvictForRecoveryQualification(a.Identity()));
+  EXPECT_EQ(fixture.resolver->ResidentImageBytes(), 4096U);
+  EXPECT_EQ(fixture.resolver->Resolve(a.WithoutDecodedPixels()).status,
+            VulkanGuiTextureResolveStatus::PIXELS_REQUIRED);
+  EXPECT_FALSE(fixture.resolver->EvictForRecoveryQualification(a.Identity()));
+  EXPECT_TRUE(fixture.resolver->HasReadyUploadWitness(c.Identity()));
+  EXPECT_EQ(fixture.resolver->Resolve(b.WithoutDecodedPixels()).status,
+            VulkanGuiTextureResolveStatus::READY);
+  EXPECT_EQ(fixture.state.uploadCopies, 3);
 }

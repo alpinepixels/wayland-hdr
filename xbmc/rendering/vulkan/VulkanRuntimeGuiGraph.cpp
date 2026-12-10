@@ -4,6 +4,9 @@
 #include "VulkanGuiWorkingTargetContract.h"
 #include "utils/log.h"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
@@ -83,10 +86,13 @@ VulkanRuntimeGuiGraph::Create(const VulkanRuntimeGuiGraphInput& input)
   auto spareTarget = MakeTarget(input, input.foundation.Commands(), input.foundation.Completion());
   if (!poolTarget || !successorTarget || !spareTarget)
     return {VulkanRuntimeGuiGraphStatus::TARGET_FAILED, nullptr};
+  const char* residency = std::getenv("KODI_VULKAN_GUI_IMAGE_RESIDENCY");
+  const VkDeviceSize residentImageBudget = (!residency || std::strcmp(residency, "1") == 0)
+                                               ? 16ULL * 1024 * 1024 : 0;
   auto resolver = std::make_unique<VulkanGuiTextureResolver>(
       identity, input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),
       input.foundation.Commands(), input.foundation.Completion(), *samplers, *descriptors,
-      input.textureUploadApi);
+      input.textureUploadApi, residentImageBudget);
   auto consumer = std::make_unique<VulkanGuiConsumer>(
       *resolver, nullptr, std::move(pipelines),
       input.foundation.Device().PhysicalDevice(), input.foundation.Device().Get(),

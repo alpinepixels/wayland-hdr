@@ -1232,6 +1232,8 @@ enum class FlightGuiOwnershipReason : uint16_t
   RESOLVER_LIFECYCLE = 262,
   //! Each pending-draw binding admission attempt; value is its exact result enum.
   PENDING_BINDING_ADMISSION = 263,
+  //! Completed image cache: owner, runtime, context, source, image, bytes, used, budget.
+  RESIDENT_IMAGE = 264,
 };
 // Lifecycle-event facts use a single monotonic recorder timestamp. SLOT_LIFECYCLE packs the
 // operation in value[7:0] and VulkanGuiTargetPoolStatus in value[15:8]; slot/read state and

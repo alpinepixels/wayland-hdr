@@ -36,19 +36,22 @@ public:
                unsigned int targetWidth,
                unsigned int targetHeight,
                CAspectRatio::AspectRatio aspectRatio,
-               const bool useCache);
+               const bool useCache,
+               bool allowRecovery = true);
   ~CImageLoader() override;
 
   /*!
    \brief Work function that loads in a particular image.
    */
   bool DoWork() override;
+  [[nodiscard]] bool IsRecoveryReplacement() const noexcept { return !m_allowRecovery; }
 
   bool          m_use_cache; ///< Whether or not to use any caching with this image
   std::string    m_path; ///< path of image to load
   std::unique_ptr<CTexture> m_texture; ///< Texture object to load the image into \sa CTexture.
 
 private:
+  const bool m_allowRecovery;
   unsigned int m_targetWidth; ///< target width of the image
   unsigned int m_targetHeight; ///< target height of the image
   CAspectRatio::AspectRatio m_aspectRatio; ///< aspect ratio mode of the image
@@ -148,6 +151,8 @@ private:
     bool DecrRef(bool deleteImmediately);
     bool DeleteIfRequired(bool deleteImmediately = false);
     void SetTexture(std::unique_ptr<CTexture> texture);
+    [[nodiscard]] bool NeedsArtworkReload() const;
+    void DiscardFailedArtwork();
 
     const std::string& GetPath() const { return m_path; }
     const CTextureArray& GetTexture() const { return m_texture; }
