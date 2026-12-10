@@ -37,8 +37,50 @@ extern "C" void XBMC_POSIX_HandleSignal(int sig)
 }
 } // namespace
 
+// Apply only to the glibc Linux application, before application initialization.
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+
+namespace
+{
+bool HasExplicitAllocatorConfiguration()
+{
+  constexpr const char* settings[] = {
+      "MALLOC_ARENA_MAX", "MALLOC_ARENA_TEST", "MALLOC_CHECK_", "MALLOC_MMAP_MAX_",
+      "MALLOC_MMAP_THRESHOLD_", "MALLOC_PERTURB_", "MALLOC_TOP_PAD_", "MALLOC_TRIM_THRESHOLD_",
+      "LD_PRELOAD"};
+  for (const char* setting : settings)
+  {
+    if (std::getenv(setting) != nullptr)
+      return true;
+  }
+  const char* tunables = std::getenv("GLIBC_TUNABLES");
+  return tunables && std::strstr(tunables, "glibc.malloc.");
+}
+
+void ConfigureLinuxAllocatorPolicy()
+{
+  const char* policy = std::getenv("KODI_LINUX_ALLOCATOR_POLICY");
+  if ((policy && std::strcmp(policy, "1") != 0) || HasExplicitAllocatorConfiguration())
+    return;
+
+  // Keep large transient allocations independently releasable instead of
+  // allowing glibc's dynamic threshold to grow the long-lived arenas.
+  // Failure is non-fatal: the default allocator policy remains usable.
+  (void)mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+}
+} // namespace
+#endif
+
 int main(int argc, char* argv[])
 {
+#if defined(__linux__) && defined(__GLIBC__)
+  ConfigureLinuxAllocatorPolicy();
+#endif
+
 #if defined(_DEBUG)
   struct rlimit rlim;
   rlim.rlim_cur = rlim.rlim_max = RLIM_INFINITY;
