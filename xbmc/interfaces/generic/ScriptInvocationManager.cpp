@@ -24,7 +24,6 @@ namespace PYFlight = KODI::PYTHON::FLIGHT;
 #include "utils/FileUtils.h"
 #include "utils/StringUtils.h"
 #include "utils/URIUtils.h"
-#include "utils/XTimeUtils.h"
 #include "utils/log.h"
 
 #include <algorithm>
@@ -371,30 +370,48 @@ int CScriptInvocationManager::AdmitExecutionLocked(
     return -1;
 
   const int executionId = m_nextId++;
+  // Standalone execution has no directory result handle. It must not evict
+  // a completed directory interpreter which is still eligible for reuse.
+  // Keep the single reuse slot; this independent execution retires normally.
+  const auto previous = m_scripts.find(m_lastExecutionId);
+  const bool preserveDirectory = !reuse && pluginHandle < 0 && m_lastPluginHandle >= 0 &&
+                                 previous != m_scripts.end() &&
+                                 CanReuseLocked(previous->second.script);
+  std::shared_ptr<CLanguageInvokerThread> thread;
   if (reuse)
   {
     // Completion was published before reuse admission; its observers have
     // already been notified. Old execution IDs never address the new run.
+    thread = m_lastInvokerThread;
     m_scripts.erase(m_lastExecutionId);
-    m_lastInvokerThread->GetInvoker()->Reset();
+    thread->GetInvoker()->Reset();
   }
   else
   {
-    ReleaseLastInvokerLocked();
-    m_lastInvokerThread = std::make_shared<CLanguageInvokerThread>(invoker, this, reusable);
+    if (!preserveDirectory)
+      ReleaseLastInvokerLocked();
+    thread = std::make_shared<CLanguageInvokerThread>(invoker, this,
+                                                       reusable && !preserveDirectory);
     // Stable interpreter identity (including Python callbacks) is distinct
     // from the manager's per-execution public identity.
-    m_lastInvokerThread->SetId(executionId);
+    thread->SetId(executionId);
+    if (addon != nullptr)
+      thread->SetAddon(addon);
   }
-  if (addon != nullptr && !reuse)
-    m_lastInvokerThread->SetAddon(addon);
-  m_lastPluginHandle = pluginHandle;
-  m_lastExecutionId = executionId;
-  m_scripts.emplace(executionId, LanguageInvokerThread{m_lastInvokerThread, script, false, {}, false});
+  if (!preserveDirectory)
+  {
+    m_lastInvokerThread = thread;
+    m_lastPluginHandle = pluginHandle;
+    m_lastExecutionId = executionId;
+  }
+  else
+    CLog::Log(LOGDEBUG, "Script reuse: preserve directory execution {} during standalone {}",
+              m_lastExecutionId, executionId);
+  m_scripts.emplace(executionId, LanguageInvokerThread{thread, script, false, {}, false});
 #ifdef HAS_PYTHON
   {
-    PYFlight::Scope flight(m_lastInvokerThread->GetId(), PYFlight::Phase::Execute);
-    PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, reuse ? 0 : reusable,
+    PYFlight::Scope flight(thread->GetId(), PYFlight::Phase::Execute);
+    PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, reuse ? 0 : reusable && !preserveDirectory,
                      reuse ? "manager-reuse" : "manager-admit");
     PYFlight::Detail(PYFlight::Event::Audit, 0, 0, 0, static_cast<uint64_t>(executionId),
                      "manager-execution-id");
@@ -402,7 +419,7 @@ int CScriptInvocationManager::AdmitExecutionLocked(
 #endif
   // Admission and queue publication serialize with cancellation. The worker
   // does not retain its queue mutex while invoking manager callbacks.
-  m_lastInvokerThread->StartExecution(executionId, script, arguments, backgroundRefresh);
+  thread->StartExecution(executionId, script, arguments, backgroundRefresh);
   return executionId;
 }
 
@@ -438,26 +455,35 @@ int CScriptInvocationManager::ExecuteSync(
   if (scriptId < 0)
     return -1;
 
-  bool timeout = timeoutMs > 0;
-  while ((!timeout || timeoutMs > 0) && IsRunning(scriptId))
-  {
-    unsigned int sleepMs = 100U;
-    if (timeout && timeoutMs < sleepMs)
-      sleepMs = timeoutMs;
-
-    KODI::TIME::Sleep(std::chrono::milliseconds(sleepMs));
-
-    if (timeout)
-      timeoutMs -= sleepMs;
-  }
-
-  if (IsRunning(scriptId))
+  if (!WaitForExecutionCompletion(scriptId, timeoutMs) && IsRunning(scriptId))
   {
     Stop(scriptId, waitShutdown);
     return ETIMEDOUT;
   }
 
   return 0;
+}
+
+bool CScriptInvocationManager::WaitForExecutionCompletion(int scriptId, uint32_t timeoutMs)
+{
+  CEvent completed{true};
+  // Removal serializes with completion publication and registry teardown.
+  // The observer must be detached before its stack event is destroyed.
+  struct ObserverLifetime
+  {
+    CScriptInvocationManager& manager;
+    int id;
+    CEvent& event;
+    ~ObserverLifetime() { manager.RemoveCompletionObserver(id, event); }
+  } observer{*this, scriptId, completed};
+
+  ObserveCompletion(scriptId, completed);
+  if (timeoutMs == 0)
+  {
+    completed.Wait();
+    return true;
+  }
+  return completed.Wait(std::chrono::milliseconds(timeoutMs));
 }
 
 void CScriptInvocationManager::PerformStop(CLanguageInvokerThread& thread,
@@ -619,8 +645,12 @@ void CScriptInvocationManager::StopRunningScripts(bool wait /* = false */)
     ReleaseLastInvokerLocked();
   }
 
-  // Do not traverse the mutable registry or retain its lock
-  // while calling into script termination.
+  // Request cancellation for every live execution before waiting on any one.
+  // Independent scripts can wind down together. Keep Stop() as the sole
+  // owner of the existing stop/completion barrier and escalation policy.
+  // Neither pass holds the registry lock across language-specific calls.
+  for (const int id : scripts)
+    RequestStop(id);
   for (const int id : scripts)
     Stop(id, wait);
   // Preserve the stop barrier for admitted operations in this snapshot.
