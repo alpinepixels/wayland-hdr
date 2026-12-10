@@ -141,6 +141,7 @@ enum class VideoOutputPreparationStatus
   INCOHERENT_FACTS,
   STATIC_METADATA_UNSUPPORTED,
   NATIVE_HLG_UNSUPPORTED,
+  WAITING_CURRENT_RENDER_TARGET,
 };
 
 struct VideoOutputPreparationResult
@@ -564,6 +565,13 @@ public:
       uint64_t executionContextGeneration,
       std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt) const;
 
+  // Opportunistic ACTIVE adapter evaluation is not a claim that the stored
+  // frame-local T publication still qualifies the selected picture.
+  [[nodiscard]] VideoOutputPreparationResult PrepareForCurrentTarget(
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputColorState& desiredOutput,
+      std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt) const;
+
   // Exact frame qualification for command construction. This intentionally
   // checks only the render-target authority; surface/metadata/gui lifetimes are
   // independent and must not be republished merely because the frame changed.
@@ -659,6 +667,13 @@ public:
       const OutputPresentationAuthorization& authorization,
       const VideoOutputColorState& desiredOutput,
       uint64_t executionContextGeneration,
+      std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt) const;
+
+  // Opportunistic ACTIVE adapter evaluation is not a claim that the stored
+  // frame-local T publication still qualifies the selected picture.
+  [[nodiscard]] VideoOutputPreparationResult PrepareForCurrentTarget(
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputColorState& desiredOutput,
       std::optional<OutputEnvironmentSnapshot> outputEnvironment = std::nullopt) const;
   [[nodiscard]] bool HasExactRenderTargetQualification(
       const OutputPresentationAuthorization& authorization,

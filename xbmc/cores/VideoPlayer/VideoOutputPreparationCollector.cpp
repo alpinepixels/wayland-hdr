@@ -450,6 +450,32 @@ VideoOutputPreparationResult VideoOutputPreparationCollector::Prepare(
   return result;
 }
 
+VideoOutputPreparationResult VideoOutputPreparationCollector::PrepareForCurrentTarget(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputColorState& desiredOutput,
+    std::optional<OutputEnvironmentSnapshot> outputEnvironment) const
+{
+  if (!authorization.IsValid())
+    return {VideoOutputPreparationStatus::INVALID_AUTHORIZATION, {}};
+  if (!IsVideoColorOutputStateValid(desiredOutput))
+    return {VideoOutputPreparationStatus::INVALID_OUTPUT_STATE, {}};
+  if (!m_target)
+    return {VideoOutputPreparationStatus::MISSING_RENDER_TARGET, {}};
+
+  const auto& target = m_target->publication;
+  // Promotion may have adopted the candidate's exact T just before selection
+  // advanced. Keep the independently valid S/I/G and target semantic generation,
+  // but do not admit that old frame into strict preparation for the new picture.
+  // The next exact target publication will re-enter through the normal producer
+  // path; no timer, synthetic publication or qualification reset is needed.
+  if (target.availability == OutputPreparationAvailability::AVAILABLE &&
+      !HasExactRenderTargetQualification(authorization, target.executionContextGeneration))
+    return {VideoOutputPreparationStatus::WAITING_CURRENT_RENDER_TARGET, {}};
+
+  return Prepare(authorization, desiredOutput, target.executionContextGeneration,
+                 std::move(outputEnvironment));
+}
+
 bool VideoOutputPreparationCollector::HasExactRenderTargetQualification(
     const OutputPresentationAuthorization& authorization,
     uint64_t executionContextGeneration) const
@@ -646,6 +672,17 @@ VideoOutputPreparationResult VideoOutputPreparationAuthority::Prepare(
   std::scoped_lock lock(m_mutex);
   return m_collector.Prepare(authorization, desiredOutput, executionContextGeneration,
                              std::move(outputEnvironment));
+}
+
+VideoOutputPreparationResult VideoOutputPreparationAuthority::PrepareForCurrentTarget(
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputColorState& desiredOutput,
+    std::optional<OutputEnvironmentSnapshot> outputEnvironment) const
+{
+  // Select, qualify and evaluate the same stored publication under one lock.
+  std::scoped_lock lock(m_mutex);
+  return m_collector.PrepareForCurrentTarget(authorization, desiredOutput,
+                                             std::move(outputEnvironment));
 }
 
 bool VideoOutputPreparationAuthority::HasExactRenderTargetQualification(

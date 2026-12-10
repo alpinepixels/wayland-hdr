@@ -348,6 +348,8 @@ const char* ToString(KODI::VIDEO::VideoOutputPreparationStatus status)
       return "UNSUPPORTED_RENDER_TARGET";
     case VideoOutputPreparationStatus::UNSUPPORTED_GUI: return "UNSUPPORTED_GUI";
     case VideoOutputPreparationStatus::STALE_RENDER_TARGET: return "STALE_RENDER_TARGET";
+    case VideoOutputPreparationStatus::WAITING_CURRENT_RENDER_TARGET:
+      return "WAITING_CURRENT_RENDER_TARGET";
     case VideoOutputPreparationStatus::INCOHERENT_FACTS: return "INCOHERENT_FACTS";
     case VideoOutputPreparationStatus::STATIC_METADATA_UNSUPPORTED:
       return "STATIC_METADATA_UNSUPPORTED";
@@ -11722,18 +11724,8 @@ CRenderManager::TryPromoteOutputAdapterPreparationLocked(const char* origin)
   if (!command)
     return std::nullopt;
 
-  const auto executionContextGeneration =
-      m_outputPreparationAuthority.StoredRenderTargetExecutionContextGeneration();
-  if (!executionContextGeneration)
-  {
-    LogOutputPreparationTransitionLocked(
-        *command, KODI::VIDEO::VideoOutputPreparationStatus::MISSING_RENDER_TARGET, false);
-    return std::nullopt;
-  }
-
-  const auto prepared = m_outputPreparationAuthority.Prepare(
-      command->authorization, command->policy.desiredOutput, *executionContextGeneration,
-      command->policy.outputEnvironment);
+  const auto prepared = m_outputPreparationAuthority.PrepareForCurrentTarget(
+      command->authorization, command->policy.desiredOutput, command->policy.outputEnvironment);
   LogOutputPreparationTransitionLocked(*command, prepared.status, false);
   if (!prepared.IsValid())
   {

@@ -1054,6 +1054,81 @@ TEST(TestVideoOutputPreparationCollector,
 }
 
 TEST(TestVideoOutputPreparationCollector,
+     ActiveAdapterWaitsForExactTargetAfterCandidatePromotion)
+{
+  VideoOutputPreparationAuthority authority;
+  const auto scope = PqCandidateScope();
+  ASSERT_TRUE(authority.BeginCandidate(scope));
+  PublishCompleteCandidate(authority, scope);
+  const auto first = CandidateAuthorization(scope);
+  ASSERT_TRUE(authority
+                  .PrepareCandidate(scope, first, PqOutput(), scope.executionContextGeneration,
+                                    CandidateEnvironment())
+                  .IsValid());
+
+  const OutputTransitionCorrelation correlation{{44}, 7};
+  ASSERT_TRUE(authority.BindCandidateCorrelation(scope, correlation));
+  ASSERT_TRUE(authority.PromoteCandidateToActive(scope, correlation));
+  const auto original = authority.PrepareForCurrentTarget(first, PqOutput(),
+                                                          CandidateEnvironment());
+  ASSERT_TRUE(original.IsValid());
+  const auto qualification = authority.QualificationGeneration();
+
+  auto current = first;
+  current.identity.sequence += 3;
+  current.handle = {5, 6};
+  EXPECT_EQ(authority.PrepareForCurrentTarget(current, PqOutput(), CandidateEnvironment()).status,
+            VideoOutputPreparationStatus::WAITING_CURRENT_RENDER_TARGET);
+  EXPECT_EQ(authority.Prepare(current, PqOutput(), scope.executionContextGeneration,
+                              CandidateEnvironment()).status,
+            VideoOutputPreparationStatus::STALE_RENDER_TARGET);
+  EXPECT_EQ(authority.StoredComponentCount(), 4U);
+  EXPECT_EQ(authority.QualificationGeneration(), qualification);
+
+  // Only a genuine producer publication may establish the new exact T.
+  auto target = Target(2, current.identity.sequence, 6);
+  const auto rebound = authority.PublishNextRenderTarget(target);
+  ASSERT_EQ(rebound.status, OutputPreparationPublicationStatus::UNCHANGED);
+  const auto next = authority.PrepareForCurrentTarget(current, PqOutput(),
+                                                      CandidateEnvironment());
+  ASSERT_TRUE(next.IsValid());
+  EXPECT_EQ(next.preparation.target.generation, original.preparation.target.generation);
+  EXPECT_EQ(next.preparation.surface.generation, original.preparation.surface.generation);
+  EXPECT_EQ(next.preparation.metadata.generation, original.preparation.metadata.generation);
+  EXPECT_EQ(next.preparation.gui.generation, original.preparation.gui.generation);
+  EXPECT_EQ(authority.QualificationGeneration(), qualification);
+  EXPECT_EQ(authority.PrepareForCurrentTarget(first, PqOutput(), CandidateEnvironment()).status,
+            VideoOutputPreparationStatus::WAITING_CURRENT_RENDER_TARGET);
+}
+
+TEST(TestVideoOutputPreparationCollector, ActiveAdapterPreservesUnavailableTargetStatus)
+{
+  VideoOutputPreparationCollector collector;
+  EXPECT_EQ(collector.PrepareForCurrentTarget(Authorization(), PqOutput()).status,
+            VideoOutputPreparationStatus::MISSING_RENDER_TARGET);
+  ASSERT_EQ(collector.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishImageDescription(Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishRenderTarget(Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(collector.PublishGui(Gui()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto target = Target(2);
+  target.availability = OutputPreparationAvailability::INCOMPLETE;
+  ASSERT_EQ(collector.PublishRenderTarget(target).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(collector.PrepareForCurrentTarget(Authorization(), PqOutput()).status,
+            VideoOutputPreparationStatus::INCOMPLETE_RENDER_TARGET);
+  target.publicationGeneration = 3;
+  target.availability = OutputPreparationAvailability::UNSUPPORTED;
+  ASSERT_EQ(collector.PublishRenderTarget(target).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(collector.PrepareForCurrentTarget(Authorization(), PqOutput()).status,
+            VideoOutputPreparationStatus::UNSUPPORTED_RENDER_TARGET);
+}
+
+TEST(TestVideoOutputPreparationCollector,
      CandidateComponentsRequireExactPhysicalResourceAndEnvironmentIdentity)
 {
   VideoOutputPreparationAuthority authority;
