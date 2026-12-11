@@ -359,3 +359,36 @@ TEST_F(Fixture, ImportReceivesCallerHandles)
   EXPECT_EQ(state.physicalDevice, PhysicalDevice);
   EXPECT_EQ(state.device, DeviceHandle);
 }
+
+#if PL_API_VER >= 351
+TEST(VulkanLibplaceboCompiledCacheTest, ReusesCompatibleCacheWithoutBackendOwner)
+{
+  VulkanLibplaceboCompiledCacheStore store;
+  VulkanLibplaceboCompiledCacheKey key{};
+  key.vendor = 0x1002;
+  auto first = store.Acquire(key);
+  ASSERT_TRUE(first);
+  ASSERT_NE(first->Get(), nullptr);
+  std::weak_ptr<VulkanLibplaceboCompiledCache> witness = first;
+  first.reset();
+  ASSERT_FALSE(witness.expired());
+  EXPECT_EQ(store.Acquire(key), witness.lock());
+}
+
+TEST(VulkanLibplaceboCompiledCacheTest, IncompatibleCacheDoesNotRevokeLiveLease)
+{
+  VulkanLibplaceboCompiledCacheStore store;
+  VulkanLibplaceboCompiledCacheKey key{};
+  auto old = store.Acquire(key);
+  ASSERT_TRUE(old);
+  std::weak_ptr<VulkanLibplaceboCompiledCache> witness = old;
+  ++key.driver;
+  auto next = store.Acquire(key);
+  ASSERT_TRUE(next);
+  EXPECT_NE(old, next);
+  EXPECT_NE(old->Get(), nullptr);
+  EXPECT_EQ(store.Acquire(key), next);
+  old.reset();
+  EXPECT_TRUE(witness.expired());
+}
+#endif

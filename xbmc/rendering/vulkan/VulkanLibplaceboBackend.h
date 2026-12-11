@@ -6,9 +6,13 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <libplacebo/vulkan.h>
+#if PL_API_VER >= 351
+#include <libplacebo/cache.h>
+#endif
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -24,6 +28,52 @@ enum class VulkanLibplaceboBackendStatus
 };
 
 class VulkanLibplaceboBackend;
+
+#if PL_API_VER >= 351
+// Only serialized/compiled libplacebo objects, never renderer or device ownership.
+struct VulkanLibplaceboCompiledCacheKey
+{
+  std::array<uint8_t, VK_UUID_SIZE> pipelineUuid{};
+  uint32_t vendor{};
+  uint32_t device{};
+  uint32_t driver{};
+  uint32_t apiVersion{};
+
+  bool operator==(const VulkanLibplaceboCompiledCacheKey& other) const noexcept
+  {
+    return pipelineUuid == other.pipelineUuid && vendor == other.vendor &&
+           device == other.device && driver == other.driver && apiVersion == other.apiVersion;
+  }
+};
+
+class VulkanLibplaceboCompiledCache final
+{
+public:
+  static constexpr size_t MaxBytes = 8 * 1024 * 1024;
+  VulkanLibplaceboCompiledCache();
+  ~VulkanLibplaceboCompiledCache();
+  VulkanLibplaceboCompiledCache(const VulkanLibplaceboCompiledCache&) = delete;
+  VulkanLibplaceboCompiledCache& operator=(const VulkanLibplaceboCompiledCache&) = delete;
+  [[nodiscard]] pl_cache Get() const noexcept { return m_cache; }
+
+private:
+  pl_cache m_cache{};
+};
+
+// Retain one compatible cache between backend generations. A displaced cache
+// remains alive only while its importing backend still owns a lease.
+class VulkanLibplaceboCompiledCacheStore final
+{
+public:
+  std::shared_ptr<VulkanLibplaceboCompiledCache> Acquire(
+      const VulkanLibplaceboCompiledCacheKey& key);
+
+private:
+  std::mutex m_mutex;
+  VulkanLibplaceboCompiledCacheKey m_key{};
+  std::shared_ptr<VulkanLibplaceboCompiledCache> m_cache;
+};
+#endif
 
 struct VulkanLibplaceboBackendResult
 {
@@ -87,6 +137,9 @@ private:
   pl_log m_log{};
   pl_vulkan m_vulkan{};
   pl_gpu m_gpu{};
+#if PL_API_VER >= 351
+  std::shared_ptr<VulkanLibplaceboCompiledCache> m_compiledCache;
+#endif
   KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomain m_executionDomain;
   uint64_t m_submitTraceRegistration{};
   uint64_t m_libplaceboExecutionId{};

@@ -8,7 +8,11 @@
 #include "utils/log.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -19,6 +23,19 @@ namespace KODI::RENDERING::VULKAN
 namespace
 {
 std::atomic<uint64_t> g_nextLibplaceboExecutionId{1};
+#if PL_API_VER >= 351
+bool CompiledCacheEnabled() noexcept
+{
+  const char* value = std::getenv("KODI_VULKAN_LIBPLACEBO_CACHE");
+  return value == nullptr || std::strcmp(value, "1") == 0;
+}
+
+VulkanLibplaceboCompiledCacheStore& CompiledCacheStore()
+{
+  static VulkanLibplaceboCompiledCacheStore store;
+  return store;
+}
+#endif
 // libplacebo explains a failed pl_render_image only through its log. Route warnings and errors;
 // without this a render failure reaches Kodi as an unexplained BACKEND_ERROR.
 void VulkanLibplaceboLog(void* /*priv*/, enum pl_log_level level, const char* msg)
@@ -46,6 +63,37 @@ bool ValidFeatures(const VkPhysicalDeviceFeatures2& features,
 }
 } // namespace
 
+#if PL_API_VER >= 351
+VulkanLibplaceboCompiledCache::VulkanLibplaceboCompiledCache()
+{
+  pl_cache_params params{};
+  // No borrowed backend log: the cache outlives an individual GPU import.
+  params.max_total_size = MaxBytes;
+  m_cache = pl_cache_create(&params);
+}
+
+VulkanLibplaceboCompiledCache::~VulkanLibplaceboCompiledCache()
+{
+  if (m_cache != nullptr)
+    pl_cache_destroy(&m_cache);
+}
+
+std::shared_ptr<VulkanLibplaceboCompiledCache> VulkanLibplaceboCompiledCacheStore::Acquire(
+    const VulkanLibplaceboCompiledCacheKey& key)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_cache && m_key == key)
+    return m_cache;
+
+  auto cache = std::make_shared<VulkanLibplaceboCompiledCache>();
+  if (cache->Get() == nullptr)
+    return {};
+  m_key = key;
+  m_cache = cache;
+  return cache;
+}
+#endif
+
 VulkanLibplaceboBackend::VulkanLibplaceboBackend(const VulkanDevice& device,
                                                  VulkanLibplaceboApi api)
   : m_device(&device),
@@ -66,6 +114,9 @@ VulkanLibplaceboBackend::VulkanLibplaceboBackend(VulkanLibplaceboBackend&& other
     m_log(std::exchange(other.m_log, nullptr)),
     m_vulkan(std::exchange(other.m_vulkan, nullptr)),
     m_gpu(std::exchange(other.m_gpu, nullptr)),
+#if PL_API_VER >= 351
+    m_compiledCache(std::move(other.m_compiledCache)),
+#endif
     m_executionDomain(other.m_executionDomain),
     m_submitTraceRegistration(std::exchange(other.m_submitTraceRegistration, 0)),
     m_libplaceboExecutionId(other.m_libplaceboExecutionId),
@@ -86,6 +137,9 @@ VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(
     m_log = std::exchange(other.m_log, nullptr);
     m_vulkan = std::exchange(other.m_vulkan, nullptr);
     m_gpu = std::exchange(other.m_gpu, nullptr);
+#if PL_API_VER >= 351
+    m_compiledCache = std::move(other.m_compiledCache);
+#endif
     m_executionDomain = other.m_executionDomain;
     m_submitTraceRegistration = std::exchange(other.m_submitTraceRegistration, 0);
     m_libplaceboExecutionId = other.m_libplaceboExecutionId;
@@ -253,6 +307,30 @@ bool VulkanLibplaceboBackend::Initialize()
     m_initializationStatus = VulkanLibplaceboBackendStatus::LIBPLACEBO_GPU_MISSING;
     return false;
   }
+#if PL_API_VER >= 351
+  // Injected qualification contexts are opaque stand-ins, not native pl_gpu objects.
+  if (UsesNativeLibplaceboVulkanApi() && CompiledCacheEnabled())
+  {
+    try
+    {
+      VkPhysicalDeviceProperties properties{};
+      vkGetPhysicalDeviceProperties(m_device->PhysicalDevice(), &properties);
+      VulkanLibplaceboCompiledCacheKey key{};
+      std::copy_n(properties.pipelineCacheUUID, key.pipelineUuid.size(), key.pipelineUuid.begin());
+      key.vendor = properties.vendorID;
+      key.device = properties.deviceID;
+      key.driver = properties.driverVersion;
+      key.apiVersion = m_device->ApiVersion();
+      m_compiledCache = CompiledCacheStore().Acquire(key);
+      if (m_compiledCache)
+        pl_gpu_set_cache(m_gpu, m_compiledCache->Get());
+    }
+    catch (const std::bad_alloc&)
+    {
+      // A cache allocation failure must not prevent ordinary rendering.
+    }
+  }
+#endif
   m_initializationStatus = VulkanLibplaceboBackendStatus::SUCCESS;
   return true;
 }
@@ -264,6 +342,10 @@ void VulkanLibplaceboBackend::Shutdown() noexcept
   pl_log log = std::exchange(m_log, nullptr);
   if (vulkan != nullptr)
     m_api.destroyVulkan(&vulkan);
+#if PL_API_VER >= 351
+  // All GPU objects using the cache are destroyed before releasing this lease.
+  m_compiledCache.reset();
+#endif
   UnregisterLibplaceboSubmitTrace(std::exchange(m_submitTraceRegistration, 0));
   if (log != nullptr)
     m_api.destroyLog(&log);
