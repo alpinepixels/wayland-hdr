@@ -780,6 +780,8 @@ struct JoinedScenarioConfiguration
 struct JoinedScenarioObservations
 {
   bool steadyStateFeedbackQualificationReached{false};
+  bool postExecutionActivationPublishedBeforeShutdown{false};
+  bool postExecutionActivationAbandonmentQualified{false};
   bool ownPendingVideoTransitionAdmissionConsumed{false};
   bool overlappingHdrPreparationRetirementCompleted{false};
   bool pqNoDescriptionSdrConsumeReached{false};
@@ -19343,6 +19345,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     }
     if (WaitsForShutdownCallback(shutdownFeedback))
       cancelFeedbackSucceeds = false;
+    if (shutdownFeedback == ShutdownFeedbackCase::CANCEL_INITIAL && observations)
+    {
+      const auto beforeShutdown = system.GetPresentationTargetAuthority().Snapshot();
+      observations->postExecutionActivationPublishedBeforeShutdown =
+          firstPresentation->IsValid() &&
+          WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system) == candidate &&
+          beforeShutdown.active && beforeShutdown.preparing &&
+          beforeShutdown.active->generation == startupPta.active->generation &&
+          beforeShutdown.preparing->generation == firstPresentation->candidateTarget.generation &&
+          transitionService.Observer().Coordinator().GetPending() &&
+          !WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system) &&
+          WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system);
+    }
     WaylandVulkanOutputRealizationTestAccess::RequestRuntimeShutdown(system);
     const auto shutdownProgress =
         WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
@@ -19491,6 +19506,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(afterLateCancelledFeedback.terminal->generation,
                   firstPresentation->candidateTarget.generation);
       }
+      if (shutdownFeedback == ShutdownFeedbackCase::CANCEL_INITIAL && observations)
+        observations->postExecutionActivationAbandonmentQualified =
+            shutdownProgress !=
+                KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::UNAVAILABLE &&
+            firstPresentation->IsValid() &&
+            !WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system) &&
+            !transitionService.IsOutputActivationCurrent(firstPresentation->reservation) &&
+            candidateTargetBinding->lifecycle == OutputOwnerBindingLifecycle::TERMINAL &&
+            WaylandVulkanOutputRealizationTestAccess::PendingRuntimeOutputRequest(system) ==
+                std::optional{newerDesired.request};
     }
     EXPECT_NE(shutdownProgress, KODI::RENDERING::VULKAN::VulkanRuntimeGenerationProgress::UNAVAILABLE);
     return;
@@ -36201,9 +36226,17 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest,
      ShutdownCancelsExactOutstandingGuiOnlyPqActivation)
 {
-    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
-      .mode = JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION,
-  });
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
+      JoinedScenarioConfiguration{
+          .mode = JoinedScenarioMode::SHUTDOWN_CANCELS_EXACT_PQ_ACTIVATION,
+      },
+      &observations);
+  EXPECT_TRUE(observations.postExecutionActivationPublishedBeforeShutdown)
+      << "the test must reach candidate execution publication with the predecessor still PTA ACTIVE";
+  EXPECT_TRUE(observations.postExecutionActivationAbandonmentQualified)
+      << "the exact execution-published activation must be cancelled, its reservation released, "
+         "candidate owner bindings retired, and late feedback rejected";
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
