@@ -1668,6 +1668,22 @@ public:
     return manager.m_outputShadowObserver.m_observationGeneration;
   }
 
+  static KODI::VIDEO::VideoOutputTransitionService& OutputTransitionService(
+      CRenderManager& manager)
+  {
+    return manager.m_outputTransitionService;
+  }
+
+  static KODI::VIDEO::OutputActivationDeferralResult BeginOutputTransitionServiceDeferral(
+      CRenderManager& manager,
+      KODI::VIDEO::OutputTransitionCorrelation correlation)
+  {
+    const auto result = manager.m_outputTransitionService.BeginActivationDeferral(correlation);
+    if (result == KODI::VIDEO::OutputActivationDeferralResult::BEGUN)
+      manager.m_outputShadowMailboxActivationDeferred.store(true, std::memory_order_release);
+    return result;
+  }
+
   static bool EndOutputTransitionServiceDeferral(
       CRenderManager& manager,
       KODI::VIDEO::OutputTransitionCorrelation correlation)
@@ -4553,6 +4569,7 @@ struct IntegratedOutputActivationHost final
   {
     using namespace KODI::VIDEO;
     reservation = {};
+    auto& transitions = CTestRenderManagerFlushAccess::OutputTransitionService(manager);
     const auto& correlation = candidate.OutputTransitionProvenance();
     if (!correlation || !correlation->IsValid())
       return OutputActivationPreparation::FAILED;
@@ -4562,11 +4579,11 @@ struct IntegratedOutputActivationHost final
       return OutputActivationPreparation::FAILED;
     if (!preparation.deferralBegun)
     {
-      const auto deferral = manager.BeginVulkanOutputActivationDeferral(*correlation);
-      if (deferral == CRenderManager::VulkanOutputActivationDeferralResult::STALE_CORRELATION)
+      const auto deferral = CTestRenderManagerFlushAccess::BeginOutputTransitionServiceDeferral(
+          manager, *correlation);
+      if (deferral == OutputActivationDeferralResult::STALE_CORRELATION)
         return OutputActivationPreparation::FAILED;
-      if (deferral ==
-          CRenderManager::VulkanOutputActivationDeferralResult::WAITING_FOR_PENDING_READY)
+      if (deferral == OutputActivationDeferralResult::WAITING_FOR_PENDING_READY)
         return OutputActivationPreparation::WAITING;
       preparation.deferralBegun = true;
     }
@@ -4579,7 +4596,7 @@ struct IntegratedOutputActivationHost final
       if (predecessor)
         context.predecessorRuntime = PhysicalActivationRuntimeIdentity{
             predecessor->OwnerInstanceIdentity(), predecessor->Generation()};
-      const auto planned = manager.PrepareVulkanPhysicalActivationPlan(
+      const auto planned = transitions.PreparePhysicalActivationPlan(
           *correlation, preparation.physicalActivationPlan, context);
       if (planned.code != OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED)
         return OutputActivationPreparation::FAILED;
@@ -4602,10 +4619,10 @@ struct IntegratedOutputActivationHost final
       if (!preparation.activationAttemptGeneration)
       {
         preparation.activationAttemptGeneration =
-            manager.VulkanDestructiveActivationAttempt(*correlation);
+            transitions.DestructiveActivationAttempt(*correlation);
         if (!preparation.activationAttemptGeneration)
         {
-          const auto begun = manager.BeginVulkanDestructiveActivation(
+          const auto begun = transitions.BeginDestructiveActivation(
               preparation.physicalActivationPlan);
           if (begun.code != OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED ||
               !begun.activationAttemptGeneration)
@@ -4614,7 +4631,7 @@ struct IntegratedOutputActivationHost final
         }
       }
       if (!preparation.previousSurfaceDestroyed &&
-          !manager.VulkanPreviousSurfaceDestroyed(*correlation))
+          !transitions.PreviousSurfaceDestroyed(*correlation))
       {
         PreviousSurfaceDisposition disposition{PreviousSurfaceDisposition::NOT_PRESENT};
         if (predecessor)
@@ -4626,7 +4643,7 @@ struct IntegratedOutputActivationHost final
           preparation.previousSurfaceDestructionPerformed = true;
           disposition = PreviousSurfaceDisposition::DESTROYED;
         }
-        const auto recorded = manager.RecordVulkanPreviousSurfaceDisposition(
+        const auto recorded = transitions.RecordPreviousSurfaceDisposition(
             preparation.physicalActivationPlan, *preparation.activationAttemptGeneration,
             disposition);
         if (recorded.code != OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED)
@@ -4635,12 +4652,12 @@ struct IntegratedOutputActivationHost final
         }
         preparation.previousSurfaceDestroyed = true;
       }
-      preparation.candidateSurfaceToken = manager.PreparedVulkanSurfaceOwnerToken(*correlation);
+      preparation.candidateSurfaceToken = transitions.PreparedSurfaceOwnerToken(*correlation);
       if (!preparation.candidateSurfaceToken)
         return OutputActivationPreparation::WAITING;
     }
 
-    const auto status = manager.PrepareVulkanOutputActivation(
+    const auto status = transitions.PrepareOutputActivation(
         preparation.physicalActivationPlan, preparation.candidateSurfaceToken,
         preparation.activationAttemptGeneration, reservation);
     if (status == OutputOwnerBindingStatus::BOUND)
@@ -4659,7 +4676,8 @@ struct IntegratedOutputActivationHost final
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept override
   {
-    return manager.CommitVulkanOutputActivation(reservation, commitHostAndRuntime, commitContext);
+    return CTestRenderManagerFlushAccess::OutputTransitionService(manager).CommitOutputActivation(
+        reservation, commitHostAndRuntime, commitContext);
   }
 
   void CancelOutputActivationTransaction(
@@ -4667,15 +4685,18 @@ struct IntegratedOutputActivationHost final
       const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override
   {
     if (preparation.IsValid())
-      manager.CancelVulkanOutputActivationReservation(preparation.correlation, reservation);
+      CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+          .CancelOutputActivationReservation(preparation.correlation, reservation);
     if (preparation.destructiveAttemptBegun && preparation.activationAttemptGeneration &&
         !preparation.previousSurfaceDestroyed &&
         !preparation.previousSurfaceDestructionPerformed)
-      static_cast<void>(manager.AbortVulkanDestructiveActivationBeforeDisposition(
+      static_cast<void>(CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+                            .AbortDestructiveActivationBeforeDisposition(
           preparation.correlation, *preparation.activationAttemptGeneration));
     if (preparation.previousSurfaceDestructionPerformed &&
         !preparation.previousSurfaceDestroyed && preparation.activationAttemptGeneration)
-      static_cast<void>(manager.RecordVulkanPreviousSurfaceDisposition(
+      static_cast<void>(CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+                            .RecordPreviousSurfaceDisposition(
           preparation.physicalActivationPlan, *preparation.activationAttemptGeneration,
           KODI::VIDEO::PreviousSurfaceDisposition::DESTROYED));
   }
@@ -5293,8 +5314,9 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
   EXPECT_EQ(coordinatorActive->transitionGeneration, correlation3->transitionGeneration);
-  EXPECT_EQ(manager.BeginVulkanOutputActivationDeferral(*correlation3),
-            CRenderManager::VulkanOutputActivationDeferralResult::STALE_CORRELATION);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+                .BeginActivationDeferral(*correlation3),
+            OutputActivationDeferralResult::STALE_CORRELATION);
   ASSERT_TRUE(host.sawTargetRetirementBeforeRelease);
   ASSERT_EQ(host.releasedTargetTokens, (std::vector<uint64_t>{targetToken2.generation}));
   ASSERT_EQ(host.targetCompletionStatuses,
