@@ -23,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -336,6 +337,58 @@ bool WaitForSourcePositionAtLeast(const std::shared_ptr<SourceState>& state, int
   return state->condition.wait_for(lock, 1s,
                                    [state, position]
                                    { return state->sourcePosition >= position; });
+}
+
+// Source read entry/exit and source position are not cache-publication witnesses.
+// Observe the consumer-visible forward coverage without consuming the retained bytes.
+// This bounded wait belongs only to the test fixture, not the production seek path.
+bool WaitForPublishedCacheBytes(XFILE::CFileCache& cache, uint64_t minimum)
+{
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  do
+  {
+    XFILE::SCacheStatus status{};
+    if (cache.IoControl(XFILE::IOControl::CACHE_STATUS, &status) == 0 &&
+        status.forward >= minimum)
+      return true;
+    std::this_thread::sleep_for(1ms);
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+
+void ReleaseBlockedSeek(const std::shared_ptr<SourceState>& state)
+{
+  std::lock_guard lock(state->mutex);
+  state->releaseSeek = true;
+  state->condition.notify_all();
+}
+
+struct ScopedSeekRelease
+{
+  std::shared_ptr<SourceState> state;
+  ~ScopedSeekRelease() { ReleaseBlockedSeek(state); }
+};
+
+::testing::AssertionResult SeekBeforeSourceRelease(XFILE::CFileCache& cache,
+                                                   const std::shared_ptr<SourceState>& state,
+                                                   int64_t position)
+{
+  auto seek = std::async(std::launch::async, [&cache, position]
+  { return cache.Seek(position, SEEK_SET); });
+  if (seek.wait_for(2s) != std::future_status::ready)
+  {
+    // Unblock the intentionally cancellation-resistant source before waiting for
+    // the async result. Otherwise a failing assertion can hang the test itself.
+    ReleaseBlockedSeek(state);
+    seek.get();
+    return ::testing::AssertionFailure()
+           << "retained seek to " << position << " waited for physical source alignment";
+  }
+  const auto result = seek.get();
+  if (result != position)
+    return ::testing::AssertionFailure() << "retained seek returned " << result
+                                         << " instead of " << position;
+  return ::testing::AssertionSuccess();
 }
 
 bool WaitForReadExitCount(const std::shared_ptr<SourceState>& state, std::size_t count)
@@ -984,18 +1037,20 @@ TEST(TestFileCacheCancellation, SupersedingRetainedSeekRevokesBlockedProducerAli
 
   auto cache = MakeCache(state, false, XFILE::READ_MULTI_STREAM);
   ASSERT_TRUE(cache->Open(CURL("n5://retained-alignment-supersession")));
-  ASSERT_TRUE(WaitForReadCount(state, 1));
+  ASSERT_TRUE(WaitForPublishedCacheBytes(*cache, 8192))
+      << "initial range must be published before leaving it";
   ASSERT_EQ(distantPosition, cache->Seek(distantPosition, SEEK_SET));
-  ASSERT_TRUE(WaitForReadCount(state, 2));
-  ASSERT_TRUE(WaitForSourcePositionAtLeast(state, distantPosition + 1));
+  ASSERT_TRUE(WaitForPublishedCacheBytes(*cache, 8192))
+      << "distant range must be published before leaving it";
 
+  ScopedSeekRelease releaseOnExit{state};
   {
     std::lock_guard lock(state->mutex);
     state->blockSeek = true;
     state->releaseSeek = false;
     state->ignoreSeekCancellation = true;
   }
-  ASSERT_EQ(0, cache->Seek(0, SEEK_SET));
+  ASSERT_TRUE(SeekBeforeSourceRelease(*cache, state, 0));
   XFILE::SCacheStatus status{};
   ASSERT_EQ(0, cache->IoControl(XFILE::IOControl::CACHE_STATUS, &status));
   const int64_t retainedBytes = static_cast<int64_t>(status.forward);
@@ -1029,7 +1084,7 @@ TEST(TestFileCacheCancellation, SupersedingRetainedSeekRevokesBlockedProducerAli
   // Switching back to the other retained range revokes the alignment, but the
   // controlled transport deliberately ignores cancellation until its explicit
   // latch is released. Cached data must remain independently readable meanwhile.
-  ASSERT_EQ(distantPosition, cache->Seek(distantPosition, SEEK_SET));
+  ASSERT_TRUE(SeekBeforeSourceRelease(*cache, state, distantPosition));
   {
     std::lock_guard lock(state->mutex);
     ASSERT_TRUE(state->seekActive) << "the old physical source seek must remain latch-blocked";
