@@ -17584,6 +17584,66 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_FALSE(winSystem.idleSdrCompletionHandler);
 }
 
+TEST(TestRenderManagerOutputShadow,
+     DeferredSystemNeutralCommandsReachLedgerInMailboxOrder)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto ledger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  winSystem.SetSystemNeutralOutputCompletionLedger(ledger);
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .HasValidGenerations());
+  const auto seed = CTestRenderManagerFlushAccess::IdleSdrAuthorization(manager);
+  ASSERT_TRUE(seed);
+  ASSERT_EQ(seed->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+
+  const OutputTransitionCorrelation deferral{{92}, 1};
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::BeginOutputActivationDeferral(manager, deferral));
+  ASSERT_EQ(CTestRenderManagerFlushAccess::PublishDeferredOutputCommand(manager, *seed),
+            CurrentOutputMailboxResult::DEFERRED);
+  ASSERT_EQ(CTestRenderManagerFlushAccess::PublishDeferredOutputCommand(manager, *seed),
+            CurrentOutputMailboxResult::DEFERRED);
+
+  const auto first = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(first->requiresPlatformHandoff);
+  ASSERT_TRUE(first->command);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 2U);
+  EXPECT_EQ(ledger->OutstandingCount(), 0U);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::EndOutputActivationDeferral(manager, deferral));
+  manager.ServiceOutputShadowMailbox();
+
+  ASSERT_EQ(winSystem.commands.size(), 2U);
+  EXPECT_EQ(winSystem.commands[0].mailboxGeneration, first->command->mailboxGeneration);
+  EXPECT_GT(winSystem.commands[1].mailboxGeneration, winSystem.commands[0].mailboxGeneration);
+  EXPECT_EQ(ledger->OutstandingCount(), 2U);
+  EXPECT_EQ(ledger->Prepare(winSystem.commands[0]),
+            SystemNeutralOutputCompletionLedgerResult::DUPLICATE)
+      << "the older FIFO head remains an exact live ledger obligation after the newer command "
+         "has advanced the prepared watermark";
+
+  EXPECT_EQ(ledger->Complete(winSystem.commands[1], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger->Complete(winSystem.commands[0], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger->OutstandingCount(), 0U);
+}
+
 TEST(TestRenderManagerOutputImageDescriptionPreparation,
      SurfaceReplacementReissuesCurrentAuthorizationForLateInitialProducers)
 {
@@ -24306,6 +24366,90 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(ledger.Complete(*successor, true),
             SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+}
+
+TEST(TestRenderManagerOutputShadow,
+     SystemNeutralCompletionLedgerRetainsOnlyLiveObligationsAndRejectsTerminalReplay)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  const auto published = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_TRUE(published.HasValidGenerations());
+  const auto unqualified = CTestRenderManagerFlushAccess::IdleSdrAuthorization(manager);
+  ASSERT_TRUE(unqualified);
+
+  SystemNeutralOutputCompletionLedger ledger;
+  std::vector<CurrentOutputAuthorizationCommand> outstanding;
+  for (unsigned int i = 0; i < 3; ++i)
+  {
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *unqualified));
+    const auto command = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+    ASSERT_TRUE(command && command->IsTransportValid());
+    ASSERT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+    EXPECT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::DUPLICATE);
+    ASSERT_EQ(ledger.Accept(*command), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+    outstanding.push_back(*command);
+    EXPECT_EQ(ledger.OutstandingCount(), outstanding.size());
+  }
+
+  auto conflicting = outstanding.back();
+  ++conflicting.qualificationGeneration;
+  ASSERT_TRUE(conflicting.IsTransportValid());
+  EXPECT_EQ(ledger.Prepare(conflicting), SystemNeutralOutputCompletionLedgerResult::STALE);
+  EXPECT_EQ(ledger.OutstandingCount(), 3U);
+
+  // Physical callbacks are independent obligations and are permitted to arrive out of order.
+  EXPECT_EQ(ledger.Complete(outstanding[2], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger.OutstandingCount(), 2U);
+  EXPECT_EQ(ledger.Complete(outstanding[0], false),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE);
+  EXPECT_EQ(ledger.OutstandingCount(), 1U);
+  EXPECT_EQ(ledger.Complete(outstanding[1], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger.OutstandingCount(), 0U);
+  for (const auto& command : outstanding)
+  {
+    EXPECT_EQ(ledger.Prepare(command), SystemNeutralOutputCompletionLedgerResult::STALE);
+    EXPECT_EQ(ledger.Complete(command, true), SystemNeutralOutputCompletionLedgerResult::STALE);
+  }
+
+  // Sustained sequential completion leaves no terminal command records behind. The scalar
+  // mailbox high-water mark continues rejecting each exact terminal replay.
+  for (unsigned int i = 0; i < 512; ++i)
+  {
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *unqualified));
+    const auto command = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+    ASSERT_TRUE(command && command->IsTransportValid());
+    ASSERT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+    ASSERT_EQ(ledger.Accept(*command), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+    ASSERT_EQ(ledger.Complete(*command, (i & 1U) == 0),
+              (i & 1U) == 0 ? SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS
+                            : SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE);
+    EXPECT_EQ(ledger.OutstandingCount(), 0U);
+    EXPECT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::STALE);
+  }
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *unqualified));
+  const auto cancelled = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(cancelled);
+  ASSERT_EQ(ledger.Prepare(*cancelled), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+  ASSERT_EQ(ledger.Accept(*cancelled), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+  ledger.CancelPending();
+  EXPECT_EQ(ledger.OutstandingCount(), 0U);
+  EXPECT_EQ(ledger.Complete(*cancelled, true), SystemNeutralOutputCompletionLedgerResult::STALE);
+  EXPECT_EQ(ledger.Prepare(*cancelled), SystemNeutralOutputCompletionLedgerResult::CANCELLED);
 }
 
 TEST(TestRenderManagerOutputImageDescriptionPreparation,

@@ -17,6 +17,7 @@
 #include <array>
 #include <optional>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <memory>
 #include <vector>
@@ -515,6 +516,7 @@ public:
   [[nodiscard]] SystemNeutralOutputCompletionLedgerResult Cancel(
       const CurrentOutputAuthorizationCommand& command);
   void CancelPending() noexcept;
+  [[nodiscard]] size_t OutstandingCount();
 
 private:
   struct Entry
@@ -531,7 +533,13 @@ private:
       const CurrentOutputAuthorizationCommand& command) const noexcept;
 
   std::mutex m_mutex;
-  std::vector<Entry> m_entries;
+  // Only PREPARED/ACCEPTED native obligations are retained. Mailbox generations are assigned
+  // monotonically by the application-lifetime CurrentOutputAuthorizationMailbox before a
+  // command can be submitted. The high-water mark therefore rejects an absent terminal replay
+  // without retaining one tombstone per completed command. Earlier commands already admitted
+  // remain independently addressable in m_entries and may complete out of order.
+  std::map<uint64_t, Entry> m_entries;
+  uint64_t m_highestPreparedMailboxGeneration{0};
   bool m_cancelled{false};
 };
 

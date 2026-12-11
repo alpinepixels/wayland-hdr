@@ -219,32 +219,26 @@ bool RoutinePredecessorFrameDuringCandidateSuccessor(
 SystemNeutralOutputCompletionLedger::Entry* SystemNeutralOutputCompletionLedger::FindExact(
     const CurrentOutputAuthorizationCommand& command) noexcept
 {
-  const auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
-  {
-    return HasSameQualifiedOutputCommand(entry.command, command);
-  });
-  return it == m_entries.end() ? nullptr : &*it;
+  const auto it = m_entries.find(command.mailboxGeneration);
+  return it != m_entries.end() && HasSameQualifiedOutputCommand(it->second.command, command)
+             ? &it->second
+             : nullptr;
 }
 
 const SystemNeutralOutputCompletionLedger::Entry*
 SystemNeutralOutputCompletionLedger::FindExact(
     const CurrentOutputAuthorizationCommand& command) const noexcept
 {
-  const auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
-  {
-    return HasSameQualifiedOutputCommand(entry.command, command);
-  });
-  return it == m_entries.end() ? nullptr : &*it;
+  const auto it = m_entries.find(command.mailboxGeneration);
+  return it != m_entries.end() && HasSameQualifiedOutputCommand(it->second.command, command)
+             ? &it->second
+             : nullptr;
 }
 
 bool SystemNeutralOutputCompletionLedger::HasConflictingIdentity(
     const CurrentOutputAuthorizationCommand& command) const noexcept
 {
-  return std::any_of(m_entries.begin(), m_entries.end(), [&](const Entry& entry)
-  {
-    return entry.command.mailboxGeneration == command.mailboxGeneration &&
-           entry.command.qualificationGeneration == command.qualificationGeneration;
-  });
+  return m_entries.find(command.mailboxGeneration) != m_entries.end();
 }
 
 SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::Prepare(
@@ -267,15 +261,24 @@ SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::P
   }
   if (HasConflictingIdentity(command))
     return SystemNeutralOutputCompletionLedgerResult::STALE;
+  // A command is prepared by the platform handoff before its native submit call. Any older
+  // command that was already submitted remains in m_entries above; an absent older generation
+  // has either completed/rejected or was superseded before native admission. Mailbox generations
+  // do not reset when the RenderManager is replaced, because their owner is the application
+  // VideoOutputTransitionService.
+  if (command.mailboxGeneration <= m_highestPreparedMailboxGeneration)
+    return SystemNeutralOutputCompletionLedgerResult::STALE;
 
   try
   {
-    m_entries.push_back({command, SystemNeutralOutputCompletionLedgerResult::PREPARED});
+    m_entries.emplace(command.mailboxGeneration,
+                      Entry{command, SystemNeutralOutputCompletionLedgerResult::PREPARED});
   }
   catch (...)
   {
     return SystemNeutralOutputCompletionLedgerResult::INVALID;
   }
+  m_highestPreparedMailboxGeneration = command.mailboxGeneration;
   return SystemNeutralOutputCompletionLedgerResult::PREPARED;
 }
 
@@ -301,8 +304,8 @@ SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::R
   Entry* entry = FindExact(command);
   if (!entry || entry->result != SystemNeutralOutputCompletionLedgerResult::PREPARED)
     return SystemNeutralOutputCompletionLedgerResult::STALE;
-  entry->result = SystemNeutralOutputCompletionLedgerResult::CANCELLED;
-  return entry->result;
+  m_entries.erase(command.mailboxGeneration);
+  return SystemNeutralOutputCompletionLedgerResult::CANCELLED;
 }
 
 SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::Complete(
@@ -312,10 +315,9 @@ SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::C
   Entry* entry = FindExact(command);
   if (!entry || entry->result != SystemNeutralOutputCompletionLedgerResult::ACCEPTED)
     return SystemNeutralOutputCompletionLedgerResult::STALE;
-  entry->result = physicalSuccess
-                      ? SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS
-                      : SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE;
-  return entry->result;
+  m_entries.erase(command.mailboxGeneration);
+  return physicalSuccess ? SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS
+                         : SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE;
 }
 
 SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::Cancel(
@@ -329,20 +331,21 @@ SystemNeutralOutputCompletionLedgerResult SystemNeutralOutputCompletionLedger::C
   Entry* entry = FindExact(command);
   if (!entry || entry->result != SystemNeutralOutputCompletionLedgerResult::ACCEPTED)
     return SystemNeutralOutputCompletionLedgerResult::STALE;
-  entry->result = SystemNeutralOutputCompletionLedgerResult::CANCELLED;
-  return entry->result;
+  m_entries.erase(command.mailboxGeneration);
+  return SystemNeutralOutputCompletionLedgerResult::CANCELLED;
 }
 
 void SystemNeutralOutputCompletionLedger::CancelPending() noexcept
 {
   std::scoped_lock lock(m_mutex);
   m_cancelled = true;
-  for (auto& entry : m_entries)
-  {
-    if (entry.result == SystemNeutralOutputCompletionLedgerResult::PREPARED ||
-        entry.result == SystemNeutralOutputCompletionLedgerResult::ACCEPTED)
-      entry.result = SystemNeutralOutputCompletionLedgerResult::CANCELLED;
-  }
+  m_entries.clear();
+}
+
+size_t SystemNeutralOutputCompletionLedger::OutstandingCount()
+{
+  std::scoped_lock lock(m_mutex);
+  return m_entries.size();
 }
 
 CurrentOutputMailboxResult CurrentOutputAuthorizationMailbox::Publish(
