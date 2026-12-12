@@ -74,6 +74,13 @@ const ::pl_tex_t* VulkanGuiLibplaceboReadAccess::Texture() const noexcept
              : nullptr;
 }
 
+bool VulkanGuiLibplaceboReadAccess::MatchesExecution(
+    const ::pl_gpu_t* gpu, const VulkanCompletionAuthority& completion) const noexcept
+{
+  return Texture() && gpu && m_backend->Gpu() == gpu && m_pool->m_completion == &completion &&
+         m_backend->ExecutionContext() == completion.ExecutionContext();
+}
+
 bool VulkanGuiLibplaceboReadAccess::ReturnToNative() noexcept
 {
   if (m_state != State::RELEASED || !IsValid() || !m_backend->HoldGuiImage(m_image))

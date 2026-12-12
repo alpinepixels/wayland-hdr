@@ -23,6 +23,16 @@
 namespace KODI::VIDEO::LIBPLACEBO
 {
 
+class LibplaceboPreparedRenderParams;
+
+//! Successful render-call evidence; not publication, presentation or observed GPU completion.
+enum class LibplaceboRenderedProduct : uint8_t
+{
+  UNQUALIFIED,
+  VIDEO_ONLY,
+  VIDEO_GUI_COMPOSITED,
+};
+
 /*!\brief Backend-neutral input to one future libplacebo render operation. */
 struct LibplaceboRenderRequest
 {
@@ -106,6 +116,13 @@ struct LibplaceboRenderResult
       dolbyVisionInput = LibplaceboDolbyVisionInputEvidence::UNOBSERVED;
   }
 
+  LibplaceboRenderedProduct renderedProduct{LibplaceboRenderedProduct::UNQUALIFIED};
+  void ClearProductEvidenceOnFailure() noexcept
+  {
+    if (status != LibplaceboOperationStatus::SUCCESS)
+      renderedProduct = LibplaceboRenderedProduct::UNQUALIFIED;
+  }
+
   KODI::VIDEO::VideoReconstructionGainQualification reconstructionGain;
   KODI::VIDEO::VideoSignalContainmentQualification hdr10Containment;
   KODI::VIDEO::VideoSignalContainmentQualification outputDomainContainment;
@@ -130,6 +147,9 @@ struct LibplaceboRenderExecutionRequest
   const pl_render_params* renderParams{};
   LibplaceboBackendExecutionLease executionLease;
   LibplaceboPostRenderReceipt* postRenderReceipt{};
+  // Exact builder-owned, single-call composition parameters. A raw hook list is not
+  // sufficient proof that the transaction owns the GUI texture or requires its application.
+  const LibplaceboPreparedRenderParams* compositionParams{};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {

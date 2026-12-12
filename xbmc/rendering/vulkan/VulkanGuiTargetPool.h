@@ -12,6 +12,7 @@
 #include <vector>
 
 struct pl_tex_t;
+struct pl_gpu_t;
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -197,6 +198,8 @@ public:
   [[nodiscard]] bool IsValid() const noexcept;
   //! Non-null only while the exact image is released to libplacebo.
   [[nodiscard]] const ::pl_tex_t* Texture() const noexcept;
+  [[nodiscard]] bool MatchesExecution(const ::pl_gpu_t* gpu,
+                                      const VulkanCompletionAuthority& completion) const noexcept;
   [[nodiscard]] bool ReturnToNative() noexcept;
   //! Transfers this exact read to the accepted transaction completion. A
   //! failure after hold contains the slot using only the supplied exact proof.

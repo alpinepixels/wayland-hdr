@@ -68,11 +68,24 @@ bool CVulkanLibplaceboRenderExecution::Initialize() noexcept
 bool CVulkanLibplaceboRenderExecution::SetGuiReadAccess(
     KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess* access) noexcept
 {
-  if (!access || !access->IsValid() || !access->Texture() || m_guiReadAccess ||
+  if (!access || !access->MatchesExecution(m_gpu, m_completion) || m_guiReadAccess ||
       m_releaseIssued || m_receiptValid || !IsInitialized())
     return false;
   m_guiReadAccess = access;
   return true;
+}
+
+bool CVulkanLibplaceboRenderExecution::ValidateComposition(
+    void* context, pl_tex gui, pl_tex target) noexcept
+{
+  if (!context)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboRenderExecution*>(context);
+  self.m_compositionAdmitted = self.IsInitialized() && !self.m_releaseIssued &&
+      !self.m_receiptValid && self.m_guiReadAccess &&
+      self.m_guiReadAccess->MatchesExecution(self.m_gpu, self.m_completion) &&
+      gui && target && self.m_guiReadAccess->Texture() == gui && self.m_target.Texture() == target;
+  return self.m_compositionAdmitted;
 }
 
 bool CVulkanLibplaceboRenderExecution::Prepare(void* context, void** transaction) noexcept
@@ -89,12 +102,14 @@ bool CVulkanLibplaceboRenderExecution::PrepareTransaction(void** transaction) no
       m_target.ExecutionContext() != m_identity ||
       m_target.TargetGeneration() != m_targetGeneration || !m_queueAuthority.Contains(m_queue) ||
       m_completion.QueueCoordinate() != m_queue ||
-      (m_guiReadAccess && (!m_guiReadAccess->IsValid() || !m_guiReadAccess->Texture())))
+      (m_guiReadAccess && (!m_compositionAdmitted || !m_guiReadAccess->IsValid() ||
+                           !m_guiReadAccess->Texture())))
   {
     ContainAfterIssue(this, nullptr);
     return false;
   }
 
+  m_compositionAdmitted = false;
   if (!m_target.ReleaseToLibplacebo(m_identity, m_targetGeneration, m_target.ImageGeneration()))
   {
     ContainAfterIssue(this, nullptr);

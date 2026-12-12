@@ -5,6 +5,8 @@
 
 #include "LibplaceboRenderCore.h"
 
+#include "LibplaceboRenderParamsBuilder.h"
+
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
@@ -229,6 +231,29 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   renderMutexWaitSpan.SetResult(1);
   renderMutexWaitSpan.Finish();
 
+  const auto* composition = request.compositionParams;
+  const bool hasCompositionHook =
+      CLibplaceboRenderParamsBuilder::HasLinearCompositionHook(*request.renderParams);
+  if (composition || hasCompositionHook)
+  {
+    const auto* input = composition ? composition->CompositionInput() : nullptr;
+    if (!input || !hasCompositionHook || &composition->Params() != request.renderParams ||
+        composition->LinearCompositionHookStatus() != LibplaceboCompositionHookStatus::NOT_INVOKED ||
+        input->gpu != m_gpu || request.targetFrame->num_planes != 1 ||
+        request.targetFrame->planes[0].texture != input->targetTexture ||
+        request.targetFrame->color.transfer != PL_COLOR_TRC_LINEAR ||
+        !m_executionApi.prepare || !m_executionApi.finalize ||
+        !m_executionApi.validateComposition ||
+        !m_executionApi.validateComposition(m_executionApi.context, input->guiTexture,
+                                             input->targetTexture))
+    {
+      LibplaceboRenderResult result{authority.work, LibplaceboOperationStatus::INVALID_REQUEST,
+                                    std::nullopt};
+      result.rejectionPredicate = "COMPOSITION_EXECUTION_NOT_EXACT";
+      return result;
+    }
+  }
+
   // pl_renderer owns the temporal peak-detection shader state. The policy
   // request remains the sole authority for enabling it; this core only resets
   // already-authorized state when exact source/settings lifetime changes.
@@ -299,8 +324,18 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
                                       : LibplaceboOperationStatus::BACKEND_ERROR,
       pending,
       postRenderReceipt.IsValid() ? std::optional{postRenderReceipt} : std::nullopt};
+  // A successful libplacebo return can omit or disable a hook. Finalize first:
+  // the GPU may have issued work and both native ownership returns must be retained.
+  if (composition && result.status == LibplaceboOperationStatus::SUCCESS &&
+      composition->LinearCompositionHookStatus() != LibplaceboCompositionHookStatus::APPLIED)
+  {
+    result.status = LibplaceboOperationStatus::BACKEND_ERROR;
+    result.rejectionPredicate = "COMPOSITION_HOOK_NOT_APPLIED";
+  }
   if (result.status == LibplaceboOperationStatus::SUCCESS)
   {
+    result.renderedProduct = composition ? LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED
+                                         : LibplaceboRenderedProduct::VIDEO_ONLY;
     result.dolbyVisionInput = doviInputAttached ? LibplaceboDolbyVisionInputEvidence::ATTACHED
                                               : LibplaceboDolbyVisionInputEvidence::ABSENT;
   }

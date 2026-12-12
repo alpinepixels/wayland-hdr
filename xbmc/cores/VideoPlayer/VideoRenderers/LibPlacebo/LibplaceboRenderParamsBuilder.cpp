@@ -873,6 +873,17 @@ bool CLibplaceboRenderParamsBuilder::CanUseHdr10Containment(
   return IsHdr10ContainmentRequestImpl(request, fieldRealization);
 }
 
+bool CLibplaceboRenderParamsBuilder::HasLinearCompositionHook(
+    const pl_render_params& params) noexcept
+{
+  if (params.num_hooks <= 0 || !params.hooks)
+    return false;
+  for (int i = 0; i < params.num_hooks; ++i)
+    if (params.hooks[i] && params.hooks[i]->signature == LINEAR_COMPOSITION_HOOK_SIGNATURE)
+      return true;
+  return false;
+}
+
 const pl_hook* CLibplaceboRenderParamsBuilder::FindHdr10ContainmentHook(
     const pl_render_params& params) noexcept
 {

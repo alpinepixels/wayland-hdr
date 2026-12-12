@@ -224,10 +224,17 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     const KODI::VIDEO::QualifiedVideoExecution& execution,
     RendererFieldRealizationIdentity fieldRealization,
     CLibplaceboGpuStageFenceTrace* gpuStageFences,
-    const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi)
+    const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi,
+    const LibplaceboLinearCompositionRequest* composition)
 {
   const auto* color = execution.ProcessRequest();
   const auto* direct = execution.DirectAuthorization();
+  if (composition && !color)
+  {
+    LibplaceboRenderResult result{{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
+    result.rejectionPredicate = "COMPOSITION_REQUIRES_PROCESS_REQUEST";
+    return result;
+  }
   const bool policyResidualFel = color && IsS084DolbyVisionFelProcessingAdmitted(*color);
   const bool diagnosticP7BlOnly = DiagnosticP7BlOnlyProbeEnabled(color);
   const bool diagnosticP7SoftwarePrimary = DiagnosticP7SoftwarePrimaryProbeEnabled(color);
@@ -563,9 +570,20 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   const bool requestHdr10Containment =
       color && oneToOneFullFrame &&
       m_paramsBuilder.CanUseHdr10Containment(*color, fieldRealization);
-  auto params = color ? m_paramsBuilder.Build(*color, fieldRealization,
-                                               requestHdr10Containment)
-                      : m_paramsBuilder.BuildDirect(*direct, fieldRealization);
+  if (composition &&
+      (composition->gpu != snapshot.gpu ||
+       composition->targetTexture != targetFrame.prepared->Frame().planes[0].texture ||
+       composition->targetFormat != target.Descriptor().format ||
+       targetFrame.prepared->Frame().color.transfer != PL_COLOR_TRC_LINEAR))
+  {
+    LibplaceboRenderResult result{{}, LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+    result.rejectionPredicate = "COMPOSITION_DESTINATION_MISMATCH";
+    return result;
+  }
+  auto params = composition ? m_paramsBuilder.BuildWithLinearComposition(
+                                  *color, fieldRealization, requestHdr10Containment, *composition)
+                : color ? m_paramsBuilder.Build(*color, fieldRealization, requestHdr10Containment)
+                        : m_paramsBuilder.BuildDirect(*direct, fieldRealization);
   if (!params.IsSuccess())
   {
     if (residualFel)
@@ -1161,7 +1179,8 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
                                            &targetFrame.prepared->Frame(), renderParamsAddress,
-                                           lease});
+                                           lease, nullptr,
+                                           composition ? &*params.prepared : nullptr});
   result.hdr10ContainmentConfigured = requestHdr10Containment;
   result.outputDomainContainmentConfigured = requestOutputDomainContainment;
 
@@ -1311,6 +1330,7 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
   // A later executor qualification can downgrade a successful libplacebo
   // operation. Fail closed before result publication or completion attachment.
   result.ClearDolbyVisionEvidenceOnFailure();
+  result.ClearProductEvidenceOnFailure();
 
   if (!result.completion)
   {

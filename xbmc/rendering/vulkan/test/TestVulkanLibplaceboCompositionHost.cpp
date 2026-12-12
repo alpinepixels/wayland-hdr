@@ -520,7 +520,7 @@ TEST(VulkanLibplaceboCompositionHost,
                                         content, domain, &colorRequest};
       LibplaceboRenderExecutionRequest executionRequest{
           authority, &sourceFrame, &targetFrame, &params.prepared->Params(), executionLease,
-          nullptr};
+          nullptr, &*params.prepared};
 
       auto execution = std::make_unique<CVulkanLibplaceboRenderExecution>(
           backend.Gpu(), *physical, foundation->Completion(), foundation->Device().QueueAuthority(),
@@ -548,7 +548,9 @@ TEST(VulkanLibplaceboCompositionHost,
 
       const auto attached = completions.AttachAfterIssue(
           completionReservation.reservation, *render.postRenderReceipt);
-      const bool submittedSuccessfully = render.status == LibplaceboOperationStatus::SUCCESS;
+      const bool submittedSuccessfully = render.status == LibplaceboOperationStatus::SUCCESS &&
+          render.renderedProduct == LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED;
+      EXPECT_EQ(render.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
       const auto marked = output.target->MarkContentSubmission(content, submittedSuccessfully,
                                                                context);
       EXPECT_EQ(attached, RendererCompletionProviderStatus::SUCCESS);

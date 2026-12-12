@@ -46,7 +46,7 @@ public:
   [[nodiscard]] bool Initialize() noexcept;
   [[nodiscard]] LibplaceboRenderExecutionApi Api() noexcept
   {
-    return {Prepare, Finalize, this};
+    return {Prepare, Finalize, this, ValidateComposition};
   }
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanLibplaceboPhysicalOwnership Ownership() const noexcept
   {
@@ -65,6 +65,7 @@ public:
       KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess* access) noexcept;
 
 private:
+  static bool ValidateComposition(void* context, pl_tex gui, pl_tex target) noexcept;
   static bool Prepare(void* context, void** transaction) noexcept;
   static bool Finalize(void* context,
                        void* transaction,
@@ -102,5 +103,6 @@ private:
   std::optional<KODI::UTILS::FlightVideoWorkIdentity> m_flightVideoIdentity;
   KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess* m_guiReadAccess{};
   bool m_receiptValid{};
+  bool m_compositionAdmitted{};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

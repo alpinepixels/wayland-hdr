@@ -137,6 +137,11 @@ public:
   LibplaceboPreparedRenderParams& operator=(LibplaceboPreparedRenderParams&&) noexcept = default;
 
   [[nodiscard]] const pl_render_params& Params() const { return m_params; }
+  // Call-scoped input identity only; this does not grant access to either texture.
+  [[nodiscard]] const LibplaceboLinearCompositionRequest* CompositionInput() const noexcept
+  {
+    return m_linearComposition ? &m_linearComposition->request : nullptr;
+  }
   // Callback evidence only: APPLIED is not evidence of dispatch or completion.
   [[nodiscard]] LibplaceboCompositionHookStatus LinearCompositionHookStatus() const noexcept
   {
@@ -249,6 +254,8 @@ public:
   // Configuration evidence only. Additional hooks do not invalidate this lookup,
   // but do not acquire sampler-family qualification or prove execution.
   // A duplicate signature or malformed hook array is ambiguous and rejected.
+  // Recognize the reserved composition signature even if the hook is malformed.
+  [[nodiscard]] static bool HasLinearCompositionHook(const pl_render_params& params) noexcept;
   [[nodiscard]] static const pl_hook* FindHdr10ContainmentHook(
       const pl_render_params& params) noexcept;
 

@@ -41,7 +41,10 @@ public:
       const KODI::VIDEO::QualifiedVideoExecution& execution,
       RendererFieldRealizationIdentity fieldRealization = {},
       CLibplaceboGpuStageFenceTrace* gpuStageFences = nullptr,
-      const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi = nullptr);
+      const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi = nullptr,
+      // Only a joined owner may provide this input; it must retain the GUI access and
+      // selected destination through accepted completion and route-specific publication.
+      const LibplaceboLinearCompositionRequest* composition = nullptr);
 
   // Structural maintenance seam. Runtime selection will choose when to call
   // it in S11; this S10 path only polls and reconciles exact existing work.

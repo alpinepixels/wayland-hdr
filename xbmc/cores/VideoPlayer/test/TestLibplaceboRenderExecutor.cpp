@@ -82,6 +82,9 @@ struct RenderObservation
   bool usesBob{};
   bool hasDolbyVision{};
   bool hasEnhancementLayer{};
+  unsigned compositionAdmissions{};
+  bool admitComposition{true};
+  unsigned executionFinalizes{};
 };
 
 RenderObservation g_render;
@@ -1131,6 +1134,121 @@ TEST(LibplaceboRenderExecutorTest,
   EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
   EXPECT_EQ(g_render.renders, 1U);
   EXPECT_EQ(completion.attachCalls, 1U);
+  ASSERT_TRUE(scene.target->CurrentContent());
+  EXPECT_EQ(scene.target->CurrentContent()->lifecycle,
+            RenderTargetContentLifecycle::FAILED_CONTAINMENT);
+}
+
+namespace
+{
+void ConfigureCompositionTarget(Scene& scene)
+{
+  auto& request = scene.request;
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 146.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = request.displayGeneration;
+  environment.settingsGeneration = request.settingsGeneration;
+  request.outputEnvironment = environment;
+  scene.core.SetExecutionApi({
+      [](void*, void** transaction) { *transaction = &g_render; return true; },
+      [](void*, void*, bool, const LibplaceboRenderExecutionRequest&) {
+        ++g_render.executionFinalizes;
+        return true;
+      },
+      nullptr,
+      [](void*, pl_tex gui, pl_tex target) {
+        ++g_render.compositionAdmissions;
+        return gui && target == &g_targetTexture && g_render.admitComposition;
+      }});
+}
+
+LibplaceboLinearCompositionRequest CompositionInput(pl_tex_t& gui)
+{
+  gui = g_targetTexture;
+  gui.sampler_type = PL_SAMPLER_NORMAL;
+  return {Gpu(), &gui, &g_targetTexture, LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
+          {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+           GuiColorDomainQualification::QUALIFIED},
+          GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+          PL_COLOR_TRC_LINEAR};
+}
+} // namespace
+
+TEST(LibplaceboRenderExecutorTest, CompositionRejectsForeignDestinationBeforeWorkReservation)
+{
+  g_render = {};
+  Scene scene;
+  ConfigureCompositionTarget(scene);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+  pl_tex_t gui{}, foreign{};
+  auto composition = CompositionInput(gui);
+  foreign = g_targetTexture;
+  composition.targetTexture = &foreign;
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      scene.request.identity, scene.resources.primary, QualifiedVideoExecution::Process(scene.request),
+      {}, nullptr, nullptr, &composition);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_EQ(result.rejectionPredicate, "COMPOSITION_DESTINATION_MISMATCH");
+  EXPECT_EQ(g_render.renders, 0U);
+  EXPECT_EQ(completion.reserveCalls, 0U);
+  EXPECT_EQ(result.renderedProduct, LibplaceboRenderedProduct::UNQUALIFIED);
+  EXPECT_FALSE(scene.target->CurrentContent());
+}
+
+TEST(LibplaceboRenderExecutorTest, CompositionRejectsUnadmittedGuiBeforeRender)
+{
+  g_render = {};
+  g_render.admitComposition = false;
+  Scene scene;
+  ConfigureCompositionTarget(scene);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+  pl_tex_t gui{};
+  const auto composition = CompositionInput(gui);
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      scene.request.identity, scene.resources.primary, QualifiedVideoExecution::Process(scene.request),
+      {}, nullptr, nullptr, &composition);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::INVALID_REQUEST);
+  EXPECT_EQ(result.rejectionPredicate, "COMPOSITION_EXECUTION_NOT_EXACT");
+  EXPECT_EQ(g_render.compositionAdmissions, 1U);
+  EXPECT_EQ(g_render.renders, 0U);
+  EXPECT_EQ(completion.attachCalls, 0U);
+  EXPECT_EQ(completion.cancelCalls, 1U);
+  EXPECT_FALSE(result.completion);
+  EXPECT_EQ(result.renderedProduct, LibplaceboRenderedProduct::UNQUALIFIED);
+}
+
+TEST(LibplaceboRenderExecutorTest, MissingCompositionHookRetainsIssuedCompletionAndContainsOutput)
+{
+  g_render = {};
+  Scene scene;
+  ConfigureCompositionTarget(scene);
+  CompletionProvider completion;
+  CLibplaceboRenderExecutor executor;
+  pl_tex_t gui{};
+  const auto composition = CompositionInput(gui);
+  const auto result = executor.ExecutePrimary(
+      scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
+      scene.request.identity, scene.resources.primary, QualifiedVideoExecution::Process(scene.request),
+      {}, nullptr, nullptr, &composition);
+  EXPECT_EQ(g_render.compositionAdmissions, 1U);
+  EXPECT_EQ(g_render.renders, 1U);
+  EXPECT_EQ(g_render.executionFinalizes, 1U);
+  EXPECT_EQ(result.status, LibplaceboOperationStatus::BACKEND_ERROR);
+  EXPECT_EQ(result.rejectionPredicate, "COMPOSITION_HOOK_NOT_APPLIED");
+  EXPECT_EQ(result.renderedProduct, LibplaceboRenderedProduct::UNQUALIFIED);
+  ASSERT_TRUE(result.completion);
+  EXPECT_EQ(completion.attachCalls, 1U);
+  EXPECT_EQ(completion.cancelCalls, 0U);
   ASSERT_TRUE(scene.target->CurrentContent());
   EXPECT_EQ(scene.target->CurrentContent()->lifecycle,
             RenderTargetContentLifecycle::FAILED_CONTAINMENT);
