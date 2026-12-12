@@ -185,8 +185,10 @@ pl_hook_res ApplyHdr10Containment(void* priv, const pl_hook_params* params)
   shader.body = body;
   shader.input = PL_SHADER_SIG_COLOR;
   shader.output = PL_SHADER_SIG_COLOR;
-  if (params->stage == PL_HOOK_OUTPUT)
-    SizeOutputStageShader(*params, shader);
+  // RGB is resizable, but returning a COLOR result still replaces the
+  // renderer's image dimensions with the shader's dimensions. Preserve the
+  // current RGB stage extent when the incoming shader has no fixed size.
+  SizeOutputStageShader(*params, shader);
   if (!pl_shader_custom(params->sh, &shader))
     return FailedHdr10ContainmentHook();
 
@@ -226,6 +228,7 @@ pl_hook_res ApplySdrToPqReferenceWhite(void* priv, const pl_hook_params* params)
   shader.body = state->shaderBody.c_str();
   shader.input = PL_SHADER_SIG_COLOR;
   shader.output = PL_SHADER_SIG_COLOR;
+  SizeOutputStageShader(*params, shader);
   if (!pl_shader_custom(params->sh, &shader))
   {
     pl_hook_res result{};

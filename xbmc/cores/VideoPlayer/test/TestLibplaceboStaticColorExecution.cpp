@@ -13,6 +13,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -25,6 +28,10 @@
 
 #include <libplacebo/config.h>
 #include <libplacebo/dummy.h>
+#if defined(PL_HAVE_VULKAN)
+#include <libplacebo/vulkan.h>
+#include <libplacebo/dispatch.h>
+#endif
 
 extern "C"
 {
@@ -978,10 +985,21 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   pl_hook_params hookParameters{};
   hookParameters.sh = shader;
   hookParameters.stage = PL_HOOK_RGB;
+  // The RGB stage can arrive with no fixed shader size. Use the current
+  // stage extent, not the destination rectangle, to preserve its dimensions.
+  hookParameters.rect = {0.25F, 0.5F, 16.25F, 8.5F};
+  hookParameters.dst_rect = {0, 0, 32, 16};
+  int rgbWidth{}, rgbHeight{};
+  EXPECT_FALSE(pl_shader_output_size(shader, &rgbWidth, &rgbHeight));
   const auto rgbResult = hook->hook(hook->priv, &hookParameters);
   EXPECT_FALSE(rgbResult.failed);
+  EXPECT_EQ(rgbResult.output, PL_HOOK_SIG_COLOR);
+  EXPECT_TRUE(pl_shader_output_size(shader, &rgbWidth, &rgbHeight));
+  EXPECT_EQ(rgbWidth, 16);
+  EXPECT_EQ(rgbHeight, 8);
   EXPECT_FALSE(contained.prepared->Hdr10ContainmentEvidence().IsValid());
   hookParameters.stage = PL_HOOK_OUTPUT;
+  hookParameters.rect = {0.0F, 0.0F, 16.0F, 8.0F};
   const auto outputResult = hook->hook(hook->priv, &hookParameters);
   EXPECT_FALSE(outputResult.failed);
   const auto containmentEvidence = contained.prepared->Hdr10ContainmentEvidence();
@@ -1236,7 +1254,12 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionHookOrderingLifetime
   guiHook->reset(guiHook->priv);
   EXPECT_TRUE(guiHook->hook(guiHook->priv, &hookParameters).failed); // wrong order
   EXPECT_EQ(moved.LinearCompositionHookStatus(), LibplaceboCompositionHookStatus::FAILED);
+  int outputWidth{}, outputHeight{};
+  EXPECT_FALSE(pl_shader_output_size(resources.shader, &outputWidth, &outputHeight));
   EXPECT_FALSE(videoHook->hook(videoHook->priv, &hookParameters).failed);
+  EXPECT_TRUE(pl_shader_output_size(resources.shader, &outputWidth, &outputHeight));
+  EXPECT_EQ(outputWidth, 16);
+  EXPECT_EQ(outputHeight, 8);
   EXPECT_TRUE(moved.SdrToPqReferenceWhiteApplied());
   EXPECT_TRUE(guiHook->hook(guiHook->priv, &hookParameters).failed); // sticky until reset
   guiHook->reset(guiHook->priv);
@@ -1726,3 +1749,335 @@ TEST_F(LibplaceboStaticColorExecutionTest,
 }
 
 static_assert(!std::is_copy_constructible_v<LibplaceboPreparedRenderParams>);
+
+#if defined(PL_HAVE_VULKAN)
+TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
+{
+  if (!std::getenv("KODI_G3_PHYSICAL"))
+    GTEST_SKIP() << "Opt-in physical G3 production-hook qualification";
+  constexpr int width = 16;
+  constexpr int height = 8;
+  constexpr int count = width * height * 4;
+  struct Resources
+  {
+    pl_log log{};
+    pl_vulkan vk{};
+    pl_renderer renderer{};
+    pl_tex source{}, gui{}, reference{}, baseline{}, output{};
+    ~Resources()
+    {
+      if (vk)
+      {
+        pl_gpu_finish(vk->gpu);
+        if (renderer)
+          pl_renderer_destroy(&renderer);
+        for (auto* texture : {&source, &gui, &reference, &baseline, &output})
+          pl_tex_destroy(vk->gpu, texture);
+        pl_vulkan_destroy(&vk);
+      }
+      if (log)
+        pl_log_destroy(&log);
+    }
+  } resources;
+  pl_log_params logParams{};
+  logParams.log_cb = pl_log_simple;
+  logParams.log_priv = stderr;
+  logParams.log_level = PL_LOG_DEBUG;
+  resources.log = pl_log_create(PL_API_VER, &logParams);
+  ASSERT_NE(resources.log, nullptr);
+  auto vkParams = pl_vulkan_default_params;
+  vkParams.allow_software = false;
+  vkParams.device_name = std::getenv("G3_DEVICE");
+  resources.vk = pl_vulkan_create(resources.log, &vkParams);
+  ASSERT_NE(resources.vk, nullptr) << "Physical Vulkan device required";
+  const pl_gpu gpu = resources.vk->gpu;
+  const pl_fmt half = pl_find_named_fmt(gpu, "rgba16hf");
+  const pl_fmt full = pl_find_named_fmt(gpu, "rgba32f");
+  ASSERT_NE(half, nullptr);
+  ASSERT_NE(full, nullptr);
+  ASSERT_EQ(half->texel_size, 8U);
+  ASSERT_EQ(full->texel_size, 16U);
+  ASSERT_TRUE(pl_fmt_is_ordered(half));
+  ASSERT_TRUE(pl_fmt_is_ordered(full));
+  ASSERT_FALSE(half->emulated);
+  ASSERT_FALSE(full->emulated);
+  const auto decode = [](uint16_t h) -> double
+  {
+    const int exp = (h >> 10) & 31;
+    const int frac = h & 1023;
+    if (exp == 31)
+      return std::numeric_limits<double>::quiet_NaN();
+    const double v = exp == 0 ? std::ldexp(static_cast<double>(frac), -24)
+                               : std::ldexp(1.0 + static_cast<double>(frac) / 1024.0, exp - 15);
+    return (h & 0x8000U) ? -v : v;
+  };
+  // All GUI values are exactly representable binary16; no CPU rounding assumption.
+  constexpr std::array<uint16_t, 5> alpha{0x0000, 0x3400, 0x3800, 0x3a00, 0x3c00};
+  std::array<uint16_t, count> gui{};
+  std::array<float, count> video{};
+  for (int y = 0; y < height; ++y)
+  {
+    for (int x = 0; x < width; ++x)
+    {
+      const auto i = static_cast<size_t>(4 * (y * width + x));
+      const auto a = alpha[static_cast<size_t>((x + 2 * y) % 5)];
+      gui[i] = x % 2 ? a : 0;
+      gui[i + 1] = y % 3 ? a : 0;
+      gui[i + 2] = (x + y) % 3 ? a : 0;
+      gui[i + 3] = a;
+      video[i] = static_cast<float>(1 + x) / 20.0F;
+      video[i + 1] = static_cast<float>(1 + y) / 12.0F;
+      video[i + 2] = static_cast<float>(1 + (x + y) % 12) / 16.0F;
+      video[i + 3] = 1.0F;
+    }
+  }
+  const auto makeTexture = [&](pl_fmt format, const void* data, bool target)
+  {
+    pl_tex_params p{};
+    p.w = width;
+    p.h = height;
+    p.format = format;
+    p.sampleable = true;
+    p.initial_data = data;
+    p.renderable = target;
+    p.host_readable = target;
+    p.storable = target && (format->caps & PL_FMT_CAP_STORABLE);
+    return pl_tex_create(gpu, &p);
+  };
+  resources.source = makeTexture(full, video.data(), false);
+  resources.gui = makeTexture(half, gui.data(), false);
+  resources.reference = makeTexture(full, nullptr, true);
+  resources.baseline = makeTexture(half, nullptr, true);
+  resources.output = makeTexture(half, nullptr, true);
+  ASSERT_NE(resources.source, nullptr);
+  ASSERT_NE(resources.gui, nullptr);
+  ASSERT_NE(resources.reference, nullptr);
+  ASSERT_NE(resources.baseline, nullptr);
+  ASSERT_NE(resources.output, nullptr);
+  const auto frame = [&](pl_tex texture, bool target, bool hdr, float peak)
+  {
+    pl_frame f{};
+    f.num_planes = 1;
+    f.planes[0].texture = texture;
+    f.planes[0].components = target ? 4 : 3;
+    for (int i = 0; i < f.planes[0].components; ++i)
+      f.planes[0].component_mapping[i] = i;
+    f.repr.sys = PL_COLOR_SYSTEM_RGB;
+    f.repr.levels = PL_COLOR_LEVELS_FULL;
+    f.repr.alpha = target ? PL_ALPHA_INDEPENDENT : PL_ALPHA_NONE;
+    f.repr.bits.sample_depth = texture->params.format->component_depth[0];
+    f.repr.bits.color_depth = f.repr.bits.sample_depth;
+    f.color = hdr || target ? pl_color_space_hdr10 : pl_color_space_bt709;
+    if (target)
+    {
+      f.color = {};
+      f.color.primaries = PL_COLOR_PRIM_BT_2020;
+      f.color.transfer = PL_COLOR_TRC_LINEAR;
+      f.color.hdr.min_luma = PL_COLOR_HDR_BLACK;
+      f.color.hdr.max_luma = peak;
+    }
+    else if (hdr)
+    {
+      f.color.hdr.max_luma = 1000.0F;
+      f.color.hdr.min_luma = PL_COLOR_HDR_BLACK;
+    }
+    f.crop = {0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height)};
+    return f;
+  };
+  struct Evidence
+  {
+    int passes{};
+    int marked{};
+  };
+  const auto callback = [](void* opaque, const pl_render_info* info)
+  {
+    auto& e = *static_cast<Evidence*>(opaque);
+    if (!info || !info->pass)
+      return;
+    ++e.passes;
+    const auto* s = info->pass->shader;
+    const std::string_view desc = s && s->description ? s->description : "";
+    if (desc.find("Kodi G3 linear retained GUI source over") != std::string_view::npos)
+      ++e.marked;
+    std::cout << "G3_PASS " << info->index << " " << info->pass->signature << " " << desc << '\n';
+  };
+  // A fresh renderer per operation prevents disabled-hook/cache state leaking across controls.
+  const auto render = [&](const pl_frame& input, const pl_frame& dest,
+                          const pl_render_params& original, Evidence& e, void* pixels)
+  {
+    if (resources.renderer)
+      pl_renderer_destroy(&resources.renderer);
+    resources.renderer = pl_renderer_create(resources.log, gpu);
+    if (!resources.renderer)
+      return false;
+    auto p = original;
+    p.info_callback = callback;
+    p.info_priv = &e;
+    const bool ok = pl_render_image(resources.renderer, &input, &dest, &p);
+    pl_gpu_finish(gpu);
+    const auto errors = pl_renderer_get_errors(resources.renderer);
+    std::cout << "G3_RENDER ok=" << ok << " errors=" << errors.errors
+              << " disabled=" << errors.num_disabled_hooks << " passes=" << e.passes
+              << " marked=" << e.marked << '\n';
+    if (!ok || errors.errors || errors.num_disabled_hooks || pl_gpu_is_failed(gpu))
+      return false;
+    if (!pixels)
+      return true;
+    pl_tex_transfer_params transfer{};
+    transfer.tex = dest.planes[0].texture;
+    transfer.ptr = pixels;
+    return pl_tex_download(gpu, &transfer);
+  };
+  const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
+                                                RendererFieldPass::FRAME};
+  const CLibplaceboRenderParamsBuilder builder;
+  constexpr double matrix[3][3]{{0.6274040, 0.3292820, 0.0433136},
+                                {0.0690970, 0.9195400, 0.0113620},
+                                {0.0163916, 0.0880132, 0.8955950}};
+  const auto composition = [&](LibplaceboGuiRowOrder order)
+  {
+    return LibplaceboLinearCompositionRequest{
+        gpu, resources.gui, resources.output,
+        {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+         GuiColorDomainQualification::QUALIFIED},
+        GuiCompositeAlphaSemantics::Canonical(), order};
+  };
+  for (const bool hdr : {false, true})
+  {
+    for (const float white : {80.0F, 146.0F, 203.0F})
+    {
+      auto request = SdrToPqRequest();
+      if (hdr)
+      {
+        request = SourceRequest(VideoSourceClassification::HDR10, AVCOL_TRC_SMPTE2084);
+        const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                                AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                                AVCHROMA_LOC_LEFT};
+        request.source = BuildUnknownVideoSourceColorState(
+            width, height, width, height, AV_PIX_FMT_YUV420P10LE, encoding);
+        request.source.classification = VideoSourceClassification::HDR10;
+        request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+        request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+        request.desiredOutput.renderTarget.mode =
+            VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+        request.desiredOutput.renderTarget.peakLuminanceNits = 600.0F;
+        request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+        request.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+        request.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+        request.processing.colorMap.toneMapParameter = 1.0;
+      }
+      request.outputEnvironment = LinearEnvironment(white);
+      if (request.outputProcessingIntent)
+      {
+        request.outputProcessingIntent->guiReferenceWhiteNits = white;
+        request.outputProcessingIntent->outputEnvironment = request.outputEnvironment->Identity();
+      }
+      const float peak = *request.desiredOutput.renderTarget.peakLuminanceNits;
+      const auto input = frame(resources.source, false, hdr, peak);
+      const auto reference = frame(resources.reference, true, hdr, peak);
+      const auto baseline = frame(resources.baseline, true, hdr, peak);
+      const auto output = frame(resources.output, true, hdr, peak);
+      std::cout << "G3_CASE hdr=" << hdr << " white=" << white << std::endl;
+      auto plain = builder.Build(request, field, hdr);
+      ASSERT_TRUE(plain.IsSuccess());
+      if (hdr)
+        ASSERT_TRUE(plain.prepared->BindHdr10ContainmentExecution({request.identity, 19, 29}));
+      std::array<float, count> ref{};
+      std::array<uint16_t, count> base{}, actual{};
+      Evidence refEvidence{}, baseEvidence{};
+      ASSERT_TRUE(render(input, reference, plain.prepared->Params(), refEvidence, ref.data()));
+      ASSERT_TRUE(render(input, baseline, plain.prepared->Params(), baseEvidence, base.data()));
+      ASSERT_GT(baseEvidence.passes, 0);
+      EXPECT_EQ(baseEvidence.marked, 0);
+      if (hdr)
+        EXPECT_TRUE(plain.prepared->Hdr10ContainmentEvidence().IsValid());
+      else
+        EXPECT_TRUE(plain.prepared->SdrToPqReferenceWhiteApplied());
+      for (const auto order : {LibplaceboGuiRowOrder::MATCH_DESTINATION,
+                               LibplaceboGuiRowOrder::REVERSE_DESTINATION})
+      {
+        SCOPED_TRACE(testing::Message() << "hdr=" << hdr << " white=" << white
+                                         << " order=" << static_cast<int>(order));
+        auto built = builder.BuildWithLinearComposition(request, field, hdr, composition(order));
+        ASSERT_TRUE(built.IsSuccess());
+        auto prepared = std::move(*built.prepared);
+        if (hdr)
+          ASSERT_TRUE(prepared.BindHdr10ContainmentExecution({request.identity, 19, 29}));
+        Evidence e{};
+        ASSERT_TRUE(render(input, output, prepared.Params(), e, actual.data()));
+        EXPECT_EQ(prepared.LinearCompositionHookStatus(), LibplaceboCompositionHookStatus::APPLIED);
+        if (hdr)
+          EXPECT_TRUE(prepared.Hdr10ContainmentEvidence().IsValid());
+        else
+          EXPECT_TRUE(prepared.SdrToPqReferenceWhiteApplied());
+        EXPECT_EQ(e.marked, 1);
+        EXPECT_EQ(e.passes, baseEvidence.passes);
+        double maxError = 0.0;
+        int bad = 0, transparent = 0, opaque = 0, extended = 0;
+        for (int y = 0; y < height; ++y)
+        {
+          for (int x = 0; x < width; ++x)
+          {
+            const auto i = static_cast<size_t>(4 * (y * width + x));
+            const int gy = order == LibplaceboGuiRowOrder::MATCH_DESTINATION ? y : height - 1 - y;
+            const auto j = static_cast<size_t>(4 * (gy * width + x));
+            const double a = decode(gui[j + 3]);
+            transparent += a == 0.0;
+            opaque += a == 1.0;
+            EXPECT_EQ(actual[i + 3], 0x3c00U);
+            for (size_t c = 0; c < 3; ++c)
+            {
+              double expected = static_cast<double>(ref[i + c]) * (1.0 - a);
+              for (size_t k = 0; k < 3; ++k)
+                expected += matrix[c][k] * decode(gui[j + k]) * static_cast<double>(white) / 203.0;
+              const double got = decode(actual[i + c]);
+              const double error = std::abs(got - expected);
+              // One binary16 ULP (toward zero or nearest) plus a small FP32 allowance.
+              const double ulp = expected == 0.0 ? std::ldexp(1.0, -24) :
+                  std::max(std::ldexp(1.0, -24), std::ldexp(1.0, std::ilogb(std::abs(expected)) - 10));
+              if (!std::isfinite(got) || !std::isfinite(expected) || error > ulp + 0.00001)
+                ++bad;
+              if (a == 0.0)
+                EXPECT_EQ(actual[i + c], base[i + c]);
+              maxError = std::max(maxError, error);
+              extended += got > 1.0;
+            }
+          }
+        }
+        std::cout << "G3_NUMERIC hdr=" << hdr << " white=" << white << " order="
+                  << static_cast<int>(order) << " components=" << width * height * 3
+                  << " bad=" << bad << " max_error=" << maxError << " transparent="
+                  << transparent << " opaque=" << opaque << " extended=" << extended << '\n';
+        EXPECT_EQ(bad, 0);
+        EXPECT_GT(transparent, 0);
+        EXPECT_GT(opaque, 0);
+      }
+      // Negative controls: omission is not a successful composed frame even when render returns true.
+      auto missing = builder.BuildWithLinearComposition(
+          request, field, hdr, composition(LibplaceboGuiRowOrder::MATCH_DESTINATION));
+      ASSERT_TRUE(missing.IsSuccess());
+      auto p = missing.prepared->Params();
+      ASSERT_EQ(p.num_hooks, 2);
+      --p.num_hooks;
+      Evidence omitted{};
+      ASSERT_TRUE(render(input, output, p, omitted, nullptr));
+      EXPECT_EQ(missing.prepared->LinearCompositionHookStatus(),
+                LibplaceboCompositionHookStatus::NOT_INVOKED);
+      EXPECT_EQ(omitted.marked, 0);
+      auto reordered = builder.BuildWithLinearComposition(
+          request, field, hdr, composition(LibplaceboGuiRowOrder::MATCH_DESTINATION));
+      ASSERT_TRUE(reordered.IsSuccess());
+      p = reordered.prepared->Params();
+      const pl_hook* onlyGui[] = {p.hooks[1]};
+      p.hooks = onlyGui;
+      p.num_hooks = 1;
+      Evidence invalid{};
+      EXPECT_FALSE(render(input, output, p, invalid, nullptr));
+      EXPECT_EQ(reordered.prepared->LinearCompositionHookStatus(),
+                LibplaceboCompositionHookStatus::FAILED);
+      EXPECT_EQ(invalid.marked, 0);
+      ASSERT_FALSE(pl_gpu_is_failed(gpu));
+    }
+  }
+}
+#endif
