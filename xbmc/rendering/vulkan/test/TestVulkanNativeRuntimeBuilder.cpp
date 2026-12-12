@@ -4597,6 +4597,174 @@ TEST_F(VulkanNativeRuntimeBuilderTest, PqReplacementDrainsMailboxAndAcquireIndep
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
+     DeferredJoinedSourceRetainsExactTicketUntilSchedulerRetirement)
+{
+  TEST::NativeGraphState state;
+  auto runtimeResult = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(runtimeResult.Succeeded());
+  auto& runtime = *runtimeResult.bundle;
+  ASSERT_TRUE(runtime.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(runtime.Activate());
+
+  VideoGraphAttachState attachState;
+  struct AttachStateReset
+  {
+    ~AttachStateReset() { g_videoGraphAttachState = nullptr; }
+  } attachStateReset;
+  g_videoGraphAttachState = &attachState;
+  auto graphRequest = VideoGraphAttachRequest();
+  graphRequest.targetPoolCapacity = 2;
+  auto [graphStatus, graph] = VulkanRuntimeVideoGraph::Create(
+      {*runtime.Foundation(), std::move(graphRequest), runtime.Generation(), runtime.OutputPolicy()});
+  ASSERT_EQ(graphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
+  ASSERT_NE(graph, nullptr);
+  auto sourceImporter = std::make_unique<Hdr10TestSourceImporter>();
+  TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(*graph,
+                                                               std::move(sourceImporter));
+
+  const VideoPictureIdentity source{42, 7, 3};
+  const KODI::VIDEO::VideoSourceColorEncoding encoding{
+      AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+      KODI::VIDEO::VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  auto sourceState = KODI::VIDEO::BuildUnknownVideoSourceColorState(
+      64, 36, 64, 36, AV_PIX_FMT_YUV420P, encoding);
+  sourceState.classification = KODI::VIDEO::VideoSourceClassification::SDR;
+
+  VideoPicture picture;
+  picture.identity = source;
+  picture.sourceColorState = sourceState;
+  picture.sourceScanState = KODI::VIDEO::MakeVideoSourceScanStateFromFrame(false, false);
+  picture.executionScanState =
+      KODI::VIDEO::MakeVideoExecutionScanStateFromSource(picture.sourceScanState);
+  picture.sourceTemporalState = KODI::VIDEO::MakeVideoSourceTemporalState(25, 1, false, false, 0);
+  picture.iWidth = 64;
+  picture.iHeight = 36;
+  picture.iDisplayWidth = 64;
+  picture.iDisplayHeight = 36;
+
+  KODI::VIDEO::VideoColorRenderRequest color;
+  color.identity = source;
+  color.handle = {1, 1};
+  color.source = sourceState;
+  color.processing.path = KODI::VIDEO::ProcessingPath::COLOR_PROCESSOR;
+  color.processing.colorMap.mode = KODI::VIDEO::VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  color.processing.colorMap.toneMapMethod = KODI::VIDEO::VideoToneMapMethod::OFF;
+  color.processing.colorMap.toneMapParameter = 1.0;
+  color.desiredOutput.encoding = KODI::VIDEO::OutputEncoding::SDR_BT709;
+  color.desiredOutput.mode = KODI::VIDEO::VideoOutputMode::SDR;
+  color.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+  color.execution = KODI::VIDEO::ColorExecutionDisposition::QUALIFIED;
+  color.reason = KODI::VIDEO::PolicyReason::NONE;
+  color.rendererGeneration = 1;
+  color.rendererExecutionGeneration = 7;
+  color.displayGeneration = 1;
+  color.settingsGeneration = 1;
+  color.scanMode = KODI::VIDEO::SourceScanMode::PROGRESSIVE;
+  color.desiredOutput.renderTarget.mode =
+      KODI::VIDEO::VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  const auto resolvedRequirement = KODI::VIDEO::MakeResolvedVideoFieldProcessingRequirement(
+      picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
+      KODI::VIDEO::VideoScanDeinterlaceIntent::NONE, false, source, 2'000'000);
+  ASSERT_TRUE(resolvedRequirement);
+  color.fieldRequirement = *resolvedRequirement;
+  ASSERT_TRUE(color.IsGenerationQualified());
+
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 1};
+  ticket.source = source;
+  ticket.handle = color.handle;
+  ticket.timelineGeneration = source.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = color.rendererExecutionGeneration;
+  ticket.runtimeOwnerIdentity = runtime.OwnerInstanceIdentity().value;
+  ticket.runtimeGeneration = graph->RuntimeGeneration();
+  ticket.executionContextGeneration = graph->ExecutionContext().contextGeneration;
+  ticket.presentationTargetGeneration = runtime.OutputPresentationTargetGeneration();
+  ticket.presentationTargetIdentity = runtime.OutputPresentationTargetIdentity();
+  ticket.outputPolicyAuthorityIdentity = runtime.OutputPolicy()
+                                             ? runtime.OutputPolicy()->authorityIdentity
+                                             : 1;
+  ticket.outputPolicyGeneration = runtime.OutputPolicy() ? runtime.OutputPolicy()->generation : 1;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = 1;
+  ticket.settingsPolicyGeneration = 1;
+  ASSERT_TRUE(ticket.IsValid());
+
+  KODI::VIDEO::QualifiedVideoExecutionContributors contributors;
+  contributors.presentationWorkTicket = ticket;
+  const auto execution = KODI::VIDEO::QualifiedVideoExecution::Process(color, contributors);
+  ASSERT_TRUE(execution.IsGenerationQualified());
+  const KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field{
+      KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FRAME};
+  using KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+  graph->SetCanonicalSourceLifetimeAuthority({source.epoch, source.timelineGeneration});
+  const auto signals = state.timelineSignals.size();
+  {
+    VulkanRuntimeVideoGraph::OperationClaim claim;
+    ASSERT_EQ(graph->TryAcquireOperationClaim(claim),
+              VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED);
+    auto stale = ticket;
+    ++stale.runtimeGeneration;
+    auto wrong = contributors;
+    wrong.presentationWorkTicket = stale;
+    EXPECT_EQ(graph->AdmitDeferredJoinedSourceOwned(
+                  claim, picture, KODI::VIDEO::QualifiedVideoExecution::Process(color, wrong),
+                  field, 64, 36), LibplaceboOperationStatus::INVALID_REQUEST);
+    ASSERT_EQ(graph->AdmitDeferredJoinedSourceOwned(claim, picture, execution, field, 64, 36),
+              LibplaceboOperationStatus::SUCCESS);
+    const auto state = graph->ObserveProducerStateOwned(claim);
+    ASSERT_TRUE(state.facts);
+    EXPECT_EQ(state.facts->deferredJoinedTicket, std::optional{ticket});
+    EXPECT_FALSE(state.facts->pendingSubmission);
+    EXPECT_FALSE(state.facts->producerTransactionActive);
+    EXPECT_FALSE(state.facts->HasAcceptedSelectionTimingSubmission());
+    EXPECT_FALSE(state.facts->HasOnlySelectionInputs(false));
+    EXPECT_EQ(graph->AdmitDeferredJoinedSourceOwned(claim, picture, execution, field, 64, 36),
+              LibplaceboOperationStatus::RETRY_LATER);
+    EXPECT_EQ(graph->SubmitOwned(claim, picture, execution, field, color, 64, 36).status,
+              LibplaceboOperationStatus::RETRY_LATER);
+  }
+  EXPECT_TRUE(graph->HasOutstandingOwnership());
+  EXPECT_FALSE(graph->CanRetireBackend());
+  EXPECT_EQ(graph->ReconcilePendingSubmission().status, RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(graph->TryReleaseBuffer(ticket.handle), RendererReleaseStatus::PENDING);
+  const RenderFrameHandle wrongGeneration{ticket.handle.index, ticket.handle.generation + 1};
+  EXPECT_EQ(graph->RetireFrame(wrongGeneration, RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::STALE_HANDLE);
+  EXPECT_EQ(graph->RetireFrame(ticket.handle, RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  EXPECT_EQ(graph->RetireFrame(ticket.handle, RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ALREADY_RETIRING);
+  EXPECT_EQ(graph->TryReleaseBuffer(ticket.handle), RendererReleaseStatus::RELEASED);
+  EXPECT_FALSE(graph->HasOutstandingOwnership());
+  EXPECT_FALSE(graph->ObserveProducerState().facts->deferredJoinedTicket);
+  // A legitimate new scheduler generation can progress after the old source is released.
+  auto nextColor = color;
+  ++nextColor.handle.generation;
+  auto nextTicket = ticket;
+  nextTicket.handle = nextColor.handle;
+  auto nextContributors = contributors;
+  nextContributors.presentationWorkTicket = nextTicket;
+  {
+    VulkanRuntimeVideoGraph::OperationClaim claim;
+    ASSERT_EQ(graph->TryAcquireOperationClaim(claim),
+              VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED);
+    EXPECT_EQ(graph->AdmitDeferredJoinedSourceOwned(
+                  claim, picture, KODI::VIDEO::QualifiedVideoExecution::Process(
+                                      nextColor, nextContributors), field, 64, 36),
+              LibplaceboOperationStatus::SUCCESS);
+  }
+  EXPECT_EQ(graph->RetireFrame(nextTicket.handle, RendererRetirementReason::SHUTDOWN),
+            RendererRetirementNotificationStatus::ACCEPTED);
+  EXPECT_EQ(graph->TryReleaseBuffer(nextTicket.handle), RendererReleaseStatus::RELEASED);
+  EXPECT_EQ(attachState.renderCalls, 0U);
+  EXPECT_EQ(state.timelineSignals.size(), signals);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
      RuntimeOwnerProgressesBobFieldPairFromOneSourceWithoutRenderUpdate)
 {
   TEST::NativeGraphState state;

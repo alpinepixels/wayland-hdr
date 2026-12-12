@@ -2328,6 +2328,24 @@ std::optional<VulkanJoinedProducerCompletion> VulkanLibplaceboProducerBundle::Ta
   return result;
 }
 
+std::optional<bool> VulkanLibplaceboProducerBundle::ObserveRetainedRendererFrame(
+    const RenderFrameHandle& handle) const noexcept
+{
+  if (!m_backend || !m_slots || !handle.HasGeneration())
+    return std::nullopt;
+  const auto backend = m_backend->Snapshot();
+  if (!backend.IsReady())
+    return std::nullopt;
+  try
+  {
+    return !m_slots->FindSlotsForPresentation(handle, backend.executionContext).empty();
+  }
+  catch (...)
+  {
+    return std::nullopt;
+  }
+}
+
 RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRendererFrame(
     const RenderFrameHandle& handle, RendererRetirementReason reason)
 {

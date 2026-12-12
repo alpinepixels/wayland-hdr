@@ -146,6 +146,15 @@ public:
     return m_publication;
   }
   [[nodiscard]] bool HasActiveTransaction() const noexcept { return m_work.has_value(); }
+  [[nodiscard]] bool HasJoinedTransaction() const noexcept { return m_joinedTarget != nullptr; }
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket> JoinedReadyTicket()
+      const noexcept
+  {
+    return m_joinedReady ? std::optional{m_joinedReady->ticket} : std::nullopt;
+  }
+  //! Nullopt means the physical slot owner could not be inspected; it is not absence.
+  [[nodiscard]] std::optional<bool> ObserveRetainedRendererFrame(
+      const RenderFrameHandle& handle) const noexcept;
   [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>&
   PendingWorkTicket() const noexcept
   {

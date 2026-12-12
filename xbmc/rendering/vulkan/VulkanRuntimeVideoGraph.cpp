@@ -230,7 +230,8 @@ bool VulkanRuntimeVideoGraph::CanRetireBackend() const noexcept
           OperationClaimStatus::ACQUIRED ||
       !m_producer)
     return false;
-  return m_producer->CanShutdownBackend();
+  return !m_deferredJoinedSource && !m_producer->JoinedReadyTicket() &&
+         m_producer->CanShutdownBackend();
 }
 
 bool VulkanRuntimeVideoGraph::AbandonLibplaceboImagesForDeviceLoss(
@@ -263,9 +264,17 @@ VulkanRuntimeVideoGraph::ObserveProducerStateOwned(const OperationClaim& claim) 
   if (m_producer)
   {
     facts.pendingWorkTicket = m_producer->PendingWorkTicket();
+    facts.joinedSubmission = m_producer->HasJoinedTransaction();
+    facts.joinedReadyTicket = m_producer->JoinedReadyTicket();
     facts.preparedCandidateTicket = m_producer->PreparedCandidateTicket();
     facts.flightIdentity = m_producer->CurrentFlightIdentity();
     facts.outstandingReadOwnership = m_producer->Publication().HasOutstandingReadOwnership();
+  }
+  if (m_deferredJoinedSource)
+  {
+    facts.deferredJoinedTicket = m_deferredJoinedSource->ticket;
+    facts.deferredJoinedAttempted = m_deferredJoinedSource->attempted;
+    facts.deferredJoinedRetiring = m_deferredJoinedSource->retiring;
   }
   facts.pendingSubmission = m_pendingSubmission.has_value();
   if (m_pendingSubmission)
@@ -288,7 +297,8 @@ bool VulkanRuntimeVideoGraph::ProducerTransactionMayBeActive() const noexcept
 {
   const auto observation = ObserveProducerState();
   return observation.status != OperationClaimStatus::ACQUIRED || !observation.facts ||
-         observation.facts->producerTransactionActive;
+         observation.facts->producerTransactionActive || observation.facts->deferredJoinedTicket ||
+         observation.facts->joinedReadyTicket;
 }
 
 VulkanRuntimeVideoGraph::AttachmentPendingStatus
@@ -299,7 +309,8 @@ VulkanRuntimeVideoGraph::SetAttachmentPending() noexcept
     return AttachmentPendingStatus::BUSY;
   const auto state = ObserveProducerStateOwned(claim);
   if (!state.facts || state.facts->producerTransactionActive || state.facts->pendingSubmission ||
-      state.facts->pendingBobOperation)
+      state.facts->pendingBobOperation || state.facts->deferredJoinedTicket ||
+      state.facts->joinedReadyTicket)
     return AttachmentPendingStatus::NOT_PRISTINE;
   auto expected = VulkanVideoGraphAttachmentState::ACTIVE;
   return m_attachmentState.compare_exchange_strong(
@@ -315,7 +326,8 @@ bool VulkanRuntimeVideoGraph::HasOutstandingOwnership() const noexcept
     return true;
   return observation.facts->producerTransactionActive || observation.facts->pendingSubmission ||
          observation.facts->pendingBobOperation || observation.facts->outstandingReadOwnership ||
-         observation.facts->outstandingPreparationResource;
+         observation.facts->outstandingPreparationResource ||
+         observation.facts->deferredJoinedTicket || observation.facts->joinedReadyTicket;
 }
 
 bool VulkanRuntimeVideoGraph::HasOutstandingPublicationOwnership() const noexcept
@@ -638,6 +650,194 @@ struct VulkanRuntimeVideoGraph::ProcessingReexecutionInputs
   }
 };
 
+KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus
+VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
+    OperationClaim& claim, const VideoPicture& picture,
+    const KODI::VIDEO::QualifiedVideoExecution& execution,
+    KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+    uint32_t width, uint32_t height) noexcept
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::VIDEO::LIBPLACEBO;
+  if (!claim.IsFor(*this))
+    return LibplaceboOperationStatus::CPU_BUSY;
+  if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork())
+    return LibplaceboOperationStatus::STALE_CONTEXT;
+  if (m_deferredJoinedSource || m_pendingSubmission || m_pendingBobOperation ||
+      m_producer->HasActiveTransaction() || m_producer->JoinedReadyTicket())
+    return LibplaceboOperationStatus::RETRY_LATER;
+  if (!execution.ProcessRequest())
+    return LibplaceboOperationStatus::INVALID_REQUEST;
+  const auto& color = *execution.ProcessRequest();
+  const auto& ticket = execution.contributors.presentationWorkTicket;
+  if (!ticket || !ticket->IsValid() || !execution.IsGenerationQualified() ||
+      !picture.identity.IsPresentationAdmissible() || ticket->handle.index < 0 ||
+      !execution.Identity() || !execution.Handle() ||
+      *execution.Identity() != picture.identity || ticket->source != picture.identity ||
+      ticket->handle != *execution.Handle() || ticket->handle != color.handle ||
+      ticket->runtimeGeneration != m_runtimeGeneration ||
+      ticket->executionContextGeneration != m_identity.contextGeneration ||
+      ticket->rendererExecutionGeneration != color.rendererExecutionGeneration ||
+      color.identity != picture.identity || !color.IsGenerationQualified() ||
+      ticket->rendererPolicyGeneration != color.rendererGeneration ||
+      ticket->displayPolicyGeneration != color.displayGeneration ||
+      ticket->settingsPolicyGeneration != color.settingsGeneration)
+    return LibplaceboOperationStatus::INVALID_REQUEST;
+  const auto& layout = color.source.layout;
+  if (execution.contributors.enhancement ||
+      color.scanMode != SourceScanMode::PROGRESSIVE ||
+      field.field != RendererFieldSelection::FULL || field.pass != RendererFieldPass::FRAME ||
+      field.outputOperation || width == 0 || height == 0 ||
+      layout.visibleWidth != width || layout.visibleHeight != height ||
+      layout.cropLeft || layout.cropTop || layout.cropRight || layout.cropBottom ||
+      color.desiredOutput.renderTarget.mode !=
+          VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
+      (color.desiredOutput.encoding != OutputEncoding::PQ_BT2020 &&
+       color.desiredOutput.encoding != OutputEncoding::SDR_BT709) || !ImporterFor(picture))
+    return LibplaceboOperationStatus::UNSUPPORTED;
+  // Validate the already-transported source lifetime, independently of GUI or output facts.
+  {
+    std::lock_guard lock(m_sourceLifetimeMutex);
+    if (!m_canonicalSourceLifetimeAuthority ||
+        m_canonicalSourceLifetimeAuthority->epoch != ticket->source.epoch ||
+        m_canonicalSourceLifetimeAuthority->timelineGeneration != ticket->timelineGeneration)
+      return LibplaceboOperationStatus::PRESENTATION_REVOKED;
+  }
+  // No duplicate renderer-slot ownership: this is an unissued CPU source, not a second render.
+  if (m_producer->ObserveRetainedRendererFrame(ticket->handle) != std::optional{false})
+    return LibplaceboOperationStatus::STALE_RESOURCE;
+  auto inputs = MakeProcessingReexecutionInputs(picture, execution, color, width, height);
+  if (!inputs)
+    return LibplaceboOperationStatus::BACKEND_ERROR;
+  m_deferredJoinedSource.emplace(DeferredJoinedSource{std::move(inputs), std::move(field), *ticket});
+  return LibplaceboOperationStatus::SUCCESS;
+}
+
+KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::ExecuteDeferredJoinedSource(
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    VulkanJoinedProducerDestination* destination) noexcept
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::VIDEO::LIBPLACEBO;
+  const auto reject = [](LibplaceboOperationStatus status, const char* reason)
+  {
+    LibplaceboRenderResult result;
+    result.status = status;
+    result.rejectionPredicate = reason;
+    return result;
+  };
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return reject(LibplaceboOperationStatus::CPU_BUSY, "GRAPH_OPERATION_BUSY");
+  if (!m_deferredJoinedSource || !m_producer || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire) || !IsAcceptingNewWork() ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+    return reject(LibplaceboOperationStatus::STALE_CONTEXT, "DEFERRED_SOURCE_UNAVAILABLE");
+  auto& source = *m_deferredJoinedSource;
+  if (source.attempted || source.retiring || source.ticket != snapshot.workTicket ||
+      !snapshot.IsValid() || snapshot.fieldOutputOperation ||
+      (destination && destination->ticket != source.ticket) ||
+      renderManager.GetVideoPresentationWorkTicketState(source.ticket) !=
+          VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot, false))
+    return reject(LibplaceboOperationStatus::PRESENTATION_REVOKED, "DEFERRED_SOURCE_SNAPSHOT_MISMATCH");
+  {
+    std::lock_guard lock(m_sourceLifetimeMutex);
+    if (!m_canonicalSourceLifetimeAuthority ||
+        m_canonicalSourceLifetimeAuthority->epoch != source.ticket.source.epoch ||
+        m_canonicalSourceLifetimeAuthority->timelineGeneration != source.ticket.timelineGeneration)
+      return reject(LibplaceboOperationStatus::PRESENTATION_REVOKED, "DEFERRED_SOURCE_LIFETIME_REVOKED");
+  }
+  if (m_pendingSubmission || m_pendingBobOperation || m_producer->HasActiveTransaction() ||
+      m_producer->JoinedReadyTicket())
+    return reject(LibplaceboOperationStatus::RETRY_LATER, "DEFERRED_SOURCE_PRODUCER_OCCUPIED");
+  // The initial joined route is full-canvas, 1:1 and unwarped. Check the authentic semantic
+  // snapshot before any source import. Other geometry must choose the existing route.
+  if (destination)
+  {
+    const auto& semantic = snapshot.geometry.semantic;
+    const auto width = source.inputs->width;
+    const auto height = source.inputs->height;
+    const auto mapped = MapViewRectToTarget(semantic.destination, semantic.view, {width, height});
+    if (semantic.rotation != VideoQuarterTurn::DEG_0 || semantic.warp != VideoSpatialWarp::LINEAR ||
+        semantic.source != VisibleSourceRectF{0, 0, static_cast<double>(width), static_cast<double>(height)} ||
+        !mapped || *mapped != TargetRectF{0, 0, static_cast<double>(width), static_cast<double>(height)})
+      return reject(LibplaceboOperationStatus::UNSUPPORTED, "DEFERRED_JOINED_GEOMETRY_NOT_QUALIFIED");
+  }
+  const auto inputs = source.inputs;
+  const auto handle = source.ticket.handle;
+  source.attempted = true;
+  auto result = SubmitOperation(claim, inputs->picture, inputs->execution, source.field,
+                                inputs->color, inputs->width, inputs->height, destination);
+  if (destination && (result.status == LibplaceboOperationStatus::SUCCESS ||
+                      m_producer->HasJoinedTransaction()))
+    m_joinedIssuedGeometry.emplace(snapshot.workTicket, snapshot.geometry.semantic);
+  if (result.status == LibplaceboOperationStatus::SUCCESS || m_producer->HasActiveTransaction() ||
+      m_producer->ObserveRetainedRendererFrame(handle) == std::optional{true})
+  {
+    // Exact renderer-slot/transaction ownership has replaced the CPU source reservation.
+    // A failed issued operation remains under the ordinary producer containment owner.
+    m_deferredJoinedSource.reset();
+  }
+  else if (result.status == LibplaceboOperationStatus::UNSUPPORTED &&
+           result.rejectionPredicate == "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED" &&
+           m_producer->ObserveRetainedRendererFrame(handle) == std::optional{false})
+  {
+    // This predicate is emitted by the producer's explicit pre-import guard. No release,
+    // import or submission occurred, so the scheduler may choose the ordinary route.
+    source.attempted = false;
+  }
+  // All other failures keep the retained CPU source, non-reissuable, until exact retirement.
+  return result;
+}
+
+std::optional<VulkanJoinedProducerCompletion> VulkanRuntimeVideoGraph::TakeJoinedCompletion(
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    const VulkanOutputTargetHandle& output) noexcept
+{
+  using namespace KODI::VIDEO;
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer ||
+      !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork() ||
+      !snapshot.IsValid() || snapshot.fieldOutputOperation ||
+      snapshot.workTicket.runtimeGeneration != m_runtimeGeneration ||
+      !output.IsValid() || output.executionContext != m_identity ||
+      !m_joinedIssuedGeometry || m_joinedIssuedGeometry->first != snapshot.workTicket ||
+      m_joinedIssuedGeometry->second != snapshot.geometry.semantic ||
+      m_producer->JoinedReadyTicket() != std::optional{snapshot.workTicket} ||
+      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
+          VideoPresentationWorkTicketState::VALID ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot, false))
+    return std::nullopt;
+  std::lock_guard lock(m_sourceLifetimeMutex);
+  if (!m_canonicalSourceLifetimeAuthority ||
+      m_canonicalSourceLifetimeAuthority->epoch != snapshot.workTicket.source.epoch ||
+      m_canonicalSourceLifetimeAuthority->timelineGeneration != snapshot.workTicket.timelineGeneration)
+    return std::nullopt;
+  auto result = m_producer->TakeJoinedCompletion(snapshot.workTicket, output);
+  if (result)
+    m_joinedIssuedGeometry.reset();
+  return result;
+}
+
+bool VulkanRuntimeVideoGraph::DiscardJoinedCompletion(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const VulkanOutputTargetHandle& output) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer ||
+      ticket.runtimeGeneration != m_runtimeGeneration || output.executionContext != m_identity)
+    return false;
+  if (!m_producer->TakeJoinedCompletion(ticket, output))
+    return false;
+  m_joinedIssuedGeometry.reset();
+  return true;
+}
+
 struct VulkanRuntimeVideoGraph::PendingProcessingReexecution
 {
   std::shared_ptr<const ProcessingReexecutionInputs> inputs;
@@ -763,7 +963,8 @@ void VulkanRuntimeVideoGraph::ProgressProcessingReexecutionOwned(OperationClaim&
   {
     std::lock_guard lock(m_processingReexecutionMutex);
     retirement = std::exchange(m_requestedSupersededRetirement, std::nullopt);
-    if (!m_pendingSubmission && !m_pendingBobOperation && !m_producer->HasActiveTransaction())
+    if (!m_pendingSubmission && !m_pendingBobOperation && !m_deferredJoinedSource &&
+        !m_producer->HasActiveTransaction() && !m_producer->JoinedReadyTicket())
       pending = std::exchange(m_requestedProcessingReexecution, nullptr);
   }
   if (retirement &&
@@ -930,8 +1131,8 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitI
     return result;
   };
 
-  if (!m_producer || m_pendingSubmission || m_pendingBobOperation ||
-      m_producer->HasActiveTransaction())
+  if (!m_producer || m_pendingSubmission || m_pendingBobOperation || m_deferredJoinedSource ||
+      m_producer->HasActiveTransaction() || m_producer->JoinedReadyTicket())
     return retry();
 
   const bool bobRequired =
@@ -1053,7 +1254,8 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
     KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
     const KODI::VIDEO::VideoColorRenderRequest& color,
     uint32_t width,
-    uint32_t height) noexcept
+    uint32_t height,
+    VulkanJoinedProducerDestination* joined) noexcept
 {
   if (!claim.IsFor(*this))
   {
@@ -1132,7 +1334,8 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
     result.status = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER;
     return result;
   }
-  if (!m_producer || m_pendingSubmission || m_producer->HasActiveTransaction())
+  if (!m_producer || m_pendingSubmission || m_producer->HasActiveTransaction() ||
+      m_producer->JoinedReadyTicket())
   {
     KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGINFO,
@@ -1182,7 +1385,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::SubmitO
                 : m_softwareImporter.get();
   auto result = m_producer->ExecuteProduction(picture, execution, field, color, *importer, width,
                                               height, m_runtimeGeneration, secondaryImporter,
-                                              &m_preparationOwner);
+                                              &m_preparationOwner, joined);
   producerSpan.SetResult(static_cast<uint16_t>(result.status));
   producerSpan.Finish();
   if (result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
@@ -1233,7 +1436,13 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) 
   m_producer->ProgressReadCompletions();
   ProgressProcessingReexecutionOwned(claim);
   if (!m_pendingSubmission)
+  {
+    // An unissued source is waiting for the existing scheduler preparation owner, not
+    // a GPU marker. Generic producer progression must not materialize it or claim completion.
+    if (m_deferredJoinedSource)
+      return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING, 0, 1, 0};
     return ProgressPendingBobOperation(claim);
+  }
 
   const auto pending = *m_pendingSubmission;
   // Keep the authority snapshot serialized with the actual completion and
@@ -1279,6 +1488,8 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) 
       result.status == KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CONTAINED)
   {
     m_pendingSubmission.reset();
+    if (!m_producer->JoinedReadyTicket())
+      m_joinedIssuedGeometry.reset();
     KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
                                "VULKAN-VIDEO-COMPLETION TRANSACTION_RELEASED source={}:{}:{} "
                                "owner=runtime_graph",
@@ -1426,6 +1637,10 @@ KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult VulkanRuntimeVideoGra
       AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork())
     return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
 
+  // Joined results do not have a raw video publication or preparation read.
+  if (m_deferredJoinedSource || m_producer->HasJoinedTransaction() ||
+      m_producer->JoinedReadyTicket())
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
   const auto pending = m_pendingSubmission;
   const auto producerTicket = m_producer->PendingWorkTicket();
   const auto current = renderManager.GetVideoPresentationInfo();
@@ -1856,6 +2071,28 @@ RendererRetirementNotificationStatus VulkanRuntimeVideoGraph::RetireFrameOwned(
     return RendererRetirementNotificationStatus::OPERATION_BUSY;
   if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
     return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
+  if (m_deferredJoinedSource && m_deferredJoinedSource->ticket.handle == handle)
+  {
+    auto& source = *m_deferredJoinedSource;
+    if (source.attempted)
+    {
+      const auto retained = m_producer->ObserveRetainedRendererFrame(handle);
+      if (!retained)
+        return RendererRetirementNotificationStatus::BACKEND_ERROR;
+      if (*retained)
+      {
+        // The original producer now owns the source; use its ordinary retirement path.
+        m_deferredJoinedSource.reset();
+        return m_producer->RetireRendererFrame(handle, reason);
+      }
+    }
+    if (source.retiring)
+      return RendererRetirementNotificationStatus::ALREADY_RETIRING;
+    source.retiring = true;
+    return RendererRetirementNotificationStatus::ACCEPTED;
+  }
+  if (m_joinedIssuedGeometry && m_joinedIssuedGeometry->first.handle == handle)
+    m_joinedIssuedGeometry.reset();
   return m_producer->RetireRendererFrame(handle, reason);
 }
 
@@ -1874,6 +2111,17 @@ RendererReleaseStatus VulkanRuntimeVideoGraph::TryReleaseBufferOwned(
     return RendererReleaseStatus::PENDING_OPERATION;
   if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
     return RendererReleaseStatus::SYNC_ERROR;
+  if (m_deferredJoinedSource && m_deferredJoinedSource->ticket.handle == handle)
+  {
+    const auto& source = *m_deferredJoinedSource;
+    if (!source.retiring)
+      return RendererReleaseStatus::PENDING;
+    if (source.attempted &&
+        m_producer->ObserveRetainedRendererFrame(handle) != std::optional{false})
+      return RendererReleaseStatus::SYNC_ERROR;
+    m_deferredJoinedSource.reset();
+    return RendererReleaseStatus::RELEASED;
+  }
   if (!m_softwareImporter || !m_vaapiImporter)
     return RendererReleaseStatus::BACKEND_ERROR;
   return m_producer->ReleaseRendererFrame(handle, *m_softwareImporter, *m_vaapiImporter,

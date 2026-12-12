@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanLibplaceboProducerBundle.h"
+#include "cores/VideoPlayer/VideoPresentationGeometry.h"
 #include "VulkanNativeOutputPolicy.h"
 #include "VulkanRuntimeFoundation.h"
 #include "VulkanRuntimeVideoGraphProvider.h"
@@ -178,6 +179,12 @@ public:
     KODI::UTILS::FlightVideoWorkIdentity flightIdentity;
     bool pendingSubmission{};
     bool pendingSubmissionAccepted{};
+    // An admitted CPU source has no GPU marker and is not a selection timing witness.
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> deferredJoinedTicket;
+    bool deferredJoinedAttempted{};
+    bool deferredJoinedRetiring{};
+    bool joinedSubmission{};
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> joinedReadyTicket;
     std::optional<VideoPictureIdentity> pendingSource;
     std::optional<RenderFrameHandle> pendingHandle;
     bool pendingBobOperation{};
@@ -188,7 +195,8 @@ public:
     //! not defer active execution, unresolved reads or resource preparation.
     [[nodiscard]] bool HasOnlySelectionInputs(bool qualifiedPreparedCandidate) const noexcept
     {
-      return !pendingWorkTicket && (!preparedCandidateTicket || qualifiedPreparedCandidate) &&
+      return !deferredJoinedTicket && !joinedReadyTicket && !pendingWorkTicket &&
+             (!preparedCandidateTicket || qualifiedPreparedCandidate) &&
              !producerTransactionActive && !pendingSubmission && !pendingBobOperation &&
              !preparedRead && !outstandingReadOwnership && !outstandingPreparationResource;
     }
@@ -199,7 +207,8 @@ public:
     //! validated by the scheduler, never inferred from this certificate.
     [[nodiscard]] bool HasAcceptedSelectionTimingSubmission() const noexcept
     {
-      return pendingSubmission && pendingSubmissionAccepted &&
+      return !joinedSubmission && !deferredJoinedTicket && !joinedReadyTicket &&
+             pendingSubmission && pendingSubmissionAccepted &&
              producerTransactionActive && pendingWorkTicket && pendingWorkTicket->IsValid() &&
              pendingSource == pendingWorkTicket->source && pendingHandle == pendingWorkTicket->handle &&
              !pendingBobOperation && !preparedRead && !outstandingReadOwnership &&
@@ -403,6 +412,32 @@ public:
       uint32_t height,
       std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
           successorField = std::nullopt) noexcept;
+  //! Retain the exact scheduler-admitted source without importing or rendering it. This
+  //! grants only source lifetime; no GPU completion, raw target, or presentation authority.
+  //! The renderer may use this only when its runtime owner supports joined preparation.
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus AdmitDeferredJoinedSourceOwned(
+      OperationClaim& claim,
+      const VideoPicture& picture,
+      const KODI::VIDEO::QualifiedVideoExecution& execution,
+      KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
+      uint32_t width,
+      uint32_t height) noexcept;
+  //! The existing preparation/selection owner supplies the authentic QUEUED or CURRENT
+  //! snapshot. A null destination explicitly chooses the ordinary route before issue.
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult ExecuteDeferredJoinedSource(
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      VulkanJoinedProducerDestination* destination) noexcept;
+  //! Transfer the producer's terminal receipt once, only for the exact still-live snapshot.
+  [[nodiscard]] std::optional<VulkanJoinedProducerCompletion> TakeJoinedCompletion(
+      ::CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const VulkanOutputTargetHandle& output) noexcept;
+  //! Revocation consumes only the exact terminal producer receipt; output lease retirement
+  //! remains the responsibility of the existing output owner.
+  [[nodiscard]] bool DiscardJoinedCompletion(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const VulkanOutputTargetHandle& output) noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept override
   {
     return m_identity;
@@ -587,7 +622,8 @@ private:
       KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
       const KODI::VIDEO::VideoColorRenderRequest& color,
       uint32_t width,
-      uint32_t height) noexcept;
+      uint32_t height,
+      VulkanJoinedProducerDestination* joined = nullptr) noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* ImporterFor(
       const VideoPicture& picture) noexcept;
 
@@ -681,6 +717,20 @@ private:
     bool acceptedForSelectionTiming{};
   };
   std::optional<PendingSubmission> m_pendingSubmission;
+  // One source reservation under the graph operation claim, not a second queue.
+  // Keep a failed, untransferred source reachable until exact scheduler retirement.
+  struct DeferredJoinedSource
+  {
+    std::shared_ptr<const ProcessingReexecutionInputs> inputs;
+    KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field;
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    bool attempted{};
+    bool retiring{};
+  };
+  std::optional<DeferredJoinedSource> m_deferredJoinedSource;
+  // Geometry under which the exact joined product was issued; not a selection authority.
+  std::optional<std::pair<KODI::VIDEO::VideoPresentationWorkTicket,
+                          KODI::VIDEO::VideoSemanticGeometrySnapshot>> m_joinedIssuedGeometry;
   std::shared_ptr<PendingBobOperation> m_pendingBobOperation;
   // Processing re-execution mailbox (any thread) and its claim-owned progression.
   std::mutex m_processingReexecutionMutex;
