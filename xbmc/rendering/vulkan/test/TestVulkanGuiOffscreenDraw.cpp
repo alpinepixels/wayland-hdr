@@ -1888,6 +1888,98 @@ TEST_F(VulkanGuiOffscreenDrawTest, GuiWrapperRegistrationRejectsPendingAndPreser
   EXPECT_EQ(guiInterop.drops, 1);
 }
 
+TEST_F(VulkanGuiOffscreenDrawTest, ReusesRegisteredGuiWrapperWithOutstandingReaders)
+{
+  guiInterop = {};
+  VulkanDevice device(reinterpret_cast<VkInstance>(0x10),
+                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3, 3, Queue,
+                      Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {TEST::BeginRendering, TEST::EndRendering});
+  VulkanLibplaceboBackend backend(device, GuiInteropApi());
+  ASSERT_TRUE(backend.Initialize());
+  ASSERT_TRUE(backend.BindExecutionDomain(
+      {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+       Identity().contextGeneration}));
+  VulkanLibplaceboBackend successor(device, GuiInteropApi());
+  ASSERT_TRUE(successor.Initialize());
+  ASSERT_TRUE(successor.BindExecutionDomain(
+      {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+       Identity().contextGeneration}));
+  auto targetPool = MakeTwoSlotPool(614);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, transaction));
+  ASSERT_TRUE(first);
+  const auto handle = first->View().Image();
+  const auto content = first->View().ContentGeneration();
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*first, backend));
+  std::array<VulkanCompletionToken, 4> tokens{};
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(tokens[0]), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*first, tokens[0]),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*first, backend));
+  auto second = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(second);
+  const auto queries = state->command.counterQueries;
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*second, backend));
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*second, successor));
+  EXPECT_EQ(state->command.counterQueries, queries);
+  ASSERT_EQ(completion->IssueMarker(tokens[1]), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*second, tokens[1]),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  auto third = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(third);
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*third, backend));
+  ASSERT_EQ(completion->IssueMarker(tokens[2]), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->RecordConsumerUse(*third, tokens[2]), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*third, backend));
+  auto fourth = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(fourth);
+  EXPECT_EQ(fourth->View().Image(), handle);
+  EXPECT_EQ(fourth->View().ContentGeneration(), content);
+  const auto fourthQueries = state->command.counterQueries;
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*fourth, backend));
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*fourth, successor));
+  EXPECT_EQ(state->command.counterQueries, fourthQueries);
+  EXPECT_FALSE(targetPool->AcquireCurrentContentLease());
+  EXPECT_EQ(guiInterop.wraps, 1);
+  ASSERT_EQ(targetPool->FinishConsumerUse(*third), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_EQ(completion->IssueMarker(tokens[3]), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*fourth, tokens[3]),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(targetPool->HasPendingConsumerUse(*first, tokens[0]));
+  EXPECT_TRUE(targetPool->HasPendingConsumerUse(*second, tokens[1]));
+  EXPECT_TRUE(targetPool->HasPendingConsumerUse(*third, tokens[2]));
+  EXPECT_TRUE(targetPool->HasPendingConsumerUse(*fourth, tokens[3]));
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  state->command.counter = tokens[3].timelineValue;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+  backend.Shutdown();
+  auto retained = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(retained);
+  auto nativeReader = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(nativeReader);
+  VulkanCompletionToken nativeToken;
+  ASSERT_EQ(completion->IssueMarker(nativeToken), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*nativeReader, nativeToken),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  // A promoted allocation is not evidence of registration in the successor.
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*retained, successor));
+  EXPECT_EQ(guiInterop.wraps, 1);
+  state->command.counter = nativeToken.timelineValue;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*retained, successor));
+  EXPECT_EQ(guiInterop.wraps, 2);
+  EXPECT_EQ(retained->View().Image(), handle);
+  EXPECT_EQ(retained->View().ContentGeneration(), content);
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*retained), VulkanGuiTargetPoolStatus::ACQUIRED);
+  successor.Shutdown();
+  EXPECT_EQ(guiInterop.drops, 2);
+}
+
 TEST_F(VulkanGuiOffscreenDrawTest, CurrentGuiContentSupportsIndependentExactGpuReaders)
 {
   auto targetPool = MakeTwoSlotPool(611);

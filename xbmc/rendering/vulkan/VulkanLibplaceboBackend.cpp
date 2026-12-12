@@ -370,7 +370,7 @@ bool VulkanLibplaceboBackend::Initialize()
 }
 
 bool VulkanLibplaceboBackend::RegisterGuiImage(
-    const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept
+    const std::shared_ptr<VulkanLibplaceboGuiImage>& image, bool allowNewRegistration) noexcept
 {
   if (!image || !image->m_image || !image->m_image->IsValid() || !m_gpu || !m_vulkan ||
       !m_executionDomain.IsValid() || !m_api.wrapGuiImage || !m_api.destroyGuiTexture ||
@@ -391,7 +391,7 @@ bool VulkanLibplaceboBackend::RegisterGuiImage(
   }
   // An association in another backend remains exclusive until that backend has
   // destroyed its wrapper and drained its internal references.
-  if (image->m_texture)
+  if (image->m_texture || !allowNewRegistration)
     return false;
   const auto extent = native.Extent();
   if (extent.width == 0 || extent.height == 0 ||

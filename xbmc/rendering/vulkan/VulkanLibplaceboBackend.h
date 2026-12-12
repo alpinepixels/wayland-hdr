@@ -143,8 +143,11 @@ public:
   //! Owner-serialized, dormant registration of a native-held image. This grants
   //! no GPU access or GUI-content lease. The backend pins the native allocation
   //! until wrapper destruction and backend drain have both completed.
+  //! With allowNewRegistration=false, only an exact existing association may
+  //! succeed. This is a metadata operation, not an image-access grant.
   [[nodiscard]] bool RegisterGuiImage(
-      const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept;
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      bool allowNewRegistration = true) noexcept;
   [[nodiscard]] bool UsesNativeLibplaceboVulkanApi() const noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot Snapshot() const override;
   [[nodiscard]] bool BindExecutionDomain(

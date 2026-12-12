@@ -109,7 +109,8 @@ VulkanOffscreenTarget& VulkanOffscreenTarget::operator=(VulkanOffscreenTarget&& 
   return *this;
 }
 
-bool VulkanOffscreenTarget::RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& backend) noexcept
+bool VulkanOffscreenTarget::RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& backend,
+                                                       bool allowNewRegistration) noexcept
 {
   if (m_state != VulkanOffscreenTargetState::READY || !m_image || !m_image->IsValid() ||
       m_image->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
@@ -119,11 +120,13 @@ bool VulkanOffscreenTarget::RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& 
   const bool promote = !m_guiImage;
   if (promote)
   {
+    if (!allowNewRegistration)
+      return false;
     m_guiImage = VulkanLibplaceboGuiImage::Create(m_nativeImage);
     if (!m_guiImage)
       return false;
   }
-  if (backend.RegisterGuiImage(m_guiImage))
+  if (backend.RegisterGuiImage(m_guiImage, allowNewRegistration))
     return true;
 
   // On first registration failure, restore the original unique owner. The

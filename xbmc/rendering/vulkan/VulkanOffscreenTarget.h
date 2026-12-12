@@ -134,7 +134,8 @@ private:
   void Contain() noexcept;
 
   //! Only the GUI pool may register an already completed, native-held image.
-  [[nodiscard]] bool RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& backend) noexcept;
+  [[nodiscard]] bool RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& backend,
+                                                bool allowNewRegistration) noexcept;
 
   // Exactly one of these owns the allocation. The stable non-owning image
   // pointer follows that owner across promotion and target moves. The native

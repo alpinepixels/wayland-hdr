@@ -567,11 +567,15 @@ bool VulkanGuiTargetPool::RegisterLibplaceboGuiImage(
       lease.m_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
       slot->target->Image()->Layout() != lease.m_layout ||
       !VulkanGuiWorkingTargetContract::Matches(*slot->target) ||
-      slot->guiToken.IsValid() || slot->pixelProbeToken.IsValid() || slot->pixelProbe ||
-      std::any_of(slot->consumers.begin(), slot->consumers.end(),
-                  [](const ConsumerUse& use) { return use.pending || use.completionRecorded; }))
+      slot->guiToken.IsValid() || slot->pixelProbeToken.IsValid() || slot->pixelProbe)
     return false;
-  return slot->target->RegisterLibplaceboGuiImage(backend);
+  // Existing registration is metadata-only. Do not force unrelated readers to
+  // complete before reusing the exact native-held wrapper. New associations
+  // still require prior reader retirement, including after backend replacement.
+  const bool allowNewRegistration =
+      std::none_of(slot->consumers.begin(), slot->consumers.end(),
+                   [](const ConsumerUse& use) { return use.pending || use.completionRecorded; });
+  return slot->target->RegisterLibplaceboGuiImage(backend, allowNewRegistration);
 }
 
 bool VulkanGuiTargetPool::HasCurrentContent() const noexcept
