@@ -1,5 +1,6 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "VulkanLibplaceboProducerBundle.h"
+#include "VulkanCompositionColor.h"
 
 #include "cores/VideoPlayer/FelVideoCapture.h"
 #include "cores/VideoPlayer/QualifiedLayeredSourceInputs.h"
@@ -751,6 +752,10 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   // selection owner must establish the full presentation geometry before supplying it.
   LibplaceboRenderTargetFormat joinedFormat{LibplaceboRenderTargetFormat::NONE};
   pl_color_transfer joinedTransfer{PL_COLOR_TRC_UNKNOWN};
+  LinearSignalEnvelope joinedGuiEnvelope;
+  VkFormat joinedNativeFormat{VK_FORMAT_UNDEFINED};
+  float joinedGuiWhite{};
+  VulkanJoinedProducerOutputBinding joinedBinding;
   if (joined)
   {
     const auto output = joined->output.ObserveExternalWriteTarget();
@@ -769,9 +774,45 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       joinedTransfer = PL_COLOR_TRC_BT_1886;
     }
     const auto context = m_backend->ExecutionContext();
+    const auto& transform = joined->binding.transform;
+    const auto& targetColor = color.desiredOutput.renderTarget;
+    const bool transformMatches = joined->binding.IsValid() &&
+        transform.inputExecutionContext == context && transform.inputExtent.width == width &&
+        transform.inputExtent.height == height && transform.outputWidth == width &&
+        transform.outputHeight == height && transform.encoding == color.desiredOutput.encoding &&
+        transform.minimumLuminanceNits == targetColor.minimumLuminanceNits &&
+        transform.peakLuminanceNits == targetColor.peakLuminanceNits &&
+        transform.luminanceSource == targetColor.luminanceSource &&
+        (pq ? transform.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+                  transform.primaries == OutputColorPrimaries::BT2020 &&
+                  transform.transfer == OutputColorTransfer::PQ && transform.channelDepth == 10 &&
+                  transform.inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
+            : sdr && transform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+                  transform.primaries == OutputColorPrimaries::BT709 &&
+                  transform.transfer == OutputColorTransfer::SDR && transform.channelDepth == 8 &&
+                  transform.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
+    const bool policyMatches = ticket &&
+        (transform.videoProvenance
+             ? transform.videoProvenance->policyRendererGeneration == ticket->rendererPolicyGeneration &&
+                   transform.videoProvenance->policyDisplayGeneration == ticket->displayPolicyGeneration &&
+                   transform.videoProvenance->policySettingsGeneration == ticket->settingsPolicyGeneration &&
+                   transform.videoProvenance->executionContextGeneration == ticket->executionContextGeneration
+             : transform.nativeSdrVideoPreparation &&
+                   transform.nativeSdrVideoPreparation->source == ticket->source &&
+                   transform.nativeSdrVideoPreparation->outputPolicy.authorityIdentity ==
+                       ticket->outputPolicyAuthorityIdentity &&
+                   transform.nativeSdrVideoPreparation->outputPolicy.generation ==
+                       ticket->outputPolicyGeneration &&
+                   transform.nativeSdrVideoPreparation->presentationIdentity == ticket->presentationTargetIdentity &&
+                   transform.nativeSdrVideoPreparation->presentationGeneration.value == ticket->presentationTargetGeneration);
     if (!execution.ProcessRequest() || !ticket || !joined->ticket.IsValid() ||
         *ticket != joined->ticket || ticket->runtimeGeneration != runtimeGeneration ||
         ticket->executionContextGeneration != context.contextGeneration ||
+        !transformMatches || !policyMatches || !color.outputEnvironment ||
+        !color.outputEnvironment->HasAuthoritativeGuiFacts() ||
+        !color.outputEnvironment->IsValidForDisplay(color.displayGeneration) ||
+        color.outputEnvironment->range != std::optional{OutputColorRange::FULL} ||
+        color.outputEnvironment->guiReferenceWhiteNits != std::optional{transform.sdrReferenceWhiteNits} ||
         joinedFormat == LibplaceboRenderTargetFormat::NONE || !output ||
         output->target.handle != joined->outputHandle ||
         output->target.handle.executionContext != context ||
@@ -795,6 +836,10 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       rejected.rejectionPredicate = "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED";
       return rejected;
     }
+    joinedGuiEnvelope = gui.SignalEnvelope();
+    joinedNativeFormat = output->target.format;
+    joinedGuiWhite = *color.outputEnvironment->guiReferenceWhiteNits;
+    joinedBinding = joined->binding;
   }
 
   m_runtimeGeneration = runtimeGeneration;
@@ -1356,12 +1401,43 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     m_source = picture.identity;
     m_workTicket = *ticket;
     m_renderFailed = render.status != LibplaceboOperationStatus::SUCCESS;
-    m_joinedEvidence = VulkanJoinedProducerCompletion{*ticket, joined->guiContent,
-                                                      joined->outputHandle, render.work, {}};
     m_qualifiedRpuRenderInputAttached.reset();
     if (!m_renderFailed && render.dolbyVisionInput != LibplaceboDolbyVisionInputEvidence::UNOBSERVED)
       m_qualifiedRpuRenderInputAttached =
           render.dolbyVisionInput == LibplaceboDolbyVisionInputEvidence::ATTACHED;
+    // The envelope describes the linear blend BEFORE the destination transfer. Never infer
+    // a known interval from normalized storage, successful submission or the output bit depth.
+    const auto generation = joined->outputHandle.targetGeneration;
+    const bool pq = color.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
+    const GuiCompositionColorDomain domain{GuiColorModel::RGB,
+        pq ? GuiColorPrimaries::BT2020 : GuiColorPrimaries::BT709,
+        GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED};
+    auto envelope = LinearSignalEnvelope::Unknown(domain, generation);
+    if (!m_renderFailed)
+    {
+      const auto video = ResolveVideoSignalEnvelopePolicy(
+          picture.sourceColorState, colorWithImportedLayout, render.reconstructionGain,
+          width, height, true, generation, render.hdr10Containment,
+          render.work.workGeneration, render.outputDomainContainment);
+      if (pq)
+      {
+        const auto mapped = MapGuiSignalEnvelopeToHdrWorking(
+            joinedGuiEnvelope, joinedGuiWhite, joined->guiContent.target.targetGeneration,
+            generation);
+        joinedGuiEnvelope = mapped ? *mapped : LinearSignalEnvelope::Unknown(domain, generation);
+      }
+      if (joinedGuiEnvelope.IsAssociatedWith(pq ? generation :
+                                               joined->guiContent.target.targetGeneration))
+      {
+        const auto blend = DeriveCompositionSignalEnvelope(video.envelope, joinedGuiEnvelope,
+            {domain, GuiBlendOperator::SOURCE_OVER, true, true, 0.0F, 1.0F, generation});
+        if (blend.IsValid())
+          envelope = blend.envelope;
+      }
+    }
+    m_joinedEvidence = VulkanJoinedProducerCompletion{*ticket, joined->guiContent,
+        joined->outputHandle, render.work, {}, envelope, color.desiredOutput.encoding,
+        joinedNativeFormat, joinedGuiWhite, m_qualifiedRpuRenderInputAttached, std::move(joinedBinding)};
     return render;
   }
 

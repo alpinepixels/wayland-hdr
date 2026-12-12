@@ -89,6 +89,9 @@ public:
   }
   [[nodiscard]] std::optional<VulkanCompletedSdrOutput> WrapFusedOutput(
       VulkanCompletedFusedOutput&& output) const noexcept;
+  //! Shared representation conversion. Does not publish or select a frame.
+  [[nodiscard]] static std::optional<VulkanCompletedSdrOutput> WrapFusedOutput(
+      VulkanCompletedFusedOutput&& output, const GraphicsExecutionContextIdentity& identity) noexcept;
   [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
       VulkanFusedOutputRequest request) noexcept
   {

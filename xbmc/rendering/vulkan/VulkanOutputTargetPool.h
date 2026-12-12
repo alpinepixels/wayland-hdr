@@ -192,6 +192,9 @@ public:
       const VulkanCompletionToken& token) noexcept;
   //! Observe completion of the exact later read/copy submission.
   [[nodiscard]] VulkanOutputTargetPoolStatus Poll() noexcept;
+  //! Read-only observation of the exact completed libplacebo write for this lease.
+  //! No timeline query, ownership transfer or presentation authority.
+  [[nodiscard]] bool HasCompletedLibplaceboWrite(const VulkanCompletionToken& token) const noexcept;
   [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                           VkImageLayout oldLayout,
                                           VkImageLayout newLayout) noexcept;
@@ -303,6 +306,7 @@ private:
     uint64_t externalWriteMarkerFloor{};
     bool externalWriteLayoutPending{};
     bool externalWriteCompleted{};
+    VulkanCompletionToken completedLibplaceboWrite;
     bool libplaceboWrite{};
   };
 

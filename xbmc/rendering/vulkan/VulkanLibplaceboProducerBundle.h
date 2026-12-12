@@ -5,6 +5,7 @@
 #include "VulkanLibplaceboBackend.h"
 #include "VulkanGuiTargetPool.h"
 #include "VulkanOutputTargetPool.h"
+#include "VulkanOutputTransformContract.h"
 #include "VulkanLibplaceboRenderTargetProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
@@ -76,6 +77,20 @@ struct VulkanLibplaceboProducerBundleResult
   }
 };
 
+//! Immutable output policy selected by the existing preparation owner BEFORE GPU issue.
+struct VulkanJoinedProducerOutputBinding
+{
+  VulkanOutputTransformContract transform;
+  uint64_t outputTransformGeneration{};
+  uint64_t realizationGeneration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return transform.IsValid() && transform.logicalComposition && outputTransformGeneration &&
+           realizationGeneration && transform.range == KODI::VIDEO::OutputColorRange::FULL;
+  }
+};
+
 //! The existing runtime owner supplies the already selected, full-canvas GUI and output
 //! leases. This is a call-scoped borrow of its ownership, not an output selection authority.
 //! The output lease remains with that owner through completion and selection.
@@ -88,6 +103,7 @@ struct VulkanJoinedProducerDestination
   VulkanGuiCurrentContentIdentity guiContent;
   VulkanOutputTargetHandle outputHandle;
   KODI::VIDEO::LIBPLACEBO::LibplaceboGuiRowOrder rowOrder;
+  VulkanJoinedProducerOutputBinding binding;
 };
 
 //! Producer completion only; does not grant selection/adoption or native presentation.
@@ -98,6 +114,44 @@ struct VulkanJoinedProducerCompletion
   VulkanOutputTargetHandle outputHandle;
   KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity work;
   VulkanCompletionToken completion;
+  KODI::VIDEO::LinearSignalEnvelope signalEnvelope;
+  KODI::VIDEO::OutputEncoding encoding{KODI::VIDEO::OutputEncoding::INVALID};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  float guiReferenceWhiteNits{};
+  std::optional<bool> qualifiedRpuRenderInputAttached;
+  VulkanJoinedProducerOutputBinding binding;
+
+  //! Product identity only, never a scheduler permit or a new completion authority.
+  [[nodiscard]] bool Matches(const VulkanOutputTargetView& view,
+                             const VulkanOutputTargetLease& lease,
+                             const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& expectedTicket,
+                             const std::optional<VulkanGuiCurrentContentIdentity>& expectedGui,
+                             const VulkanCompletionToken& expectedCompletion,
+                             uint64_t transformGeneration,
+                             uint64_t realizationGeneration) const noexcept
+  {
+    return binding.IsValid() && view.IsValid() && ticket.IsValid() && work.IsValid() &&
+           work.resource.primaryHandle == std::optional{ticket.handle} &&
+           work.fieldRealization.field == KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL &&
+           work.fieldRealization.pass == KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FRAME &&
+           !work.fieldRealization.outputOperation && guiContent.IsValid() &&
+           guiContent.target.executionContext == view.handle.executionContext &&
+           ticket.executionContextGeneration == view.handle.executionContext.contextGeneration &&
+           expectedTicket == std::optional{ticket} && expectedGui == std::optional{guiContent} &&
+           outputHandle == view.handle && lease.Handle() == view.handle &&
+           lease.View().image == view.image && lease.View().imageView == view.imageView &&
+           lease.View().format == view.format && lease.View().extent.width == view.extent.width &&
+           lease.View().extent.height == view.extent.height && lease.View().layout == view.layout &&
+           completion == expectedCompletion && lease.HasCompletedLibplaceboWrite(completion) &&
+           format == view.format && encoding == binding.transform.encoding &&
+           binding.transform.inputExecutionContext == view.handle.executionContext &&
+           binding.transform.outputWidth == view.extent.width &&
+           binding.transform.outputHeight == view.extent.height &&
+           guiReferenceWhiteNits == binding.transform.sdrReferenceWhiteNits &&
+           transformGeneration == binding.outputTransformGeneration &&
+           realizationGeneration == binding.realizationGeneration &&
+           signalEnvelope.IsAssociatedWith(view.handle.targetGeneration);
+  }
 };
 
 class VulkanLibplaceboProducerBundle final

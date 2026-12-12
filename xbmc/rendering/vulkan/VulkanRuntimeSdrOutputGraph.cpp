@@ -69,17 +69,24 @@ VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& inpu
 std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOutput(
     VulkanCompletedFusedOutput&& output) const noexcept
 {
+  return WrapFusedOutput(std::move(output), m_identity);
+}
+
+std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOutput(
+    VulkanCompletedFusedOutput&& output, const GraphicsExecutionContextIdentity& identity) noexcept
+{
   if (!output.IsValid() || output.transform.surfaceEncoding !=
                                KODI::VIDEO::OutputSurfaceEncoding::SDR ||
-      output.view.handle.executionContext != m_identity || !output.logicalComposition.IsValid())
+      output.view.handle.executionContext != identity || !output.logicalComposition.IsValid())
     return std::nullopt;
   VulkanCompletedSdrOutput wrapped{std::move(output.lease), output.view, {},
-                                   output.videoSourceIdentity, m_identity,
+                                   output.videoSourceIdentity, identity,
                                    output.outputTransformGeneration,
                                    output.realizationGeneration, output.completion,
                                    output.guiContentIdentity, output.workTicket,
                                    output.fieldOutputOperation, output.logicalComposition};
   wrapped.logicalComposition = output.logicalComposition;
+  wrapped.joinedProducer = std::move(output.joinedProducer);
   return wrapped.IsValid() ? std::optional{std::move(wrapped)} : std::nullopt;
 }
 

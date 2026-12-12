@@ -5,6 +5,7 @@
 #include "VulkanFusedOutputPrimitive.h"
 #include "VulkanOutputTargetPool.h"
 #include "VulkanOutputTransformContract.h"
+#include "VulkanLibplaceboProducerBundle.h"
 
 #include <array>
 #include <optional>
@@ -68,10 +69,21 @@ struct VulkanCompletedFusedOutput
   std::optional<VulkanGuiCurrentContentIdentity> guiContentIdentity;
   std::optional<VulkanCompletedVideoTargetPublicationKey> videoPublicationKey;
   std::optional<bool> qualifiedRpuRenderInputAttached;
+  //! Joined production has no separate native composition command or raw video publication.
+  std::optional<VulkanJoinedProducerCompletion> joinedProducer{};
 
   [[nodiscard]] const char* ValidationFailure() const noexcept;
   [[nodiscard]] bool IsValid() const noexcept { return ValidationFailure() == nullptr; }
 };
+
+//! Adapt a terminal joined producer result into the existing output publication product.
+//! No presentation authority is granted. Failure preserves the caller's output lease.
+[[nodiscard]] std::optional<VulkanCompletedFusedOutput> MakeCompletedJoinedOutput(
+    const VulkanJoinedProducerCompletion& receipt,
+    VulkanOutputTargetLease& lease,
+    const VulkanOutputTransformContract& transform,
+    uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) noexcept;
 
 class VulkanFusedOutputExecutor final
 {

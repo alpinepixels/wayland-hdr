@@ -1,6 +1,9 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
+#include "rendering/vulkan/VulkanFusedOutputExecutor.h"
+#include "rendering/vulkan/VulkanRuntimeSdrOutputGraph.h"
+#include "rendering/vulkan/VulkanRuntimePqOutputGraph.h"
 #include "rendering/vulkan/VulkanOutputTargetPool.h"
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
 #include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
@@ -992,6 +995,8 @@ TEST(VulkanLibplaceboCompositionHost,
   // ordinary target realizer is deliberately forbidden from allocating a processed image.
   ASSERT_FALSE(HasFailure());
   int producerWrites = 0;
+  int publishedProducts = 0;
+  int unqualifiedPqProducts = 0;
   g_processedAllocationAttempts = 0;
   for (const auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32})
   {
@@ -1048,8 +1053,38 @@ TEST(VulkanLibplaceboCompositionHost,
     const auto execution = QualifiedVideoExecution::Process(color, contributors);
     const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
                                                   RendererFieldPass::FRAME};
+    const bool pq = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    VulkanOutputTransformContract transform;
+    transform.inputExecutionContext = context;
+    transform.inputExtent = {Width, Height};
+    transform.inputFormat = VulkanGuiWorkingTargetContract::FORMAT;
+    transform.inputMode = pq ? VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
+                             : VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+    transform.inputReferenceWhiteIsSdr = true;
+    transform.inputPremultipliedAlpha = true;
+    transform.logicalComposition = VulkanLogicalCompositionContract{
+        context, {Width, Height}, transform.inputFormat, transform.inputMode, true, true};
+    transform.surfaceEncoding = pq ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR;
+    transform.primaries = pq ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709;
+    transform.transfer = pq ? OutputColorTransfer::PQ : OutputColorTransfer::SDR;
+    transform.range = OutputColorRange::FULL;
+    transform.channelDepth = pq ? 10 : 8;
+    transform.encoding = color.desiredOutput.encoding;
+    transform.outputWidth = Width;
+    transform.outputHeight = Height;
+    transform.minimumLuminanceNits = color.desiredOutput.renderTarget.minimumLuminanceNits;
+    transform.peakLuminanceNits = color.desiredOutput.renderTarget.peakLuminanceNits;
+    transform.luminanceSource = color.desiredOutput.renderTarget.luminanceSource;
+    transform.sdrReferenceWhiteNits = *color.outputEnvironment->guiReferenceWhiteNits;
+    transform.videoProvenance = VideoOutputContractGenerations{
+        ticket.rendererPolicyGeneration, ticket.displayPolicyGeneration,
+        ticket.settingsPolicyGeneration, 1, 1, 0, 1, context.contextGeneration, 1, 0};
+    ASSERT_TRUE(transform.IsValid());
+    constexpr uint64_t transformGeneration = 19;
+    constexpr uint64_t realizationGeneration = 23;
     VulkanJoinedProducerDestination destination{gui->Targets(), *guiLease, output, ticket,
-        *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION};
+        *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+        {transform, transformGeneration, realizationGeneration}};
     const auto markerBefore = foundation->Completion().LastAllocatedValue();
     picture.videoBuffer = &buffer;
     ++destination.ticket.identity.value;
@@ -1060,6 +1095,14 @@ TEST(VulkanLibplaceboCompositionHost,
     EXPECT_TRUE(output.IsValid());
     EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore);
     destination.ticket = ticket;
+    ++destination.binding.transform.outputWidth;
+    const auto wrongTransform = producer.ExecuteProduction(picture, execution, field, color,
+        importer, Width, Height, 1, nullptr, nullptr, &destination);
+    EXPECT_EQ(wrongTransform.status, LibplaceboOperationStatus::UNSUPPORTED);
+    EXPECT_TRUE(guiLease->IsValid());
+    EXPECT_TRUE(output.IsValid());
+    EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore);
+    destination.binding.transform = transform;
     const auto rendered = producer.ExecuteProduction(picture, execution, field, color, importer,
         Width, Height, 1, nullptr, nullptr, &destination);
     // The importer retains its own source ownership if accepted; remove the fixture's alias.
@@ -1099,7 +1142,100 @@ TEST(VulkanLibplaceboCompositionHost,
     EXPECT_FALSE(producer.Publication().Current());
     ASSERT_EQ(output.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
     EXPECT_EQ(output.View().image, image);
-    ASSERT_EQ(output.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+    EXPECT_TRUE(output.HasCompletedLibplaceboWrite(receipt->completion));
+    auto wrongCompletion = receipt->completion;
+    ++wrongCompletion.timelineValue;
+    EXPECT_FALSE(output.HasCompletedLibplaceboWrite(wrongCompletion));
+    EXPECT_EQ(receipt->format, format);
+    EXPECT_EQ(receipt->encoding, color.desiredOutput.encoding);
+    EXPECT_TRUE(receipt->signalEnvelope.IsAssociatedWith(output.Handle().targetGeneration));
+    EXPECT_EQ(receipt->binding.outputTransformGeneration, transformGeneration);
+    EXPECT_EQ(receipt->binding.realizationGeneration, realizationGeneration);
+    EXPECT_TRUE(SameOutputTransform(receipt->binding.transform, transform));
+    EXPECT_FALSE(MakeCompletedJoinedOutput(*receipt, output, transform,
+                                           transformGeneration + 1, realizationGeneration));
+    EXPECT_FALSE(MakeCompletedJoinedOutput(*receipt, output, transform,
+                                           transformGeneration, realizationGeneration + 1));
+    auto changed = transform;
+    changed.sdrReferenceWhiteNits += 1.0F;
+    EXPECT_FALSE(MakeCompletedJoinedOutput(*receipt, output, changed,
+                                           transformGeneration, realizationGeneration));
+    auto badReceipt = *receipt;
+    badReceipt.completion = wrongCompletion;
+    EXPECT_FALSE(MakeCompletedJoinedOutput(badReceipt, output, transform,
+                                           transformGeneration, realizationGeneration));
+    EXPECT_TRUE(output.IsValid());
+    if (pq)
+    {
+      auto unknown = *receipt;
+      unknown.signalEnvelope = LinearSignalEnvelope::Unknown(
+          receipt->signalEnvelope.domain, output.Handle().targetGeneration);
+      EXPECT_FALSE(MakeCompletedJoinedOutput(unknown, output, transform,
+                                             transformGeneration, realizationGeneration));
+      EXPECT_TRUE(output.IsValid());
+    }
+    // A real PQ render is not itself proof of the pre-transfer numerical interval.
+    // If the existing policy cannot prove the bound, it MUST NOT grant a PQ product.
+    const bool pqQualified = !pq || QualifyVulkanPqInputEnvelope(transform,
+        receipt->signalEnvelope, output.Handle().targetGeneration,
+        output.Handle().targetGeneration).IsValid();
+    auto completed = MakeCompletedJoinedOutput(*receipt, output, transform,
+                                               transformGeneration, realizationGeneration);
+    if (pqQualified)
+    {
+      ASSERT_TRUE(completed);
+      EXPECT_FALSE(output.IsValid());
+      EXPECT_TRUE(completed->IsValid());
+      EXPECT_FALSE(completed->videoPublicationKey);
+      EXPECT_TRUE(completed->joinedProducer);
+      EXPECT_EQ(completed->view.image, image);
+      ++completed->outputTransformGeneration;
+      EXPECT_FALSE(completed->IsValid());
+      --completed->outputTransformGeneration;
+      EXPECT_TRUE(completed->IsValid());
+      if (pq)
+      {
+        const OutputOwnerInstanceIdentity candidate{ticket.runtimeOwnerIdentity};
+        EXPECT_FALSE(VulkanRuntimePqOutputGraph::WrapFusedOutput(
+            std::move(*completed), context, {candidate.value + 1}, ticket.runtimeGeneration));
+        EXPECT_TRUE(completed->IsValid());
+        auto wrapped = VulkanRuntimePqOutputGraph::WrapFusedOutput(
+            std::move(*completed), context, candidate, ticket.runtimeGeneration);
+        ASSERT_TRUE(wrapped);
+        EXPECT_TRUE(wrapped->joinedProducer);
+        EXPECT_FALSE(wrapped->videoPublicationKey);
+        VulkanCompletedPqOutputPublication publication;
+        ASSERT_EQ(publication.TryPublish(*wrapped),
+                  VulkanCompletedPqOutputPublication::PublishResult::PUBLISHED);
+        auto published = publication.Take();
+        ASSERT_TRUE(published);
+        EXPECT_TRUE(published->ExactPresentationOutputIdentity());
+        EXPECT_EQ(published->view.image, image);
+        ASSERT_EQ(published->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+      }
+      else
+      {
+        auto wrapped = VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(*completed), context);
+        ASSERT_TRUE(wrapped);
+        EXPECT_TRUE(wrapped->joinedProducer);
+        VulkanCompletedSdrOutputPublication publication;
+        ASSERT_EQ(publication.TryPublish(*wrapped),
+                  VulkanCompletedSdrOutputPublication::PublishResult::PUBLISHED);
+        VulkanCompletedSdrOutputReadLease read;
+        ASSERT_TRUE(publication.AcquireRead(read));
+        EXPECT_EQ(read.View().image, image);
+        read.Release();
+        EXPECT_TRUE(publication.Retire());
+      }
+      ++publishedProducts;
+    }
+    else
+    {
+      EXPECT_FALSE(completed);
+      EXPECT_TRUE(output.IsValid());
+      ASSERT_EQ(output.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+      ++unqualifiedPqProducts;
+    }
     static_cast<void>(gui->Targets().Poll());
     ASSERT_EQ(producer.RetireRendererFrame(color.handle, RendererRetirementReason::SHUTDOWN),
               RendererRetirementNotificationStatus::ACCEPTED);
@@ -1125,6 +1261,10 @@ TEST(VulkanLibplaceboCompositionHost,
   }
   EXPECT_EQ(producerWrites, 2);
   EXPECT_EQ(g_processedAllocationAttempts, 0U);
+  EXPECT_GE(publishedProducts, 1);
+  EXPECT_EQ(publishedProducts + unqualifiedPqProducts, 2);
+  RecordProperty("g3_joined_product_publications", publishedProducts);
+  RecordProperty("g3_joined_pq_interval_rejections", unqualifiedPqProducts);
   RecordProperty("g3_joined_producer_writes", producerWrites);
   RecordProperty("g3_joined_producer_processed_allocations", static_cast<int>(g_processedAllocationAttempts));
   foundation.reset();

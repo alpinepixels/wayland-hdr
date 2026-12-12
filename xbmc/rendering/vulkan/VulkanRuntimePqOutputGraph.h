@@ -114,6 +114,10 @@ public:
   }
   [[nodiscard]] std::optional<VulkanCompletedPqOutput> WrapFusedOutput(
       VulkanCompletedFusedOutput&& output) const noexcept;
+  //! Shared representation conversion. Does not publish or select a frame.
+  [[nodiscard]] static std::optional<VulkanCompletedPqOutput> WrapFusedOutput(
+      VulkanCompletedFusedOutput&& output, const GraphicsExecutionContextIdentity& identity,
+      KODI::VIDEO::OutputOwnerInstanceIdentity candidate, uint64_t runtimeGeneration) noexcept;
   [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
       VulkanFusedOutputRequest request) noexcept
   {

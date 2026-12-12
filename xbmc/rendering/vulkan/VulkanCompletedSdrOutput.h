@@ -4,6 +4,7 @@
 #include "VulkanCompositionTargetPool.h"
 #include "VulkanGuiTargetPool.h"
 #include "VulkanOutputTransformContract.h"
+#include "VulkanLibplaceboProducerBundle.h"
 #include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
@@ -28,6 +29,7 @@ struct VulkanCompletedSdrOutput
   //! Present when the output was rendered directly from the exact logical composition inputs.
   //! In that case `source` remains invalid: no physical composition image was produced.
   std::optional<VulkanLogicalCompositionContract> logicalComposition;
+  std::optional<VulkanJoinedProducerCompletion> joinedProducer{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -40,6 +42,13 @@ struct VulkanCompletedSdrOutput
              logicalComposition->executionContext == executionContext &&
              logicalComposition->extent.width == view.extent.width &&
              logicalComposition->extent.height == view.extent.height)) &&
+           (!joinedProducer ||
+            (!source.IsValid() && !fieldOutputOperation &&
+             videoSourceIdentity == std::optional{joinedProducer->ticket.source} &&
+             logicalComposition == joinedProducer->binding.transform.logicalComposition &&
+             joinedProducer->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+             joinedProducer->Matches(view, lease, workTicket, guiContentIdentity, completion,
+                                     outputTransformGeneration, realizationGeneration))) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            (!guiContentIdentity || guiContentIdentity->IsValid()) &&
            (!source.IsValid() || source.executionContext == executionContext) &&

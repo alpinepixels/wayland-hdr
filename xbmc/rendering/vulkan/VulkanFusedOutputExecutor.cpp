@@ -132,7 +132,25 @@ const char* VulkanCompletedFusedOutput::ValidationFailure() const noexcept
     return "COMPLETION_EXECUTION_CONTEXT_MISMATCH";
   if (completion.semaphore == VK_NULL_HANDLE || completion.timelineValue == 0)
     return "COMPLETION_TIMELINE_INVALID";
-  if (commandRecordingIdentity == 0)
+  if (joinedProducer)
+  {
+    const auto& joined = *joinedProducer;
+    if (transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+        !QualifyVulkanPqInputEnvelope(transform, joined.signalEnvelope,
+                                     view.handle.targetGeneration,
+                                     view.handle.targetGeneration).IsValid())
+      return "JOINED_PQ_SIGNAL_ENVELOPE_UNQUALIFIED";
+    if (commandRecordingIdentity != 0 || videoPublicationKey || fieldOutputOperation ||
+        compositionMode != VulkanCompositionMode::VIDEO_GUI ||
+        !joined.Matches(view, lease, workTicket, guiContentIdentity, completion,
+                        outputTransformGeneration, realizationGeneration) ||
+        videoSourceIdentity != std::optional{joined.ticket.source} ||
+        !SameOutputTransform(joined.binding.transform, transform) ||
+        joined.signalEnvelope != signalEnvelope ||
+        joined.qualifiedRpuRenderInputAttached != qualifiedRpuRenderInputAttached)
+      return "JOINED_PRODUCER_EVIDENCE_MISMATCH";
+  }
+  else if (commandRecordingIdentity == 0)
     return "COMMAND_RECORDING_IDENTITY_INVALID";
   if (view.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
     return "OUTPUT_LAYOUT_MISMATCH";
@@ -163,6 +181,49 @@ const char* VulkanCompletedFusedOutput::ValidationFailure() const noexcept
   if (qualifiedRpuRenderInputAttached && (!hasVideo || !workTicket))
     return "RPU_INPUT_WITHOUT_VIDEO_AUTHORITY";
   return nullptr;
+}
+
+std::optional<VulkanCompletedFusedOutput> MakeCompletedJoinedOutput(
+    const VulkanJoinedProducerCompletion& receipt,
+    VulkanOutputTargetLease& lease,
+    const VulkanOutputTransformContract& transform,
+    uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) noexcept
+{
+  if (!lease.IsValid() || lease.Handle() != receipt.outputHandle ||
+      !lease.HasCompletedLibplaceboWrite(receipt.completion) || !transform.IsValid() ||
+      !transform.logicalComposition || !receipt.binding.IsValid() ||
+      !SameOutputTransform(receipt.binding.transform, transform) ||
+      receipt.binding.outputTransformGeneration != outputTransformGeneration ||
+      receipt.binding.realizationGeneration != realizationGeneration)
+    return std::nullopt;
+  VulkanCompletedFusedOutput result;
+  result.view = lease.View();
+  result.logicalComposition = *transform.logicalComposition;
+  result.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  result.signalEnvelope = receipt.signalEnvelope;
+  result.transform = transform;
+  result.outputTransformGeneration = outputTransformGeneration;
+  result.realizationGeneration = realizationGeneration;
+  result.completion = receipt.completion;
+  result.videoSourceIdentity = receipt.ticket.source;
+  result.workTicket = receipt.ticket;
+  result.guiContentIdentity = receipt.guiContent;
+  result.qualifiedRpuRenderInputAttached = receipt.qualifiedRpuRenderInputAttached;
+  result.joinedProducer = receipt;
+  // Do not grant PQ publication with an unqualified blend interval.
+  if (transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      !QualifyVulkanPqInputEnvelope(transform, receipt.signalEnvelope,
+                                   receipt.outputHandle.targetGeneration,
+                                   receipt.outputHandle.targetGeneration).IsValid())
+    return std::nullopt;
+  result.lease = std::move(lease);
+  if (!result.IsValid())
+  {
+    lease = std::move(result.lease);
+    return std::nullopt;
+  }
+  return result;
 }
 
 VulkanFusedOutputExecutor::VulkanFusedOutputExecutor(

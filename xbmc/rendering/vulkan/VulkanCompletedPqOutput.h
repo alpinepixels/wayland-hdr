@@ -59,6 +59,7 @@ struct VulkanCompletedPqOutput
   std::optional<VulkanLogicalCompositionContract> logicalComposition;
   //! Fused output realization identity; legacy PQ output remains tied to its source target.
   uint64_t realizationGeneration{};
+  std::optional<VulkanJoinedProducerCompletion> joinedProducer{};
 
   [[nodiscard]] bool AttachPresentationRetentionLease(
       const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept
@@ -129,6 +130,17 @@ struct VulkanCompletedPqOutput
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&
            (!guiContentIdentity || guiContentIdentity->IsValid()) &&
            HasConsistentVideoEvidence() &&
+           (!joinedProducer ||
+            (!source.IsValid() && !videoPublicationKey && !fieldOutputOperation &&
+             videoSourceIdentity == std::optional{joinedProducer->ticket.source} &&
+             logicalComposition == joinedProducer->binding.transform.logicalComposition &&
+             joinedProducer->encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+             candidate.value == joinedProducer->ticket.runtimeOwnerIdentity &&
+             runtimeGeneration == joinedProducer->ticket.runtimeGeneration &&
+             range == joinedProducer->binding.transform.range &&
+             qualifiedRpuRenderInputAttached == joinedProducer->qualifiedRpuRenderInputAttached &&
+             joinedProducer->Matches(view, lease, workTicket, guiContentIdentity, completion,
+                                     outputTransformGeneration, realizationGeneration))) &&
            (!workTicket || (videoSourceIdentity && workTicket->IsValid() &&
                             workTicket->source == *videoSourceIdentity)) &&
            (!fieldOutputOperation ||

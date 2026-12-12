@@ -16,52 +16,6 @@ VulkanRuntimeFrameCoordinator::~VulkanRuntimeFrameCoordinator() = default;
 
 namespace
 {
-bool SameVideoContractGenerations(
-    const std::optional<KODI::VIDEO::VideoOutputContractGenerations>& left,
-    const std::optional<KODI::VIDEO::VideoOutputContractGenerations>& right) noexcept
-{
-  if (left.has_value() != right.has_value())
-    return false;
-  if (!left)
-    return true;
-  return left->policyRendererGeneration == right->policyRendererGeneration &&
-         left->policyDisplayGeneration == right->policyDisplayGeneration &&
-         left->policySettingsGeneration == right->policySettingsGeneration &&
-         left->surfaceAdapterGeneration == right->surfaceAdapterGeneration &&
-         left->metadataAdapterGeneration == right->metadataAdapterGeneration &&
-         left->metadataPreparedResourceGeneration == right->metadataPreparedResourceGeneration &&
-         left->renderTargetAdapterGeneration == right->renderTargetAdapterGeneration &&
-         left->executionContextGeneration == right->executionContextGeneration &&
-         left->guiAdapterGeneration == right->guiAdapterGeneration &&
-         left->guiPreparedResourceGeneration == right->guiPreparedResourceGeneration;
-}
-
-bool SameOutputTransform(const VulkanOutputTransformContract& left,
-                         const VulkanOutputTransformContract& right) noexcept
-{
-  return left.inputTarget == right.inputTarget &&
-         left.inputExecutionContext == right.inputExecutionContext &&
-         left.inputExtent.width == right.inputExtent.width &&
-         left.inputExtent.height == right.inputExtent.height &&
-         left.inputFormat == right.inputFormat && left.inputLayout == right.inputLayout &&
-         left.inputMode == right.inputMode &&
-         left.inputReferenceWhiteIsSdr == right.inputReferenceWhiteIsSdr &&
-         left.inputPremultipliedAlpha == right.inputPremultipliedAlpha &&
-         left.logicalComposition == right.logicalComposition &&
-         left.surfaceEncoding == right.surfaceEncoding && left.primaries == right.primaries &&
-         left.transfer == right.transfer && left.range == right.range &&
-         left.channelDepth == right.channelDepth && left.encoding == right.encoding &&
-         left.outputWidth == right.outputWidth && left.outputHeight == right.outputHeight &&
-         left.targetFormat == right.targetFormat &&
-         left.minimumLuminanceNits == right.minimumLuminanceNits &&
-         left.peakLuminanceNits == right.peakLuminanceNits &&
-         left.luminanceSource == right.luminanceSource &&
-         left.sdrReferenceWhiteNits == right.sdrReferenceWhiteNits &&
-         SameVideoContractGenerations(left.videoProvenance, right.videoProvenance) &&
-         left.runtimeOutputRequest == right.runtimeOutputRequest &&
-         left.nativeSdrVideoPreparation == right.nativeSdrVideoPreparation;
-}
-
 bool SameContext(const GraphicsExecutionContextIdentity& a,
                  const GraphicsExecutionContextIdentity& b) noexcept
 {

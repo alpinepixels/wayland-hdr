@@ -107,6 +107,10 @@ struct VulkanOutputTransformContract
                          const VulkanOutputTransformContract&) noexcept = default;
 };
 
+//! Exact comparison shared by preparation, joined producer and adoption.
+[[nodiscard]] bool SameOutputTransform(const VulkanOutputTransformContract& left,
+                                       const VulkanOutputTransformContract& right) noexcept;
+
 enum class VulkanOutputTransformResolveStatus
 {
   VALID,

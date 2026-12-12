@@ -185,6 +185,17 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::Poll() noexcept
   return result;
 }
 
+bool VulkanOutputTargetLease::HasCompletedLibplaceboWrite(
+    const VulkanCompletionToken& token) const noexcept
+{
+  if (!IsValid() || !token.IsValid())
+    return false;
+  const auto* target = m_pool->Find(m_handle);
+  return target && target->state == VulkanOutputTargetState::COMPLETE &&
+         target->externalWriteCompleted && target->completedLibplaceboWrite == token &&
+         target->view.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
 bool VulkanOutputTargetLease::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                                   VkImageLayout oldLayout,
                                                   VkImageLayout newLayout) noexcept
@@ -607,6 +618,7 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::PollTarget(Target& target) 
       if (target.libplaceboWrite)
       {
         auto& image = resource->m_guiImage;
+        target.completedLibplaceboWrite = target.token;
         image->m_outputCompletion = {};
         image->m_accessActive = false;
         target.libplaceboWrite = false;
@@ -799,6 +811,7 @@ void VulkanOutputTargetPool::Contain(Target& target) noexcept
   target.token = {};
   target.externalWriteLayoutPending = false;
   target.externalWriteCompleted = false;
+  target.completedLibplaceboWrite = {};
   target.externalWriteMarkerFloor = 0;
   RecordSlotTransition(target, before, target.state,
                        VulkanOutputTargetPoolStatus::CONTAINED, 8, &completion);
@@ -849,6 +862,7 @@ void VulkanOutputTargetPool::RecordSlotTransition(
 void VulkanOutputTargetPool::AdvanceGeneration(Target& target) noexcept
 {
   target.externalWriteCompleted = false;
+  target.completedLibplaceboWrite = {};
   target.handle.slotGeneration = NextGeneration();
   target.handle.targetGeneration = NextGeneration();
   target.view.handle = target.handle;

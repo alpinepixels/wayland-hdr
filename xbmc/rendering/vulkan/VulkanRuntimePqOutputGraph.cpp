@@ -130,12 +130,22 @@ VulkanRuntimePqOutputGraph::Create(const VulkanRuntimePqOutputGraphInput& input)
 std::optional<VulkanCompletedPqOutput> VulkanRuntimePqOutputGraph::WrapFusedOutput(
     VulkanCompletedFusedOutput&& output) const noexcept
 {
+  return WrapFusedOutput(std::move(output), m_identity, m_candidate, m_runtimeGeneration);
+}
+
+std::optional<VulkanCompletedPqOutput> VulkanRuntimePqOutputGraph::WrapFusedOutput(
+    VulkanCompletedFusedOutput&& output, const GraphicsExecutionContextIdentity& identity,
+      KODI::VIDEO::OutputOwnerInstanceIdentity candidate, uint64_t runtimeGeneration) noexcept
+{
   if (!output.IsValid() || output.transform.surfaceEncoding !=
                                KODI::VIDEO::OutputSurfaceEncoding::PQ ||
       output.transform.encoding != KODI::VIDEO::OutputEncoding::PQ_BT2020 ||
       output.transform.transfer != KODI::VIDEO::OutputColorTransfer::PQ ||
       output.transform.primaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
-      output.transform.channelDepth != 10 || output.view.handle.executionContext != m_identity ||
+      output.transform.channelDepth != 10 || output.view.handle.executionContext != identity ||
+      (output.joinedProducer &&
+       (output.joinedProducer->ticket.runtimeOwnerIdentity != candidate.value ||
+        output.joinedProducer->ticket.runtimeGeneration != runtimeGeneration)) ||
       !output.logicalComposition.IsValid() ||
       output.logicalComposition.workingMode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020)
     return std::nullopt;
@@ -150,9 +160,9 @@ std::optional<VulkanCompletedPqOutput> VulkanRuntimePqOutputGraph::WrapFusedOutp
   wrapped.lease = std::move(output.lease);
   wrapped.view = output.view;
   wrapped.videoSourceIdentity = output.videoSourceIdentity;
-  wrapped.executionContext = m_identity;
-  wrapped.candidate = m_candidate;
-  wrapped.runtimeGeneration = m_runtimeGeneration;
+  wrapped.executionContext = identity;
+  wrapped.candidate = candidate;
+  wrapped.runtimeGeneration = runtimeGeneration;
   wrapped.transfer = output.transform.transfer;
   wrapped.primaries = output.transform.primaries;
   wrapped.range = output.transform.range;
@@ -166,6 +176,7 @@ std::optional<VulkanCompletedPqOutput> VulkanRuntimePqOutputGraph::WrapFusedOutp
   wrapped.qualifiedRpuRenderInputAttached = output.qualifiedRpuRenderInputAttached;
   wrapped.logicalComposition = output.logicalComposition;
   wrapped.realizationGeneration = output.realizationGeneration;
+  wrapped.joinedProducer = std::move(output.joinedProducer);
   return wrapped.IsValid() ? std::optional{std::move(wrapped)} : std::nullopt;
 }
 
