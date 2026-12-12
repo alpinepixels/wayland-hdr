@@ -6,6 +6,8 @@
 #include "VulkanLibplaceboRenderExecution.h"
 
 #include "rendering/vulkan/VulkanGuiTargetPool.h"
+#include "rendering/vulkan/VulkanLibplaceboBackend.h"
+#include "rendering/vulkan/VulkanOutputTargetPool.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -291,5 +293,162 @@ void CVulkanLibplaceboRenderExecution::Contain() noexcept
   ContainAfterIssue(this, nullptr);
   m_target.Contain();
   m_releaseIssued = false;
+}
+
+using namespace KODI::RENDERING::VULKAN;
+
+CVulkanLibplaceboOutputRenderExecution::CVulkanLibplaceboOutputRenderExecution(
+    VulkanLibplaceboBackend& backend, VulkanCompletionAuthority& completion,
+    VulkanOutputTargetLease& output, VulkanGuiLibplaceboReadAccess& gui, pl_tex texture) noexcept
+  : m_backend(backend), m_completion(completion), m_output(output), m_gui(gui), m_texture(texture)
+{
+}
+
+CVulkanLibplaceboOutputRenderExecution::~CVulkanLibplaceboOutputRenderExecution()
+{
+  Contain(this, nullptr);
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::ValidateTarget(
+    void* context, const LibplaceboRenderTargetIdentity& target) noexcept
+{
+  if (!context)
+    return false;
+  const auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  return !self.m_done && self.m_output.IsValid() &&
+         target.executionContext == self.m_completion.ExecutionContext() &&
+         target.targetGeneration == self.m_output.Handle().targetGeneration;
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::ValidateComposition(void* context, pl_tex gui,
+                                                                pl_tex target) noexcept
+{
+  if (!context)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  self.m_admitted = !self.m_done && !self.m_prepared && !self.m_work &&
+      target == self.m_texture && gui && gui == self.m_gui.Texture() && gui != target &&
+      self.m_gui.MatchesExecution(self.m_backend.Gpu(), self.m_completion) &&
+      self.m_output.MatchesLibplaceboWrite(self.m_backend, self.m_completion, target);
+  return self.m_admitted;
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::Prepare(void* context, void** transaction) noexcept
+{
+  if (!context || !transaction)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  *transaction = nullptr;
+  if (!self.m_admitted || self.m_done || self.m_prepared ||
+      !self.m_gui.MatchesExecution(self.m_backend.Gpu(), self.m_completion) ||
+      !self.m_output.MatchesLibplaceboWrite(self.m_backend, self.m_completion, self.m_texture))
+    return false;
+  self.m_prepared = true;
+  *transaction = context;
+  return true;
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::Finalize(
+    void* context, void* transaction, bool, const LibplaceboRenderExecutionRequest& request) noexcept
+{
+  if (!context || transaction != context)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  if (!self.m_prepared || self.m_done || self.m_work || !request.postRenderReceipt ||
+      !request.authority.work.IsValid() ||
+      request.authority.target.executionContext != self.m_completion.ExecutionContext() ||
+      request.authority.target.targetGeneration != self.m_output.Handle().targetGeneration)
+  {
+    Contain(context, nullptr);
+    return false;
+  }
+  // Even when render returns false, both access owners must be returned or contained.
+  const bool outputReturned = self.m_output.ReturnLibplaceboWrite();
+  const bool guiReturned = self.m_gui.ReturnToNative();
+  const auto outputWait = self.m_output.ReturnedLibplaceboWriteWait(self.m_completion);
+  const auto guiWait = self.m_gui.ReturnedOwnershipWait(self.m_completion);
+  if (!outputReturned || !guiReturned || !outputWait || !guiWait ||
+      outputWait->semaphore == guiWait->semaphore)
+  {
+    Contain(context, nullptr);
+    return false;
+  }
+  self.m_waits = {*outputWait, *guiWait};
+  self.m_work = request.authority.work;
+  *request.postRenderReceipt = {context, ValidateReceipt, nullptr, Accept, Contain, NativeWaits};
+  return true;
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::ValidateReceipt(
+    void* context, const RendererCompletionReservation& reservation) noexcept
+{
+  if (!context)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  if (self.m_done || self.m_receiptValidated || !self.m_work || !reservation.IsValid() ||
+      reservation.key.kind != RendererCompletionWorkKind::RENDER ||
+      reservation.key.renderWork != *self.m_work ||
+      reservation.executionContext != self.m_completion.ExecutionContext() ||
+      self.m_output.ReturnedLibplaceboWriteWait(self.m_completion) !=
+          std::optional{self.m_waits[0]} ||
+      self.m_gui.ReturnedOwnershipWait(self.m_completion) != std::optional{self.m_waits[1]})
+    return false;
+  self.m_receiptValidated = true;
+  return true;
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::NativeWaits(void* context, void* nativeWaits) noexcept
+{
+  if (!context || !nativeWaits)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  if (!self.m_receiptValidated || self.m_done)
+    return false;
+  *static_cast<VulkanCompletionWaits*>(nativeWaits) = self.m_waits;
+  return true;
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::Accept(
+    void* context, const RendererCompletionReservation& reservation, const void* proof) noexcept
+{
+  if (!context)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  if (!self.m_receiptValidated || self.m_done || !self.m_work || !proof ||
+      reservation.key.renderWork != *self.m_work ||
+      reservation.executionContext != self.m_completion.ExecutionContext())
+    return false;
+  const auto& dependency = *static_cast<const VulkanGpuCompletionDependency*>(proof);
+  if (!dependency.WaitsFor(self.m_waits[0]) || !dependency.WaitsFor(self.m_waits[1]))
+    return false;
+  const auto guiStatus = self.m_gui.BindAcceptedCompletion(dependency.Token(), dependency);
+  const auto outputStatus = self.m_output.BindLibplaceboWriteCompletion(dependency);
+  const bool success = guiStatus == VulkanGuiTargetPoolStatus::ACQUIRED &&
+                       outputStatus == VulkanOutputTargetPoolStatus::PENDING;
+  if (!success && self.m_output.IsValid())
+    static_cast<void>(self.m_output.ContainAfterIssue());
+  self.m_done = true;
+  return success;
+}
+
+void CVulkanLibplaceboOutputRenderExecution::Contain(void* context, const void* proof) noexcept
+{
+  if (!context)
+    return;
+  auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
+  if (self.m_done)
+    return;
+  // Only use a witness covering both holds; a foreign/older marker cannot retire the GUI.
+  const auto* dependency = static_cast<const VulkanGpuCompletionDependency*>(proof);
+  if (dependency && dependency->WaitsFor(self.m_waits[0]) && dependency->WaitsFor(self.m_waits[1]) &&
+      dependency->Token().executionContext == self.m_completion.ExecutionContext() &&
+      dependency->Token().semaphore == self.m_completion.Semaphore() &&
+      dependency->Token().queue == self.m_completion.QueueCoordinate())
+    self.m_gui.ContainWithCompletion(*dependency);
+  else
+    self.m_gui.ContainWithoutCompletion();
+  if (self.m_output.IsValid())
+    static_cast<void>(self.m_output.ContainAfterIssue());
+  self.m_done = true;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

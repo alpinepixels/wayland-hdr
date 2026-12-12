@@ -46,6 +46,14 @@ constexpr uint32_t ReaderCount = 4;
 struct WrappedGuiTextures
 {
   std::mutex mutex;
+  // The backend uses these callbacks for GUI and output allocations alike.
+  // Classify live wrapper lifetimes by the actual native format, not by host
+  // pointer uniqueness across destroyed and newly created wrappers.
+  std::unordered_map<pl_tex, VkFormat> liveFormats;
+  uint32_t guiDestroyed{};
+  uint32_t outputWrapped{};
+  uint32_t outputReadyPolls{};
+  uint32_t outputDestroyed{};
   std::set<pl_tex> handles;
   std::unordered_map<pl_tex, uint32_t> zeroTimeoutPollsByTexture;
   uint32_t zeroTimeoutPolls{};
@@ -87,31 +95,77 @@ pl_tex WrapGuiTexture(pl_gpu gpu, const pl_vulkan_wrap_params* params)
   if (texture && registry)
   {
     std::lock_guard registryLock(registry->mutex);
-    registry->handles.insert(texture);
+    if (!registry->liveFormats.emplace(texture, params->format).second)
+      registry->unexpectedTexture = true;
+    if (params->format == VK_FORMAT_R16G16B16A16_SFLOAT)
+      registry->handles.insert(texture);
+    else if (params->format == VK_FORMAT_R8G8B8A8_UNORM ||
+             params->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+      ++registry->outputWrapped;
+    else
+      registry->unexpectedTexture = true;
   }
   return texture;
 }
 
 bool PollExactGuiTexture(pl_gpu gpu, pl_tex texture, uint64_t timeout)
 {
+  bool gui = false;
   {
     std::lock_guard callbackLock(g_wrappedGuiTexturesMutex);
     auto* const registry = g_wrappedGuiTextures;
     if (!registry)
       return true;
     std::lock_guard registryLock(registry->mutex);
-    if (!registry->handles.contains(texture))
+    const auto entry = registry->liveFormats.find(texture);
+    if (entry == registry->liveFormats.end())
     {
       registry->unexpectedTexture = true;
       return true;
     }
+    gui = entry->second == VK_FORMAT_R16G16B16A16_SFLOAT;
     if (timeout != 0)
       registry->nonzeroTimeout = true;
-    else
+    else if (gui)
       ++registry->zeroTimeoutPollsByTexture[texture];
-    ++registry->zeroTimeoutPolls;
+    if (gui)
+      ++registry->zeroTimeoutPolls;
   }
-  return pl_tex_poll(gpu, texture, timeout);
+  const bool busy = pl_tex_poll(gpu, texture, timeout);
+  if (!gui && !busy && timeout == 0)
+  {
+    std::lock_guard callbackLock(g_wrappedGuiTexturesMutex);
+    if (auto* const registry = g_wrappedGuiTextures)
+    {
+      std::lock_guard registryLock(registry->mutex);
+      ++registry->outputReadyPolls;
+    }
+  }
+  return busy;
+}
+
+void DestroyTrackedTexture(pl_gpu gpu, pl_tex* texture)
+{
+  const auto original = *texture;
+  pl_tex_destroy(gpu, texture);
+  if (!original || *texture)
+    return;
+  std::lock_guard callbackLock(g_wrappedGuiTexturesMutex);
+  if (auto* const registry = g_wrappedGuiTextures)
+  {
+    std::lock_guard registryLock(registry->mutex);
+    const auto entry = registry->liveFormats.find(original);
+    if (entry == registry->liveFormats.end())
+    {
+      registry->unexpectedTexture = true;
+      return;
+    }
+    if (entry->second == VK_FORMAT_R16G16B16A16_SFLOAT)
+      ++registry->guiDestroyed;
+    else
+      ++registry->outputDestroyed;
+    registry->liveFormats.erase(entry);
+  }
 }
 
 /* Keep the Wayland display paired with a disconnect on every early assertion. */
@@ -325,6 +379,7 @@ TEST(VulkanLibplaceboCompositionHost,
   auto backendApi = VulkanLibplaceboApi{};
   backendApi.wrapGuiImage = WrapGuiTexture;
   backendApi.pollGuiTexture = PollExactGuiTexture;
+  backendApi.destroyGuiTexture = DestroyTrackedTexture;
   auto backendResult = CreateVulkanLibplaceboBackend(foundation->Device(), backendApi);
   if (!backendResult.Succeeded())
   {
@@ -613,13 +668,43 @@ TEST(VulkanLibplaceboCompositionHost,
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    // Independently prove the new exclusive destination contract against the *existing*
-    // output-pool allocation, not an image allocated by the libplacebo target provider.
-    // Both iterations reuse the same native allocation and persistent wrapper.
+    {
+      std::lock_guard registryLock(wrappedGuiTextures.mutex);
+      ASSERT_EQ(wrappedGuiTextures.handles.size(), 1U);
+      ASSERT_EQ(wrappedGuiTextures.zeroTimeoutPollsByTexture.size(), 1U);
+      EXPECT_GT(wrappedGuiTextures.zeroTimeoutPollsByTexture.at(
+                    *wrappedGuiTextures.handles.begin()), 0U);
+      EXPECT_FALSE(wrappedGuiTextures.unexpectedTexture);
+      EXPECT_FALSE(wrappedGuiTextures.nonzeroTimeout);
+      EXPECT_EQ(wrappedGuiTextures.guiDestroyed, 1U);
+      EXPECT_TRUE(wrappedGuiTextures.liveFormats.empty());
+      EXPECT_EQ(wrappedGuiTextures.outputWrapped, 0U);
+      RecordProperty("g3_pending_gui_wrappers_retired", 1);
+      // The next allocation may reuse the same host pointer. Measure the next
+      // wrapper lifetime independently instead of using pointer equality.
+      wrappedGuiTextures.handles.clear();
+      wrappedGuiTextures.zeroTimeoutPollsByTexture.clear();
+      wrappedGuiTextures.zeroTimeoutPolls = 0;
+    }
+    ASSERT_EQ(foundation->Retirement().PendingCount(), 0U);
+
+    // Join the real GUI lease, existing output allocation, composition hook and the
+    // existing completion provider. No processed-video target is created in this block.
     int directWrites = 0;
     int retiredOutputWrappers = 0;
-    pl_renderer directRenderer = pl_renderer_create(snapshot.log, backend.Gpu());
-    ASSERT_NE(directRenderer, nullptr);
+    int joinedMarkers = 0;
+    auto [joinedGuiStatus, joinedGui] = VulkanRuntimeGuiGraph::Create(guiInput);
+    ASSERT_EQ(joinedGuiStatus, VulkanRuntimeGuiGraphStatus::SUCCESS);
+    ASSERT_TRUE(joinedGui);
+    ASSERT_EQ(joinedGui->Frame().MaterializeInitialContent(), VulkanGuiFrameStatus::SUCCESS);
+    for (uint32_t poll = 0; poll < maxPolls && !joinedGui->Frame().HasCurrentContent(); ++poll)
+    {
+      static_cast<void>(joinedGui->Frame().Poll());
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(joinedGui->Frame().HasCurrentContent());
+    CLibplaceboRenderCore joinedCore;
+    ASSERT_TRUE(joinedCore.Initialize(snapshot));
     for (const auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32})
     {
       constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -657,14 +742,69 @@ TEST(VulkanLibplaceboCompositionHost,
         EXPECT_EQ(actualUsage & usage, usage);
         const bool pq = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
         auto colorRequest = pq ? PqRequest() : SdrRequest();
+        auto guiLease = joinedGui->Frame().AcquireCurrentLease();
+        if (!guiLease)
+          guiLease = joinedGui->Frame().TakeCompletedLease();
+        ASSERT_TRUE(guiLease.has_value());
+        auto read = joinedGui->Targets().BeginLibplaceboRead(std::move(*guiLease), backend);
+        ASSERT_TRUE(read.has_value());
+        CVulkanLibplaceboOutputRenderExecution execution(backend, foundation->Completion(),
+                                                        lease, *read, texture);
+        const auto storage = pq ? LibplaceboRenderTargetFormat::UNORM_A2B10G10R10
+                                : LibplaceboRenderTargetFormat::UNORM_RGBA_8;
+        LibplaceboLinearCompositionRequest composition{
+            backend.Gpu(), read->Texture(), texture, storage,
+            {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+             GuiColorDomainQualification::QUALIFIED},
+            GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+            pq ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886};
+        auto params = paramsBuilder.BuildWithLinearComposition(colorRequest, {}, false, composition);
+        ASSERT_TRUE(params.IsSuccess() && params.prepared);
         auto frame = LinearTarget(texture, colorRequest);
-        frame.color.transfer = pq ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
-        const bool rendered = pl_render_image(directRenderer, &sourceFrame, &frame,
-                                               &pl_render_default_params);
-        // Even a failed render may have issued GPU work. Return the exact image before
-        // asserting success; the diagnostic never publishes the rendered output.
-        ASSERT_EQ(lease.FinishLibplaceboWrite(), VulkanOutputTargetPoolStatus::PENDING);
+        const RenderFrameHandle frameHandle{0, 1};
+        const auto resource = PresentationResourceLease::Primary(frameHandle);
+        const RendererWorkIdentity work{{0, 1}, resource,
+                                        static_cast<uint64_t>(ReaderCount + directWrites + 1)};
+        const VideoPictureIdentity presentation{1, 1, 1};
+        const LibplaceboRenderTargetIdentity targetIdentity{context, lease.Handle().targetGeneration};
+        const RenderTargetContentIdentity content{targetIdentity, work, work.workGeneration};
+        LibplaceboImportedResourceLayout importedLayout;
+        importedLayout.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+        importedLayout.decodedWidth = Width;
+        importedLayout.decodedHeight = Height;
+        importedLayout.sampleDepth = 8;
+        importedLayout.storageDepth = 8;
+        importedLayout.planes = {{0, Width, Height, 1, {PL_CHANNEL_Y, -1, -1, -1}},
+                                 {1, Width / 2, Height / 2, 1, {PL_CHANNEL_CB, -1, -1, -1}},
+                                 {2, Width / 2, Height / 2, 1, {PL_CHANNEL_CR, -1, -1, -1}}};
+        LibplaceboImportedResourceBundle imported{
+            LibplaceboResourceIdentity{resource}, context, LibplaceboFrameImporterKind::SOFTWARE,
+            {{0, Width, Height}, {1, Width / 2, Height / 2}, {2, Width / 2, Height / 2}},
+            LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+            std::move(importedLayout)};
+        const auto backendLease = backend.AcquireExecutionLease(context, domain);
+        ASSERT_TRUE(backendLease.IsAccepted());
+        const auto reservation = completions.Reserve(RendererCompletionKey::Render(work),
+                                                     context, domain);
+        ASSERT_TRUE(reservation.IsAccepted());
+        LibplaceboRenderRequest authority{presentation, work, {&imported}, targetIdentity,
+                                          content, domain, &colorRequest};
+        LibplaceboRenderExecutionRequest request{authority, &sourceFrame, &frame,
+            &params.prepared->Params(), backendLease, nullptr, &*params.prepared};
+        joinedCore.SetExecutionApi(execution.Api());
+        const auto render = joinedCore.ExecuteRenderRequest(request);
+        joinedCore.SetExecutionApi({});
+        ASSERT_TRUE(render.completion && render.postRenderReceipt);
+        const auto beforeMarker = foundation->Completion().LastAllocatedValue();
+        ASSERT_EQ(completions.AttachAfterIssue(reservation.reservation, *render.postRenderReceipt),
+                  RendererCompletionProviderStatus::SUCCESS);
+        EXPECT_EQ(foundation->Completion().LastAllocatedValue(), beforeMarker + 1);
+        ++joinedMarkers;
+        const bool rendered = render.status == LibplaceboOperationStatus::SUCCESS &&
+            render.renderedProduct == LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED;
         EXPECT_TRUE(rendered);
+        EXPECT_EQ(params.prepared->LinearCompositionHookStatus(),
+                  LibplaceboCompositionHookStatus::APPLIED);
         EXPECT_FALSE(backend.CanShutdown());
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         auto status = lease.Poll();
@@ -677,6 +817,13 @@ TEST(VulkanLibplaceboCompositionHost,
         ASSERT_EQ(status, VulkanOutputTargetPoolStatus::COMPLETE);
         EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         EXPECT_EQ(lease.View().image, expectedImage);
+        const auto batch = completions.Poll(context, domain);
+        ASSERT_EQ(batch.results.size(), 1U);
+        EXPECT_EQ(batch.results[0].reservation, reservation.reservation);
+        ASSERT_EQ(batch.results[0].disposition, RendererCompletionPollDisposition::COMPLETE);
+        static_cast<void>(joinedGui->Targets().Poll());
+        ASSERT_EQ(completions.RemoveTerminal(reservation.reservation),
+                  RendererCompletionProviderStatus::SUCCESS);
         ASSERT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
         if (rendered)
           ++directWrites;
@@ -692,7 +839,23 @@ TEST(VulkanLibplaceboCompositionHost,
       EXPECT_FALSE(pool.HasFreeTarget());
       ++retiredOutputWrappers;
     }
-    pl_renderer_destroy(&directRenderer);
+    joinedCore.Shutdown();
+    EXPECT_FALSE(joinedGui->Targets().HasOutstandingOwnership());
+    ASSERT_EQ(foundation->Retirement().PendingCount(), 0U);
+    const auto beforeFreeRetirementMarker = foundation->Completion().LastAllocatedValue();
+    joinedGui.reset();
+    EXPECT_EQ(foundation->Retirement().PendingCount(), 1U);
+    const auto joinedRetirementDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (foundation->Retirement().PendingCount() != 0 &&
+           std::chrono::steady_clock::now() < joinedRetirementDeadline)
+    {
+      foundation->Retirement().Poll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(foundation->Completion().LastAllocatedValue(), beforeFreeRetirementMarker);
+    EXPECT_EQ(joinedMarkers, 4);
+    RecordProperty("g3_joined_output_markers", joinedMarkers);
+    RecordProperty("g3_joined_output_writes", directWrites);
     EXPECT_EQ(directWrites, 4);
     EXPECT_EQ(retiredOutputWrappers, 2);
     RecordProperty("g3_output_pool_direct_writes", directWrites);
@@ -707,8 +870,17 @@ TEST(VulkanLibplaceboCompositionHost,
         << "All wrappers must be returned before backend replacement teardown";
     {
       std::lock_guard registryLock(wrappedGuiTextures.mutex);
-      EXPECT_FALSE(wrappedGuiTextures.handles.empty());
+      EXPECT_EQ(wrappedGuiTextures.handles.size(), 1U);
+      EXPECT_EQ(wrappedGuiTextures.guiDestroyed, 2U);
+      EXPECT_EQ(wrappedGuiTextures.outputWrapped, 2U);
+      EXPECT_EQ(wrappedGuiTextures.outputReadyPolls, 2U);
+      EXPECT_EQ(wrappedGuiTextures.outputDestroyed, 2U);
+      EXPECT_TRUE(wrappedGuiTextures.liveFormats.empty());
+      RecordProperty("g3_tracked_gui_destroyed", static_cast<int>(wrappedGuiTextures.guiDestroyed));
+      RecordProperty("g3_tracked_output_destroyed", static_cast<int>(wrappedGuiTextures.outputDestroyed));
       EXPECT_GT(wrappedGuiTextures.zeroTimeoutPolls, 0U);
+      RecordProperty("g3_free_gui_wrappers_polled",
+                     static_cast<int>(wrappedGuiTextures.zeroTimeoutPollsByTexture.size()));
       EXPECT_EQ(wrappedGuiTextures.zeroTimeoutPollsByTexture.size(),
                 wrappedGuiTextures.handles.size());
       for (const auto texture : wrappedGuiTextures.handles)

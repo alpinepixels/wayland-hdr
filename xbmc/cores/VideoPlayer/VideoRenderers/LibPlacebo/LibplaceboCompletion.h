@@ -114,6 +114,10 @@ struct LibplaceboPostRenderReceipt
   // Such resources must be contained without borrowing an older marker.
   void (*containAfterIssue)(void* context, const void* acceptedProof) noexcept{};
 
+  // Optional backend-specific exact ownership-return waits. The provider supplies
+  // its own native wait-list storage; the receipt may not issue a second marker.
+  bool (*nativeCompletionWaits)(void* context, void* nativeWaits) noexcept{};
+
   [[nodiscard]] bool IsValid() const noexcept { return context != nullptr && validate != nullptr; }
 };
 

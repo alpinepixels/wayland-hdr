@@ -287,12 +287,12 @@ VulkanCompletionCreateStatus VulkanCompletionAuthority::Initialize() noexcept
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
     VulkanCompletionToken& token, uint64_t* queueSubmissionSequence) noexcept
 {
-  return IssueMarkerImpl(token, queueSubmissionSequence, VK_NULL_HANDLE, 0);
+  return IssueMarkerImpl(token, queueSubmissionSequence, {});
 }
 
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerImpl(
     VulkanCompletionToken& token, uint64_t* queueSubmissionSequence,
-    VkSemaphore waitSemaphore, uint64_t waitValue) noexcept
+    const VulkanCompletionWaits& waits) noexcept
 {
   if (queueSubmissionSequence)
     *queueSubmissionSequence = 0;
@@ -316,14 +316,25 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerImpl(
   VkSubmitInfo submitInfo{};
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submitInfo.pNext = &timelineInfo;
-  const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-  if (waitSemaphore != VK_NULL_HANDLE)
+  std::array<VkSemaphore, 2> waitSemaphores{};
+  std::array<uint64_t, 2> waitValues{};
+  std::array<VkPipelineStageFlags, 2> waitStages{};
+  uint32_t waitCount = 0;
+  for (const auto& wait : waits)
   {
-    timelineInfo.waitSemaphoreValueCount = 1;
-    timelineInfo.pWaitSemaphoreValues = &waitValue;
-    submitInfo.waitSemaphoreCount = 1;
-    submitInfo.pWaitSemaphores = &waitSemaphore;
-    submitInfo.pWaitDstStageMask = &waitStage;
+    if (wait.semaphore == VK_NULL_HANDLE)
+      continue;
+    waitSemaphores[waitCount] = wait.semaphore;
+    waitValues[waitCount] = wait.value;
+    waitStages[waitCount++] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  }
+  if (waitCount != 0)
+  {
+    timelineInfo.waitSemaphoreValueCount = waitCount;
+    timelineInfo.pWaitSemaphoreValues = waitValues.data();
+    submitInfo.waitSemaphoreCount = waitCount;
+    submitInfo.pWaitSemaphores = waitSemaphores.data();
+    submitInfo.pWaitDstStageMask = waitStages.data();
   }
   submitInfo.signalSemaphoreCount = 1;
   submitInfo.pSignalSemaphores = &m_semaphore;
@@ -378,13 +389,29 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerWithDependency
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerAfterWait(
     VulkanGpuCompletionDependency& dependency, VkSemaphore semaphore, uint64_t value) noexcept
 {
+  return IssueMarkerAfterWaits(dependency, {{{semaphore, value}, {}}});
+}
+
+VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerAfterWaits(
+    VulkanGpuCompletionDependency& dependency, const VulkanCompletionWaits& waits) noexcept
+{
   dependency = {};
-  if (semaphore == VK_NULL_HANDLE || semaphore == m_semaphore || value == 0)
+  if (waits[0].semaphore == VK_NULL_HANDLE ||
+      (waits[1].semaphore != VK_NULL_HANDLE && waits[1].semaphore == waits[0].semaphore))
     return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
+  for (const auto& wait : waits)
+  {
+    if ((wait.semaphore == VK_NULL_HANDLE) != (wait.value == 0) ||
+        (wait.semaphore != VK_NULL_HANDLE && wait.semaphore == m_semaphore))
+      return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
+  }
   VulkanCompletionToken token;
-  const auto status = IssueMarkerImpl(token, nullptr, semaphore, value);
+  const auto status = IssueMarkerImpl(token, nullptr, waits);
   if (status == VulkanCompletionIssueStatus::SUCCESS)
+  {
     dependency = VulkanGpuCompletionDependency{token};
+    dependency.m_waits = waits;
+  }
   return status;
 }
 

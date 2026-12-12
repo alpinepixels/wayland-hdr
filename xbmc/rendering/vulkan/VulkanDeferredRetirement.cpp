@@ -60,6 +60,19 @@ bool VulkanDeferredRetirement::RetainWithoutCompletion(
   return false;
 }
 
+bool VulkanDeferredRetirement::RetireAlreadyCompleted(
+    std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept
+{
+  if (TryAdmit(std::nullopt, item))
+  {
+    m_items.back().alreadyCompleted = true;
+    return true;
+  }
+  if (item)
+    item->AbandonForDeviceTeardown();
+  return false;
+}
+
 void VulkanDeferredRetirement::Poll() noexcept
 {
   if (!m_completion)
@@ -71,6 +84,14 @@ void VulkanDeferredRetirement::Poll() noexcept
   std::optional<uint64_t> observedCounter;
   for (auto it = m_items.begin(); it != m_items.end();)
   {
+    if (it->alreadyCompleted)
+    {
+      if (it->item->PrepareForDestruction())
+        it = m_items.erase(it);
+      else
+        ++it;
+      continue;
+    }
     if (!it->token || !MatchesCompletionDomain(*m_completion, *it->token))
     {
       ++it;

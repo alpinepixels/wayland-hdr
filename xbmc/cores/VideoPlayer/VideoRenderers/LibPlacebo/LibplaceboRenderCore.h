@@ -45,6 +45,8 @@ struct LibplaceboRenderExecutionApi
   // Verify the existing backend transaction owns these exact borrowed textures.
   // A composition request without this backend admission fails before rendering.
   bool (*validateComposition)(void* context, pl_tex gui, pl_tex target){};
+  bool (*validateCompositionTarget)(void* context,
+                                    const LibplaceboRenderTargetIdentity& target){};
 };
 
 /*!\brief Owns one pl_renderer against one exact borrowed backend lifetime. */

@@ -57,6 +57,11 @@ public:
   [[nodiscard]] std::size_t PendingCount() const noexcept { return m_items.size(); }
 
 private:
+  friend class VulkanGuiTargetPool;
+  // Only the GUI pool can transfer an already-completed FREE native allocation.
+  // No completion is inferred for tokenless uncertain work.
+  [[nodiscard]] bool RetireAlreadyCompleted(
+      std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept;
   friend class VulkanRuntimeFoundation;
   friend class VulkanLibplaceboBackendTestAccess;
   friend class VulkanGuiTextureResolverTestAccess;
@@ -74,6 +79,7 @@ private:
   {
     std::optional<VulkanCompletionToken> token;
     std::unique_ptr<VulkanDeferredRetirementItem> item;
+    bool alreadyCompleted{};
   };
 
   VulkanCompletionAuthority* m_completion{};

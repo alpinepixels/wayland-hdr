@@ -14,6 +14,8 @@
 namespace KODI::RENDERING::VULKAN
 {
 class VulkanGuiLibplaceboReadAccess;
+class VulkanOutputTargetLease;
+class VulkanLibplaceboBackend;
 }
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -104,5 +106,45 @@ private:
   KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess* m_guiReadAccess{};
   bool m_receiptValid{};
   bool m_compositionAdmitted{};
+};
+//! One joined render call into an existing output-pool allocation. This adapter
+//! borrows the exact GUI and output owners; neither resource is allocated here.
+//! Keep it and the two leases alive through synchronous receipt attachment.
+class CVulkanLibplaceboOutputRenderExecution final
+{
+public:
+  CVulkanLibplaceboOutputRenderExecution(
+      KODI::RENDERING::VULKAN::VulkanLibplaceboBackend& backend,
+      KODI::RENDERING::VULKAN::VulkanCompletionAuthority& completion,
+      KODI::RENDERING::VULKAN::VulkanOutputTargetLease& output,
+      KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess& gui,
+      pl_tex texture) noexcept;
+  ~CVulkanLibplaceboOutputRenderExecution();
+  CVulkanLibplaceboOutputRenderExecution(const CVulkanLibplaceboOutputRenderExecution&) = delete;
+  CVulkanLibplaceboOutputRenderExecution& operator=(const CVulkanLibplaceboOutputRenderExecution&) = delete;
+  [[nodiscard]] LibplaceboRenderExecutionApi Api() noexcept
+  {
+    return {Prepare, Finalize, this, ValidateComposition, ValidateTarget};
+  }
+private:
+  static bool ValidateComposition(void*, pl_tex, pl_tex) noexcept;
+  static bool ValidateTarget(void*, const LibplaceboRenderTargetIdentity&) noexcept;
+  static bool Prepare(void*, void**) noexcept;
+  static bool Finalize(void*, void*, bool, const LibplaceboRenderExecutionRequest&) noexcept;
+  static bool ValidateReceipt(void*, const RendererCompletionReservation&) noexcept;
+  static bool NativeWaits(void*, void*) noexcept;
+  static bool Accept(void*, const RendererCompletionReservation&, const void*) noexcept;
+  static void Contain(void*, const void*) noexcept;
+  KODI::RENDERING::VULKAN::VulkanLibplaceboBackend& m_backend;
+  KODI::RENDERING::VULKAN::VulkanCompletionAuthority& m_completion;
+  KODI::RENDERING::VULKAN::VulkanOutputTargetLease& m_output;
+  KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess& m_gui;
+  pl_tex m_texture{};
+  KODI::RENDERING::VULKAN::VulkanCompletionWaits m_waits{};
+  std::optional<RendererWorkIdentity> m_work;
+  bool m_admitted{};
+  bool m_prepared{};
+  bool m_receiptValidated{};
+  bool m_done{};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

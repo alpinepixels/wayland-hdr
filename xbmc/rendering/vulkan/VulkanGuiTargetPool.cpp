@@ -92,6 +92,16 @@ bool VulkanGuiLibplaceboReadAccess::ReturnToNative() noexcept
   return true;
 }
 
+std::optional<VulkanCompletionWait> VulkanGuiLibplaceboReadAccess::ReturnedOwnershipWait(
+    const VulkanCompletionAuthority& completion) const noexcept
+{
+  if (m_state != State::RETURNED || !IsValid() || m_pool->m_completion != &completion ||
+      m_image->m_libplaceboOwned || m_image->m_openReadAccesses != 0 || m_image->m_contained ||
+      m_image->m_ownershipSemaphore == VK_NULL_HANDLE || m_image->m_ownershipSignalValue == 0)
+    return std::nullopt;
+  return VulkanCompletionWait{m_image->m_ownershipSemaphore, m_image->m_ownershipSignalValue};
+}
+
 VulkanGuiTargetPoolStatus VulkanGuiLibplaceboReadAccess::BindAcceptedCompletion(
     const VulkanCompletionToken& token,
     const VulkanGpuCompletionDependency& dependency) noexcept
@@ -463,8 +473,23 @@ VulkanGuiTargetPool::~VulkanGuiTargetPool()
 {
   for (auto& slot : m_slots)
   {
-    if (slot.state != VulkanGuiTargetSlotState::FREE &&
-        slot.state != VulkanGuiTargetSlotState::CONTAINED)
+    if (slot.state == VulkanGuiTargetSlotState::FREE)
+    {
+      // FREE is the pool's authority that producer and consumer GPU work has
+      // retired. A wrapped allocation still needs exact host-side readiness
+      // when this pool is permanently destroyed, even with no remaining token.
+      // Keep the distinct terminal backend-drain path for retained held images.
+      if (!m_terminalDrain && m_retirement && slot.consumers.empty() && !slot.pixelProbe &&
+          slot.target && slot.target->State() == VulkanOffscreenTargetState::READY &&
+          slot.target->Image() && slot.target->Image()->IsValid() &&
+          slot.target->Image()->Layout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+          slot.target->m_guiImage && slot.target->m_guiImage->m_backend)
+      {
+        auto retirement = MakeVulkanOffscreenTargetRetirement(std::move(slot.target));
+        static_cast<void>(m_retirement->RetireAlreadyCompleted(std::move(retirement)));
+      }
+    }
+    else if (slot.state != VulkanGuiTargetSlotState::CONTAINED)
       Contain(slot);
   }
 }

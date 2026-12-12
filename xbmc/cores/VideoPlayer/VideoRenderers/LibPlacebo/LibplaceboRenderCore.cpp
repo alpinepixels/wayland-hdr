@@ -244,6 +244,8 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
         request.targetFrame->color.transfer != PL_COLOR_TRC_LINEAR ||
         !m_executionApi.prepare || !m_executionApi.finalize ||
         !m_executionApi.validateComposition ||
+        (m_executionApi.validateCompositionTarget &&
+         !m_executionApi.validateCompositionTarget(m_executionApi.context, authority.target)) ||
         !m_executionApi.validateComposition(m_executionApi.context, input->guiTexture,
                                              input->targetTexture))
     {

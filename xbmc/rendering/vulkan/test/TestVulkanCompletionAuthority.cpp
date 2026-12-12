@@ -33,6 +33,7 @@ struct FakeState
   VkSemaphore signalSemaphore{};
   VkSemaphore waitedSemaphore{};
   uint64_t signalValue{};
+  VulkanCompletionWaits submittedWaits{};
   uint64_t waitedValue{};
   uint64_t waitTimeout{};
   uint64_t counter{};
@@ -111,6 +112,10 @@ VKAPI_ATTR VkResult VKAPI_CALL FakeQueueSubmit(VkQueue queue,
   g_state->submitInfo = *info;
   g_state->timelineSubmitInfo =
       *static_cast<const VkTimelineSemaphoreSubmitInfo*>(info->pNext);
+  g_state->submittedWaits = {};
+  for (uint32_t i = 0; i < info->waitSemaphoreCount && i < g_state->submittedWaits.size(); ++i)
+    g_state->submittedWaits[i] = {info->pWaitSemaphores[i],
+                                  g_state->timelineSubmitInfo.pWaitSemaphoreValues[i]};
   g_state->signalSemaphore = info->pSignalSemaphores[0];
   g_state->signalValue = g_state->timelineSubmitInfo.pSignalSemaphoreValues[0];
   return g_state->submitResult;
@@ -490,6 +495,37 @@ TEST_F(VulkanCompletionAuthorityTest, MarkerSubmitZeroCommandBuffers)
   ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
   EXPECT_EQ(state.submitInfo.commandBufferCount, 0U);
   EXPECT_EQ(state.submitInfo.signalSemaphoreCount, 1U);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, JoinedMarkerWaitsForBothExactOwnershipReturns)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  const VulkanCompletionWaits waits{{{reinterpret_cast<VkSemaphore>(0x61), 4},
+                                      {reinterpret_cast<VkSemaphore>(0x71), 9}}};
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_EQ(completion->IssueMarkerAfterWaits(dependency, waits),
+            VulkanCompletionIssueStatus::SUCCESS);
+  EXPECT_EQ(state.submitCalls, 1);
+  EXPECT_EQ(state.submitInfo.waitSemaphoreCount, 2U);
+  EXPECT_EQ(state.timelineSubmitInfo.waitSemaphoreValueCount, 2U);
+  EXPECT_EQ(state.submittedWaits, waits);
+  EXPECT_TRUE(dependency.WaitsFor(waits[0]));
+  EXPECT_TRUE(dependency.WaitsFor(waits[1]));
+  EXPECT_FALSE(dependency.WaitsFor({waits[0].semaphore, 3}));
+  EXPECT_EQ(state.waitCalls, 0);
+  EXPECT_EQ(state.queryCalls, 1);
+
+  VulkanGpuCompletionDependency invalid;
+  EXPECT_EQ(completion->IssueMarkerAfterWaits(invalid, {{waits[0], waits[0]}}),
+            VulkanCompletionIssueStatus::INVALID_AUTHORITY);
+  EXPECT_FALSE(invalid.IsValid());
+  EXPECT_EQ(state.submitCalls, 1);
+  state.submitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(completion->IssueMarkerAfterWaits(invalid, waits),
+            VulkanCompletionIssueStatus::DEVICE_LOST);
+  EXPECT_FALSE(invalid.IsValid());
+  EXPECT_FALSE(invalid.WaitsFor(waits[0]));
 }
 
 TEST_F(VulkanCompletionAuthorityTest, TimelineValueOne)

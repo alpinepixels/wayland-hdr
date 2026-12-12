@@ -102,6 +102,31 @@ const pl_tex_t* VulkanOutputTargetLease::BeginLibplaceboWrite(
   return m_pool ? m_pool->BeginLibplaceboWrite(*this, backend) : nullptr;
 }
 
+bool VulkanOutputTargetLease::MatchesLibplaceboWrite(
+    const VulkanLibplaceboBackend& backend, const VulkanCompletionAuthority& completion,
+    const pl_tex_t* texture) const noexcept
+{
+  return m_pool && m_pool->MatchesLibplaceboWrite(*this, backend, completion, texture);
+}
+
+bool VulkanOutputTargetLease::ReturnLibplaceboWrite() noexcept
+{
+  return m_pool && m_pool->ReturnLibplaceboWrite(*this);
+}
+
+std::optional<VulkanCompletionWait> VulkanOutputTargetLease::ReturnedLibplaceboWriteWait(
+    const VulkanCompletionAuthority& completion) const noexcept
+{
+  return m_pool ? m_pool->ReturnedLibplaceboWriteWait(*this, completion) : std::nullopt;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::BindLibplaceboWriteCompletion(
+    const VulkanGpuCompletionDependency& dependency) noexcept
+{
+  return m_pool ? m_pool->BindLibplaceboWriteCompletion(*this, dependency)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetLease::FinishLibplaceboWrite() noexcept
 {
   return m_pool ? m_pool->FinishLibplaceboWrite(*this)
@@ -361,25 +386,74 @@ const pl_tex_t* VulkanOutputTargetPool::BeginLibplaceboWrite(
   return resource->m_guiImage->m_texture;
 }
 
-VulkanOutputTargetPoolStatus VulkanOutputTargetPool::FinishLibplaceboWrite(
-    VulkanOutputTargetLease& lease) noexcept
+bool VulkanOutputTargetPool::MatchesLibplaceboWrite(
+    const VulkanOutputTargetLease& lease, const VulkanLibplaceboBackend& backend,
+    const VulkanCompletionAuthority& completion, const pl_tex_t* texture) const noexcept
+{
+  const auto* target = Find(lease.m_handle);
+  if (!lease.IsValid() || lease.m_pool != this || !target || !target->libplaceboWrite ||
+      target->state != VulkanOutputTargetState::EXTERNAL_WRITE || !target->target ||
+      m_completion != &completion || !texture)
+    return false;
+  const auto& image = target->target->Resource()->m_guiImage;
+  return image && image->m_backend == &backend && image->m_texture == texture &&
+         image->m_accessActive && image->m_libplaceboOwned && !image->m_contained;
+}
+
+bool VulkanOutputTargetPool::ReturnLibplaceboWrite(const VulkanOutputTargetLease& lease) noexcept
 {
   auto* target = Find(lease.m_handle);
   if (!lease.IsValid() || lease.m_pool != this || !target || !target->libplaceboWrite ||
       target->state != VulkanOutputTargetState::EXTERNAL_WRITE || !target->target || !m_completion)
-    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+    return false;
   auto& image = target->target->Resource()->m_guiImage;
-  if (!image || !image->m_backend || !image->m_backend->HoldOutputImage(image))
+  return image && image->m_backend && image->m_backend->HoldOutputImage(image);
+}
+
+std::optional<VulkanCompletionWait> VulkanOutputTargetPool::ReturnedLibplaceboWriteWait(
+    const VulkanOutputTargetLease& lease, const VulkanCompletionAuthority& completion) const noexcept
+{
+  const auto* target = Find(lease.m_handle);
+  if (!lease.IsValid() || lease.m_pool != this || !target || !target->libplaceboWrite ||
+      target->state != VulkanOutputTargetState::EXTERNAL_WRITE || !target->target ||
+      m_completion != &completion)
+    return std::nullopt;
+  const auto& image = target->target->Resource()->m_guiImage;
+  if (!image || !image->m_backend || !image->m_accessActive || image->m_libplaceboOwned ||
+      image->m_contained || image->m_outputCompletion.IsValid() ||
+      image->m_ownershipSemaphore == VK_NULL_HANDLE || image->m_ownershipSignalValue == 0)
+    return std::nullopt;
+  return VulkanCompletionWait{image->m_ownershipSemaphore, image->m_ownershipSignalValue};
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::BindLibplaceboWriteCompletion(
+    VulkanOutputTargetLease& lease, const VulkanGpuCompletionDependency& dependency) noexcept
+{
+  const auto wait = m_completion ? ReturnedLibplaceboWriteWait(lease, *m_completion)
+                                 : std::nullopt;
+  if (!wait || !dependency.WaitsFor(*wait) ||
+      !ValidToken(dependency.Token(), *m_completion, m_executionContext))
     return ContainAfterIssue(lease);
-  VulkanGpuCompletionDependency dependency;
-  // The same semantic marker used by this pool now explicitly waits for the
-  // returned image's hold signal. A mere later graphics-queue marker is not proof.
-  if (m_completion->IssueMarkerAfterWait(dependency, image->m_ownershipSemaphore,
-                                          image->m_ownershipSignalValue) !=
-      VulkanCompletionIssueStatus::SUCCESS)
-    return ContainAfterIssue(lease);
-  image->m_outputCompletion = dependency.Token();
+  auto* target = Find(lease.m_handle);
+  target->target->Resource()->m_guiImage->m_outputCompletion = dependency.Token();
   return MarkExternalWriteSubmitted(lease, dependency);
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::FinishLibplaceboWrite(
+    VulkanOutputTargetLease& lease) noexcept
+{
+  const auto* target = Find(lease.m_handle);
+  if (!lease.IsValid() || lease.m_pool != this || !target || !target->libplaceboWrite ||
+      target->state != VulkanOutputTargetState::EXTERNAL_WRITE || !target->target || !m_completion)
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  if (!ReturnLibplaceboWrite(lease))
+    return ContainAfterIssue(lease);
+  const auto wait = ReturnedLibplaceboWriteWait(lease, *m_completion);
+  VulkanGpuCompletionDependency dependency;
+  if (!wait || m_completion->IssueMarkerAfterWait(dependency, wait->semaphore, wait->value) !=
+                   VulkanCompletionIssueStatus::SUCCESS)
+    return ContainAfterIssue(lease);
+  return BindLibplaceboWriteCompletion(lease, dependency);
 }
 
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkExternalWriteSubmitted(

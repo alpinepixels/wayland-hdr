@@ -161,7 +161,13 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfter
   // been submitted on the serialized queue. This is the sole semantic marker.
   record->receipt = receipt;
   KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency dependency;
-  const auto issue = m_authority->IssueMarkerWithDependency(dependency);
+  using namespace KODI::RENDERING::VULKAN;
+  VulkanCompletionWaits waits{};
+  const auto issue = receipt.nativeCompletionWaits
+      ? (receipt.nativeCompletionWaits(receipt.context, &waits)
+             ? m_authority->IssueMarkerAfterWaits(dependency, waits)
+             : VulkanCompletionIssueStatus::INVALID_AUTHORITY)
+      : m_authority->IssueMarkerWithDependency(dependency);
   if (issue != KODI::RENDERING::VULKAN::VulkanCompletionIssueStatus::SUCCESS)
   {
     record->state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;

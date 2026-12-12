@@ -3,6 +3,7 @@
 #include "rendering/GraphicsExecutionContext.h"
 #include "rendering/vulkan/VulkanQueueAuthority.h"
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -95,6 +96,14 @@ struct VulkanCompletionProgressObservation
   bool waitIssued{};
 };
 
+struct VulkanCompletionWait
+{
+  VkSemaphore semaphore{};
+  uint64_t value{};
+  bool operator==(const VulkanCompletionWait&) const = default;
+};
+using VulkanCompletionWaits = std::array<VulkanCompletionWait, 2>;
+
 //! Immutable proof that a completion token was minted for an accepted submission.
 //! Only the completion authority and the exact producer-owner pool can create one.
 class VulkanGpuCompletionDependency final
@@ -103,6 +112,11 @@ public:
   VulkanGpuCompletionDependency() = default;
   [[nodiscard]] bool IsValid() const noexcept { return m_token.IsValid(); }
   [[nodiscard]] const VulkanCompletionToken& Token() const noexcept { return m_token; }
+  [[nodiscard]] bool WaitsFor(VulkanCompletionWait wait) const noexcept
+  {
+    return IsValid() && wait.semaphore != VK_NULL_HANDLE && wait.value != 0 &&
+           (m_waits[0] == wait || m_waits[1] == wait);
+  }
   bool operator==(const VulkanGpuCompletionDependency&) const = default;
 
 private:
@@ -112,6 +126,7 @@ private:
   {
   }
   VulkanCompletionToken m_token;
+  VulkanCompletionWaits m_waits{};
 };
 
 struct VulkanCompletionApi
@@ -192,6 +207,9 @@ public:
       VulkanCompletionToken& token, uint64_t* queueSubmissionSequence = nullptr) noexcept;
   //! Issue a marker and mint its immutable accepted-submission dependency only on success.
   //! The dependency is not evidence that the marker has completed.
+  //! Single accepted marker with up to two exact interop ownership-return waits.
+  [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerAfterWaits(
+      VulkanGpuCompletionDependency& dependency, const VulkanCompletionWaits& waits) noexcept;
   [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerWithDependency(
       VulkanGpuCompletionDependency& dependency) noexcept;
   // Reserves a monotonic value for inclusion in a caller-owned VkSubmitInfo.
@@ -245,7 +263,7 @@ private:
       VulkanGpuCompletionDependency& dependency, VkSemaphore semaphore, uint64_t value) noexcept;
   [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerImpl(
       VulkanCompletionToken& token, uint64_t* queueSubmissionSequence,
-      VkSemaphore waitSemaphore, uint64_t waitValue) noexcept;
+      const VulkanCompletionWaits& waits) noexcept;
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> AcceptedSubmissionDependency(
       const VulkanCompletionToken& token) const noexcept;
   [[nodiscard]] bool ValidateToken(const VulkanCompletionToken& token,

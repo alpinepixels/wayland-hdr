@@ -120,6 +120,8 @@ void VulkanRuntimeGuiGraph::PrepareForTerminalTeardown(
   m_frame.PrepareForTerminalTeardown();
   // These destructors can enqueue exact target/upload retirements. Keep the descriptor and sampler
   // owners alive until Foundation has resolved that deferred list under terminal authority.
+  if (m_targets)
+    m_targets->PreserveFreeWrappersForTerminalDrain();
   m_targets.reset();
   m_consumer.reset();
   m_resolver.reset();

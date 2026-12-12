@@ -169,6 +169,14 @@ public:
   //! Return ownership and issue the existing pool completion marker with a GPU wait on
   //! the exact hold signal. Caller must have successfully issued the intended render.
   [[nodiscard]] VulkanOutputTargetPoolStatus FinishLibplaceboWrite() noexcept;
+  [[nodiscard]] bool MatchesLibplaceboWrite(const VulkanLibplaceboBackend& backend,
+                                            const VulkanCompletionAuthority& completion,
+                                            const pl_tex_t* texture) const noexcept;
+  [[nodiscard]] bool ReturnLibplaceboWrite() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletionWait> ReturnedLibplaceboWriteWait(
+      const VulkanCompletionAuthority& completion) const noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus BindLibplaceboWriteCompletion(
+      const VulkanGpuCompletionDependency& dependency) noexcept;
   //! Caller must supply the existing render execution's exact accepted marker covering the
   //! external ownership return, in shader-read layout. A newer unrelated marker is not proof.
   //! Layout becomes authoritative only when this marker is observed by the pool.
@@ -303,6 +311,15 @@ private:
   [[nodiscard]] bool BeginExternalWrite(const VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] const pl_tex_t* BeginLibplaceboWrite(
       const VulkanOutputTargetLease& lease, VulkanLibplaceboBackend& backend) noexcept;
+  [[nodiscard]] bool MatchesLibplaceboWrite(const VulkanOutputTargetLease& lease,
+                                            const VulkanLibplaceboBackend& backend,
+                                            const VulkanCompletionAuthority& completion,
+                                            const pl_tex_t* texture) const noexcept;
+  [[nodiscard]] bool ReturnLibplaceboWrite(const VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] std::optional<VulkanCompletionWait> ReturnedLibplaceboWriteWait(
+      const VulkanOutputTargetLease& lease, const VulkanCompletionAuthority& completion) const noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus BindLibplaceboWriteCompletion(
+      VulkanOutputTargetLease& lease, const VulkanGpuCompletionDependency& dependency) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus FinishLibplaceboWrite(
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkExternalWriteSubmitted(

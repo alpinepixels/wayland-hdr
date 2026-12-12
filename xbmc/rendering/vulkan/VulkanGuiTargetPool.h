@@ -1,5 +1,6 @@
 #pragma once
 
+#include "VulkanCompletionAuthority.h"
 #include "VulkanGuiFrameExecutor.h"
 #include "VulkanGuiPixelProbe.h"
 #include "VulkanGuiResourceRetirement.h"
@@ -201,6 +202,8 @@ public:
   [[nodiscard]] bool MatchesExecution(const ::pl_gpu_t* gpu,
                                       const VulkanCompletionAuthority& completion) const noexcept;
   [[nodiscard]] bool ReturnToNative() noexcept;
+  [[nodiscard]] std::optional<VulkanCompletionWait> ReturnedOwnershipWait(
+      const VulkanCompletionAuthority& completion) const noexcept;
   //! Transfers this exact read to the accepted transaction completion. A
   //! failure after hold contains the slot using only the supplied exact proof.
   [[nodiscard]] VulkanGuiTargetPoolStatus BindAcceptedCompletion(
@@ -382,6 +385,9 @@ public:
   }
 
 private:
+  friend class VulkanRuntimeGuiGraph;
+  // Terminal teardown already has a separate held-wrapper backend drain.
+  void PreserveFreeWrappersForTerminalDrain() noexcept { m_terminalDrain = true; }
   struct ConsumerUse
   {
     uint64_t identity{};
@@ -459,5 +465,6 @@ private:
   std::optional<std::size_t> m_currentContentSlot;
   bool m_fullReconstructionRequest{};
   bool m_pixelProbeAttempted{};
+  bool m_terminalDrain{};
 };
 } // namespace KODI::RENDERING::VULKAN
