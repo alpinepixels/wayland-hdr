@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanDevice.h"
+#include "VulkanOwnedImage.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/ExternalImageDeviceDomain.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboBackend.h"
 
@@ -8,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include <libplacebo/vulkan.h>
 #if PL_API_VER >= 351
@@ -88,12 +90,38 @@ struct VulkanLibplaceboBackendResult
   }
 };
 
+//! Stable native allocation pin for the dormant GUI interop route. The existing
+//! native image owner is transferred, never copied. No texture access is exposed
+//! until the GUI lease and submission authority are integrated. All operations
+//! are owner-serialized; the caller must have retired prior native uses.
+class VulkanLibplaceboGuiImage final
+{
+public:
+  [[nodiscard]] static std::shared_ptr<VulkanLibplaceboGuiImage> Create(
+      std::unique_ptr<VulkanOwnedImage>& image) noexcept;
+  VulkanLibplaceboGuiImage(const VulkanLibplaceboGuiImage&) = delete;
+  VulkanLibplaceboGuiImage& operator=(const VulkanLibplaceboGuiImage&) = delete;
+  [[nodiscard]] const VulkanOwnedImage* Image() const noexcept { return m_image.get(); }
+  //! Only the native owner may take back the allocation, after all its own uses
+  //! are retired. A live wrapper association prevents transfer.
+  [[nodiscard]] static std::unique_ptr<VulkanOwnedImage> TakeNativeImage(
+      std::shared_ptr<VulkanLibplaceboGuiImage>& owner) noexcept;
+
+private:
+  friend class VulkanLibplaceboBackend;
+  VulkanLibplaceboGuiImage() = default;
+  std::unique_ptr<VulkanOwnedImage> m_image;
+  pl_tex m_texture{};
+};
+
 struct VulkanLibplaceboApi
 {
   pl_log (*createLog)(int apiVersion, const pl_log_params* params){pl_log_create};
   void (*destroyLog)(pl_log* log){pl_log_destroy};
   pl_vulkan (*importVulkan)(pl_log log, const pl_vulkan_import_params* params){pl_vulkan_import};
   void (*destroyVulkan)(pl_vulkan* vulkan){pl_vulkan_destroy};
+  pl_tex (*wrapGuiImage)(pl_gpu, const pl_vulkan_wrap_params*){pl_vulkan_wrap};
+  void (*destroyGuiTexture)(pl_gpu, pl_tex*){pl_tex_destroy};
 };
 
 class VulkanLibplaceboBackend final
@@ -112,6 +140,11 @@ public:
   [[nodiscard]] bool Initialize();
   void Shutdown() noexcept;
   [[nodiscard]] pl_gpu Gpu() const noexcept { return m_gpu; }
+  //! Owner-serialized, dormant registration of a native-held image. This grants
+  //! no GPU access or GUI-content lease. The backend pins the native allocation
+  //! until wrapper destruction and backend drain have both completed.
+  [[nodiscard]] bool RegisterGuiImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept;
   [[nodiscard]] bool UsesNativeLibplaceboVulkanApi() const noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot Snapshot() const override;
   [[nodiscard]] bool BindExecutionDomain(
@@ -137,6 +170,7 @@ private:
   pl_log m_log{};
   pl_vulkan m_vulkan{};
   pl_gpu m_gpu{};
+  std::vector<std::shared_ptr<VulkanLibplaceboGuiImage>> m_guiImages;
 #if PL_API_VER >= 351
   std::shared_ptr<VulkanLibplaceboCompiledCache> m_compiledCache;
 #endif

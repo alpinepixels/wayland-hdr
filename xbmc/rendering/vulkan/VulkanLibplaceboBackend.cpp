@@ -1,5 +1,6 @@
 #include "VulkanLibplaceboBackend.h"
 
+#include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanLibplaceboSubmitTrace.h"
 #include "utils/FlightRecorder.h"
 #if defined(KODI_VULKAN_HOST_QUALIFICATION)
@@ -12,6 +13,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <utility>
 #include <vector>
@@ -94,6 +96,36 @@ std::shared_ptr<VulkanLibplaceboCompiledCache> VulkanLibplaceboCompiledCacheStor
 }
 #endif
 
+std::shared_ptr<VulkanLibplaceboGuiImage> VulkanLibplaceboGuiImage::Create(
+    std::unique_ptr<VulkanOwnedImage>& image) noexcept
+{
+  constexpr auto required = VulkanGuiWorkingTargetContract::USAGE;
+  if (!image || !image->IsValid() || image->Format() != VulkanGuiWorkingTargetContract::FORMAT ||
+      (image->Usage() & required) != required)
+    return {};
+  try
+  {
+    // Allocate both the owner and its control block before consuming the image.
+    auto owner = std::shared_ptr<VulkanLibplaceboGuiImage>(new VulkanLibplaceboGuiImage);
+    owner->m_image = std::move(image);
+    return owner;
+  }
+  catch (...)
+  {
+    return {};
+  }
+}
+
+std::unique_ptr<VulkanOwnedImage> VulkanLibplaceboGuiImage::TakeNativeImage(
+    std::shared_ptr<VulkanLibplaceboGuiImage>& owner) noexcept
+{
+  if (!owner || owner.use_count() != 1 || owner->m_texture)
+    return {};
+  auto image = std::move(owner->m_image);
+  owner.reset();
+  return image;
+}
+
 VulkanLibplaceboBackend::VulkanLibplaceboBackend(const VulkanDevice& device,
                                                  VulkanLibplaceboApi api)
   : m_device(&device),
@@ -114,6 +146,7 @@ VulkanLibplaceboBackend::VulkanLibplaceboBackend(VulkanLibplaceboBackend&& other
     m_log(std::exchange(other.m_log, nullptr)),
     m_vulkan(std::exchange(other.m_vulkan, nullptr)),
     m_gpu(std::exchange(other.m_gpu, nullptr)),
+    m_guiImages(std::exchange(other.m_guiImages, {})),
 #if PL_API_VER >= 351
     m_compiledCache(std::move(other.m_compiledCache)),
 #endif
@@ -137,6 +170,7 @@ VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(
     m_log = std::exchange(other.m_log, nullptr);
     m_vulkan = std::exchange(other.m_vulkan, nullptr);
     m_gpu = std::exchange(other.m_gpu, nullptr);
+    m_guiImages = std::exchange(other.m_guiImages, {});
 #if PL_API_VER >= 351
     m_compiledCache = std::move(other.m_compiledCache);
 #endif
@@ -335,13 +369,77 @@ bool VulkanLibplaceboBackend::Initialize()
   return true;
 }
 
+bool VulkanLibplaceboBackend::RegisterGuiImage(
+    const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept
+{
+  if (!image || !image->m_image || !image->m_image->IsValid() || !m_gpu || !m_vulkan ||
+      !m_executionDomain.IsValid() || !m_api.wrapGuiImage || !m_api.destroyGuiTexture ||
+      (!UsesNativeLibplaceboVulkanApi() &&
+       (m_api.wrapGuiImage == pl_vulkan_wrap || m_api.destroyGuiTexture == pl_tex_destroy)))
+    return false;
+  const auto& native = *image->m_image;
+  if (native.ExecutionContext() != m_identity || native.Device() != m_vulkan->device ||
+      native.PhysicalDevice() != m_vulkan->phys_device)
+    return false;
+  for (const auto& registered : m_guiImages)
+  {
+    if (registered == image)
+      return image->m_texture != nullptr;
+    // Never wrap the same physical handle twice, even with a different owner.
+    if (registered->m_image->Image() == native.Image())
+      return false;
+  }
+  // An association in another backend remains exclusive until that backend has
+  // destroyed its wrapper and drained its internal references.
+  if (image->m_texture)
+    return false;
+  const auto extent = native.Extent();
+  if (extent.width == 0 || extent.height == 0 ||
+      extent.width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      extent.height > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    return false;
+  try
+  {
+    m_guiImages.push_back(image);
+  }
+  catch (...)
+  {
+    return false;
+  }
+  pl_vulkan_wrap_params params{};
+  params.image = native.Image();
+  params.width = static_cast<int>(extent.width);
+  params.height = static_cast<int>(extent.height);
+  params.format = native.Format();
+  params.usage = native.Usage();
+  image->m_texture = m_api.wrapGuiImage(m_gpu, &params);
+  if (!image->m_texture)
+  {
+    m_guiImages.pop_back();
+    return false;
+  }
+  return true;
+}
+
 void VulkanLibplaceboBackend::Shutdown() noexcept
 {
+  // Keep the exact native allocations pinned through destruction of the
+  // imported backend. Dropping pl_tex alone does not establish host readiness.
+  // The dormant route never releases these textures for libplacebo sampling.
+  for (const auto& image : m_guiImages)
+  {
+    pl_tex texture = image->m_texture;
+    if (texture)
+      m_api.destroyGuiTexture(m_gpu, &texture);
+  }
   m_gpu = nullptr;
   pl_vulkan vulkan = std::exchange(m_vulkan, nullptr);
   pl_log log = std::exchange(m_log, nullptr);
   if (vulkan != nullptr)
     m_api.destroyVulkan(&vulkan);
+  for (const auto& image : m_guiImages)
+    image->m_texture = nullptr;
+  m_guiImages.clear();
 #if PL_API_VER >= 351
   // All GPU objects using the cache are destroyed before releasing this lease.
   m_compiledCache.reset();

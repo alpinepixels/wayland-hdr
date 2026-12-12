@@ -1,5 +1,7 @@
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
 
+#include "VulkanTestFixtureHelpers.h"
+
 #include <cstring>
 #include <memory>
 #include <string>
@@ -40,6 +42,14 @@ struct FakeState
   int logDestroyCalls{};
   bool importSucceeds{true};
   bool gpuPresent{true};
+  bool wrapSucceeds{true};
+  int guiWrapCalls{};
+  int guiDropCalls{};
+  int nativeDestroyAtBackendDrain{-1};
+  int wrapperDropsAtBackendDrain{};
+  pl_vulkan_wrap_params guiWrap{};
+  std::weak_ptr<VulkanLibplaceboGuiImage> watchedGuiImage;
+  bool nativePinAtBackendDrain{};
 };
 
 FakeState* g_state{};
@@ -78,19 +88,39 @@ pl_vulkan FakeImport(pl_log, const pl_vulkan_import_params* params)
     return nullptr;
   g_state->vulkan = {};
   g_state->vulkan.gpu = g_state->gpuPresent ? &g_state->gpu : nullptr;
+  g_state->vulkan.device = params->device;
+  g_state->vulkan.phys_device = params->phys_device;
   return &g_state->vulkan;
 }
 
 void FakeDestroyVulkan(pl_vulkan* vulkan)
 {
   ++g_state->destroyCalls;
+  g_state->wrapperDropsAtBackendDrain = g_state->guiDropCalls;
+  if (TEST::g_state)
+    g_state->nativeDestroyAtBackendDrain = TEST::g_state->imageDestroy;
+  if (auto watched = g_state->watchedGuiImage.lock())
+    g_state->nativePinAtBackendDrain = watched->Image() != nullptr;
   if (vulkan)
     *vulkan = nullptr;
 }
 
+pl_tex FakeWrapGui(pl_gpu, const pl_vulkan_wrap_params* params)
+{
+  ++g_state->guiWrapCalls;
+  g_state->guiWrap = *params;
+  return g_state->wrapSucceeds ? reinterpret_cast<pl_tex>(0x1234) : nullptr;
+}
+
+void FakeDropGui(pl_gpu, pl_tex* texture)
+{
+  ++g_state->guiDropCalls;
+  *texture = nullptr;
+}
+
 VulkanLibplaceboApi Api()
 {
-  return {FakeCreateLog, FakeDestroyLog, FakeImport, FakeDestroyVulkan};
+  return {FakeCreateLog, FakeDestroyLog, FakeImport, FakeDestroyVulkan, FakeWrapGui, FakeDropGui};
 }
 
 GraphicsExecutionContextIdentity Identity(uint64_t generation = 17)
@@ -392,3 +422,182 @@ TEST(VulkanLibplaceboCompiledCacheTest, IncompatibleCacheDoesNotRevokeLiveLease)
   EXPECT_TRUE(witness.expired());
 }
 #endif
+
+
+namespace
+{
+class VulkanLibplaceboGuiImageTest : public Fixture
+{
+protected:
+  TEST::DrawFixtureState imageState;
+  void SetUp() override
+  {
+    Fixture::SetUp();
+    TEST::g_state = &imageState;
+  }
+  void TearDown() override
+  {
+    TEST::g_state = nullptr;
+    Fixture::TearDown();
+  }
+
+  std::unique_ptr<VulkanOwnedImage> MakeImage(
+      GraphicsExecutionContextIdentity identity = Identity(),
+      VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT,
+      VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      VkDevice device = DeviceHandle)
+  {
+    auto result = CreateVulkanOwnedImage(TEST::ImageApi(), PhysicalDevice, device,
+                                        {identity, format, {64, 48}, usage});
+    return std::move(result.image);
+  }
+
+  bool Bind(VulkanLibplaceboBackend& backend)
+  {
+    return backend.BindExecutionDomain(
+        {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+         Identity().contextGeneration});
+  }
+};
+} // namespace
+
+TEST_F(VulkanLibplaceboGuiImageTest, RegistersExactNativeAllocationOnce)
+{
+  auto device = MakeDevice();
+  auto backend = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(backend.Succeeded());
+  ASSERT_TRUE(Bind(*backend.backend));
+  auto native = MakeImage();
+  ASSERT_TRUE(native);
+  const auto generation = native->Generation();
+  const auto handle = native->Image();
+  auto owner = VulkanLibplaceboGuiImage::Create(native);
+  ASSERT_TRUE(owner);
+  EXPECT_FALSE(native);
+  ASSERT_TRUE(backend.backend->RegisterGuiImage(owner));
+  EXPECT_TRUE(backend.backend->RegisterGuiImage(owner));
+  EXPECT_EQ(state.guiWrapCalls, 1);
+  EXPECT_EQ(state.guiWrap.image, handle);
+  EXPECT_EQ(state.guiWrap.format, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(state.guiWrap.width, 64);
+  EXPECT_EQ(state.guiWrap.height, 48);
+  EXPECT_EQ(state.guiWrap.usage, owner->Image()->Usage());
+  EXPECT_FALSE(VulkanLibplaceboGuiImage::TakeNativeImage(owner));
+  // Exercise a backend object move, not merely a unique_ptr move.
+  VulkanLibplaceboBackend moved(std::move(*backend.backend));
+  EXPECT_TRUE(moved.RegisterGuiImage(owner));
+  EXPECT_EQ(state.guiWrapCalls, 1);
+  backend.backend->Shutdown();
+  EXPECT_EQ(state.guiDropCalls, 0);
+  moved.Shutdown();
+  EXPECT_EQ(state.guiDropCalls, 1);
+  auto returned = VulkanLibplaceboGuiImage::TakeNativeImage(owner);
+  ASSERT_TRUE(returned);
+  EXPECT_FALSE(owner);
+  EXPECT_EQ(returned->Generation(), generation);
+  EXPECT_EQ(returned->Image(), handle);
+}
+
+TEST_F(VulkanLibplaceboGuiImageTest, BackendPinSurvivesThroughDrain)
+{
+  auto device = MakeDevice();
+  auto backend = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(backend.Succeeded());
+  ASSERT_TRUE(Bind(*backend.backend));
+  auto native = MakeImage();
+  ASSERT_TRUE(native);
+  auto owner = VulkanLibplaceboGuiImage::Create(native);
+  ASSERT_TRUE(owner);
+  ASSERT_TRUE(backend.backend->RegisterGuiImage(owner));
+  state.watchedGuiImage = owner;
+  owner.reset();
+  EXPECT_FALSE(state.watchedGuiImage.expired());
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  backend.backend->Shutdown();
+  EXPECT_EQ(state.wrapperDropsAtBackendDrain, 1);
+  EXPECT_TRUE(state.nativePinAtBackendDrain);
+  EXPECT_EQ(state.nativeDestroyAtBackendDrain, 0);
+  EXPECT_TRUE(state.watchedGuiImage.expired());
+  EXPECT_EQ(imageState.imageDestroy, 1);
+  EXPECT_EQ(imageState.viewDestroy, 1);
+  EXPECT_EQ(imageState.memoryFree, 1);
+}
+
+TEST_F(VulkanLibplaceboGuiImageTest, RefusesConcurrentBackendAssociationAndRetainsImage)
+{
+  auto device = MakeDevice();
+  auto first = CreateVulkanLibplaceboBackend(*device, Api());
+  auto second = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(first.Succeeded());
+  ASSERT_TRUE(second.Succeeded());
+  ASSERT_TRUE(Bind(*first.backend));
+  ASSERT_TRUE(Bind(*second.backend));
+  auto native = MakeImage();
+  ASSERT_TRUE(native);
+  auto owner = VulkanLibplaceboGuiImage::Create(native);
+  ASSERT_TRUE(owner);
+  const auto generation = owner->Image()->Generation();
+  ASSERT_TRUE(first.backend->RegisterGuiImage(owner));
+  EXPECT_FALSE(second.backend->RegisterGuiImage(owner));
+  EXPECT_EQ(state.guiWrapCalls, 1);
+  first.backend->Shutdown();
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  ASSERT_TRUE(second.backend->RegisterGuiImage(owner));
+  EXPECT_EQ(state.guiWrapCalls, 2);
+  second.backend->Shutdown();
+  EXPECT_EQ(state.guiDropCalls, 2);
+  auto returned = VulkanLibplaceboGuiImage::TakeNativeImage(owner);
+  ASSERT_TRUE(returned);
+  EXPECT_EQ(returned->Generation(), generation);
+}
+
+TEST_F(VulkanLibplaceboGuiImageTest, InvalidAndFailedAdmissionPreserveOwner)
+{
+  auto device = MakeDevice();
+  auto backend = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(backend.Succeeded());
+  ASSERT_TRUE(Bind(*backend.backend));
+  auto wrongFormat = MakeImage(Identity(), VK_FORMAT_R8G8B8A8_UNORM);
+  ASSERT_TRUE(wrongFormat);
+  EXPECT_FALSE(VulkanLibplaceboGuiImage::Create(wrongFormat));
+  EXPECT_TRUE(wrongFormat);
+  auto wrongUsage = MakeImage(Identity(), VK_FORMAT_R16G16B16A16_SFLOAT,
+                              VK_IMAGE_USAGE_SAMPLED_BIT);
+  ASSERT_TRUE(wrongUsage);
+  EXPECT_FALSE(VulkanLibplaceboGuiImage::Create(wrongUsage));
+  EXPECT_TRUE(wrongUsage);
+  auto wrongContext = MakeImage(Identity(18));
+  ASSERT_TRUE(wrongContext);
+  auto foreign = VulkanLibplaceboGuiImage::Create(wrongContext);
+  ASSERT_TRUE(foreign);
+  EXPECT_FALSE(backend.backend->RegisterGuiImage(foreign));
+  auto wrongDevice = MakeImage(Identity(), VK_FORMAT_R16G16B16A16_SFLOAT,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                               reinterpret_cast<VkDevice>(0x4321));
+  ASSERT_TRUE(wrongDevice);
+  auto foreignDevice = VulkanLibplaceboGuiImage::Create(wrongDevice);
+  ASSERT_TRUE(foreignDevice);
+  EXPECT_FALSE(backend.backend->RegisterGuiImage(foreignDevice));
+  EXPECT_EQ(state.guiWrapCalls, 0);
+  auto native = MakeImage();
+  ASSERT_TRUE(native);
+  auto owner = VulkanLibplaceboGuiImage::Create(native);
+  ASSERT_TRUE(owner);
+  state.wrapSucceeds = false;
+  EXPECT_FALSE(backend.backend->RegisterGuiImage(owner));
+  EXPECT_TRUE(owner->Image());
+  EXPECT_EQ(state.guiWrapCalls, 1);
+  state.wrapSucceeds = true;
+  EXPECT_TRUE(backend.backend->RegisterGuiImage(owner));
+  EXPECT_EQ(state.guiWrapCalls, 2);
+  // The fake image API reuses a VkImage handle, even for another allocation
+  // generation. Reject that ambiguity rather than wrapping the handle twice.
+  auto aliasNative = MakeImage();
+  ASSERT_TRUE(aliasNative);
+  auto alias = VulkanLibplaceboGuiImage::Create(aliasNative);
+  ASSERT_TRUE(alias);
+  EXPECT_FALSE(backend.backend->RegisterGuiImage(alias));
+  EXPECT_EQ(state.guiWrapCalls, 2);
+  backend.backend->Shutdown();
+  EXPECT_EQ(state.guiDropCalls, 1);
+}
