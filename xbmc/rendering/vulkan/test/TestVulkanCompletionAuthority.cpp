@@ -239,6 +239,87 @@ TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementRequiresHostReadinessAft
   EXPECT_EQ(state.submitCalls, 2);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementRejectedAdmissionPreservesOwner)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  auto foreign = token;
+  foreign.executionContext = Identity(20);
+  bool ready = true;
+  int attempts{}, destroyed{}, abandoned{};
+  VulkanDeferredRetirement retirement(*completion);
+  std::unique_ptr<VulkanDeferredRetirementItem> item =
+      std::make_unique<HostRetirementProbe>(ready, attempts, destroyed, abandoned);
+  const auto* original = item.get();
+  EXPECT_FALSE(retirement.TryAdmit(VulkanCompletionToken{}, item));
+  EXPECT_FALSE(retirement.TryAdmit(foreign, item));
+  EXPECT_EQ(item.get(), original);
+  EXPECT_EQ(retirement.PendingCount(), 0U);
+  EXPECT_EQ(attempts, 0);
+  EXPECT_EQ(destroyed, 0);
+  EXPECT_EQ(abandoned, 0);
+
+  // Explicit containment is not a successful admission of the foreign marker.
+  ASSERT_TRUE(retirement.TryAdmit(std::nullopt, item));
+  EXPECT_FALSE(item);
+  state.counter = token.timelineValue;
+  state.queryCalls = 0;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 0);
+  EXPECT_EQ(attempts, 0);
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  retirement.AbandonForDeviceTeardown();
+  EXPECT_EQ(abandoned, 1);
+  EXPECT_EQ(destroyed, 1);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementAdmittedOwnerMovesExactlyOnce)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  int destroyed{}, abandoned{};
+  VulkanDeferredRetirement retirement(*completion);
+  std::unique_ptr<VulkanDeferredRetirementItem> item =
+      std::make_unique<RetirementProbe>(destroyed, abandoned);
+  ASSERT_TRUE(retirement.TryAdmit(token, item));
+  EXPECT_FALSE(item);
+  EXPECT_FALSE(retirement.TryAdmit(token, item));
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  retirement.Poll();
+  EXPECT_EQ(destroyed, 0);
+  state.counter = token.timelineValue;
+  retirement.Poll();
+  EXPECT_EQ(retirement.PendingCount(), 0U);
+  EXPECT_EQ(destroyed, 1);
+  EXPECT_EQ(abandoned, 0);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementConsumingRejectionDisarmsOwner)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  auto foreign = token;
+  foreign.executionContext = Identity(20);
+  bool ready = true;
+  int attempts{}, destroyed{}, abandoned{};
+  VulkanDeferredRetirement retirement(*completion);
+  EXPECT_FALSE(retirement.Retire(foreign, std::make_unique<HostRetirementProbe>(
+                                             ready, attempts, destroyed, abandoned)));
+  EXPECT_FALSE(retirement.Retire(VulkanCompletionToken{},
+                                 std::make_unique<HostRetirementProbe>(
+                                     ready, attempts, destroyed, abandoned)));
+  EXPECT_EQ(attempts, 0);
+  EXPECT_EQ(abandoned, 2);
+  EXPECT_EQ(destroyed, 2);
+  EXPECT_EQ(retirement.PendingCount(), 0U);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementSharesOneTimelineObservation)
 {
   auto completion = Make();

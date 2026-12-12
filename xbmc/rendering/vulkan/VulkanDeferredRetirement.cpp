@@ -17,43 +17,47 @@ VulkanDeferredRetirement::~VulkanDeferredRetirement()
   AbandonForDeviceTeardown();
 }
 
+bool VulkanDeferredRetirement::TryAdmit(
+    std::optional<VulkanCompletionToken> token,
+    std::unique_ptr<VulkanDeferredRetirementItem>& item) noexcept
+{
+  if (!item || (token && (!m_completion || !MatchesCompletionDomain(*m_completion, *token))))
+    return false;
+
+  // Grow the queue before moving the caller's resource. Allocation failure
+  // must leave the exact host owner intact, not trigger a native destructor.
+  try
+  {
+    m_items.emplace_back();
+  }
+  catch (...)
+  {
+    return false;
+  }
+  m_items.back().token = token;
+  m_items.back().item = std::move(item);
+  return true;
+}
+
 bool VulkanDeferredRetirement::Retire(
     const VulkanCompletionToken& token,
     std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept
 {
-  if (!m_completion || !MatchesCompletionDomain(*m_completion, token) || !item)
-    return false;
-  Entry entry{token, std::move(item)};
-  try
-  {
-    m_items.push_back(std::move(entry));
-  }
-  catch (...)
-  {
-    if (entry.item)
-      entry.item->AbandonForDeviceTeardown();
-    return false;
-  }
-  return true;
+  if (TryAdmit(token, item))
+    return true;
+  if (item)
+    item->AbandonForDeviceTeardown();
+  return false;
 }
 
 bool VulkanDeferredRetirement::RetainWithoutCompletion(
     std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept
 {
-  if (!item)
-    return false;
-  Entry entry{std::nullopt, std::move(item)};
-  try
-  {
-    m_items.push_back(std::move(entry));
-  }
-  catch (...)
-  {
-    if (entry.item)
-      entry.item->AbandonForDeviceTeardown();
-    return false;
-  }
-  return true;
+  if (TryAdmit(std::nullopt, item))
+    return true;
+  if (item)
+    item->AbandonForDeviceTeardown();
+  return false;
 }
 
 void VulkanDeferredRetirement::Poll() noexcept

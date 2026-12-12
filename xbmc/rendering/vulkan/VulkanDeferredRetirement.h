@@ -33,6 +33,13 @@ public:
   VulkanDeferredRetirement(const VulkanDeferredRetirement&) = delete;
   VulkanDeferredRetirement& operator=(const VulkanDeferredRetirement&) = delete;
 
+  //! Transfer ownership only after admission succeeds. A present token must match
+  //! this completion domain; nullopt explicitly requests terminal-only retention.
+  //! On failure the caller still owns the item and must contain it safely.
+  [[nodiscard]] bool TryAdmit(std::optional<VulkanCompletionToken> token,
+                              std::unique_ptr<VulkanDeferredRetirementItem>& item) noexcept;
+  //! Consuming interfaces for existing callers. Rejected items are disarmed
+  //! for device teardown before their host owners are destroyed.
   [[nodiscard]] bool Retire(const VulkanCompletionToken& token,
                             std::unique_ptr<VulkanDeferredRetirementItem> item) noexcept;
   [[nodiscard]] bool RetainWithoutCompletion(
