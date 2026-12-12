@@ -8,9 +8,10 @@ namespace KODI::RENDERING::VULKAN
 class VulkanGuiTextureResolverTestAccess
 {
 public:
-  static void DestroyAfterTerminalAuthority(VulkanDeferredRetirement& retirement) noexcept
+  [[nodiscard]] static bool DestroyAfterTerminalAuthority(
+      VulkanDeferredRetirement& retirement) noexcept
   {
-    retirement.DestroyAfterTerminalAuthority();
+    return retirement.DestroyAfterTerminalAuthority();
   }
 
   [[nodiscard]] static bool HasSourceMetadata(

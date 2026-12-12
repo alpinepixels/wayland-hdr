@@ -150,8 +150,9 @@ bool VulkanRuntimeFoundation::ConsumeTerminalTeardownAuthority(
       (m_retirement && !m_retirement->CanDestroyAfterTerminalAuthority(authority)))
     return false;
 
-  if (m_retirement)
-    m_retirement->DestroyAfterTerminalAuthority();
+  // PrepareRetirementForTerminalTeardown must have resolved every deferred child.
+  if (m_retirement && m_retirement->PendingCount() != 0)
+    return false;
   if (m_commands)
     m_commands->DestroyAfterTerminalAuthority();
   authority.Consume();

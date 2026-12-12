@@ -13,6 +13,11 @@ class VulkanDeferredRetirementItem
 {
 public:
   virtual ~VulkanDeferredRetirementItem() = default;
+  //! Called only after exact GPU completion or terminal device-idle proof.
+  //! Owner-thread, nonblocking and retryable. Return true only when all host-side
+  //! destruction prerequisites have been resolved. Do not submit new GPU work.
+  //! A false result retains this item and all of its resource ownership.
+  [[nodiscard]] virtual bool PrepareForDestruction() noexcept { return true; }
   virtual void AbandonForDeviceTeardown() noexcept = 0;
 };
 
@@ -47,7 +52,7 @@ private:
   //! native handles instead of invoking resource destructors.
   [[nodiscard]] bool PrepareForTerminalTeardown(
       const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
-  void DestroyAfterTerminalAuthority() noexcept;
+  [[nodiscard]] bool DestroyAfterTerminalAuthority() noexcept;
 
   struct Entry
   {

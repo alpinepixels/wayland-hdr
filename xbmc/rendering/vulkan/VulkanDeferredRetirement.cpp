@@ -84,7 +84,7 @@ void VulkanDeferredRetirement::Poll() noexcept
       }
       observedCounter = counter;
     }
-    if (it->token->timelineValue <= *observedCounter)
+    if (it->token->timelineValue <= *observedCounter && it->item->PrepareForDestruction())
       it = m_items.erase(it);
     else
       ++it;
@@ -116,8 +116,7 @@ bool VulkanDeferredRetirement::PrepareForTerminalTeardown(
     return false;
   if (authority.Disposition() == VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN)
   {
-    DestroyAfterTerminalAuthority();
-    return true;
+    return DestroyAfterTerminalAuthority();
   }
 
   // A lost device has no per-command completion witness. Disarm every deferred owner before
@@ -126,10 +125,17 @@ bool VulkanDeferredRetirement::PrepareForTerminalTeardown(
   return true;
 }
 
-void VulkanDeferredRetirement::DestroyAfterTerminalAuthority() noexcept
+bool VulkanDeferredRetirement::DestroyAfterTerminalAuthority() noexcept
 {
-  // The device owner has established that submitted work is no longer using
-  // these resources. Let their normal RAII destructors issue vkDestroy*/vkFree*.
-  m_items.clear();
+  // Device idle proves GPU completion, not release of host-side backend references.
+  // Keep unresolved children and their graph-owned parents alive on a failed attempt.
+  for (auto it = m_items.begin(); it != m_items.end();)
+  {
+    if (it->item->PrepareForDestruction())
+      it = m_items.erase(it);
+    else
+      ++it;
+  }
+  return m_items.empty();
 }
 } // namespace KODI::RENDERING::VULKAN

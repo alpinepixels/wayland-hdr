@@ -216,7 +216,7 @@ TEST(VulkanGuiTextureResolverTest,
   ASSERT_TRUE(fixture.state.descriptorPoolValid);
   EXPECT_EQ(retirement.PendingCount(), 1U);
 
-  VulkanGuiTextureResolverTestAccess::DestroyAfterTerminalAuthority(retirement);
+  ASSERT_TRUE(VulkanGuiTextureResolverTestAccess::DestroyAfterTerminalAuthority(retirement));
   EXPECT_EQ(retirement.PendingCount(), 0U);
   EXPECT_EQ(fixture.state.descriptorFrees, 1);
   EXPECT_EQ(fixture.state.invalidDescriptorFrees, 0);

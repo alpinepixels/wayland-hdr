@@ -225,6 +225,24 @@ struct RetirementProbe final : VulkanDeferredRetirementItem
   FakeState& state;
 };
 
+struct HostRetirementProbe final : VulkanDeferredRetirementItem
+{
+  HostRetirementProbe(FakeState& state, bool& ready, int& attempts) noexcept
+    : state(state), ready(ready), attempts(attempts)
+  {
+  }
+  ~HostRetirementProbe() override { state.events.emplace_back("host_retirement"); }
+  bool PrepareForDestruction() noexcept override
+  {
+    ++attempts;
+    return ready;
+  }
+  void AbandonForDeviceTeardown() noexcept override { ++state.abandonedItems; }
+  FakeState& state;
+  bool& ready;
+  int& attempts;
+};
+
 struct FoundationFixture
 {
   std::unique_ptr<VulkanRuntimeFoundation> foundation;
@@ -419,6 +437,59 @@ TEST(VulkanRuntimeFoundationTest, TerminalAuthorityDestroysInOrderWithoutFakingQ
   EXPECT_EQ(state.events, (std::vector<std::string>{"retirement", "command_pool", "semaphore",
                                                     "device", "instance"}));
   EXPECT_EQ(state.abandonedItems, 0);
+  g_state = nullptr;
+}
+
+TEST(VulkanRuntimeFoundationTest, TerminalIdleAuthorityRetainsUnreadyHostResources)
+{
+  FakeState state;
+  g_state = &state;
+  auto fixture = MakeFoundation(state);
+  bool ready = false;
+  int attempts{};
+  ASSERT_TRUE(fixture.foundation->Retirement().RetainWithoutCompletion(
+      std::make_unique<HostRetirementProbe>(state, ready, attempts)));
+  auto attempt = fixture.foundation->Device().EstablishTerminalTeardownAuthority();
+  ASSERT_TRUE(attempt.authority.has_value());
+  ASSERT_EQ(attempt.authority->Disposition(),
+            VulkanTerminalDeviceTeardownDisposition::DEVICE_IDLE_PROVEN);
+  state.events.clear();
+  EXPECT_FALSE(fixture.foundation->ConsumeTerminalTeardownAuthority(*attempt.authority));
+  EXPECT_TRUE(attempt.authority->IsValid());
+  EXPECT_EQ(attempts, 1);
+  EXPECT_EQ(fixture.foundation->Retirement().PendingCount(), 1U);
+  EXPECT_NE(fixture.foundation->Commands().NativePool(), VK_NULL_HANDLE);
+  EXPECT_TRUE(state.events.empty());
+  ready = true;
+  ASSERT_TRUE(fixture.foundation->ConsumeTerminalTeardownAuthority(*attempt.authority));
+  EXPECT_FALSE(attempt.authority->IsValid());
+  EXPECT_EQ(attempts, 2);
+  EXPECT_EQ(fixture.foundation->Retirement().PendingCount(), 0U);
+  EXPECT_EQ(state.events, (std::vector<std::string>{"host_retirement", "command_pool"}));
+  EXPECT_EQ(state.abandonedItems, 0);
+  fixture.foundation.reset();
+  g_state = nullptr;
+}
+
+TEST(VulkanRuntimeFoundationTest, TerminalDeviceLossBypassesHostReadiness)
+{
+  FakeState state;
+  state.waitIdleResult = VK_ERROR_DEVICE_LOST;
+  g_state = &state;
+  auto fixture = MakeFoundation(state);
+  bool ready = false;
+  int attempts{};
+  ASSERT_TRUE(fixture.foundation->Retirement().RetainWithoutCompletion(
+      std::make_unique<HostRetirementProbe>(state, ready, attempts)));
+  auto attempt = fixture.foundation->Device().EstablishTerminalTeardownAuthority();
+  ASSERT_TRUE(attempt.authority.has_value());
+  ASSERT_EQ(attempt.authority->Disposition(),
+            VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN);
+  ASSERT_TRUE(fixture.foundation->ConsumeTerminalTeardownAuthority(*attempt.authority));
+  EXPECT_EQ(attempts, 0);
+  EXPECT_EQ(state.abandonedItems, 1);
+  EXPECT_EQ(fixture.foundation->Retirement().PendingCount(), 0U);
+  fixture.foundation.reset();
   g_state = nullptr;
 }
 

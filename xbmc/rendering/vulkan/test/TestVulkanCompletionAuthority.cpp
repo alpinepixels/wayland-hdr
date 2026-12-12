@@ -60,6 +60,25 @@ struct RetirementProbe final : VulkanDeferredRetirementItem
   int& abandoned;
 };
 
+struct HostRetirementProbe final : VulkanDeferredRetirementItem
+{
+  HostRetirementProbe(bool& ready, int& attempts, int& destroyed, int& abandoned) noexcept
+    : ready(ready), attempts(attempts), destroyed(destroyed), abandoned(abandoned)
+  {
+  }
+  ~HostRetirementProbe() override { ++destroyed; }
+  bool PrepareForDestruction() noexcept override
+  {
+    ++attempts;
+    return ready;
+  }
+  void AbandonForDeviceTeardown() noexcept override { ++abandoned; }
+  bool& ready;
+  int& attempts;
+  int& destroyed;
+  int& abandoned;
+};
+
 FakeState* g_state{};
 
 VKAPI_ATTR VkResult VKAPI_CALL FakeCreateSemaphore(VkDevice,
@@ -180,6 +199,44 @@ TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementWaitsForExactCompletion)
   EXPECT_EQ(retirement.PendingCount(), 0U);
   EXPECT_EQ(destroyed, 1);
   EXPECT_EQ(abandoned, 0);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementRequiresHostReadinessAfterGpuCompletion)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken first, second;
+  ASSERT_EQ(completion->IssueMarker(first), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(second), VulkanCompletionIssueStatus::SUCCESS);
+  bool ready = false;
+  int attempts{}, destroyed{}, abandoned{}, ordinaryDestroyed{};
+  VulkanDeferredRetirement retirement(*completion);
+  ASSERT_TRUE(retirement.Retire(first, std::make_unique<HostRetirementProbe>(
+                                          ready, attempts, destroyed, abandoned)));
+  ASSERT_TRUE(retirement.Retire(second,
+                                std::make_unique<RetirementProbe>(ordinaryDestroyed, abandoned)));
+  retirement.Poll();
+  EXPECT_EQ(attempts, 0);
+  state.counter = second.timelineValue;
+  state.queryResult = VK_ERROR_DEVICE_LOST;
+  retirement.Poll();
+  EXPECT_EQ(attempts, 0);
+  state.queryResult = VK_SUCCESS;
+  state.queryCalls = 0;
+  retirement.Poll();
+  EXPECT_EQ(state.queryCalls, 1);
+  EXPECT_EQ(attempts, 1);
+  EXPECT_EQ(destroyed, 0);
+  EXPECT_EQ(ordinaryDestroyed, 1);
+  EXPECT_EQ(retirement.PendingCount(), 1U);
+  ready = true;
+  retirement.Poll();
+  EXPECT_EQ(attempts, 2);
+  EXPECT_EQ(destroyed, 1);
+  EXPECT_EQ(abandoned, 0);
+  EXPECT_EQ(retirement.PendingCount(), 0U);
+  EXPECT_EQ(state.waitCalls, 0);
+  EXPECT_EQ(state.submitCalls, 2);
 }
 
 TEST_F(VulkanCompletionAuthorityTest, DeferredRetirementSharesOneTimelineObservation)
