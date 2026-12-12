@@ -428,15 +428,20 @@ public:
       ::CRenderManager& renderManager,
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       VulkanJoinedProducerDestination* destination) noexcept;
-  //! Transfer the producer's terminal receipt once, only for the exact still-live snapshot.
-  [[nodiscard]] std::optional<VulkanJoinedProducerCompletion> TakeJoinedCompletion(
-      ::CRenderManager& renderManager,
+  //! Reconcile only the joined transaction belonging to this preparation owner.
+  [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+  ReconcileJoinedPreparation(const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
+  enum class JoinedReceiptDisposition { BUSY, NOT_READY, ACCEPTED, REVOKED };
+  struct JoinedReceiptTransfer
+  {
+    JoinedReceiptDisposition disposition{JoinedReceiptDisposition::NOT_READY};
+    std::optional<VulkanJoinedProducerCompletion> receipt{};
+  };
+  //! Consume or discard the exact terminal receipt atomically. A null RenderManager means
+  //! the caller is draining or has revoked the preparation, not a presentation permit.
+  [[nodiscard]] JoinedReceiptTransfer TransferJoinedPreparationReceipt(
+      ::CRenderManager* renderManager,
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
-      const VulkanOutputTargetHandle& output) noexcept;
-  //! Revocation consumes only the exact terminal producer receipt; output lease retirement
-  //! remains the responsibility of the existing output owner.
-  [[nodiscard]] bool DiscardJoinedCompletion(
-      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const VulkanOutputTargetHandle& output) noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept override
   {

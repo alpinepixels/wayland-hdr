@@ -4722,6 +4722,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_FALSE(state.facts->producerTransactionActive);
     EXPECT_FALSE(state.facts->HasAcceptedSelectionTimingSubmission());
     EXPECT_FALSE(state.facts->HasOnlySelectionInputs(false));
+    EXPECT_EQ(graph->ReconcileJoinedPreparation(ticket).status,
+              RendererCompletionReconcileStatus::CPU_BUSY);
+    KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
+    snapshot.workTicket = ticket;
+    EXPECT_EQ(graph->TransferJoinedPreparationReceipt(nullptr, snapshot, {}).disposition,
+              VulkanRuntimeVideoGraph::JoinedReceiptDisposition::BUSY);
     EXPECT_EQ(graph->AdmitDeferredJoinedSourceOwned(claim, picture, execution, field, 64, 36),
               LibplaceboOperationStatus::RETRY_LATER);
     EXPECT_EQ(graph->SubmitOwned(claim, picture, execution, field, color, 64, 36).status,
@@ -4730,6 +4736,20 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_TRUE(graph->HasOutstandingOwnership());
   EXPECT_FALSE(graph->CanRetireBackend());
   EXPECT_EQ(graph->ReconcilePendingSubmission().status, RendererCompletionReconcileStatus::PENDING);
+  EXPECT_EQ(graph->ReconcileJoinedPreparation(ticket).status,
+            RendererCompletionReconcileStatus::STALE_IDENTITY);
+  auto wrongTicket = ticket;
+  ++wrongTicket.identity.value;
+  EXPECT_EQ(graph->ReconcileJoinedPreparation(wrongTicket).status,
+            RendererCompletionReconcileStatus::STALE_IDENTITY);
+  EXPECT_EQ(graph->ObserveProducerState().facts->deferredJoinedTicket, std::optional{ticket});
+  KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
+  snapshot.workTicket = ticket;
+  const VulkanOutputTargetHandle output{1, 0, 1, 1, 1, graph->ExecutionContext()};
+  const auto receipt = graph->TransferJoinedPreparationReceipt(nullptr, snapshot, output);
+  EXPECT_EQ(receipt.disposition, VulkanRuntimeVideoGraph::JoinedReceiptDisposition::NOT_READY);
+  EXPECT_FALSE(receipt.receipt);
+  EXPECT_EQ(graph->ObserveProducerState().facts->deferredJoinedTicket, std::optional{ticket});
   EXPECT_EQ(graph->TryReleaseBuffer(ticket.handle), RendererReleaseStatus::PENDING);
   const RenderFrameHandle wrongGeneration{ticket.handle.index, ticket.handle.generation + 1};
   EXPECT_EQ(graph->RetireFrame(wrongGeneration, RendererRetirementReason::SHUTDOWN),

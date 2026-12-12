@@ -593,6 +593,157 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
   return VulkanRuntimeFrameCoordinatorStatus::PENDING;
 }
 
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferredJoinedVideoGui(
+    CRenderManager& renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    const VulkanRuntimeFrameInput& input) noexcept
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::VIDEO::LIBPLACEBO;
+  using Status = VulkanRuntimeFrameCoordinatorStatus;
+  if (!m_video || !m_gui || !m_composition || !m_output || m_pqOutput ||
+      !snapshot.IsValid() || snapshot.fieldOutputOperation || !input.videoExpected ||
+      input.videoFrame || input.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
+      !input.outputTransform.IsValid() || !input.outputTransformGeneration ||
+      !input.realizationGeneration || !input.guiReferenceWhiteIsSdr ||
+      !input.guiPremultipliedAlpha || input.outputTransform.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+      m_output->Targets().Format() != VK_FORMAT_R8G8B8A8_UNORM ||
+      m_output->Targets().Extent().width != input.outputTransform.outputWidth ||
+      m_output->Targets().Extent().height != input.outputTransform.outputHeight ||
+      m_video->ExecutionContext() != m_composition->ExecutionContext() ||
+      m_gui->ExecutionContext() != m_composition->ExecutionContext() ||
+      m_output->ExecutionContext() != m_composition->ExecutionContext() ||
+      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot, false))
+    return Status::INVALID_INPUT;
+  if (m_preparedVideoGui || m_preparationDescriptor || m_pendingVideo ||
+      FusedExecutionOwnsWork(&m_output->FusedPreparationExecutor()))
+    return Status::PENDING;
+  const auto producer = m_video->ObserveProducerState();
+  if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED || !producer.facts)
+    return Status::CPU_BUSY;
+  if (producer.facts->deferredJoinedTicket != std::optional{snapshot.workTicket} ||
+      producer.facts->deferredJoinedAttempted || producer.facts->deferredJoinedRetiring)
+    return Status::VIDEO_UNAVAILABLE;
+  const VulkanLogicalCompositionContract logical{
+      m_composition->ExecutionContext(),
+      {input.outputTransform.outputWidth, input.outputTransform.outputHeight},
+      VulkanGuiWorkingTargetContract::FORMAT, m_composition->WorkingDomain().mode,
+      input.guiReferenceWhiteIsSdr, input.guiPremultipliedAlpha};
+  const auto bound = input.outputTransform.logicalComposition
+      ? (input.outputTransform.logicalComposition == std::optional{logical}
+             ? std::optional{input.outputTransform} : std::nullopt)
+      : BindOutputTransformToLogicalComposition(input.outputTransform, logical);
+  if (!bound)
+    return Status::INVALID_INPUT;
+  const auto content = m_gui->Targets().CurrentContentIdentity();
+  auto gui = m_gui->Frame().AcquireCurrentLease();
+  if (!content || !gui || !gui->IsValid())
+    return Status::GUI_UNAVAILABLE;
+  VulkanOutputTargetLease output;
+  if (m_output->Targets().Acquire(output) != VulkanOutputTargetPoolStatus::ACQUIRED)
+    return Status::CPU_BUSY;
+  VulkanJoinedProducerDestination destination{m_gui->Targets(), *gui, output,
+      snapshot.workTicket, *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+      {*bound, input.outputTransformGeneration, input.realizationGeneration}};
+  const auto render = m_video->ExecuteDeferredJoinedSource(renderManager, snapshot, &destination);
+  if (render.status != LibplaceboOperationStatus::SUCCESS)
+  {
+    // Only the explicitly unissued geometry and producer guards permit fallback. The
+    // output pool's exact ACQUIRED state proves that no external write was admitted.
+    const auto slot = m_output->Targets().ObserveSlot(output.Handle().slot);
+    const bool unissued = output.IsValid() && slot && slot->handle == output.Handle() &&
+                          slot->state == VulkanOutputTargetState::ACQUIRED;
+    if (unissued && render.status == LibplaceboOperationStatus::UNSUPPORTED &&
+        (render.rejectionPredicate == "DEFERRED_JOINED_GEOMETRY_NOT_QUALIFIED" ||
+         render.rejectionPredicate == "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED"))
+      return Status::INVALID_INPUT;
+    if (unissued && render.status == LibplaceboOperationStatus::CPU_BUSY)
+      return Status::CPU_BUSY;
+    // If GPU access began, retain the accepted/pending native lease under this owner
+    // for exact completion or containment. Never retry the source through G2 here.
+    if (output.IsValid() && slot && slot->handle == output.Handle() &&
+        (slot->state == VulkanOutputTargetState::PENDING ||
+         slot->state == VulkanOutputTargetState::COMPLETE))
+    {
+      auto preparedInput = input;
+      preparedInput.outputTransform = *bound;
+      m_preparedVideoGui.emplace(PreparedVideoGuiTransaction{
+          snapshot, std::move(preparedInput), *content, std::nullopt, std::move(output)});
+    }
+    return Status::COMPOSITION_FAILED;
+  }
+  auto preparedInput = input;
+  preparedInput.outputTransform = *bound;
+  m_preparedVideoGui.emplace(PreparedVideoGuiTransaction{
+      snapshot, std::move(preparedInput), *content, std::nullopt, std::move(output)});
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+      "VULKAN-G3-PREPARATION issued=true ticket={} source={}:{}:{}",
+      snapshot.workTicket.identity.value, snapshot.workTicket.source.epoch,
+      snapshot.workTicket.source.sequence, snapshot.workTicket.source.timelineGeneration);
+  return Status::PENDING;
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressJoinedPreparation(
+    CRenderManager* renderManager, bool videoDetach) noexcept
+{
+  using Status = VulkanRuntimeFrameCoordinatorStatus;
+  using Receipt = VulkanRuntimeVideoGraph::JoinedReceiptDisposition;
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+  if (!m_preparedVideoGui || !m_preparedVideoGui->joinedOutput || !m_video || !m_output || !m_gui)
+    return Status::INVALID_INPUT;
+  auto& prepared = *m_preparedVideoGui;
+  auto& output = *prepared.joinedOutput;
+  const auto& ticket = prepared.snapshot.workTicket;
+  const auto producer = m_video->ReconcileJoinedPreparation(ticket);
+  if (producer.status == RendererCompletionReconcileStatus::CPU_BUSY ||
+      producer.status == RendererCompletionReconcileStatus::PENDING)
+    return Status::PENDING;
+  const auto outputStatus = output.Poll();
+  if (outputStatus == VulkanOutputTargetPoolStatus::PENDING)
+    return Status::PENDING;
+  const bool authoritative = !videoDetach && renderManager &&
+      producer.status == RendererCompletionReconcileStatus::SUCCESS &&
+      outputStatus == VulkanOutputTargetPoolStatus::COMPLETE &&
+      m_gui->Targets().PoolGeneration() == prepared.guiContent.target.poolGeneration &&
+      m_gui->Targets().ExecutionContext() == prepared.guiContent.target.executionContext;
+  const auto transfer = m_video->TransferJoinedPreparationReceipt(
+      authoritative ? renderManager : nullptr, prepared.snapshot, output.Handle());
+  if (transfer.disposition == Receipt::BUSY)
+    return Status::PENDING;
+  if (transfer.disposition == Receipt::ACCEPTED && transfer.receipt)
+  {
+    auto completed = MakeCompletedJoinedOutput(*transfer.receipt, output,
+        prepared.input.outputTransform, prepared.input.outputTransformGeneration,
+        prepared.input.realizationGeneration);
+    if (completed)
+    {
+      prepared.completed = std::move(completed);
+      prepared.joinedOutput.reset();
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+          "VULKAN-G3-PREPARATION completed=true ticket={} target={}",
+          ticket.identity.value, prepared.completed->view.handle.targetGeneration);
+      return Status::COMPOSITION_COMPLETE;
+    }
+  }
+  // If the producer reports terminal success but the receipt was not transferred, do not
+  // abandon an exact completed lease while the producer may still own that receipt.
+  if (transfer.disposition == Receipt::NOT_READY &&
+      producer.status == RendererCompletionReconcileStatus::SUCCESS)
+    return Status::PENDING;
+  if (outputStatus == VulkanOutputTargetPoolStatus::COMPLETE)
+  {
+    if (output.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
+      return Status::PENDING;
+  }
+  else if (outputStatus != VulkanOutputTargetPoolStatus::CONTAINED && output.IsValid())
+  {
+    static_cast<void>(output.ContainAfterIssue());
+  }
+  m_preparedVideoGui.reset();
+  return !authoritative || transfer.disposition == Receipt::REVOKED
+             ? Status::COMPLETE : Status::COMPOSITION_FAILED;
+}
+
 VulkanRuntimeFrameCoordinatorStatus
 VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
     CRenderManager& renderManager) noexcept
@@ -612,6 +763,8 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparationImpl(
 {
   if (!m_preparedVideoGui)
     return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+  if (m_preparedVideoGui->joinedOutput)
+    return ProgressJoinedPreparation(renderManager, videoDetach);
 
   const auto& snapshot = m_preparedVideoGui->snapshot;
   auto* executor = m_preparedVideoGui->input.outputTransform.surfaceEncoding ==
@@ -709,7 +862,8 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
       !IsExactDeferredPreparedVideoGuiSelection(selectedInput))
     m_deferredPreparedVideoGuiTicket.reset();
   if (IsRejectedPqVideoInput(selectedInput) || !m_preparedVideoGui ||
-      !m_preparedVideoGui->completed || !m_video ||
+      !m_preparedVideoGui->completed || !m_preparedVideoGui->input.videoFrame ||
+      m_preparedVideoGui->completed->joinedProducer || !m_video ||
       m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
       selectedInput.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
       !selectedInput.videoExpected || !selectedInput.videoFrame ||

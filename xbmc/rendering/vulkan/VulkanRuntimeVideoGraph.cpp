@@ -793,49 +793,60 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   return result;
 }
 
-std::optional<VulkanJoinedProducerCompletion> VulkanRuntimeVideoGraph::TakeJoinedCompletion(
-    CRenderManager& renderManager,
+KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
+VulkanRuntimeVideoGraph::ReconcileJoinedPreparation(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return {RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
+  if (!m_producer || !ticket.IsValid() || ticket.runtimeGeneration != m_runtimeGeneration ||
+      ticket.executionContextGeneration != m_identity.contextGeneration)
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+  if (m_producer->JoinedReadyTicket() == std::optional{ticket})
+    return {RendererCompletionReconcileStatus::SUCCESS, 1, 0, 0};
+  if (!m_pendingSubmission || !m_producer->HasJoinedTransaction() ||
+      m_producer->PendingWorkTicket() != std::optional{ticket} ||
+      m_pendingSubmission->identity != ticket.source || m_pendingSubmission->handle != ticket.handle)
+    return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+  return ReconcilePendingSubmissionOwned(claim);
+}
+
+VulkanRuntimeVideoGraph::JoinedReceiptTransfer
+VulkanRuntimeVideoGraph::TransferJoinedPreparationReceipt(
+    CRenderManager* renderManager,
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
     const VulkanOutputTargetHandle& output) noexcept
 {
   using namespace KODI::VIDEO;
   OperationClaim claim;
-  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer ||
-      !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
-      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork() ||
-      !snapshot.IsValid() || snapshot.fieldOutputOperation ||
-      snapshot.workTicket.runtimeGeneration != m_runtimeGeneration ||
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return {JoinedReceiptDisposition::BUSY};
+  const auto& ticket = snapshot.workTicket;
+  if (!m_producer || !ticket.IsValid() || ticket.runtimeGeneration != m_runtimeGeneration ||
       !output.IsValid() || output.executionContext != m_identity ||
-      !m_joinedIssuedGeometry || m_joinedIssuedGeometry->first != snapshot.workTicket ||
-      m_joinedIssuedGeometry->second != snapshot.geometry.semantic ||
-      m_producer->JoinedReadyTicket() != std::optional{snapshot.workTicket} ||
-      renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
-          VideoPresentationWorkTicketState::VALID ||
-      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot, false))
-    return std::nullopt;
+      m_producer->JoinedReadyTicket() != std::optional{ticket})
+    return {JoinedReceiptDisposition::NOT_READY};
+  bool authoritative = renderManager && m_runtimeValid &&
+      m_runtimeValid->load(std::memory_order_acquire) && IsAcceptingNewWork() &&
+      AttachmentState() == VulkanVideoGraphAttachmentState::ACTIVE && snapshot.IsValid() &&
+      !snapshot.fieldOutputOperation && m_joinedIssuedGeometry &&
+      m_joinedIssuedGeometry->first == ticket &&
+      m_joinedIssuedGeometry->second == snapshot.geometry.semantic &&
+      renderManager->GetVideoPresentationWorkTicketState(ticket) ==
+          VideoPresentationWorkTicketState::VALID &&
+      renderManager->ValidateVideoPresentationPreparationSnapshot(snapshot, false);
   std::lock_guard lock(m_sourceLifetimeMutex);
-  if (!m_canonicalSourceLifetimeAuthority ||
-      m_canonicalSourceLifetimeAuthority->epoch != snapshot.workTicket.source.epoch ||
-      m_canonicalSourceLifetimeAuthority->timelineGeneration != snapshot.workTicket.timelineGeneration)
-    return std::nullopt;
-  auto result = m_producer->TakeJoinedCompletion(snapshot.workTicket, output);
-  if (result)
-    m_joinedIssuedGeometry.reset();
-  return result;
-}
-
-bool VulkanRuntimeVideoGraph::DiscardJoinedCompletion(
-    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
-    const VulkanOutputTargetHandle& output) noexcept
-{
-  OperationClaim claim;
-  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer ||
-      ticket.runtimeGeneration != m_runtimeGeneration || output.executionContext != m_identity)
-    return false;
-  if (!m_producer->TakeJoinedCompletion(ticket, output))
-    return false;
+  authoritative = authoritative && m_canonicalSourceLifetimeAuthority &&
+      m_canonicalSourceLifetimeAuthority->epoch == ticket.source.epoch &&
+      m_canonicalSourceLifetimeAuthority->timelineGeneration == ticket.timelineGeneration;
+  auto receipt = m_producer->TakeJoinedCompletion(ticket, output);
+  if (!receipt)
+    return {JoinedReceiptDisposition::NOT_READY};
   m_joinedIssuedGeometry.reset();
-  return true;
+  return authoritative ? JoinedReceiptTransfer{JoinedReceiptDisposition::ACCEPTED, std::move(receipt)}
+                       : JoinedReceiptTransfer{JoinedReceiptDisposition::REVOKED};
 }
 
 struct VulkanRuntimeVideoGraph::PendingProcessingReexecution

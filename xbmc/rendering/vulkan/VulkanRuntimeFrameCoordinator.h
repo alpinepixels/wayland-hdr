@@ -494,6 +494,12 @@ public:
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       const VulkanRuntimeFrameInput& input,
       VulkanCompletedVideoTargetPreparationReadLease&& videoLease) noexcept;
+  //! Issue an admitted deferred source through the existing prepared-output owner.
+  //! INVALID_INPUT/GUI_UNAVAILABLE are pre-issue route decisions; no fallback after issue.
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus PrepareDeferredJoinedVideoGui(
+      CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const VulkanRuntimeFrameInput& input) noexcept;
   //! Reconcile/cancel the bounded preparation transaction using exact existing authorities.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparation(
       CRenderManager& renderManager) noexcept;
@@ -636,7 +642,13 @@ private:
     VulkanRuntimeFrameInput input;
     VulkanGuiCurrentContentIdentity guiContent;
     std::optional<VulkanCompletedFusedOutput> completed;
+    // The same preparation owner holds the original output allocation until the joined
+    // producer's exact receipt is transferred. Never publish a raw video target for it.
+    std::optional<VulkanOutputTargetLease> joinedOutput{};
   };
+
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressJoinedPreparation(
+      CRenderManager* renderManager, bool videoDetach) noexcept;
 
   [[nodiscard]] bool IsExactDeferredPreparedVideoGuiSelection(
       const VulkanRuntimeFrameInput& input) const noexcept;
