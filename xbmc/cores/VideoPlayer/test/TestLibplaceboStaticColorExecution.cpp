@@ -927,6 +927,42 @@ TEST_F(LibplaceboStaticColorExecutionTest,
             static_cast<pl_hook_stage>(PL_HOOK_RGB | PL_HOOK_OUTPUT));
   EXPECT_EQ(hook->input, PL_HOOK_SIG_COLOR);
   EXPECT_NE(hook->signature, 0U);
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(ordinary.prepared->Params()), nullptr);
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(contained.prepared->Params()), hook);
+
+  // Lookup is independent of array position, not of complete sampler-family proof.
+  pl_hook unrelated = *hook;
+  unrelated.signature ^= UINT64_C(1);
+  const pl_hook* hooks[] = {&unrelated, hook};
+  auto multiple = contained.prepared->Params();
+  multiple.hooks = hooks;
+  multiple.num_hooks = 2;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), hook);
+  EXPECT_EQ(builder.DiagnoseOneToOneSamplerFamily(multiple).failure,
+            LibplaceboSamplerFamilyFailure::HOOKS_ENABLED);
+  std::swap(hooks[0], hooks[1]);
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), hook);
+  hooks[1] = hook;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), nullptr);
+  EXPECT_EQ(builder.DiagnoseOneToOneSamplerFamily(multiple).failure,
+            LibplaceboSamplerFamilyFailure::HOOKS_ENABLED);
+  hooks[1] = nullptr;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), nullptr);
+  auto impostor = *hook;
+  impostor.hook = nullptr;
+  hooks[0] = &impostor;
+  hooks[1] = &unrelated;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), nullptr);
+  hooks[0] = hook;
+  hooks[1] = &impostor;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), nullptr);
+  multiple.hooks = nullptr;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), nullptr);
+  multiple.hooks = hooks;
+  multiple.num_hooks = 0;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), nullptr);
+  multiple.num_hooks = -1;
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(multiple), nullptr);
   ASSERT_NE(hook->reset, nullptr);
   ASSERT_NE(hook->hook, nullptr);
   EXPECT_FALSE(contained.prepared->Hdr10ContainmentEvidence().IsValid());
@@ -979,6 +1015,7 @@ TEST_F(LibplaceboStaticColorExecutionTest,
   ASSERT_EQ(moved.Params().num_hooks, 1);
   ASSERT_NE(moved.Params().hooks, nullptr);
   EXPECT_EQ(moved.Params().hooks[0], hook);
+  EXPECT_EQ(builder.FindHdr10ContainmentHook(moved.Params()), hook);
 
   auto sdr = Request();
   const auto rejected = builder.Build(

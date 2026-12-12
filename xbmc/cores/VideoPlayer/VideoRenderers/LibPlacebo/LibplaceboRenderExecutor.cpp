@@ -600,12 +600,16 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
             KODI::UTILS::VideoDiagnosticCategory::COLOR, LOGDEBUG))
     {
       const auto& effectiveParams = params.prepared->Params();
-      const auto* const hook = effectiveParams.num_hooks == 1 && effectiveParams.hooks
-                                   ? effectiveParams.hooks[0]
-                                   : nullptr;
+      const auto* const containmentHook =
+          m_paramsBuilder.FindHdr10ContainmentHook(effectiveParams);
+      // Preserve the existing single-hook diagnostic for other operations.
+      const auto* const hook = containmentHook ? containmentHook
+                              : effectiveParams.num_hooks == 1 && effectiveParams.hooks
+                                  ? effectiveParams.hooks[0]
+                                  : nullptr;
       const bool containmentConfigured = requestHdr10Containment &&
-                                         params.prepared->Hdr10ContainmentEnabled() && hook &&
-                                         hook->stages == (PL_HOOK_RGB | PL_HOOK_OUTPUT);
+                                         params.prepared->Hdr10ContainmentEnabled() &&
+                                         containmentHook != nullptr;
       const KODI::UTILS::Hdr10ContainmentConfigurationValues configuration{
           color->rendererGeneration,
           color->rendererExecutionGeneration,

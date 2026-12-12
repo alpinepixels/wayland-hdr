@@ -191,6 +191,12 @@ struct LibplaceboRenderParamsBuildResult
 class CLibplaceboRenderParamsBuilder
 {
 public:
+  // Configuration evidence only. Additional hooks do not invalidate this lookup,
+  // but do not acquire sampler-family qualification or prove execution.
+  // A duplicate signature or malformed hook array is ambiguous and rejected.
+  [[nodiscard]] static const pl_hook* FindHdr10ContainmentHook(
+      const pl_render_params& params) noexcept;
+
   [[nodiscard]] bool CanUseHdr10Containment(
       const KODI::VIDEO::VideoColorRenderRequest& request,
       RendererFieldRealizationIdentity fieldRealization) const noexcept;

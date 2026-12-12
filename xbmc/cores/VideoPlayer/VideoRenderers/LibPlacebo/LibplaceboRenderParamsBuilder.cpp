@@ -259,13 +259,9 @@ bool GlslFloatLiteral(float value, std::string& literal)
 
 bool IsOnlyHdr10ContainmentHook(const pl_render_params& params)
 {
-  if (params.num_hooks != 1 || !params.hooks || !params.hooks[0])
-    return false;
-  const auto* const hook = params.hooks[0];
-  return hook->signature == HDR10_CONTAINMENT_HOOK_SIGNATURE &&
-         hook->stages == HDR10_CONTAINMENT_REQUIRED_STAGES &&
-         hook->input == PL_HOOK_SIG_COLOR && hook->hook == ApplyHdr10Containment &&
-         hook->reset == ResetHdr10Containment && hook->priv != nullptr;
+  // The sampler-family proof covers only this exact, exclusive hook set.
+  return params.num_hooks == 1 &&
+         CLibplaceboRenderParamsBuilder::FindHdr10ContainmentHook(params) != nullptr;
 }
 
 bool IsOnlySdrToPqReferenceWhiteHook(const pl_render_params& params)
@@ -676,6 +672,32 @@ bool CLibplaceboRenderParamsBuilder::CanUseHdr10Containment(
     RendererFieldRealizationIdentity fieldRealization) const noexcept
 {
   return IsHdr10ContainmentRequestImpl(request, fieldRealization);
+}
+
+const pl_hook* CLibplaceboRenderParamsBuilder::FindHdr10ContainmentHook(
+    const pl_render_params& params) noexcept
+{
+  if (params.num_hooks <= 0 || !params.hooks)
+    return nullptr;
+
+  const pl_hook* found = nullptr;
+  for (int index = 0; index < params.num_hooks; ++index)
+  {
+    const auto* const hook = params.hooks[index];
+    if (!hook)
+      return nullptr;
+    if (hook->signature != HDR10_CONTAINMENT_HOOK_SIGNATURE)
+      continue;
+
+    // libplacebo disables all hooks sharing a failing signature. Never
+    // accept an ambiguous identity, even if one entry has the right callback.
+    if (found || hook->stages != HDR10_CONTAINMENT_REQUIRED_STAGES ||
+        hook->input != PL_HOOK_SIG_COLOR || hook->hook != ApplyHdr10Containment ||
+        hook->reset != ResetHdr10Containment || !hook->priv)
+      return nullptr;
+    found = hook;
+  }
+  return found;
 }
 
 const char* LibplaceboSamplerFamilyFailureName(LibplaceboSamplerFamilyFailure failure) noexcept
