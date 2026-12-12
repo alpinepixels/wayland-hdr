@@ -142,6 +142,7 @@ private:
   void Contain() noexcept;
 
   //! Only the GUI pool may register an already completed, native-held image.
+  [[nodiscard]] bool RegisterLibplaceboOutputImage(VulkanLibplaceboBackend& backend) noexcept;
   [[nodiscard]] bool RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& backend,
                                                 bool allowNewRegistration) noexcept;
 

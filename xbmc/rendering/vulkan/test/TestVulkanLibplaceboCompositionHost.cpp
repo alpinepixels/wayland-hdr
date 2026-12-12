@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
+#include "rendering/vulkan/VulkanOutputTargetPool.h"
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
 #include "rendering/vulkan/VulkanLibplaceboRenderTargetProvider.h"
 #include "rendering/vulkan/VulkanRuntimeFoundation.h"
@@ -611,6 +612,91 @@ TEST(VulkanLibplaceboCompositionHost,
         break;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+
+    // Independently prove the new exclusive destination contract against the *existing*
+    // output-pool allocation, not an image allocated by the libplacebo target provider.
+    // Both iterations reuse the same native allocation and persistent wrapper.
+    int directWrites = 0;
+    int retiredOutputWrappers = 0;
+    pl_renderer directRenderer = pl_renderer_create(snapshot.log, backend.Gpu());
+    ASSERT_NE(directRenderer, nullptr);
+    for (const auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32})
+    {
+      constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      auto native = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
+                                           foundation->Device().Get(),
+                                           {context, format, {Width, Height}, usage});
+      ASSERT_TRUE(native.image);
+      const auto expectedImage = native.image->Image();
+      const auto expectedView = native.image->View();
+      const auto expectedGeneration = native.image->Generation();
+      std::vector<std::unique_ptr<VulkanOffscreenTarget>> poolTargets;
+      poolTargets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+          std::move(native.image), foundation->Commands(), foundation->Completion(), context));
+      VulkanOutputTargetPool pool(std::move(poolTargets), foundation->Completion(), context,
+                                  {Width, Height}, format, 1);
+      ASSERT_TRUE(pool.IsValid());
+      pl_tex firstTexture{};
+      for (int iteration = 0; iteration < 2; ++iteration)
+      {
+        VulkanOutputTargetLease lease;
+        ASSERT_EQ(pool.Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+        EXPECT_EQ(lease.View().image, expectedImage);
+        EXPECT_EQ(lease.View().imageView, expectedView);
+        EXPECT_EQ(lease.Handle().imageGeneration, expectedGeneration);
+        const auto texture = lease.BeginLibplaceboWrite(backend);
+        ASSERT_NE(texture, nullptr);
+        if (iteration == 0)
+          firstTexture = texture;
+        EXPECT_EQ(texture, firstTexture);
+        VkFormat actualFormat{};
+        VkImageUsageFlags actualUsage{};
+        EXPECT_EQ(pl_vulkan_unwrap(backend.Gpu(), texture, &actualFormat, &actualUsage), expectedImage);
+        EXPECT_EQ(actualFormat, format);
+        EXPECT_EQ(actualUsage & usage, usage);
+        const bool pq = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        auto colorRequest = pq ? PqRequest() : SdrRequest();
+        auto frame = LinearTarget(texture, colorRequest);
+        frame.color.transfer = pq ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886;
+        const bool rendered = pl_render_image(directRenderer, &sourceFrame, &frame,
+                                               &pl_render_default_params);
+        // Even a failed render may have issued GPU work. Return the exact image before
+        // asserting success; the diagnostic never publishes the rendered output.
+        ASSERT_EQ(lease.FinishLibplaceboWrite(), VulkanOutputTargetPoolStatus::PENDING);
+        EXPECT_TRUE(rendered);
+        EXPECT_FALSE(backend.CanShutdown());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        auto status = lease.Poll();
+        while (status == VulkanOutputTargetPoolStatus::PENDING &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          status = lease.Poll();
+        }
+        ASSERT_EQ(status, VulkanOutputTargetPoolStatus::COMPLETE);
+        EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        EXPECT_EQ(lease.View().image, expectedImage);
+        ASSERT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+        if (rendered)
+          ++directWrites;
+      }
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      bool retired = pool.PrepareForLibplaceboRetirement();
+      while (!retired && std::chrono::steady_clock::now() < deadline)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        retired = pool.PrepareForLibplaceboRetirement();
+      }
+      ASSERT_TRUE(retired);
+      EXPECT_FALSE(pool.HasFreeTarget());
+      ++retiredOutputWrappers;
+    }
+    pl_renderer_destroy(&directRenderer);
+    EXPECT_EQ(directWrites, 4);
+    EXPECT_EQ(retiredOutputWrappers, 2);
+    RecordProperty("g3_output_pool_direct_writes", directWrites);
+    RecordProperty("g3_output_pool_wrappers", retiredOutputWrappers);
 
     EXPECT_EQ(submitted.size(), ReaderCount);
     EXPECT_TRUE(std::all_of(submitted.begin(), submitted.end(),

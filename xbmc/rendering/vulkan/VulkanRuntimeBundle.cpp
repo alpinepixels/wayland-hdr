@@ -5456,6 +5456,12 @@ bool VulkanRuntimeBundle::ReleaseRetiredOutputTarget() noexcept
       (m_native.pqPresentation && m_native.pqPresentation->HasOutstandingOwnership()))
     return false;
 
+  // A permanently retiring output graph can now own native-held libplacebo wrappers.
+  // Retain the graph while exact per-image host destruction readiness is pending.
+  if ((m_native.output && !m_native.output->Targets().PrepareForLibplaceboRetirement()) ||
+      (m_native.pqOutput && !m_native.pqOutput->Targets().PrepareForLibplaceboRetirement()))
+    return false;
+
   // The frame coordinator and presentation graph borrow the persistent output graph. Tear
   // those dependents down first; the remaining pool/image lifetime then ends at graph reset.
   m_frameCoordinator.reset();

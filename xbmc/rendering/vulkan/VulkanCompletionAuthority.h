@@ -240,6 +240,12 @@ public:
 
 private:
   friend class VulkanCommandPool;
+  friend class VulkanOutputTargetPool;
+  [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerAfterWait(
+      VulkanGpuCompletionDependency& dependency, VkSemaphore semaphore, uint64_t value) noexcept;
+  [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerImpl(
+      VulkanCompletionToken& token, uint64_t* queueSubmissionSequence,
+      VkSemaphore waitSemaphore, uint64_t waitValue) noexcept;
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> AcceptedSubmissionDependency(
       const VulkanCompletionToken& token) const noexcept;
   [[nodiscard]] bool ValidateToken(const VulkanCompletionToken& token,

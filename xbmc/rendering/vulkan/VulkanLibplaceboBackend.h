@@ -17,6 +17,11 @@
 #include <libplacebo/cache.h>
 #endif
 
+namespace KODI::VIDEO::LIBPLACEBO
+{
+enum class LibplaceboRenderTargetFormat;
+}
+
 namespace KODI::RENDERING::VULKAN
 {
 enum class VulkanLibplaceboBackendStatus
@@ -32,6 +37,7 @@ enum class VulkanLibplaceboBackendStatus
 
 class VulkanLibplaceboBackend;
 class VulkanGuiTargetPool;
+class VulkanOutputTargetPool;
 class VulkanGuiLibplaceboReadAccess;
 class VulkanOffscreenTarget;
 class VulkanLibplaceboBackendTestAccess;
@@ -116,9 +122,16 @@ private:
   friend class VulkanLibplaceboBackend;
   friend class VulkanGuiLibplaceboReadAccess;
   friend class VulkanGuiTargetPool;
+  friend class VulkanOutputTargetPool;
   friend class VulkanOffscreenTarget;
   friend class VulkanLibplaceboBackendTestAccess;
+  // Output uses the same exact allocation pin and backend registry, but not the GUI
+  // multi-reader access protocol.
+  [[nodiscard]] static std::shared_ptr<VulkanLibplaceboGuiImage> CreateOutput(
+      std::unique_ptr<VulkanOwnedImage>& image) noexcept;
   VulkanLibplaceboGuiImage() = default;
+  bool m_outputImage{};
+  VulkanCompletionToken m_outputCompletion;
   std::unique_ptr<VulkanOwnedImage> m_image;
   VulkanLibplaceboBackend* m_backend{};
   pl_tex m_texture{};
@@ -160,6 +173,7 @@ struct VulkanLibplaceboApi
   // pl_tex_poll returns true while the exact wrapper is still busy. A zero
   // timeout is a retirement observation only; it never waits for GPU work.
   bool (*pollGuiTexture)(pl_gpu, pl_tex, uint64_t){pl_tex_poll};
+  void (*flushOutput)(pl_gpu){pl_gpu_flush};
 };
 
 class VulkanLibplaceboBackend final
@@ -218,9 +232,26 @@ public:
 
 private:
   friend class VulkanGuiTargetPool;
+  friend class VulkanOutputTargetPool;
   friend class VulkanGuiLibplaceboReadAccess;
   friend class VulkanOffscreenTarget;
   friend class VulkanLibplaceboBackendTestAccess;
+  using OutputFormatValidator = bool (*)(
+      KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetFormat, pl_tex) noexcept;
+  [[nodiscard]] bool RegisterOutputImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      OutputFormatValidator validate) noexcept;
+  [[nodiscard]] bool RegisterNativeImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image, bool allowNewRegistration,
+      OutputFormatValidator validate = nullptr) noexcept;
+  [[nodiscard]] bool CanReleaseOutputImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      const VulkanCompletionAuthority& completion) const noexcept;
+  [[nodiscard]] bool ReleaseOutputImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      const VulkanCompletionAuthority& completion) noexcept;
+  [[nodiscard]] bool HoldOutputImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept;
   [[nodiscard]] bool PrepareGuiImageForPermanentRetirement(
       const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
       const VulkanCompletionToken* completed) noexcept;

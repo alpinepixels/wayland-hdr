@@ -9,6 +9,8 @@
 #include <optional>
 #include <vector>
 
+struct pl_tex_t;
+
 namespace KODI::RENDERING::VULKAN
 {
 inline constexpr VkImageUsageFlags VULKAN_OUTPUT_TARGET_REQUIRED_USAGE =
@@ -162,6 +164,11 @@ public:
   //! Immediately before external release/issue, revoke ordinary native write/cancel access.
   //! No GPU command is issued here. On any subsequent uncertainty, contain the lease.
   [[nodiscard]] bool BeginExternalWrite() noexcept;
+  //! Exclusive, lease-scoped texture access. Valid only until Finish or containment.
+  [[nodiscard]] const pl_tex_t* BeginLibplaceboWrite(VulkanLibplaceboBackend& backend) noexcept;
+  //! Return ownership and issue the existing pool completion marker with a GPU wait on
+  //! the exact hold signal. Caller must have successfully issued the intended render.
+  [[nodiscard]] VulkanOutputTargetPoolStatus FinishLibplaceboWrite() noexcept;
   //! Caller must supply the existing render execution's exact accepted marker covering the
   //! external ownership return, in shader-read layout. A newer unrelated marker is not proof.
   //! Layout becomes authoritative only when this marker is observed by the pool.
@@ -228,6 +235,9 @@ public:
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus Poll() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
+  //! Called only by an owner which has revoked this output graph. Once begun, no
+  //! further leases are admitted. Ready images retire independently; busy images stay pinned.
+  [[nodiscard]] bool PrepareForLibplaceboRetirement() noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus Poll(
       const VulkanOutputTargetHandle& handle) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete(
@@ -285,11 +295,16 @@ private:
     uint64_t externalWriteMarkerFloor{};
     bool externalWriteLayoutPending{};
     bool externalWriteCompleted{};
+    bool libplaceboWrite{};
   };
 
   [[nodiscard]] std::optional<VulkanOutputExternalWriteView> ObserveExternalWriteTarget(
       const VulkanOutputTargetLease& lease) const noexcept;
   [[nodiscard]] bool BeginExternalWrite(const VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] const pl_tex_t* BeginLibplaceboWrite(
+      const VulkanOutputTargetLease& lease, VulkanLibplaceboBackend& backend) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus FinishLibplaceboWrite(
+      VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkExternalWriteSubmitted(
       VulkanOutputTargetLease& lease, const VulkanGpuCompletionDependency& dependency) noexcept;
   [[nodiscard]] Target* Find(const VulkanOutputTargetHandle& handle) noexcept;
@@ -314,6 +329,7 @@ private:
   VulkanCommandOrigin m_commandOrigin;
   mutable bool m_noFreeTargetsReported{};
   bool m_valid{};
+  bool m_libplaceboRetiring{};
   std::vector<Target> m_targets;
 };
 } // namespace KODI::RENDERING::VULKAN

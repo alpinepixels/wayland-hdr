@@ -1,6 +1,7 @@
 #include "VulkanLibplaceboBackend.h"
 
 #include "VulkanGuiWorkingTargetContract.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
 #include "VulkanCompletionAuthority.h"
 #include "VulkanLibplaceboSubmitTrace.h"
 #include "utils/FlightRecorder.h"
@@ -27,6 +28,27 @@ namespace KODI::RENDERING::VULKAN
 namespace
 {
 std::atomic<uint64_t> g_nextLibplaceboExecutionId{1};
+
+using OutputStorage = KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetFormat;
+OutputStorage OutputStorageFormat(VkFormat format) noexcept
+{
+  switch (format)
+  {
+    case VK_FORMAT_R8G8B8A8_UNORM: return OutputStorage::UNORM_RGBA_8;
+    case VK_FORMAT_B8G8R8A8_UNORM: return OutputStorage::UNORM_BGRA_8;
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return OutputStorage::UNORM_A2B10G10R10;
+    // A2R10 has a different channel order; do not reinterpret it as A2B10.
+    default: return OutputStorage::NONE;
+  }
+}
+
+bool OutputLayoutSupported(VkImageLayout layout) noexcept
+{
+  return layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+         layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+         layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+         layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+}
 #if PL_API_VER >= 351
 bool CompiledCacheEnabled() noexcept
 {
@@ -118,13 +140,34 @@ std::shared_ptr<VulkanLibplaceboGuiImage> VulkanLibplaceboGuiImage::Create(
   }
 }
 
+std::shared_ptr<VulkanLibplaceboGuiImage> VulkanLibplaceboGuiImage::CreateOutput(
+    std::unique_ptr<VulkanOwnedImage>& image) noexcept
+{
+  constexpr auto required = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  if (!image || !image->IsValid() || OutputStorageFormat(image->Format()) == OutputStorage::NONE ||
+      (image->Usage() & required) != required)
+    return {};
+  try
+  {
+    auto owner = std::shared_ptr<VulkanLibplaceboGuiImage>(new VulkanLibplaceboGuiImage);
+    owner->m_outputImage = true;
+    owner->m_image = std::move(image);
+    return owner;
+  }
+  catch (...)
+  {
+    return {};
+  }
+}
+
 std::unique_ptr<VulkanOwnedImage> VulkanLibplaceboGuiImage::TakeNativeImage(
     std::shared_ptr<VulkanLibplaceboGuiImage>& owner) noexcept
 {
   if (!owner || owner.use_count() != 1 || owner->m_backend || owner->m_texture ||
       owner->m_ownershipSemaphore != VK_NULL_HANDLE || owner->m_accessActive ||
       owner->m_libplaceboOwned || owner->m_contained || owner->m_openReadAccesses != 0 ||
-      !owner->m_pendingReadCompletions.empty())
+      !owner->m_pendingReadCompletions.empty() || owner->m_outputCompletion.IsValid())
     return {};
   auto image = std::move(owner->m_image);
   owner.reset();
@@ -395,6 +438,19 @@ bool VulkanLibplaceboBackend::Initialize()
 bool VulkanLibplaceboBackend::RegisterGuiImage(
     const std::shared_ptr<VulkanLibplaceboGuiImage>& image, bool allowNewRegistration) noexcept
 {
+  return image && !image->m_outputImage && RegisterNativeImage(image, allowNewRegistration);
+}
+
+bool VulkanLibplaceboBackend::RegisterOutputImage(
+    const std::shared_ptr<VulkanLibplaceboGuiImage>& image, OutputFormatValidator validate) noexcept
+{
+  return image && image->m_outputImage && validate && RegisterNativeImage(image, true, validate);
+}
+
+bool VulkanLibplaceboBackend::RegisterNativeImage(
+    const std::shared_ptr<VulkanLibplaceboGuiImage>& image, bool allowNewRegistration,
+    OutputFormatValidator validate) noexcept
+{
   if (!image || !image->m_image || !image->m_image->IsValid() || !m_gpu || !m_vulkan ||
       !m_executionDomain.IsValid() || !m_api.wrapGuiImage || !m_api.destroyGuiTexture ||
       !m_api.createGuiOwnershipSemaphore || !m_api.destroyGuiOwnershipSemaphore ||
@@ -464,6 +520,87 @@ bool VulkanLibplaceboBackend::RegisterGuiImage(
   image->m_backend = this;
   image->m_ownershipSemaphore = ownershipSemaphore;
   image->m_ownershipSignalValue = 0;
+  // This is a newly wrapped, never released texture. Reading its immutable
+  // format metadata is not a texture operation; no GPU work can reference it.
+  if (image->m_outputImage &&
+      (!validate || !validate(OutputStorageFormat(native.Format()), image->m_texture)))
+  {
+    m_api.destroyGuiTexture(m_gpu, &image->m_texture);
+    if (image->m_texture)
+    {
+      image->m_contained = true;
+      return false;
+    }
+    m_api.destroyGuiOwnershipSemaphore(m_device->Get(), ownershipSemaphore, nullptr);
+    image->m_ownershipSemaphore = VK_NULL_HANDLE;
+    image->m_backend = nullptr;
+    m_guiImages.pop_back();
+    return false;
+  }
+  return true;
+}
+
+bool VulkanLibplaceboBackend::CanReleaseOutputImage(
+    const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+    const VulkanCompletionAuthority& completion) const noexcept
+{
+  return image && image->m_outputImage && image->m_image && image->m_image->IsValid() &&
+         image->m_backend == this && image->m_texture && m_gpu && m_device && m_vulkan &&
+         m_api.releaseGuiImage && m_api.holdGuiImage && m_api.flushOutput &&
+         image->m_ownershipSemaphore != VK_NULL_HANDLE &&
+         image->m_ownershipSignalValue != UINT64_MAX &&
+         image->m_retirementState == VulkanLibplaceboGuiImage::RetirementState::NONE &&
+         !image->m_contained && !image->m_accessActive && !image->m_libplaceboOwned &&
+         !image->m_outputCompletion.IsValid() && image->m_openReadAccesses == 0 &&
+         image->m_pendingReadCompletions.empty() && OutputLayoutSupported(image->m_image->Layout()) &&
+         completion.ExecutionContext() == m_identity && completion.Device() == m_device->Get() &&
+         completion.QueueAuthority() == &m_device->QueueAuthority() &&
+         completion.QueueCoordinate() == VulkanQueueCoordinate{m_device->GraphicsFamily(), 0} &&
+         m_device->QueueAuthority().Contains(completion.QueueCoordinate()) &&
+         std::find(m_guiImages.begin(), m_guiImages.end(), image) != m_guiImages.end();
+}
+
+bool VulkanLibplaceboBackend::ReleaseOutputImage(
+    const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+    const VulkanCompletionAuthority& completion) noexcept
+{
+  if (!CanReleaseOutputImage(image, completion))
+    return false;
+  pl_vulkan_release_params params{};
+  params.tex = image->m_texture;
+  params.layout = image->m_image->Layout();
+  params.qf = VK_QUEUE_FAMILY_IGNORED;
+  if (image->m_ownershipSignalValue)
+    params.semaphore = {image->m_ownershipSemaphore, image->m_ownershipSignalValue};
+  image->m_accessActive = true;
+  image->m_libplaceboOwned = true;
+  m_api.releaseGuiImage(m_gpu, &params);
+  return true;
+}
+
+bool VulkanLibplaceboBackend::HoldOutputImage(
+    const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept
+{
+  if (!image || !image->m_outputImage || image->m_backend != this || !image->m_texture ||
+      !image->m_accessActive || !image->m_libplaceboOwned || image->m_contained ||
+      !m_gpu || !m_api.flushOutput || !m_api.holdGuiImage ||
+      image->m_ownershipSemaphore == VK_NULL_HANDLE || image->m_ownershipSignalValue == UINT64_MAX)
+    return false;
+  m_api.flushOutput(m_gpu);
+  const uint64_t value = image->m_ownershipSignalValue + 1;
+  pl_vulkan_hold_params params{};
+  params.tex = image->m_texture;
+  params.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  params.qf = VK_QUEUE_FAMILY_IGNORED;
+  params.semaphore = {image->m_ownershipSemaphore, value};
+  if (!m_api.holdGuiImage(m_gpu, &params))
+  {
+    ContainGuiImage(image);
+    return false;
+  }
+  image->m_ownershipSignalValue = value;
+  image->m_libplaceboOwned = false;
+  // The pool retains accessActive until its exact accepted marker is observed.
   return true;
 }
 
@@ -471,8 +608,8 @@ bool VulkanLibplaceboBackend::ReleaseGuiImage(
     const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
     const VulkanCompletionAuthority& completion) noexcept
 {
-  if (!image || !image->m_image || !image->m_image->IsValid() || !m_gpu || !m_vulkan ||
-      !m_device || !m_executionDomain.IsValid() || !m_api.releaseGuiImage ||
+  if (!image || image->m_outputImage || !image->m_image || !image->m_image->IsValid() ||
+      !m_gpu || !m_vulkan || !m_device || !m_executionDomain.IsValid() || !m_api.releaseGuiImage ||
       image->m_contained || image->m_backend != this ||
       image->m_retirementState != VulkanLibplaceboGuiImage::RetirementState::NONE ||
       !image->m_texture || image->m_ownershipSemaphore == VK_NULL_HANDLE ||
@@ -519,8 +656,8 @@ bool VulkanLibplaceboBackend::ReleaseGuiImage(
 bool VulkanLibplaceboBackend::HoldGuiImage(
     const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept
 {
-  if (!image || !image->m_image || !image->m_image->IsValid() || !m_gpu || !m_vulkan ||
-      !m_api.holdGuiImage || image->m_openReadAccesses == 0 || !image->m_libplaceboOwned ||
+  if (!image || image->m_outputImage || !image->m_image || !image->m_image->IsValid() ||
+      !m_gpu || !m_vulkan || !m_api.holdGuiImage || image->m_openReadAccesses == 0 || !image->m_libplaceboOwned ||
       image->m_contained ||
       image->m_retirementState != VulkanLibplaceboGuiImage::RetirementState::NONE ||
       !image->m_texture ||
@@ -560,7 +697,7 @@ bool VulkanLibplaceboBackend::RecordGuiImageCompletion(
     const VulkanGpuCompletionDependency& dependency,
     const VulkanCompletionAuthority& completion) noexcept
 {
-  if (!image || !image->m_image || !image->m_texture || image->m_backend != this ||
+  if (!image || image->m_outputImage || !image->m_image || !image->m_texture || image->m_backend != this ||
       !image->m_accessActive || image->m_contained || !dependency.IsValid() || !m_device ||
       image->m_retirementState != VulkanLibplaceboGuiImage::RetirementState::NONE ||
       completion.ExecutionContext() != m_identity || completion.Device() != m_device->Get() ||
@@ -591,7 +728,7 @@ bool VulkanLibplaceboBackend::CompleteGuiImageAccess(
     const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
     const VulkanCompletionToken& token) noexcept
 {
-  if (!image || !image->m_image || !image->m_texture || image->m_backend != this ||
+  if (!image || image->m_outputImage || !image->m_image || !image->m_texture || image->m_backend != this ||
       image->m_contained || !image->m_accessActive || !token.IsValid() ||
       image->m_retirementState != VulkanLibplaceboGuiImage::RetirementState::NONE ||
       std::find(m_guiImages.begin(), m_guiImages.end(), image) == m_guiImages.end())
@@ -620,7 +757,7 @@ bool VulkanLibplaceboBackend::HasActiveGuiAccess() const noexcept
 {
   return std::any_of(m_guiImages.begin(), m_guiImages.end(), [](const auto& image) {
     return image && (image->m_accessActive || image->m_libplaceboOwned || image->m_contained ||
-                     image->m_openReadAccesses != 0 ||
+                     image->m_outputCompletion.IsValid() || image->m_openReadAccesses != 0 ||
                      !image->m_pendingReadCompletions.empty());
   });
 }
@@ -657,7 +794,9 @@ bool VulkanLibplaceboBackend::PrepareGuiImageForPermanentRetirement(
     // and observed bound, without another counter query or a host wait.
     // Never infer completion of an open, contained, or unmarked access.
     if (image->m_contained || image->m_libplaceboOwned || image->m_openReadAccesses != 0 ||
-        image->m_image->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        image->m_outputCompletion.IsValid() ||
+        (image->m_outputImage ? !OutputLayoutSupported(image->m_image->Layout())
+                             : image->m_image->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
       return false;
     if (!image->m_pendingReadCompletions.empty())
     {
@@ -790,6 +929,7 @@ bool VulkanLibplaceboBackend::AbandonGuiImagesForDeviceLoss(
     image->m_image->AbandonForDeviceTeardown();
     image->m_openReadAccesses = 0;
     image->m_pendingReadCompletions.clear();
+    image->m_outputCompletion = {};
     image->m_accessActive = false;
     image->m_libplaceboOwned = false;
     image->m_contained = false;
@@ -838,6 +978,7 @@ bool VulkanLibplaceboBackend::TryShutdown() noexcept
     image->m_backend = nullptr;
     image->m_openReadAccesses = 0;
     image->m_pendingReadCompletions.clear();
+    image->m_outputCompletion = {};
     image->m_accessActive = false;
     image->m_libplaceboOwned = false;
     // Backend replacement retires only this backend's wrapper. The native

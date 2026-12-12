@@ -2,6 +2,7 @@
 
 #include "VulkanImageLayout.h"
 #include "VulkanLibplaceboBackend.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
 #include "utils/FlightRecorder.h"
 
 #include <type_traits>
@@ -132,6 +133,26 @@ bool VulkanOffscreenTarget::RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& 
   // On first registration failure, restore the original unique owner. The
   // allocation address never changes. Do not disturb an existing association
   // when registration with a different backend is refused.
+  if (promote)
+    m_nativeImage = VulkanLibplaceboGuiImage::TakeNativeImage(m_guiImage);
+  return false;
+}
+
+bool VulkanOffscreenTarget::RegisterLibplaceboOutputImage(VulkanLibplaceboBackend& backend) noexcept
+{
+  if (m_state != VulkanOffscreenTargetState::READY || !m_image || !m_image->IsValid() ||
+      m_executionContext != backend.ExecutionContext())
+    return false;
+  const bool promote = !m_guiImage;
+  if (promote)
+  {
+    m_guiImage = VulkanLibplaceboGuiImage::CreateOutput(m_nativeImage);
+    if (!m_guiImage)
+      return false;
+  }
+  if (backend.RegisterOutputImage(
+          m_guiImage, KODI::VIDEO::LIBPLACEBO::IsLibplaceboRenderTargetTextureCompatible))
+    return true;
   if (promote)
     m_nativeImage = VulkanLibplaceboGuiImage::TakeNativeImage(m_guiImage);
   return false;

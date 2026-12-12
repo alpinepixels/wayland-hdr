@@ -1,10 +1,12 @@
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
+#include "rendering/vulkan/VulkanOutputTargetPool.h"
 #include "rendering/vulkan/VulkanDeferredRetirement.h"
 #include "rendering/vulkan/VulkanGuiResourceRetirement.h"
 
 #include "VulkanTestFixtureHelpers.h"
 
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -80,6 +82,14 @@ struct FakeState
   pl_vulkan_wrap_params guiWrap{};
   std::weak_ptr<VulkanLibplaceboGuiImage> watchedGuiImage;
   bool nativePinAtBackendDrain{};
+  std::deque<pl_fmt_t> outputFormats;
+  std::deque<pl_tex_t> outputTextures;
+  bool outputFormatCompatible{true};
+  uint32_t outputFlushes{};
+  uint32_t markerWaitCount{};
+  VkSemaphore markerWaitSemaphore{};
+  uint64_t markerWaitValue{};
+  uint64_t markerSignalValue{};
 };
 
 FakeState* g_state{};
@@ -146,8 +156,26 @@ pl_tex FakeWrapGui(pl_gpu, const pl_vulkan_wrap_params* params)
   g_state->guiWrap = *params;
   if (!g_state->wrapSucceeds)
     return nullptr;
-  const auto texture =
-      reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1234 + g_state->guiWrapCalls));
+  pl_tex texture{};
+  if (params->format == VK_FORMAT_R8G8B8A8_UNORM)
+  {
+    auto& fmt = g_state->outputFormats.emplace_back();
+    fmt.type = PL_FMT_UNORM;
+    fmt.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE);
+    fmt.num_components = g_state->outputFormatCompatible ? 4 : 3;
+    for (int i = 0; i < 4; ++i)
+    {
+      fmt.component_depth[i] = 8;
+      fmt.sample_order[i] = i;
+    }
+    auto& tex = g_state->outputTextures.emplace_back();
+    tex.params.format = &fmt;
+    tex.params.sampleable = true;
+    tex.params.renderable = true;
+    texture = &tex;
+  }
+  else
+    texture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1234 + g_state->guiWrapCalls));
   g_state->guiTextures.push_back(texture);
   g_state->nativeHeld[texture] = true;
   return texture;
@@ -208,6 +236,27 @@ void FakeDestroyGuiOwnershipSemaphore(VkDevice,
   ++g_state->guiSemaphoreDestroys;
 }
 
+void FakeFlushOutput(pl_gpu)
+{
+  ++g_state->outputFlushes;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CaptureOutputMarker(VkQueue, uint32_t count,
+                                                  const VkSubmitInfo* submit, VkFence)
+{
+  if (count != 1 || !submit || !submit->pNext)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  const auto* timeline = static_cast<const VkTimelineSemaphoreSubmitInfo*>(submit->pNext);
+  if (timeline->signalSemaphoreValueCount != 1 || !timeline->pSignalSemaphoreValues)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  g_state->markerWaitCount = submit->waitSemaphoreCount;
+  g_state->markerWaitSemaphore = submit->waitSemaphoreCount ? submit->pWaitSemaphores[0]
+                                                            : VK_NULL_HANDLE;
+  g_state->markerWaitValue = timeline->waitSemaphoreValueCount ? timeline->pWaitSemaphoreValues[0] : 0;
+  g_state->markerSignalValue = timeline->pSignalSemaphoreValues[0];
+  return TEST::g_state->markerResult;
+}
+
 VulkanLibplaceboApi Api()
 {
   return {FakeCreateLog,
@@ -220,7 +269,8 @@ VulkanLibplaceboApi Api()
           FakeHoldGui,
           FakeCreateGuiOwnershipSemaphore,
           FakeDestroyGuiOwnershipSemaphore,
-          FakePollGuiTexture};
+          FakePollGuiTexture,
+          FakeFlushOutput};
 }
 
 GraphicsExecutionContextIdentity Identity(uint64_t generation = 17)
@@ -1059,4 +1109,157 @@ TEST_F(VulkanLibplaceboGuiImageTest, InvalidAndFailedAdmissionPreserveOwner)
   EXPECT_EQ(state.guiWrapCalls, 2);
   EXPECT_TRUE(backend.backend->TryShutdown());
   EXPECT_EQ(state.guiDropCalls, 1);
+}
+
+
+TEST_F(VulkanLibplaceboGuiImageTest, OutputWriteReusesExactAllocationAndWaitsForOwnership)
+{
+  auto device = MakeDevice();
+  auto backend = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(backend.Succeeded());
+  ASSERT_TRUE(Bind(*backend.backend));
+  auto completionApi = TEST::CompletionApi();
+  completionApi.queueSubmit = CaptureOutputMarker;
+  VulkanCompletionAuthority completion(DeviceHandle, device->QueueAuthority(), Identity(), {3, 0},
+                                       UINT64_MAX, completionApi);
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCommandPool commands(DeviceHandle, device->QueueAuthority(), Identity(), {3, 0}, 1,
+                             TEST::CommandApi());
+  constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  auto native = MakeImage(Identity(), VK_FORMAT_R8G8B8A8_UNORM, usage);
+  ASSERT_TRUE(native);
+  const auto image = native->Image();
+  const auto view = native->View();
+  const auto generation = native->Generation();
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(std::move(native), commands,
+                                                               completion, Identity(), TEST::OffscreenApi()));
+  auto pool = std::make_unique<VulkanOutputTargetPool>(std::move(targets), completion, Identity(),
+                                                      VkExtent2D{64, 48}, VK_FORMAT_R8G8B8A8_UNORM, 1);
+  ASSERT_TRUE(pool->IsValid());
+  imageState.counter = 0;
+  pl_tex firstTexture{};
+  VulkanOutputTargetHandle firstHandle;
+  for (uint64_t cycle = 1; cycle <= 2; ++cycle)
+  {
+    VulkanOutputTargetLease lease;
+    ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+    EXPECT_EQ(lease.View().image, image);
+    EXPECT_EQ(lease.View().imageView, view);
+    EXPECT_EQ(lease.Handle().imageGeneration, generation);
+    if (cycle == 1)
+      firstHandle = lease.Handle();
+    else
+      EXPECT_NE(firstHandle, lease.Handle());
+    const auto texture = lease.BeginLibplaceboWrite(*backend.backend);
+    ASSERT_NE(texture, nullptr);
+    if (cycle == 1)
+      firstTexture = texture;
+    EXPECT_EQ(firstTexture, texture);
+    EXPECT_EQ(state.guiWrapCalls, 1);
+    EXPECT_EQ(state.guiWrap.image, image);
+    EXPECT_EQ(state.guiWrap.usage, usage);
+    EXPECT_EQ(lease.BeginLibplaceboWrite(*backend.backend), nullptr);
+    EXPECT_EQ(lease.ReleaseAcquired(), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+    EXPECT_FALSE(backend.backend->CanShutdown());
+    EXPECT_FALSE(pool->PrepareForLibplaceboRetirement());
+    ASSERT_EQ(lease.FinishLibplaceboWrite(), VulkanOutputTargetPoolStatus::PENDING);
+    ASSERT_EQ(state.guiHolds.size(), cycle);
+    EXPECT_EQ(state.guiHolds.back().layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EXPECT_EQ(state.guiHolds.back().semaphore.value, cycle);
+    EXPECT_EQ(state.markerWaitCount, 1U);
+    EXPECT_EQ(state.markerWaitSemaphore, state.guiHolds.back().semaphore.sem);
+    EXPECT_EQ(state.markerWaitValue, cycle);
+    EXPECT_EQ(state.outputFlushes, cycle);
+    EXPECT_EQ(lease.FinishLibplaceboWrite(), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+    EXPECT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::PENDING);
+    EXPECT_FALSE(backend.backend->CanShutdown());
+    EXPECT_FALSE(pool->HasFreeTarget());
+    imageState.counter = state.markerSignalValue;
+    ASSERT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+    EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    EXPECT_TRUE(backend.backend->CanShutdown());
+    ASSERT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  }
+  ASSERT_EQ(state.guiReleases.size(), 2U);
+  EXPECT_EQ(state.guiReleases[0].layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(state.guiReleases[1].layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(state.guiReleases[1].semaphore.value, 1U);
+  EXPECT_EQ(imageState.imageCreate, 1);
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  EXPECT_FALSE(pool->PrepareForLibplaceboRetirement());
+  EXPECT_FALSE(pool->HasFreeTarget());
+  VulkanOutputTargetLease revoked;
+  EXPECT_EQ(pool->Acquire(revoked), VulkanOutputTargetPoolStatus::INVALID_POOL);
+  state.guiTextureBusy = true;
+  EXPECT_FALSE(pool->PrepareForLibplaceboRetirement());
+  EXPECT_EQ(state.guiDropCalls, 0);
+  EXPECT_FALSE(backend.backend->CanShutdown());
+  state.guiTextureBusy = false;
+  ASSERT_TRUE(pool->PrepareForLibplaceboRetirement());
+  EXPECT_EQ(state.guiReleases.size(), 3U);
+  EXPECT_EQ(state.guiTexturePollHandles, (std::vector<pl_tex>{firstTexture, firstTexture}));
+  EXPECT_EQ(state.guiTexturePollSawNativeHeld, (std::vector<bool>{false, false}));
+  EXPECT_EQ(state.guiDropCalls, 1);
+  EXPECT_EQ(state.guiSemaphoreDestroys, 1);
+  EXPECT_TRUE(backend.backend->CanShutdown());
+  pool.reset();
+  EXPECT_EQ(imageState.imageDestroy, 1);
+  EXPECT_EQ(imageState.viewDestroy, 1);
+  EXPECT_TRUE(backend.backend->TryShutdown());
+}
+
+TEST_F(VulkanLibplaceboGuiImageTest, OutputWriteRejectsIncompatibleFormatAndContainsMarkerFailure)
+{
+  auto device = MakeDevice(Identity(), QueueHandle, {}, FakeDeviceLostOnWaitIdle);
+  auto backend = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(backend.Succeeded());
+  ASSERT_TRUE(Bind(*backend.backend));
+  auto completionApi = TEST::CompletionApi();
+  completionApi.queueSubmit = CaptureOutputMarker;
+  VulkanCompletionAuthority completion(DeviceHandle, device->QueueAuthority(), Identity(), {3, 0},
+                                       UINT64_MAX, completionApi);
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCommandPool commands(DeviceHandle, device->QueueAuthority(), Identity(), {3, 0}, 1,
+                             TEST::CommandApi());
+  constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  auto native = MakeImage(Identity(), VK_FORMAT_R8G8B8A8_UNORM, usage);
+  ASSERT_TRUE(native);
+  const auto image = native->Image();
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(std::move(native), commands,
+                                                               completion, Identity(), TEST::OffscreenApi()));
+  VulkanOutputTargetPool pool(std::move(targets), completion, Identity(), {64, 48},
+                              VK_FORMAT_R8G8B8A8_UNORM, 1);
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool.Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  state.outputFormatCompatible = false;
+  EXPECT_EQ(lease.BeginLibplaceboWrite(*backend.backend), nullptr);
+  EXPECT_EQ(state.guiReleases.size(), 0U);
+  EXPECT_EQ(state.guiDropCalls, 1);
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  EXPECT_EQ(lease.View().image, image);
+  EXPECT_TRUE(backend.backend->CanShutdown());
+  state.outputFormatCompatible = true;
+  ASSERT_NE(lease.BeginLibplaceboWrite(*backend.backend), nullptr);
+  imageState.counter = 0;
+  imageState.markerResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(lease.FinishLibplaceboWrite(), VulkanOutputTargetPoolStatus::CONTAINED);
+  EXPECT_FALSE(lease.IsValid());
+  EXPECT_FALSE(pool.HasFreeTarget());
+  EXPECT_FALSE(backend.backend->CanShutdown());
+  EXPECT_FALSE(pool.PrepareForLibplaceboRetirement());
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  EXPECT_EQ(state.guiDropCalls, 1);
+  auto terminal = device->EstablishTerminalTeardownAuthority();
+  ASSERT_TRUE(terminal.authority.has_value());
+  ASSERT_EQ(terminal.authority->Disposition(), VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN);
+  ASSERT_TRUE(VulkanLibplaceboBackendTestAccess::AbandonForDeviceLoss(*backend.backend,
+                                                                    *terminal.authority));
+  EXPECT_TRUE(backend.backend->TryShutdown());
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  EXPECT_EQ(state.guiDropCalls, 2);
+  EXPECT_EQ(state.guiTexturePollHandles.size(), 0U);
 }

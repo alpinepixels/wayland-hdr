@@ -1,5 +1,7 @@
 #include "VulkanOutputTargetPool.h"
 
+#include "VulkanLibplaceboBackend.h"
+
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
@@ -92,6 +94,18 @@ std::optional<VulkanOutputExternalWriteView> VulkanOutputTargetLease::ObserveExt
 bool VulkanOutputTargetLease::BeginExternalWrite() noexcept
 {
   return m_pool && m_pool->BeginExternalWrite(*this);
+}
+
+const pl_tex_t* VulkanOutputTargetLease::BeginLibplaceboWrite(
+    VulkanLibplaceboBackend& backend) noexcept
+{
+  return m_pool ? m_pool->BeginLibplaceboWrite(*this, backend) : nullptr;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::FinishLibplaceboWrite() noexcept
+{
+  return m_pool ? m_pool->FinishLibplaceboWrite(*this)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
 }
 
 VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkExternalWriteSubmitted(
@@ -233,7 +247,7 @@ VulkanOutputTargetPool::~VulkanOutputTargetPool()
 
 bool VulkanOutputTargetPool::HasFreeTarget() const noexcept
 {
-  if (!m_valid)
+  if (!m_valid || m_libplaceboRetiring)
     return false;
   if (std::any_of(m_targets.begin(), m_targets.end(), [](const Target& target) {
         return target.state == VulkanOutputTargetState::FREE;
@@ -256,7 +270,7 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Acquire(
     VulkanOutputTargetLease& lease) noexcept
 {
   lease = {};
-  if (!m_valid)
+  if (!m_valid || m_libplaceboRetiring)
     return VulkanOutputTargetPoolStatus::INVALID_POOL;
   for (auto& target : m_targets)
   {
@@ -295,7 +309,7 @@ std::optional<VulkanOutputExternalWriteView> VulkanOutputTargetPool::ObserveExte
     const VulkanOutputTargetLease& lease) const noexcept
 {
   const auto* target = Find(lease.m_handle);
-  if (!m_valid || lease.m_pool != this || !lease.m_active || !target ||
+  if (!m_valid || m_libplaceboRetiring || lease.m_pool != this || !lease.m_active || !target ||
       target->state != VulkanOutputTargetState::ACQUIRED || !target->target ||
       !target->target->IsValid() || !target->view.IsValid() ||
       target->view.handle != lease.m_handle || target->token.IsValid())
@@ -326,6 +340,48 @@ bool VulkanOutputTargetPool::BeginExternalWrite(const VulkanOutputTargetLease& l
   return true;
 }
 
+const pl_tex_t* VulkanOutputTargetPool::BeginLibplaceboWrite(
+    const VulkanOutputTargetLease& lease, VulkanLibplaceboBackend& backend) noexcept
+{
+  if (!ObserveExternalWriteTarget(lease) || !m_completion)
+    return nullptr;
+  auto* target = Find(lease.m_handle);
+  auto* resource = target->target->Resource();
+  if (!resource->RegisterLibplaceboOutputImage(backend) ||
+      !backend.CanReleaseOutputImage(resource->m_guiImage, *m_completion))
+    return nullptr;
+  if (!BeginExternalWrite(lease))
+    return nullptr;
+  target->libplaceboWrite = true;
+  if (!backend.ReleaseOutputImage(resource->m_guiImage, *m_completion))
+  {
+    Contain(*target);
+    return nullptr;
+  }
+  return resource->m_guiImage->m_texture;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::FinishLibplaceboWrite(
+    VulkanOutputTargetLease& lease) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!lease.IsValid() || lease.m_pool != this || !target || !target->libplaceboWrite ||
+      target->state != VulkanOutputTargetState::EXTERNAL_WRITE || !target->target || !m_completion)
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  auto& image = target->target->Resource()->m_guiImage;
+  if (!image || !image->m_backend || !image->m_backend->HoldOutputImage(image))
+    return ContainAfterIssue(lease);
+  VulkanGpuCompletionDependency dependency;
+  // The same semantic marker used by this pool now explicitly waits for the
+  // returned image's hold signal. A mere later graphics-queue marker is not proof.
+  if (m_completion->IssueMarkerAfterWait(dependency, image->m_ownershipSemaphore,
+                                          image->m_ownershipSignalValue) !=
+      VulkanCompletionIssueStatus::SUCCESS)
+    return ContainAfterIssue(lease);
+  image->m_outputCompletion = dependency.Token();
+  return MarkExternalWriteSubmitted(lease, dependency);
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkExternalWriteSubmitted(
     VulkanOutputTargetLease& lease, const VulkanGpuCompletionDependency& dependency) noexcept
 {
@@ -334,7 +390,11 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkExternalWriteSubmitted(
       target->state != VulkanOutputTargetState::EXTERNAL_WRITE)
     return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
   const auto& token = dependency.Token();
-  if (!dependency.IsValid() || !ValidToken(token, *m_completion, m_executionContext) ||
+  const auto* resource = target->target ? target->target->Resource() : nullptr;
+  if ((target->libplaceboWrite &&
+       (!resource || !resource->m_guiImage || resource->m_guiImage->m_libplaceboOwned ||
+        resource->m_guiImage->m_outputCompletion != token)) ||
+      !dependency.IsValid() || !ValidToken(token, *m_completion, m_executionContext) ||
       token.timelineValue <= target->externalWriteMarkerFloor ||
       token.timelineValue > m_completion->LastAllocatedValue())
   {
@@ -415,6 +475,25 @@ bool VulkanOutputTargetPool::HasOutstandingOwnership() const noexcept
   return false;
 }
 
+bool VulkanOutputTargetPool::PrepareForLibplaceboRetirement() noexcept
+{
+  if (HasOutstandingOwnership())
+    return false;
+  if (!m_libplaceboRetiring && std::none_of(m_targets.begin(), m_targets.end(), [](const auto& t) {
+        return t.target && t.target->Resource() && t.target->Resource()->m_guiImage;
+      }))
+    return true;
+  m_libplaceboRetiring = true;
+  bool ready = true;
+  for (auto& target : m_targets)
+  {
+    if (target.target && target.target->Resource() &&
+        !target.target->Resource()->PrepareForPermanentRetirement())
+      ready = false;
+  }
+  return ready;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Poll(
     const VulkanOutputTargetHandle& handle) noexcept
 {
@@ -433,14 +512,30 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::PollTarget(Target& target) 
   {
     if (target.externalWriteLayoutPending)
     {
-      // The external adapter promises an exact shader-read ownership return.
-      // Do not update the native layout tracker merely on accepted GPU issue.
-      if (!target.target || !target.target->Resource() ||
-          !target.target->Resource()->CommitRecordedLayout(
-              target.view.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+      auto* resource = target.target ? target.target->Resource() : nullptr;
+      if (target.libplaceboWrite)
+      {
+        const auto image = resource ? resource->m_guiImage : nullptr;
+        if (!image || !image->m_outputImage || !image->m_accessActive || image->m_libplaceboOwned ||
+            image->m_contained || image->m_outputCompletion != target.token)
+        {
+          Contain(target);
+          return VulkanOutputTargetPoolStatus::CONTAINED;
+        }
+      }
+      // Commit the native layout only after exact ownership and completion validation.
+      if (!resource || !resource->CommitRecordedLayout(
+                           target.view.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
       {
         Contain(target);
         return VulkanOutputTargetPoolStatus::CONTAINED;
+      }
+      if (target.libplaceboWrite)
+      {
+        auto& image = resource->m_guiImage;
+        image->m_outputCompletion = {};
+        image->m_accessActive = false;
+        target.libplaceboWrite = false;
       }
       target.view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       target.externalWriteLayoutPending = false;
@@ -612,7 +707,20 @@ void VulkanOutputTargetPool::Contain(Target& target) noexcept
   const auto before = target.state;
   const auto completion = target.token;
   if (target.target)
-    target.target->Contain();
+  {
+    auto* resource = target.target->Resource();
+    if (resource && resource->m_guiImage && resource->m_guiImage->m_backend)
+    {
+      // A wrapped native allocation must remain pinned while the backend may still
+      // reference it. Device-loss abandonment has its own exact terminal authority.
+      auto& image = resource->m_guiImage;
+      if (image->m_image && image->m_image->IsValid())
+        image->m_backend->ContainGuiImage(image);
+    }
+    else
+      target.target->Contain();
+  }
+  target.libplaceboWrite = false;
   target.state = VulkanOutputTargetState::RETIRING;
   target.token = {};
   target.externalWriteLayoutPending = false;

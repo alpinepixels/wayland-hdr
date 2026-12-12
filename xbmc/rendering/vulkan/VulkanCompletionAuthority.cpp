@@ -287,6 +287,13 @@ VulkanCompletionCreateStatus VulkanCompletionAuthority::Initialize() noexcept
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
     VulkanCompletionToken& token, uint64_t* queueSubmissionSequence) noexcept
 {
+  return IssueMarkerImpl(token, queueSubmissionSequence, VK_NULL_HANDLE, 0);
+}
+
+VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerImpl(
+    VulkanCompletionToken& token, uint64_t* queueSubmissionSequence,
+    VkSemaphore waitSemaphore, uint64_t waitValue) noexcept
+{
   if (queueSubmissionSequence)
     *queueSubmissionSequence = 0;
   const auto status = ReserveMarker(token);
@@ -309,6 +316,15 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
   VkSubmitInfo submitInfo{};
   submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
   submitInfo.pNext = &timelineInfo;
+  const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  if (waitSemaphore != VK_NULL_HANDLE)
+  {
+    timelineInfo.waitSemaphoreValueCount = 1;
+    timelineInfo.pWaitSemaphoreValues = &waitValue;
+    submitInfo.waitSemaphoreCount = 1;
+    submitInfo.pWaitSemaphores = &waitSemaphore;
+    submitInfo.pWaitDstStageMask = &waitStage;
+  }
   submitInfo.signalSemaphoreCount = 1;
   submitInfo.pSignalSemaphores = &m_semaphore;
   const uint64_t submitSequence = KODI::UTILS::FlightRecorderIsEnabled()
@@ -354,6 +370,19 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerWithDependency
   dependency = {};
   VulkanCompletionToken token;
   const auto status = IssueMarker(token);
+  if (status == VulkanCompletionIssueStatus::SUCCESS)
+    dependency = VulkanGpuCompletionDependency{token};
+  return status;
+}
+
+VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerAfterWait(
+    VulkanGpuCompletionDependency& dependency, VkSemaphore semaphore, uint64_t value) noexcept
+{
+  dependency = {};
+  if (semaphore == VK_NULL_HANDLE || semaphore == m_semaphore || value == 0)
+    return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
+  VulkanCompletionToken token;
+  const auto status = IssueMarkerImpl(token, nullptr, semaphore, value);
   if (status == VulkanCompletionIssueStatus::SUCCESS)
     dependency = VulkanGpuCompletionDependency{token};
   return status;
