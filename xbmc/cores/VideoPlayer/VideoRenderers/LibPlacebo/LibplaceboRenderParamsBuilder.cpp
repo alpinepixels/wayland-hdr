@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -255,6 +256,123 @@ bool GlslFloatLiteral(float value, std::string& literal)
   if (literal.find_first_of(".eE") == std::string::npos)
     literal += ".0";
   return true;
+}
+
+constexpr uint64_t LINEAR_COMPOSITION_HOOK_SIGNATURE = UINT64_C(0x4b4f444947334c31);
+using LinearCompositionState = LibplaceboPreparedRenderParams::LinearCompositionState;
+
+bool IsRgba16FloatTexture(pl_tex texture, bool sampleable)
+{
+  if (!texture || !texture->params.format || texture->params.w <= 0 ||
+      texture->params.h <= 0 || texture->params.d != 0)
+    return false;
+  const auto& params = texture->params;
+  const auto& format = *params.format;
+  return format.type == PL_FMT_FLOAT && format.num_components == 4 &&
+         format.num_planes == 0 &&
+         std::all_of(std::begin(format.component_depth), std::end(format.component_depth),
+                     [](int depth) { return depth == 16; }) &&
+         (sampleable ? params.sampleable && texture->sampler_type == PL_SAMPLER_NORMAL
+                     : params.renderable);
+}
+
+void ResetLinearComposition(void* priv)
+{
+  if (auto* state = static_cast<LinearCompositionState*>(priv))
+    state->status = LibplaceboCompositionHookStatus::NOT_INVOKED;
+}
+
+pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
+{
+  auto* const state = static_cast<LinearCompositionState*>(priv);
+  if (!state)
+    return FailedHdr10ContainmentHook();
+  const bool firstInvocation = state->status == LibplaceboCompositionHookStatus::NOT_INVOKED;
+  // Fail closed on duplicate invocation or failure, until the renderer resets the hook.
+  state->status = LibplaceboCompositionHookStatus::FAILED;
+  if (!firstInvocation || !params || !params->sh || params->gpu != state->request.gpu ||
+      params->stage != PL_HOOK_OUTPUT || params->repr.sys != PL_COLOR_SYSTEM_RGB ||
+      params->repr.levels != PL_COLOR_LEVELS_FULL ||
+      params->color.primaries != PL_COLOR_PRIM_BT_2020 ||
+      params->color.transfer != PL_COLOR_TRC_LINEAR || params->components != 3 ||
+      (state->containment &&
+       state->containment->appliedStages != state->containment->requiredStages) ||
+      (state->referenceWhite && !state->referenceWhite->applied))
+    return FailedHdr10ContainmentHook();
+
+  const int width = state->request.targetTexture->params.w;
+  const int height = state->request.targetTexture->params.h;
+  if (params->dst_rect.x0 != 0 || params->dst_rect.y0 != 0 ||
+      params->dst_rect.x1 != width || params->dst_rect.y1 != height)
+    return FailedHdr10ContainmentHook();
+  int shaderWidth{}, shaderHeight{};
+  const bool sized = pl_shader_output_size(params->sh, &shaderWidth, &shaderHeight);
+  if ((sized && (shaderWidth != width || shaderHeight != height)) ||
+      (!sized && (pl_rect_w(params->rect) != width || pl_rect_h(params->rect) != height)))
+    return FailedHdr10ContainmentHook();
+
+  const auto uvFormat = pl_find_vertex_fmt(params->gpu, PL_FMT_FLOAT, 2);
+  if (!uvFormat)
+    return FailedHdr10ContainmentHook();
+  const float top = state->request.rowOrder == LibplaceboGuiRowOrder::REVERSE_DESTINATION
+                        ? 1.0F : 0.0F;
+  const float bottom = 1.0F - top;
+  const float uv[4][2]{{0.0F, top}, {1.0F, top}, {0.0F, bottom}, {1.0F, bottom}};
+  pl_shader_va coordinates{};
+  coordinates.attr.name = "kodiG3GuiUv";
+  coordinates.attr.fmt = uvFormat;
+  for (int i = 0; i < 4; ++i)
+    coordinates.data[i] = uv[i];
+
+  pl_shader_desc descriptor{};
+  descriptor.desc.name = "kodiG3Gui";
+  descriptor.desc.type = PL_DESC_SAMPLED_TEX;
+  descriptor.binding.object = state->request.guiTexture;
+  descriptor.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+  descriptor.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+  pl_shader_var whiteScale{};
+  whiteScale.var = pl_var_float("kodiG3WhiteScale");
+  whiteScale.data = &state->guiWhiteScale;
+  whiteScale.dynamic = true;
+
+  // Same coefficients and 203-nit working scale as the native Vulkan compositor.
+  // Do not introduce either of the legacy FP16 rounding boundaries.
+  constexpr const char* body =
+      "vec4 gui = textureLod(kodiG3Gui, kodiG3GuiUv, 0.0);\n"
+      "vec3 mapped = vec3(dot(vec3(0.6274040,0.3292820,0.0433136),gui.rgb),\n"
+      "                   dot(vec3(0.0690970,0.9195400,0.0113620),gui.rgb),\n"
+      "                   dot(vec3(0.0163916,0.0880132,0.8955950),gui.rgb)) "
+      "* kodiG3WhiteScale;\n"
+      "color.rgb = mapped + color.rgb * (1.0 - gui.a);\n"
+      "color.a = 1.0;";
+  pl_custom_shader shader{};
+  shader.description = "Kodi G3 linear retained GUI source over";
+  shader.body = body;
+  shader.input = PL_SHADER_SIG_COLOR;
+  shader.output = PL_SHADER_SIG_COLOR;
+  shader.descriptors = &descriptor;
+  shader.num_descriptors = 1;
+  shader.variables = &whiteScale;
+  shader.num_variables = 1;
+  shader.vertex_attribs = &coordinates;
+  shader.num_vertex_attribs = 1;
+  if (!sized)
+  {
+    shader.output_w = width;
+    shader.output_h = height;
+  }
+  if (!pl_shader_custom(params->sh, &shader))
+    return FailedHdr10ContainmentHook();
+
+  state->status = LibplaceboCompositionHookStatus::APPLIED;
+  pl_hook_res result{};
+  result.output = PL_HOOK_SIG_COLOR;
+  result.sh = params->sh;
+  result.repr = params->repr;
+  result.color = params->color;
+  result.components = params->components;
+  result.rect = params->rect;
+  return result;
 }
 
 bool IsOnlyHdr10ContainmentHook(const pl_render_params& params)
@@ -933,6 +1051,76 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::Build(
   if (auto deband = MakeDebandParams(request.processing.reconstruction.deband))
     prepared.AttachDeband(std::move(deband));
   return {LibplaceboRenderParamsBuildStatus::SUCCESS, std::move(prepared)};
+}
+
+LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinearComposition(
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    RendererFieldRealizationIdentity fieldRealization,
+    bool enableHdr10Containment,
+    const LibplaceboLinearCompositionRequest& composition) const
+{
+  using namespace KODI::VIDEO;
+  const auto reject = [] { return LibplaceboRenderParamsBuildResult{}; };
+  const GuiCompositionColorDomain linear709{GuiColorModel::RGB, GuiColorPrimaries::BT709,
+                                             GuiColorTransfer::LINEAR,
+                                             GuiColorDomainQualification::QUALIFIED};
+  if (request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
+      request.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+      request.desiredOutput.renderTarget.mode !=
+          VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
+      !request.outputEnvironment || !request.outputEnvironment->HasAuthoritativeGuiFacts() ||
+      !request.outputEnvironment->IsValidForDisplay(request.displayGeneration) ||
+      request.outputEnvironment->guiReferenceWhiteProvenance == GuiReferenceWhiteProvenance::NONE ||
+      fieldRealization.field != RendererFieldSelection::FULL ||
+      fieldRealization.pass != RendererFieldPass::FRAME ||
+      request.scanMode != SourceScanMode::PROGRESSIVE ||
+      !composition.gpu || composition.guiTexture == composition.targetTexture ||
+      composition.guiDomain != linear709 ||
+      composition.guiAlpha != GuiCompositeAlphaSemantics::Canonical() ||
+      (composition.rowOrder != LibplaceboGuiRowOrder::MATCH_DESTINATION &&
+       composition.rowOrder != LibplaceboGuiRowOrder::REVERSE_DESTINATION) ||
+      !IsRgba16FloatTexture(composition.guiTexture, true) ||
+      !IsRgba16FloatTexture(composition.targetTexture, false) ||
+      composition.guiTexture->params.w != composition.targetTexture->params.w ||
+      composition.guiTexture->params.h != composition.targetTexture->params.h)
+    return reject();
+  const float white = *request.outputEnvironment->guiReferenceWhiteNits;
+  const float scale = HdrLinearWorkingScale::NitsToWorkingUnits(white);
+  if (!std::isfinite(scale) || scale <= 0.0F ||
+      static_cast<double>(white) > HDR10_PQ_OUTPUT_MAX_NITS)
+    return reject();
+  if (request.outputProcessingIntent &&
+      request.outputProcessingIntent->guiReferenceWhiteNits != white)
+    return reject();
+
+  auto result = Build(request, fieldRealization, enableHdr10Containment);
+  if (!result.IsSuccess() || !result.prepared)
+    return result;
+  auto& prepared = *result.prepared;
+  // Only append to the existing builder-owned hook set, after all video-specific
+  // OUTPUT operations. Never grant the augmented set sampler-family evidence.
+  const int count = prepared.m_params.num_hooks;
+  if (count < 0 || count > 1 || (count == 1 && !prepared.m_containmentHook))
+    return reject();
+  prepared.m_linearComposition = std::make_unique<LinearCompositionState>(
+      LinearCompositionState{composition, scale, prepared.m_containmentState.get(),
+                             prepared.m_referenceWhiteState.get()});
+  prepared.m_linearCompositionHook = std::make_unique<pl_hook>();
+  auto& hook = *prepared.m_linearCompositionHook;
+  hook.stages = PL_HOOK_OUTPUT;
+  hook.input = PL_HOOK_SIG_COLOR;
+  hook.priv = prepared.m_linearComposition.get();
+  hook.reset = ResetLinearComposition;
+  hook.hook = ApplyLinearComposition;
+  hook.signature = LINEAR_COMPOSITION_HOOK_SIGNATURE;
+  auto hooks = std::make_unique<const pl_hook*[]>(count + 1);
+  if (count == 1)
+    hooks[0] = prepared.m_containmentHook.get();
+  hooks[count] = &hook;
+  prepared.m_hookArray = std::move(hooks);
+  prepared.m_params.hooks = prepared.m_hookArray.get();
+  prepared.m_params.num_hooks = count + 1;
+  return result;
 }
 
 KODI::VIDEO::VideoSignalContainmentQualification

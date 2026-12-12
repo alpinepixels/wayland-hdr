@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #pragma once
 
+#include "cores/VideoPlayer/GuiCompositionAlphaBlend.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoSignalEnvelope.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
@@ -59,6 +60,35 @@ struct LibplaceboSamplerFamilyQualification
   [[nodiscard]] bool IsValid() const noexcept { return evidence.IsValid(); }
 };
 
+// The dormant full-canvas linear composition primitive borrows these textures.
+// This is NOT a GUI lease or an admission to the playback transaction. The caller
+// must establish lifetime, GPU ownership, orientation and destination identity
+// before using it. No production caller is admitted in this slice.
+enum class LibplaceboGuiRowOrder
+{
+  UNKNOWN,
+  MATCH_DESTINATION,
+  REVERSE_DESTINATION,
+};
+
+struct LibplaceboLinearCompositionRequest
+{
+  pl_gpu gpu{};
+  pl_tex guiTexture{};
+  pl_tex targetTexture{};
+  GuiCompositionColorDomain guiDomain;
+  GuiCompositeAlphaSemantics guiAlpha;
+  LibplaceboGuiRowOrder rowOrder{LibplaceboGuiRowOrder::UNKNOWN};
+};
+
+enum class LibplaceboCompositionHookStatus
+{
+  NOT_REQUESTED,
+  NOT_INVOKED,
+  APPLIED,
+  FAILED,
+};
+
 /*!\brief Move-only call-scoped libplacebo render parameters.
  *
  * pl_render_params stores pointers. The color-map allocation is deliberately
@@ -85,12 +115,29 @@ public:
     std::string shaderBody;
   };
 
+  // Heap-backed, call-scoped immutable inputs and per-render callback evidence.
+  struct LinearCompositionState
+  {
+    const LibplaceboLinearCompositionRequest request;
+    const float guiWhiteScale;
+    const ContainmentState* const containment;
+    const ReferenceWhiteState* const referenceWhite;
+    LibplaceboCompositionHookStatus status{LibplaceboCompositionHookStatus::NOT_INVOKED};
+  };
+
   LibplaceboPreparedRenderParams(const LibplaceboPreparedRenderParams&) = delete;
   LibplaceboPreparedRenderParams& operator=(const LibplaceboPreparedRenderParams&) = delete;
   LibplaceboPreparedRenderParams(LibplaceboPreparedRenderParams&&) noexcept = default;
   LibplaceboPreparedRenderParams& operator=(LibplaceboPreparedRenderParams&&) noexcept = default;
 
   [[nodiscard]] const pl_render_params& Params() const { return m_params; }
+  // Callback evidence only: APPLIED is not evidence of dispatch or completion.
+  [[nodiscard]] LibplaceboCompositionHookStatus LinearCompositionHookStatus() const noexcept
+  {
+    return m_linearComposition ? m_linearComposition->status
+                               : LibplaceboCompositionHookStatus::NOT_REQUESTED;
+  }
+
   [[nodiscard]] bool Hdr10ContainmentEnabled() const noexcept
   {
     return m_containmentState && m_containmentState->enabled &&
@@ -171,6 +218,8 @@ private:
   std::unique_ptr<ContainmentState> m_containmentState;
   std::unique_ptr<ReferenceWhiteState> m_referenceWhiteState;
   std::unique_ptr<pl_hook> m_containmentHook;
+  std::unique_ptr<LinearCompositionState> m_linearComposition;
+  std::unique_ptr<pl_hook> m_linearCompositionHook;
   // Heap-backed because pl_render_params retains this pointer across moves.
   std::unique_ptr<const pl_hook*[]> m_hookArray;
   pl_render_params m_params{};
@@ -205,6 +254,13 @@ public:
       const KODI::VIDEO::VideoColorRenderRequest& request,
       RendererFieldRealizationIdentity fieldRealization = {},
       bool enableHdr10Containment = false) const;
+  // Isolated foundation only. Full-canvas, opaque-video, full-range linear BT.2020
+  // FP16 output in Kodi's 203-nit working units. No production caller yet.
+  [[nodiscard]] LibplaceboRenderParamsBuildResult BuildWithLinearComposition(
+      const KODI::VIDEO::VideoColorRenderRequest& request,
+      RendererFieldRealizationIdentity fieldRealization,
+      bool enableHdr10Containment,
+      const LibplaceboLinearCompositionRequest& composition) const;
   [[nodiscard]] LibplaceboRenderParamsBuildResult BuildDirect(
       const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
       RendererFieldRealizationIdentity fieldRealization = {}) const;
