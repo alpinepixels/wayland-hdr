@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VulkanDevice.h"
+#include "VulkanCompletionAuthority.h"
 #include "VulkanOwnedImage.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/ExternalImageDeviceDomain.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboBackend.h"
@@ -30,6 +31,8 @@ enum class VulkanLibplaceboBackendStatus
 };
 
 class VulkanLibplaceboBackend;
+class VulkanGuiTargetPool;
+class VulkanGuiLibplaceboReadAccess;
 
 #if PL_API_VER >= 351
 // Only serialized/compiled libplacebo objects, never renderer or device ownership.
@@ -109,9 +112,22 @@ public:
 
 private:
   friend class VulkanLibplaceboBackend;
+  friend class VulkanGuiLibplaceboReadAccess;
+  friend class VulkanGuiTargetPool;
   VulkanLibplaceboGuiImage() = default;
   std::unique_ptr<VulkanOwnedImage> m_image;
+  VulkanLibplaceboBackend* m_backend{};
   pl_tex m_texture{};
+  // One stable interop timeline belongs to this exact wrapped allocation. It
+  // orders successive libplacebo holds/releases while independent GUI readers
+  // remain pending, and stays alive until the wrapper/backend is drained.
+  VkSemaphore m_ownershipSemaphore{};
+  uint64_t m_ownershipSignalValue{};
+  uint32_t m_openReadAccesses{};
+  std::vector<VulkanCompletionToken> m_pendingReadCompletions;
+  bool m_accessActive{};
+  bool m_libplaceboOwned{};
+  bool m_contained{};
 };
 
 struct VulkanLibplaceboApi
@@ -122,6 +138,13 @@ struct VulkanLibplaceboApi
   void (*destroyVulkan)(pl_vulkan* vulkan){pl_vulkan_destroy};
   pl_tex (*wrapGuiImage)(pl_gpu, const pl_vulkan_wrap_params*){pl_vulkan_wrap};
   void (*destroyGuiTexture)(pl_gpu, pl_tex*){pl_tex_destroy};
+  void (*releaseGuiImage)(pl_gpu, const pl_vulkan_release_params*){pl_vulkan_release_ex};
+  bool (*holdGuiImage)(pl_gpu, const pl_vulkan_hold_params*){pl_vulkan_hold_ex};
+  PFN_vkCreateSemaphore createGuiOwnershipSemaphore{vkCreateSemaphore};
+  PFN_vkDestroySemaphore destroyGuiOwnershipSemaphore{vkDestroySemaphore};
+  // pl_tex_poll returns true while the exact wrapper is still busy. A zero
+  // timeout is a retirement observation only; it never waits for GPU work.
+  bool (*pollGuiTexture)(pl_gpu, pl_tex, uint64_t){pl_tex_poll};
 };
 
 class VulkanLibplaceboBackend final
@@ -138,7 +161,13 @@ public:
   VulkanLibplaceboBackend& operator=(VulkanLibplaceboBackend&& other) noexcept;
 
   [[nodiscard]] bool Initialize();
-  void Shutdown() noexcept;
+  //! True only if no access is active and every exact wrapper is host-ready.
+  //! The caller must retain this backend and its image owners when false.
+  [[nodiscard]] bool CanShutdown() const noexcept;
+  //! Attempt shutdown without consuming ownership when an exact wrapper is busy.
+  [[nodiscard]] bool TryShutdown() noexcept;
+  //! ILibplaceboBackend contract. Runtime owners must preflight with CanShutdown().
+  void Shutdown() noexcept override;
   [[nodiscard]] pl_gpu Gpu() const noexcept { return m_gpu; }
   //! Owner-serialized, dormant registration of a native-held image. This grants
   //! no GPU access or GUI-content lease. The backend pins the native allocation
@@ -167,6 +196,26 @@ public:
   }
 
 private:
+  friend class VulkanGuiTargetPool;
+  friend class VulkanGuiLibplaceboReadAccess;
+  [[nodiscard]] bool ReleaseGuiImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      const VulkanCompletionAuthority& completion) noexcept;
+  [[nodiscard]] bool HoldGuiImage(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept;
+  [[nodiscard]] bool RecordGuiImageCompletion(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      const VulkanGpuCompletionDependency& dependency,
+      const VulkanCompletionAuthority& completion) noexcept;
+  [[nodiscard]] bool CompleteGuiImageAccess(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] bool HasGuiImageCompletion(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      const VulkanCompletionToken& token) const noexcept;
+  void ContainGuiImage(const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept;
+  [[nodiscard]] bool HasActiveGuiAccess() const noexcept;
+
   const VulkanDevice* m_device{};
   GraphicsExecutionContextIdentity m_identity{};
   VulkanLibplaceboApi m_api;

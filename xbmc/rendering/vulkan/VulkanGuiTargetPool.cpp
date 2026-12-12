@@ -1,5 +1,6 @@
 #include "VulkanGuiTargetPool.h"
 
+#include "VulkanLibplaceboBackend.h"
 #include "VulkanGuiNavigationTrace.h"
 #include "VulkanGuiWorkingTargetContract.h"
 #include "utils/FlightRecorder.h"
@@ -14,6 +15,147 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+VulkanGuiLibplaceboReadAccess::VulkanGuiLibplaceboReadAccess(
+    VulkanGuiTargetPool& pool,
+    VulkanGuiCompletedTargetLease lease,
+    VulkanLibplaceboBackend& backend,
+    std::shared_ptr<VulkanLibplaceboGuiImage> image) noexcept
+  : m_pool(&pool),
+    m_lease(std::move(lease)),
+    m_backend(&backend),
+    m_image(std::move(image)),
+    m_state(State::RELEASED)
+{
+}
+
+VulkanGuiLibplaceboReadAccess::~VulkanGuiLibplaceboReadAccess()
+{
+  if (m_state == State::RELEASED || m_state == State::RETURNED)
+    Contain(nullptr);
+}
+
+VulkanGuiLibplaceboReadAccess::VulkanGuiLibplaceboReadAccess(
+    VulkanGuiLibplaceboReadAccess&& other) noexcept
+  : m_pool(std::exchange(other.m_pool, nullptr)),
+    m_lease(std::move(other.m_lease)),
+    m_backend(std::exchange(other.m_backend, nullptr)),
+    m_image(std::move(other.m_image)),
+    m_state(std::exchange(other.m_state, State::INVALID))
+{
+}
+
+VulkanGuiLibplaceboReadAccess& VulkanGuiLibplaceboReadAccess::operator=(
+    VulkanGuiLibplaceboReadAccess&& other) noexcept
+{
+  if (this != &other)
+  {
+    if (m_state == State::RELEASED || m_state == State::RETURNED)
+      Contain(nullptr);
+    m_pool = std::exchange(other.m_pool, nullptr);
+    m_lease = std::move(other.m_lease);
+    m_backend = std::exchange(other.m_backend, nullptr);
+    m_image = std::move(other.m_image);
+    m_state = std::exchange(other.m_state, State::INVALID);
+  }
+  return *this;
+}
+
+bool VulkanGuiLibplaceboReadAccess::IsValid() const noexcept
+{
+  return m_pool && m_lease.IsValid() && m_backend && m_image &&
+         (m_state == State::RELEASED || m_state == State::RETURNED);
+}
+
+const ::pl_tex_t* VulkanGuiLibplaceboReadAccess::Texture() const noexcept
+{
+  return m_state == State::RELEASED && IsValid() && m_image->m_accessActive &&
+                 m_image->m_libplaceboOwned && !m_image->m_contained
+             ? m_image->m_texture
+             : nullptr;
+}
+
+bool VulkanGuiLibplaceboReadAccess::ReturnToNative() noexcept
+{
+  if (m_state != State::RELEASED || !IsValid() || !m_backend->HoldGuiImage(m_image))
+  {
+    Contain(nullptr);
+    return false;
+  }
+  m_state = State::RETURNED;
+  return true;
+}
+
+VulkanGuiTargetPoolStatus VulkanGuiLibplaceboReadAccess::BindAcceptedCompletion(
+    const VulkanCompletionToken& token,
+    const VulkanGpuCompletionDependency& dependency) noexcept
+{
+  if (m_state != State::RETURNED || !IsValid() || !dependency.IsValid() ||
+      dependency.Token() != token || !m_pool->m_completion || !token.IsValid() ||
+      token.executionContext != m_pool->m_executionContext ||
+      token.executionContext != m_pool->m_completion->ExecutionContext() ||
+      token.queue != m_pool->m_completion->QueueCoordinate() ||
+      token.semaphore != m_pool->m_completion->Semaphore())
+  {
+    const bool exactDependency =
+        dependency.IsValid() && dependency.Token() == token && m_pool && m_pool->m_completion &&
+        token.executionContext == m_pool->m_executionContext &&
+        token.executionContext == m_pool->m_completion->ExecutionContext() &&
+        token.queue == m_pool->m_completion->QueueCoordinate() &&
+        token.semaphore == m_pool->m_completion->Semaphore();
+    Contain(exactDependency ? &dependency : nullptr);
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  }
+
+  if (!m_backend->RecordGuiImageCompletion(m_image, dependency, *m_pool->m_completion))
+  {
+    Contain(&dependency);
+    return VulkanGuiTargetPoolStatus::CONTAINED;
+  }
+
+  const auto status = m_pool->MarkConsumerPending(m_lease, token);
+  if (status != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    Contain(&dependency);
+    return status;
+  }
+
+  m_state = State::COMPLETE;
+  m_pool = nullptr;
+  m_backend = nullptr;
+  m_image.reset();
+  return status;
+}
+
+void VulkanGuiLibplaceboReadAccess::ContainWithoutCompletion() noexcept
+{
+  if (m_state == State::RELEASED || m_state == State::RETURNED)
+    Contain(nullptr);
+}
+
+void VulkanGuiLibplaceboReadAccess::ContainWithCompletion(
+    const VulkanGpuCompletionDependency& dependency) noexcept
+{
+  if ((m_state == State::RELEASED || m_state == State::RETURNED) && dependency.IsValid())
+    Contain(&dependency);
+}
+
+void VulkanGuiLibplaceboReadAccess::Contain(
+    const VulkanGpuCompletionDependency* dependency) noexcept
+{
+  if (m_backend)
+    m_backend->ContainGuiImage(m_image);
+  if (m_pool && m_lease.IsValid())
+  {
+    if (dependency && dependency->IsValid())
+      static_cast<void>(m_pool->ContainConsumerAfterIssue(m_lease, *dependency));
+    else
+      static_cast<void>(m_pool->ContainConsumerAfterIssue(m_lease));
+  }
+  m_state = State::CONTAINED;
+  m_pool = nullptr;
+  m_backend = nullptr;
+}
+
 namespace
 {
 void RecordGuiPoolReturn(uint64_t site, VulkanGuiTargetPoolStatus status,
@@ -576,6 +718,20 @@ bool VulkanGuiTargetPool::RegisterLibplaceboGuiImage(
       std::none_of(slot->consumers.begin(), slot->consumers.end(),
                    [](const ConsumerUse& use) { return use.pending || use.completionRecorded; });
   return slot->target->RegisterLibplaceboGuiImage(backend, allowNewRegistration);
+}
+
+std::optional<VulkanGuiLibplaceboReadAccess> VulkanGuiTargetPool::BeginLibplaceboRead(
+    VulkanGuiCompletedTargetLease&& lease, VulkanLibplaceboBackend& backend) noexcept
+{
+  if (!m_completion || !lease.IsValid() || !RegisterLibplaceboGuiImage(lease, backend))
+    return std::nullopt;
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !slot->target || !slot->target->m_guiImage ||
+      !backend.ReleaseGuiImage(slot->target->m_guiImage, *m_completion))
+    return std::nullopt;
+
+  return VulkanGuiLibplaceboReadAccess(*this, std::move(lease), backend,
+                                       slot->target->m_guiImage);
 }
 
 bool VulkanGuiTargetPool::HasCurrentContent() const noexcept
@@ -1615,6 +1771,18 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ContainConsumerAfterIssue(
   return VulkanGuiTargetPoolStatus::CONTAINED;
 }
 
+VulkanGuiTargetPoolStatus VulkanGuiTargetPool::ContainConsumerAfterIssue(
+    VulkanGuiCompletedTargetLease& lease) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  if (!slot || !FindConsumer(lease))
+    return VulkanGuiTargetPoolStatus::INVALID_LEASE;
+  Contain(*slot, nullptr, true);
+  lease.m_active = false;
+  lease.m_pool = nullptr;
+  return VulkanGuiTargetPoolStatus::CONTAINED;
+}
+
 VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
 {
   for (auto& slot : m_slots)
@@ -1631,6 +1799,17 @@ VulkanGuiTargetPoolStatus VulkanGuiTargetPool::Poll() noexcept
       const auto status = m_completion->Poll(it->completion);
       if (status == VulkanCompletionPollStatus::COMPLETE)
       {
+        const auto completedDependency = it->completion;
+        if (slot.target && slot.target->m_guiImage &&
+            slot.target->m_guiImage->m_backend &&
+            slot.target->m_guiImage->m_backend->HasGuiImageCompletion(
+                slot.target->m_guiImage, completedDependency) &&
+            !slot.target->m_guiImage->m_backend->CompleteGuiImageAccess(
+                slot.target->m_guiImage, completedDependency))
+        {
+          Contain(slot);
+          break;
+        }
         const auto previous = slot.state;
         const auto consumersBefore = slot.consumers.size();
         const auto current = m_currentContentSlot.value_or(m_slots.size());
@@ -1918,7 +2097,8 @@ void VulkanGuiTargetPool::UpdateConsumerState(Slot& slot) noexcept
 }
 
 void VulkanGuiTargetPool::Contain(Slot& slot,
-                                  const VulkanGpuCompletionDependency* issued) noexcept
+                                  const VulkanGpuCompletionDependency* issued,
+                                  bool issueMayHaveOccurred) noexcept
 {
   const auto previous = slot.state;
   const auto consumersBefore = slot.consumers.size();
@@ -1928,7 +2108,7 @@ void VulkanGuiTargetPool::Contain(Slot& slot,
   if (m_currentContentSlot && *m_currentContentSlot < m_slots.size() &&
       &m_slots[*m_currentContentSlot] == &slot)
     m_currentContentSlot.reset();
-  const bool noSubmission = !issued &&
+  const bool noSubmission = !issued && !issueMayHaveOccurred &&
       (slot.state == VulkanGuiTargetSlotState::FREE ||
        slot.state == VulkanGuiTargetSlotState::GUI_OWNED ||
        std::none_of(slot.consumers.begin(), slot.consumers.end(),
@@ -1954,6 +2134,12 @@ void VulkanGuiTargetPool::Contain(Slot& slot,
       token = {};
     else if (!token.IsValid() || witness.timelineValue > token.timelineValue)
       token = witness;
+  }
+  else if (issueMayHaveOccurred)
+  {
+    // Existing GUI or reader markers predate this unproven access and cannot
+    // authorize destruction of the image after a possible new libplacebo read.
+    token = {};
   }
   auto pixelProbe = std::move(slot.pixelProbe);
   for (const auto& consumer : slot.consumers)

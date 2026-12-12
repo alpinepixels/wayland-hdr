@@ -5,6 +5,8 @@
 
 #include "VulkanLibplaceboRenderExecution.h"
 
+#include "rendering/vulkan/VulkanGuiTargetPool.h"
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
 CVulkanLibplaceboRenderExecution::CVulkanLibplaceboRenderExecution(
@@ -29,6 +31,7 @@ CVulkanLibplaceboRenderExecution::CVulkanLibplaceboRenderExecution(
 
 CVulkanLibplaceboRenderExecution::~CVulkanLibplaceboRenderExecution()
 {
+  ContainAfterIssue(this, nullptr);
   if (m_semaphore != VK_NULL_HANDLE &&
       m_target.Ownership() !=
           KODI::RENDERING::VULKAN::VulkanLibplaceboPhysicalOwnership::NATIVE_HELD_PENDING_COMPLETION &&
@@ -62,6 +65,16 @@ bool CVulkanLibplaceboRenderExecution::Initialize() noexcept
   return m_semaphore != VK_NULL_HANDLE;
 }
 
+bool CVulkanLibplaceboRenderExecution::SetGuiReadAccess(
+    KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess* access) noexcept
+{
+  if (!access || !access->IsValid() || !access->Texture() || m_guiReadAccess ||
+      m_releaseIssued || m_receiptValid || !IsInitialized())
+    return false;
+  m_guiReadAccess = access;
+  return true;
+}
+
 bool CVulkanLibplaceboRenderExecution::Prepare(void* context, void** transaction) noexcept
 {
   return context != nullptr && transaction != nullptr &&
@@ -75,11 +88,18 @@ bool CVulkanLibplaceboRenderExecution::PrepareTransaction(void** transaction) no
       m_target.Ownership() != KODI::RENDERING::VULKAN::VulkanLibplaceboPhysicalOwnership::NATIVE_HELD ||
       m_target.ExecutionContext() != m_identity ||
       m_target.TargetGeneration() != m_targetGeneration || !m_queueAuthority.Contains(m_queue) ||
-      m_completion.QueueCoordinate() != m_queue)
+      m_completion.QueueCoordinate() != m_queue ||
+      (m_guiReadAccess && (!m_guiReadAccess->IsValid() || !m_guiReadAccess->Texture())))
+  {
+    ContainAfterIssue(this, nullptr);
     return false;
+  }
 
   if (!m_target.ReleaseToLibplacebo(m_identity, m_targetGeneration, m_target.ImageGeneration()))
+  {
+    ContainAfterIssue(this, nullptr);
     return false;
+  }
   m_releaseIssued = true;
   *transaction = this;
   return true;
@@ -131,6 +151,11 @@ bool CVulkanLibplaceboRenderExecution::FinalizeTransaction(
   }
   targetHoldSpan.SetResult(1);
   targetHoldSpan.Finish();
+  if (m_guiReadAccess && !m_guiReadAccess->ReturnToNative())
+  {
+    Contain();
+    return false;
+  }
   if (flightIdentity)
   {
     auto facts = flightIdentity->Facts();
@@ -155,7 +180,9 @@ bool CVulkanLibplaceboRenderExecution::FinalizeTransaction(
   }
   m_receiptWork = request.authority.work;
   m_receiptValid = true;
-  *request.postRenderReceipt = {this, ValidateReceipt, CompleteReceipt};
+  m_guiReadWork = m_guiReadAccess ? std::optional{request.authority.work} : std::nullopt;
+  *request.postRenderReceipt = {this, ValidateReceipt, CompleteReceipt,
+                                AcceptNativeCompletion, ContainAfterIssue};
   m_releaseIssued = false;
   return true;
 }
@@ -171,6 +198,54 @@ void CVulkanLibplaceboRenderExecution::CompleteReceipt(void* context) noexcept
 {
   if (context != nullptr)
     static_cast<CVulkanLibplaceboRenderExecution*>(context)->CompleteReceiptFor();
+}
+
+bool CVulkanLibplaceboRenderExecution::AcceptNativeCompletion(
+    void* context,
+    const RendererCompletionReservation& reservation,
+    const void* acceptedProof) noexcept
+{
+  if (!context)
+    return false;
+  auto& self = *static_cast<CVulkanLibplaceboRenderExecution*>(context);
+  if (!self.m_guiReadAccess)
+    return true;
+  if (!acceptedProof || !self.m_guiReadWork || !reservation.IsValid() ||
+      reservation.key.kind != RendererCompletionWorkKind::RENDER ||
+      reservation.key.renderWork != *self.m_guiReadWork ||
+      reservation.executionContext != self.m_identity)
+  {
+    ContainAfterIssue(context, acceptedProof);
+    return false;
+  }
+  const auto& dependency =
+      *static_cast<const KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency*>(acceptedProof);
+  const auto status = self.m_guiReadAccess->BindAcceptedCompletion(dependency.Token(), dependency);
+  self.m_guiReadAccess = nullptr;
+  self.m_guiReadWork.reset();
+  return status == KODI::RENDERING::VULKAN::VulkanGuiTargetPoolStatus::ACQUIRED;
+}
+
+void CVulkanLibplaceboRenderExecution::ContainAfterIssue(
+    void* context, const void* acceptedProof) noexcept
+{
+  if (!context)
+    return;
+  auto& self = *static_cast<CVulkanLibplaceboRenderExecution*>(context);
+  if (self.m_guiReadAccess)
+  {
+    if (acceptedProof)
+    {
+      const auto& dependency =
+          *static_cast<const KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency*>(
+              acceptedProof);
+      self.m_guiReadAccess->ContainWithCompletion(dependency);
+    }
+    else
+      self.m_guiReadAccess->ContainWithoutCompletion();
+    self.m_guiReadAccess = nullptr;
+  }
+  self.m_guiReadWork.reset();
 }
 
 void CVulkanLibplaceboRenderExecution::CompleteReceiptFor() noexcept
@@ -198,6 +273,7 @@ bool CVulkanLibplaceboRenderExecution::ValidateReceiptFor(
 
 void CVulkanLibplaceboRenderExecution::Contain() noexcept
 {
+  ContainAfterIssue(this, nullptr);
   m_target.Contain();
   m_releaseIssued = false;
 }

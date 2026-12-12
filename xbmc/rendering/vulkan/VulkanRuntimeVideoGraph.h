@@ -261,6 +261,9 @@ public:
       OperationClaim& claim);
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus
   CloseAndRetirePreparedResource();
+  //! Owner-thread retirement observation. A false result keeps this graph and its
+  //! producer/backend alive for the existing detach retry.
+  [[nodiscard]] bool CanRetireBackend() const noexcept;
   [[nodiscard]] ProducerStateObservation ObserveProducerState() const noexcept;
   [[nodiscard]] ProducerStateObservation ObserveProducerStateOwned(
       const OperationClaim& claim) const noexcept;

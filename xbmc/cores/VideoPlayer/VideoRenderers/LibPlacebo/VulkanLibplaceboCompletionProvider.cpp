@@ -117,19 +117,34 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::CancelPreIs
 RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfterIssue(
     const RendererCompletionReservation& reservation, const LibplaceboPostRenderReceipt& receipt)
 {
+  const auto containReceipt = [&](const void* acceptedProof) noexcept
+  {
+    if (receipt.context && receipt.containAfterIssue)
+      receipt.containAfterIssue(receipt.context, acceptedProof);
+  };
   if (!reservation.IsValid())
+  {
+    containReceipt(nullptr);
     return RendererCompletionProviderStatus::INVALID_RESERVATION;
+  }
   const auto record =
       std::find_if(m_registry->records.begin(), m_registry->records.end(),
                    [&reservation](const auto& item) { return item.reservation == reservation; });
   if (record == m_registry->records.end())
+  {
+    containReceipt(nullptr);
     return RendererCompletionProviderStatus::INVALID_RESERVATION;
+  }
   if (record->state != RendererCompletionReservationState::RESERVED_PRE_ISSUE)
+  {
+    containReceipt(nullptr);
     return RendererCompletionProviderStatus::INVALID_STATE;
+  }
   if (reservation.executionContext != m_context || reservation.executionDomain != m_domain ||
       m_authority == nullptr || m_authority->ExecutionContext() != m_context)
   {
     record->state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;
+    containReceipt(nullptr);
     return reservation.executionContext != m_context
                ? RendererCompletionProviderStatus::STALE_CONTEXT
                : RendererCompletionProviderStatus::STALE_DOMAIN;
@@ -138,6 +153,7 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfter
   if (!receipt.IsValid() || !receipt.validate(receipt.context, reservation))
   {
     record->state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;
+    containReceipt(nullptr);
     return RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE;
   }
 
@@ -149,6 +165,7 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfter
   if (issue != KODI::RENDERING::VULKAN::VulkanCompletionIssueStatus::SUCCESS)
   {
     record->state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;
+    containReceipt(nullptr);
     record->containedDisposition =
         issue == KODI::RENDERING::VULKAN::VulkanCompletionIssueStatus::DEVICE_LOST
             ? RendererCompletionPollDisposition::BACKEND_LOST
@@ -160,6 +177,12 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfter
   record->dependency = dependency;
   record->token = dependency.Token();
   record->state = RendererCompletionReservationState::ATTACHED_PENDING;
+  if (receipt.acceptNativeCompletion &&
+      !receipt.acceptNativeCompletion(receipt.context, reservation, &dependency))
+  {
+    containReceipt(&dependency);
+    return RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE;
+  }
   return RendererCompletionProviderStatus::SUCCESS;
 }
 

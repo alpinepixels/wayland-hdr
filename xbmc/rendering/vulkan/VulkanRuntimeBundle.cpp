@@ -2463,6 +2463,11 @@ bool VulkanRuntimeBundle::DetachVideoGraph() noexcept
   if (graph->CloseAndRetirePreparedResource() !=
       KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS)
     return false;
+  // The producer's exact libplacebo wrappers may retain host-side image-view
+  // references after GPU completion. Keep the graph/coordinator owned until
+  // each exact released texture reports destruction-ready.
+  if (!graph->CanRetireBackend())
+    return false;
   if (m_frameCoordinator && m_frameCoordinator->HasPendingVideoGraphAttachment())
   {
     if (!m_frameCoordinator->CancelPendingVideoGraph(*graph) || graph->HasOutstandingOwnership())
@@ -5517,6 +5522,8 @@ bool VulkanRuntimeBundle::FinalizeForTerminalShutdown(
     if (m_videoGraphStoragePins != 0)
       return false;
   }
+  if (m_native.video && !m_native.video->CanRetireBackend())
+    return false;
 
   // Drop borrowers first. Their destructors may contain submitted work, but the exact terminal
   // authority proves the device can no longer access any generation-local resource. Such cleanup
@@ -5568,6 +5575,15 @@ bool VulkanRuntimeBundle::BeginRetire() noexcept
   if (!m_nativeReady && m_state != VulkanRuntimeState::ACTIVE &&
       m_state != VulkanRuntimeState::READY && m_state != VulkanRuntimeState::QUIESCENT)
     return false;
+  if (m_native.video)
+  {
+    // Once retirement is eligible, stop new graph work before observing exact
+    // wrapper host readiness. A busy pl_tex keeps the runtime owner intact for
+    // its next normal retirement progression; it cannot reopen admission.
+    m_native.video->SetAcceptingNewWork(false);
+    if (!m_native.video->CanRetireBackend())
+      return false;
+  }
   m_state = VulkanRuntimeState::RETIRING;
   if (m_native.video)
     m_native.video->Invalidate();

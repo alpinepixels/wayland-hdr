@@ -43,8 +43,14 @@ struct FakeState
   bool importSucceeds{true};
   bool gpuPresent{true};
   bool wrapSucceeds{true};
+  bool guiTextureBusy{};
+  std::vector<bool> guiTexturePollResults;
   int guiWrapCalls{};
   int guiDropCalls{};
+  int guiSemaphoreCreates{};
+  int guiSemaphoreDestroys{};
+  std::vector<pl_tex> guiTexturePollHandles;
+  std::vector<uint64_t> guiTexturePollTimeouts;
   int nativeDestroyAtBackendDrain{-1};
   int wrapperDropsAtBackendDrain{};
   pl_vulkan_wrap_params guiWrap{};
@@ -109,7 +115,9 @@ pl_tex FakeWrapGui(pl_gpu, const pl_vulkan_wrap_params* params)
 {
   ++g_state->guiWrapCalls;
   g_state->guiWrap = *params;
-  return g_state->wrapSucceeds ? reinterpret_cast<pl_tex>(0x1234) : nullptr;
+  return g_state->wrapSucceeds
+             ? reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1234 + g_state->guiWrapCalls))
+             : nullptr;
 }
 
 void FakeDropGui(pl_gpu, pl_tex* texture)
@@ -118,9 +126,48 @@ void FakeDropGui(pl_gpu, pl_tex* texture)
   *texture = nullptr;
 }
 
+bool FakePollGuiTexture(pl_gpu, pl_tex texture, uint64_t timeout)
+{
+  const auto index = g_state->guiTexturePollHandles.size();
+  g_state->guiTexturePollHandles.push_back(texture);
+  g_state->guiTexturePollTimeouts.push_back(timeout);
+  return index < g_state->guiTexturePollResults.size()
+             ? g_state->guiTexturePollResults[index]
+             : g_state->guiTextureBusy;
+}
+
+VkResult FakeCreateGuiOwnershipSemaphore(VkDevice,
+                                         const VkSemaphoreCreateInfo* createInfo,
+                                         const VkAllocationCallbacks*,
+                                         VkSemaphore* semaphore)
+{
+  const auto* type = static_cast<const VkSemaphoreTypeCreateInfo*>(createInfo->pNext);
+  if (!type || type->semaphoreType != VK_SEMAPHORE_TYPE_TIMELINE || type->initialValue != 0)
+    return VK_ERROR_INITIALIZATION_FAILED;
+  *semaphore = reinterpret_cast<VkSemaphore>(0x7710 + ++g_state->guiSemaphoreCreates);
+  return VK_SUCCESS;
+}
+
+void FakeDestroyGuiOwnershipSemaphore(VkDevice,
+                                      VkSemaphore,
+                                      const VkAllocationCallbacks*)
+{
+  ++g_state->guiSemaphoreDestroys;
+}
+
 VulkanLibplaceboApi Api()
 {
-  return {FakeCreateLog, FakeDestroyLog, FakeImport, FakeDestroyVulkan, FakeWrapGui, FakeDropGui};
+  return {FakeCreateLog,
+          FakeDestroyLog,
+          FakeImport,
+          FakeDestroyVulkan,
+          FakeWrapGui,
+          FakeDropGui,
+          pl_vulkan_release_ex,
+          pl_vulkan_hold_ex,
+          FakeCreateGuiOwnershipSemaphore,
+          FakeDestroyGuiOwnershipSemaphore,
+          FakePollGuiTexture};
 }
 
 GraphicsExecutionContextIdentity Identity(uint64_t generation = 17)
@@ -352,7 +399,7 @@ TEST_F(Fixture, NoGpuCompletionCall)
   auto device = MakeDevice();
   auto result = CreateVulkanLibplaceboBackend(*device, Api());
   ASSERT_TRUE(result.Succeeded());
-  result.backend->Shutdown();
+  EXPECT_TRUE(result.backend->TryShutdown());
   EXPECT_EQ(state.destroyCalls, 1);
 }
 
@@ -483,14 +530,16 @@ TEST_F(VulkanLibplaceboGuiImageTest, RegistersExactNativeAllocationOnce)
   EXPECT_EQ(state.guiWrap.height, 48);
   EXPECT_EQ(state.guiWrap.usage, owner->Image()->Usage());
   EXPECT_FALSE(VulkanLibplaceboGuiImage::TakeNativeImage(owner));
+  EXPECT_EQ(state.guiSemaphoreCreates, 1);
   // Exercise a backend object move, not merely a unique_ptr move.
   VulkanLibplaceboBackend moved(std::move(*backend.backend));
   EXPECT_TRUE(moved.RegisterGuiImage(owner));
   EXPECT_EQ(state.guiWrapCalls, 1);
-  backend.backend->Shutdown();
+  EXPECT_TRUE(backend.backend->TryShutdown());
   EXPECT_EQ(state.guiDropCalls, 0);
-  moved.Shutdown();
+  EXPECT_TRUE(moved.TryShutdown());
   EXPECT_EQ(state.guiDropCalls, 1);
+  EXPECT_EQ(state.guiSemaphoreDestroys, 1);
   auto returned = VulkanLibplaceboGuiImage::TakeNativeImage(owner);
   ASSERT_TRUE(returned);
   EXPECT_FALSE(owner);
@@ -509,11 +558,15 @@ TEST_F(VulkanLibplaceboGuiImageTest, BackendPinSurvivesThroughDrain)
   auto owner = VulkanLibplaceboGuiImage::Create(native);
   ASSERT_TRUE(owner);
   ASSERT_TRUE(backend.backend->RegisterGuiImage(owner));
+  const auto exactTexture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1235));
   state.watchedGuiImage = owner;
   owner.reset();
   EXPECT_FALSE(state.watchedGuiImage.expired());
   EXPECT_EQ(imageState.imageDestroy, 0);
-  backend.backend->Shutdown();
+  EXPECT_TRUE(backend.backend->TryShutdown());
+  ASSERT_EQ(state.guiTexturePollHandles.size(), 1U);
+  EXPECT_EQ(state.guiTexturePollHandles.front(), exactTexture);
+  EXPECT_EQ(state.guiTexturePollTimeouts.front(), 0U);
   EXPECT_EQ(state.wrapperDropsAtBackendDrain, 1);
   EXPECT_TRUE(state.nativePinAtBackendDrain);
   EXPECT_EQ(state.nativeDestroyAtBackendDrain, 0);
@@ -521,6 +574,62 @@ TEST_F(VulkanLibplaceboGuiImageTest, BackendPinSurvivesThroughDrain)
   EXPECT_EQ(imageState.imageDestroy, 1);
   EXPECT_EQ(imageState.viewDestroy, 1);
   EXPECT_EQ(imageState.memoryFree, 1);
+}
+
+TEST_F(VulkanLibplaceboGuiImageTest, BusyExactWrapperDefersAllBackendAndNativeRetirement)
+{
+  TEST::RegisterDrawFixtureStateForDevice(DeviceHandle, imageState);
+  struct DeviceStateRegistration
+  {
+    ~DeviceStateRegistration() { TEST::UnregisterDrawFixtureStateForDevice(DeviceHandle); }
+  } deviceStateRegistration;
+
+  auto device = MakeDevice();
+  auto backend = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(backend.Succeeded());
+  ASSERT_TRUE(Bind(*backend.backend));
+
+  auto firstNative = MakeImage();
+  auto secondNative = MakeImage();
+  ASSERT_TRUE(firstNative);
+  ASSERT_TRUE(secondNative);
+  const auto firstHandle = firstNative->Image();
+  const auto secondHandle = secondNative->Image();
+  auto first = VulkanLibplaceboGuiImage::Create(firstNative);
+  auto second = VulkanLibplaceboGuiImage::Create(secondNative);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(backend.backend->RegisterGuiImage(first));
+  ASSERT_TRUE(backend.backend->RegisterGuiImage(second));
+  const auto firstTexture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1235));
+  const auto secondTexture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1236));
+  state.guiTexturePollResults = {false, true};
+
+  EXPECT_FALSE(backend.backend->TryShutdown());
+  EXPECT_EQ(state.guiTexturePollHandles,
+            (std::vector<pl_tex>{firstTexture, secondTexture}));
+  EXPECT_EQ(state.guiTexturePollTimeouts, (std::vector<uint64_t>{0, 0}));
+  EXPECT_EQ(state.guiDropCalls, 0);
+  EXPECT_EQ(state.guiSemaphoreDestroys, 0);
+  EXPECT_EQ(state.destroyCalls, 0);
+  EXPECT_NE(backend.backend->Gpu(), nullptr);
+  EXPECT_EQ(first->Image()->Image(), firstHandle);
+  EXPECT_EQ(second->Image()->Image(), secondHandle);
+  EXPECT_EQ(TEST::g_state->imageDestroy, 0);
+  EXPECT_EQ(TEST::g_state->viewDestroy, 0);
+
+  state.guiTexturePollResults.clear();
+  state.guiTextureBusy = false;
+  EXPECT_TRUE(backend.backend->TryShutdown());
+  EXPECT_EQ(state.guiDropCalls, 2);
+  EXPECT_EQ(state.guiSemaphoreDestroys, 2);
+  EXPECT_EQ(state.destroyCalls, 1);
+  EXPECT_EQ(TEST::g_state->imageDestroy, 0);
+  EXPECT_EQ(TEST::g_state->viewDestroy, 0);
+  EXPECT_TRUE(VulkanLibplaceboGuiImage::TakeNativeImage(first));
+  EXPECT_TRUE(VulkanLibplaceboGuiImage::TakeNativeImage(second));
+  EXPECT_EQ(TEST::g_state->imageDestroy, 2);
+  EXPECT_EQ(TEST::g_state->viewDestroy, 2);
 }
 
 TEST_F(VulkanLibplaceboGuiImageTest, RefusesConcurrentBackendAssociationAndRetainsImage)
@@ -540,12 +649,14 @@ TEST_F(VulkanLibplaceboGuiImageTest, RefusesConcurrentBackendAssociationAndRetai
   ASSERT_TRUE(first.backend->RegisterGuiImage(owner));
   EXPECT_FALSE(second.backend->RegisterGuiImage(owner));
   EXPECT_EQ(state.guiWrapCalls, 1);
-  first.backend->Shutdown();
+  EXPECT_TRUE(first.backend->TryShutdown());
   EXPECT_EQ(imageState.imageDestroy, 0);
   ASSERT_TRUE(second.backend->RegisterGuiImage(owner));
   EXPECT_EQ(state.guiWrapCalls, 2);
-  second.backend->Shutdown();
+  EXPECT_TRUE(second.backend->TryShutdown());
   EXPECT_EQ(state.guiDropCalls, 2);
+  EXPECT_EQ(state.guiSemaphoreCreates, 2);
+  EXPECT_EQ(state.guiSemaphoreDestroys, 2);
   auto returned = VulkanLibplaceboGuiImage::TakeNativeImage(owner);
   ASSERT_TRUE(returned);
   EXPECT_EQ(returned->Generation(), generation);
@@ -598,6 +709,6 @@ TEST_F(VulkanLibplaceboGuiImageTest, InvalidAndFailedAdmissionPreserveOwner)
   ASSERT_TRUE(alias);
   EXPECT_FALSE(backend.backend->RegisterGuiImage(alias));
   EXPECT_EQ(state.guiWrapCalls, 2);
-  backend.backend->Shutdown();
+  EXPECT_TRUE(backend.backend->TryShutdown());
   EXPECT_EQ(state.guiDropCalls, 1);
 }

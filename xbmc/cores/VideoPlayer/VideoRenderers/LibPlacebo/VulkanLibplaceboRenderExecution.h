@@ -11,6 +11,10 @@
 
 #include <libplacebo/vulkan.h>
 
+namespace KODI::RENDERING::VULKAN
+{
+class VulkanGuiLibplaceboReadAccess;
+}
 namespace KODI::VIDEO::LIBPLACEBO
 {
 struct VulkanLibplaceboRenderExecutionNativeApi
@@ -55,6 +59,10 @@ public:
   {
     m_flightVideoIdentity = identity;
   }
+  //! Bind the exact GUI reader for the immediately following render operation.
+  //! The caller owns the access until this operation returns.
+  [[nodiscard]] bool SetGuiReadAccess(
+      KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess* access) noexcept;
 
 private:
   static bool Prepare(void* context, void** transaction) noexcept;
@@ -65,6 +73,11 @@ private:
   static bool ValidateReceipt(void* context,
                               const RendererCompletionReservation& reservation) noexcept;
   static void CompleteReceipt(void* context) noexcept;
+  static bool AcceptNativeCompletion(
+      void* context,
+      const RendererCompletionReservation& reservation,
+      const void* acceptedProof) noexcept;
+  static void ContainAfterIssue(void* context, const void* acceptedProof) noexcept;
   bool PrepareTransaction(void** transaction) noexcept;
   bool FinalizeTransaction(void* transaction,
                            bool submitted,
@@ -85,7 +98,9 @@ private:
   uint64_t m_semaphoreValue{};
   bool m_releaseIssued{};
   std::optional<RendererWorkIdentity> m_receiptWork;
+  std::optional<RendererWorkIdentity> m_guiReadWork;
   std::optional<KODI::UTILS::FlightVideoWorkIdentity> m_flightVideoIdentity;
+  KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess* m_guiReadAccess{};
   bool m_receiptValid{};
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

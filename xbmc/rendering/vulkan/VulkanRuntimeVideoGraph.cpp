@@ -223,6 +223,16 @@ VulkanRuntimeVideoGraph::CloseAndRetirePreparedResource()
   return m_preparationOwner.Retire();
 }
 
+bool VulkanRuntimeVideoGraph::CanRetireBackend() const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+          OperationClaimStatus::ACQUIRED ||
+      !m_producer)
+    return false;
+  return m_producer->CanShutdownBackend();
+}
+
 VulkanRuntimeVideoGraph::ProducerStateObservation
 VulkanRuntimeVideoGraph::ObserveProducerState() const noexcept
 {

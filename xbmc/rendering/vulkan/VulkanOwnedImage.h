@@ -18,6 +18,7 @@ class VulkanGuiFrameExecutor;
 class VulkanCompositionTargetPool;
 class VulkanOutputTarget;
 class CVulkanLibplaceboRenderTargetPhysicalResource;
+class VulkanLibplaceboBackend;
 
 struct VulkanOwnedImageRequest
 {
@@ -105,6 +106,7 @@ private:
   friend class VulkanCompositionTargetPool;
   friend class VulkanOutputTarget;
   friend class CVulkanLibplaceboRenderTargetPhysicalResource;
+  friend class VulkanLibplaceboBackend;
   friend struct VulkanOwnedImageResult;
   friend VulkanOwnedImageResult CreateVulkanOwnedImage(
       const VulkanOwnedImageNativeApi&, VkPhysicalDevice, VkDevice,

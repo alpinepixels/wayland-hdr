@@ -84,6 +84,12 @@ public:
       const VulkanLibplaceboProducerBundleRequest& request);
 
   [[nodiscard]] VulkanLibplaceboBackend& Backend() noexcept { return *m_backend; }
+  //! Exact-wrapper host readiness gate used by the existing runtime retirement owner.
+  //! This does not wait or release the backend; false leaves the producer graph owned.
+  [[nodiscard]] bool CanShutdownBackend() const noexcept
+  {
+    return m_backend && m_backend->CanShutdown();
+  }
   [[nodiscard]] CVulkanLibplaceboRenderTargetProvider& TargetRealizer() noexcept
   {
     return *m_targetRealizer;

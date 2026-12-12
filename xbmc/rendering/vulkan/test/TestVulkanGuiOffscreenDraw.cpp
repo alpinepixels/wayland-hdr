@@ -125,7 +125,16 @@ struct GuiInteropFixture
   pl_vulkan_wrap_params wrap{};
   int wraps{};
   int drops{};
+  int releases{};
+  int holds{};
+  int ownershipSemaphoresCreated{};
+  int ownershipSemaphoresDestroyed{};
   bool allowWrap{true};
+  bool allowHold{true};
+  pl_vulkan_release_params release{};
+  pl_vulkan_hold_params hold{};
+  std::vector<pl_vulkan_release_params> releaseHistory;
+  std::vector<pl_vulkan_hold_params> holdHistory;
 };
 GuiInteropFixture guiInterop;
 
@@ -147,13 +156,44 @@ VulkanLibplaceboApi GuiInteropApi()
       {
         ++guiInterop.wraps;
         guiInterop.wrap = *params;
-        return guiInterop.allowWrap ? reinterpret_cast<pl_tex>(0x1234) : nullptr;
+        return guiInterop.allowWrap
+                   ? reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1234 + guiInterop.wraps))
+                   : nullptr;
       },
       [](pl_gpu, pl_tex* tex)
       {
         ++guiInterop.drops;
         *tex = nullptr;
-      }};
+      },
+      [](pl_gpu, const pl_vulkan_release_params* params)
+      {
+        ++guiInterop.releases;
+        guiInterop.release = *params;
+        guiInterop.releaseHistory.push_back(*params);
+      },
+      [](pl_gpu, const pl_vulkan_hold_params* params)
+      {
+        ++guiInterop.holds;
+        guiInterop.hold = *params;
+        guiInterop.holdHistory.push_back(*params);
+        return guiInterop.allowHold;
+      },
+      [](VkDevice, const VkSemaphoreCreateInfo* createInfo, const VkAllocationCallbacks*,
+         VkSemaphore* semaphore)
+      {
+        const auto* type = static_cast<const VkSemaphoreTypeCreateInfo*>(createInfo->pNext);
+        if (!type || type->semaphoreType != VK_SEMAPHORE_TYPE_TIMELINE ||
+            type->initialValue != 0)
+          return VK_ERROR_INITIALIZATION_FAILED;
+        *semaphore = reinterpret_cast<VkSemaphore>(0x5a00 +
+                                                   ++guiInterop.ownershipSemaphoresCreated);
+        return VK_SUCCESS;
+      },
+      [](VkDevice, VkSemaphore, const VkAllocationCallbacks*)
+      {
+        ++guiInterop.ownershipSemaphoresDestroyed;
+      },
+      [](pl_gpu, pl_tex, uint64_t) { return false; }};
 }
 
 class PendingSourceTexture final : public CTexture
@@ -728,7 +768,8 @@ protected:
     return target;
   }
 
-  std::unique_ptr<VulkanGuiTargetPool> MakeTwoSlotPool(uint64_t generation)
+  std::unique_ptr<VulkanGuiTargetPool> MakeTwoSlotPool(
+      uint64_t generation, VulkanDeferredRetirement* retirement = nullptr)
   {
     std::unique_ptr<VulkanOffscreenTarget> firstTarget;
     if (frame->State() == VulkanGuiFrameExecutorState::READY)
@@ -757,7 +798,7 @@ protected:
     targets.emplace_back(std::move(firstTarget));
     targets.emplace_back(std::move(second));
     return std::make_unique<VulkanGuiTargetPool>(std::move(targets), *completion, Identity(),
-                                                 VkExtent2D{64, 32}, generation);
+                                                 VkExtent2D{64, 32}, generation, retirement);
   }
 
   bool ProducePoolSlot(VulkanGuiTargetPool& targetPool,
@@ -1815,7 +1856,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, RegistersExactGuiAllocationAcrossFourLeasesAn
   EXPECT_EQ(state->command.counterQueries, queries);
   for (auto& reader : readers)
     ASSERT_EQ(targetPool->ReleaseUnconsumed(reader), VulkanGuiTargetPoolStatus::ACQUIRED);
-  backend.Shutdown();
+  ASSERT_TRUE(backend.TryShutdown());
   EXPECT_EQ(guiInterop.drops, 1);
   EXPECT_EQ(first->View().ImageGeneration(), generation);
   EXPECT_EQ(first->View().ContentGeneration(), content);
@@ -1834,9 +1875,273 @@ TEST_F(VulkanGuiOffscreenDrawTest, RegistersExactGuiAllocationAcrossFourLeasesAn
   // The unregistered slot is destroyed immediately; the registered slot's
   // allocation is still pinned by the backend.
   EXPECT_EQ(state->command.imageDestroy, destroyedBefore + 1);
-  successor.Shutdown();
+  ASSERT_TRUE(successor.TryShutdown());
   EXPECT_EQ(guiInterop.drops, 2);
   EXPECT_EQ(state->command.imageDestroy, destroyedBefore + 2);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest,
+       LibplaceboGuiReadReturnsThroughTheExactPoolCompletionAuthority)
+{
+  guiInterop = {};
+  VulkanDevice device(reinterpret_cast<VkInstance>(0x10),
+                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3, 3, Queue,
+                      Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {TEST::BeginRendering, TEST::EndRendering});
+  VulkanLibplaceboBackend backend(device, GuiInteropApi());
+  ASSERT_TRUE(backend.Initialize());
+  ASSERT_TRUE(backend.BindExecutionDomain(
+      {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+       Identity().contextGeneration}));
+
+  VulkanCommandPool commandPool(Device, device.QueueAuthority(), Identity(), {3, 0}, 16,
+                                TEST::CommandApi());
+  ASSERT_EQ(commandPool.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  auto completionApi = CompletionApi();
+  completionApi.waitSemaphores = WaitSemaphores;
+  VulkanCompletionAuthority exactCompletion(Device, device.QueueAuthority(), Identity(), {3, 0},
+                                             UINT64_MAX, completionApi);
+  ASSERT_EQ(exactCompletion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+
+  const auto makeReadyTarget = [&]() -> std::unique_ptr<VulkanOffscreenTarget>
+  {
+    auto image = CreateVulkanOwnedImage(
+        ImageApi(), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
+        {Identity(), VulkanGuiWorkingTargetContract::FORMAT, {64, 32},
+         VulkanGuiWorkingTargetContract::USAGE});
+    if (!image.image)
+      return {};
+    auto target = std::make_unique<VulkanOffscreenTarget>(
+        std::move(image.image), commandPool, exactCompletion, Identity(),
+        VulkanOffscreenNativeApi{Barrier});
+    VulkanOffscreenTransaction transition;
+    state->command.counter = exactCompletion.LastAllocatedValue();
+    if (target->BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transition) !=
+        VulkanOffscreenTransitionStatus::SUCCESS)
+      return {};
+    state->command.counter = UINT64_MAX;
+    if (target->Poll(transition) != VulkanOffscreenPollStatus::COMPLETE)
+      return {};
+    return target;
+  };
+
+  auto bootstrapTarget = makeReadyTarget();
+  ASSERT_TRUE(bootstrapTarget);
+  std::unique_ptr<VulkanGuiPipelineSet> readPipelines;
+  static const std::array<uint32_t, 4> words{0x07230203, 1, 2, 3};
+  VulkanGuiPipelineSetRequest request{Identity(),
+                                      VulkanGuiWorkingTargetContract::FORMAT,
+                                      reinterpret_cast<VkDescriptorSetLayout>(0xe2),
+                                      words,
+                                      words,
+                                      PipelineApi()};
+  ASSERT_EQ(CreateVulkanGuiPipelineSet(device, request, readPipelines),
+            VulkanGuiPipelineSetStatus::SUCCESS);
+  VulkanGuiFrameExecutor readExecutor(std::move(bootstrapTarget), std::move(readPipelines),
+                                      reinterpret_cast<VkPhysicalDevice>(0x11), Device,
+                                      commandPool, exactCompletion, Identity(), GeometryApi(),
+                                      GuiDrawApi());
+
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(makeReadyTarget());
+  targets.emplace_back(makeReadyTarget());
+  ASSERT_TRUE(targets[0]);
+  ASSERT_TRUE(targets[1]);
+  VulkanGuiTargetPool targetPool(std::move(targets), exactCompletion, Identity(), {64, 32}, 615);
+
+  // Match the production pool handoff: release the executor's bootstrap target
+  // before the pool installs its exact render target.
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  ASSERT_EQ(readExecutor.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction bootstrapTransaction;
+  ASSERT_EQ(readExecutor.EndFrame(bootstrapTransaction), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(readExecutor.Poll(bootstrapTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_TRUE(readExecutor.TakeCompletedTarget());
+
+  ASSERT_EQ(targetPool.AcquireForGui(readExecutor), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  ASSERT_EQ(readExecutor.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(readExecutor.RecordClear(0xff000000), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(readExecutor.RecordDraw({}, Lease(binding)), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction guiTransaction;
+  ASSERT_EQ(readExecutor.EndFrame(guiTransaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(guiTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(readExecutor.Poll(guiTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  ASSERT_EQ(targetPool.CompleteGuiFrame(readExecutor, guiTransaction, true, lease),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(lease && lease->IsValid());
+  const auto exactTarget = lease->Identity();
+  const auto exactImage = lease->View().Image();
+
+  std::array<std::optional<VulkanGuiCompletedTargetLease>, 4> readLeases;
+  std::array<uint64_t, 4> readerIdentities{};
+  readLeases[0] = std::move(*lease);
+  readerIdentities[0] = readLeases[0]->ConsumerLeaseIdentity();
+  for (std::size_t i = 1; i < readLeases.size(); ++i)
+  {
+    readLeases[i] = targetPool.AcquireCurrentContentLease();
+    ASSERT_TRUE(readLeases[i] && readLeases[i]->IsValid());
+    EXPECT_EQ(readLeases[i]->Identity(), exactTarget);
+    readerIdentities[i] = readLeases[i]->ConsumerLeaseIdentity();
+  }
+  EXPECT_FALSE(targetPool.AcquireCurrentContentLease())
+      << "the pool's established four-reader cap remains authoritative";
+
+  std::array<std::optional<VulkanGuiLibplaceboReadAccess>, 4> accesses;
+  const auto queryCountBeforeAccess = state->command.counterQueries;
+  const auto waitCountBeforeAccess = state->waitCalls;
+  for (std::size_t i = 0; i < accesses.size(); ++i)
+  {
+    accesses[i] = targetPool.BeginLibplaceboRead(std::move(*readLeases[i]), backend);
+    ASSERT_TRUE(accesses[i] && accesses[i]->IsValid());
+    EXPECT_NE(accesses[i]->Texture(), nullptr);
+  }
+  EXPECT_EQ(state->command.counterQueries, queryCountBeforeAccess);
+  EXPECT_EQ(state->waitCalls, waitCountBeforeAccess);
+  EXPECT_EQ(guiInterop.releases, 1);
+  EXPECT_EQ(guiInterop.wrap.image, exactImage);
+  EXPECT_EQ(guiInterop.release.tex, accesses.front()->Texture());
+  EXPECT_EQ(guiInterop.release.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(guiInterop.release.qf, VK_QUEUE_FAMILY_IGNORED);
+  EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::CONSUMER_OWNED);
+
+  // A live libplacebo access keeps the backend object address stable. Moving
+  // either the active owner or a replacement owner across it must fail closed.
+  const auto activeBackendGpu = backend.Gpu();
+  VulkanLibplaceboBackend activeMove(std::move(backend));
+  EXPECT_EQ(activeMove.Gpu(), nullptr);
+  EXPECT_EQ(backend.Gpu(), activeBackendGpu);
+  VulkanLibplaceboBackend activeMoveAssignment(device, GuiInteropApi());
+  activeMoveAssignment = std::move(backend);
+  EXPECT_EQ(activeMoveAssignment.Gpu(), nullptr);
+  EXPECT_EQ(backend.Gpu(), activeBackendGpu);
+  VulkanLibplaceboBackend replacementBackend(device, GuiInteropApi());
+  backend = std::move(replacementBackend);
+  EXPECT_EQ(backend.Gpu(), activeBackendGpu);
+  EXPECT_EQ(replacementBackend.Gpu(), nullptr);
+
+  for (auto& access : accesses)
+    ASSERT_TRUE(access->ReturnToNative());
+  EXPECT_EQ(guiInterop.holds, 1);
+  EXPECT_EQ(guiInterop.hold.tex, guiInterop.release.tex);
+  EXPECT_EQ(guiInterop.hold.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(guiInterop.hold.qf, VK_QUEUE_FAMILY_IGNORED);
+  EXPECT_EQ(guiInterop.release.semaphore.sem, VK_NULL_HANDLE);
+  EXPECT_NE(guiInterop.hold.semaphore.sem, VK_NULL_HANDLE);
+  EXPECT_EQ(guiInterop.hold.semaphore.value, 1);
+  EXPECT_EQ(state->command.counterQueries, queryCountBeforeAccess);
+  EXPECT_EQ(state->waitCalls, waitCountBeforeAccess);
+
+  std::array<VulkanGpuCompletionDependency, 4> dependencies;
+  for (std::size_t i = 0; i < accesses.size(); ++i)
+  {
+    state->command.counter = exactCompletion.LastAllocatedValue();
+    ASSERT_EQ(exactCompletion.IssueMarkerWithDependency(dependencies[i]),
+              VulkanCompletionIssueStatus::SUCCESS);
+    ASSERT_TRUE(dependencies[i].IsValid());
+    ASSERT_EQ(accesses[i]->BindAcceptedCompletion(dependencies[i].Token(), dependencies[i]),
+              VulkanGuiTargetPoolStatus::ACQUIRED);
+    EXPECT_FALSE(accesses[i]->IsValid());
+  }
+  for (std::size_t i = 0; i < dependencies.size(); ++i)
+    EXPECT_TRUE(targetPool.HasPendingConsumerUse(exactTarget, readerIdentities[i],
+                                                  dependencies[i].Token()));
+
+  EXPECT_FALSE(backend.TryShutdown());
+  EXPECT_NE(backend.Gpu(), nullptr);
+  EXPECT_EQ(guiInterop.drops, 0);
+  EXPECT_EQ(guiInterop.ownershipSemaphoresDestroyed, 0);
+  VulkanLibplaceboBackend blockedMove(std::move(backend));
+  EXPECT_EQ(blockedMove.Gpu(), nullptr);
+  EXPECT_NE(backend.Gpu(), nullptr);
+  const auto pendingBackendGpu = backend.Gpu();
+  VulkanLibplaceboBackend pendingReplacement(device, GuiInteropApi());
+  backend = std::move(pendingReplacement);
+  EXPECT_EQ(backend.Gpu(), pendingBackendGpu);
+  EXPECT_EQ(pendingReplacement.Gpu(), nullptr);
+  VulkanLibplaceboBackend pendingMoveAssignment(device, GuiInteropApi());
+  pendingMoveAssignment = std::move(backend);
+  EXPECT_EQ(pendingMoveAssignment.Gpu(), nullptr);
+  EXPECT_EQ(backend.Gpu(), pendingBackendGpu);
+  EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  const auto currentTarget = targetPool.SlotIdentity(exactTarget.slot);
+  ASSERT_TRUE(currentTarget);
+  EXPECT_EQ(currentTarget->targetGeneration, exactTarget.targetGeneration);
+
+  state->command.counter = dependencies.front().Token().timelineValue;
+  ASSERT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(targetPool.HasPendingConsumerUse(exactTarget, readerIdentities.front(),
+                                                dependencies.front().Token()));
+  for (std::size_t i = 1; i < dependencies.size(); ++i)
+    EXPECT_TRUE(targetPool.HasPendingConsumerUse(exactTarget, readerIdentities[i],
+                                                  dependencies[i].Token()));
+  VulkanLibplaceboBackend stillBlocked(std::move(backend));
+  EXPECT_EQ(stillBlocked.Gpu(), nullptr);
+  EXPECT_NE(backend.Gpu(), nullptr);
+
+  auto nextLease = targetPool.AcquireCurrentContentLease();
+  ASSERT_TRUE(nextLease && nextLease->IsValid());
+  const auto nextReaderIdentity = nextLease->ConsumerLeaseIdentity();
+  auto nextAccess = targetPool.BeginLibplaceboRead(std::move(*nextLease), backend);
+  ASSERT_TRUE(nextAccess && nextAccess->IsValid());
+  ASSERT_TRUE(nextAccess->ReturnToNative());
+  ASSERT_EQ(guiInterop.releases, 2);
+  ASSERT_EQ(guiInterop.holds, 2);
+  EXPECT_EQ(guiInterop.releaseHistory.back().semaphore.sem,
+            guiInterop.holdHistory.front().semaphore.sem);
+  EXPECT_EQ(guiInterop.releaseHistory.back().semaphore.value, 1);
+  EXPECT_EQ(guiInterop.holdHistory.back().semaphore.value, 2);
+
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  VulkanGpuCompletionDependency nextDependency;
+  ASSERT_EQ(exactCompletion.IssueMarkerWithDependency(nextDependency),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(nextAccess->BindAcceptedCompletion(nextDependency.Token(), nextDependency),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(targetPool.HasPendingConsumerUse(exactTarget, nextReaderIdentity,
+                                                nextDependency.Token()));
+
+  for (std::size_t i = 1; i < dependencies.size(); ++i)
+  {
+    state->command.counter = dependencies[i].Token().timelineValue;
+    ASSERT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+    EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  }
+  state->command.counter = nextDependency.Token().timelineValue - 1;
+  ASSERT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  state->command.counter = nextDependency.Token().timelineValue;
+  ASSERT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::FREE);
+  EXPECT_EQ(guiInterop.ownershipSemaphoresCreated, 1);
+  ASSERT_TRUE(backend.TryShutdown());
+  EXPECT_EQ(guiInterop.ownershipSemaphoresDestroyed, 1);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest,
+       UnmarkedLibplaceboReadIsContainedWithoutReusingAnOlderGuiCompletion)
+{
+  VulkanDeferredRetirement retirement(*completion);
+  auto targetPool = MakeTwoSlotPool(616, &retirement);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> lease;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, lease, transaction));
+  const auto target = lease->Identity();
+  const auto lastKnownGuiToken = completion->LastAllocatedValue();
+  ASSERT_GT(lastKnownGuiToken, 0);
+
+  EXPECT_EQ(targetPool->ContainConsumerAfterIssue(*lease), VulkanGuiTargetPoolStatus::CONTAINED);
+  EXPECT_EQ(targetPool->State(target.slot), VulkanGuiTargetSlotState::CONTAINED);
+  EXPECT_FALSE(lease->IsValid());
+  ASSERT_EQ(retirement.PendingCount(), 1u);
+  state->command.counter = UINT64_MAX;
+  retirement.Poll();
+  EXPECT_EQ(retirement.PendingCount(), 1u)
+      << "an earlier GUI marker cannot certify a possibly issued libplacebo read";
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, GuiWrapperRegistrationRejectsPendingAndPreservesFailedOwner)
@@ -1884,7 +2189,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, GuiWrapperRegistrationRejectsPendingAndPreser
   EXPECT_EQ(guiInterop.wraps, 2);
   EXPECT_EQ(guiInterop.wrap.image, handle);
   ASSERT_EQ(targetPool->ReleaseUnconsumed(*first), VulkanGuiTargetPoolStatus::ACQUIRED);
-  backend.Shutdown();
+  ASSERT_TRUE(backend.TryShutdown());
   EXPECT_EQ(guiInterop.drops, 1);
 }
 
@@ -1957,7 +2262,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, ReusesRegisteredGuiWrapperWithOutstandingRead
   state->command.counter = tokens[3].timelineValue;
   ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
-  backend.Shutdown();
+  ASSERT_TRUE(backend.TryShutdown());
   auto retained = targetPool->AcquireCurrentContentLease();
   ASSERT_TRUE(retained);
   auto nativeReader = targetPool->AcquireCurrentContentLease();
@@ -1976,8 +2281,190 @@ TEST_F(VulkanGuiOffscreenDrawTest, ReusesRegisteredGuiWrapperWithOutstandingRead
   EXPECT_EQ(retained->View().Image(), handle);
   EXPECT_EQ(retained->View().ContentGeneration(), content);
   ASSERT_EQ(targetPool->ReleaseUnconsumed(*retained), VulkanGuiTargetPoolStatus::ACQUIRED);
-  successor.Shutdown();
+  ASSERT_TRUE(successor.TryShutdown());
   EXPECT_EQ(guiInterop.drops, 2);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest,
+       NativeWriterUsesAnotherImageUntilEveryLibplaceboReaderCompletes)
+{
+  guiInterop = {};
+  TEST::RegisterDrawFixtureStateForDevice(Device, state->command);
+  struct DeviceStateRegistration
+  {
+    ~DeviceStateRegistration() { TEST::UnregisterDrawFixtureStateForDevice(Device); }
+  } deviceStateRegistration;
+
+  VulkanDevice device(reinterpret_cast<VkInstance>(0x10),
+                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3, 3, Queue,
+                      Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {TEST::BeginRendering, TEST::EndRendering});
+  VulkanLibplaceboBackend backend(device, GuiInteropApi());
+  ASSERT_TRUE(backend.Initialize());
+  ASSERT_TRUE(backend.BindExecutionDomain(
+      {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+       Identity().contextGeneration}));
+
+  // The producer and libplacebo must share the same queue authority instance.
+  VulkanCommandPool commandPool(Device, device.QueueAuthority(), Identity(), {3, 0}, 16,
+                                TEST::CommandApi());
+  ASSERT_EQ(commandPool.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  auto completionApi = CompletionApi();
+  completionApi.waitSemaphores = WaitSemaphores;
+  VulkanCompletionAuthority exactCompletion(Device, device.QueueAuthority(), Identity(), {3, 0},
+                                             UINT64_MAX, completionApi);
+  ASSERT_EQ(exactCompletion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+
+  const auto makeReadyTarget = [&]() -> std::unique_ptr<VulkanOffscreenTarget>
+  {
+    auto image = CreateVulkanOwnedImage(
+        ImageApi(), reinterpret_cast<VkPhysicalDevice>(0x11), Device,
+        {Identity(), VulkanGuiWorkingTargetContract::FORMAT, {64, 32},
+         VulkanGuiWorkingTargetContract::USAGE});
+    if (!image.image)
+      return {};
+    auto target = std::make_unique<VulkanOffscreenTarget>(
+        std::move(image.image), commandPool, exactCompletion, Identity(),
+        VulkanOffscreenNativeApi{Barrier});
+    VulkanOffscreenTransaction transition;
+    state->command.counter = exactCompletion.LastAllocatedValue();
+    if (target->BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transition) !=
+        VulkanOffscreenTransitionStatus::SUCCESS)
+      return {};
+    state->command.counter = UINT64_MAX;
+    if (target->Poll(transition) != VulkanOffscreenPollStatus::COMPLETE)
+      return {};
+    return target;
+  };
+
+  auto bootstrapTarget = makeReadyTarget();
+  ASSERT_TRUE(bootstrapTarget);
+  std::unique_ptr<VulkanGuiPipelineSet> readPipelines;
+  static const std::array<uint32_t, 4> words{0x07230203, 1, 2, 3};
+  VulkanGuiPipelineSetRequest request{Identity(),
+                                      VulkanGuiWorkingTargetContract::FORMAT,
+                                      reinterpret_cast<VkDescriptorSetLayout>(0xe2),
+                                      words,
+                                      words,
+                                      PipelineApi()};
+  ASSERT_EQ(CreateVulkanGuiPipelineSet(device, request, readPipelines),
+            VulkanGuiPipelineSetStatus::SUCCESS);
+  VulkanGuiFrameExecutor readExecutor(std::move(bootstrapTarget), std::move(readPipelines),
+                                      reinterpret_cast<VkPhysicalDevice>(0x11), Device,
+                                      commandPool, exactCompletion, Identity(), GeometryApi(),
+                                      GuiDrawApi());
+
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  targets.emplace_back(makeReadyTarget());
+  targets.emplace_back(makeReadyTarget());
+  ASSERT_TRUE(targets[0]);
+  ASSERT_TRUE(targets[1]);
+  VulkanGuiTargetPool targetPool(std::move(targets), exactCompletion, Identity(), {64, 32}, 618);
+
+  // Build current content through the authentic executor and pool handoff.
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  ASSERT_EQ(readExecutor.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction bootstrapTransaction;
+  ASSERT_EQ(readExecutor.EndFrame(bootstrapTransaction), VulkanGuiFrameStatus::SUCCESS);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(readExecutor.Poll(bootstrapTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+  ASSERT_TRUE(readExecutor.TakeCompletedTarget());
+  ASSERT_EQ(targetPool.AcquireForGui(readExecutor), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  ASSERT_EQ(readExecutor.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(readExecutor.RecordClear(0xff101010), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction initialTransaction;
+  ASSERT_EQ(readExecutor.EndFrame(initialTransaction), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(initialTransaction), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(readExecutor.Poll(initialTransaction), VulkanGuiOffscreenPollStatus::COMPLETE);
+
+  std::optional<VulkanGuiCompletedTargetLease> initial;
+  ASSERT_EQ(targetPool.CompleteGuiFrame(readExecutor, initialTransaction, true, initial),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(initial);
+  const auto exactTarget = initial->Identity();
+  const auto exactImage = initial->View().Image();
+  const auto exactImageGeneration = initial->View().ImageGeneration();
+
+  auto firstAccess = targetPool.BeginLibplaceboRead(std::move(*initial), backend);
+  ASSERT_TRUE(firstAccess && firstAccess->IsValid());
+  ASSERT_TRUE(firstAccess->ReturnToNative());
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  VulkanGpuCompletionDependency firstDependency;
+  ASSERT_EQ(exactCompletion.IssueMarkerWithDependency(firstDependency),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(firstAccess->BindAcceptedCompletion(firstDependency.Token(), firstDependency),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  auto secondLease = targetPool.AcquireCurrentContentLease();
+  ASSERT_TRUE(secondLease && secondLease->Identity() == exactTarget);
+  auto secondAccess = targetPool.BeginLibplaceboRead(std::move(*secondLease), backend);
+  ASSERT_TRUE(secondAccess && secondAccess->IsValid());
+  ASSERT_TRUE(secondAccess->ReturnToNative());
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  VulkanGpuCompletionDependency secondDependency;
+  ASSERT_EQ(exactCompletion.IssueMarkerWithDependency(secondDependency),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(secondAccess->BindAcceptedCompletion(secondDependency.Token(), secondDependency),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(guiInterop.releaseHistory.size(), 2U);
+  EXPECT_EQ(guiInterop.releaseHistory.front().semaphore.sem, VK_NULL_HANDLE);
+  ASSERT_NE(guiInterop.holdHistory.front().semaphore.sem, VK_NULL_HANDLE);
+  EXPECT_EQ(guiInterop.releaseHistory.back().semaphore.sem,
+            guiInterop.holdHistory.front().semaphore.sem);
+  EXPECT_EQ(guiInterop.releaseHistory.back().semaphore.value,
+            guiInterop.holdHistory.front().semaphore.value);
+  EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+
+  // Observing only the first reader is insufficient to make the shared image
+  // writable; the target pool must select its other native image.
+  state->command.counter = firstDependency.Token().timelineValue;
+  ASSERT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::CONSUMER_PENDING);
+  ASSERT_EQ(targetPool.AcquireForGui(readExecutor), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_NE(readExecutor.TargetGeneration(), exactImageGeneration);
+  ASSERT_EQ(readExecutor.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(readExecutor.RecordClear(0xff101010), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction alternateWrite;
+  ASSERT_EQ(readExecutor.EndFrame(alternateWrite), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(targetPool.MarkGuiPending(alternateWrite), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(readExecutor.Poll(alternateWrite), VulkanGuiOffscreenPollStatus::COMPLETE);
+  std::optional<VulkanGuiCompletedTargetLease> alternateContent;
+  ASSERT_EQ(targetPool.CompleteGuiFrame(readExecutor, alternateWrite, true, alternateContent),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(alternateContent);
+  EXPECT_NE(alternateContent->View().Image(), exactImage);
+  ASSERT_EQ(targetPool.ReleaseUnconsumed(*alternateContent), VulkanGuiTargetPoolStatus::ACQUIRED);
+
+  // The second exact dependency is now observed. Only then may the writer
+  // reuse the original image, which is no longer the current published slot.
+  ASSERT_EQ(targetPool.Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(targetPool.State(exactTarget.slot), VulkanGuiTargetSlotState::FREE);
+  ASSERT_EQ(targetPool.AcquireForGui(readExecutor), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_EQ(readExecutor.TargetGeneration(), exactImageGeneration);
+  // A completed fake counter is an observation, not a reusable starting point
+  // for a later signal. Reset to the latest allocated value before new work.
+  state->command.counter = exactCompletion.LastAllocatedValue();
+  ASSERT_EQ(readExecutor.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+  ASSERT_EQ(readExecutor.RecordClear(0xff202020), VulkanGuiFrameStatus::SUCCESS);
+  VulkanGuiFrameTransaction exactImageWrite;
+  ASSERT_EQ(readExecutor.EndFrame(exactImageWrite), VulkanGuiFrameStatus::SUCCESS)
+      << "submitResult=" << static_cast<int>(state->command.submitResult)
+      << " counterQueries=" << state->command.counterQueries
+      << " completionValue=" << exactCompletion.LastAllocatedValue()
+      << " queueEvents=" << state->command.events.size();
+  ASSERT_EQ(targetPool.MarkGuiPending(exactImageWrite), VulkanGuiTargetPoolStatus::ACQUIRED);
+  state->command.counter = UINT64_MAX;
+  ASSERT_EQ(readExecutor.Poll(exactImageWrite), VulkanGuiOffscreenPollStatus::COMPLETE);
+  std::optional<VulkanGuiCompletedTargetLease> rewritten;
+  ASSERT_EQ(targetPool.CompleteGuiFrame(readExecutor, exactImageWrite, true, rewritten),
+            VulkanGuiTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(rewritten);
+  EXPECT_EQ(rewritten->View().Image(), exactImage);
+  ASSERT_EQ(targetPool.ReleaseUnconsumed(*rewritten), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(backend.TryShutdown());
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, CurrentGuiContentSupportsIndependentExactGpuReaders)

@@ -10,7 +10,8 @@
 #include <memory>
 #include <optional>
 #include <vector>
-#include <vector>
+
+struct pl_tex_t;
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -124,6 +125,8 @@ struct VulkanGuiRetainedContentQualification
 
 class VulkanGuiTargetPool;
 class VulkanGuiCompletedTargetView;
+class VulkanLibplaceboBackend;
+class VulkanLibplaceboGuiImage;
 
 class VulkanGuiCompletedTargetLease final
 {
@@ -178,6 +181,50 @@ private:
   bool m_active{};
 };
 
+//! Exact lease-scoped access to a registered GUI wrapper. The texture is
+//! exposed only after release to libplacebo and the lease remains owned until
+//! an accepted completion marker is transferred or the slot is contained.
+class VulkanGuiLibplaceboReadAccess final
+{
+public:
+  VulkanGuiLibplaceboReadAccess() = default;
+  ~VulkanGuiLibplaceboReadAccess();
+  VulkanGuiLibplaceboReadAccess(const VulkanGuiLibplaceboReadAccess&) = delete;
+  VulkanGuiLibplaceboReadAccess& operator=(const VulkanGuiLibplaceboReadAccess&) = delete;
+  VulkanGuiLibplaceboReadAccess(VulkanGuiLibplaceboReadAccess&&) noexcept;
+  VulkanGuiLibplaceboReadAccess& operator=(VulkanGuiLibplaceboReadAccess&&) noexcept;
+
+  [[nodiscard]] bool IsValid() const noexcept;
+  //! Non-null only while the exact image is released to libplacebo.
+  [[nodiscard]] const ::pl_tex_t* Texture() const noexcept;
+  [[nodiscard]] bool ReturnToNative() noexcept;
+  //! Transfers this exact read to the accepted transaction completion. A
+  //! failure after hold contains the slot using only the supplied exact proof.
+  [[nodiscard]] VulkanGuiTargetPoolStatus BindAcceptedCompletion(
+      const VulkanCompletionToken& token,
+      const VulkanGpuCompletionDependency& dependency) noexcept;
+  //! Preserve a known post-issue completion dependency if lease transfer fails.
+  void ContainWithCompletion(const VulkanGpuCompletionDependency& dependency) noexcept;
+  //! Terminal-only containment when GPU issue occurred but no completion
+  //! witness could be established.
+  void ContainWithoutCompletion() noexcept;
+
+private:
+  friend class VulkanGuiTargetPool;
+  enum class State : uint8_t { INVALID, RELEASED, RETURNED, COMPLETE, CONTAINED };
+  VulkanGuiLibplaceboReadAccess(VulkanGuiTargetPool& pool,
+                                VulkanGuiCompletedTargetLease lease,
+                                VulkanLibplaceboBackend& backend,
+                                std::shared_ptr<VulkanLibplaceboGuiImage> image) noexcept;
+  void Contain(const VulkanGpuCompletionDependency* dependency) noexcept;
+
+  VulkanGuiTargetPool* m_pool{};
+  VulkanGuiCompletedTargetLease m_lease;
+  VulkanLibplaceboBackend* m_backend{};
+  std::shared_ptr<VulkanLibplaceboGuiImage> m_image;
+  State m_state{State::INVALID};
+};
+
 class VulkanGuiCompletedTargetView final
 {
 public:
@@ -220,6 +267,7 @@ public:
   static constexpr std::size_t MAX_CONCURRENT_CONTENT_READERS = 4;
   friend class VulkanGuiCompletedTargetLease;
   friend class VulkanGuiCompletedTargetView;
+  friend class VulkanGuiLibplaceboReadAccess;
   VulkanGuiTargetPool(std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets,
                       VulkanCompletionAuthority& completion,
                       GraphicsExecutionContextIdentity executionContext,
@@ -244,6 +292,8 @@ public:
   //! must serialize with GUI and backend ownership operations.
   [[nodiscard]] bool RegisterLibplaceboGuiImage(
       const VulkanGuiCompletedTargetLease& lease, VulkanLibplaceboBackend& backend) noexcept;
+  [[nodiscard]] std::optional<VulkanGuiLibplaceboReadAccess> BeginLibplaceboRead(
+      VulkanGuiCompletedTargetLease&& lease, VulkanLibplaceboBackend& backend) noexcept;
   [[nodiscard]] bool HasCurrentContent() const noexcept;
   [[nodiscard]] bool HasQualifiedGuiOnlyContent() const noexcept;
   [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> CurrentContentIdentity() const noexcept;
@@ -289,6 +339,8 @@ public:
   [[nodiscard]] VulkanGuiTargetPoolStatus ContainConsumerAfterIssue(
       VulkanGuiCompletedTargetLease& lease,
       const VulkanGpuCompletionDependency& completion) noexcept;
+  [[nodiscard]] VulkanGuiTargetPoolStatus ContainConsumerAfterIssue(
+      VulkanGuiCompletedTargetLease& lease) noexcept;
   [[nodiscard]] VulkanGuiTargetPoolStatus Poll() noexcept;
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   //! True only while this exact GUI target reader is owned by the supplied submitted command.
@@ -386,7 +438,9 @@ private:
   [[nodiscard]] const ConsumerUse* FindConsumer(const VulkanGuiCompletedTargetLease&) const noexcept;
   [[nodiscard]] ConsumerUse* FindConsumer(const VulkanGuiCompletedTargetLease&) noexcept;
   void UpdateConsumerState(Slot&) noexcept;
-  void Contain(Slot&, const VulkanGpuCompletionDependency* issued = nullptr) noexcept;
+  void Contain(Slot&,
+               const VulkanGpuCompletionDependency* issued = nullptr,
+               bool issueMayHaveOccurred = false) noexcept;
   void AbandonLease(VulkanGuiCompletedTargetLease&) noexcept;
 
   VulkanCompletionAuthority* m_completion{};

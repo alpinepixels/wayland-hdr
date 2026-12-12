@@ -104,6 +104,15 @@ struct LibplaceboPostRenderReceipt
   bool (*validate)(void* context,
                    const RendererCompletionReservation& reservation) noexcept{};
   void (*complete)(void* context) noexcept{};
+  // A backend may need to bind an additional exact reader to the completion
+  // proof created by its provider. The proof is opaque here and is valid only
+  // for this synchronous callback; the backend provider owns its interpretation.
+  bool (*acceptNativeCompletion)(void* context,
+                                 const RendererCompletionReservation& reservation,
+                                 const void* acceptedProof) noexcept{};
+  // Called after issue when the provider cannot supply completion evidence.
+  // Such resources must be contained without borrowing an older marker.
+  void (*containAfterIssue)(void* context, const void* acceptedProof) noexcept{};
 
   [[nodiscard]] bool IsValid() const noexcept { return context != nullptr && validate != nullptr; }
 };
