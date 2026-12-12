@@ -9,6 +9,7 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+class VulkanLibplaceboBackendTestAccess;
 class VulkanOffscreenDraw;
 class VulkanGuiTextureUpload;
 class VulkanGuiTextureResource;
@@ -97,6 +98,7 @@ public:
 private:
   friend class VulkanGuiTargetPool;
   friend class VulkanOffscreenTarget;
+  friend class VulkanLibplaceboBackendTestAccess;
   friend class VulkanOffscreenDraw;
   friend class VulkanGuiTextureUpload;
   friend class VulkanGuiTextureResource;

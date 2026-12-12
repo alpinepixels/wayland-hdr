@@ -1,13 +1,81 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 #include "LibplaceboRenderTarget.h"
+#include "cores/VideoPlayer/VideoColorPolicy.h"
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
+#include <array>
 #include <new>
 #include <stdexcept>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
+bool IsLibplaceboRenderTargetTextureCompatible(LibplaceboRenderTargetFormat targetFormat,
+                                              pl_tex texture) noexcept
+{
+  const auto* const format = texture ? texture->params.format : nullptr;
+  if (!format || format->num_components != 4 || format->num_planes != 0 ||
+      format->opaque || (format->caps & PL_FMT_CAP_RENDERABLE) == 0 ||
+      (format->caps & PL_FMT_CAP_SAMPLEABLE) == 0 || !texture->params.renderable ||
+      !texture->params.sampleable)
+    return false;
+
+  const auto hasSampleOrder = [format](const std::array<int, 4>& expected) {
+    return std::equal(expected.begin(), expected.end(), std::begin(format->sample_order));
+  };
+  switch (targetFormat)
+  {
+    case LibplaceboRenderTargetFormat::FLOAT_RGBA_16:
+      return format->type == PL_FMT_FLOAT &&
+             hasSampleOrder({0, 1, 2, 3}) &&
+             std::all_of(std::begin(format->component_depth), std::end(format->component_depth),
+                         [](int depth) { return depth == 16; });
+    case LibplaceboRenderTargetFormat::UNORM_RGBA_16:
+      return format->type == PL_FMT_UNORM &&
+             hasSampleOrder({0, 1, 2, 3}) &&
+             std::all_of(std::begin(format->component_depth), std::end(format->component_depth),
+                         [](int depth) { return depth == 16; });
+    case LibplaceboRenderTargetFormat::UNORM_A2B10G10R10:
+      return format->type == PL_FMT_UNORM && format->component_depth[0] == 10 &&
+             format->component_depth[1] == 10 && format->component_depth[2] == 10 &&
+             format->component_depth[3] == 2 && hasSampleOrder({0, 1, 2, 3});
+    case LibplaceboRenderTargetFormat::UNORM_RGBA_8:
+      return format->type == PL_FMT_UNORM && hasSampleOrder({0, 1, 2, 3}) &&
+             std::all_of(std::begin(format->component_depth), std::end(format->component_depth),
+                         [](int depth) { return depth == 8; });
+    case LibplaceboRenderTargetFormat::UNORM_BGRA_8:
+      return format->type == PL_FMT_UNORM && hasSampleOrder({2, 1, 0, 3}) &&
+             std::all_of(std::begin(format->component_depth), std::end(format->component_depth),
+                         [](int depth) { return depth == 8; });
+    case LibplaceboRenderTargetFormat::NONE:
+      return false;
+  }
+  return false;
+}
+
+bool IsLibplaceboRenderTargetFormatSupportedForOutput(
+    LibplaceboRenderTargetFormat format, KODI::VIDEO::OutputEncoding encoding) noexcept
+{
+  using KODI::VIDEO::OutputEncoding;
+  switch (encoding)
+  {
+    case OutputEncoding::SDR_BT709:
+      return format == LibplaceboRenderTargetFormat::FLOAT_RGBA_16 ||
+             format == LibplaceboRenderTargetFormat::UNORM_RGBA_16 ||
+             format == LibplaceboRenderTargetFormat::UNORM_RGBA_8 ||
+             format == LibplaceboRenderTargetFormat::UNORM_BGRA_8;
+    case OutputEncoding::PQ_BT2020:
+      return format == LibplaceboRenderTargetFormat::FLOAT_RGBA_16 ||
+             format == LibplaceboRenderTargetFormat::UNORM_RGBA_16 ||
+             format == LibplaceboRenderTargetFormat::UNORM_A2B10G10R10;
+    case OutputEncoding::HLG_BT2020:
+    case OutputEncoding::NATIVE_DOLBY_VISION:
+    case OutputEncoding::INVALID:
+      return false;
+  }
+  return false;
+}
+
 void LibplaceboRenderTargetResource::RecordFlightOwnershipSnapshot(
     uint64_t snapshotIdentity,
     uint64_t poolIdentity,

@@ -4,6 +4,7 @@
 #include "cores/VideoPlayer/GuiCompositionAlphaBlend.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoSignalEnvelope.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 #include "RendererWork.h"
 
@@ -76,9 +77,13 @@ struct LibplaceboLinearCompositionRequest
   pl_gpu gpu{};
   pl_tex guiTexture{};
   pl_tex targetTexture{};
+  LibplaceboRenderTargetFormat targetFormat{LibplaceboRenderTargetFormat::NONE};
   GuiCompositionColorDomain guiDomain;
   GuiCompositeAlphaSemantics guiAlpha;
   LibplaceboGuiRowOrder rowOrder{LibplaceboGuiRowOrder::UNKNOWN};
+  // Actual stored transfer; independent of physical storage and display encoding.
+  // UNKNOWN is not a qualified destination.
+  pl_color_transfer destinationTransfer{PL_COLOR_TRC_UNKNOWN};
 };
 
 enum class LibplaceboCompositionHookStatus
@@ -120,6 +125,7 @@ public:
   {
     const LibplaceboLinearCompositionRequest request;
     const float guiWhiteScale;
+    const pl_color_space encodedOutputColor;
     const ContainmentState* const containment;
     const ReferenceWhiteState* const referenceWhite;
     LibplaceboCompositionHookStatus status{LibplaceboCompositionHookStatus::NOT_INVOKED};
@@ -254,8 +260,9 @@ public:
       const KODI::VIDEO::VideoColorRenderRequest& request,
       RendererFieldRealizationIdentity fieldRealization = {},
       bool enableHdr10Containment = false) const;
-  // Isolated foundation only. Full-canvas, opaque-video, full-range linear BT.2020
-  // FP16 output in Kodi's 203-nit working units. No production caller yet.
+  // Full-canvas, opaque-video composition in the linear working domain.
+  // The destination transfer is explicit; linear output requires FP16.
+  // Nonlinear output is encoded once, after composition. No production caller yet.
   [[nodiscard]] LibplaceboRenderParamsBuildResult BuildWithLinearComposition(
       const KODI::VIDEO::VideoColorRenderRequest& request,
       RendererFieldRealizationIdentity fieldRealization,

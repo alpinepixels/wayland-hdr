@@ -19,6 +19,8 @@ LibplaceboRenderTargetAdmission COpenGLLibplaceboRenderTargetProvider::CanProvid
     return LibplaceboRenderTargetAdmission::UNSUPPORTED_CONTEXT;
   if (backend.executionContext != request.executionContext)
     return LibplaceboRenderTargetAdmission::STALE_CONTEXT;
+  if (request.format != LibplaceboRenderTargetFormat::FLOAT_RGBA_16)
+    return LibplaceboRenderTargetAdmission::UNSUPPORTED_FORMAT;
   return m_api.findFormat && m_api.createTexture && m_api.destroyTexture
              ? LibplaceboRenderTargetAdmission::ACCEPTED
              : LibplaceboRenderTargetAdmission::UNAVAILABLE;
@@ -32,6 +34,8 @@ LibplaceboRenderTargetResult COpenGLLibplaceboRenderTargetProvider::Create(
                 ? LibplaceboRenderTargetStatus::STALE_CONTEXT
             : admission == LibplaceboRenderTargetAdmission::INVALID_DESCRIPTOR
                 ? LibplaceboRenderTargetStatus::INVALID_STATE
+            : admission == LibplaceboRenderTargetAdmission::UNSUPPORTED_FORMAT
+                ? LibplaceboRenderTargetStatus::UNSUPPORTED
                 : LibplaceboRenderTargetStatus::UNAVAILABLE,
             {}};
   const auto descriptor = ReserveDescriptor(request);
@@ -86,6 +90,6 @@ std::optional<LibplaceboRenderTargetDescriptor> COpenGLLibplaceboRenderTargetPro
        generation},
       request.width,
       request.height,
-      LibplaceboRenderTargetFormat::FLOAT_RGBA_16_OR_BETTER};
+      request.format};
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

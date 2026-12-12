@@ -471,7 +471,12 @@ bool VulkanLibplaceboProducerBundle::PrepareTarget(const RendererSlotHandle& slo
     return false;
   const auto reservation = m_targetPool->Reserve(
       slot, source, field, [&]()
-      { return m_targetRealizer->Create(snapshot, {snapshot.executionContext, width, height}).target; });
+      {
+        return m_targetRealizer
+            ->Create(snapshot, {snapshot.executionContext, width, height,
+                                LibplaceboRenderTargetFormat::FLOAT_RGBA_16})
+            .target;
+      });
   if (!reservation.IsAccepted() || !m_targetPool->Commit(reservation, work))
     return false;
   auto* target = m_targetPool->Find(work);
@@ -1213,7 +1218,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         KODI::UTILS::FlightVideoSpan realizeSpan{
             KODI::UTILS::FlightVideoStage::TARGET_REALIZE, traceIdentity};
         auto realized = m_targetRealizer->Create(
-            snapshot, {snapshot.executionContext, width, height});
+            snapshot, {snapshot.executionContext, width, height,
+                       LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
         if (realized.target)
           realizeSpan.SetTargetGeneration(
               realized.target->Descriptor().identity.targetGeneration);

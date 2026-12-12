@@ -2,14 +2,24 @@
 
 namespace KODI::RENDERING::VULKAN
 {
-namespace
-{
-class OffscreenTargetRetirement final : public VulkanDeferredRetirementItem
+class VulkanOffscreenTargetRetirement final : public VulkanDeferredRetirementItem
 {
 public:
-  explicit OffscreenTargetRetirement(std::unique_ptr<VulkanOffscreenTarget> target) noexcept
+  explicit VulkanOffscreenTargetRetirement(
+      std::unique_ptr<VulkanOffscreenTarget> target) noexcept
     : m_target(std::move(target))
   {
+  }
+
+  bool PrepareForDestruction() noexcept override
+  {
+    return m_target && m_target->PrepareForPermanentRetirement();
+  }
+
+  bool PrepareForDestructionAfterCompletion(
+      const VulkanCompletionToken& completed) noexcept override
+  {
+    return m_target && m_target->PrepareForPermanentRetirement(&completed);
   }
 
   void AbandonForDeviceTeardown() noexcept override
@@ -22,20 +32,32 @@ private:
   std::unique_ptr<VulkanOffscreenTarget> m_target;
 };
 
-class GuiFrameRetirement final : public VulkanDeferredRetirementItem
+class VulkanGuiFrameRetirement final : public VulkanDeferredRetirementItem
 {
 public:
-  GuiFrameRetirement(std::unique_ptr<VulkanOffscreenTarget> target,
-                     std::unique_ptr<VulkanGuiPipelineSet> pipelines,
-                     std::vector<std::unique_ptr<VulkanGuiGeometryArena>> geometryArenas,
-                     std::vector<VulkanGuiTextureBindingLease> textureLeases,
-                     std::vector<VulkanGuiTexturePendingDependencyLease> pendingTextureLeases) noexcept
+  VulkanGuiFrameRetirement(
+      std::unique_ptr<VulkanOffscreenTarget> target,
+      std::unique_ptr<VulkanGuiPipelineSet> pipelines,
+      std::vector<std::unique_ptr<VulkanGuiGeometryArena>> geometryArenas,
+      std::vector<VulkanGuiTextureBindingLease> textureLeases,
+      std::vector<VulkanGuiTexturePendingDependencyLease> pendingTextureLeases) noexcept
     : m_target(std::move(target)),
       m_pipelines(std::move(pipelines)),
       m_geometryArenas(std::move(geometryArenas)),
       m_textureLeases(std::move(textureLeases)),
       m_pendingTextureLeases(std::move(pendingTextureLeases))
   {
+  }
+
+  bool PrepareForDestruction() noexcept override
+  {
+    return !m_target || m_target->PrepareForPermanentRetirement();
+  }
+
+  bool PrepareForDestructionAfterCompletion(
+      const VulkanCompletionToken& completed) noexcept override
+  {
+    return !m_target || m_target->PrepareForPermanentRetirement(&completed);
   }
 
   void AbandonForDeviceTeardown() noexcept override
@@ -62,7 +84,6 @@ private:
   std::vector<VulkanGuiTextureBindingLease> m_textureLeases;
   std::vector<VulkanGuiTexturePendingDependencyLease> m_pendingTextureLeases;
 };
-} // namespace
 
 std::unique_ptr<VulkanDeferredRetirementItem> MakeVulkanOffscreenTargetRetirement(
     std::unique_ptr<VulkanOffscreenTarget> target) noexcept
@@ -71,7 +92,7 @@ std::unique_ptr<VulkanDeferredRetirementItem> MakeVulkanOffscreenTargetRetiremen
     return nullptr;
   try
   {
-    return std::make_unique<OffscreenTargetRetirement>(std::move(target));
+    return std::make_unique<VulkanOffscreenTargetRetirement>(std::move(target));
   }
   catch (...)
   {
@@ -93,10 +114,10 @@ std::unique_ptr<VulkanDeferredRetirementItem> MakeVulkanGuiFrameRetirement(
     return nullptr;
   try
   {
-    return std::make_unique<GuiFrameRetirement>(std::move(target), std::move(pipelines),
-                                                std::move(geometryArenas),
-                                                std::move(textureLeases),
-                                                std::move(pendingTextureLeases));
+    return std::make_unique<VulkanGuiFrameRetirement>(std::move(target), std::move(pipelines),
+                                                       std::move(geometryArenas),
+                                                       std::move(textureLeases),
+                                                       std::move(pendingTextureLeases));
   }
   catch (...)
   {

@@ -18,7 +18,6 @@ const VkDevice DeviceHandle = reinterpret_cast<VkDevice>(0x21);
 const VkImage Image = reinterpret_cast<VkImage>(0x31);
 const VkDeviceMemory Memory = reinterpret_cast<VkDeviceMemory>(0x41);
 const VkImageView View = reinterpret_cast<VkImageView>(0x51);
-const pl_tex Texture = reinterpret_cast<pl_tex>(0x61);
 const VkSemaphore Marker = reinterpret_cast<VkSemaphore>(0x71);
 
 GraphicsExecutionContextIdentity Context()
@@ -31,6 +30,8 @@ struct State
   VkPhysicalDeviceMemoryProperties memory{};
   VkImageFormatProperties format{{8192, 8192, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0};
   VkMemoryRequirements requirements{4096, 256, 1};
+  pl_fmt_t wrappedFormat{};
+  pl_tex_t wrappedTexture{};
   uint64_t counter{};
   uintptr_t imageCount{};
   uintptr_t memoryCount{};
@@ -84,7 +85,31 @@ VulkanOwnedImageNativeApi ImageApi()
   return {GetFormat, GetMemory, CreateImage, DestroyImage, GetRequirements, Allocate, Free,
           Bind, CreateView, DestroyView};
 }
-pl_tex Wrap(pl_gpu, const pl_vulkan_wrap_params*) { return Texture; }
+pl_tex Wrap(pl_gpu, const pl_vulkan_wrap_params* params)
+{
+  state->wrappedFormat = {};
+  state->wrappedFormat.type = PL_FMT_FLOAT;
+  state->wrappedFormat.num_components = 4;
+  state->wrappedFormat.num_planes = 0;
+  state->wrappedFormat.component_depth[0] = 16;
+  state->wrappedFormat.component_depth[1] = 16;
+  state->wrappedFormat.component_depth[2] = 16;
+  state->wrappedFormat.component_depth[3] = 16;
+  state->wrappedFormat.sample_order[0] = 0;
+  state->wrappedFormat.sample_order[1] = 1;
+  state->wrappedFormat.sample_order[2] = 2;
+  state->wrappedFormat.sample_order[3] = 3;
+  state->wrappedFormat.caps =
+      static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+
+  state->wrappedTexture = {};
+  state->wrappedTexture.params.w = params->width;
+  state->wrappedTexture.params.h = params->height;
+  state->wrappedTexture.params.format = &state->wrappedFormat;
+  state->wrappedTexture.params.renderable = true;
+  state->wrappedTexture.params.sampleable = true;
+  return &state->wrappedTexture;
+}
 void DestroyTexture(pl_gpu, pl_tex* texture) { *texture = nullptr; }
 void Release(pl_gpu, const pl_vulkan_release_params*) {}
 bool Hold(pl_gpu, const pl_vulkan_hold_params* params)
@@ -152,7 +177,9 @@ struct Fixture
   std::unique_ptr<LibplaceboRenderTargetResource> MakeTarget(uint32_t width = 16,
                                                              uint32_t height = 16)
   {
-    auto result = provider.Create(Backend(), {Context(), width, height});
+    auto result = provider.Create(
+        Backend(), {Context(), width, height,
+                    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
     return result.status == LibplaceboRenderTargetStatus::SUCCESS ? std::move(result.target)
                                                                     : nullptr;
   }

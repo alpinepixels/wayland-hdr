@@ -99,6 +99,7 @@ bool ResolveTargetTransfer(const KODI::VIDEO::VideoOutputColorState& output,
 {
   return minimumNits && *minimumNits > 0.0F ? *minimumNits : PL_COLOR_HDR_BLACK;
 }
+
 } // namespace
 
 bool IsS06SdrProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
@@ -282,8 +283,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
   if (!request.IsGenerationQualified() || !IsVideoColorProcessingStateValid(request.processing))
     return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
   const auto& view = borrow.View();
-  if (view.texture->params.format == nullptr || view.texture->params.format->num_components != 4 ||
-      view.texture->params.format->component_depth[0] < 16 || !view.texture->params.renderable)
+  if (!IsLibplaceboRenderTargetTextureCompatible(view.descriptor.format, view.texture))
     return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET, std::nullopt};
 
   pl_frame frame{};
@@ -313,6 +313,9 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
       if (request.desiredOutput.mode != KODI::VIDEO::VideoOutputMode::SDR ||
           !IsVideoColorOutputStateValid(request.desiredOutput))
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      if (!IsLibplaceboRenderTargetFormatSupportedForOutput(view.descriptor.format,
+                                                            request.desiredOutput.encoding))
+        return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_709;
       frame.color.transfer = targetTransfer;
       // The Kodi SDR linear working unit and libplacebo PL_HDR_NORM both define 1.0 as
@@ -326,6 +329,9 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
     {
       if (request.desiredOutput.mode != KODI::VIDEO::VideoOutputMode::HDR_PQ)
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      if (!IsLibplaceboRenderTargetFormatSupportedForOutput(view.descriptor.format,
+                                                            request.desiredOutput.encoding))
+        return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
       const auto& target = request.desiredOutput.renderTarget;
       if (!target.peakLuminanceNits || !std::isfinite(*target.peakLuminanceNits) ||
           *target.peakLuminanceNits <= 0.0F ||
@@ -363,8 +369,7 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
   if (!authorization.IsGenerationQualified())
     return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
   const auto& view = borrow.View();
-  if (view.texture->params.format == nullptr || view.texture->params.format->num_components != 4 ||
-      view.texture->params.format->component_depth[0] < 16 || !view.texture->params.renderable)
+  if (!IsLibplaceboRenderTargetTextureCompatible(view.descriptor.format, view.texture))
     return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET, std::nullopt};
 
   pl_frame frame{};
@@ -389,6 +394,9 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
     case KODI::VIDEO::OutputEncoding::SDR_BT709:
       if (output.mode != KODI::VIDEO::VideoOutputMode::SDR)
         return {LibplaceboTargetFrameBuildStatus::INVALID_QUALIFIED_REQUEST, std::nullopt};
+      if (!IsLibplaceboRenderTargetFormatSupportedForOutput(view.descriptor.format,
+                                                            output.encoding))
+        return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_709;
       frame.color.transfer = targetTransfer;
       static_assert(KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT == PL_COLOR_SDR_WHITE);
@@ -404,6 +412,9 @@ LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::BuildDirect(
       {
         return {LibplaceboTargetFrameBuildStatus::INVALID_TARGET_LUMINANCE, std::nullopt};
       }
+      if (!IsLibplaceboRenderTargetFormatSupportedForOutput(view.descriptor.format,
+                                                            output.encoding))
+        return {LibplaceboTargetFrameBuildStatus::UNSUPPORTED_PROCESSING, std::nullopt};
       frame.color.primaries = PL_COLOR_PRIM_BT_2020;
       frame.color.transfer = targetTransfer;
       frame.color.hdr.min_luma =

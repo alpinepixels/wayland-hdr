@@ -118,7 +118,8 @@ TEST(LibplaceboRenderExecutionTest, WorkReservationIsAtomicPendingAndExactlyReco
             RendererSlotImportStatus::ACCEPTED);
 
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  const auto target = provider.Create(Backend(), {Context(), 16, 16});
+  const auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator coordinator;
   const auto reserved = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(),
@@ -175,7 +176,8 @@ TEST(LibplaceboRenderExecutionTest,
             RendererSlotImportStatus::ACCEPTED);
 
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  const auto target = provider.Create(Backend(), {Context(), 16, 16});
+  const auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator coordinator;
   const auto reserved =
@@ -235,7 +237,8 @@ TEST(LibplaceboRenderExecutionTest,
                                          importedEl, importer, Backend()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  const auto target = provider.Create(Backend(), {Context(), 16, 16});
+  const auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator coordinator;
   const auto reserved = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(),
@@ -268,7 +271,8 @@ TEST(LibplaceboRenderExecutionTest,
                                          importedEl, importer, Backend()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  const auto target = provider.Create(Backend(), {Context(), 16, 16});
+  const auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
 
   auto stale = Contributors(resources);
@@ -298,7 +302,8 @@ TEST(LibplaceboRenderExecutionTest,
                                          importer, Backend()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Backend(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
 
   CLibplaceboRenderWorkCoordinator coordinator;
@@ -354,7 +359,8 @@ TEST(LibplaceboRenderExecutionTest,
   const auto slot = slots.ReserveCurrentExecution(resources, Context());
   ASSERT_TRUE(slot.IsAccepted());
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Backend(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator coordinator;
 
@@ -393,7 +399,8 @@ TEST(LibplaceboRenderExecutionTest, FailedContainedContentIsNeverPresentableOrCl
                                          importer, Backend()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Backend(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator coordinator;
   const auto reserved = coordinator.Reserve(slots, *target.target, slot.handle, Presentation(),
@@ -436,7 +443,8 @@ TEST(LibplaceboRenderExecutionTest,
                                          importer, Backend()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Backend(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
 
   CLibplaceboRenderWorkCoordinator exhausted{0, std::numeric_limits<uint64_t>::max()};

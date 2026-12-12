@@ -217,7 +217,8 @@ TEST(OpenGLLibplaceboPresenterTest, SubmittedPresentationRetainsCurrentUntilRepl
                                          Snapshot()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Snapshot(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Snapshot(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator workCoordinator;
   const auto first = workCoordinator.Reserve(slots, *target.target, slot.handle, picture,
@@ -326,7 +327,8 @@ TEST(OpenGLLibplaceboPresenterTest, SameCurrentContentCanBePresentedAgainAfterCo
                                          Snapshot()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Snapshot(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Snapshot(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator workCoordinator;
   const auto work = workCoordinator.Reserve(slots, *target.target, slot.handle, picture,
@@ -390,7 +392,8 @@ TEST(OpenGLLibplaceboPresenterTest, StableRedrawCanOverlapEarlierPresenterRead)
   const auto primary = PresentationResourceLease::Primary({0, 11});
   const RendererWorkIdentity work{slot, primary, 101, {}};
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Snapshot(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Snapshot(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   const RenderTargetContentIdentity content{target.target->Descriptor().identity, work, 201};
   ASSERT_EQ(target.target->ReserveContent(content, picture, Context()),
@@ -442,7 +445,8 @@ TEST(OpenGLLibplaceboPresenterTest, PreIssueFailureRestoresCurrentAndPostIssueFa
                                          Snapshot()),
             RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Snapshot(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Snapshot(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator workCoordinator;
   const auto work = workCoordinator.Reserve(slots, *target.target, slot.handle, picture,
@@ -536,7 +540,8 @@ TEST(OpenGLLibplaceboPresenterTest, PresenterGenerationExhaustionFailsClosed)
   ASSERT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), imported, importer,
                                          Snapshot()), RendererSlotImportStatus::ACCEPTED);
   COpenGLLibplaceboRenderTargetProvider provider{{Format, Texture, Destroy}};
-  auto target = provider.Create(Snapshot(), {Context(), 16, 16});
+  auto target = provider.Create(
+      Snapshot(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_EQ(target.status, LibplaceboRenderTargetStatus::SUCCESS);
   CLibplaceboRenderWorkCoordinator workCoordinator;
   const auto work = workCoordinator.Reserve(slots, *target.target, slot.handle, picture,

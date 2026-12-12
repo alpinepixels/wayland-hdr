@@ -5522,6 +5522,9 @@ bool VulkanRuntimeBundle::FinalizeForTerminalShutdown(
     if (m_videoGraphStoragePins != 0)
       return false;
   }
+  if (authority.Disposition() == VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN &&
+      m_native.video && !m_native.video->AbandonLibplaceboImagesForDeviceLoss(authority))
+    return false;
   if (m_native.video && !m_native.video->CanRetireBackend())
     return false;
 

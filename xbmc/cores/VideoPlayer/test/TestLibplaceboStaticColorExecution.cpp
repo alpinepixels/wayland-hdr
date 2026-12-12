@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -28,6 +29,7 @@
 
 #include <libplacebo/config.h>
 #include <libplacebo/dummy.h>
+#include <libplacebo/colorspace.h>
 #if defined(PL_HAVE_VULKAN)
 #include <libplacebo/vulkan.h>
 #include <libplacebo/dispatch.h>
@@ -70,8 +72,18 @@ LibplaceboBackendSnapshot Backend()
           {LibplaceboExecutionDomainKind::CONTEXT_AFFINE, 31}};
 }
 
-pl_fmt FindFormat(pl_gpu, enum pl_fmt_type, int, int, int, enum pl_fmt_caps)
+pl_fmt FindFormat(pl_gpu, enum pl_fmt_type type, int components, int minDepth, int, enum pl_fmt_caps caps)
 {
+  g_format = {};
+  g_format.type = type;
+  g_format.num_components = components;
+  g_format.num_planes = 0;
+  for (int index = 0; index < components && index < 4; ++index)
+  {
+    g_format.component_depth[index] = minDepth;
+    g_format.sample_order[index] = index;
+  }
+  g_format.caps = caps;
   return &g_format;
 }
 
@@ -293,7 +305,8 @@ std::vector<uint8_t> Hdr10PlusPayload(uint8_t applicationVersion = 0)
 std::unique_ptr<LibplaceboRenderTargetResource> Target()
 {
   COpenGLLibplaceboRenderTargetProvider provider{{FindFormat, CreateTexture, DestroyTexture}};
-  auto result = provider.Create(Backend(), {Context(), 32, 18});
+  auto result = provider.Create(
+      Backend(), {Context(), 32, 18, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   EXPECT_EQ(result.status, LibplaceboRenderTargetStatus::SUCCESS);
   return std::move(result.target);
 }
@@ -1102,7 +1115,10 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionValidatesRequestAndP
   pl_fmt_t format{};
   format.type = PL_FMT_FLOAT;
   format.num_components = 4;
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
   std::fill(std::begin(format.component_depth), std::end(format.component_depth), 16);
+  const std::array<int, 4> rgbaSampleOrder{0, 1, 2, 3};
+  std::copy(rgbaSampleOrder.begin(), rgbaSampleOrder.end(), std::begin(format.sample_order));
   pl_tex_t gui{};
   gui.params.w = 16;
   gui.params.h = 8;
@@ -1112,10 +1128,11 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionValidatesRequestAndP
   pl_tex_t target = gui;
   target.params.renderable = true;
   const LibplaceboLinearCompositionRequest composition{
-      Gpu(), &gui, &target,
+      Gpu(), &gui, &target, LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
       {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
        GuiColorDomainQualification::QUALIFIED},
-      GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::MATCH_DESTINATION};
+      GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+      PL_COLOR_TRC_LINEAR};
   const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
                                                 RendererFieldPass::FRAME};
   CLibplaceboRenderParamsBuilder builder;
@@ -1150,6 +1167,11 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionValidatesRequestAndP
   invalid.rowOrder = LibplaceboGuiRowOrder::UNKNOWN;
   reject(request, invalid);
   invalid = composition;
+  invalid.destinationTransfer = PL_COLOR_TRC_UNKNOWN;
+  reject(request, invalid);
+  invalid.destinationTransfer = PL_COLOR_TRC_BT_1886;
+  reject(request, invalid);
+  invalid = composition;
   invalid.gpu = nullptr;
   reject(request, invalid);
   target.params.w = 15;
@@ -1174,6 +1196,356 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionValidatesRequestAndP
   video.desiredOutput.renderTarget.mode =
       VideoRenderTargetColorState::TargetMode::LEGACY_ENCODED_OUTPUT;
   reject(video, composition);
+
+  invalid = composition;
+  invalid.targetFormat = LibplaceboRenderTargetFormat::UNORM_A2B10G10R10;
+  reject(request, invalid); // descriptor cannot claim packed 10-bit storage for the FP16 texture
+
+  const auto originalCaps = format.caps;
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE);
+  reject(request, composition);
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE);
+  reject(request, composition);
+  format.caps = originalCaps;
+  target.params.sampleable = false;
+  reject(request, composition);
+  target.params.sampleable = true;
+  target.params.renderable = false;
+  reject(request, composition);
+  target.params.renderable = true;
+  format.opaque = true;
+  reject(request, composition);
+  format.opaque = false;
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, DestinationFormatsAreQualifiedByTheirOutputEncoding)
+{
+  const std::array cases{
+      std::tuple{LibplaceboRenderTargetFormat::FLOAT_RGBA_16, true, true},
+      std::tuple{LibplaceboRenderTargetFormat::UNORM_RGBA_16, true, true},
+      std::tuple{LibplaceboRenderTargetFormat::UNORM_A2B10G10R10, false, true},
+      std::tuple{LibplaceboRenderTargetFormat::UNORM_RGBA_8, true, false},
+      std::tuple{LibplaceboRenderTargetFormat::UNORM_BGRA_8, true, false},
+      std::tuple{LibplaceboRenderTargetFormat::NONE, false, false},
+  };
+  for (const auto& [format, sdr, pq] : cases)
+  {
+    EXPECT_EQ(IsLibplaceboRenderTargetFormatSupportedForOutput(format,
+                                                               OutputEncoding::SDR_BT709),
+              sdr);
+    EXPECT_EQ(IsLibplaceboRenderTargetFormatSupportedForOutput(format,
+                                                               OutputEncoding::PQ_BT2020),
+              pq);
+    EXPECT_FALSE(IsLibplaceboRenderTargetFormatSupportedForOutput(format,
+                                                                  OutputEncoding::HLG_BT2020));
+    EXPECT_FALSE(IsLibplaceboRenderTargetFormatSupportedForOutput(
+        format, OutputEncoding::NATIVE_DOLBY_VISION));
+  }
+
+  pl_fmt_t format{};
+  pl_tex_t texture{};
+  texture.params.format = &format;
+  texture.params.renderable = true;
+  texture.params.sampleable = true;
+  format.num_components = 4;
+  format.num_planes = 0;
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+  format.type = PL_FMT_UNORM;
+  std::fill(std::begin(format.component_depth), std::end(format.component_depth), 8);
+  const std::array<int, 4> rgbaOrder{0, 1, 2, 3};
+  std::copy(rgbaOrder.begin(), rgbaOrder.end(), std::begin(format.sample_order));
+  EXPECT_TRUE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_BGRA_8, &texture));
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::FLOAT_RGBA_16, &texture));
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_A2B10G10R10, &texture));
+  const auto compatibleCaps = format.caps;
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE);
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+  format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE);
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+  format.caps = compatibleCaps;
+  texture.params.sampleable = false;
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+  texture.params.sampleable = true;
+  texture.params.renderable = false;
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+  texture.params.renderable = true;
+  format.opaque = true;
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+  format.opaque = false;
+  const std::array<int, 4> bgraOrder{2, 1, 0, 3};
+  std::copy(bgraOrder.begin(), bgraOrder.end(), std::begin(format.sample_order));
+  EXPECT_TRUE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_BGRA_8, &texture));
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+  texture.params.renderable = false;
+  EXPECT_FALSE(IsLibplaceboRenderTargetTextureCompatible(
+      LibplaceboRenderTargetFormat::UNORM_RGBA_8, &texture));
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest,
+       LinearCompositionBuildsAndEncodesEveryQualifiedDestinationFormat)
+{
+  struct Destination
+  {
+    LibplaceboRenderTargetFormat targetFormat;
+    pl_fmt_type type;
+    std::array<int, 4> depth;
+    std::array<int, 4> sampleOrder;
+    OutputEncoding encoding;
+    pl_color_transfer transfer;
+  };
+  const std::array destinations{
+      Destination{LibplaceboRenderTargetFormat::FLOAT_RGBA_16, PL_FMT_FLOAT,
+                  {16, 16, 16, 16}, {0, 1, 2, 3}, OutputEncoding::PQ_BT2020,
+                  PL_COLOR_TRC_LINEAR},
+      Destination{LibplaceboRenderTargetFormat::FLOAT_RGBA_16, PL_FMT_FLOAT,
+                  {16, 16, 16, 16}, {0, 1, 2, 3}, OutputEncoding::PQ_BT2020, PL_COLOR_TRC_PQ},
+      Destination{LibplaceboRenderTargetFormat::UNORM_RGBA_16, PL_FMT_UNORM,
+                  {16, 16, 16, 16}, {0, 1, 2, 3}, OutputEncoding::PQ_BT2020, PL_COLOR_TRC_PQ},
+      Destination{LibplaceboRenderTargetFormat::UNORM_A2B10G10R10, PL_FMT_UNORM,
+                  {10, 10, 10, 2}, {0, 1, 2, 3}, OutputEncoding::PQ_BT2020, PL_COLOR_TRC_PQ},
+      Destination{LibplaceboRenderTargetFormat::UNORM_RGBA_8, PL_FMT_UNORM,
+                  {8, 8, 8, 8}, {0, 1, 2, 3}, OutputEncoding::SDR_BT709, PL_COLOR_TRC_BT_1886},
+      Destination{LibplaceboRenderTargetFormat::UNORM_BGRA_8, PL_FMT_UNORM,
+                  {8, 8, 8, 8}, {2, 1, 0, 3}, OutputEncoding::SDR_BT709, PL_COLOR_TRC_BT_1886},
+  };
+
+  struct Resources
+  {
+    pl_gpu gpu{pl_gpu_dummy_create(nullptr, nullptr)};
+    pl_tex gui{};
+    ~Resources()
+    {
+      if (gui)
+        pl_tex_destroy(gpu, &gui);
+      if (gpu)
+        pl_gpu_dummy_destroy(&gpu);
+    }
+  } resources;
+  ASSERT_NE(resources.gpu, nullptr);
+  const pl_fmt guiFormat = pl_find_fmt(
+      resources.gpu, PL_FMT_FLOAT, 4, 16, 16,
+      static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE));
+  ASSERT_NE(guiFormat, nullptr);
+  pl_tex_params guiParameters{};
+  guiParameters.w = 16;
+  guiParameters.h = 8;
+  guiParameters.format = guiFormat;
+  guiParameters.sampleable = true;
+  guiParameters.renderable = true;
+  resources.gui = pl_tex_create(resources.gpu, &guiParameters);
+  ASSERT_NE(resources.gui, nullptr);
+
+  for (const auto& destination : destinations)
+  {
+    SCOPED_TRACE(static_cast<int>(destination.targetFormat));
+    pl_fmt_t targetFormat{};
+    targetFormat.type = destination.type;
+    targetFormat.num_components = 4;
+    targetFormat.num_planes = 0;
+    targetFormat.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE |
+                                                 PL_FMT_CAP_SAMPLEABLE);
+    std::copy(destination.depth.begin(), destination.depth.end(),
+              std::begin(targetFormat.component_depth));
+    std::copy(destination.sampleOrder.begin(), destination.sampleOrder.end(),
+              std::begin(targetFormat.sample_order));
+    pl_tex_t target{};
+    target.params.w = 16;
+    target.params.h = 8;
+    target.params.format = &targetFormat;
+    target.params.renderable = true;
+    target.params.sampleable = true;
+
+    auto request = SdrToPqRequest();
+    if (destination.encoding == OutputEncoding::SDR_BT709)
+    {
+      request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+      request.desiredOutput.mode = VideoOutputMode::SDR;
+      request.desiredOutput.renderTarget.peakLuminanceNits.reset();
+      request.desiredOutput.renderTarget.minimumLuminanceNits.reset();
+      request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::NONE;
+      request.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+      request.processing.toneMap = ToneMapMode::NONE;
+      request.processing.dynamicMetadata = DynamicMetadataMode::NONE;
+      request.outputProcessingIntent.reset();
+    }
+    const LibplaceboLinearCompositionRequest composition{
+        resources.gpu, resources.gui, &target, destination.targetFormat,
+        {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+         GuiColorDomainQualification::QUALIFIED},
+        GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+        destination.transfer};
+    auto built = CLibplaceboRenderParamsBuilder{}.BuildWithLinearComposition(
+        request, {RendererFieldSelection::FULL, RendererFieldPass::FRAME}, false, composition);
+    ASSERT_TRUE(built.IsSuccess());
+    ASSERT_TRUE(built.prepared);
+    if (destination.type == PL_FMT_UNORM)
+    {
+      auto invalid = composition;
+      invalid.destinationTransfer = PL_COLOR_TRC_LINEAR;
+      EXPECT_FALSE(CLibplaceboRenderParamsBuilder{}.BuildWithLinearComposition(
+          request, {RendererFieldSelection::FULL, RendererFieldPass::FRAME}, false, invalid)
+                       .IsSuccess());
+    }
+    const auto& params = built.prepared->Params();
+    ASSERT_GT(params.num_hooks, 0);
+    const auto* const compositionHook = params.hooks[params.num_hooks - 1];
+    ASSERT_NE(compositionHook, nullptr);
+
+    pl_shader_params shaderParameters{};
+    shaderParameters.gpu = resources.gpu;
+    pl_shader shader = pl_shader_alloc(nullptr, &shaderParameters);
+    ASSERT_NE(shader, nullptr);
+    compositionHook->reset(compositionHook->priv);
+    pl_hook_params hookParameters{};
+    hookParameters.gpu = resources.gpu;
+    hookParameters.sh = shader;
+    hookParameters.stage = PL_HOOK_OUTPUT;
+    hookParameters.repr = pl_color_repr_rgb;
+    hookParameters.color.primaries = destination.encoding == OutputEncoding::PQ_BT2020
+                                          ? PL_COLOR_PRIM_BT_2020
+                                          : PL_COLOR_PRIM_BT_709;
+    hookParameters.color.transfer = PL_COLOR_TRC_LINEAR;
+    hookParameters.components = 3;
+    hookParameters.rect = {0, 0, 16, 8};
+    hookParameters.dst_rect = {0, 0, 16, 8};
+    if (params.num_hooks > 1)
+    {
+      const auto* const processingHook = params.hooks[0];
+      ASSERT_NE(processingHook, nullptr);
+      processingHook->reset(processingHook->priv);
+      ASSERT_FALSE(processingHook->hook(processingHook->priv, &hookParameters).failed);
+    }
+    const auto result = compositionHook->hook(compositionHook->priv, &hookParameters);
+    EXPECT_FALSE(result.failed);
+    EXPECT_EQ(result.color.primaries, destination.encoding == OutputEncoding::PQ_BT2020
+                                          ? PL_COLOR_PRIM_BT_2020
+                                          : PL_COLOR_PRIM_BT_709);
+    EXPECT_EQ(result.color.transfer, destination.transfer);
+    EXPECT_EQ(built.prepared->LinearCompositionHookStatus(),
+              LibplaceboCompositionHookStatus::APPLIED);
+    const auto* const shaderResult = pl_shader_finalize(shader);
+    ASSERT_NE(shaderResult, nullptr);
+    const std::string_view glsl{shaderResult->glsl};
+    const auto blend = glsl.find(destination.encoding == OutputEncoding::PQ_BT2020
+                                     ? "color.rgb = mapped + color.rgb * (1.0 - gui.a)"
+                                     : "color.rgb = gui.rgb + color.rgb * (1.0 - gui.a)");
+    const auto encode = glsl.find("// pl_shader_delinearize");
+    ASSERT_NE(blend, std::string_view::npos);
+    if (destination.transfer == PL_COLOR_TRC_LINEAR)
+      EXPECT_EQ(encode, std::string_view::npos);
+    else
+    {
+      ASSERT_NE(encode, std::string_view::npos);
+      EXPECT_GT(encode, blend);
+    }
+    pl_shader_free(&shader);
+  }
+}
+
+TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionEncodesSdrAfterBt709Blend)
+{
+  struct Resources
+  {
+    pl_gpu gpu{pl_gpu_dummy_create(nullptr, nullptr)};
+    pl_tex gui{};
+    pl_tex target{};
+    pl_shader shader{};
+    ~Resources()
+    {
+      if (shader)
+        pl_shader_free(&shader);
+      if (gui)
+        pl_tex_destroy(gpu, &gui);
+      if (target)
+        pl_tex_destroy(gpu, &target);
+      if (gpu)
+        pl_gpu_dummy_destroy(&gpu);
+    }
+  } resources;
+  ASSERT_NE(resources.gpu, nullptr);
+  const pl_fmt format = pl_find_fmt(resources.gpu, PL_FMT_FLOAT, 4, 16, 16,
+                                    static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE |
+                                                             PL_FMT_CAP_RENDERABLE));
+  ASSERT_NE(format, nullptr);
+  pl_tex_params textureParameters{};
+  textureParameters.w = 16;
+  textureParameters.h = 8;
+  textureParameters.format = format;
+  textureParameters.sampleable = true;
+  textureParameters.renderable = true;
+  resources.gui = pl_tex_create(resources.gpu, &textureParameters);
+  resources.target = pl_tex_create(resources.gpu, &textureParameters);
+  ASSERT_NE(resources.gui, nullptr);
+  ASSERT_NE(resources.target, nullptr);
+
+  auto request = SdrToPqRequest();
+  request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  request.desiredOutput.mode = VideoOutputMode::SDR;
+  request.desiredOutput.renderTarget.peakLuminanceNits.reset();
+  request.desiredOutput.renderTarget.minimumLuminanceNits.reset();
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::NONE;
+  request.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  request.processing.toneMap = ToneMapMode::NONE;
+  request.processing.dynamicMetadata = DynamicMetadataMode::NONE;
+  request.outputProcessingIntent.reset();
+
+  const LibplaceboLinearCompositionRequest composition{
+      resources.gpu, resources.gui, resources.target,
+      LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
+      {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+       GuiColorDomainQualification::QUALIFIED},
+      GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+      PL_COLOR_TRC_BT_1886};
+  auto built = CLibplaceboRenderParamsBuilder{}.BuildWithLinearComposition(
+      request, {RendererFieldSelection::FULL, RendererFieldPass::FRAME}, false, composition);
+  ASSERT_TRUE(built.IsSuccess());
+  ASSERT_EQ(built.prepared->Params().num_hooks, 1);
+  const auto* const hook = built.prepared->Params().hooks[0];
+  ASSERT_NE(hook, nullptr);
+
+  pl_shader_params shaderParameters{};
+  shaderParameters.gpu = resources.gpu;
+  resources.shader = pl_shader_alloc(nullptr, &shaderParameters);
+  ASSERT_NE(resources.shader, nullptr);
+  pl_hook_params hookParameters{};
+  hookParameters.gpu = resources.gpu;
+  hookParameters.sh = resources.shader;
+  hookParameters.stage = PL_HOOK_OUTPUT;
+  hookParameters.repr = pl_color_repr_rgb;
+  hookParameters.color.primaries = PL_COLOR_PRIM_BT_709;
+  hookParameters.color.transfer = PL_COLOR_TRC_LINEAR;
+  hookParameters.components = 3;
+  hookParameters.rect = {0, 0, 16, 8};
+  hookParameters.dst_rect = {0, 0, 16, 8};
+  hook->reset(hook->priv);
+  const auto result = hook->hook(hook->priv, &hookParameters);
+  ASSERT_FALSE(result.failed);
+  EXPECT_EQ(result.color.primaries, PL_COLOR_PRIM_BT_709);
+  EXPECT_EQ(result.color.transfer, PL_COLOR_TRC_BT_1886);
+  EXPECT_FLOAT_EQ(result.color.hdr.max_luma, PL_COLOR_SDR_WHITE);
+  EXPECT_EQ(built.prepared->LinearCompositionHookStatus(),
+            LibplaceboCompositionHookStatus::APPLIED);
+  const auto* const shaderResult = pl_shader_finalize(resources.shader);
+  ASSERT_NE(shaderResult, nullptr);
+  const std::string_view glsl{shaderResult->glsl};
+  const auto blend = glsl.find("color.rgb = gui.rgb + color.rgb * (1.0 - gui.a)");
+  ASSERT_NE(blend, std::string_view::npos);
+  EXPECT_NE(glsl.find("pow("), std::string_view::npos)
+      << "BT.1886 delinearization must follow the linear BT.709 blend";
+  EXPECT_EQ(glsl.find("0.6274040"), std::string_view::npos)
+      << "SDR BT.709 must not use the PQ path's BT.709-to-BT.2020 transform";
 }
 
 TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionHookOrderingLifetimeAndEvidence)
@@ -1215,9 +1587,11 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionHookOrderingLifetime
   ASSERT_NE(resources.target, nullptr);
   const LibplaceboLinearCompositionRequest composition{
       resources.gpu, resources.gui, resources.target,
+      LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
       {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
        GuiColorDomainQualification::QUALIFIED},
-      GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::REVERSE_DESTINATION};
+      GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::REVERSE_DESTINATION,
+      PL_COLOR_TRC_PQ};
   const auto request = SdrToPqRequest();
   CLibplaceboRenderParamsBuilder builder;
   auto built = builder.BuildWithLinearComposition(
@@ -1276,16 +1650,22 @@ TEST_F(LibplaceboStaticColorExecutionTest, LinearCompositionHookOrderingLifetime
   invalid.components = 4;
   EXPECT_TRUE(guiHook->hook(guiHook->priv, &invalid).failed);
   guiHook->reset(guiHook->priv);
-  ASSERT_FALSE(guiHook->hook(guiHook->priv, &hookParameters).failed);
+  const auto compositionResult = guiHook->hook(guiHook->priv, &hookParameters);
+  ASSERT_FALSE(compositionResult.failed);
+  EXPECT_EQ(compositionResult.color.transfer, PL_COLOR_TRC_PQ);
   EXPECT_EQ(moved.LinearCompositionHookStatus(), LibplaceboCompositionHookStatus::APPLIED);
   const auto* const shaderResult = pl_shader_finalize(resources.shader);
   ASSERT_NE(shaderResult, nullptr);
   const std::string_view glsl{shaderResult->glsl};
   const auto referenceWhite = glsl.find("color.rgb = clamp(color.rgb *");
   const auto compositionPosition = glsl.find("color.rgb = mapped + color.rgb * (1.0 - gui.a)");
+  const auto pqEncodingPosition = glsl.find("// pl_shader_delinearize");
   ASSERT_NE(referenceWhite, std::string_view::npos);
   ASSERT_NE(compositionPosition, std::string_view::npos);
+  ASSERT_NE(pqEncodingPosition, std::string_view::npos);
   EXPECT_LT(referenceWhite, compositionPosition);
+  EXPECT_GT(pqEncodingPosition, compositionPosition)
+      << "PQ delinearization must follow linear composition";
   EXPECT_EQ(glsl.find("packHalf2x16"), std::string_view::npos);
   ASSERT_EQ(shaderResult->num_descriptors, 1);
   EXPECT_EQ(shaderResult->descriptors[0].binding.object, resources.gui);
@@ -1934,13 +2314,15 @@ TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
   constexpr double matrix[3][3]{{0.6274040, 0.3292820, 0.0433136},
                                 {0.0690970, 0.9195400, 0.0113620},
                                 {0.0163916, 0.0880132, 0.8955950}};
-  const auto composition = [&](LibplaceboGuiRowOrder order)
+  const auto composition = [&](LibplaceboGuiRowOrder order,
+                               pl_color_transfer transfer = PL_COLOR_TRC_LINEAR)
   {
     return LibplaceboLinearCompositionRequest{
         gpu, resources.gui, resources.output,
+        LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
         {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
          GuiColorDomainQualification::QUALIFIED},
-        GuiCompositeAlphaSemantics::Canonical(), order};
+        GuiCompositeAlphaSemantics::Canonical(), order, transfer};
   };
   for (const bool hdr : {false, true})
   {
@@ -1973,6 +2355,15 @@ TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
         request.outputProcessingIntent->outputEnvironment = request.outputEnvironment->Identity();
       }
       const float peak = *request.desiredOutput.renderTarget.peakLuminanceNits;
+      pl_color_space encodedPqColor{};
+      encodedPqColor.primaries = PL_COLOR_PRIM_BT_2020;
+      encodedPqColor.transfer = PL_COLOR_TRC_PQ;
+      encodedPqColor.hdr.min_luma = request.desiredOutput.renderTarget.minimumLuminanceNits &&
+                                            *request.desiredOutput.renderTarget.minimumLuminanceNits >
+                                                0.0F
+                                        ? *request.desiredOutput.renderTarget.minimumLuminanceNits
+                                        : PL_COLOR_HDR_BLACK;
+      encodedPqColor.hdr.max_luma = peak;
       const auto input = frame(resources.source, false, hdr, peak);
       const auto reference = frame(resources.reference, true, hdr, peak);
       const auto baseline = frame(resources.baseline, true, hdr, peak);
@@ -1993,64 +2384,75 @@ TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
         EXPECT_TRUE(plain.prepared->Hdr10ContainmentEvidence().IsValid());
       else
         EXPECT_TRUE(plain.prepared->SdrToPqReferenceWhiteApplied());
-      for (const auto order : {LibplaceboGuiRowOrder::MATCH_DESTINATION,
-                               LibplaceboGuiRowOrder::REVERSE_DESTINATION})
+      for (const auto transfer : {PL_COLOR_TRC_LINEAR, PL_COLOR_TRC_PQ})
       {
-        SCOPED_TRACE(testing::Message() << "hdr=" << hdr << " white=" << white
-                                         << " order=" << static_cast<int>(order));
-        auto built = builder.BuildWithLinearComposition(request, field, hdr, composition(order));
-        ASSERT_TRUE(built.IsSuccess());
-        auto prepared = std::move(*built.prepared);
-        if (hdr)
-          ASSERT_TRUE(prepared.BindHdr10ContainmentExecution({request.identity, 19, 29}));
-        Evidence e{};
-        ASSERT_TRUE(render(input, output, prepared.Params(), e, actual.data()));
-        EXPECT_EQ(prepared.LinearCompositionHookStatus(), LibplaceboCompositionHookStatus::APPLIED);
-        if (hdr)
-          EXPECT_TRUE(prepared.Hdr10ContainmentEvidence().IsValid());
-        else
-          EXPECT_TRUE(prepared.SdrToPqReferenceWhiteApplied());
-        EXPECT_EQ(e.marked, 1);
-        EXPECT_EQ(e.passes, baseEvidence.passes);
-        double maxError = 0.0;
-        int bad = 0, transparent = 0, opaque = 0, extended = 0;
-        for (int y = 0; y < height; ++y)
+        for (const auto order : {LibplaceboGuiRowOrder::MATCH_DESTINATION,
+                                 LibplaceboGuiRowOrder::REVERSE_DESTINATION})
         {
-          for (int x = 0; x < width; ++x)
+          SCOPED_TRACE(testing::Message() << "hdr=" << hdr << " white=" << white
+                                           << " order=" << static_cast<int>(order)
+                                           << " transfer=" << static_cast<int>(transfer));
+          auto built = builder.BuildWithLinearComposition(request, field, hdr, composition(order, transfer));
+          ASSERT_TRUE(built.IsSuccess());
+          auto prepared = std::move(*built.prepared);
+          if (hdr)
+            ASSERT_TRUE(prepared.BindHdr10ContainmentExecution({request.identity, 19, 29}));
+          Evidence e{};
+          ASSERT_TRUE(render(input, output, prepared.Params(), e, actual.data()));
+          EXPECT_EQ(prepared.LinearCompositionHookStatus(), LibplaceboCompositionHookStatus::APPLIED);
+          if (hdr)
+            EXPECT_TRUE(prepared.Hdr10ContainmentEvidence().IsValid());
+          else
+            EXPECT_TRUE(prepared.SdrToPqReferenceWhiteApplied());
+          EXPECT_EQ(e.marked, 1);
+          EXPECT_EQ(e.passes, baseEvidence.passes);
+          double maxError = 0.0;
+          int bad = 0, transparent = 0, opaque = 0, extended = 0;
+          for (int y = 0; y < height; ++y)
           {
-            const auto i = static_cast<size_t>(4 * (y * width + x));
-            const int gy = order == LibplaceboGuiRowOrder::MATCH_DESTINATION ? y : height - 1 - y;
-            const auto j = static_cast<size_t>(4 * (gy * width + x));
-            const double a = decode(gui[j + 3]);
-            transparent += a == 0.0;
-            opaque += a == 1.0;
-            EXPECT_EQ(actual[i + 3], 0x3c00U);
-            for (size_t c = 0; c < 3; ++c)
+            for (int x = 0; x < width; ++x)
             {
-              double expected = static_cast<double>(ref[i + c]) * (1.0 - a);
-              for (size_t k = 0; k < 3; ++k)
-                expected += matrix[c][k] * decode(gui[j + k]) * static_cast<double>(white) / 203.0;
-              const double got = decode(actual[i + c]);
-              const double error = std::abs(got - expected);
-              // One binary16 ULP (toward zero or nearest) plus a small FP32 allowance.
-              const double ulp = expected == 0.0 ? std::ldexp(1.0, -24) :
-                  std::max(std::ldexp(1.0, -24), std::ldexp(1.0, std::ilogb(std::abs(expected)) - 10));
-              if (!std::isfinite(got) || !std::isfinite(expected) || error > ulp + 0.00001)
-                ++bad;
-              if (a == 0.0)
-                EXPECT_EQ(actual[i + c], base[i + c]);
-              maxError = std::max(maxError, error);
-              extended += got > 1.0;
+              const auto i = static_cast<size_t>(4 * (y * width + x));
+              const int gy = order == LibplaceboGuiRowOrder::MATCH_DESTINATION ? y : height - 1 - y;
+              const auto j = static_cast<size_t>(4 * (gy * width + x));
+              const double a = decode(gui[j + 3]);
+              transparent += a == 0.0;
+              opaque += a == 1.0;
+              EXPECT_EQ(actual[i + 3], 0x3c00U);
+              std::array<float, 3> expectedLinear{};
+              for (size_t c = 0; c < expectedLinear.size(); ++c)
+              {
+                double expected = static_cast<double>(ref[i + c]) * (1.0 - a);
+                for (size_t k = 0; k < 3; ++k)
+                  expected += matrix[c][k] * decode(gui[j + k]) * static_cast<double>(white) / 203.0;
+                expectedLinear[c] = static_cast<float>(expected);
+                extended += expected > 1.0;
+              }
+              if (transfer == PL_COLOR_TRC_PQ)
+                pl_color_delinearize(&encodedPqColor, expectedLinear.data());
+              for (size_t c = 0; c < expectedLinear.size(); ++c)
+              {
+                const double expected = expectedLinear[c];
+                const double got = decode(actual[i + c]);
+                const double error = std::abs(got - expected);
+                // One binary16 ULP (toward zero or nearest) plus a small FP32 allowance.
+                const double ulp = expected == 0.0 ? std::ldexp(1.0, -24) :
+                    std::max(std::ldexp(1.0, -24), std::ldexp(1.0, std::ilogb(std::abs(expected)) - 10));
+                if (!std::isfinite(got) || !std::isfinite(expected) || error > ulp + 0.00001)
+                  ++bad;
+                maxError = std::max(maxError, error);
+              }
             }
           }
+          std::cout << "G3_NUMERIC hdr=" << hdr << " white=" << white << " order="
+                    << static_cast<int>(order) << " transfer="
+                    << (transfer == PL_COLOR_TRC_LINEAR ? "linear" : "pq") << " components=" << width * height * 3
+                    << " bad=" << bad << " max_error=" << maxError << " transparent="
+                    << transparent << " opaque=" << opaque << " extended=" << extended << '\n';
+          EXPECT_EQ(bad, 0);
+          EXPECT_GT(transparent, 0);
+          EXPECT_GT(opaque, 0);
         }
-        std::cout << "G3_NUMERIC hdr=" << hdr << " white=" << white << " order="
-                  << static_cast<int>(order) << " components=" << width * height * 3
-                  << " bad=" << bad << " max_error=" << maxError << " transparent="
-                  << transparent << " opaque=" << opaque << " extended=" << extended << '\n';
-        EXPECT_EQ(bad, 0);
-        EXPECT_GT(transparent, 0);
-        EXPECT_GT(opaque, 0);
       }
       // Negative controls: omission is not a successful composed frame even when render returns true.
       auto missing = builder.BuildWithLinearComposition(

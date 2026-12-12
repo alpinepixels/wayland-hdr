@@ -1,10 +1,33 @@
 #include "VulkanLibplaceboRenderTargetProvider.h"
 
 #include <limits>
+#include <optional>
 
 namespace KODI::RENDERING::VULKAN
 {
 using namespace KODI::VIDEO::LIBPLACEBO;
+namespace
+{
+std::optional<VkFormat> ToVulkanTargetFormat(LibplaceboRenderTargetFormat format) noexcept
+{
+  switch (format)
+  {
+    case LibplaceboRenderTargetFormat::FLOAT_RGBA_16:
+      return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case LibplaceboRenderTargetFormat::UNORM_RGBA_16:
+      return VK_FORMAT_R16G16B16A16_UNORM;
+    case LibplaceboRenderTargetFormat::UNORM_A2B10G10R10:
+      return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case LibplaceboRenderTargetFormat::UNORM_RGBA_8:
+      return VK_FORMAT_R8G8B8A8_UNORM;
+    case LibplaceboRenderTargetFormat::UNORM_BGRA_8:
+      return VK_FORMAT_B8G8R8A8_UNORM;
+    case LibplaceboRenderTargetFormat::NONE:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+} // namespace
 
 void CVulkanLibplaceboRenderTargetPhysicalResource::Destroy(pl_tex& texture) noexcept
 {
@@ -113,6 +136,8 @@ LibplaceboRenderTargetAdmission CVulkanLibplaceboRenderTargetProvider::CanProvid
     return LibplaceboRenderTargetAdmission::STALE_CONTEXT;
   if (backend.executionDomain.kind != LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE)
     return LibplaceboRenderTargetAdmission::UNSUPPORTED_CONTEXT;
+  if (!ToVulkanTargetFormat(request.format))
+    return LibplaceboRenderTargetAdmission::UNSUPPORTED_FORMAT;
   return LibplaceboRenderTargetAdmission::ACCEPTED;
 }
 
@@ -127,6 +152,8 @@ LibplaceboRenderTargetResult CVulkanLibplaceboRenderTargetProvider::Create(
     {
       case LibplaceboRenderTargetAdmission::INVALID_DESCRIPTOR:
         return {LibplaceboRenderTargetStatus::INVALID_STATE, {}};
+      case LibplaceboRenderTargetAdmission::UNSUPPORTED_FORMAT:
+        return {LibplaceboRenderTargetStatus::UNSUPPORTED, {}};
       case LibplaceboRenderTargetAdmission::UNSUPPORTED_CONTEXT:
         return {LibplaceboRenderTargetStatus::UNSUPPORTED, {}};
       case LibplaceboRenderTargetAdmission::STALE_CONTEXT:
@@ -136,6 +163,9 @@ LibplaceboRenderTargetResult CVulkanLibplaceboRenderTargetProvider::Create(
         return {LibplaceboRenderTargetStatus::UNAVAILABLE, {}};
     }
   }
+  const auto format = ToVulkanTargetFormat(request.format);
+  if (!format)
+    return {LibplaceboRenderTargetStatus::UNSUPPORTED, {}};
   if (m_lastTargetGeneration == std::numeric_limits<uint64_t>::max())
     return {LibplaceboRenderTargetStatus::UNAVAILABLE, {}};
 
@@ -143,7 +173,7 @@ LibplaceboRenderTargetResult CVulkanLibplaceboRenderTargetProvider::Create(
   const auto identity = LibplaceboRenderTargetIdentity{request.executionContext, targetGeneration};
   auto image = CreateVulkanOwnedImage(
       m_api.imageApi, m_device->PhysicalDevice(), m_device->Get(),
-      {request.executionContext, VK_FORMAT_R16G16B16A16_SFLOAT,
+      {request.executionContext, *format,
        {request.width, request.height},
        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT});
   if (!image.image)
@@ -153,16 +183,21 @@ LibplaceboRenderTargetResult CVulkanLibplaceboRenderTargetProvider::Create(
   params.image = image.image->Image();
   params.width = static_cast<int>(request.width);
   params.height = static_cast<int>(request.height);
-  params.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  params.format = *format;
   params.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
   pl_tex texture = m_api.wrap(backend.gpu, &params);
   if (!texture)
     return {LibplaceboRenderTargetStatus::UNAVAILABLE, {}};
+  if (!IsLibplaceboRenderTargetTextureCompatible(request.format, texture))
+  {
+    m_api.destroyTexture(backend.gpu, &texture);
+    return {LibplaceboRenderTargetStatus::UNSUPPORTED, {}};
+  }
 
   auto physical = std::make_unique<CVulkanLibplaceboRenderTargetPhysicalResource>(
       backend.gpu, texture, std::move(image.image), targetGeneration, m_api);
   LibplaceboRenderTargetDescriptor descriptor{identity, request.width, request.height,
-                                              LibplaceboRenderTargetFormat::FLOAT_RGBA_16_OR_BETTER};
+                                              request.format};
   return {LibplaceboRenderTargetStatus::SUCCESS,
           std::unique_ptr<LibplaceboRenderTargetResource>(
               new LibplaceboRenderTargetResource(std::move(descriptor), texture,

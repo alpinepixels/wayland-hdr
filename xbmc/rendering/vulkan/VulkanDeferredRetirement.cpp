@@ -88,7 +88,8 @@ void VulkanDeferredRetirement::Poll() noexcept
       }
       observedCounter = counter;
     }
-    if (it->token->timelineValue <= *observedCounter && it->item->PrepareForDestruction())
+    if (it->token->timelineValue <= *observedCounter &&
+        it->item->PrepareForDestructionAfterCompletion(*it->token))
       it = m_items.erase(it);
     else
       ++it;
@@ -135,7 +136,10 @@ bool VulkanDeferredRetirement::DestroyAfterTerminalAuthority() noexcept
   // Keep unresolved children and their graph-owned parents alive on a failed attempt.
   for (auto it = m_items.begin(); it != m_items.end();)
   {
-    if (it->item->PrepareForDestruction())
+    const bool ready = it->token
+                           ? it->item->PrepareForDestructionAfterCompletion(*it->token)
+                           : it->item->PrepareForDestruction();
+    if (ready)
       it = m_items.erase(it);
     else
       ++it;

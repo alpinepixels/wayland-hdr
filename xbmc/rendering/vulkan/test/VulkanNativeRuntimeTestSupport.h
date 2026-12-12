@@ -1618,8 +1618,19 @@ pl_tex AttachWrapTarget(pl_gpu, const pl_vulkan_wrap_params* params)
     return nullptr;
   const auto index = g_videoGraphAttachState->wrappedTargets++;
   auto& format = g_videoGraphAttachState->targetFormats[index];
+  format = {};
+  format.type = PL_FMT_FLOAT;
   format.num_components = 4;
+  format.num_planes = 0;
   format.component_depth[0] = 16;
+  format.component_depth[1] = 16;
+  format.component_depth[2] = 16;
+  format.component_depth[3] = 16;
+  format.sample_order[0] = 0;
+  format.sample_order[1] = 1;
+  format.sample_order[2] = 2;
+  format.sample_order[3] = 3;
+  format.opaque = false;
   format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
   auto& texture = g_videoGraphAttachState->targetTextures[index];
   texture.params.w = params->width;
@@ -1816,7 +1827,9 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
   const auto backend = producer.Backend().Snapshot();
   auto reservation = producer.TargetPool().Reserve(
       slot, source, {}, [&]() {
-        auto target = producer.TargetRealizer().Create(backend, {context, 64, 36});
+        auto target = producer.TargetRealizer().Create(
+            backend, {context, 64, 36,
+                     KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
         return target.status == KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus::SUCCESS
                    ? std::move(target.target)
                    : nullptr;

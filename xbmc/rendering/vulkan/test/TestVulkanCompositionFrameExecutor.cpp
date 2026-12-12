@@ -29,6 +29,56 @@ namespace
 const VkPhysicalDevice Physical = reinterpret_cast<VkPhysicalDevice>(0x11);
 VkImageMemoryBarrier g_outputBarrier{};
 std::vector<float> g_guiClearAlpha;
+pl_fmt_t* g_videoTargetFormat{};
+pl_tex_t* g_videoTargetTexture{};
+
+class ScopedVideoTargetWrapperState final
+{
+public:
+  ScopedVideoTargetWrapperState(pl_fmt_t& format, pl_tex_t& texture)
+  {
+    g_videoTargetFormat = &format;
+    g_videoTargetTexture = &texture;
+  }
+
+  ~ScopedVideoTargetWrapperState()
+  {
+    g_videoTargetFormat = nullptr;
+    g_videoTargetTexture = nullptr;
+  }
+
+  ScopedVideoTargetWrapperState(const ScopedVideoTargetWrapperState&) = delete;
+  ScopedVideoTargetWrapperState& operator=(const ScopedVideoTargetWrapperState&) = delete;
+};
+
+pl_tex WrapVideoTarget(pl_gpu, const pl_vulkan_wrap_params* params)
+{
+  if (!params || !g_videoTargetFormat || !g_videoTargetTexture)
+    return nullptr;
+
+  *g_videoTargetFormat = {};
+  g_videoTargetFormat->type = PL_FMT_FLOAT;
+  g_videoTargetFormat->num_components = 4;
+  g_videoTargetFormat->num_planes = 0;
+  g_videoTargetFormat->component_depth[0] = 16;
+  g_videoTargetFormat->component_depth[1] = 16;
+  g_videoTargetFormat->component_depth[2] = 16;
+  g_videoTargetFormat->component_depth[3] = 16;
+  g_videoTargetFormat->sample_order[0] = 0;
+  g_videoTargetFormat->sample_order[1] = 1;
+  g_videoTargetFormat->sample_order[2] = 2;
+  g_videoTargetFormat->sample_order[3] = 3;
+  g_videoTargetFormat->caps =
+      static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
+
+  *g_videoTargetTexture = {};
+  g_videoTargetTexture->params.w = params->width;
+  g_videoTargetTexture->params.h = params->height;
+  g_videoTargetTexture->params.format = g_videoTargetFormat;
+  g_videoTargetTexture->params.renderable = true;
+  g_videoTargetTexture->params.sampleable = true;
+  return g_videoTargetTexture;
+}
 
 void GuiClear(VkCommandBuffer, uint32_t count, const VkClearAttachment* attachments,
               uint32_t, const VkClearRect*)
@@ -346,6 +396,8 @@ protected:
   KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* videoTarget{};
   std::optional<VulkanCompletedVideoTargetCandidate> videoCandidate;
   std::unique_ptr<VulkanDevice> device;
+  pl_fmt_t videoTargetFormat{};
+  pl_tex_t videoTargetTexture{};
 
   void SetUp() override
   {
@@ -485,7 +537,7 @@ protected:
   {
     static pl_log_t log;
     static pl_gpu_t gpu;
-    VulkanLibplaceboRenderTargetApi api{ImageApi(), [](pl_gpu, const pl_vulkan_wrap_params*) { return reinterpret_cast<pl_tex>(0x61); },
+    VulkanLibplaceboRenderTargetApi api{ImageApi(), WrapVideoTarget,
                                         [](pl_gpu, pl_tex* texture) { *texture = nullptr; },
                                         [](pl_gpu, const pl_vulkan_release_params*) {},
                                         [](pl_gpu, const pl_vulkan_hold_params* params) {
@@ -497,8 +549,11 @@ protected:
         &log, &gpu, Context(), {}, true,
         {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE, 7}};
     videoPool = std::make_unique<KODI::VIDEO::LIBPLACEBO::CLibplaceboIsolatedTargetPool>(1);
+    ScopedVideoTargetWrapperState wrapperState{videoTargetFormat, videoTargetTexture};
     const auto reservation = videoPool->Reserve({0, 1}, source, fieldRealization, [&] {
-      auto result = provider.Create(backend, {Context(), 4, 4});
+      auto result = provider.Create(
+          backend, {Context(), 4, 4,
+                    KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
       return result.status == KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus::SUCCESS
                  ? std::move(result.target) : nullptr;
     });

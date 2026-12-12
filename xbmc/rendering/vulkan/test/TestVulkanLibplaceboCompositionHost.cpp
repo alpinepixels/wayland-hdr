@@ -1,0 +1,653 @@
+/* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
+
+#include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
+#include "rendering/vulkan/VulkanLibplaceboBackend.h"
+#include "rendering/vulkan/VulkanLibplaceboRenderTargetProvider.h"
+#include "rendering/vulkan/VulkanRuntimeFoundation.h"
+#include "rendering/vulkan/VulkanRuntimeGuiGraph.h"
+#include "cores/VideoPlayer/VideoColorRenderRequest.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboImportedResource.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderCore.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderParamsBuilder.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <vulkan/vulkan_wayland.h>
+#include <wayland-client-core.h>
+
+using namespace KODI::RENDERING;
+using namespace KODI::RENDERING::VULKAN;
+using namespace KODI::VIDEO;
+using namespace KODI::VIDEO::LIBPLACEBO;
+
+namespace
+{
+constexpr uint32_t Width = 320;
+constexpr uint32_t Height = 200;
+constexpr uint32_t ReaderCount = 4;
+
+struct WrappedGuiTextures
+{
+  std::mutex mutex;
+  std::set<pl_tex> handles;
+  std::unordered_map<pl_tex, uint32_t> zeroTimeoutPollsByTexture;
+  uint32_t zeroTimeoutPolls{};
+  bool unexpectedTexture{};
+  bool nonzeroTimeout{};
+};
+
+WrappedGuiTextures* g_wrappedGuiTextures{};
+std::mutex g_wrappedGuiTexturesMutex;
+
+class ScopedWrappedGuiTextures final
+{
+public:
+  explicit ScopedWrappedGuiTextures(WrappedGuiTextures& textures) : m_textures(&textures)
+  {
+    std::lock_guard lock(g_wrappedGuiTexturesMutex);
+    g_wrappedGuiTextures = m_textures;
+  }
+
+  ~ScopedWrappedGuiTextures()
+  {
+    std::lock_guard lock(g_wrappedGuiTexturesMutex);
+    if (g_wrappedGuiTextures == m_textures)
+      g_wrappedGuiTextures = nullptr;
+  }
+
+  ScopedWrappedGuiTextures(const ScopedWrappedGuiTextures&) = delete;
+  ScopedWrappedGuiTextures& operator=(const ScopedWrappedGuiTextures&) = delete;
+
+private:
+  WrappedGuiTextures* m_textures{};
+};
+
+pl_tex WrapGuiTexture(pl_gpu gpu, const pl_vulkan_wrap_params* params)
+{
+  pl_tex texture = pl_vulkan_wrap(gpu, params);
+  std::lock_guard callbackLock(g_wrappedGuiTexturesMutex);
+  auto* const registry = g_wrappedGuiTextures;
+  if (texture && registry)
+  {
+    std::lock_guard registryLock(registry->mutex);
+    registry->handles.insert(texture);
+  }
+  return texture;
+}
+
+bool PollExactGuiTexture(pl_gpu gpu, pl_tex texture, uint64_t timeout)
+{
+  {
+    std::lock_guard callbackLock(g_wrappedGuiTexturesMutex);
+    auto* const registry = g_wrappedGuiTextures;
+    if (!registry)
+      return true;
+    std::lock_guard registryLock(registry->mutex);
+    if (!registry->handles.contains(texture))
+    {
+      registry->unexpectedTexture = true;
+      return true;
+    }
+    if (timeout != 0)
+      registry->nonzeroTimeout = true;
+    else
+      ++registry->zeroTimeoutPollsByTexture[texture];
+    ++registry->zeroTimeoutPolls;
+  }
+  return pl_tex_poll(gpu, texture, timeout);
+}
+
+/* Keep the Wayland display paired with a disconnect on every early assertion. */
+using WaylandDisplay = std::unique_ptr<wl_display, decltype(&wl_display_disconnect)>;
+
+std::optional<GraphicsPhysicalDeviceIdentity> ExpectedPhysicalDevice()
+{
+  const char* value = std::getenv("KODI_VULKAN_EXPECTED_DRM_ID");
+  if (!value)
+    return std::nullopt;
+  const std::string_view text{value};
+  const auto separator = text.find(':');
+  if (separator == std::string_view::npos)
+    return std::nullopt;
+  uint32_t major{};
+  uint32_t minor{};
+  const auto first = std::from_chars(text.data(), text.data() + separator, major);
+  const auto second = std::from_chars(text.data() + separator + 1,
+                                      text.data() + text.size(), minor);
+  if (first.ec != std::errc{} || first.ptr != text.data() + separator ||
+      second.ec != std::errc{} || second.ptr != text.data() + text.size())
+    return std::nullopt;
+  const auto identity = GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(major, minor);
+  return identity.IsValid() ? std::optional{identity} : std::nullopt;
+}
+
+VulkanDeviceNativeApi NativeDeviceApi()
+{
+  return {vkGetPhysicalDeviceQueueFamilyProperties,
+          vkGetPhysicalDeviceWaylandPresentationSupportKHR,
+          SystemVulkanNativeApi().enumerateDeviceExtensionProperties,
+          vkGetPhysicalDeviceFeatures2,
+          vkGetPhysicalDeviceProperties2,
+          vkCreateDevice,
+          vkDestroyDevice,
+          vkGetDeviceQueue};
+}
+
+VideoColorRenderRequest PqRequest()
+{
+  VideoColorRenderRequest request;
+  request.identity = {1, 1, 1};
+  request.handle = {0, 1};
+  request.rendererGeneration = 1;
+  request.rendererExecutionGeneration = 1;
+  request.displayGeneration = 1;
+  request.settingsGeneration = 1;
+  request.disposition = PolicyDisposition::SUPPORTED;
+  request.execution = ColorExecutionDisposition::QUALIFIED;
+  request.scanMode = SourceScanMode::PROGRESSIVE;
+  request.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  request.processing.colorMap.mode = VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE;
+  const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
+                                           VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+  request.source = BuildUnknownVideoSourceColorState(Width, Height, Width, Height,
+                                                      AV_PIX_FMT_YUV420P, encoding);
+  request.source.classification = VideoSourceClassification::SDR;
+  request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  request.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  request.desiredOutput.renderTarget.mode =
+      VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  request.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  request.desiredOutput.outputSignal.decision = OutputStaticMetadataDecision::OMIT;
+
+  OutputEnvironmentSnapshot environment;
+  environment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.range = OutputColorRange::FULL;
+  environment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  environment.guiReferenceWhiteNits = 146.0F;
+  environment.guiReferenceWhiteProvenance = GuiReferenceWhiteProvenance::USER_POLICY;
+  environment.displayGeneration = request.displayGeneration;
+  environment.settingsGeneration = request.settingsGeneration;
+  request.outputEnvironment = environment;
+  VideoOutputProcessingIntent intent;
+  intent.applicationRequest = {41, KODI::WINDOWING::RuntimeOutputDomain::HDR,
+                               KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  intent.sourceRequirement = {KODI::WINDOWING::RuntimeContentRequirement::SDR,
+                              42,
+                              request.identity.epoch,
+                              request.identity.sequence,
+                              request.identity.timelineGeneration,
+                              43,
+                              request.rendererExecutionGeneration,
+                              request.rendererGeneration,
+                              request.displayGeneration,
+                              request.settingsGeneration};
+  intent.outputEnvironment = request.outputEnvironment->Identity();
+  intent.outputRange = *request.outputEnvironment->range;
+  intent.guiReferenceWhiteNits = *request.outputEnvironment->guiReferenceWhiteNits;
+  intent.guiReferenceWhiteProvenance = request.outputEnvironment->guiReferenceWhiteProvenance;
+  intent.preparationIntentGeneration = 44;
+  request.outputProcessingIntent = intent;
+  return request;
+}
+
+VideoColorRenderRequest SdrRequest()
+{
+  auto request = PqRequest();
+  request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  request.desiredOutput.mode = VideoOutputMode::SDR;
+  request.desiredOutput.renderTarget.peakLuminanceNits.reset();
+  request.desiredOutput.renderTarget.minimumLuminanceNits.reset();
+  request.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::NONE;
+  request.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
+  request.outputProcessingIntent.reset();
+  return request;
+}
+
+pl_frame YuvFrame(const std::array<pl_tex, 3>& planes)
+{
+  pl_frame frame{};
+  frame.num_planes = static_cast<int>(planes.size());
+  constexpr int channels[]{PL_CHANNEL_Y, PL_CHANNEL_CB, PL_CHANNEL_CR};
+  for (size_t i = 0; i < planes.size(); ++i)
+  {
+    frame.planes[i].texture = planes[i];
+    frame.planes[i].components = 1;
+    frame.planes[i].component_mapping[0] = channels[i];
+  }
+  frame.repr = pl_color_repr_hdtv;
+  frame.repr.alpha = PL_ALPHA_NONE;
+  frame.repr.bits.sample_depth = 8;
+  frame.repr.bits.color_depth = 8;
+  frame.color = pl_color_space_bt709;
+  frame.crop = {0.0F, 0.0F, static_cast<float>(Width), static_cast<float>(Height)};
+  return frame;
+}
+
+pl_frame LinearTarget(pl_tex texture, const VideoColorRenderRequest& request)
+{
+  pl_frame frame{};
+  frame.num_planes = 1;
+  frame.planes[0].texture = texture;
+  frame.planes[0].components = 4;
+  for (int i = 0; i < 4; ++i)
+    frame.planes[0].component_mapping[i] = i;
+  frame.repr = pl_color_repr_rgb;
+  frame.repr.alpha = PL_ALPHA_INDEPENDENT;
+  frame.repr.bits.sample_depth = texture->params.format->component_depth[0];
+  frame.repr.bits.color_depth = frame.repr.bits.sample_depth;
+  frame.color = {};
+  frame.color.primaries = request.desiredOutput.encoding == OutputEncoding::PQ_BT2020
+                              ? PL_COLOR_PRIM_BT_2020
+                              : PL_COLOR_PRIM_BT_709;
+  frame.color.transfer = PL_COLOR_TRC_LINEAR;
+  if (request.desiredOutput.encoding == OutputEncoding::PQ_BT2020)
+  {
+    frame.color.hdr.min_luma = request.desiredOutput.renderTarget.minimumLuminanceNits &&
+                                       *request.desiredOutput.renderTarget.minimumLuminanceNits >
+                                           0.0F
+                                   ? *request.desiredOutput.renderTarget.minimumLuminanceNits
+                                   : PL_COLOR_HDR_BLACK;
+    frame.color.hdr.max_luma = *request.desiredOutput.renderTarget.peakLuminanceNits;
+  }
+  else
+  {
+    frame.color.hdr.max_luma = PL_COLOR_SDR_WHITE;
+    frame.color.hdr.min_luma = PL_COLOR_SDR_WHITE / PL_COLOR_SDR_CONTRAST;
+  }
+  frame.crop = {0.0F, 0.0F, static_cast<float>(Width), static_cast<float>(Height)};
+  return frame;
+}
+
+struct SubmittedRead
+{
+  // Destroy execution and its target borrow before destroying the target.
+  std::unique_ptr<LibplaceboRenderTargetResource> target;
+  std::optional<LibplaceboRenderTargetBorrow> targetBorrow;
+  std::unique_ptr<CVulkanLibplaceboRenderExecution> execution;
+  RendererCompletionReservation reservation;
+  RendererWorkIdentity work;
+  RenderTargetContentIdentity content;
+  bool terminal{};
+};
+} // namespace
+
+TEST(VulkanLibplaceboCompositionHost,
+     FourExactGuiReadersComposeAndRetireThroughProductionOwners)
+{
+  if (std::getenv("KODI_VULKAN_HOST_QUALIFICATION") == nullptr ||
+      std::string_view{std::getenv("KODI_VULKAN_HOST_QUALIFICATION")} != "1")
+    GTEST_SKIP() << "Set KODI_VULKAN_HOST_QUALIFICATION=1 on the qualified Wayland/Vulkan host";
+
+  const auto expectedIdentity = ExpectedPhysicalDevice();
+  ASSERT_TRUE(expectedIdentity.has_value())
+      << "KODI_VULKAN_EXPECTED_DRM_ID must name the exact expected device as major:minor";
+  WaylandDisplay display{wl_display_connect(nullptr), wl_display_disconnect};
+  ASSERT_NE(display, nullptr) << "This qualification requires the operator's Wayland session";
+
+  int failuresBeforeNativeIssue = 0;
+  int failuresAfterNativeIssue = 0;
+  WrappedGuiTextures wrappedGuiTextures;
+  ScopedWrappedGuiTextures wrappedGuiTexturesScope{wrappedGuiTextures};
+
+  auto deviceApi = NativeDeviceApi();
+  VulkanRuntimeFoundationInput foundationInput{};
+  foundationInput.instanceApi = SystemVulkanNativeApi();
+  foundationInput.deviceApi = deviceApi;
+  foundationInput.expectedIdentity = expectedIdentity;
+  foundationInput.placement = VulkanDevicePlacement::FOLLOW_COMPOSITOR;
+  foundationInput.display = display.get();
+  foundationInput.commandCapacity = 128;
+  auto [foundationStatus, foundation] = VulkanRuntimeFoundation::Create(foundationInput);
+  if (foundationStatus != VulkanRuntimeFoundationStatus::SUCCESS || !foundation)
+  {
+    FAIL() << "Exact Wayland Vulkan foundation creation failed: "
+           << static_cast<int>(foundationStatus);
+  }
+
+  auto backendApi = VulkanLibplaceboApi{};
+  backendApi.wrapGuiImage = WrapGuiTexture;
+  backendApi.pollGuiTexture = PollExactGuiTexture;
+  auto backendResult = CreateVulkanLibplaceboBackend(foundation->Device(), backendApi);
+  if (!backendResult.Succeeded())
+  {
+    FAIL() << "Production Vulkan/libplacebo backend import failed: "
+           << static_cast<int>(backendResult.status) << " " << backendResult.diagnostic;
+  }
+  auto& backend = *backendResult.backend;
+  const auto context = foundation->Device().ExecutionContext();
+  const LibplaceboExecutionDomain domain{LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+                                          context.contextGeneration};
+  ASSERT_TRUE(backend.BindExecutionDomain(domain));
+  const auto snapshot = backend.Snapshot();
+  ASSERT_TRUE(snapshot.IsReady());
+  ASSERT_EQ(snapshot.executionContext, context);
+  ASSERT_EQ(snapshot.executionDomain, domain);
+
+  VulkanRuntimeGuiGraphInput guiInput{*foundation, {Width, Height}, 1, 1};
+  auto [guiStatus, guiGraph] = VulkanRuntimeGuiGraph::Create(guiInput);
+  ASSERT_EQ(guiStatus, VulkanRuntimeGuiGraphStatus::SUCCESS);
+  ASSERT_NE(guiGraph, nullptr);
+  ASSERT_EQ(guiGraph->Frame().MaterializeInitialContent(), VulkanGuiFrameStatus::SUCCESS);
+
+  constexpr uint32_t maxPolls = 5000;
+  bool guiReady = false;
+  for (uint32_t poll = 0; poll < maxPolls; ++poll)
+  {
+    static_cast<void>(guiGraph->Frame().Poll());
+    if (guiGraph->Frame().HasCurrentContent())
+    {
+      guiReady = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(guiReady) << "The real Vulkan GUI producer did not publish completed content";
+
+  std::vector<VulkanGuiCompletedTargetLease> leases;
+  leases.reserve(ReaderCount);
+  auto firstLease = guiGraph->Frame().TakeCompletedLease();
+  if (!firstLease)
+    firstLease = guiGraph->Frame().AcquireCurrentLease();
+  ASSERT_TRUE(firstLease.has_value());
+  leases.emplace_back(std::move(*firstLease));
+  for (uint32_t i = 1; i < ReaderCount; ++i)
+  {
+    auto lease = guiGraph->Frame().AcquireCurrentLease();
+    ASSERT_TRUE(lease.has_value()) << "Exact current GUI content lease " << i << " unavailable";
+    leases.emplace_back(std::move(*lease));
+  }
+  EXPECT_FALSE(guiGraph->Frame().AcquireCurrentLease().has_value())
+      << "The production pool must deny a fifth simultaneous content reader";
+
+  CVulkanLibplaceboRenderTargetProvider outputTargets{foundation->Device()};
+  VulkanLibplaceboCompletionProvider completions{backend.Gpu(), foundation->Completion(), context,
+                                                  domain, ReaderCount + 2};
+  CLibplaceboRenderParamsBuilder paramsBuilder;
+  CLibplaceboRenderCore renderCore;
+  ASSERT_TRUE(renderCore.Initialize(snapshot));
+
+  pl_fmt yuv8 = pl_find_fmt(backend.Gpu(), PL_FMT_UNORM, 1, 8, 8,
+                            static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE));
+  ASSERT_NE(yuv8, nullptr) << "The selected libplacebo device lacks sampleable 8-bit planes";
+  std::vector<uint8_t> yData(Width * Height, 96);
+  std::vector<uint8_t> cData((Width / 2) * (Height / 2), 128);
+  const auto makePlane = [gpu = backend.Gpu(), yuv8](uint32_t width, uint32_t height,
+                                                      const void* data) {
+    pl_tex_params params{};
+    params.w = static_cast<int>(width);
+    params.h = static_cast<int>(height);
+    params.format = yuv8;
+    params.sampleable = true;
+    params.initial_data = data;
+    return pl_tex_create(gpu, &params);
+  };
+  std::array<pl_tex, 3> sourcePlanes{
+      makePlane(Width, Height, yData.data()),
+      makePlane(Width / 2, Height / 2, cData.data()),
+      makePlane(Width / 2, Height / 2, cData.data())};
+  if (std::any_of(sourcePlanes.begin(), sourcePlanes.end(), [](pl_tex texture) {
+        return texture == nullptr;
+      }))
+  {
+    for (auto& texture : sourcePlanes)
+    {
+      if (texture)
+        pl_tex_destroy(backend.Gpu(), &texture);
+    }
+    ADD_FAILURE() << "Could not create the deterministic SDR YUV source textures";
+    ++failuresBeforeNativeIssue;
+  }
+
+  if (failuresBeforeNativeIssue == 0)
+  {
+    const auto sourceFrame = YuvFrame(sourcePlanes);
+    std::vector<SubmittedRead> submitted;
+    submitted.reserve(ReaderCount);
+
+    struct DestinationCase
+    {
+      LibplaceboRenderTargetFormat format;
+      bool pq;
+    };
+    constexpr std::array<DestinationCase, ReaderCount> destinations{{
+        {LibplaceboRenderTargetFormat::FLOAT_RGBA_16, true},
+        {LibplaceboRenderTargetFormat::UNORM_RGBA_16, true},
+        {LibplaceboRenderTargetFormat::UNORM_A2B10G10R10, true},
+        {LibplaceboRenderTargetFormat::UNORM_RGBA_8, false},
+    }};
+
+    for (uint32_t i = 0; i < ReaderCount; ++i)
+    {
+      const auto destination = destinations[i];
+      auto colorRequest = destination.pq ? PqRequest() : SdrRequest();
+      auto output = outputTargets.Create(snapshot,
+                                         {context, Width, Height, destination.format});
+      ASSERT_EQ(output.status, LibplaceboRenderTargetStatus::SUCCESS);
+      ASSERT_NE(output.target, nullptr);
+      auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*output.target);
+      ASSERT_NE(physical, nullptr);
+      auto targetBorrow = output.target->Borrow();
+      ASSERT_TRUE(targetBorrow.has_value());
+
+      const RenderFrameHandle frameHandle{0, 1};
+      const auto resource = PresentationResourceLease::Primary(frameHandle);
+      const RendererWorkIdentity work{{0, 1}, resource, i + 1};
+      const VideoPictureIdentity presentation{1, 1, 1};
+      const auto targetIdentity = output.target->Descriptor().identity;
+      const RenderTargetContentIdentity content{targetIdentity, work, i + 1};
+      ASSERT_EQ(output.target->RegisterWork(work, content, presentation, context),
+                LibplaceboRenderTargetStatus::SUCCESS);
+      ASSERT_EQ(output.target->ReserveContent(content, presentation, context),
+                LibplaceboRenderTargetStatus::SUCCESS);
+      ASSERT_EQ(output.target->CommitContent(content, context), LibplaceboRenderTargetStatus::SUCCESS);
+
+      auto completionReservation = completions.Reserve(
+          RendererCompletionKey::Render(work), context, domain);
+      ASSERT_TRUE(completionReservation.IsAccepted());
+
+      auto read = guiGraph->Targets().BeginLibplaceboRead(std::move(leases[i]), backend);
+      if (!read)
+      {
+        static_cast<void>(completions.CancelPreIssue(completionReservation.reservation));
+        static_cast<void>(output.target->CancelCommittedContentPreIssue(content, context));
+        static_cast<void>(output.target->CancelWork(work, context));
+        ADD_FAILURE() << "The exact GUI lease could not acquire a real libplacebo read";
+        ++failuresBeforeNativeIssue;
+        break;
+      }
+      ASSERT_TRUE(read->IsValid());
+      ASSERT_NE(read->Texture(), nullptr);
+
+      LibplaceboLinearCompositionRequest composition{
+          backend.Gpu(), read->Texture(), targetBorrow->View().texture,
+          targetBorrow->View().descriptor.format,
+          {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+           GuiColorDomainQualification::QUALIFIED},
+          GuiCompositeAlphaSemantics::Canonical(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+          destination.format == LibplaceboRenderTargetFormat::FLOAT_RGBA_16
+              ? PL_COLOR_TRC_LINEAR
+              : (destination.pq ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_BT_1886)};
+      auto params = paramsBuilder.BuildWithLinearComposition(
+          colorRequest, {}, false, composition);
+      if (!params.IsSuccess() || !params.prepared)
+      {
+        read->ContainWithoutCompletion();
+        static_cast<void>(completions.CancelPreIssue(completionReservation.reservation));
+        ADD_FAILURE() << "Qualified PQ linear composition parameters were rejected: "
+                      << static_cast<int>(params.status);
+        ++failuresBeforeNativeIssue;
+        break;
+      }
+
+      auto targetFrame = LinearTarget(targetBorrow->View().texture, colorRequest);
+      LibplaceboImportedResourceLayout importedLayout;
+      importedLayout.sourceLayoutKind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+      importedLayout.decodedWidth = Width;
+      importedLayout.decodedHeight = Height;
+      importedLayout.sampleDepth = 8;
+      importedLayout.storageDepth = 8;
+      importedLayout.planes = {{0, Width, Height, 1, {PL_CHANNEL_Y, -1, -1, -1}},
+                               {1, Width / 2, Height / 2, 1,
+                                {PL_CHANNEL_CB, -1, -1, -1}},
+                               {2, Width / 2, Height / 2, 1,
+                                {PL_CHANNEL_CR, -1, -1, -1}}};
+      LibplaceboImportedResourceBundle imported{
+          LibplaceboResourceIdentity{resource}, context, LibplaceboFrameImporterKind::SOFTWARE,
+          {{0, Width, Height}, {1, Width / 2, Height / 2},
+           {2, Width / 2, Height / 2}},
+          LibplaceboImportedResourceRetirementObligation::IMPORTER_RELEASE_REQUIRED,
+          std::move(importedLayout)};
+      const auto executionLease = backend.AcquireExecutionLease(context, domain);
+      ASSERT_TRUE(executionLease.IsAccepted());
+      LibplaceboRenderRequest authority{presentation, work, {&imported}, targetIdentity,
+                                        content, domain, &colorRequest};
+      LibplaceboRenderExecutionRequest executionRequest{
+          authority, &sourceFrame, &targetFrame, &params.prepared->Params(), executionLease,
+          nullptr};
+
+      auto execution = std::make_unique<CVulkanLibplaceboRenderExecution>(
+          backend.Gpu(), *physical, foundation->Completion(), foundation->Device().QueueAuthority(),
+          VulkanQueueCoordinate{foundation->Device().GraphicsFamily(), 0}, context,
+          targetIdentity.targetGeneration);
+      if (!execution->Initialize() || !execution->SetGuiReadAccess(&*read))
+      {
+        read->ContainWithoutCompletion();
+        static_cast<void>(completions.CancelPreIssue(completionReservation.reservation));
+        ADD_FAILURE() << "Production Vulkan composition execution could not acquire its exact GUI reader";
+        ++failuresBeforeNativeIssue;
+        break;
+      }
+      renderCore.SetExecutionApi(execution->Api());
+      const auto render = renderCore.ExecuteRenderRequest(executionRequest);
+      if (!render.completion || !render.postRenderReceipt || !render.postRenderReceipt->IsValid())
+      {
+        ADD_FAILURE() << "libplacebo did not return the submitted-work receipt required by Vulkan";
+        ++failuresAfterNativeIssue;
+        // Keep every object that may still be referenced by GPU work alive until process exit.
+        static_cast<void>(output.target.release());
+        static_cast<void>(execution.release());
+        continue;
+      }
+
+      const auto attached = completions.AttachAfterIssue(
+          completionReservation.reservation, *render.postRenderReceipt);
+      const bool submittedSuccessfully = render.status == LibplaceboOperationStatus::SUCCESS;
+      const auto marked = output.target->MarkContentSubmission(content, submittedSuccessfully,
+                                                               context);
+      EXPECT_EQ(attached, RendererCompletionProviderStatus::SUCCESS);
+      EXPECT_EQ(marked, LibplaceboRenderTargetStatus::SUCCESS);
+      EXPECT_EQ(params.prepared->LinearCompositionHookStatus(),
+                LibplaceboCompositionHookStatus::APPLIED);
+      if (attached != RendererCompletionProviderStatus::SUCCESS ||
+          marked != LibplaceboRenderTargetStatus::SUCCESS || !submittedSuccessfully)
+        ++failuresAfterNativeIssue;
+
+      submitted.push_back({std::move(output.target), std::move(targetBorrow), std::move(execution),
+                           completionReservation.reservation, work, content, false});
+    }
+
+    // Retire the exact GUI publication while its four completion obligations are still
+    // represented in the pool. This selects the existing per-image retirement route rather
+    // than dropping a wrapper that is still native-held or owned by libplacebo.
+    guiGraph.reset();
+
+    const auto completionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < completionDeadline)
+    {
+      const auto batch = completions.Poll(context, domain);
+      for (const auto& result : batch.results)
+      {
+        if (result.disposition != RendererCompletionPollDisposition::COMPLETE)
+        {
+          if (result.disposition != RendererCompletionPollDisposition::PENDING)
+            ++failuresAfterNativeIssue;
+          continue;
+        }
+        auto item = std::find_if(submitted.begin(), submitted.end(), [&](const auto& candidate) {
+          return candidate.reservation == result.reservation && !candidate.terminal;
+        });
+        if (item == submitted.end())
+          continue;
+        const RendererCompletionToken complete{context, item->work,
+                                               RendererCompletionState::COMPLETE};
+        if (item->target->ReconcileWork(complete) != LibplaceboRenderTargetStatus::SUCCESS ||
+            item->target->RetireContent(item->content, context) !=
+                LibplaceboRenderTargetStatus::SUCCESS)
+          ++failuresAfterNativeIssue;
+        item->execution.reset();
+        item->targetBorrow.reset();
+        if (outputTargets.Retire(*item->target, snapshot) !=
+            LibplaceboRenderTargetStatus::SUCCESS)
+          ++failuresAfterNativeIssue;
+        if (completions.RemoveTerminal(item->reservation) !=
+            RendererCompletionProviderStatus::SUCCESS)
+          ++failuresAfterNativeIssue;
+        item->terminal = true;
+      }
+
+      foundation->Retirement().Poll();
+      if (std::all_of(submitted.begin(), submitted.end(),
+                      [](const auto& item) { return item.terminal; }) &&
+          foundation->Retirement().PendingCount() == 0 && backend.CanShutdown())
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_EQ(submitted.size(), ReaderCount);
+    EXPECT_TRUE(std::all_of(submitted.begin(), submitted.end(),
+                            [](const auto& item) { return item.terminal; }));
+    EXPECT_EQ(completions.Snapshot().activeReservations, 0U);
+    EXPECT_EQ(foundation->Retirement().PendingCount(), 0U);
+    EXPECT_TRUE(backend.CanShutdown())
+        << "All wrappers must be returned before backend replacement teardown";
+    {
+      std::lock_guard registryLock(wrappedGuiTextures.mutex);
+      EXPECT_FALSE(wrappedGuiTextures.handles.empty());
+      EXPECT_GT(wrappedGuiTextures.zeroTimeoutPolls, 0U);
+      EXPECT_EQ(wrappedGuiTextures.zeroTimeoutPollsByTexture.size(),
+                wrappedGuiTextures.handles.size());
+      for (const auto texture : wrappedGuiTextures.handles)
+      {
+        const auto polls = wrappedGuiTextures.zeroTimeoutPollsByTexture.find(texture);
+        EXPECT_NE(polls, wrappedGuiTextures.zeroTimeoutPollsByTexture.end());
+        if (polls != wrappedGuiTextures.zeroTimeoutPollsByTexture.end())
+        {
+          EXPECT_GT(polls->second, 0U);
+        }
+      }
+      EXPECT_FALSE(wrappedGuiTextures.unexpectedTexture);
+      EXPECT_FALSE(wrappedGuiTextures.nonzeroTimeout);
+    }
+    EXPECT_EQ(failuresBeforeNativeIssue, 0);
+    EXPECT_EQ(failuresAfterNativeIssue, 0);
+
+    renderCore.Shutdown();
+    for (auto& texture : sourcePlanes)
+    {
+      if (texture)
+        pl_tex_destroy(backend.Gpu(), &texture);
+    }
+    EXPECT_TRUE(backend.TryShutdown());
+    EXPECT_TRUE(foundation->IsQuiescent());
+  }
+
+  backendResult.backend.reset();
+  foundation.reset();
+}

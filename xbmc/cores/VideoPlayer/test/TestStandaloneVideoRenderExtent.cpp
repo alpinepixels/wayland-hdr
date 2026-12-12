@@ -30,7 +30,7 @@ LibplaceboRenderTargetDescriptor Target(uint32_t width = 3840,
   return {{Context(contextGeneration), 29},
           width,
           height,
-          LibplaceboRenderTargetFormat::FLOAT_RGBA_16_OR_BETTER};
+          LibplaceboRenderTargetFormat::FLOAT_RGBA_16};
 }
 
 StandaloneTargetSynchronizationRequest Request(StandaloneVideoRenderExtent extent,

@@ -10,6 +10,9 @@ namespace KODI::RENDERING::VULKAN
 {
 class VulkanLibplaceboBackend;
 class VulkanLibplaceboGuiImage;
+class VulkanOffscreenTargetRetirement;
+class VulkanGuiFrameRetirement;
+class VulkanLibplaceboBackendTestAccess;
 
 enum class VulkanOffscreenTargetState
 {
@@ -116,6 +119,11 @@ private:
   friend class VulkanGuiOffscreenDraw;
   friend class VulkanGuiFrameExecutor;
   friend class VulkanGuiPixelProbe;
+  friend class VulkanOffscreenTargetRetirement;
+  friend class VulkanGuiFrameRetirement;
+  friend class VulkanLibplaceboBackendTestAccess;
+  [[nodiscard]] bool PrepareForPermanentRetirement(
+      const VulkanCompletionToken* completed = nullptr) noexcept;
   [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                           VkImageLayout oldLayout,
                                           VkImageLayout newLayout) noexcept;

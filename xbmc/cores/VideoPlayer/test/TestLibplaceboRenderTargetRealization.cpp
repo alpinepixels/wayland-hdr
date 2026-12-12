@@ -76,7 +76,8 @@ TEST(TestLibplaceboRenderTargetRealization, FakeUsesNeutralExactContextContract)
   FakeTargetRealizer::destructionCount = 0;
   auto realizer = std::make_unique<FakeTargetRealizer>();
   const auto context = Context(4);
-  const LibplaceboRenderTargetRequest request{context, 3840, 2161};
+  const LibplaceboRenderTargetRequest request{
+      context, 3840, 2161, LibplaceboRenderTargetFormat::FLOAT_RGBA_16};
   LibplaceboBackendSnapshot backend;
   backend.executionContext = context;
 
@@ -86,7 +87,8 @@ TEST(TestLibplaceboRenderTargetRealization, FakeUsesNeutralExactContextContract)
   EXPECT_EQ(result.status, LibplaceboRenderTargetStatus::UNAVAILABLE);
   EXPECT_EQ(realizer->observedContext, context);
 
-  const auto stale = LibplaceboRenderTargetRequest{Context(5), 3840, 2161};
+  const auto stale = LibplaceboRenderTargetRequest{
+      Context(5), 3840, 2161, LibplaceboRenderTargetFormat::FLOAT_RGBA_16};
   EXPECT_EQ(realizer->CanProvide(backend, stale),
             LibplaceboRenderTargetAdmission::STALE_CONTEXT);
   realizer.reset();

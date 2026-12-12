@@ -137,6 +137,41 @@ bool VulkanOffscreenTarget::RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& 
   return false;
 }
 
+bool VulkanOffscreenTarget::PrepareForPermanentRetirement(
+    const VulkanCompletionToken* completed) noexcept
+{
+  if (m_state != VulkanOffscreenTargetState::READY || !m_image || !m_image->IsValid())
+    return false;
+  if (m_nativeImage)
+    return m_nativeImage.get() == m_image;
+  if (!m_guiImage)
+    return false;
+
+  // The GUI pool may already have transferred this allocation and discarded
+  // its consumer records. Only the deferred owner's observed marker can now
+  // reconcile the wrapper's outstanding accepted reads.
+  if (completed &&
+      (!m_completion || !completed->IsValid() ||
+       completed->executionContext != m_completion->ExecutionContext() ||
+       completed->queue != m_completion->QueueCoordinate() ||
+       completed->semaphore != m_completion->Semaphore()))
+    return false;
+  if (m_guiImage->m_backend &&
+      !m_guiImage->m_backend->PrepareGuiImageForPermanentRetirement(m_guiImage, completed))
+    return false;
+
+  // Backend replacement may already have drained this wrapper. In either case,
+  // move the allocation back under this exact target before the retirement item
+  // is released. Extra shared owners keep the item retryable rather than letting
+  // the native allocation outlive its target proof.
+  auto native = VulkanLibplaceboGuiImage::TakeNativeImage(m_guiImage);
+  if (!native)
+    return false;
+  m_nativeImage = std::move(native);
+  m_image = m_nativeImage.get();
+  return true;
+}
+
 uint64_t VulkanOffscreenTarget::ImageGeneration() const noexcept
 {
   return m_image ? m_image->Generation() : 0;

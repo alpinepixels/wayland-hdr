@@ -33,6 +33,8 @@ enum class VulkanLibplaceboBackendStatus
 class VulkanLibplaceboBackend;
 class VulkanGuiTargetPool;
 class VulkanGuiLibplaceboReadAccess;
+class VulkanOffscreenTarget;
+class VulkanLibplaceboBackendTestAccess;
 
 #if PL_API_VER >= 351
 // Only serialized/compiled libplacebo objects, never renderer or device ownership.
@@ -114,6 +116,8 @@ private:
   friend class VulkanLibplaceboBackend;
   friend class VulkanGuiLibplaceboReadAccess;
   friend class VulkanGuiTargetPool;
+  friend class VulkanOffscreenTarget;
+  friend class VulkanLibplaceboBackendTestAccess;
   VulkanLibplaceboGuiImage() = default;
   std::unique_ptr<VulkanOwnedImage> m_image;
   VulkanLibplaceboBackend* m_backend{};
@@ -128,6 +132,17 @@ private:
   bool m_accessActive{};
   bool m_libplaceboOwned{};
   bool m_contained{};
+  // Permanent target retirement is a separate owner transition from backend
+  // replacement. RELEASE_ISSUED means the exact held wrapper has been handed
+  // back to libplacebo and may be polled, but its native allocation stays pinned.
+  enum class RetirementState
+  {
+    NONE,
+    RELEASE_ISSUED,
+    RETIRED,
+    DEVICE_LOST_ABANDONED,
+  };
+  RetirementState m_retirementState{RetirementState::NONE};
 };
 
 struct VulkanLibplaceboApi
@@ -161,11 +176,17 @@ public:
   VulkanLibplaceboBackend& operator=(VulkanLibplaceboBackend&& other) noexcept;
 
   [[nodiscard]] bool Initialize();
-  //! True only if no access is active and every exact wrapper is host-ready.
+  //! Backend replacement is ready only when every registered wrapper is native-held and has no
+  //! outstanding reader/access owner. Held wrappers are destroyed before backend drain; they must
+  //! not be polled. Permanent image retirement has its own release -> exact zero-time poll path.
   //! The caller must retain this backend and its image owners when false.
   [[nodiscard]] bool CanShutdown() const noexcept;
-  //! Attempt shutdown without consuming ownership when an exact wrapper is busy.
+  //! Replace this backend without consuming the caller's native image allocations.
   [[nodiscard]] bool TryShutdown() noexcept;
+  //! Terminal-only containment after exact device-loss authority. Native allocations
+  //! are abandoned, never destroyed or polled; wrapper/backend teardown remains ordered.
+  [[nodiscard]] bool AbandonGuiImagesForDeviceLoss(
+      const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
   //! ILibplaceboBackend contract. Runtime owners must preflight with CanShutdown().
   void Shutdown() noexcept override;
   [[nodiscard]] pl_gpu Gpu() const noexcept { return m_gpu; }
@@ -198,6 +219,11 @@ public:
 private:
   friend class VulkanGuiTargetPool;
   friend class VulkanGuiLibplaceboReadAccess;
+  friend class VulkanOffscreenTarget;
+  friend class VulkanLibplaceboBackendTestAccess;
+  [[nodiscard]] bool PrepareGuiImageForPermanentRetirement(
+      const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
+      const VulkanCompletionToken* completed) noexcept;
   [[nodiscard]] bool ReleaseGuiImage(
       const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
       const VulkanCompletionAuthority& completion) noexcept;

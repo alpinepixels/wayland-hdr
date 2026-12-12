@@ -213,7 +213,13 @@ void DestroyTexture(pl_gpu, pl_tex*) {}
 pl_tex Wrap(pl_gpu, const pl_vulkan_wrap_params* params)
 {
   g_state->targetFormat.num_components = 4;
-  g_state->targetFormat.component_depth[0] = 16;
+  g_state->targetFormat.num_planes = 0;
+  g_state->targetFormat.type = PL_FMT_FLOAT;
+  std::fill(std::begin(g_state->targetFormat.component_depth),
+            std::end(g_state->targetFormat.component_depth), 16);
+  const std::array<int, 4> sampleOrder{0, 1, 2, 3};
+  std::copy(sampleOrder.begin(), sampleOrder.end(),
+            std::begin(g_state->targetFormat.sample_order));
   g_state->targetFormat.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
   g_state->targetTexture.params.w = params->width;
   g_state->targetTexture.params.h = params->height;
@@ -1135,6 +1141,8 @@ TEST(VulkanLibplaceboProducerBundleTest, ExecuteProductionUsesTheAssembledEntryP
   EXPECT_EQ(state.rendererCreateCalls, 1);
   EXPECT_EQ(state.rendererDestroyCalls, 0);
   ASSERT_NE(bundle->Target(), nullptr);
+  EXPECT_EQ(bundle->Target()->Descriptor().format,
+            LibplaceboRenderTargetFormat::FLOAT_RGBA_16);
   const auto targetGeneration = bundle->Target()->Descriptor().identity.targetGeneration;
   const auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*bundle->Target());
   ASSERT_NE(physical, nullptr);

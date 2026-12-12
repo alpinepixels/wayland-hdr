@@ -109,7 +109,7 @@ LibplaceboRenderTargetRequest Request(uint32_t width = 1280,
                                       uint32_t height = 720,
                                       uint64_t generation = 9)
 {
-  return {Context(generation), width, height};
+  return {Context(generation), width, height, LibplaceboRenderTargetFormat::FLOAT_RGBA_16};
 }
 
 RendererWorkIdentity Work(uint64_t generation = 1)
@@ -143,7 +143,7 @@ TEST_F(OpenGLLibplaceboRenderTargetTest, CandidatePublishesOneNeutralTextureWith
   EXPECT_EQ(result.target->Descriptor().identity.executionContext, Context());
   EXPECT_EQ(result.target->Descriptor().identity.targetGeneration, 1U);
   EXPECT_EQ(result.target->Descriptor().format,
-            LibplaceboRenderTargetFormat::FLOAT_RGBA_16_OR_BETTER);
+            LibplaceboRenderTargetFormat::FLOAT_RGBA_16);
   EXPECT_EQ(g_observation.events,
             std::vector<TargetEvent>({TargetEvent::FIND_FORMAT, TargetEvent::CREATE_TEXTURE}));
   EXPECT_EQ(g_observation.createGpu, FakeGpu());
@@ -195,6 +195,12 @@ TEST_F(OpenGLLibplaceboRenderTargetTest,
 TEST_F(OpenGLLibplaceboRenderTargetTest, UnsupportedFormatOrTextureFailurePublishesNoTarget)
 {
   COpenGLLibplaceboRenderTargetProvider provider{Api()};
+  auto unsupportedStorage = provider.Create(
+      Backend(), {Context(), 1280, 720, LibplaceboRenderTargetFormat::UNORM_RGBA_8});
+  EXPECT_EQ(unsupportedStorage.status, LibplaceboRenderTargetStatus::UNSUPPORTED);
+  EXPECT_EQ(unsupportedStorage.target, nullptr);
+  EXPECT_TRUE(g_observation.events.empty());
+
   g_observation.formatAvailable = false;
   auto unsupported = provider.Create(Backend(), Request());
   EXPECT_EQ(unsupported.status, LibplaceboRenderTargetStatus::UNSUPPORTED);

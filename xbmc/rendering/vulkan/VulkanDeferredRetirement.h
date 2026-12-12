@@ -18,6 +18,14 @@ public:
   //! destruction prerequisites have been resolved. Do not submit new GPU work.
   //! A false result retains this item and all of its resource ownership.
   [[nodiscard]] virtual bool PrepareForDestruction() noexcept { return true; }
+  //! The retirement authority has observed completion of this admitted marker
+  //! (or established terminal device idle). It bounds earlier markers in the
+  //! same timeline domain; it is not evidence for unmarked work.
+  [[nodiscard]] virtual bool PrepareForDestructionAfterCompletion(
+      const VulkanCompletionToken& /*completed*/) noexcept
+  {
+    return PrepareForDestruction();
+  }
   virtual void AbandonForDeviceTeardown() noexcept = 0;
 };
 
@@ -50,6 +58,7 @@ public:
 
 private:
   friend class VulkanRuntimeFoundation;
+  friend class VulkanLibplaceboBackendTestAccess;
   friend class VulkanGuiTextureResolverTestAccess;
 
   [[nodiscard]] bool CanDestroyAfterTerminalAuthority(

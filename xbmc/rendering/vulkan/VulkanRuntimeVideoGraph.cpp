@@ -233,6 +233,15 @@ bool VulkanRuntimeVideoGraph::CanRetireBackend() const noexcept
   return m_producer->CanShutdownBackend();
 }
 
+bool VulkanRuntimeVideoGraph::AbandonLibplaceboImagesForDeviceLoss(
+    const VulkanTerminalDeviceTeardownAuthority& authority) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer)
+    return false;
+  return m_producer->Backend().AbandonGuiImagesForDeviceLoss(authority);
+}
+
 VulkanRuntimeVideoGraph::ProducerStateObservation
 VulkanRuntimeVideoGraph::ObserveProducerState() const noexcept
 {

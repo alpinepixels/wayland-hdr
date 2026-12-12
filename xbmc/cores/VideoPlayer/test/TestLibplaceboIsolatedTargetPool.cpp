@@ -64,7 +64,8 @@ protected:
 
   std::unique_ptr<LibplaceboRenderTargetResource> CreateTarget()
   {
-    auto created = provider.Create(Backend(), {Context(), 16, 16});
+    auto created = provider.Create(
+        Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
     return created.status == LibplaceboRenderTargetStatus::SUCCESS ? std::move(created.target)
                                                                     : nullptr;
   }

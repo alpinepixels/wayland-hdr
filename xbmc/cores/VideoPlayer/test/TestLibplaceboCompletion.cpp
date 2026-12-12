@@ -318,7 +318,8 @@ struct Scene
     EXPECT_EQ(slots.AttachImportedResource(slot.handle, resources.primary, Context(), imported,
                                            importer, Backend()),
               RendererSlotImportStatus::ACCEPTED);
-    auto created = targetProvider.Create(Backend(), {Context(), 16, 16});
+    auto created = targetProvider.Create(
+        Backend(), {Context(), 16, 16, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
     EXPECT_EQ(created.status, LibplaceboRenderTargetStatus::SUCCESS);
     target = std::move(created.target);
   }

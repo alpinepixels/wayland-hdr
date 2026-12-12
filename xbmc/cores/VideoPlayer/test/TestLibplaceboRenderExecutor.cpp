@@ -417,10 +417,16 @@ struct Scene
     g_format = {};
     g_format.type = PL_FMT_FLOAT;
     g_format.num_components = 4;
+    g_format.num_planes = 0;
+    g_format.opaque = false;
     g_format.component_depth[0] = 16;
     g_format.component_depth[1] = 16;
     g_format.component_depth[2] = 16;
     g_format.component_depth[3] = 16;
+    g_format.sample_order[0] = 0;
+    g_format.sample_order[1] = 1;
+    g_format.sample_order[2] = 2;
+    g_format.sample_order[3] = 3;
     g_format.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE);
     if (layered)
       resources.auxiliaryResources.push_back(
@@ -443,7 +449,8 @@ struct Scene
                 RendererSlotImportStatus::ACCEPTED);
     }
     COpenGLLibplaceboRenderTargetProvider provider{{FindFormat, CreateTexture, DestroyTexture}};
-    auto created = provider.Create(backend.Snapshot(), {Context(), 16, 8});
+    auto created = provider.Create(
+        backend.Snapshot(), {Context(), 16, 8, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
     EXPECT_EQ(created.status, LibplaceboRenderTargetStatus::SUCCESS);
     target = std::move(created.target);
     EXPECT_TRUE(core.Initialize(backend.Snapshot()));

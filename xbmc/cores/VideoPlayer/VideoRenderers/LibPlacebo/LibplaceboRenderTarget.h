@@ -24,6 +24,10 @@ namespace KODI::RENDERING::VULKAN::TEST
 {
 class VulkanCompletedVideoTargetPublicationTestAccess;
 }
+namespace KODI::VIDEO
+{
+enum class OutputEncoding;
+}
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -34,12 +38,38 @@ public:
   virtual void Destroy(pl_tex& texture) noexcept = 0;
 };
 
-/*!\brief Backend-neutral facts for the first high-precision target class. */
+/*!\brief Exact target storage representation, independent of output color encoding. */
 enum class LibplaceboRenderTargetFormat
 {
   NONE,
-  FLOAT_RGBA_16_OR_BETTER,
+  FLOAT_RGBA_16,
+  UNORM_RGBA_16,
+  UNORM_A2B10G10R10,
+  UNORM_RGBA_8,
+  UNORM_BGRA_8,
 };
+
+[[nodiscard]] bool IsLibplaceboRenderTargetTextureCompatible(
+    LibplaceboRenderTargetFormat format, pl_tex texture) noexcept;
+[[nodiscard]] bool IsLibplaceboRenderTargetFormatSupportedForOutput(
+    LibplaceboRenderTargetFormat format, KODI::VIDEO::OutputEncoding encoding) noexcept;
+
+[[nodiscard]] inline constexpr bool IsValidLibplaceboRenderTargetFormat(
+    LibplaceboRenderTargetFormat format) noexcept
+{
+  switch (format)
+  {
+    case LibplaceboRenderTargetFormat::FLOAT_RGBA_16:
+    case LibplaceboRenderTargetFormat::UNORM_RGBA_16:
+    case LibplaceboRenderTargetFormat::UNORM_A2B10G10R10:
+    case LibplaceboRenderTargetFormat::UNORM_RGBA_8:
+    case LibplaceboRenderTargetFormat::UNORM_BGRA_8:
+      return true;
+    case LibplaceboRenderTargetFormat::NONE:
+      return false;
+  }
+  return false;
+}
 
 /*!\brief Exact replacement lifetime of one backend-neutral render target. */
 using LibplaceboRenderTargetIdentity = KODI::RENDERING::GraphicsRenderTargetIdentity;
@@ -54,7 +84,7 @@ struct LibplaceboRenderTargetDescriptor
   [[nodiscard]] bool IsStructurallyValid() const
   {
     return identity.IsValid() && width != 0 && height != 0 &&
-           format != LibplaceboRenderTargetFormat::NONE;
+           IsValidLibplaceboRenderTargetFormat(format);
   }
 };
 
@@ -277,10 +307,12 @@ struct LibplaceboRenderTargetRequest
   GraphicsExecutionContextIdentity executionContext;
   uint32_t width{};
   uint32_t height{};
+  LibplaceboRenderTargetFormat format{LibplaceboRenderTargetFormat::NONE};
 
   [[nodiscard]] bool IsStructurallyValid() const
   {
-    return executionContext.IsValid() && width != 0 && height != 0;
+    return executionContext.IsValid() && width != 0 && height != 0 &&
+           IsValidLibplaceboRenderTargetFormat(format);
   }
 };
 
@@ -288,6 +320,7 @@ enum class LibplaceboRenderTargetAdmission
 {
   ACCEPTED,
   INVALID_DESCRIPTOR,
+  UNSUPPORTED_FORMAT,
   UNSUPPORTED_CONTEXT,
   STALE_CONTEXT,
   UNAVAILABLE,

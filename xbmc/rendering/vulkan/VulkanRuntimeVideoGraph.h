@@ -264,6 +264,10 @@ public:
   //! Owner-thread retirement observation. A false result keeps this graph and its
   //! producer/backend alive for the existing detach retry.
   [[nodiscard]] bool CanRetireBackend() const noexcept;
+  //! Terminal device-loss route. Retains the graph/backend owner while invalidating
+  //! every wrapped native allocation under the exact device-loss authority.
+  [[nodiscard]] bool AbandonLibplaceboImagesForDeviceLoss(
+      const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
   [[nodiscard]] ProducerStateObservation ObserveProducerState() const noexcept;
   [[nodiscard]] ProducerStateObservation ObserveProducerStateOwned(
       const OperationClaim& claim) const noexcept;

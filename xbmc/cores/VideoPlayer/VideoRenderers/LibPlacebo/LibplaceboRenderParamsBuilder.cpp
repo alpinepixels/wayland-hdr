@@ -17,6 +17,7 @@
 #include <system_error>
 
 #include <libplacebo/shaders.h>
+#include <libplacebo/shaders/colorspace.h>
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -264,6 +265,62 @@ bool GlslFloatLiteral(float value, std::string& literal)
 constexpr uint64_t LINEAR_COMPOSITION_HOOK_SIGNATURE = UINT64_C(0x4b4f444947334c31);
 using LinearCompositionState = LibplaceboPreparedRenderParams::LinearCompositionState;
 
+bool ResolveEncodedCompositionOutputColor(const KODI::VIDEO::VideoOutputColorState& output,
+                                         pl_color_space& color) noexcept
+{
+  using namespace KODI::VIDEO;
+  color = {};
+  switch (output.encoding)
+  {
+    case OutputEncoding::SDR_BT709:
+      if (output.mode != VideoOutputMode::SDR || !IsVideoColorOutputStateValid(output))
+        return false;
+      color.primaries = PL_COLOR_PRIM_BT_709;
+      color.transfer = PL_COLOR_TRC_BT_1886;
+      color.hdr.max_luma = PL_COLOR_SDR_WHITE;
+      color.hdr.min_luma = PL_COLOR_SDR_WHITE / PL_COLOR_SDR_CONTRAST;
+      return true;
+    case OutputEncoding::PQ_BT2020:
+    {
+      if (output.mode != VideoOutputMode::HDR_PQ || !IsVideoColorOutputStateValid(output) ||
+          !output.renderTarget.peakLuminanceNits ||
+          !std::isfinite(*output.renderTarget.peakLuminanceNits) ||
+          *output.renderTarget.peakLuminanceNits <= 0.0F ||
+          (output.renderTarget.minimumLuminanceNits &&
+           (!std::isfinite(*output.renderTarget.minimumLuminanceNits) ||
+            *output.renderTarget.minimumLuminanceNits < 0.0F ||
+            *output.renderTarget.minimumLuminanceNits >
+                *output.renderTarget.peakLuminanceNits)))
+        return false;
+      color.primaries = PL_COLOR_PRIM_BT_2020;
+      color.transfer = PL_COLOR_TRC_PQ;
+      color.hdr.min_luma = output.renderTarget.minimumLuminanceNits &&
+                                   *output.renderTarget.minimumLuminanceNits > 0.0F
+                               ? *output.renderTarget.minimumLuminanceNits
+                               : PL_COLOR_HDR_BLACK;
+      color.hdr.max_luma = *output.renderTarget.peakLuminanceNits;
+      return true;
+    }
+    case OutputEncoding::HLG_BT2020:
+    case OutputEncoding::NATIVE_DOLBY_VISION:
+    case OutputEncoding::INVALID:
+      return false;
+  }
+  return false;
+}
+
+// The desired display encoding selects the working gamut and luminance policy.
+// It does not identify the transfer stored in the composited offscreen image.
+bool IsCompositionDestinationTransferValid(const LibplaceboLinearCompositionRequest& request,
+                                           const pl_color_space& encodedColor) noexcept
+{
+  if (request.destinationTransfer == PL_COLOR_TRC_LINEAR)
+    return request.targetFormat == LibplaceboRenderTargetFormat::FLOAT_RGBA_16;
+  return request.destinationTransfer == encodedColor.transfer &&
+         (encodedColor.transfer == PL_COLOR_TRC_PQ ||
+          encodedColor.transfer == PL_COLOR_TRC_BT_1886);
+}
+
 bool IsRgba16FloatTexture(pl_tex texture, bool sampleable)
 {
   if (!texture || !texture->params.format || texture->params.w <= 0 ||
@@ -296,8 +353,16 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
   if (!firstInvocation || !params || !params->sh || params->gpu != state->request.gpu ||
       params->stage != PL_HOOK_OUTPUT || params->repr.sys != PL_COLOR_SYSTEM_RGB ||
       params->repr.levels != PL_COLOR_LEVELS_FULL ||
-      params->color.primaries != PL_COLOR_PRIM_BT_2020 ||
+      params->color.primaries != state->encodedOutputColor.primaries ||
       params->color.transfer != PL_COLOR_TRC_LINEAR || params->components != 3 ||
+      !IsCompositionDestinationTransferValid(state->request, state->encodedOutputColor) ||
+      !IsLibplaceboRenderTargetTextureCompatible(state->request.targetFormat,
+                                                 state->request.targetTexture) ||
+      !IsLibplaceboRenderTargetFormatSupportedForOutput(state->request.targetFormat,
+                                                        state->encodedOutputColor.transfer ==
+                                                                PL_COLOR_TRC_PQ
+                                                            ? KODI::VIDEO::OutputEncoding::PQ_BT2020
+                                                            : KODI::VIDEO::OutputEncoding::SDR_BT709) ||
       (state->containment &&
        state->containment->appliedStages != state->containment->requiredStages) ||
       (state->referenceWhite && !state->referenceWhite->applied))
@@ -338,9 +403,10 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
   whiteScale.data = &state->guiWhiteScale;
   whiteScale.dynamic = true;
 
-  // Same coefficients and 203-nit working scale as the native Vulkan compositor.
-  // Do not introduce either of the legacy FP16 rounding boundaries.
-  constexpr const char* body =
+  // Keep the blend in the target's linear working primaries. PQ composition converts the GUI
+  // from BT.709 to BT.2020 and scales its diffuse white; SDR is already BT.709 at SDR white.
+  // The destination transfer is applied after this blend, in the same output shader.
+  constexpr const char* pqBody =
       "vec4 gui = textureLod(kodiG3Gui, kodiG3GuiUv, 0.0);\n"
       "vec3 mapped = vec3(dot(vec3(0.6274040,0.3292820,0.0433136),gui.rgb),\n"
       "                   dot(vec3(0.0690970,0.9195400,0.0113620),gui.rgb),\n"
@@ -348,9 +414,14 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
       "* kodiG3WhiteScale;\n"
       "color.rgb = mapped + color.rgb * (1.0 - gui.a);\n"
       "color.a = 1.0;";
+  constexpr const char* sdrBody =
+      "vec4 gui = textureLod(kodiG3Gui, kodiG3GuiUv, 0.0);\n"
+      "color.rgb = gui.rgb + color.rgb * (1.0 - gui.a);\n"
+      "color.a = 1.0;";
+  const bool pq = state->encodedOutputColor.transfer == PL_COLOR_TRC_PQ;
   pl_custom_shader shader{};
   shader.description = "Kodi G3 linear retained GUI source over";
-  shader.body = body;
+  shader.body = pq ? pqBody : sdrBody;
   shader.input = PL_SHADER_SIG_COLOR;
   shader.output = PL_SHADER_SIG_COLOR;
   shader.descriptors = &descriptor;
@@ -367,12 +438,19 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
   if (!pl_shader_custom(params->sh, &shader))
     return FailedHdr10ContainmentHook();
 
+  // This is the single output transfer for the fused frame. libplacebo's colorspace helper
+  // supplies its canonical BT.1886 or ST.2084 delinearization using the exact output luminance
+  // facts sealed in encodedOutputColor.
+  if (state->request.destinationTransfer != PL_COLOR_TRC_LINEAR)
+    pl_shader_delinearize(params->sh, &state->encodedOutputColor);
+
   state->status = LibplaceboCompositionHookStatus::APPLIED;
   pl_hook_res result{};
   result.output = PL_HOOK_SIG_COLOR;
   result.sh = params->sh;
   result.repr = params->repr;
-  result.color = params->color;
+  result.color = state->request.destinationTransfer == PL_COLOR_TRC_LINEAR
+                     ? params->color : state->encodedOutputColor;
   result.components = params->components;
   result.rect = params->rect;
   return result;
@@ -1067,13 +1145,25 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
   const GuiCompositionColorDomain linear709{GuiColorModel::RGB, GuiColorPrimaries::BT709,
                                              GuiColorTransfer::LINEAR,
                                              GuiColorDomainQualification::QUALIFIED};
-  if (request.desiredOutput.encoding != OutputEncoding::PQ_BT2020 ||
-      request.desiredOutput.mode != VideoOutputMode::HDR_PQ ||
+  const bool pqOutput = request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+                        request.desiredOutput.mode == VideoOutputMode::HDR_PQ;
+  const bool sdrOutput = request.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+                         request.desiredOutput.mode == VideoOutputMode::SDR;
+  pl_color_space encodedOutputColor{};
+  if ((!pqOutput && !sdrOutput) ||
       request.desiredOutput.renderTarget.mode !=
           VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT ||
+      !IsVideoColorOutputStateValid(request.desiredOutput) ||
+      !ResolveEncodedCompositionOutputColor(request.desiredOutput, encodedOutputColor) ||
+      !IsCompositionDestinationTransferValid(composition, encodedOutputColor) ||
+      !IsLibplaceboRenderTargetTextureCompatible(composition.targetFormat,
+                                                 composition.targetTexture) ||
+      !IsLibplaceboRenderTargetFormatSupportedForOutput(composition.targetFormat,
+                                                        request.desiredOutput.encoding) ||
       !request.outputEnvironment || !request.outputEnvironment->HasAuthoritativeGuiFacts() ||
       !request.outputEnvironment->IsValidForDisplay(request.displayGeneration) ||
-      request.outputEnvironment->guiReferenceWhiteProvenance == GuiReferenceWhiteProvenance::NONE ||
+      (pqOutput && request.outputEnvironment->guiReferenceWhiteProvenance ==
+                       GuiReferenceWhiteProvenance::NONE) ||
       fieldRealization.field != RendererFieldSelection::FULL ||
       fieldRealization.pass != RendererFieldPass::FRAME ||
       request.scanMode != SourceScanMode::PROGRESSIVE ||
@@ -1083,18 +1173,20 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
       (composition.rowOrder != LibplaceboGuiRowOrder::MATCH_DESTINATION &&
        composition.rowOrder != LibplaceboGuiRowOrder::REVERSE_DESTINATION) ||
       !IsRgba16FloatTexture(composition.guiTexture, true) ||
-      !IsRgba16FloatTexture(composition.targetTexture, false) ||
       composition.guiTexture->params.w != composition.targetTexture->params.w ||
       composition.guiTexture->params.h != composition.targetTexture->params.h)
     return reject();
-  const float white = *request.outputEnvironment->guiReferenceWhiteNits;
-  const float scale = HdrLinearWorkingScale::NitsToWorkingUnits(white);
-  if (!std::isfinite(scale) || scale <= 0.0F ||
-      static_cast<double>(white) > HDR10_PQ_OUTPUT_MAX_NITS)
-    return reject();
-  if (request.outputProcessingIntent &&
-      request.outputProcessingIntent->guiReferenceWhiteNits != white)
-    return reject();
+  float scale = 1.0F;
+  if (pqOutput)
+  {
+    const float white = *request.outputEnvironment->guiReferenceWhiteNits;
+    scale = HdrLinearWorkingScale::NitsToWorkingUnits(white);
+    if (!std::isfinite(scale) || scale <= 0.0F ||
+        static_cast<double>(white) > HDR10_PQ_OUTPUT_MAX_NITS ||
+        (request.outputProcessingIntent &&
+         request.outputProcessingIntent->guiReferenceWhiteNits != white))
+      return reject();
+  }
 
   auto result = Build(request, fieldRealization, enableHdr10Containment);
   if (!result.IsSuccess() || !result.prepared)
@@ -1106,7 +1198,8 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
   if (count < 0 || count > 1 || (count == 1 && !prepared.m_containmentHook))
     return reject();
   prepared.m_linearComposition = std::make_unique<LinearCompositionState>(
-      LinearCompositionState{composition, scale, prepared.m_containmentState.get(),
+      LinearCompositionState{composition, scale, encodedOutputColor,
+                             prepared.m_containmentState.get(),
                              prepared.m_referenceWhiteState.get()});
   prepared.m_linearCompositionHook = std::make_unique<pl_hook>();
   auto& hook = *prepared.m_linearCompositionHook;

@@ -311,10 +311,13 @@ TEST(LibplaceboArchitectureTrenchTest, ImporterAndTargetContractsRemainAdmission
   EXPECT_EQ(importer.CanImport(importRequest), LibplaceboFrameImportAdmission::INVALID_REQUEST);
 
   CTestTargetProvider targetProvider;
-  const LibplaceboRenderTargetRequest target{OpenGlContext(), 1920, 1080};
+  const LibplaceboRenderTargetRequest target{
+      OpenGlContext(), 1920, 1080, LibplaceboRenderTargetFormat::FLOAT_RGBA_16};
   EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), target),
             LibplaceboRenderTargetAdmission::ACCEPTED);
-  EXPECT_EQ(targetProvider.CanProvide(ReadyBackendSnapshot(), {OpenGlContext(18), 1920, 1080}),
+  EXPECT_EQ(targetProvider.CanProvide(
+                ReadyBackendSnapshot(),
+                {OpenGlContext(18), 1920, 1080, LibplaceboRenderTargetFormat::FLOAT_RGBA_16}),
             LibplaceboRenderTargetAdmission::STALE_CONTEXT);
 }
 

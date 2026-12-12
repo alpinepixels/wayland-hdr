@@ -1,5 +1,8 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
 
+#include <algorithm>
+#include <array>
+
 #include <gtest/gtest.h>
 
 using namespace KODI::RENDERING;
@@ -16,7 +19,6 @@ VkQueue Queue = reinterpret_cast<VkQueue>(0x31);
 VkImage Image = reinterpret_cast<VkImage>(0x41);
 VkDeviceMemory ImageMemory = reinterpret_cast<VkDeviceMemory>(0x51);
 VkImageView View = reinterpret_cast<VkImageView>(0x61);
-pl_tex Texture = reinterpret_cast<pl_tex>(0x71);
 
 struct State
 {
@@ -31,6 +33,8 @@ struct State
   uint64_t completionCounter{};
   VkImageLayout heldLayout{};
   std::vector<VkImageLayout> releaseLayouts;
+  pl_fmt_t targetFormat{};
+  pl_tex_t targetTexture{};
 };
 
 State* g_state{};
@@ -83,9 +87,26 @@ VulkanOwnedImageNativeApi ImageApi()
           CreateView, DestroyView};
 }
 
-pl_tex Wrap(pl_gpu, const pl_vulkan_wrap_params*)
+pl_tex Wrap(pl_gpu, const pl_vulkan_wrap_params* params)
 {
-  return Texture;
+  g_state->targetFormat = {};
+  g_state->targetFormat.type = PL_FMT_FLOAT;
+  g_state->targetFormat.num_components = 4;
+  g_state->targetFormat.num_planes = 0;
+  g_state->targetFormat.caps = static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE |
+                                                         PL_FMT_CAP_SAMPLEABLE);
+  std::fill(std::begin(g_state->targetFormat.component_depth),
+            std::end(g_state->targetFormat.component_depth), 16);
+  const std::array<int, 4> sampleOrder{0, 1, 2, 3};
+  std::copy(sampleOrder.begin(), sampleOrder.end(),
+            std::begin(g_state->targetFormat.sample_order));
+  g_state->targetTexture = {};
+  g_state->targetTexture.params.w = params->width;
+  g_state->targetTexture.params.h = params->height;
+  g_state->targetTexture.params.format = &g_state->targetFormat;
+  g_state->targetTexture.params.renderable = true;
+  g_state->targetTexture.params.sampleable = true;
+  return &g_state->targetTexture;
 }
 void DestroyTexture(pl_gpu, pl_tex* texture) { *texture = nullptr; }
 void Release(pl_gpu, const pl_vulkan_release_params* params)
@@ -173,7 +194,8 @@ TEST_F(VulkanLibplaceboRenderExecutionTest, ReleaseHoldProducesPostRenderReceipt
   const auto backend = Backend(&gpu);
   VulkanLibplaceboRenderTargetApi targetApi{ImageApi(), Wrap, DestroyTexture, Release, Hold};
   CVulkanLibplaceboRenderTargetProvider provider{*device, targetApi};
-  auto targetResult = provider.Create(backend, {Identity, 320, 200});
+  auto targetResult = provider.Create(
+      backend, {Identity, 320, 200, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_TRUE(targetResult.target);
   auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*targetResult.target);
   ASSERT_NE(physical, nullptr);
@@ -215,7 +237,8 @@ TEST_F(VulkanLibplaceboRenderExecutionTest, WrongQueueIsRejectedBeforeSemaphoreC
   pl_gpu_t gpu;
   CVulkanLibplaceboRenderTargetProvider provider{*device,
                                                  {ImageApi(), Wrap, DestroyTexture, Release, Hold}};
-  auto targetResult = provider.Create(Backend(&gpu), {Identity, 320, 200});
+  auto targetResult = provider.Create(
+      Backend(&gpu), {Identity, 320, 200, LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   ASSERT_TRUE(targetResult.target);
   auto* physical = GetVulkanLibplaceboRenderTargetPhysicalResource(*targetResult.target);
   ASSERT_NE(physical, nullptr);
