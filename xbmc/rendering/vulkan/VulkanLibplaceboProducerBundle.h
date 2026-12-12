@@ -3,6 +3,8 @@
 
 #include "utils/FlightRecorder.h"
 #include "VulkanLibplaceboBackend.h"
+#include "VulkanGuiTargetPool.h"
+#include "VulkanOutputTargetPool.h"
 #include "VulkanLibplaceboRenderTargetProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
@@ -72,6 +74,30 @@ struct VulkanLibplaceboProducerBundleResult
   {
     return status == VulkanLibplaceboProducerBundleStatus::SUCCESS && bundle != nullptr;
   }
+};
+
+//! The existing runtime owner supplies the already selected, full-canvas GUI and output
+//! leases. This is a call-scoped borrow of its ownership, not an output selection authority.
+//! The output lease remains with that owner through completion and selection.
+struct VulkanJoinedProducerDestination
+{
+  VulkanGuiTargetPool& guiPool;
+  VulkanGuiCompletedTargetLease& gui;
+  VulkanOutputTargetLease& output;
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  VulkanGuiCurrentContentIdentity guiContent;
+  VulkanOutputTargetHandle outputHandle;
+  KODI::VIDEO::LIBPLACEBO::LibplaceboGuiRowOrder rowOrder;
+};
+
+//! Producer completion only; does not grant selection/adoption or native presentation.
+struct VulkanJoinedProducerCompletion
+{
+  KODI::VIDEO::VideoPresentationWorkTicket ticket;
+  VulkanGuiCurrentContentIdentity guiContent;
+  VulkanOutputTargetHandle outputHandle;
+  KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity work;
+  VulkanCompletionToken completion;
 };
 
 class VulkanLibplaceboProducerBundle final
@@ -191,7 +217,14 @@ public:
       uint32_t height,
       uint64_t runtimeGeneration = 0,
       KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter* secondaryImporter = nullptr,
-      KODI::VIDEO::LIBPLACEBO::CLibplaceboResourcePreparationOwner* preparationOwner = nullptr);
+      KODI::VIDEO::LIBPLACEBO::CLibplaceboResourcePreparationOwner* preparationOwner = nullptr,
+      VulkanJoinedProducerDestination* joined = nullptr);
+
+  //! The consuming runtime must still validate selection, GUI/subtitle/geometry and output
+  //! authority, and observe the output pool's own completion before presentation.
+  [[nodiscard]] std::optional<VulkanJoinedProducerCompletion> TakeJoinedCompletion(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const VulkanOutputTargetHandle& output) noexcept;
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* Target() const noexcept;
 
@@ -317,6 +350,11 @@ private:
   // The retained transaction's render call failed. Its completion is contained, never published.
   bool m_renderFailed{false};
   std::optional<KODI::VIDEO::LIBPLACEBO::IsolatedTargetReservation> m_targetReservation;
+  // One logical work record under the same m_work/slots/completion owner. No physical
+  // allocation or ownership of the persistent wrapper is transferred to this record.
+  std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> m_joinedTarget;
+  std::optional<VulkanJoinedProducerCompletion> m_joinedEvidence;
+  std::optional<VulkanJoinedProducerCompletion> m_joinedReady;
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_revokedCompletedWork;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity m_signalEnvelopePolicy;
   KODI::VIDEO::LinearSignalEnvelope m_signalEnvelope;

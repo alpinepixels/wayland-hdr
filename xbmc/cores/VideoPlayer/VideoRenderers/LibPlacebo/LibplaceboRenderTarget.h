@@ -19,6 +19,7 @@
 namespace KODI::RENDERING::VULKAN
 {
 class CVulkanLibplaceboRenderTargetProvider;
+class VulkanLibplaceboProducerBundle;
 }
 namespace KODI::RENDERING::VULKAN::TEST
 {
@@ -508,6 +509,9 @@ private:
   friend class LibplaceboRenderTargetBorrow;
   friend class COpenGLLibplaceboRenderTargetProvider;
   friend class KODI::RENDERING::VULKAN::CVulkanLibplaceboRenderTargetProvider;
+  // A joined producer may retain a render-work record for an externally owned output.
+  // It does not own the physical texture and must never publish it as raw video.
+  friend class KODI::RENDERING::VULKAN::VulkanLibplaceboProducerBundle;
   LibplaceboRenderTargetResource(
       LibplaceboRenderTargetDescriptor descriptor,
       pl_tex texture,

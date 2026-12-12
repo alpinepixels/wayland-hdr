@@ -3,6 +3,10 @@
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
 #include "rendering/vulkan/VulkanOutputTargetPool.h"
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
+#include "rendering/vulkan/VulkanLibplaceboProducerBundle.h"
+#include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
 #include "rendering/vulkan/VulkanLibplaceboRenderTargetProvider.h"
 #include "rendering/vulkan/VulkanRuntimeFoundation.h"
 #include "rendering/vulkan/VulkanRuntimeGuiGraph.h"
@@ -328,6 +332,80 @@ pl_frame LinearTarget(pl_tex texture, const VideoColorRenderRequest& request)
   }
   frame.crop = {0.0F, 0.0F, static_cast<float>(Width), static_cast<float>(Height)};
   return frame;
+}
+
+class ProducerHostBufferPool final : public IVideoBufferPool
+{
+public:
+  CVideoBuffer* Get() override { return nullptr; }
+  void Return(int) override {}
+};
+
+class ProducerHostBuffer final : public CVideoBuffer
+{
+public:
+  ProducerHostBuffer() : CVideoBuffer(12), m_y(Width * Height, 96),
+    m_u(Width * Height / 4, 128), m_v(Width * Height / 4, 128)
+  {
+    Acquire(std::make_shared<ProducerHostBufferPool>());
+    m_pixFormat = AV_PIX_FMT_YUV420P;
+  }
+  ~ProducerHostBuffer() override { Release(); }
+  void GetPlanes(uint8_t* (&planes)[YuvImage::MAX_PLANES]) override
+  {
+    std::fill(std::begin(planes), std::end(planes), nullptr);
+    planes[0] = m_y.data();
+    planes[1] = m_u.data();
+    planes[2] = m_v.data();
+  }
+  void GetStrides(int (&strides)[YuvImage::MAX_PLANES]) override
+  {
+    std::fill(std::begin(strides), std::end(strides), 0);
+    strides[0] = Width;
+    strides[1] = strides[2] = Width / 2;
+  }
+private:
+  std::vector<uint8_t> m_y, m_u, m_v;
+};
+
+uint32_t g_processedAllocationAttempts{};
+VKAPI_ATTR VkResult VKAPI_CALL RejectProcessedAllocation(
+    VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage*)
+{
+  ++g_processedAllocationAttempts;
+  return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+VideoPresentationWorkTicket ProducerTicket(const VideoColorRenderRequest& color,
+                                            const GraphicsExecutionContextIdentity& context)
+{
+  const bool pq = color.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
+  VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 1};
+  ticket.source = color.identity;
+  ticket.handle = color.handle;
+  ticket.timelineGeneration = color.identity.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = color.rendererExecutionGeneration;
+  ticket.runtimeOwnerIdentity = 1;
+  ticket.runtimeGeneration = 1;
+  ticket.executionContextGeneration = context.contextGeneration;
+  ticket.presentationTargetGeneration = 1;
+  ticket.presentationTargetIdentity = {
+      {1}, {1},
+      {pq ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR,
+       pq ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709,
+       pq ? OutputColorTransfer::PQ : OutputColorTransfer::SDR,
+       OutputColorRange::FULL, color.desiredOutput.encoding},
+      {PresentationTargetComponentModel::RGB, PresentationTargetPrecisionRequirement::UNKNOWN,
+       PresentationTargetAlphaRequirement::UNKNOWN}};
+  ticket.outputPolicyAuthorityIdentity = 1;
+  ticket.outputPolicyGeneration = 1;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = color.displayGeneration;
+  ticket.settingsPolicyGeneration = color.settingsGeneration;
+  return ticket;
 }
 
 struct SubmittedRead
@@ -909,5 +987,145 @@ TEST(VulkanLibplaceboCompositionHost,
   }
 
   backendResult.backend.reset();
+
+  // Exercise the actual decoded-picture producer, not only the joined core. The
+  // ordinary target realizer is deliberately forbidden from allocating a processed image.
+  ASSERT_FALSE(HasFailure());
+  int producerWrites = 0;
+  g_processedAllocationAttempts = 0;
+  for (const auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32})
+  {
+    ProducerHostBuffer buffer;
+    CSoftwareFrameImporter importer;
+    VulkanLibplaceboProducerBundleRequest producerRequest;
+    producerRequest.device = &foundation->Device();
+    producerRequest.completion = &foundation->Completion();
+    producerRequest.targetApi.imageApi.createImage = RejectProcessedAllocation;
+    auto producerResult = VulkanLibplaceboProducerBundle::Create(producerRequest);
+    ASSERT_TRUE(producerResult.Succeeded()) << producerResult.diagnostic;
+    auto& producer = *producerResult.bundle;
+    auto [status, gui] = VulkanRuntimeGuiGraph::Create(guiInput);
+    ASSERT_EQ(status, VulkanRuntimeGuiGraphStatus::SUCCESS);
+    ASSERT_TRUE(gui);
+    ASSERT_EQ(gui->Frame().MaterializeInitialContent(), VulkanGuiFrameStatus::SUCCESS);
+    for (uint32_t poll = 0; poll < maxPolls && !gui->Frame().HasCurrentContent(); ++poll)
+    {
+      static_cast<void>(gui->Frame().Poll());
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(gui->Frame().HasCurrentContent());
+    auto guiLease = gui->Frame().TakeCompletedLease();
+    if (!guiLease)
+      guiLease = gui->Frame().AcquireCurrentLease();
+    ASSERT_TRUE(guiLease);
+    const auto content = gui->Targets().CurrentContentIdentity();
+    ASSERT_TRUE(content);
+    constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    auto native = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
+                                         foundation->Device().Get(),
+                                         {context, format, {Width, Height}, usage});
+    ASSERT_TRUE(native.image);
+    const auto image = native.image->Image();
+    std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+    targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+        std::move(native.image), foundation->Commands(), foundation->Completion(), context));
+    VulkanOutputTargetPool pool(std::move(targets), foundation->Completion(), context,
+                                {Width, Height}, format, 1);
+    VulkanOutputTargetLease output;
+    ASSERT_EQ(pool.Acquire(output), VulkanOutputTargetPoolStatus::ACQUIRED);
+    const auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? PqRequest() : SdrRequest();
+    VideoPicture picture;
+    picture.identity = color.identity;
+    picture.sourceColorState = color.source;
+    picture.pixelFormat = AV_PIX_FMT_YUV420P;
+    picture.iWidth = Width;
+    picture.iHeight = Height;
+    const auto ticket = ProducerTicket(color, context);
+    ASSERT_TRUE(ticket.IsValid());
+    QualifiedVideoExecutionContributors contributors;
+    contributors.presentationWorkTicket = ticket;
+    const auto execution = QualifiedVideoExecution::Process(color, contributors);
+    const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
+                                                  RendererFieldPass::FRAME};
+    VulkanJoinedProducerDestination destination{gui->Targets(), *guiLease, output, ticket,
+        *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION};
+    const auto markerBefore = foundation->Completion().LastAllocatedValue();
+    picture.videoBuffer = &buffer;
+    ++destination.ticket.identity.value;
+    const auto rejected = producer.ExecuteProduction(picture, execution, field, color, importer,
+        Width, Height, 1, nullptr, nullptr, &destination);
+    EXPECT_EQ(rejected.status, LibplaceboOperationStatus::UNSUPPORTED);
+    EXPECT_TRUE(guiLease->IsValid());
+    EXPECT_TRUE(output.IsValid());
+    EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore);
+    destination.ticket = ticket;
+    const auto rendered = producer.ExecuteProduction(picture, execution, field, color, importer,
+        Width, Height, 1, nullptr, nullptr, &destination);
+    // The importer retains its own source ownership if accepted; remove the fixture's alias.
+    picture.videoBuffer = nullptr;
+    ASSERT_EQ(rendered.status, LibplaceboOperationStatus::SUCCESS)
+        << (rendered.rejectionPredicate.empty() ? std::string_view{"no predicate"} : rendered.rejectionPredicate);
+    ASSERT_EQ(rendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
+    ASSERT_TRUE(rendered.work.IsValid());
+    ASSERT_TRUE(rendered.completion);
+    EXPECT_EQ(g_processedAllocationAttempts, 0U);
+    EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore + 1);
+    EXPECT_EQ(producer.Target(), nullptr);
+    EXPECT_FALSE(producer.Publication().Current());
+    EXPECT_FALSE(producer.TakeJoinedCompletion(ticket, output.Handle()));
+    const GuiCompositionColorDomain domain{GuiColorModel::RGB, GuiColorPrimaries::BT709,
+        GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED};
+    auto completion = producer.Reconcile(picture.identity,
+        VideoSourceLifetimeIdentity::FromPicture(picture.identity), domain);
+    for (uint32_t poll = 0; poll < maxPolls &&
+         completion.status == RendererCompletionReconcileStatus::PENDING; ++poll)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      completion = producer.Reconcile(picture.identity,
+          VideoSourceLifetimeIdentity::FromPicture(picture.identity), domain);
+    }
+    ASSERT_EQ(completion.status, RendererCompletionReconcileStatus::SUCCESS);
+    auto stale = ticket;
+    ++stale.identity.value;
+    EXPECT_FALSE(producer.TakeJoinedCompletion(stale, output.Handle()));
+    auto receipt = producer.TakeJoinedCompletion(ticket, output.Handle());
+    ASSERT_TRUE(receipt);
+    EXPECT_EQ(receipt->work, rendered.work);
+    EXPECT_EQ(receipt->guiContent, *content);
+    EXPECT_EQ(receipt->outputHandle, output.Handle());
+    EXPECT_TRUE(receipt->completion.IsValid());
+    EXPECT_FALSE(producer.TakeJoinedCompletion(ticket, output.Handle()));
+    EXPECT_FALSE(producer.Publication().Current());
+    ASSERT_EQ(output.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+    EXPECT_EQ(output.View().image, image);
+    ASSERT_EQ(output.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+    static_cast<void>(gui->Targets().Poll());
+    ASSERT_EQ(producer.RetireRendererFrame(color.handle, RendererRetirementReason::SHUTDOWN),
+              RendererRetirementNotificationStatus::ACCEPTED);
+    ASSERT_EQ(producer.ReleaseRendererFrame(color.handle, importer, importer),
+              RendererReleaseStatus::RELEASED);
+    bool retired = pool.PrepareForLibplaceboRetirement();
+    for (uint32_t poll = 0; poll < maxPolls && !retired; ++poll)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      retired = pool.PrepareForLibplaceboRetirement();
+    }
+    ASSERT_TRUE(retired);
+    gui.reset();
+    for (uint32_t poll = 0; poll < maxPolls && foundation->Retirement().PendingCount(); ++poll)
+    {
+      foundation->Retirement().Poll();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(foundation->Retirement().PendingCount(), 0U);
+    EXPECT_TRUE(producer.CanShutdownBackend());
+    EXPECT_TRUE(foundation->IsQuiescent());
+    ++producerWrites;
+  }
+  EXPECT_EQ(producerWrites, 2);
+  EXPECT_EQ(g_processedAllocationAttempts, 0U);
+  RecordProperty("g3_joined_producer_writes", producerWrites);
+  RecordProperty("g3_joined_producer_processed_allocations", static_cast<int>(g_processedAllocationAttempts));
   foundation.reset();
 }

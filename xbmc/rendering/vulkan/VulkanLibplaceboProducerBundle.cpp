@@ -15,6 +15,7 @@
 #include <atomic>
 #include <bit>
 #include <mutex>
+#include <new>
 
 namespace
 {
@@ -459,7 +460,7 @@ bool VulkanLibplaceboProducerBundle::PrepareTarget(const RendererSlotHandle& slo
                                                    uint32_t height)
 {
   if (!m_backend || !m_targetRealizer || !m_targetPool || !m_completionProvider || !m_slots ||
-      !m_executor || m_execution || m_work || !work.IsValid())
+      !m_executor || m_execution || m_work || m_joinedTarget || m_joinedReady || !work.IsValid())
     return false;
   const auto snapshot = m_backend->Snapshot();
   if (m_core && m_coreRuntimeGeneration != m_runtimeGeneration)
@@ -625,7 +626,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     uint32_t height,
     uint64_t runtimeGeneration,
     ILibplaceboFrameImporter* secondaryImporter,
-    CLibplaceboResourcePreparationOwner* preparationOwner)
+    CLibplaceboResourcePreparationOwner* preparationOwner,
+    VulkanJoinedProducerDestination* joined)
 {
   const auto* const ticket = execution.contributors.presentationWorkTicket
                                  ? &*execution.contributors.presentationWorkTicket
@@ -660,6 +662,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     guardFailure = "EXECUTOR_MISSING";
   else if (m_execution)
     guardFailure = "EXECUTION_ALREADY_ACTIVE";
+  else if (m_joinedTarget || m_joinedReady)
+    guardFailure = "JOINED_OUTPUT_ALREADY_ACTIVE";
   else if (m_work)
     guardFailure = "WORK_ALREADY_ACTIVE";
   else if (m_targetReservation)
@@ -740,6 +744,57 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     result.rejectionBoundary = static_cast<uint16_t>(
         KODI::UTILS::FlightVideoInvalidRequestBoundary::PRODUCER_INITIAL_GUARD);
     return result;
+  }
+
+  // Only an explicit owner-supplied destination can bypass the ordinary target allocation.
+  // Restrict the initial route to progressive 1:1 full-canvas processing. The runtime
+  // selection owner must establish the full presentation geometry before supplying it.
+  LibplaceboRenderTargetFormat joinedFormat{LibplaceboRenderTargetFormat::NONE};
+  pl_color_transfer joinedTransfer{PL_COLOR_TRC_UNKNOWN};
+  if (joined)
+  {
+    const auto output = joined->output.ObserveExternalWriteTarget();
+    const auto gui = joined->gui.View();
+    const auto& layout = color.source.layout;
+    const bool pq = color.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
+    const bool sdr = color.desiredOutput.encoding == OutputEncoding::SDR_BT709;
+    if (output && pq && output->target.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+    {
+      joinedFormat = LibplaceboRenderTargetFormat::UNORM_A2B10G10R10;
+      joinedTransfer = PL_COLOR_TRC_PQ;
+    }
+    else if (output && sdr && output->target.format == VK_FORMAT_R8G8B8A8_UNORM)
+    {
+      joinedFormat = LibplaceboRenderTargetFormat::UNORM_RGBA_8;
+      joinedTransfer = PL_COLOR_TRC_BT_1886;
+    }
+    const auto context = m_backend->ExecutionContext();
+    if (!execution.ProcessRequest() || !ticket || !joined->ticket.IsValid() ||
+        *ticket != joined->ticket || ticket->runtimeGeneration != runtimeGeneration ||
+        ticket->executionContextGeneration != context.contextGeneration ||
+        joinedFormat == LibplaceboRenderTargetFormat::NONE || !output ||
+        output->target.handle != joined->outputHandle ||
+        output->target.handle.executionContext != context ||
+        output->target.extent.width != width || output->target.extent.height != height ||
+        !gui.IsValid() || !gui.PremultipliedAlpha() ||
+        !joined->guiContent.IsValid() || gui.Identity() != joined->guiContent.target ||
+        gui.Identity().executionContext != context ||
+        gui.ContentGeneration() != joined->guiContent.contentGeneration ||
+        gui.ImageGeneration() != joined->guiContent.imageGeneration ||
+        gui.Extent().width != width || gui.Extent().height != height ||
+        joined->guiPool.CurrentContentIdentity() != std::optional{joined->guiContent} ||
+        joined->rowOrder == LibplaceboGuiRowOrder::UNKNOWN ||
+        color.scanMode != SourceScanMode::PROGRESSIVE ||
+        field.field != RendererFieldSelection::FULL || field.pass != RendererFieldPass::FRAME ||
+        layout.visibleWidth != width || layout.visibleHeight != height ||
+        layout.cropLeft || layout.cropTop || layout.cropRight || layout.cropBottom ||
+        color.desiredOutput.renderTarget.mode !=
+            VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT)
+    {
+      auto rejected = invalid(LibplaceboOperationStatus::UNSUPPORTED);
+      rejected.rejectionPredicate = "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED";
+      return rejected;
+    }
   }
 
   m_runtimeGeneration = runtimeGeneration;
@@ -1200,6 +1255,115 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   colorWithImportedLayout.importedLayout = *qualifiedImportedLayout;
   if (auto* process = std::get_if<VideoColorRenderRequest>(&executionWithImportedLayout.value))
     process->importedLayout = *qualifiedImportedLayout;
+
+  // The joined route branches BEFORE the ordinary processed-video target reservation.
+  // Source import, renderer slot and completion authority above/below are unchanged.
+  if (joined)
+  {
+    auto* authority = m_completionProvider->Authority();
+    if (!authority || !m_backend->Snapshot().IsReady())
+    {
+      static_cast<void>(rollbackImportedSet());
+      return invalid(LibplaceboOperationStatus::STALE_CONTEXT);
+    }
+    const auto context = snapshot.executionContext;
+    const LibplaceboRenderTargetDescriptor descriptor{
+        {context, joined->outputHandle.targetGeneration}, width, height, joinedFormat};
+    // Reserve CPU work-accounting storage before either native ownership transfer.
+    // This resource never owns the pl_tex; the original output pool retains it.
+    auto target = std::unique_ptr<LibplaceboRenderTargetResource>(
+        new (std::nothrow) LibplaceboRenderTargetResource(descriptor, nullptr));
+    if (!target)
+    {
+      static_cast<void>(rollbackImportedSet());
+      return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
+    }
+    if (!m_core)
+      m_core = std::make_unique<CLibplaceboRenderCore>(m_request.rendererApi);
+    if (!m_core->Initialize(snapshot))
+    {
+      m_core.reset();
+      m_coreRuntimeGeneration = 0;
+      static_cast<void>(rollbackImportedSet());
+      return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
+    }
+    m_coreRuntimeGeneration = runtimeGeneration;
+    traceIdentity.targetGeneration = descriptor.identity.targetGeneration;
+    m_core->SetFlightVideoIdentity(traceIdentity);
+    // Registration is not a GPU ownership transfer. A failure here is pre-issue.
+    if (!joined->guiPool.RegisterLibplaceboGuiImage(joined->gui, *m_backend))
+    {
+      static_cast<void>(rollbackImportedSet());
+      return invalid(LibplaceboOperationStatus::RETRY_LATER);
+    }
+    auto read = joined->guiPool.BeginLibplaceboRead(std::move(joined->gui), *m_backend);
+    if (!read)
+    {
+      static_cast<void>(rollbackImportedSet());
+      return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
+    }
+    const auto texture = joined->output.BeginLibplaceboWrite(*m_backend);
+    if (!texture)
+    {
+      read->ContainWithoutCompletion();
+      static_cast<void>(rollbackImportedSet());
+      return invalid(LibplaceboOperationStatus::BACKEND_ERROR);
+    }
+    target->m_texture = texture;
+    LibplaceboRenderResult render;
+    {
+      CVulkanLibplaceboOutputRenderExecution adapter(*m_backend, *authority, joined->output,
+                                                     *read, texture);
+      const LibplaceboLinearCompositionRequest composition{
+          snapshot.gpu, read->Texture(), texture, joinedFormat,
+          {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+           GuiColorDomainQualification::QUALIFIED}, GuiCompositeAlphaSemantics::Canonical(),
+          joined->rowOrder, joinedTransfer};
+      m_core->SetExecutionApi(adapter.Api());
+      render = m_executor->ExecutePrimary(*m_backend, *m_core, *m_completionProvider, *m_slots,
+                                          *target, staged.handle, picture.identity,
+                                          resources.primary, executionWithImportedLayout, field,
+                                          nullptr, nullptr, &composition);
+      m_core->SetExecutionApi({});
+      // AttachAfterIssue is synchronous. Never let its call-scoped receipt escape.
+      render.postRenderReceipt.reset();
+    }
+    if (!successorFieldFromRetainedSlot)
+      m_slots->ClearStagedSubmission(staged.handle, context);
+    if (!render.work.IsValid() || !render.completion)
+    {
+      // The adapter contains both external owners on any incomplete return.
+      // The existing work coordinator has cancelled any pre-render reservation.
+      static_cast<void>(rollbackImportedSet());
+      render.status = LibplaceboOperationStatus::BACKEND_ERROR;
+      render.rejectionPredicate = "JOINED_OWNERSHIP_ISSUED_NO_RENDER_COMPLETION";
+      render.ClearProductEvidenceOnFailure();
+      render.ClearDolbyVisionEvidenceOnFailure();
+      return render;
+    }
+    if (render.status != LibplaceboOperationStatus::SUCCESS ||
+        render.renderedProduct != LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED ||
+        !joined->output.IsValid())
+    {
+      if (joined->output.IsValid())
+        static_cast<void>(joined->output.ContainAfterIssue());
+      render.status = LibplaceboOperationStatus::BACKEND_ERROR;
+      render.ClearProductEvidenceOnFailure();
+      render.ClearDolbyVisionEvidenceOnFailure();
+    }
+    m_joinedTarget = std::move(target);
+    m_work = render.work;
+    m_source = picture.identity;
+    m_workTicket = *ticket;
+    m_renderFailed = render.status != LibplaceboOperationStatus::SUCCESS;
+    m_joinedEvidence = VulkanJoinedProducerCompletion{*ticket, joined->guiContent,
+                                                      joined->outputHandle, render.work, {}};
+    m_qualifiedRpuRenderInputAttached.reset();
+    if (!m_renderFailed && render.dolbyVisionInput != LibplaceboDolbyVisionInputEvidence::UNOBSERVED)
+      m_qualifiedRpuRenderInputAttached =
+          render.dolbyVisionInput == LibplaceboDolbyVisionInputEvidence::ATTACHED;
+    return render;
+  }
 
   // Reclaim displaced stable targets only after observing the exact
   // publication/read authority. This is nonblocking and leaves any target
@@ -2120,6 +2284,8 @@ void VulkanLibplaceboProducerBundle::ClearCompletedTransaction() noexcept
   m_workTicket.reset();
   m_qualifiedRpuRenderInputAttached.reset();
   m_targetReservation.reset();
+  m_joinedTarget.reset();
+  m_joinedEvidence.reset();
   m_revokedCompletedWork.reset();
   m_renderFailed = false;
   m_pendingReconcileDiagnosticPolls = 0;
@@ -2152,9 +2318,21 @@ bool VulkanLibplaceboProducerBundle::RollbackImportedResource(
          released == RendererSlotTransitionStatus::ALREADY_TERMINAL;
 }
 
+std::optional<VulkanJoinedProducerCompletion> VulkanLibplaceboProducerBundle::TakeJoinedCompletion(
+    const VideoPresentationWorkTicket& ticket, const VulkanOutputTargetHandle& output) noexcept
+{
+  if (!m_joinedReady || m_joinedReady->ticket != ticket || m_joinedReady->outputHandle != output)
+    return std::nullopt;
+  auto result = m_joinedReady;
+  m_joinedReady.reset();
+  return result;
+}
+
 RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRendererFrame(
     const RenderFrameHandle& handle, RendererRetirementReason reason)
 {
+  if (m_joinedReady && m_joinedReady->ticket.handle == handle)
+    m_joinedReady.reset();
   if (handle.index < 0 || !handle.HasGeneration())
     return RendererRetirementNotificationStatus::INVALID_HANDLE;
   if (!m_backend || !m_slots)
@@ -2199,6 +2377,8 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
   }
   if (newlyRetired)
   {
+    if (m_joinedTarget && m_workTicket && m_workTicket->handle == handle)
+      m_renderFailed = true;
     if (source)
       static_cast<void>(m_publication.RetireSource(*source));
     ReclaimTargets();
@@ -2328,7 +2508,8 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileForPr
           VideoPresentationWorkTicketState::VALID ||
       !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot) || !m_work ||
       !m_source || !m_workTicket || *m_workTicket != snapshot.workTicket ||
-      *m_source != snapshot.workTicket.source || !m_signalEnvelope.IsStructurallyValid())
+      *m_source != snapshot.workTicket.source ||
+      (!m_joinedTarget && !m_signalEnvelope.IsStructurallyValid()))
     return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
 
   const VideoSourceLifetimeIdentity currentLifetime{snapshot.workTicket.source.epoch,
@@ -2419,6 +2600,55 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
 
   if (!m_backend || !m_completionProvider || !m_slots || !m_targetPool || !m_executor || !m_work)
     return {RendererCompletionReconcileStatus::STALE_CONTEXT, 0, 0, 0};
+
+  if (m_joinedTarget)
+  {
+    if (!m_joinedEvidence || m_joinedEvidence->work != *m_work || !m_source)
+      return {RendererCompletionReconcileStatus::STALE_IDENTITY, 0, 0, 0};
+    const auto result = m_executor->MaintainCompletions(
+        *m_backend, *m_completionProvider, *m_slots,
+        [this](const RendererWorkIdentity& work)
+        {
+          return m_work && work == *m_work ? m_joinedTarget.get() : m_targetPool->Find(work);
+        },
+        [this](const RendererCompletionReservation& reservation,
+               LibplaceboRenderTargetResource& target, const TargetRenderUseRecord&,
+               const RendererCompletionToken&)
+        {
+          if (&target != m_joinedTarget.get() || !m_joinedEvidence ||
+              reservation.key.kind != RendererCompletionWorkKind::RENDER ||
+              reservation.key.renderWork != m_joinedEvidence->work)
+            return;
+          if (const auto token = m_completionProvider->CompletionToken(reservation))
+            m_joinedEvidence->completion = *token;
+        });
+    // The observer may have run before provider acknowledgement. Preserve its exact witness
+    // across retry; never publish on a pending or failed acknowledgement.
+    if (result.status != RendererCompletionReconcileStatus::SUCCESS ||
+        !m_joinedEvidence->completion.IsValid())
+      return result.status == RendererCompletionReconcileStatus::SUCCESS
+          ? RendererCompletionReconcileResult{RendererCompletionReconcileStatus::INVALID_RESULT,
+                                               result.completed, result.pending, result.contained}
+          : result;
+    const bool sourceCurrent = currentLifetime.IsValid() &&
+        currentLifetime.epoch == m_source->epoch &&
+        currentLifetime.timelineGeneration == m_source->timelineGeneration;
+    const bool preparationCurrent = !preparationSnapshot ||
+        (preparationAuthority &&
+         preparationAuthority->ValidateVideoPresentationPreparationSnapshot(*preparationSnapshot) &&
+         preparationAuthority->GetVideoPresentationWorkTicketState(m_joinedEvidence->ticket) ==
+             VideoPresentationWorkTicketState::VALID);
+    const bool ready = !m_renderFailed && sourceCurrent && preparationCurrent;
+    if (ready)
+      m_joinedReady = m_joinedEvidence;
+    ClearCompletedTransaction();
+    ReclaimTargets();
+    // Do not publish into VulkanCompletedVideoTargetPublication. The existing runtime output
+    // owner must adopt this typed completion through its own selected output transaction.
+    return ready ? result : RendererCompletionReconcileResult{
+        RendererCompletionReconcileStatus::CONTAINED, result.completed, result.pending,
+        result.contained + 1};
+  }
 
   // Presentation may lag both producer completion and seek invalidation. Its
   // identity is diagnostic only; publication lifetime comes from the
