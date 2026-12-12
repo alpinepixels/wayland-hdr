@@ -146,7 +146,9 @@ bool Render(pl_renderer,
   EXPECT_EQ(params->num_hooks, 1U);
   EXPECT_NE(params->hooks, nullptr);
   if (params->hooks && params->num_hooks > 0 && params->hooks[0])
+  {
     EXPECT_NE(params->hooks[0]->priv, nullptr);
+  }
   EXPECT_NE(source->enhancement_layer, nullptr);
   EXPECT_EQ(target->planes[0].texture, &g_diagnosticTextures[g_renderCount - 1]);
   g_outputTargets[g_renderCount - 1] = target->planes[0].texture;

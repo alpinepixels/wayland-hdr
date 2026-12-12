@@ -2141,8 +2141,10 @@ TEST(TestVideoOutputAuthority,
   for (const auto& binding : successorBindings)
   {
     if (binding.ownerInstanceIdentity)
+    {
       EXPECT_EQ(binding.ownerInstanceIdentity,
                 secondCommand.runtimeOutputCandidateScope->runtimeCandidateOwner);
+    }
   }
 
   const auto duplicate = service.AdmitRuntimeOutputCandidate(secondCommand);
@@ -4552,7 +4554,9 @@ TEST(TestVideoOutputAuthority, UnarmedCandidateRetiresByCreationCorrelationAfter
   for (const auto& binding : terminal)
   {
     if (binding.ownerInstanceIdentity == candidateOwner && binding.requirement.HasToken())
+    {
       EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::TERMINAL);
+    }
   }
 }
 

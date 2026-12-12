@@ -3146,7 +3146,8 @@ TEST(TestApplicationWakeSignal, PqSelectionAdmissionPublicationReconciliationRej
     };
     EXPECT_FALSE(RequalifyOwnerSelectionAfterAdmission(
         std::optional{due}, sameSelection,
-        [&] {
+        [&]
+        {
           ++reconciliations;
           pending = interrupt == 1; // Refused or racing mailbox claim.
           if (interrupt == 2)
@@ -3158,20 +3159,26 @@ TEST(TestApplicationWakeSignal, PqSelectionAdmissionPublicationReconciliationRej
           if (interrupt == 5)
             quiet = false;
         },
-        [&] {
+        [&]
+        {
           ++observations;
           if (interrupt == 6)
             deadlines.presentationRelease = due;
           if (interrupt == 7)
             currentIdentity = replacement;
-          return pending ? OwnerVideoWaitObservation{{}, false, OwnerVideoRetry::NONE,
+          return pending ? OwnerVideoWaitObservation{{},
+                                                     false,
+                                                     OwnerVideoRetry::NONE,
                                                      OwnerCompatibilityWork::RUNTIME_LIFECYCLE}
                          : OwnerVideoWaitObservation{deadlines};
-        }, [&] { return deadlines; }, [&] { return currentTime; }));
+        },
+        [&] { return deadlines; }, [&] { return currentTime; }));
     EXPECT_EQ(reconciliations, interrupt == 0 ? 0 : 1);
     EXPECT_EQ(observations, interrupt == 1 || interrupt >= 6 ? 1 : 0);
     if (interrupt == 3)
+    {
       EXPECT_GT(work.Snapshot(), returned);
+    }
   }
 }
 

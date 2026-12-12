@@ -2,7 +2,8 @@
 set -euo pipefail
 
 TOOL_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-KODI_BUILD_DIR=${KODI_BUILD_DIR:-/home/dana/kodi-wayland-hdr-build}
+KODI_SOURCE="$(cd -- "$TOOL_DIR/../../.." && pwd -P)"
+KODI_BUILD_DIR=${KODI_BUILD_DIR:-$KODI_SOURCE/build}
 KODI_BIN=${KODI_BIN:-$KODI_BUILD_DIR/kodi.bin}
 PATCH_SHA="$(sha256sum "$TOOL_DIR/gamescope-3.17.0-native-wayland-hdr-wsi.patch" | awk '{print $1}')"
 PATCH_ID="${PATCH_SHA:0:12}"

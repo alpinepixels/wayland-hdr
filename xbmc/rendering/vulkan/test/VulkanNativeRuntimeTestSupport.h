@@ -280,7 +280,7 @@ VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrameFromPublishedResource
     const VideoPictureIdentity& publishedSource,
     VulkanRuntimeVideoGraph* exactVideoGraph);
 
-VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrame(
+[[maybe_unused]] VulkanRuntimeFrameInput::VideoFrame MakeCanonicalVideoFrame(
     VulkanRuntimeBundle& bundle,
     const VideoPictureIdentity& source,
     VulkanRuntimeVideoGraph* exactVideoGraph = nullptr)
@@ -1536,7 +1536,7 @@ VKAPI_ATTR VkResult VKAPI_CALL PackedTenBitPqSurfaceFormats(
   return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL PqAndSdrPassThroughSurfaceFormats(
+[[maybe_unused]] VKAPI_ATTR VkResult VKAPI_CALL PqAndSdrPassThroughSurfaceFormats(
     VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
   if (!formats)
@@ -1551,7 +1551,7 @@ VKAPI_ATTR VkResult VKAPI_CALL PqAndSdrPassThroughSurfaceFormats(
   return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL PqOnlyPassThroughSurfaceFormats(
+[[maybe_unused]] VKAPI_ATTR VkResult VKAPI_CALL PqOnlyPassThroughSurfaceFormats(
     VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
 {
   if (!formats)
@@ -1796,7 +1796,7 @@ VulkanLibplaceboProducerBundleRequest VideoGraphAttachRequest()
   return request;
 }
 
-bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
+[[maybe_unused]] bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                         VulkanRuntimeFoundation& foundation,
                         const VideoPictureIdentity& source,
                         uint64_t workGeneration,
@@ -1906,13 +1906,14 @@ void CompleteTimeline(TEST::NativeGraphState& state)
   state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
 }
 
-void RenderFrame(CRenderManager& renderManager, bool clear)
+[[maybe_unused]] void RenderFrame(CRenderManager& renderManager, bool clear)
 {
   renderManager.Render(true, 0, 255, clear);
 }
 
-::testing::AssertionResult SubmitAndPollEmptyGuiFrame(VulkanRuntimeBundle& bundle,
-                                                      TEST::NativeGraphState& state)
+[[maybe_unused]] ::testing::AssertionResult SubmitAndPollEmptyGuiFrame(
+    VulkanRuntimeBundle& bundle,
+    TEST::NativeGraphState& state)
 {
   if (!SubmitEmptyGuiFrame(bundle))
     return ::testing::AssertionFailure() << "empty GUI frame begin/end failed";
@@ -2045,7 +2046,7 @@ void VKAPI_PTR NativeGuiTextureBarrier(VkCommandBuffer, VkPipelineStageFlags,
   TEST::g_state->events.emplace_back("GuiTextureUploadBarrier");
 }
 
-VulkanGuiTextureUploadNativeApi NativeGuiTextureUploadApi()
+[[maybe_unused]] VulkanGuiTextureUploadNativeApi NativeGuiTextureUploadApi()
 {
   VulkanGuiTextureUploadNativeApi api;
   api.image = TEST::ImageApi();
@@ -2141,9 +2142,9 @@ VulkanGuiOffscreenDrawNativeApi NativeGuiDrawApi()
   return api;
 }
 
-bool SubmitFreshTexturedGuiFrame(VulkanRuntimeBundle& bundle,
-                                 TEST::NativeGraphState& state,
-                                 CTexture& texture)
+[[maybe_unused]] bool SubmitFreshTexturedGuiFrame(VulkanRuntimeBundle& bundle,
+                                                  TEST::NativeGraphState& state,
+                                                  CTexture& texture)
 {
   auto& frame = bundle.GuiGraph()->Frame();
   frame.SetAbortEmptyFrame(true);
@@ -2407,7 +2408,7 @@ VulkanRuntimeFrameInput GuiOnlyFrameInput(const VulkanRuntimeBundle& bundle)
   return input;
 }
 
-TEST::ScopedNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
+[[maybe_unused]] TEST::ScopedNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
     TEST::NativeGraphState& state,
     KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
     VideoGraphAttachState* videoAttachState = nullptr,
@@ -2496,15 +2497,15 @@ TEST::ScopedNativeRuntimeBuilderResult BuildGuiOnlyPqRuntime(
   return {std::move(binding), std::move(result)};
 }
 
-bool CommitAndActivatePreparedPqRuntime(VulkanRuntimeBundle& bundle)
+[[maybe_unused]] bool CommitAndActivatePreparedPqRuntime(VulkanRuntimeBundle& bundle)
 {
   const auto committed = bundle.CommitPresentation(nullptr);
   return committed.Succeeded() && bundle.RealizationGeneration() != 0 && bundle.Activate() &&
          bundle.IsActive();
 }
 
-bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
-                                    TEST::NativeGraphState& state)
+[[maybe_unused]] bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
+                                                     TEST::NativeGraphState& state)
 {
   const auto* const publicationBefore = bundle.OutputGraph()->Publication().Current()
                                             ? &*bundle.OutputGraph()->Publication().Current()
@@ -2541,7 +2542,7 @@ bool CompleteGuiAndStartComposition(VulkanRuntimeBundle& bundle,
   return advanced == VulkanRuntimeFrameCoordinatorStatus::PENDING || completedIntoPublication;
 }
 
-void QualifySteadyStateNoImageCallbackRetry(
+[[maybe_unused]] void QualifySteadyStateNoImageCallbackRetry(
     KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan& system,
     TEST::NativeGraphState& state,
     uint32_t previouslyPresented,
@@ -2598,8 +2599,10 @@ void QualifySteadyStateNoImageCallbackRetry(
   EXPECT_EQ(callbackCancellations, 0U)
       << "the newly armed callback must survive the no-image result";
   if (!requireIssueOrdering)
+  {
     EXPECT_EQ(cancelledFeedbackId, nextFeedbackId)
         << "feedback bound to the callback-only commit must be cancelled by exact ID";
+  }
   EXPECT_EQ(associations, 0U)
       << "a no-image result cannot associate native feedback";
   EXPECT_EQ(callbackOnlyCommits, 1U);
@@ -2669,7 +2672,8 @@ void QualifySteadyStateNoImageCallbackRetry(
       << "repeated owner progression cannot duplicate the accepted output";
 }
 
-VulkanSdrWaylandPresentationReceipt PresentCurrentOutput(VulkanRuntimeBundle& bundle)
+[[maybe_unused]] VulkanSdrWaylandPresentationReceipt PresentCurrentOutput(
+    VulkanRuntimeBundle& bundle)
 {
   const auto& native = bundle.WaylandTarget()->Target().Identity();
   VulkanSdrWaylandPresentationRequest request;

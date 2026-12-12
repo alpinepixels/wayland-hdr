@@ -1361,7 +1361,6 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
 
   const uint32_t oldWidth = currentDescriptor.width;
   const uint32_t oldHeight = currentDescriptor.height;
-  const auto oldTargetIdentity = currentDescriptor.identity;
   const uint64_t oldTargetGeneration = currentDescriptor.identity.targetGeneration;
   const uint64_t newTargetGeneration =
       replacement.target->Descriptor().identity.targetGeneration;

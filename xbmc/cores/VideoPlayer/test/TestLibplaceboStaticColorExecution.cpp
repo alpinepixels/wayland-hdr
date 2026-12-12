@@ -834,7 +834,9 @@ TEST_F(LibplaceboStaticColorExecutionTest, ScalerPresetsExecuteAndQualifyFromGen
     else
       EXPECT_NE(gain.qualificationIdentity, defaultGain.qualificationIdentity);
     if (expected.preset == VideoScalerPreset::BILINEAR)
+    {
       EXPECT_NEAR(gain.maximumGain, 1.0, 1e-5) << "a convex kernel cannot widen the signal";
+    }
   }
 
   // A chroma filter different from the main upscaler is not a qualified family.

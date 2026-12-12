@@ -3723,8 +3723,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       EXPECT_EQ(bundle.OutputGraph()->Targets().State(handleA.slot),
                 VulkanOutputTargetState::FREE);
       if (scenario != 2)
+      {
         EXPECT_EQ(bundle.OutputGraph()->Targets().State(handleB.slot),
                   VulkanOutputTargetState::FREE);
+      }
       continue;
     }
 
@@ -6055,7 +6057,9 @@ TEST_F(VulkanOwnerPresentationCopyTest, ExactAcceptedCopySettlesWithoutNativeIss
     EXPECT_FALSE(isPending());
     EXPECT_FALSE(bundle.ReconcileCompletedNativePresentationCopy(token));
     if (!pq)
+    {
       EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
+    }
     EXPECT_EQ(state.acquisitions, acquires);
     EXPECT_EQ(state.copyImageCalls, copies);
     EXPECT_EQ(state.submissions.size(), submissions);

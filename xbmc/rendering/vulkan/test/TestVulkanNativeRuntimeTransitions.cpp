@@ -3445,7 +3445,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   else
   {
     if (scenario.startup.continueAfterInitialPqStartupForGeometry)
+    {
       ASSERT_TRUE(system.PrepareRenderFrame());
+    }
     system.PresentRender(true, false);
   }
   const auto* const initialOutputGraph = activeRuntime->OutputGraph();
@@ -7511,7 +7513,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           CompleteTimeline(state);
           static_cast<void>(work->GuiGraph()->Frame().Poll());
           if (!work->GuiGraph()->Frame().HasDefinedContent())
+          {
             ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(*work, state));
+          }
 
           // Run the producer and the real candidate execution path, but do
           // not invoke RenderManager's ordinary CURRENT-frame collector.
@@ -8215,8 +8219,18 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_TRUE(executionObservation.candidate.published);
         EXPECT_TRUE(executionObservation.candidate.executable);
         EXPECT_EQ(executionObservation.candidate.owner, candidate->OwnerInstanceIdentity());
-        EXPECT_FALSE(executionObservation.active.published)
-            << "the staged successor owns execution while predecessor physical authority remains";
+        if (scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
+        {
+          EXPECT_TRUE(executionObservation.active.published)
+              << "the active execution route remains the predecessor until activation commits";
+          EXPECT_EQ(executionObservation.active.owner, activeRuntime->OwnerInstanceIdentity());
+          EXPECT_NE(executionObservation.active.owner, executionObservation.candidate.owner);
+        }
+        else
+        {
+          EXPECT_FALSE(executionObservation.active.published)
+              << "this fixture has not qualified a predecessor execution route";
+        }
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system), candidate);
         const auto* const completedSdr =
             candidate->OutputGraph()->Publication().Current()
@@ -8741,10 +8755,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(adoptedBaseline)
               << "the exact PRESENTED SDR GUI successor must become the active output baseline";
           EXPECT_EQ(adoptedBaseline->contracts.participants,
-                    KODI::VIDEO::OutputParticipantComposition::GUI_ONLY);
+                    KODI::VIDEO::OutputParticipantComposition::VIDEO_GUI);
           EXPECT_EQ(adoptedBaseline->contracts.surface.encoding,
                     KODI::VIDEO::OutputSurfaceEncoding::SDR);
-          EXPECT_FALSE(adoptedBaseline->contracts.videoRenderTargetRequired);
+          EXPECT_TRUE(adoptedBaseline->contracts.videoRenderTargetRequired);
         }
 
         ASSERT_NE(candidate->RealizationGeneration(), 0U)
@@ -8752,7 +8766,29 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         const auto* const realizedSdr = candidate->OutputGraph()->Publication().Current()
                                            ? &*candidate->OutputGraph()->Publication().Current()
                                            : nullptr;
-        if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
+        if (scenario.nativeSdrSuccessor.qualifyRetainedFirstOutputBeforeCorrelation)
+        {
+          EXPECT_FALSE(realizedSdr)
+              << "the exact first VIDEO_GUI output has transferred to presentation; the rolling "
+                 "producer publication is no longer its owner";
+          const auto activeVideo = renderManager.GetVideoPresentationInfo();
+          ASSERT_TRUE(activeVideo.IsCurrent());
+          ASSERT_TRUE(activeVideo.identity.IsPresentationAdmissible());
+          EXPECT_EQ(activeVideo.identity.epoch, switchPicture.identity.epoch);
+          EXPECT_EQ(activeVideo.identity.timelineGeneration,
+                    switchPicture.identity.timelineGeneration);
+          EXPECT_GT(activeVideo.identity.sequence, switchPicture.identity.sequence)
+              << "ordinary frame advancement may move beyond the already-presented first output";
+          ASSERT_TRUE(activeVideo.workTicket);
+          EXPECT_EQ(activeVideo.workTicket->source, activeVideo.identity);
+          EXPECT_EQ(activeVideo.workTicket->runtimeGeneration, candidate->Generation());
+          EXPECT_EQ(activeVideo.workTicket->presentationTargetGeneration,
+                    candidate->OutputPresentationTargetGeneration());
+          EXPECT_EQ(activeVideo.workTicket->presentationTargetIdentity,
+                    candidate->OutputPresentationTargetIdentity());
+          EXPECT_TRUE(renderManager.ValidateVideoPresentationWorkTicket(*activeVideo.workTicket));
+        }
+        else if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
         {
           const auto activeVideo = renderManager.GetVideoPresentationInfo();
           ASSERT_TRUE(activeVideo.IsCurrent());
@@ -9554,7 +9590,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           {
             CompleteTimeline(state);
             if (system.BeginRender())
+            {
               ASSERT_TRUE(system.EndRender());
+            }
           }
           EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system),
                     nullptr)
@@ -13080,7 +13118,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         {
           CompleteTimeline(state);
           if (system.BeginRender())
+          {
             ASSERT_TRUE(system.EndRender());
+          }
           successorFirstPresentation =
               WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
         }
@@ -13219,10 +13259,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                            FrameCallbackPacingTargetForTesting(system))
               << "a callback pacing hint bound to the superseded drawable must be invalidated";
           if (renderOpportunity)
+          {
             EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::
                             HasCallbackIndependentFirstPresentationPermitForTesting(system))
                 << "the render opportunity is granted only by the exact retained candidate "
                    "first-presentation authority";
+          }
         }
         if (!renderOpportunity)
             continue;
@@ -13246,9 +13288,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             if (pendingAttachmentTasks != 0)
             {
               if (callbackIndependentPqGeometrySuccessor)
+              {
                 EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::
                                 HasCallbackIndependentFirstPresentationPermitForTesting(system))
                     << "a pre-submit wait must retain the exact callback-independent opportunity";
+              }
               if (callbackIndependentPqGeometrySuccessor)
                 descriptionHarness->executor->SetDuplicateCompletionForTesting(true);
 
@@ -13592,9 +13636,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     if (retiredCandidateSlot != retiredSlotSnapshots.end() &&
                         retiredCandidateSlot->free &&
                         !retiredCandidateSlot->backendHandle.HasGeneration())
+                    {
                       EXPECT_FALSE(renderManager.ValidateVideoPresentationWorkTicket(
                           *pqSuccessorFrame.workTicket))
                           << "terminal RenderManager retirement revokes the exact old ticket";
+                    }
                     if (retainedTargets.preparing &&
                         retainedTargets.preparing->identity.drawable ==
                             *reversedGeometry.drawableGeneration)
@@ -14654,7 +14700,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     renderManager.FrameMove();
 
                     if (system.BeginRender())
+                    {
                       ASSERT_TRUE(system.EndRender());
+                    }
 
                     EXPECT_EQ(state.presents, geometryPresentsBefore)
                         << "authority preparation cannot submit a native image";
@@ -14958,9 +15006,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         system.ProgressRuntimeStateBeforeRender();
         const bool unmatchedFeedbackPassBegan = system.BeginRender();
         if (unmatchedFeedbackPassBegan)
+        {
           ASSERT_TRUE(system.EndRender())
               << "a begun owner frame used to consume unmatched feedback must be closed before "
                  "the later exact PRESENTED transaction";
+        }
         const auto afterUnmatchedGeometryFeedback =
             system.GetPresentationTargetAuthority().Snapshot();
         ASSERT_TRUE(afterUnmatchedGeometryFeedback.active);
@@ -15247,8 +15297,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   break;
                 if (transitionService.Mailbox().ActivationDeferral() ==
                     discarded.reservation.correlation)
+                {
                   EXPECT_TRUE(renderManager.IsTerminalVideoActivationWithdrawal(
                       discarded.reservation.correlation));
+                }
                 const auto beforeOwner = system.GetPresentationTargetAuthority().Snapshot();
                 if (!transitionService.Mailbox().ActivationDeferral() && beforeOwner.preparing &&
                     beforeOwner.preparing->generation == discarded.candidateTarget.generation)
@@ -15307,7 +15359,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(stoppedTargets.terminal->generation, discarded.candidateTarget.generation);
               EXPECT_EQ(stoppedTargets.terminal->identity, discarded.candidateTarget.identity);
               if (stoppedTargets.preparing)
+              {
                 ASSERT_NE(stoppedTargets.preparing->generation, discarded.candidateTarget.generation);
+              }
               EXPECT_EQ(applicationPolicy.GetContentRequirement(), RuntimeContentRequirement::NONE);
               EXPECT_EQ(applicationPolicy.GetGuiOutputMode(), guiMode);
               const auto idleRequest = applicationPolicy.CurrentRequest();
@@ -15569,7 +15623,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 CompleteTimeline(state);
                 descriptionHarness->executor->Drain();
                 if (system.BeginRender())
+                {
                   ASSERT_TRUE(system.EndRender());
+                }
               }
               const auto restored = system.GetPresentationTargetAuthority().Snapshot();
               ASSERT_TRUE(restored.active);
@@ -15888,8 +15944,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_NE(freshEnvironment, originalEnvironment);
               if (scenario.firstPresentation.qualifyRepeatedEnvironmentInvalidationDuringRetirement ||
                   invalidateFreshStaging)
+              {
                 EXPECT_EQ(freshEnvironment, expectedRecoveryEnvironment)
                     << "REPEATED_ENVIRONMENT_FRESH_PREPARATION_USES_LATEST";
+              }
               EXPECT_EQ(freshRequest->displayPolicyGeneration, freshEnvironment.displayGeneration);
               EXPECT_EQ(freshRequest->settingsPolicyGeneration, freshEnvironment.settingsGeneration);
 
@@ -16261,7 +16319,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   renderManager.FrameMove();
                   descriptionHarness->executor->Drain();
                   if (system.BeginRender())
+                  {
                     ASSERT_TRUE(system.EndRender());
+                  }
                 }
                 const auto promoted = system.GetPresentationTargetAuthority().Snapshot();
                 ASSERT_TRUE(promoted.active);
@@ -19855,8 +19915,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // promotion transaction.
   const bool feedbackProgressRenderBegan = system.BeginRender();
   if (feedbackProgressRenderBegan)
+  {
     EXPECT_TRUE(system.EndRender())
         << "the feedback-consuming owner pass must close before later candidate activation";
+  }
   EXPECT_FALSE(system.IsFrameOpen());
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system),
             (std::optional{KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
@@ -20766,7 +20828,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     static_cast<void>(sdrExecutionRuntime->ProgressNativeFrameWork(
         KODI::RENDERING::VULKAN::VulkanNativeProgressOrigin::RENDERER_BEGIN));
     if (sdrPromotionProgressRenderBegan)
+    {
       ASSERT_TRUE(system.EndRender());
+    }
     EXPECT_FALSE(system.IsFrameOpen())
         << "the feedback-consuming promotion pass must close before the next output request";
     EXPECT_FALSE(sdrExecutionRuntime->FrameCoordinator()->FirstCandidateSdrPublication(
@@ -21651,7 +21715,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           continue;
         ASSERT_GT(completionSequenceAfter, completionSequenceBefore) << ownerBoundary;
         if (prior.retirementNotificationPending)
+        {
           EXPECT_GT(notificationSequenceAfter, notificationSequenceBefore) << ownerBoundary;
+        }
 
         const auto alreadyObserved = std::find_if(
             exactRetirements.begin(), exactRetirements.end(),
@@ -22803,10 +22869,21 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_NE(candidateGuiTargets.State(slot), VulkanGuiTargetSlotState::CONTAINED);
       }
     }
-    EXPECT_TRUE(materializedGuiTargetFound)
-        << "candidate GUI target is acquired and materialized before frame admission, PQ output, "
-           "or any presentation permit";
-    EXPECT_TRUE(candidateGuiGraph->Frame().HasDefinedContent());
+    if (GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::VIDEO_ONLY)
+    {
+      EXPECT_FALSE(materializedGuiTargetFound)
+          << "VIDEO_ONLY candidate execution must use the explicit GUI bypass rather than "
+             "materializing a GUI target";
+      EXPECT_FALSE(candidateGuiGraph->Frame().HasDefinedContent())
+          << "VIDEO_ONLY readiness must not depend on GUI frame content";
+    }
+    else
+    {
+      EXPECT_TRUE(materializedGuiTargetFound)
+          << "candidate GUI target is acquired and materialized before frame admission, PQ output, "
+             "or any presentation permit";
+      EXPECT_TRUE(candidateGuiGraph->Frame().HasDefinedContent());
+    }
     EXPECT_FALSE(pqVideoCandidate->HasCompletedVideoPqOutputForPresentation())
         << "GUI target readiness precedes completed VIDEO_GUI PQ output";
     ASSERT_NE(pqVideoCandidate->PqPresentationGraph(), nullptr);
@@ -26476,7 +26553,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               {
                 EXPECT_TRUE(submitted->output.IsValid());
                 if (issue.output.IsValid())
+                {
                   EXPECT_EQ(issue.output, submitted->output);
+                }
                 issue.output = submitted->output;
                 issue.permit = *submitted;
                 if (!issue.nativeSubmissionCounted)
@@ -27206,7 +27285,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             system.PresentRender(true, false);
             ASSERT_TRUE(system.EndRender());
             if (qualifyPqCallbackRetainedPreparation)
+            {
               ASSERT_GT(state.presents, presentationsBeforeA);
+            }
             const uint64_t cadenceFeedbackId = cadenceFeedback->LastRequested();
             ASSERT_NE(cadenceFeedbackId, 0U)
                 << "A's ordinary native submission must reserve its exact feedback identity";
@@ -27554,21 +27635,27 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(system.ObserveOwnerQueuedPreparationFeedback(completion->timelineValue, false), 0U)
                   << "pending GPU work is not completion";
               if (!qualifyPqCallbackRetainedPreparation)
+              {
                 EXPECT_EQ(system.ObserveOwnerPresentationWaitDeferrals(0, true).feedbackIdentity,
                           0U)
                     << "pending queued composition must not qualify independent feedback";
+              }
               CompleteTimeline(state);
               if (!qualifyPqCallbackRetainedPreparation)
+              {
                 ASSERT_EQ(system.ObserveOwnerQueuedPreparationFeedback(
                               completion->timelineValue, false), pendingCadenceFeedbackId);
+              }
               static_cast<void>(coordinator->ProgressQueuedVideoGuiPreparation(renderManager));
               if (qualifyPqCallbackRetainedPreparation)
               {
                 EXPECT_FALSE(mutablePqVideoCandidate->ObserveSubmittedNativePresentationCopyCompletion());
               }
               if (!qualifyPqCallbackRetainedPreparation)
+              {
                 EXPECT_EQ(system.ObserveOwnerQueuedPreparationFeedback(
                               completion->timelineValue, true), pendingCadenceFeedbackId);
+              }
               EXPECT_EQ(renderManager.GetVideoPresentationInfo().identity, issue.source);
               if (qualifyPqCallbackRetainedPreparation)
               {
@@ -28103,8 +28190,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(pendingProducer.facts->HasAcceptedQueuedSelectionInput(
                   queuedB->workTicket->handle));
               const auto schedulerAtDeadline = renderManager.GetVideoPresentationInfo();
-              const auto currentTiming = renderManager.ObserveEarlyVideoSelectionWindow(
-                  schedulerAtDeadline.identity);
               ASSERT_TRUE(schedulerAtDeadline.IsCurrent());
               ASSERT_EQ(schedulerAtDeadline.workTicket, std::optional{issue.ticket});
               const auto actualQueuedHead = CTestVulkanNativeTransportAccess::
@@ -30686,7 +30771,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   renderManager);
           renderManager.FrameMove();
           if (qualifyClockedLatePqRevocation)
+          {
             ASSERT_TRUE(DispatchRendererRetirementOwnerEvent(&renderManager));
+          }
           if (qualifyClockedLatePqRevocation)
           {
             const auto selectionRetirementAfter =
@@ -32345,7 +32432,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         for (std::size_t previous = 0; previous < index; ++previous)
         {
           if (issues[previous].feedbackId != 0)
+          {
             EXPECT_NE(issues[previous].feedbackId, issue.feedbackId);
+          }
         }
         EXPECT_EQ(ordinaryFeedback->IsAssociated(issue.feedbackId), nativeSubmitted);
         if (nativeSubmitted)
@@ -34619,7 +34708,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(observations.initialPqStartupSectionCompleted);
   ASSERT_TRUE(observations.nativeSdrPreparationBranchEntered);
   if (!HasFatalFailure())
+  {
     EXPECT_EQ(observations.missingVideoBridgeChecksCompleted, 3U);
+  }
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -34690,11 +34781,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_TRUE(observations.retainedSdrFirstFrameCorrelated);
 }
 
-// Outstanding: the complete joined activation fixture reaches
-// retained correlation but cannot settle its base renderer frame.
-// Keep all activation assertions for explicit investigation.
 TEST_F(VulkanNativeRuntimeBuilderTest,
-       DISABLED_NativeSdrSuccessorActivatesAfterRetainedOutputReconciliation)
+       NativeSdrSuccessorActivatesAfterRetainedOutputReconciliation)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
   JoinedScenarioObservations observations;
