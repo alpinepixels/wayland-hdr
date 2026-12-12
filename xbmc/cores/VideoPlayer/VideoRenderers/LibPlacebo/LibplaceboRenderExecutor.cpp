@@ -39,9 +39,13 @@ const LibplaceboFelQ1Selection& FelQ1Selection()
 {
   static const LibplaceboFelQ1Selection selection = []
   {
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
     const char* source = std::getenv("KODI_FEL_Q1_SOURCE");
     const char* path = std::getenv("KODI_FEL_Q1_RESULT");
     return MakeLibplaceboFelQ1Selection(source, path);
+#else
+    return MakeLibplaceboFelQ1Selection(nullptr, nullptr);
+#endif
   }();
   return selection;
 }
@@ -181,17 +185,25 @@ bool FelResourceIdentityDiagnosticsEnabled()
 
 bool DiagnosticP7BlOnlyProbeEnabled(const KODI::VIDEO::VideoColorRenderRequest* color)
 {
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
   static const bool enabled =
       std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_BL_ONLY") != nullptr ||
       std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr;
+#else
+  constexpr bool enabled = false;
+#endif
   return enabled && color &&
          color->source.classification == KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
 }
 
 bool DiagnosticP7SoftwarePrimaryProbeEnabled(const KODI::VIDEO::VideoColorRenderRequest* color)
 {
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
   static const bool enabled =
       std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr;
+#else
+  constexpr bool enabled = false;
+#endif
   return enabled && color &&
          color->source.classification == KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7;
 }

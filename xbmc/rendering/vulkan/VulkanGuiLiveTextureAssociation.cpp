@@ -191,6 +191,7 @@ public:
       };
       if (pending())
       {
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
         // Opt-in qualification: inject one terminal demand failure per process.
         static std::atomic_bool injected{false};
         const char* inject = std::getenv("KODI_ARTWORK_RECOVERY_FAIL_ONCE");
@@ -198,6 +199,9 @@ public:
                           !injected.exchange(true, std::memory_order_relaxed);
         if (fail)
           CLog::Log(LOGINFO, "ARTWORK_RELOAD op=injected_failure id={}", id);
+#else
+        constexpr bool fail = false;
+#endif
         auto recovered = fail ? nullptr : CTexture::RecoverEncodedArtwork(m_owner);
         const auto pixels = m_snapshot->Pixels();
         const auto extent = m_snapshot->Extent();
@@ -314,6 +318,7 @@ RecoveryAdmission SubmitArtworkRecoveryProbe(VulkanGuiArtworkRecoveryRequest& re
 std::shared_ptr<VulkanGuiArtworkRecoveryRequest> PrepareArtworkRecoveryProbe(
     const CTexture& texture, const std::shared_ptr<const VulkanGuiTextureSourceSnapshot>& snapshot)
 {
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
   const char* enabled = std::getenv("KODI_ARTWORK_ASYNC_RECOVERY_PROBE");
   if (!enabled || std::strcmp(enabled, "1") != 0 || !snapshot->HasEncodedRecovery())
     return {};
@@ -357,6 +362,11 @@ std::shared_ptr<VulkanGuiArtworkRecoveryRequest> PrepareArtworkRecoveryProbe(
               request->decodeSource->ExpectedPixelBytes());
   }
   return request;
+#else
+  static_cast<void>(texture);
+  static_cast<void>(snapshot);
+  return {};
+#endif
 }
 
 const char* SnapshotStatusName(VulkanGuiTextureSourceSnapshotStatus status) noexcept
@@ -617,7 +627,9 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveDemand(
     const CTexture& texture, Entry& entry, bool allowPendingDependency) noexcept
 {
   DrainRecovery(entry);
-  // Exercise real owner/worker/upload recovery after an exact GPU eviction.
+  // Qualification-only forced misses exercise owner/worker/upload recovery after an exact GPU
+  // eviction. Normal builds cannot activate this path through the environment.
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
   // Do not revoke the source, evict other entries, or break a live draw lease.
   // One forced miss per source and at most twelve per association lifetime.
   static const bool forceMiss = [] {
@@ -638,6 +650,7 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveDemand(
     }
     catch (...) {}
   }
+#endif
   const auto resolve = [&]() {
     return allowPendingDependency ? m_resolver->ResolveForDraw(entry.snapshot)
                                   : m_resolver->Resolve(entry.snapshot);
@@ -928,8 +941,12 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
       const auto admission = SubmitArtworkRecoveryProbe(*request);
       if (admission == RecoveryAdmission::SUBMITTED)
       {
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
         const char* uploadProbe = std::getenv("KODI_ARTWORK_RECOVERED_UPLOAD_PROBE");
         request->uploadProbe = uploadProbe && std::strcmp(uploadProbe, "1") == 0;
+#else
+        request->uploadProbe = false;
+#endif
         entry.recovery = std::move(request);
       }
       else if (admission == RecoveryAdmission::DEFERRED &&

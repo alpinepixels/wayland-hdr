@@ -21,7 +21,6 @@ set(SOURCES VulkanLifetime.cpp
             VulkanGuiFrameExecutor.cpp
             VulkanGuiTargetPool.cpp
             VulkanGuiConsumer.cpp
-            VulkanGuiPixelProbe.cpp
             VulkanGuiTextureResolver.cpp
   VulkanGuiGeometryBuffer.cpp
   VulkanGuiGeometryArena.cpp
@@ -160,6 +159,10 @@ list(APPEND SOURCES VulkanLibplaceboProducerBundle.cpp)
 list(APPEND HEADERS VulkanCompletedVideoTarget.h VulkanCompletedVideoTargetPublication.h
                     VulkanLibplaceboProducerBundle.h VulkanRuntimeVideoGraphProvider.h
                     VulkanOperationOrderGate.h)
+
+if(ENABLE_VULKAN_QUALIFICATION)
+  list(APPEND SOURCES VulkanGuiPixelProbe.cpp)
+endif()
 
 core_add_library(rendering_vulkan)
 

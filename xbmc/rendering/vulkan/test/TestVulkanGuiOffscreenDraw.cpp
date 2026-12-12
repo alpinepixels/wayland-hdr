@@ -216,11 +216,14 @@ VkResult VKAPI_PTR WaitSemaphores(VkDevice, const VkSemaphoreWaitInfo*, uint64_t
   ++state->waitCalls;
   return state->waitResult;
 }
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
 VkResult VKAPI_PTR Invalidate(VkDevice, uint32_t, const VkMappedMemoryRange*)
 {
   return VK_SUCCESS;
 }
+#endif
 void VKAPI_PTR Unmap(VkDevice, VkDeviceMemory);
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
 void VKAPI_PTR CopyImageToBufferProbe(VkCommandBuffer,
                                       VkImage image,
                                       VkImageLayout layout,
@@ -250,6 +253,7 @@ VulkanGuiPixelProbeNativeApi PixelProbeApi()
   api.cmdCopyImageToBuffer = CopyImageToBufferProbe;
   return api;
 }
+#endif
 void VKAPI_PTR Unmap(VkDevice, VkDeviceMemory)
 {
 }
@@ -769,6 +773,7 @@ protected:
 };
 } // namespace
 
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
 TEST_F(VulkanGuiOffscreenDrawTest,
        PixelProbePendingKeepsCompletedGuiTargetUnpublishedUntilTransferCompletes)
 {
@@ -926,6 +931,8 @@ TEST_F(VulkanGuiOffscreenDrawTest, PixelProbeDeviceLossContainsWithoutPublishing
   EXPECT_EQ(targetPool.State(0), VulkanGuiTargetSlotState::CONTAINED);
   EXPECT_FALSE(targetPool.AcquireCurrentContentLease().has_value());
 }
+
+#endif
 
 TEST_F(VulkanGuiOffscreenDrawTest, TargetPoolProducerConsumerProducerLifecycle)
 {
@@ -2284,6 +2291,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerMapsMultiQuadItemAndSharesAssociation
   EXPECT_EQ(completed->target->State(), VulkanOffscreenTargetState::READY);
 }
 
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
 namespace
 {
 class ScopedConsumerPixelProbeEnvironment
@@ -2374,6 +2382,14 @@ TEST_F(VulkanGuiOffscreenDrawTest, ConsumerSelectsUncoveredPixelProbeWithoutSeco
   state->command.counter = UINT64_MAX;
   EXPECT_EQ(consumer->Poll(), VulkanGuiConsumerStatus::RECORDED);
 }
+#else
+TEST_F(VulkanGuiOffscreenDrawTest, QualificationPixelProbeCannotBeEnabledInDefaultBuild)
+{
+  ASSERT_EQ(setenv("KODI_VULKAN_GUI_PIXEL_PROBE", "1", 1), 0);
+  EXPECT_FALSE(VulkanGuiPixelProbeEnabled());
+  ASSERT_EQ(unsetenv("KODI_VULKAN_GUI_PIXEL_PROBE"), 0);
+}
+#endif
 
 TEST_F(VulkanGuiOffscreenDrawTest, ConsumerBatchesGlyphItemWithoutCombiningSeparateItems)
 {
