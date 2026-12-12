@@ -16311,7 +16311,9 @@ void CWinSystemWaylandVulkan::ReportCandidateImageDescriptionPreparationState(
          description.preparedResourceGeneration,
          static_cast<uint64_t>(description.state)});
   }
-  CLog::Log(LOGWARNING,
+  // Waiting for an asynchronous image-description resource is a normal preparation state. Keep
+  // actual authorization, identity and resource failures at warning severity.
+  CLog::Log(reason == std::string_view{"RESOURCE_PENDING"} ? LOGDEBUG : LOGWARNING,
             "VULKAN-CANDIDATE-OUTPUT-METADATA stage={} result=WAIT reason={} "
             "owner={} runtime={} source={}:{}:{} intent={} target={}/{} drawable={} "
             "resourceGeneration={} resourceState={} resourceOwner={} "
