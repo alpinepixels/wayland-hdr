@@ -761,8 +761,8 @@ public:
   [[nodiscard]] bool HasDuplicateResourceOwnership() const;
 
 private:
-  friend class VideoOutputShadowObserver;
-  friend class VideoOutputShadowTestAccess;
+  friend class VideoOutputAuthority;
+  friend class VideoOutputAuthorityTestAccess;
 
   [[nodiscard]] OutputCoordinatorResult ReplacePresentedGuiBaseline(
       PresentationTargetUseCorrelation predecessor,

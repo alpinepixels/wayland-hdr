@@ -733,7 +733,7 @@ VideoColorRenderRequest Hdr10ContainedPqRequest(RendererColorCapabilities& rende
 
   display.generation = request.displayGeneration;
   display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  display.hdrEnabled = true;
+  display.hdrOutputRouteEnabled = true;
   display.pqBt2020 = true;
   display.peakLuminanceNits = 1000.0F;
   display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;

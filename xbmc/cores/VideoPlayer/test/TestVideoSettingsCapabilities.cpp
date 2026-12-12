@@ -166,7 +166,7 @@ VideoPresentationInfo Hdr10SdrToneMapPresentation()
   info.rendererCapabilities.colorCapabilities->sourceImport =
       SourceImportCapability::PROGRESSIVE_IMPORTABLE;
   info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
-  info.colorPolicy.sdrOutputRequested = true;
+  info.colorPolicy.sdrOutputRouteRequired = true;
   info.colorPolicy.colorProcessorAllowed = true;
   info.colorPolicy.toneMapPreference = VideoToneMapMethod::OFF;
   info.colorPolicy.toneMapPreferenceParameter = 1.0F;
@@ -254,7 +254,7 @@ TEST(TestVideoSettingsCapabilities, Hdr10SdrToneMapRequiresExactRendererAndPolic
             VideoSettingAvailability::UNAVAILABLE);
 
   info = Hdr10SdrToneMapPresentation();
-  info.colorPolicy.sdrOutputRequested = false;
+  info.colorPolicy.sdrOutputRouteRequired = false;
   EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMapping.availability,
             VideoSettingAvailability::HIDDEN);
 }
@@ -307,7 +307,7 @@ TEST(TestVideoSettingsCapabilities, Hdr10PlusHlgAndDolbyVisionToneMapControlsSta
                             VideoSourceClassification::DOLBY_VISION_PROFILE_8_1})
   {
     auto info = Current(source);
-    info.colorPolicy.sdrOutputRequested = true;
+    info.colorPolicy.sdrOutputRouteRequired = true;
     info.colorPolicy.colorProcessorAllowed = true;
     info.rendererCapabilities.colorCapabilities->pqToneMapping = true;
     EXPECT_EQ(ResolveVideoSettingsCapabilities(info).toneMapping.availability,

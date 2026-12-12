@@ -159,7 +159,7 @@ VideoAuthorityDeferredTargetRequest ActiveRevocationRequest()
   return {VideoAuthorityRevocationTarget::ACTIVE_OUTPUT_RESOURCE_AUTHORITY,
           {VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT,
            VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-               VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+               VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
                VideoAuthorityRevocationScope::PLATFORM_PREPARATION}};
 }
 } // namespace
@@ -433,7 +433,7 @@ TEST(TestWaylandActiveOutputAuthorityTarget, MalformedAndUnmappedRevocationsFail
   auto unmapped = ActiveRevocationRequest();
   unmapped.revocation.event = VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION;
   unmapped.revocation.scopes = VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-                               VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                               VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
                                VideoAuthorityRevocationScope::OUTPUT_TRANSITION;
   EXPECT_EQ(target.Revoke(unmapped).outcome, VideoAuthorityTargetOutcome::FAILED);
 }
@@ -922,7 +922,7 @@ TEST(TestWaylandActivationMailboxAuthorityTarget,
 }
 
 TEST(TestWaylandActivationMailboxAuthorityTarget,
-     ActivationMutationTicketCopiesExactPhase6AuthorizationWithoutShadowGenerations)
+     ActivationMutationTicketCopiesExactPhase6AuthorizationWithoutExtraGenerations)
 {
   CWaylandActivationMutationTicketTracker tracker;
   const auto qualification = TicketQualification(111, 222, 777);

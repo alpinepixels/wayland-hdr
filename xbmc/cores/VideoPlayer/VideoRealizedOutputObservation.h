@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "VideoOutputShadow.h"
+#include "VideoOutputAuthority.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFrameHandle.h"

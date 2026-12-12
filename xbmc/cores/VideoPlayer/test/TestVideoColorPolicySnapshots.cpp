@@ -50,32 +50,32 @@ VideoAuthorityRevocationRequest Request(VideoAuthorityRevocationEvent event)
     case Event::TIMELINE_INVALIDATION:
     case Event::PRESENTATION_RESET:
     case Event::CURRENT_PRESENTATION_LOST:
-      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                          Scope::PLATFORM_PREPARATION};
     case Event::RENDERER_RECONFIGURE:
-      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                          Scope::POLICY_QUALIFICATION | Scope::PLATFORM_PREPARATION};
     case Event::SHUTDOWN:
     case Event::OWNERSHIP_CONTAINMENT:
       return {event, Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-                         Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION};
+                         Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION};
     case Event::COLOR_POLICY_CHANGE:
-      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                          Scope::POLICY_QUALIFICATION | Scope::PLATFORM_PREPARATION};
     case Event::OUTPUT_ADAPTER_CHANGE:
-      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                          Scope::OUTPUT_TRANSITION | Scope::PLATFORM_PREPARATION};
     case Event::NEWER_OUTPUT_AUTHORIZATION:
-      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION};
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::OUTPUT_TRANSITION};
     case Event::PLATFORM_CAPABILITY_LOSS:
     case Event::SURFACE_REPLACEMENT:
-      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION};
+      return {event, Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION};
     case Event::FLUSH_PRESERVE:
       return {event,
-              Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION |
+              Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::POLICY_QUALIFICATION |
                   Scope::PLATFORM_PREPARATION};
     case Event::FLUSH_INVALIDATE:
-      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      return {event, Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                          Scope::POLICY_QUALIFICATION | Scope::PLATFORM_PREPARATION};
   }
   return {};
@@ -142,7 +142,7 @@ TEST(TestVideoColorPolicySnapshotRevocation, EveryTupleMismatchPreservesNewerAut
   const auto initial = owner.Publish(Candidate());
   auto changed = Candidate();
   changed.renderer.pqToneMapping = true;
-  changed.display.hdrEnabled = true;
+  changed.display.hdrOutputRouteEnabled = true;
   changed.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
   const auto newer = owner.Publish(changed);
   const auto newerTuple = GetAuthorityTuple(newer);
@@ -294,7 +294,7 @@ TEST(TestVideoColorPolicyAuthority, ComponentChangesAdvanceOnlyTheirDomain)
   EXPECT_EQ(rendererChanged.settings.generation, initial.settings.generation);
 
   auto display = renderer;
-  display.display.hdrEnabled = true;
+  display.display.hdrOutputRouteEnabled = true;
   const auto displayChanged = authority.Publish(display);
   EXPECT_EQ(displayChanged.renderer.generation, rendererChanged.renderer.generation);
   EXPECT_NE(displayChanged.display.generation, rendererChanged.display.generation);
@@ -545,18 +545,37 @@ TEST(TestVideoColorPolicySnapshots, OutputSdrWitnessIsADisplayFact)
   query.capabilities = capabilities;
   const auto hdrOutput = MakeConservativeDisplayColorCapabilities(query, true);
   auto witnessedSdr = hdrOutput;
-  witnessedSdr.outputWitnessedSdr = true;
+  witnessedSdr.compositorOutputHdrState = false;
   // A witness change must republish the display snapshot even though the compositor's PQ
   // route and its fallback luminance are unchanged.
   EXPECT_FALSE(HasSameDisplayColorCapabilities(hdrOutput, witnessedSdr));
-  EXPECT_FALSE(hdrOutput.outputWitnessedSdr);
+  EXPECT_FALSE(hdrOutput.compositorOutputHdrState);
+}
+
+TEST(TestVideoColorPolicySnapshots, UnknownHdrWitnessDiffersFromWitnessedHdrAndSdr)
+{
+  VideoColorPolicySnapshotOwner owner;
+  auto candidate = Candidate();
+  candidate.display.hdrOutputRouteEnabled = true;
+  candidate.display.compositorOutputHdrState = std::nullopt;
+  const auto unknown = owner.Publish(candidate);
+
+  candidate.display.compositorOutputHdrState = true;
+  const auto witnessedHdr = owner.Publish(candidate);
+  EXPECT_EQ(witnessedHdr.display.generation, unknown.display.generation + 1);
+  EXPECT_EQ(witnessedHdr.display.compositorOutputHdrState, std::optional<bool>{true});
+
+  candidate.display.compositorOutputHdrState = false;
+  const auto witnessedSdr = owner.Publish(candidate);
+  EXPECT_EQ(witnessedSdr.display.generation, witnessedHdr.display.generation + 1);
+  EXPECT_EQ(witnessedSdr.display.compositorOutputHdrState, std::optional<bool>{false});
 }
 
 TEST(TestVideoColorPolicySnapshots, DisplayLuminanceChangeAdvancesOnlyDisplayGeneration)
 {
   VideoColorPolicySnapshotOwner owner;
   auto candidate = Candidate();
-  candidate.display.hdrEnabled = true;
+  candidate.display.hdrOutputRouteEnabled = true;
   candidate.display.peakLuminanceNits = 750.0F;
   candidate.display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   const auto initial = owner.Publish(candidate);
@@ -611,7 +630,7 @@ TEST(TestVideoColorPolicySnapshots, ComponentsAdvanceIndependentlyAndAtomically)
   EXPECT_EQ(renderer.settings.generation, initial.settings.generation);
 
   auto displayChange = rendererChange;
-  displayChange.display.hdrEnabled = true;
+  displayChange.display.hdrOutputRouteEnabled = true;
   const auto display = owner.Publish(displayChange);
   EXPECT_EQ(display.renderer.generation, renderer.renderer.generation);
   EXPECT_EQ(display.display.generation, 2U);
@@ -737,7 +756,7 @@ TEST(TestVideoColorPolicySnapshots, ConservativeDisplayAdapterDoesNotOverclaimNa
   DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
   query.capabilities = capabilities;
   const auto display = MakeConservativeDisplayColorCapabilities(query, true);
-  EXPECT_TRUE(display.hdrEnabled);
+  EXPECT_TRUE(display.hdrOutputRouteEnabled);
   EXPECT_TRUE(display.pqBt2020);
   EXPECT_EQ(display.hlg, HlgOutputCapability::NONE);
   EXPECT_FALSE(display.hdr10Plus);

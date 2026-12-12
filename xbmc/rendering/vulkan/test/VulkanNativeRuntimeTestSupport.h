@@ -395,6 +395,12 @@ private:
 class CTestVulkanNativeTransportAccess final
 {
 public:
+  static KODI::VIDEO::VideoOutputCoordinator& Coordinator(
+      KODI::VIDEO::VideoOutputAuthority& authority)
+  {
+    return authority.m_coordinator;
+  }
+
   // Simulate an earlier target on the same live feedback grid without changing
   // the current frame, queue, producer, or scheduler observation identity.
   static bool AgeSelectionTargetForTesting(
@@ -424,8 +430,8 @@ public:
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
       const KODI::VIDEO::OutputImageDescriptionContract& description)
   {
-    std::lock_guard lock(manager.m_outputShadowMutex);
-    return manager.m_outputShadowObserver.HasActiveRuntimeMetadataFor(command, description);
+    std::lock_guard lock(manager.m_outputAuthorityMutex);
+    return manager.m_outputAuthority.HasActiveRuntimeMetadataFor(command, description);
   }
 
   template<typename Mutator>
@@ -435,8 +441,8 @@ public:
       const KODI::VIDEO::OutputImageDescriptionContract& description,
       Mutator&& mutate)
   {
-    std::lock_guard lock(manager.m_outputShadowMutex);
-    auto& observer = manager.m_outputShadowObserver;
+    std::lock_guard lock(manager.m_outputAuthorityMutex);
+    auto& observer = manager.m_outputAuthority;
     auto& bindings = observer.m_ownerBindings;
     const auto* const activeBinding = observer.MetadataOwnerBinding();
     const auto binding = std::find_if(bindings.begin(), bindings.end(),
@@ -665,11 +671,11 @@ public:
   static std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> OutputMailboxEvent(
       CRenderManager& manager)
   {
-    std::lock_guard lock(manager.m_outputShadowMutex);
+    std::lock_guard lock(manager.m_outputAuthorityMutex);
     return manager.m_outputAuthorizationMailbox.Peek();
   }
 
-  struct OutputShadowState
+  struct OutputAuthorityState
   {
     bool baseline{};
     bool active{};
@@ -685,13 +691,13 @@ public:
     int pendingState{-1};
   };
 
-  static OutputShadowState InspectOutputShadowState(CRenderManager& manager)
+  static OutputAuthorityState InspectOutputAuthorityState(CRenderManager& manager)
   {
     using namespace KODI::VIDEO;
-    std::lock_guard lock(manager.m_outputShadowMutex);
-    const auto& observer = manager.m_outputShadowObserver;
+    std::lock_guard lock(manager.m_outputAuthorityMutex);
+    const auto& observer = manager.m_outputAuthority;
     const auto& coordinator = observer.Coordinator();
-    OutputShadowState result;
+    OutputAuthorityState result;
     result.baseline = observer.ExistingPhysicalBaseline().has_value();
     if (const auto& active = coordinator.GetActive())
     {
@@ -716,14 +722,14 @@ public:
     return result;
   }
 
-  static void DrainOutputShadowMailbox(CRenderManager& manager)
+  static void DrainOutputAuthorizationMailbox(CRenderManager& manager)
   {
-    manager.DrainOutputShadowMailbox();
+    manager.DrainOutputAuthorizationMailbox();
   }
 
-  static uint64_t OutputShadowQualificationGeneration(CRenderManager& manager)
+  static uint64_t OutputAuthorityQualificationGeneration(CRenderManager& manager)
   {
-    std::lock_guard lock(manager.m_outputShadowMutex);
+    std::lock_guard lock(manager.m_outputAuthorityMutex);
     return manager.m_outputAuthorizationMailbox.QualificationGeneration();
   }
 
@@ -944,10 +950,10 @@ public:
     bool candidatePrepared{};
     bool candidateCorrelation{};
     bool activationDeferred{};
-    bool shadowCommandPresent{};
-    bool shadowCommandCandidate{};
-    bool shadowCommandPrepared{};
-    bool shadowCommandGui{};
+    bool authorityCommandPresent{};
+    bool authorityCommandCandidate{};
+    bool authorityCommandPrepared{};
+    bool authorityCommandGui{};
     bool mailboxEventPresent{};
     bool mailboxEventCandidate{};
     bool mailboxCommandTransportValid{};
@@ -995,16 +1001,16 @@ public:
       }
     }
     {
-      std::lock_guard lock(manager.m_outputShadowMutex);
+      std::lock_guard lock(manager.m_outputAuthorityMutex);
       trace.activationDeferred = manager.m_outputAuthorizationMailbox.ActivationDeferred();
       trace.mailboxPendingCount = manager.m_outputAuthorizationMailbox.PendingCount();
-      const auto& command = manager.m_outputShadowObserver.CurrentCommand();
-      trace.shadowCommandPresent = command.has_value();
+      const auto& command = manager.m_outputAuthority.CurrentCommand();
+      trace.authorityCommandPresent = command.has_value();
       if (command)
       {
-        trace.shadowCommandCandidate = command->candidatePreparationScope.has_value();
-        trace.shadowCommandPrepared = command->preparation.has_value();
-        trace.shadowCommandGui = command->guiPreparation.has_value();
+        trace.authorityCommandCandidate = command->candidatePreparationScope.has_value();
+        trace.authorityCommandPrepared = command->preparation.has_value();
+        trace.authorityCommandGui = command->guiPreparation.has_value();
       }
       const auto event = manager.m_outputAuthorizationMailbox.Peek();
       trace.mailboxEventPresent = event.has_value();

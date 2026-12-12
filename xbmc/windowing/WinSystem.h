@@ -11,7 +11,7 @@
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "windowing/RuntimeOutputRequest.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 #include "cores/VideoPlayer/VideoGuiCompositeParticipant.h"
 #include "cores/VideoPlayer/VideoRealizedOutputObservation.h"
 #include "cores/VideoPlayer/PresentationTargetAuthority.h"
@@ -654,7 +654,7 @@ public:
     return *m_videoOutputPreparationAuthority;
   }
 
-  //! The single application-presentation output coordinator/shadow service. Video render
+  //! The single application-presentation output coordinator/authority service. Video render
   //! managers participate in this service but do not own its lifetime.
   KODI::VIDEO::VideoOutputTransitionService& GetVideoOutputTransitionService() noexcept
   {

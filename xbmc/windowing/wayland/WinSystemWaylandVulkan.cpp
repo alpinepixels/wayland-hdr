@@ -392,7 +392,7 @@ bool CWinSystemWaylandVulkan::MessagePump()
     PublishGamescopeHdrPolicyCandidate(std::nullopt);
   }
   if (m_renderManager && CheckRuntimeOwnerThread())
-    static_cast<void>(m_renderManager->ServiceOutputShadowMailbox());
+    static_cast<void>(m_renderManager->ServiceOutputAuthorizationMailbox());
   // Observation only: do not change the selected output route or video eligibility.
   // No Vulkan surface query unless an event or an owned runtime/surface identity changed.
   if (result && CheckRuntimeOwnerThread())
@@ -1684,7 +1684,7 @@ CWinSystemWaylandVulkan::ResolveVideoColorPolicyEnvironment()
       environment.display.capabilityQueryStatus == DisplayCapabilityQueryStatus::AVAILABLE &&
       environment.display.pqBt2020)
   {
-    // Rebuild the complete HDR policy snapshot. Flipping hdrEnabled alone skips
+    // Rebuild the complete HDR policy snapshot. Flipping hdrOutputRouteEnabled alone skips
     // the canonical luminance provenance and conservative peak fallback.
     environment.display = KODI::VIDEO::MakeConservativeDisplayColorCapabilities(
         environment.outputEnvironment.displayQuery, true);
@@ -1727,7 +1727,7 @@ CWinSystemWaylandVulkan::GetHDRGuiOutputCapability()
   // Gamescope supplies its own qualified WSI HDR10 signal/metadata route.
   // Do not require the unrelated wp_color_manager_v1 image-description path.
   // A qualified Gamescope candidate is still NOT permission to present frames.
-  if (HasQualifiedGamescopeHdrPolicyRoute() && snapshots->display.hdrEnabled)
+  if (HasQualifiedGamescopeHdrPolicyRoute() && snapshots->display.hdrOutputRouteEnabled)
     return KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED;
 
   return (static_cast<bool>(GetOutputImageDescriptionPreparationPlatform()) ||
@@ -1866,10 +1866,10 @@ bool CWinSystemWaylandVulkan::IsRuntimeOutputCandidateArmCurrent(
       !IsRuntimeOutputCandidateCurrent(scope))
     return false;
 
-  const auto& observer = GetVideoOutputTransitionService().Observer();
-  const auto& coordinator = observer.Coordinator();
+  const auto& authority = GetVideoOutputTransitionService().Authority();
+  const auto& coordinator = authority.Coordinator();
   const auto& pending = coordinator.GetPending();
-  const auto& command = observer.CurrentCommand();
+  const auto& command = authority.CurrentCommand();
   const auto currentCorrelation =
       pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
   return pending && pending->state == PendingOutputState::READY && currentCorrelation == correlation &&
@@ -2110,7 +2110,7 @@ bool CWinSystemWaylandVulkan::IsSdrVideoGuiCandidateCorrelationCurrent(
   {
     auto& transitionService = GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
-    const auto& coordinator = transitionService.Observer().Coordinator();
+    const auto& coordinator = transitionService.Authority().Coordinator();
     if (coordinator.HasPreparedActivation())
       return reject("HOST: coordinator.HasPreparedActivation()");
     const auto& currentPending = coordinator.GetPending();
@@ -13960,7 +13960,7 @@ void CWinSystemWaylandVulkan::ProgressRuntimeStateBeforeRender() noexcept
     {
       auto& service = GetVideoOutputTransitionService();
       std::scoped_lock lock(service.Mutex());
-      stallPending = service.Observer().Coordinator().GetPending();
+      stallPending = service.Authority().Coordinator().GetPending();
     }
     const auto now = std::chrono::steady_clock::now();
     if (!stallPending)
@@ -14090,7 +14090,7 @@ CWinSystemWaylandVulkan::RequalifyPqVideoPreparationForDrawableSuccessor(
       supersededPreparing.identity.output == active.identity.output &&
       supersededPreparing.identity.formatAlpha == active.identity.formatAlpha;
   if (!policySnapshots.HasValidGenerations() || !policySnapshots.hasOutputEnvironment ||
-      !policySnapshots.display.hdrEnabled || !policySnapshots.display.pqBt2020 ||
+      !policySnapshots.display.hdrOutputRouteEnabled || !policySnapshots.display.pqBt2020 ||
       intent.rendererPolicyGeneration != policySnapshots.renderer.generation ||
       intent.displayPolicyGeneration != policySnapshots.display.generation ||
       intent.settingsPolicyGeneration != policySnapshots.settings.generation ||
@@ -14430,7 +14430,7 @@ const char* CWinSystemWaylandVulkan::RequalifyPqVideoPreparationForDrawableSucce
   if (!policySnapshots || !policySnapshots->HasValidGenerations() ||
       !policySnapshots->hasOutputEnvironment)
     return "POLICY_SNAPSHOT_INVALID";
-  if (!policySnapshots->display.hdrEnabled || !policySnapshots->display.pqBt2020)
+  if (!policySnapshots->display.hdrOutputRouteEnabled || !policySnapshots->display.pqBt2020)
     return "PQ_DISPLAY_CAPABILITY_NOT_CURRENT";
   if (currentIntent.rendererPolicyGeneration != policySnapshots->renderer.generation ||
       currentIntent.displayPolicyGeneration != policySnapshots->display.generation ||
@@ -14994,7 +14994,7 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement(bool steadyStateO
     const auto snapshots = GetVideoColorPolicyAuthority().GetPublished();
     if (!snapshots || !snapshots->HasValidGenerations() ||
         snapshots->display.generation != publication.displayPolicyGeneration ||
-        !snapshots->display.hdrEnabled || !snapshots->display.pqBt2020 ||
+        !snapshots->display.hdrOutputRouteEnabled || !snapshots->display.pqBt2020 ||
         !snapshots->display.peakLuminanceNits ||
         !snapshots->outputEnvironment.IsValidForDisplay(publication.displayPolicyGeneration) ||
         !snapshots->outputEnvironment.HasAuthoritativeGuiFacts() ||
@@ -15421,7 +15421,7 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
 
   auto& transitionService = GetVideoOutputTransitionService();
   const auto observation = transitionService.AdmitRuntimeOutputCandidate(std::move(command));
-  if (observation.classification == VideoOutputShadowClassification::REJECTED ||
+  if (observation.classification == VideoOutputAuthorityClassification::REJECTED ||
       !observation.correlation)
   {
     KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -15435,7 +15435,7 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
         scope.presentationGeneration.value);
     return;
   }
-  const auto& coordinator = transitionService.Observer().Coordinator();
+  const auto& coordinator = transitionService.Authority().Coordinator();
   const auto& pending = coordinator.GetPending();
   const bool pendingReady = pending && pending->state == PendingOutputState::READY;
   const bool correlationMatches = pendingReady &&
@@ -15476,8 +15476,8 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
       static_cast<int>(observation.classification), scope.request.generation,
       observation.correlation->coordinatorLifetimeIdentity.value,
       observation.correlation->transitionGeneration,
-      static_cast<int>(transitionService.Observer().Coordinator().GetPending()
-                           ? transitionService.Observer().Coordinator().GetPending()->state
+      static_cast<int>(transitionService.Authority().Coordinator().GetPending()
+                           ? transitionService.Authority().Coordinator().GetPending()->state
                            : PendingOutputState::ACTIVATION_FAILED_PRESERVED),
       presentation.active ? presentation.active->generation.value : 0,
       presentation.preparing->generation.value);
@@ -15748,7 +15748,7 @@ void CWinSystemWaylandVulkan::ConsumeVideoOutputPreparationRequest(bool steadySt
     auto& transitionService = GetVideoOutputTransitionService();
     {
       std::lock_guard lock(transitionService.Mutex());
-      const auto& coordinator = transitionService.Observer().Coordinator();
+      const auto& coordinator = transitionService.Authority().Coordinator();
       const auto& pending = coordinator.GetPending();
       if (pending)
       {
@@ -17307,7 +17307,7 @@ bool CWinSystemWaylandVulkan::PrepareWindowSystemDestruction()
   // callback. Keep the exact output owner handshake explicit when no ColorManager was installed
   // (for example, a partially initialized window system) so an active coordinator record cannot
   // be skipped during final runtime teardown.
-  if (GetVideoOutputTransitionService().Observer().Coordinator().GetActive() &&
+  if (GetVideoOutputTransitionService().Authority().Coordinator().GetActive() &&
       !RetireGuiCompositeResourcesForWindowDestruction())
     return false;
 
@@ -17356,7 +17356,7 @@ bool CWinSystemWaylandVulkan::RetireGuiCompositeResourcesForWindowDestruction()
   // the exact PTA-current runtime's coordinator record now; the existing per-kind completion
   // checks still control when surface, metadata and output resources become terminal.
   auto& transitions = GetVideoOutputTransitionService();
-  if (transitions.Observer().Coordinator().GetActive())
+  if (transitions.Authority().Coordinator().GetActive())
   {
     const auto presentation = GetPresentationTargetAuthority().Snapshot();
     const auto& physicalTarget = presentation.active ? presentation.active
@@ -17757,7 +17757,7 @@ bool CWinSystemWaylandVulkan::CanPrepareSuccessorWhileActive(
   {
     const auto& transitionService = GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
-    const auto& coordinator = transitionService.Observer().Coordinator();
+    const auto& coordinator = transitionService.Authority().Coordinator();
     coordinatorPending = coordinator.GetPending();
     if (coordinatorPending)
       coordinatorPendingCorrelation =
@@ -18947,7 +18947,7 @@ void CWinSystemWaylandVulkan::RetireRevokedCandidateFrames(
 bool CWinSystemWaylandVulkan::CancelUnsubmittedPqVideoGuiGeometryCandidate(
     VulkanRuntimeBundle& runtime,
     const VulkanVideoOutputActivationAuthority& authority,
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+    const KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
 {
   const bool pq = authority.intent.desiredEncoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
                   authority.intent.desiredMode == KODI::VIDEO::VideoOutputMode::HDR_PQ;
@@ -19274,7 +19274,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivation(
     VulkanRuntimeBundle& candidate,
     VulkanRuntimeBundle* predecessor,
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
-    KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+    KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
 {
   // Diagnostic only: m_lastOutputActivationDiagnostic was recorded but never emitted, so a FAILED
   // preparation was indistinguishable in the log. Behaviour is unchanged.
@@ -19311,7 +19311,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     VulkanRuntimeBundle& candidate,
     VulkanRuntimeBundle* predecessor,
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
-    KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+    KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
 {
   using namespace KODI::VIDEO;
   reservation = {};
@@ -19363,8 +19363,8 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
   // this candidate output contract; a later first-present permit independently selects its exact
   // frame/output. PRESENTED must not discover a newer collector candidate or mutable publication.
   const auto candidatePolicy = candidate.OutputPolicy();
-  const auto& observer = GetVideoOutputTransitionService().Observer();
-  const auto& pending = observer.Coordinator().GetPending();
+  const auto& authority = GetVideoOutputTransitionService().Authority();
+  const auto& pending = authority.Coordinator().GetPending();
   if (candidatePolicy && pending &&
       pending->contracts.participants == OutputParticipantComposition::VIDEO_GUI)
   {
@@ -19385,11 +19385,11 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
                                     scope->desiredOutputState.mode,
                                     scope->gamescopeWsiHdr10.has_value())
                               : std::nullopt;
-    const auto& command = observer.CurrentCommand();
+    const auto& command = authority.CurrentCommand();
     const auto candidateEnvironment = candidate.OutputEnvironment();
     const auto* videoGraph = candidate.VideoGraph();
     const auto presentationCorrelation =
-        pending ? observer.Coordinator().Correlate(pending->transitionGeneration) : std::nullopt;
+        pending ? authority.Coordinator().Correlate(pending->transitionGeneration) : std::nullopt;
     const char* candidateFailure = nullptr;
     if (!scope || !frameAuthorization || !command || !command->candidatePreparationScope ||
         !command->preparation || !candidateEnvironment || !videoGraph || !presentationCorrelation)
@@ -19866,7 +19866,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     }
   }
 
-  KODI::VIDEO::OutputActivationReservationPreparationDiagnostics reservationDiagnostics;
+  KODI::VIDEO::OutputActivationTransactionPreparationDiagnostics reservationDiagnostics;
   m_lastOutputActivationDiagnostic.stage =
       OutputActivationDiagnosticStage::COORDINATOR_PREPARE_ACTIVATION;
   m_lastOutputActivationDiagnostic.candidateSurfaceTokenGeneration =
@@ -19921,15 +19921,15 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
   m_lastOutputActivationDiagnostic.coordinatorPhysicalActivationPlanGeneration =
       reservationDiagnostics.coordinatorPhysicalActivationPlanGeneration;
   if (reservationDiagnostics.stage ==
-      OutputActivationReservationPreparationStage::OWNER_BINDING_PROMOTION)
+      OutputActivationTransactionPreparationStage::OWNER_BINDING_PROMOTION)
     m_lastOutputActivationDiagnostic.stage =
         OutputActivationDiagnosticStage::OWNER_BINDING_PROMOTION;
   else if (reservationDiagnostics.stage ==
-           OutputActivationReservationPreparationStage::COORDINATOR_PREPARATION)
+           OutputActivationTransactionPreparationStage::COORDINATOR_PREPARATION)
     m_lastOutputActivationDiagnostic.stage =
         OutputActivationDiagnosticStage::COORDINATOR_PREPARE_ACTIVATION;
   else if (reservationDiagnostics.stage ==
-           OutputActivationReservationPreparationStage::MAILBOX_CORRELATION)
+           OutputActivationTransactionPreparationStage::MAILBOX_CORRELATION)
     m_lastOutputActivationDiagnostic.stage = OutputActivationDiagnosticStage::DEFERRAL;
   if (status == OutputOwnerBindingStatus::BOUND)
   {
@@ -20021,11 +20021,11 @@ bool CWinSystemWaylandVulkan::IsSealedCandidateVideoOutputOvertaken(
       candidate.OutputTransitionProvenance() != correlation)
     return false;
 
-  const auto& authority = GetVideoOutputPreparationAuthority();
-  const auto scope = authority.CandidateScope();
-  const auto sealed = authority.PreparedCandidateFrameAuthorization();
-  const auto& observer = GetVideoOutputTransitionService().Observer();
-  const auto& pending = observer.Coordinator().GetPending();
+  const auto& preparationAuthority = GetVideoOutputPreparationAuthority();
+  const auto scope = preparationAuthority.CandidateScope();
+  const auto sealed = preparationAuthority.PreparedCandidateFrameAuthorization();
+  const auto& outputAuthority = GetVideoOutputTransitionService().Authority();
+  const auto& pending = outputAuthority.Coordinator().GetPending();
   const auto* graph = candidate.VideoGraph();
   const auto policy = candidate.OutputPolicy();
   const auto environment = candidate.OutputEnvironment();
@@ -20040,8 +20040,8 @@ bool CWinSystemWaylandVulkan::IsSealedCandidateVideoOutputOvertaken(
                                                                policy->generation} ||
       scope->outputEnvironment != environment->Identity() ||
       scope->executionContextGeneration != graph->ExecutionContext().contextGeneration ||
-      observer.Coordinator().Correlate(pending->transitionGeneration) != correlation ||
-      authority.CandidateCorrelation(*scope) != correlation ||
+      outputAuthority.Coordinator().Correlate(pending->transitionGeneration) != correlation ||
+      preparationAuthority.CandidateCorrelation(*scope) != correlation ||
       !HasSameCandidateOutputEnvironment(sealed->candidateScope, *scope))
     return false;
 
@@ -20111,25 +20111,26 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
   // A coordinator physical plan only proves that the requested transition can replace the
   // predecessor. It does NOT prove that the candidate's VIDEO_GUI S/I/T/G output witness
   // is complete. In particular, a new decoded picture can advance CandidateScope while
-  // RenderManager/VideoOutputShadow still publish the preceding picture's exact target.
+  // RenderManager/VideoOutputAuthority still publish the preceding picture's exact target.
   // Quiescing the predecessor during that interval leaves no active execution route if
   // PrepareOutputActivation subsequently discovers missing candidate preparation facts.
   // Recheck the SAME facts required at activation, without inventing or retargeting T.
-  const auto& observer = GetVideoOutputTransitionService().Observer();
-  const auto& preflightPending = observer.Coordinator().GetPending();
+  const auto& outputAuthority = GetVideoOutputTransitionService().Authority();
+  const auto& preflightPending = outputAuthority.Coordinator().GetPending();
   if (preflightPending && preflightPending->contracts.participants == OutputParticipantComposition::VIDEO_GUI)
   {
-    const auto& authority = GetVideoOutputPreparationAuthority();
-    const auto scope = authority.CandidateScope();
+    const auto& preparationAuthority = GetVideoOutputPreparationAuthority();
+    const auto scope = preparationAuthority.CandidateScope();
     const bool outputAlreadySealed = preparation.videoOutputPreparation.has_value();
     const auto frame = outputAlreadySealed
                            ? preparation.videoOutputPreparation->frameAuthorization
-                           : authority.PreparedCandidateFrameAuthorization();
-    const auto& command = observer.CurrentCommand();
+                           : preparationAuthority.PreparedCandidateFrameAuthorization();
+    const auto& command = outputAuthority.CurrentCommand();
     const auto policy = candidate.OutputPolicy();
     const auto environment = candidate.OutputEnvironment();
     const auto* videoGraph = candidate.VideoGraph();
-    const auto exactCorrelation = observer.Coordinator().Correlate(preflightPending->transitionGeneration);
+    const auto exactCorrelation =
+        outputAuthority.Coordinator().Correlate(preflightPending->transitionGeneration);
     const bool factsPresent = scope && frame && frame->IsValid() && command &&
                               command->candidatePreparationScope && command->preparation &&
                               policy && environment && videoGraph && exactCorrelation;
@@ -20253,7 +20254,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
                                                                policy->generation} &&
         scope->outputEnvironment == environment->Identity() &&
         scope->executionContextGeneration == videoGraph->ExecutionContext().contextGeneration &&
-        authority.CandidateCorrelation(*scope) == *correlation;
+        preparationAuthority.CandidateCorrelation(*scope) == *correlation;
     if (!exactWitness)
     {
       // This is ordinary in-flight producer/owner progress, not a terminal activation error.
@@ -20261,7 +20262,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
       static std::string lastWaitingWitness;
       const std::string key = std::to_string(candidate.OwnerInstanceIdentity().value) + ":" +
                               std::to_string(candidate.Generation()) + ":" +
-                              std::to_string(authority.QualificationGeneration()) + ":" +
+                              std::to_string(preparationAuthority.QualificationGeneration()) + ":" +
                               std::to_string(scope ? scope->sourceIdentity.sequence : 0) + ":" +
                               std::to_string(frame ? frame->frameIdentity.sequence : 0) + ":" +
                               std::to_string(factsPresent) + ":" +
@@ -20294,7 +20295,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
             outputSource ? outputSource->sequence : 0,
             outputSource ? outputSource->timelineGeneration : 0, sealedTupleValid, outputComplete,
             outputIdentityExact, descriptionExact, static_cast<int>(preflightPending->state),
-            authority.QualificationGeneration(),
+            preparationAuthority.QualificationGeneration(),
             command ? command->authorization.identity.sequence : 0,
             command && command->candidatePreparationScope == scope,
             frame && HasSameVideoPictureIdentity(preflightPending->authorization.identity,
@@ -20307,7 +20308,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
 
   if (preparation.physicalActivationPlan.IsValid())
   {
-    const auto& planCoordinator = GetVideoOutputTransitionService().Observer().Coordinator();
+    const auto& planCoordinator = GetVideoOutputTransitionService().Authority().Coordinator();
     const bool planCurrent =
         planCoordinator.IsPhysicalActivationPlanCurrent(preparation.physicalActivationPlan);
     if (!planCurrent)
@@ -20361,7 +20362,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
   preparation.physicalPlanPreflightResult = static_cast<int>(result.code);
   preparation.physicalPlanPreflightRejection =
       static_cast<int>(result.physicalActivationPlanRejection);
-  const auto& coordinator = GetVideoOutputTransitionService().Observer().Coordinator();
+  const auto& coordinator = GetVideoOutputTransitionService().Authority().Coordinator();
   const auto& pending = coordinator.GetPending();
   const auto pendingCorrelation =
       pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
@@ -20440,13 +20441,13 @@ CWinSystemWaylandVulkan::OutputActivationProgressState() const noexcept
   const auto candidateQualification = prepAuthority.QualificationGeneration();
   const auto& transitionService = GetVideoOutputTransitionService();
   std::scoped_lock serviceLock(transitionService.Mutex());
-  const auto& coordinator = transitionService.Observer().Coordinator();
+  const auto& coordinator = transitionService.Authority().Coordinator();
   const auto generation = coordinator.GenerationState();
   const auto active = coordinator.GetActive();
   const auto pending = coordinator.GetPending();
   const auto presentation = GetPresentationTargetAuthority().Snapshot();
   const auto activationDeferral = transitionService.Mailbox().ActivationDeferral();
-  const auto& command = transitionService.Observer().CurrentCommand();
+  const auto& command = transitionService.Authority().CurrentCommand();
   const auto* candidate = m_runtimeController ? m_runtimeController->StagedExecutionRuntime()
                                                : nullptr;
   const auto* sdr = candidate ? candidate->CompletedVideoSdrOutputForPresentation() : nullptr;
@@ -20469,7 +20470,7 @@ CWinSystemWaylandVulkan::OutputActivationProgressState() const noexcept
           active ? active->ownerIdentity.value : 0,
           pending ? pending->transitionGeneration : 0,
           pending ? static_cast<uint64_t>(pending->state) + 1 : 0,
-          transitionService.Observer().OwnerBindingRevision(),
+          transitionService.Authority().OwnerBindingRevision(),
           presentation.active ? presentation.active->generation.value : 0,
           presentation.preparing ? presentation.preparing->generation.value : 0,
           activationDeferral ? activationDeferral->coordinatorLifetimeIdentity.value : 0,
@@ -20509,12 +20510,12 @@ bool CWinSystemWaylandVulkan::HasPendingOutputTransition() const noexcept
 {
   const auto& transitionService = GetVideoOutputTransitionService();
   std::scoped_lock serviceLock(transitionService.Mutex());
-  const auto& coordinator = transitionService.Observer().Coordinator();
+  const auto& coordinator = transitionService.Authority().Coordinator();
   return coordinator.GetPending().has_value() || coordinator.HasPreparedActivation();
 }
 
 KODI::VIDEO::OutputActivationCommitGateResult CWinSystemWaylandVulkan::CommitOutputActivation(
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    const KODI::VIDEO::OutputActivationTransaction& reservation,
     KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
     void* commitContext) noexcept
 {
@@ -20525,7 +20526,7 @@ KODI::VIDEO::OutputActivationCommitGateResult CWinSystemWaylandVulkan::CommitOut
 }
 
 KODI::VIDEO::OutputActivationCommitGateResult CWinSystemWaylandVulkan::PublishOutputExecution(
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    const KODI::VIDEO::OutputActivationTransaction& reservation,
     KODI::VIDEO::OutputActivationCommitFunction publishExecution,
     void* publishContext) noexcept
 {
@@ -20541,8 +20542,8 @@ bool CWinSystemWaylandVulkan::IsPresentationActivationCurrent(
   return GetPresentationTargetAuthority().IsActivationTicketCurrent(ticket);
 }
 
-bool CWinSystemWaylandVulkan::IsOutputActivationReservationCurrent(
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) const noexcept
+bool CWinSystemWaylandVulkan::IsOutputActivationTransactionCurrent(
+    const KODI::VIDEO::OutputActivationTransaction& reservation) const noexcept
 {
   return GetVideoOutputTransitionService().IsOutputActivationCurrent(reservation);
 }
@@ -20550,7 +20551,7 @@ bool CWinSystemWaylandVulkan::IsOutputActivationReservationCurrent(
 void CWinSystemWaylandVulkan::OutputExecutionPublished(
     VulkanRuntimeBundle* predecessor,
     VulkanRuntimeBundle& candidate,
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    const KODI::VIDEO::OutputActivationTransaction& reservation,
     const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
     const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope) noexcept
 {
@@ -20690,7 +20691,7 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
 bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
     VulkanRuntimeBundle& candidate,
     VulkanRuntimeBundle* predecessor,
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    const KODI::VIDEO::OutputActivationTransaction& reservation,
     const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
     const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope,
     const std::optional<VulkanVideoOutputActivationAuthority>& videoOutputActivationAuthority)
@@ -20913,9 +20914,9 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
 
   // Resolve the exact pending command through the sealed reservation correlation. No latest
   // request, current target, or execution-runtime fallback participates in promotion.
-  const auto& observer = GetVideoOutputTransitionService().Observer();
-  const auto& pending = observer.Coordinator().GetPending();
-  const auto& command = observer.CurrentCommand();
+  const auto& authority = GetVideoOutputTransitionService().Authority();
+  const auto& pending = authority.Coordinator().GetPending();
+  const auto& command = authority.CurrentCommand();
   if (!pending || pending->transitionGeneration != reservation.correlation.transitionGeneration ||
       !command)
     return reject("COORDINATOR_PENDING_COMMAND_MISMATCH");
@@ -21218,7 +21219,7 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
   }
 
   const auto promotedTargets = GetPresentationTargetAuthority().Snapshot();
-  const auto& promotedCoordinator = GetVideoOutputTransitionService().Observer().Coordinator();
+  const auto& promotedCoordinator = GetVideoOutputTransitionService().Authority().Coordinator();
   const bool committedStateValid =
       promotedTargets.active && promotedTargets.active->generation ==
                                     targetGeneration &&
@@ -21696,7 +21697,7 @@ bool CWinSystemWaylandVulkan::CommitPresentedInitialOutputActivation(
 KODI::VIDEO::OutputActivationCommitGateResult
 CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
     VulkanRuntimeBundle& candidate,
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    const KODI::VIDEO::OutputActivationTransaction& reservation,
     const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
     const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope) noexcept
 {
@@ -21829,12 +21830,12 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
 
 void CWinSystemWaylandVulkan::CancelOutputActivationTransaction(
     const VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+    const KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
 {
   if (!preparation.IsValid() || !CheckRuntimeOwnerThread())
     return;
   auto& transitionService = GetVideoOutputTransitionService();
-  transitionService.CancelOutputActivationReservation(preparation.correlation, reservation);
+  transitionService.CancelOutputActivationTransaction(preparation.correlation, reservation);
   if (preparation.destructiveAttemptBegun && preparation.activationAttemptGeneration &&
       !preparation.previousSurfaceDestroyed &&
       !preparation.previousSurfaceDestructionPerformed &&
@@ -21868,7 +21869,7 @@ void CWinSystemWaylandVulkan::FinishOutputActivationCancellation(
 void CWinSystemWaylandVulkan::OutputActivationCommitted(
     VulkanRuntimeBundle* predecessor,
     VulkanRuntimeBundle& candidate,
-    const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+    const KODI::VIDEO::OutputActivationTransaction& reservation,
     const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket) noexcept
 {
   const bool ownerThread = CheckRuntimeOwnerThread();
@@ -22420,7 +22421,7 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
     const auto complete = [&](const KODI::VIDEO::OutputOwnerResourceBinding& binding)
     {
       const auto& retiring =
-          GetVideoOutputTransitionService().Observer().Coordinator().GetRetiring();
+          GetVideoOutputTransitionService().Authority().Coordinator().GetRetiring();
       const bool coordinatorOwnsCurrentOwner =
           binding.currentOwner.IsValid() &&
           std::any_of(retiring.begin(), retiring.end(), [&binding](const auto& record)
@@ -23887,7 +23888,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     contracts.gui = {activeGuiEncoding,
                      guiSnapshot.facts.sdrReferenceWhiteNits, *guiSnapshot.facts.range};
     const auto& activeCoordinator =
-        GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+        GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
     const auto exactPhysicalTarget = PresentationTargetUseCorrelation{
         presentation.active->generation, presentation.active->identity};
     const bool exactActiveVideoGuiCoordinator =
@@ -24085,7 +24086,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
                         adopted.code == OutputCoordinatorResultCode::ADOPTED_GUI_SDR_REPLACEMENT;
     if (baselineAvailable)
     {
-      const auto& active = GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+      const auto& active = GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
       CLog::Log(
           LOGDEBUG,
           "OUTPUT-COORDINATOR-MUTATION operation=adopt-baseline activeOwner=0->{} "
@@ -24093,7 +24094,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
           "coordinatorPending={}",
           active ? active->ownerIdentity.value : 0, presentation.active->generation.value,
           baselineRuntime->OwnerInstanceIdentity().value, baselineRuntime->Generation(),
-          GetVideoOutputTransitionService().Observer().Coordinator().GetPending().has_value());
+          GetVideoOutputTransitionService().Authority().Coordinator().GetPending().has_value());
     }
     else
     {
@@ -24185,7 +24186,7 @@ bool CWinSystemWaylandVulkan::Activate(VulkanRuntimeBundle& runtime) noexcept
           (static_cast<uint64_t>(query.capabilities.SupportsHDR10()) << 8) |
           (static_cast<uint64_t>(query.capabilities.SupportsHLG()) << 9) |
           (static_cast<uint64_t>(policySnapshotMatchesRuntime &&
-                                 publishedPolicy->display.hdrEnabled)
+                                 publishedPolicy->display.hdrOutputRouteEnabled)
            << 10) |
           (static_cast<uint64_t>(policySnapshotMatchesRuntime) << 11) |
           (static_cast<uint64_t>(policySnapshotMatchesRuntime
@@ -24645,7 +24646,7 @@ void CWinSystemWaylandVulkan::DetachVideoRenderManager(CRenderManager& renderMan
 
   // RenderManager's shutdown invalidation has already revoked the old logical output
   // transaction, but PTA can still name the exact physically ACTIVE predecessor. Preserve that
-  // tuple in its shadow observer before the canonical idle-SDR command is drained. This is only
+  // tuple in its output authority before the canonical idle-SDR command is drained. This is only
   // a requalification seed: the exact target/surface generations are rechecked by RenderManager
   // and it grants no presentation authority by itself.
   const auto physical = GetPresentationTargetAuthority().Snapshot();
@@ -25128,8 +25129,8 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
       if (armRequested)
       {
         // The SDR_DIRECT candidate graph's GUI owner is reported by RenderManager while it
-        // drains the exact candidate command (DrainOutputShadowMailbox). At this callback the
-        // shadow's current command is not yet that candidate command, so validating a direct GUI
+        // drains the exact candidate command (DrainOutputAuthorizationMailbox). At this callback the
+        // authority's current command is not yet that candidate command, so validating a direct GUI
         // owner here is refused and would block arming. Register runtime output owners only.
         const std::optional<KODI::VIDEO::GuiCompositeResourceIdentity> directGuiOwner;
         // A prepared video candidate's adapter command can open the exact coordinator
@@ -25171,7 +25172,7 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
         // recipe value; a second SetRecipe here would invalidate that exact binding.
         m_runtimeRecipe.outputTransitionCorrelation = correlation;
         m_runtimeRecipeUpdatePending = false;
-        // Wake the application owner only after this callback/output-shadow transaction has
+        // Wake the application owner only after this callback/output-authority transaction has
         // returned to the outer loop. The notification is a request to revalidate and progress
         // the exact candidate; it grants neither a frame callback nor presentation authority.
         m_pendingArmedCandidateOwnerWake =
@@ -25212,9 +25213,9 @@ void CWinSystemWaylandVulkan::OnVideoOutputTransitionRequested(
         return;
       }
 
-      const auto& pendingOutput = GetVideoOutputTransitionService().Observer().Coordinator().GetPending();
+      const auto& pendingOutput = GetVideoOutputTransitionService().Authority().Coordinator().GetPending();
       const auto pendingCorrelation =
-          pendingOutput ? GetVideoOutputTransitionService().Observer().Coordinator().Correlate(
+          pendingOutput ? GetVideoOutputTransitionService().Authority().Coordinator().Correlate(
                               pendingOutput->transitionGeneration)
                         : std::nullopt;
       const auto& runtimeOutputRequirement =

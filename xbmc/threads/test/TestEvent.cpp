@@ -3211,7 +3211,7 @@ TEST(TestApplicationWakeSignal, PqSelectionQueueTailRequiresExactRequalifiedDead
   blocked.compatibilityWork = OwnerCompatibilityWork::RUNTIME_LIFECYCLE;
   EXPECT_FALSE(CanShareOwnerPqSelectionQueueTail(exact, exact, blocked, due, now));
   for (const auto reason : {Reason::VIDEO_ADMISSION, Reason::GPU_COMPLETION,
-                            Reason::OUTPUT_SHADOW_MAILBOX, Reason::RENDER_MANAGER_RETIREMENT,
+                            Reason::OUTPUT_AUTHORITY_MAILBOX, Reason::RENDER_MANAGER_RETIREMENT,
                             Reason::PRESENTATION_FEEDBACK, Reason::APP_INPUT,
                             Reason::OUTPUT_ENVIRONMENT})
   {

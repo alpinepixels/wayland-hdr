@@ -4,7 +4,7 @@
  */
 
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "windowing/WinSystem.h"
 
@@ -1205,7 +1205,7 @@ TEST(TestVideoOutputPreparationCollector,
   ASSERT_EQ(mailbox.Publish(command), CurrentOutputMailboxResult::PUBLISHED);
   const auto event = mailbox.Take();
   ASSERT_TRUE(event);
-  VideoOutputShadowObserver observer;
+  VideoOutputAuthority observer;
   const auto observation = observer.Observe(*event, mailbox.QualificationGeneration());
   ASSERT_TRUE(observation.correlation);
   ASSERT_TRUE(observation.coordinatorRequest);

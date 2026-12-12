@@ -38,7 +38,7 @@ DisplayColorCapabilities HdrDisplay()
   DisplayColorCapabilities display;
   display.generation = 12;
   display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  display.hdrEnabled = true;
+  display.hdrOutputRouteEnabled = true;
   display.pqBt2020 = true;
   display.peakLuminanceNits = 1000.0F;
   display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
@@ -115,7 +115,7 @@ TEST(TestVideoColorPolicy, ProspectiveNativePqDoesNotGrantPresentationAuthority)
               Requirement::UNDETERMINED);
     const auto actual = ResolveVideoColorPolicy(input, Renderer(), SdrDisplay(), Settings());
     EXPECT_NE(actual.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
-    EXPECT_FALSE(actual.displayHdrEnabled);
+    EXPECT_FALSE(actual.hdrOutputRouteEnabled);
   }
   const auto source = Source(VideoSourceClassification::HDR10);
   auto display = HdrDisplay();
@@ -210,7 +210,7 @@ TEST(TestVideoColorPolicy, NotQueriedDisplayCapabilityAuthorityFailsClosedExplic
 {
   auto unknown = HdrDisplay();
   unknown.capabilityQueryStatus = DisplayCapabilityQueryStatus::NOT_QUERIED;
-  unknown.hdrEnabled = false;
+  unknown.hdrOutputRouteEnabled = false;
   unknown.pqBt2020 = false;
   unknown.peakLuminanceNits.reset();
   unknown.luminanceSource = HdrOutputLuminanceSource::NONE;
@@ -705,8 +705,8 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   EXPECT_EQ(result.processing.path, ProcessingPath::DIRECT);
   EXPECT_EQ(result.processing.colorMap.mode, VideoColorMapMode::LIBPLACEBO_DEFAULTS);
   EXPECT_EQ(result.hdrOutputPreference, HdrOutputPreference::AUTO);
-  EXPECT_TRUE(result.displayHdrEnabled);
-  EXPECT_FALSE(result.sdrOutputRequested);
+  EXPECT_TRUE(result.hdrOutputRouteEnabled);
+  EXPECT_FALSE(result.sdrOutputRouteRequired);
   EXPECT_EQ(result.toneMapPreference, VideoToneMapMethod::REINHARD);
   EXPECT_TRUE(result.canToneMapEvaluated);
   EXPECT_TRUE(result.canToneMap);
@@ -723,8 +723,8 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   EXPECT_DOUBLE_EQ(result.processing.colorMap.toneMapParameter, 1.0);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
   EXPECT_EQ(result.hdrOutputPreference, HdrOutputPreference::FORCE_SDR);
-  EXPECT_TRUE(result.displayHdrEnabled);
-  EXPECT_TRUE(result.sdrOutputRequested);
+  EXPECT_TRUE(result.hdrOutputRouteEnabled);
+  EXPECT_TRUE(result.sdrOutputRouteRequired);
   EXPECT_EQ(result.toneMapPreference, VideoToneMapMethod::HABLE);
   EXPECT_TRUE(result.canToneMapEvaluated);
   EXPECT_TRUE(result.canToneMap);
@@ -737,8 +737,8 @@ TEST(TestVideoColorPolicy, Hdr10DirectToneMappedAndUnsupportedPathsAreDistinct)
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
   EXPECT_EQ(result.hdrOutputPreference, HdrOutputPreference::AUTO);
-  EXPECT_FALSE(result.displayHdrEnabled);
-  EXPECT_TRUE(result.sdrOutputRequested);
+  EXPECT_FALSE(result.hdrOutputRouteEnabled);
+  EXPECT_TRUE(result.sdrOutputRouteRequired);
   EXPECT_TRUE(result.canToneMapEvaluated);
   EXPECT_TRUE(result.canToneMap);
 
@@ -753,7 +753,7 @@ TEST(TestVideoColorPolicy, CompositorWitnessedSdrPrefersKodiToneMappingAndFallsB
 {
   // A compositor-managed output: PQ surfaces are accepted, but the output itself is SDR.
   auto display = HdrDisplay();
-  display.outputWitnessedSdr = true;
+  display.compositorOutputHdrState = false;
   display.luminanceSource = HdrOutputLuminanceSource::PLATFORM_FALLBACK;
 
   // Kodi's own HDR-to-SDR route wins whenever it is admitted.
@@ -762,7 +762,7 @@ TEST(TestVideoColorPolicy, CompositorWitnessedSdrPrefersKodiToneMappingAndFallsB
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::HDR_TO_SDR);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::SDR_BT709);
   EXPECT_EQ(result.reason, PolicyReason::NONE);
-  EXPECT_TRUE(result.sdrOutputRequested);
+  EXPECT_TRUE(result.sdrOutputRouteRequired);
   EXPECT_TRUE(result.canToneMap);
 
   // Tone mapping Off: the compositor maps PQ itself instead of playback being refused.
@@ -775,8 +775,8 @@ TEST(TestVideoColorPolicy, CompositorWitnessedSdrPrefersKodiToneMappingAndFallsB
   EXPECT_EQ(result.processing.toneMap, ToneMapMode::NONE);
   EXPECT_EQ(result.reason, PolicyReason::COMPOSITOR_TONE_MAPPING);
   // Still reported as an SDR output, so the tone mapping control stays offered.
-  EXPECT_TRUE(result.sdrOutputRequested);
-  EXPECT_TRUE(result.displayHdrEnabled);
+  EXPECT_TRUE(result.sdrOutputRouteRequired);
+  EXPECT_TRUE(result.hdrOutputRouteEnabled);
   EXPECT_FALSE(result.canToneMap);
 
   // FORCE_SDR asks for Kodi's SDR output; it never becomes a compositor PQ hand-off.
@@ -790,7 +790,32 @@ TEST(TestVideoColorPolicy, CompositorWitnessedSdrPrefersKodiToneMappingAndFallsB
   result = Resolve(Source(VideoSourceClassification::HDR10), Renderer(), HdrDisplay(), off);
   EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
   EXPECT_EQ(result.reason, PolicyReason::NONE);
-  EXPECT_FALSE(result.sdrOutputRequested);
+  EXPECT_FALSE(result.sdrOutputRouteRequired);
+}
+
+TEST(TestVideoColorPolicy, CompositorHdrWitnessIsDistinctFromUnknownAndSdr)
+{
+  const auto source = Source(VideoSourceClassification::HDR10);
+  const auto renderer = Renderer();
+  const auto settings = Settings();
+
+  auto unknown = HdrDisplay();
+  auto witnessedHdr = HdrDisplay();
+  witnessedHdr.compositorOutputHdrState = true;
+  auto witnessedSdr = HdrDisplay();
+  witnessedSdr.compositorOutputHdrState = false;
+
+  const auto unknownPolicy = ResolveVideoColorPolicy({source}, renderer, unknown, settings);
+  const auto witnessedHdrPolicy =
+      ResolveVideoColorPolicy({source}, renderer, witnessedHdr, settings);
+  const auto witnessedSdrPolicy =
+      ResolveVideoColorPolicy({source}, renderer, witnessedSdr, settings);
+  EXPECT_FALSE(unknownPolicy.sdrOutputRouteRequired);
+  EXPECT_FALSE(witnessedHdrPolicy.sdrOutputRouteRequired);
+  EXPECT_TRUE(witnessedSdrPolicy.sdrOutputRouteRequired);
+  EXPECT_EQ(unknownPolicy.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(witnessedHdrPolicy.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(witnessedSdrPolicy.desiredOutput.encoding, OutputEncoding::SDR_BT709);
 }
 
 TEST(TestVideoColorPolicy, UnsupportedToneMapSelectionsFailClosedWithSpecificReason)

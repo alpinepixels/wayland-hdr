@@ -1468,7 +1468,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   VideoColorPolicySnapshots snapshots;
   snapshots.hasOutputEnvironment = true;
   snapshots.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  snapshots.display.hdrEnabled = true;
+  snapshots.display.hdrOutputRouteEnabled = true;
   snapshots.display.pqBt2020 = true;
   snapshots.display.peakLuminanceNits = 1000.0F;
   snapshots.display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
@@ -2415,7 +2415,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   if (initialFpaSupersession == InitialFpaSupersessionCase::DRAWABLE_REFRESH)
   {
     // The direct initial SDR GUI_ONLY route has no output-transition correlation, so production
-    // does not publish a VideoOutputShadow GUI_COMPOSITE binding for D1. Its exact GUI resource is
+    // does not publish a VideoOutputAuthority GUI_COMPOSITE binding for D1. Its exact GUI resource is
     // the completed target identity in D1's runtime-owned GUI pool, selected by the controller's
     // active execution record. Check it after real materialization and before D2 supersession.
     ASSERT_TRUE(activeRuntime->GuiGraph());
@@ -3613,7 +3613,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << "D3 remains the executable GUI runtime while its exact PTA target is active";
     EXPECT_FALSE(activeRuntime->PresentedVideoSourceIdentity())
         << "the D3 GUI_ONLY baseline has no selected video frame to restore or inherit";
-    const auto initialCoordinator = transitionService.Observer().Coordinator().GetActive();
+    const auto initialCoordinator = transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(initialCoordinator);
     ASSERT_TRUE(initialCoordinator->targetUse);
     EXPECT_EQ(initialCoordinator->targetUse->targetIdentity, startupPta.active->identity);
@@ -4319,7 +4319,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         WaylandVulkanOutputRealizationTestAccess::SetFinalShutdownOwnerTaskWaitForTesting(
             system, [] { return VulkanRuntimeShutdownWaitStatus::NO_PENDING_TASKS; });
         const auto coordinatorOwner =
-            system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+            system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
         ASSERT_TRUE(coordinatorOwner);
         const auto d3OutputOwner = coordinatorOwner->ownerIdentity;
         ASSERT_TRUE(system.DestroyRenderSystem())
@@ -4549,7 +4549,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(promoted.active->generation, geometry5->candidateTarget.generation);
       EXPECT_NE(promoted.active->identity, geometry4->candidateTarget.identity);
       EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), runtime5);
-      const auto coordinatorActive = transitionService.Observer().Coordinator().GetActive();
+      const auto coordinatorActive = transitionService.Authority().Coordinator().GetActive();
       ASSERT_TRUE(coordinatorActive);
       EXPECT_EQ(coordinatorActive->targetUse->targetIdentity, promoted.active->identity);
       EXPECT_EQ(coordinatorActive->targetUse->targetGeneration, promoted.active->generation);
@@ -4594,14 +4594,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), runtime4);
     EXPECT_FALSE(runtime4->PresentedVideoSourceIdentity())
         << "physical D4 promotion does not manufacture or copy a video-frame selection";
-    const auto coordinatorActive = transitionService.Observer().Coordinator().GetActive();
+    const auto coordinatorActive = transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(coordinatorActive);
     ASSERT_TRUE(coordinatorActive->targetUse);
     EXPECT_EQ(coordinatorActive->targetUse->targetIdentity, promoted.active->identity);
     EXPECT_EQ(coordinatorActive->targetUse->targetGeneration, promoted.active->generation);
     EXPECT_EQ(coordinatorActive->contracts.outputWidth, 4096U);
     EXPECT_EQ(coordinatorActive->contracts.outputHeight, 2160U);
-    const auto retiring = transitionService.Observer().Coordinator().GetRetiring();
+    const auto retiring = transitionService.Authority().Coordinator().GetRetiring();
     ASSERT_FALSE(retiring.empty());
     ASSERT_TRUE(geometry4->predecessorTarget);
     ASSERT_TRUE(retiring.front().targetUse);
@@ -4672,14 +4672,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_TRUE(afterContinuedPresent.active);
     EXPECT_EQ(afterContinuedPresent.active->identity, geometry4->candidateTarget.identity);
     EXPECT_EQ(afterContinuedPresent.active->generation, geometry4->candidateTarget.generation);
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse,
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->targetUse,
               coordinatorActive->targetUse);
     return;
   }
   if (qualifyRendererReconfigureBaseline)
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
-    const auto beforeCoordinator = transitionService.Observer().Coordinator().GetActive();
+    const auto beforeCoordinator = transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(beforeCoordinator)
         << "exact initial GUI output must register the physically active target as baseline";
     ASSERT_TRUE(beforeCoordinator->targetUse);
@@ -4695,7 +4695,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               OutputParticipantComposition::GUI_ONLY);
     EXPECT_FALSE(beforeCoordinator->contracts.videoRenderTargetRequired);
     const auto baselineBindings =
-        transitionService.Observer().OwnerBindingsFor(beforeCoordinator->ownerIdentity);
+        transitionService.Authority().OwnerBindingsFor(beforeCoordinator->ownerIdentity);
     const auto exactSurfaceBinding = std::find_if(
         baselineBindings.begin(), baselineBindings.end(), [&](const auto& binding)
         {
@@ -4715,7 +4715,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         });
     ASSERT_NE(exactSurfaceBinding, baselineBindings.end());
     ASSERT_NE(exactRuntimeTargetBinding, baselineBindings.end());
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
 
     CDVDClock clock;
     if (qualifyReconfigurePendingVideoRetry)
@@ -4733,7 +4733,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(ptaBeforeReset.active);
       ASSERT_EQ(ptaBeforeReset.active->generation, startupPta.active->generation);
       ASSERT_EQ(ptaBeforeReset.active->identity, startupPta.active->identity);
-      const auto coordinatorBeforeReset = transitionService.Observer().Coordinator().GetActive();
+      const auto coordinatorBeforeReset = transitionService.Authority().Coordinator().GetActive();
       ASSERT_TRUE(coordinatorBeforeReset);
       ASSERT_TRUE(coordinatorBeforeReset->targetUse);
       ASSERT_EQ(coordinatorBeforeReset->targetUse->targetGeneration,
@@ -4741,20 +4741,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_EQ(coordinatorBeforeReset->targetUse->targetIdentity, ptaBeforeReset.active->identity);
 
       renderManager.ResetPresentation();
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
 
       const auto ptaAfterReset = system.GetPresentationTargetAuthority().Snapshot();
       ASSERT_TRUE(ptaAfterReset.active)
           << "render reset must not retire or replace the physically ACTIVE target";
       EXPECT_EQ(ptaAfterReset.active->generation, ptaBeforeReset.active->generation);
       EXPECT_EQ(ptaAfterReset.active->identity, ptaBeforeReset.active->identity);
-      const auto coordinatorAfterReset = transitionService.Observer().Coordinator().GetActive();
+      const auto coordinatorAfterReset = transitionService.Authority().Coordinator().GetActive();
       ASSERT_TRUE(coordinatorAfterReset)
           << "matching PTA ACTIVE evidence permits exact committed-output requalification";
       EXPECT_EQ(coordinatorAfterReset->ownerIdentity, coordinatorBeforeReset->ownerIdentity);
       ASSERT_TRUE(coordinatorAfterReset->targetUse);
       EXPECT_EQ(coordinatorAfterReset->targetUse, coordinatorBeforeReset->targetUse);
-      EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+      EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
       return;
     }
     admissionStateBinding.Bind();
@@ -4832,13 +4832,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ~DetachBeforeRendererDestruction() { guard.Detach(); }
     } detachBeforeRendererDestruction{detachReconfigureVideoGraph};
     ASSERT_TRUE(renderManager.Flush(true, {RenderFlushReason::RECONFIGURE}));
-    CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+    CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
 
     const auto afterPta = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_TRUE(afterPta.active);
     EXPECT_EQ(afterPta.active->generation, startupPta.active->generation);
     EXPECT_EQ(afterPta.active->identity, startupPta.active->identity);
-    const auto afterCoordinator = transitionService.Observer().Coordinator().GetActive();
+    const auto afterCoordinator = transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(afterCoordinator)
         << "renderer reconfiguration must requalify, not discard, the physical GUI baseline";
     EXPECT_EQ(afterCoordinator->ownerIdentity, beforeCoordinator->ownerIdentity);
@@ -4846,16 +4846,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(afterCoordinator->targetUse, beforeCoordinator->targetUse);
     EXPECT_EQ(afterCoordinator->targetUse->targetGeneration, afterPta.active->generation);
     EXPECT_EQ(afterCoordinator->targetUse->targetIdentity, afterPta.active->identity);
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
 
     const auto retainedOwner = afterCoordinator->ownerIdentity;
     ASSERT_TRUE(renderManager.Flush(true, {RenderFlushReason::RECONFIGURE}));
-    CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
-    const auto afterRepeatedReconfigure = transitionService.Observer().Coordinator().GetActive();
+    CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
+    const auto afterRepeatedReconfigure = transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(afterRepeatedReconfigure);
     EXPECT_EQ(afterRepeatedReconfigure->ownerIdentity, retainedOwner);
     EXPECT_EQ(afterRepeatedReconfigure->targetUse, afterCoordinator->targetUse);
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
     const auto repeatedPta = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_TRUE(repeatedPta.active);
     EXPECT_EQ(repeatedPta.active->generation, startupPta.active->generation);
@@ -6399,11 +6399,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   if (observations)
     observations->callbackPacingSectionCompleted = true;
   auto& transitionService = system.GetVideoOutputTransitionService();
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse->targetIdentity,
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->targetUse->targetIdentity,
             startupPta.active->identity);
   const auto startupCoordinatorOwner =
-      transitionService.Observer().Coordinator().GetActive()->ownerIdentity;
+      transitionService.Authority().Coordinator().GetActive()->ownerIdentity;
 
   // Source-scoped video startup and successor preparation: establish the exact request, source,
   // candidate target and policy before the later execution/presentation authority checks.
@@ -7267,10 +7267,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << "the exact pending native-SDR VIDEO_GUI transition must enter the shared activation "
                "path after candidate S/I/T/G preparation";
         ASSERT_TRUE(advancedStage->presentationCorrelation);
-        const auto currentPending = transitionService.Observer().Coordinator().GetPending();
+        const auto currentPending = transitionService.Authority().Coordinator().GetPending();
         ASSERT_TRUE(currentPending);
         EXPECT_EQ(advancedStage->presentationCorrelation,
-                  transitionService.Observer().Coordinator().Correlate(
+                  transitionService.Authority().Coordinator().Correlate(
                       currentPending->transitionGeneration));
       }
       else
@@ -7322,7 +7322,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
                 renderManager);
             RenderFrame(renderManager, false);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             ASSERT_TRUE(system.EndRender());
           }
         }
@@ -7630,8 +7630,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             renderManager.FrameMove();
           }
 
-          // Native FrameMove no longer services the output shadow mailbox.
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          // Native FrameMove no longer services the output authority mailbox.
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
 
           ASSERT_EQ(renderManager.GetVideoPresentationInfo().identity,
                     advancedPicture.identity)
@@ -7691,7 +7691,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           std::optional<CurrentOutputAuthorizationCommand> retainedHandoffCommand;
 
           {
-            // Model only the absent platform transport. The production shadow
+            // Model only the absent platform transport. The production authority
             // observer and preparation authority must establish correlation.
             struct ScopedRetainedSdrHandoff
             {
@@ -7811,7 +7811,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_EQ(state.presents, presentsBeforeReconciliation);
           ASSERT_EQ(work->RealizationGeneration(), 0U);
 
-          const auto& reconciledCommand = transitionService.Observer().CurrentCommand();
+          const auto& reconciledCommand = transitionService.Authority().CurrentCommand();
           ASSERT_TRUE(reconciledCommand);
           ASSERT_EQ(reconciledCommand->authorization.identity, firstTicket.source);
           ASSERT_TRUE(reconciledCommand->candidateFrameAuthorization);
@@ -7850,7 +7850,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               CTestVulkanNativeTransportAccess::
                   PrepareCurrentOutputTargetBeforePresentationAdmission(renderManager);
               RenderFrame(renderManager, false);
-              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             }, {.useProductionBaseRender = true}));
             ownerPermissions += ownerPermissionReady ? 1U : 0U;
             ownerRenders += ownerRenderBegan ? 1U : 0U;
@@ -7965,15 +7965,15 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << "RenderManager's exact candidate T publication must open the correlated SDR "
                "transition; only this owner request arms the candidate";
         ASSERT_TRUE(correlatedStage->presentationCorrelation);
-        const auto correlatedPending = transitionService.Observer().Coordinator().GetPending();
+        const auto correlatedPending = transitionService.Authority().Coordinator().GetPending();
         ASSERT_TRUE(correlatedPending);
         EXPECT_EQ(correlatedStage->presentationCorrelation,
-                  transitionService.Observer().Coordinator().Correlate(
+                  transitionService.Authority().Coordinator().Correlate(
                       correlatedPending->transitionGeneration));
         EXPECT_EQ(correlatedPending->state, PendingOutputState::READY)
             << "the exact SDR candidate must own the runtime-output-target prerequisite before "
                "activation preflight; REQUESTED alone cannot progress to activation";
-        const auto& correlatedCommand = transitionService.Observer().CurrentCommand();
+        const auto& correlatedCommand = transitionService.Authority().CurrentCommand();
         ASSERT_TRUE(correlatedCommand);
         ASSERT_TRUE(correlatedCommand->candidatePreparationScope);
         EXPECT_EQ(correlatedCommand->candidatePreparationScope->runtimeCandidateOwner,
@@ -7991,7 +7991,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(correlatedPending->preparedResources.gui.state,
                   OutputResourceRequirementState::READY)
             << "the candidate's ready SDR_DIRECT graph is its correlated GUI owner";
-        const auto candidateOwnerBindings = transitionService.Observer().OwnerBindingsFor(
+        const auto candidateOwnerBindings = transitionService.Authority().OwnerBindingsFor(
             *correlatedStage->presentationCorrelation);
         const auto runtimeTargetBinding = std::find_if(
             candidateOwnerBindings.begin(), candidateOwnerBindings.end(),
@@ -8047,7 +8047,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
                 renderManager);
             RenderFrame(renderManager, false);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             if (scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
               static_cast<void>(system.EndRender());
             else
@@ -8412,7 +8412,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
                 renderManager);
             RenderFrame(renderManager, false);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             ASSERT_TRUE(system.EndRender());
           }
           CompleteTimeline(state);
@@ -8718,7 +8718,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
             renderManager);
         RenderFrame(renderManager, false);
-        CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+        CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
         ASSERT_TRUE(system.EndRender());
         const auto promotedPta = system.GetPresentationTargetAuthority().Snapshot();
         ASSERT_TRUE(promotedPta.active);
@@ -8737,7 +8737,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             observations->retainedSdrFirstFramePresented = true;
 
           GTEST_LOG_(INFO) << "SDR_RETAINED_FIRST_FRAME_PRESENTED";
-          const auto& adoptedBaseline = transitionService.Observer().Coordinator().GetActive();
+          const auto& adoptedBaseline = transitionService.Authority().Coordinator().GetActive();
           ASSERT_TRUE(adoptedBaseline)
               << "the exact PRESENTED SDR GUI successor must become the active output baseline";
           EXPECT_EQ(adoptedBaseline->contracts.participants,
@@ -9342,7 +9342,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
                   renderManager);
               RenderFrame(renderManager, false);
-              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
               ASSERT_TRUE(system.EndRender());
             }
           }
@@ -9459,7 +9459,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
                   renderManager);
               RenderFrame(renderManager, false);
-              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
               ASSERT_TRUE(system.EndRender());
             }
             CompleteTimeline(state);
@@ -9592,7 +9592,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_EQ(startupRequest.domain, RuntimeOutputDomain::SDR);
       ASSERT_EQ(startupRequest.participants, RuntimeOutputParticipants::GUI_ONLY);
       ASSERT_EQ(ptaAfter.active->identity.output.surfaceEncoding, OutputSurfaceEncoding::SDR);
-      ASSERT_EQ(transitionService.Observer().Coordinator().GetActive()->contracts.participants,
+      ASSERT_EQ(transitionService.Authority().Coordinator().GetActive()->contracts.participants,
                 OutputParticipantComposition::GUI_ONLY);
 
       auto executionAuthority =
@@ -9771,8 +9771,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << WaylandVulkanOutputRealizationTestAccess::RuntimeControllerLastProgressFailureReason(
                  system)
           << " pendingCoordinator="
-          << (transitionService.Observer().Coordinator().GetPending()
-                  ? static_cast<int>(transitionService.Observer().Coordinator().GetPending()->state)
+          << (transitionService.Authority().Coordinator().GetPending()
+                  ? static_cast<int>(transitionService.Authority().Coordinator().GetPending()->state)
                   : -1);
       EXPECT_EQ(hdrCandidateObservation->request, *hdrRequest);
       EXPECT_EQ(hdrCandidateObservation->armState,
@@ -10292,7 +10292,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             targetAfterExplicitPreparation =
                 CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *renderer);
             RenderFrame(renderManager, false);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
           }));
       ASSERT_TRUE(initialCandidateRenderBegan)
           << "the event-driven owner progression must admit one complete begin/render/end "
@@ -10334,7 +10334,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         bool ownerRenderBegan{};
         ASSERT_TRUE(RunOwnerRenderIteration(system, state, ownerRenderBegan, [&] {
           RenderFrame(renderManager, false);
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
         }));
         ASSERT_TRUE(ownerRenderBegan)
             << "candidate preparation needs an actual production render scope; controllerFailure="
@@ -10481,7 +10481,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   .FindExact(nextHdrPicture.identity) != nullptr);
       CTestVulkanNativeTransportAccess::CollectOutputPreparationProducerSnapshotsForCurrentFrame(
           renderManager);
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
       const auto candidateOutputTarget =
           CTestVulkanNativeTransportAccess::ObserveCurrentOutputTarget(renderManager, *renderer);
       const auto* const submittedExactTarget =
@@ -10566,7 +10566,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << "candidate S/I/G plus exact current-frame T must form the complete four-fact tuple";
       EXPECT_TRUE(candidatePreparationTrace.candidatePrepared);
       ASSERT_TRUE(candidatePreparationTrace.candidateCorrelation)
-          << "exact frame T plus candidate S/I/G must reach the ordinary output-shadow/coordinator "
+          << "exact frame T plus candidate S/I/G must reach the ordinary output-authority/coordinator "
              "correlation path; components="
           << static_cast<int>(candidatePreparationTrace.candidateComponents)
           << " prepared=" << candidatePreparationTrace.candidatePrepared
@@ -10574,10 +10574,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       const auto exactCandidateCorrelation =
           system.GetVideoOutputPreparationAuthority().CandidateCorrelation(*scopeAfterRender);
       ASSERT_TRUE(exactCandidateCorrelation);
-      const auto correlatedPending = transitionService.Observer().Coordinator().GetPending();
+      const auto correlatedPending = transitionService.Authority().Coordinator().GetPending();
       ASSERT_TRUE(correlatedPending);
       EXPECT_EQ(*exactCandidateCorrelation,
-                transitionService.Observer().Coordinator().Correlate(
+                transitionService.Authority().Coordinator().Correlate(
                     correlatedPending->transitionGeneration));
       // The prepared successor can consume only its own pending transition and exact frame
       // authorization; unrelated output correlations remain ineligible.
@@ -10699,12 +10699,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             *exactCandidateCorrelation, stagedHdrCandidate->OwnerInstanceIdentity());
         EXPECT_EQ(ownerBinding, OutputOwnerBindingStatus::DUPLICATE)
             << "the production mailbox drain has already registered this exact runtime owner";
-        const auto readyPending = transitionService.Observer().Coordinator().GetPending();
+        const auto readyPending = transitionService.Authority().Coordinator().GetPending();
         ASSERT_TRUE(readyPending);
         ASSERT_EQ(readyPending->state, PendingOutputState::READY)
             << "the exact current runtime owner and already-qualified resources must make the "
                "correlated transition READY";
-        const auto readyCorrelation = transitionService.Observer().Coordinator().Correlate(
+        const auto readyCorrelation = transitionService.Authority().Coordinator().Correlate(
             readyPending->transitionGeneration);
         ASSERT_EQ(readyCorrelation, exactCandidateCorrelation);
 
@@ -10854,8 +10854,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
              "candidate/source; candidateState="
           << static_cast<int>(stagedHdrCandidate->State())
           << " coordinatorState="
-          << (transitionService.Observer().Coordinator().GetPending()
-                  ? static_cast<int>(transitionService.Observer().Coordinator().GetPending()->state)
+          << (transitionService.Authority().Coordinator().GetPending()
+                  ? static_cast<int>(transitionService.Authority().Coordinator().GetPending()->state)
                   : -1)
           << " graphState=" << static_cast<int>(mutableHdrCandidate->FrameCoordinator()->State())
           << " compositionState="
@@ -10935,9 +10935,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(ptaBeforeHdrOutput.preparing);
       EXPECT_EQ(ptaBeforeHdrOutput.active->identity, ptaAfter.active->identity);
       EXPECT_EQ(ptaBeforeHdrOutput.preparing->identity, preparingPta.preparing->identity);
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
                 startupCoordinatorOwner);
-      EXPECT_TRUE(transitionService.Observer().Coordinator().GetPending());
+      EXPECT_TRUE(transitionService.Authority().Coordinator().GetPending());
 
       // Continue this same HDR10 VIDEO_GUI candidate through the existing Wayland first-present
       // entry point. The native APIs and protocol hooks below are deterministic test doubles;
@@ -11506,7 +11506,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(afterNativeSubmit.preparing);
       EXPECT_EQ(afterNativeSubmit.active->identity, ptaAfter.active->identity);
       EXPECT_EQ(afterNativeSubmit.preparing->identity, firstPresentation->candidateTarget.identity);
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
                 startupCoordinatorOwner)
           << "native queue-present acceptance is not physical promotion";
 
@@ -11610,9 +11610,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_FALSE(afterPresented.terminal)
             << "the exact SDR predecessor enters retirement; this test does not claim its final reap";
       }
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
                 firstPresentation->reservation.coordinator.successorOwnerIdentity);
-      EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+      EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
       EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
           system));
       EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::FirstPresentationAttemptStatus(system),
@@ -11627,7 +11627,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 0)
           << "the promoted VIDEO_GUI coordinator record must revalidate against the exact ACTIVE "
              "PQ runtime, not be reinterpreted as a GUI_ONLY baseline";
-      const auto activeVideoOutput = transitionService.Observer().Coordinator().GetActive();
+      const auto activeVideoOutput = transitionService.Authority().Coordinator().GetActive();
       ASSERT_TRUE(activeVideoOutput);
       EXPECT_EQ(activeVideoOutput->contracts.participants,
                 OutputParticipantComposition::VIDEO_GUI);
@@ -11692,12 +11692,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(schedulerCurrent.workTicket);
           const auto oldTicket = *schedulerCurrent.workTicket;
           const auto committedCorrelation = stagedHdrCandidate->OutputTransitionProvenance();
-          const auto committedOutput = transitionService.Observer().Coordinator().GetActive();
+          const auto committedOutput = transitionService.Authority().Coordinator().GetActive();
           ASSERT_TRUE(committedOutput);
           ASSERT_TRUE(committedOutput->IsDrawable());
           ASSERT_TRUE(committedOutput->targetUse);
-          ASSERT_FALSE(transitionService.Observer().Coordinator().GetPending());
-          const auto* committedMetadataBinding = transitionService.Observer().MetadataOwnerBinding();
+          ASSERT_FALSE(transitionService.Authority().Coordinator().GetPending());
+          const auto* committedMetadataBinding = transitionService.Authority().MetadataOwnerBinding();
           ASSERT_NE(committedMetadataBinding, nullptr);
           const auto committedMetadata = *committedMetadataBinding;
           ASSERT_EQ(committedMetadata.ownerInstanceIdentity,
@@ -11844,7 +11844,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           {
             CTestVulkanNativeTransportAccess::CollectOutputPreparationProducerSnapshotsForCurrentFrame(
                 renderManager);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
           };
           CompleteTimeline(state);
           CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
@@ -11873,7 +11873,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
                 renderManager);
             RenderFrame(renderManager, false);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             collectRecoveredPreparation();
             const bool frameOpenBeforeEnd = system.IsFrameOpen();
             const bool ended = system.EndRender();
@@ -11917,20 +11917,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
           ASSERT_TRUE(recoveredOutputPublished())
               << "SEEK_PROBE_RECOVERED_OUTPUT_NOT_PUBLISHED";
-          const auto& recoveredShadow = transitionService.Observer();
-          ASSERT_TRUE(recoveredShadow.CurrentCommand());
-          EXPECT_EQ(recoveredShadow.CurrentCommand()->authorization.identity,
+          const auto& recoveredAuthority = transitionService.Authority();
+          ASSERT_TRUE(recoveredAuthority.CurrentCommand());
+          EXPECT_EQ(recoveredAuthority.CurrentCommand()->authorization.identity,
                     recoveredPicture.identity);
-          EXPECT_FALSE(recoveredShadow.Coordinator().GetPending());
-          const auto recoveredActive = recoveredShadow.Coordinator().GetActive();
+          EXPECT_FALSE(recoveredAuthority.Coordinator().GetPending());
+          const auto recoveredActive = recoveredAuthority.Coordinator().GetActive();
           ASSERT_TRUE(recoveredActive);
           EXPECT_EQ(recoveredActive->ownerIdentity, committedOutput->ownerIdentity);
           EXPECT_EQ(recoveredActive->resources, committedOutput->resources);
           EXPECT_EQ(recoveredActive->targetUse, committedOutput->targetUse);
           EXPECT_EQ(recoveredActive->transitionProvenance, committedOutput->transitionProvenance);
-          ASSERT_NE(recoveredShadow.MetadataOwnerBinding(), nullptr);
-          EXPECT_EQ(recoveredShadow.MetadataOwnerBinding()->requirement, committedMetadata.requirement);
-          EXPECT_EQ(recoveredShadow.MetadataOwnerBinding()->ownerInstanceIdentity,
+          ASSERT_NE(recoveredAuthority.MetadataOwnerBinding(), nullptr);
+          EXPECT_EQ(recoveredAuthority.MetadataOwnerBinding()->requirement, committedMetadata.requirement);
+          EXPECT_EQ(recoveredAuthority.MetadataOwnerBinding()->ownerInstanceIdentity,
                     committedMetadata.ownerInstanceIdentity);
           return;
         }
@@ -12806,7 +12806,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
               renderManager);
           RenderFrame(renderManager, false);
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
           logCandidateCoordinator("after-mailbox-drain");
           tryInjectCandidateAdvance();
           if (::testing::Test::HasFatalFailure())
@@ -12932,7 +12932,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           EXPECT_FALSE(IsExactReusableActiveGuiCompositeRequalification(
               observedGui, *pqSuccessorOutputCommand->guiPreparation));
           ASSERT_TRUE(observedPlatformArm)
-              << "capture the production arm after the exact output-shadow callback is processed";
+              << "capture the production arm after the exact output-authority callback is processed";
           EXPECT_EQ(observedPlatformArm->candidateOwner,
                     pqGeometrySuccessor->OwnerInstanceIdentity());
           EXPECT_EQ(observedPlatformArm->candidateRuntimeGeneration,
@@ -12998,7 +12998,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 renderManager, *successorPreparationScope);
         EXPECT_TRUE(successorCandidateTrace.candidatePrepared);
         EXPECT_TRUE(successorCandidateTrace.candidateCorrelation)
-            << "frame-local target facts must reach the normal output-shadow/coordinator path";
+            << "frame-local target facts must reach the normal output-authority/coordinator path";
         auto successorCorrelation =
             system.GetVideoOutputPreparationAuthority().CandidateCorrelation(
                 *successorPreparationScope);
@@ -13006,9 +13006,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_NE(successorCorrelation, stagedHdrCandidate->OutputTransitionProvenance())
             << "the new drawable gets a fresh transition correlation, never the completed PTA-4 "
                "predecessor correlation";
-        auto successorPending = transitionService.Observer().Coordinator().GetPending();
+        auto successorPending = transitionService.Authority().Coordinator().GetPending();
         ASSERT_TRUE(successorPending);
-        const auto successorActive = transitionService.Observer().Coordinator().GetActive();
+        const auto successorActive = transitionService.Authority().Coordinator().GetActive();
         const auto successorChanges = successorActive
                                           ? ClassifyVideoOutputContractChange(
                                                 successorActive->contracts,
@@ -13040,7 +13040,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                          << (successorPending->authorization.targetUse
                                  ? successorPending->authorization.targetUse->targetGeneration.value
                                  : 0);
-        EXPECT_EQ(transitionService.Observer().Coordinator().Correlate(
+        EXPECT_EQ(transitionService.Authority().Coordinator().Correlate(
                       successorPending->transitionGeneration),
                   successorCorrelation);
         EXPECT_EQ(successorPending->contracts.participants,
@@ -13084,7 +13084,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           successorFirstPresentation =
               WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
         }
-        successorPending = transitionService.Observer().Coordinator().GetPending();
+        successorPending = transitionService.Authority().Coordinator().GetPending();
         ASSERT_TRUE(successorPending);
         ASSERT_EQ(successorPending->state, PendingOutputState::READY)
             << "the exact candidate transition must become READY before first-presentation "
@@ -13232,7 +13232,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 renderManager);
             RenderFrame(renderManager, false);
             RenderFrame(renderManager, true);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             ASSERT_TRUE(system.EndRender());
           }
           CompleteTimeline(state);
@@ -13312,7 +13312,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                    << WaylandVulkanOutputRealizationTestAccess::
                                           HasDiscardedGeometryRetirement(system);
                   const auto committedBeforeReversal =
-                      transitionService.Observer().Coordinator().GetActive();
+                      transitionService.Authority().Coordinator().GetActive();
                   ASSERT_TRUE(committedBeforeReversal);
                   ASSERT_TRUE(committedBeforeReversal->targetUse);
 
@@ -13367,7 +13367,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                      PendingFirstPresentationAuthority(system));
                   }
                   const auto committedAfterCancellation =
-                      transitionService.Observer().Coordinator().GetActive();
+                      transitionService.Authority().Coordinator().GetActive();
                   ASSERT_TRUE(committedAfterCancellation)
                       << "candidate cancellation must preserve the logical ACTIVE output";
                   EXPECT_EQ(committedAfterCancellation->ownerIdentity,
@@ -14371,7 +14371,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     // CApplicationPlayer::FrameMove drives CVideoPlayer::FrameMove and its
                     // RenderManager::FrameMove owner work even when Wayland BeginRender refuses
                     // the quiescent predecessor's base frame. That ordinary owner turn drains
-                    // the exact output-shadow mailbox produced by the previous candidate pass;
+                    // the exact output-authority mailbox produced by the previous candidate pass;
                     // calling controller Progress directly does not model that handoff.
                     renderManager.FrameMove();
                     const auto controllerStateBeforeRender =
@@ -14400,7 +14400,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     CTestVulkanNativeTransportAccess::
                         PrepareCurrentOutputTargetBeforePresentationAdmission(renderManager);
                     RenderFrame(renderManager, false);
-                    CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                    CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
                     ASSERT_TRUE(system.EndRender())
                         << "replacement candidate source must close through production EndRender";
                     ++replacementRenderClosures;
@@ -14408,7 +14408,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   const auto replacementInfo = renderManager.GetVideoPresentationInfo();
                   const auto replacementRequestAtFailure = WaylandVulkanOutputRealizationTestAccess::
                       CandidateOutputRequestObservation(system);
-                  const auto replacementPending = transitionService.Observer().Coordinator().
+                  const auto replacementPending = transitionService.Authority().Coordinator().
                       GetPending();
                   const auto replacementTargets =
                       system.GetPresentationTargetAuthority().Snapshot();
@@ -14717,7 +14717,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       *replacementCorrelation);
 
                   const auto exactReplacementPending =
-                      transitionService.Observer().Coordinator().GetPending();
+                      transitionService.Authority().Coordinator().GetPending();
 
                   ASSERT_TRUE(exactReplacementPending);
                   ASSERT_EQ(exactReplacementPending->transitionGeneration,
@@ -15120,7 +15120,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::
                           DiscardedGeometryRetirementOutstandingLeases(system), 0U);
             EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
-            EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+            EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
             EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::
                              PendingFirstPresentationAuthority(system));
             EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
@@ -15596,7 +15596,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(idleRuntime->OutputEnvironment()->Identity(), idleEnvironment->outputEnvironment.Identity());
               EXPECT_FALSE(idleRuntime->IsVideoFrameExpected());
               EXPECT_FALSE(idleRuntime->PresentedVideoSourceIdentity());
-              const auto activeOutput = transitionService.Observer().Coordinator().GetActive();
+              const auto activeOutput = transitionService.Authority().Coordinator().GetActive();
               ASSERT_TRUE(activeOutput && activeOutput->targetUse);
               EXPECT_EQ(activeOutput->contracts.participants, OutputParticipantComposition::GUI_ONLY);
               EXPECT_FALSE(activeOutput->contracts.videoRenderTargetRequired);
@@ -15787,7 +15787,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::
                           DiscardedGeometryRetirementOutstandingLeases(system), 0U);
             EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
-            EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+            EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
             EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system));
             EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), nullptr);
             EXPECT_NE(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system).outputTransitionCorrelation,
@@ -15856,8 +15856,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   << " rendererGeneration=" << freshPolicy.rendererGeneration
                   << " displayGeneration=" << freshPolicy.displayGeneration
                   << " settingsGeneration=" << freshPolicy.settingsGeneration
-                  << " displayHdrEnabled=" << freshPolicy.displayHdrEnabled
-                  << " sdrRequested=" << freshPolicy.sdrOutputRequested
+                  << " hdrOutputRouteEnabled=" << freshPolicy.hdrOutputRouteEnabled
+                  << " sdrRequested=" << freshPolicy.sdrOutputRouteRequired
                   << " processorAllowed=" << freshPolicy.colorProcessorAllowed
                   << " toneMapEvaluated=" << freshPolicy.canToneMapEvaluated
                   << " canToneMap=" << freshPolicy.canToneMap
@@ -16164,7 +16164,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   {
                     CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(renderManager);
                     RenderFrame(renderManager, false);
-                    CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                    CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
                     ASSERT_TRUE(system.EndRender());
                   }
                   successorFirstPresentation = WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system);
@@ -16223,7 +16223,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(renderManager);
                     RenderFrame(renderManager, false);
                     RenderFrame(renderManager, true);
-                    CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                    CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
                     ASSERT_TRUE(system.EndRender());
                   }
                   CompleteTimeline(state);
@@ -16277,9 +16277,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 }
                 EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(system));
                 EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), pqGeometrySuccessor);
-                EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+                EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
                 EXPECT_FALSE(transitionService.Mailbox().ActivationDeferral());
-                const auto activeOutput = transitionService.Observer().Coordinator().GetActive();
+                const auto activeOutput = transitionService.Authority().Coordinator().GetActive();
                 ASSERT_TRUE(activeOutput && activeOutput->targetUse);
                 EXPECT_EQ(activeOutput->targetUse->targetGeneration, promoted.active->generation);
                 EXPECT_EQ(activeOutput->targetUse->targetIdentity, promoted.active->identity);
@@ -16433,14 +16433,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               // Wayland image-description owner, not the coordinator or its reservation.
               using DescriptionStatus = VulkanRuntimeCandidateImageDescriptionRetirementStatus;
               ASSERT_FALSE(pqGeometrySuccessor->IsCandidateImageDescriptionRetirementTerminal());
-              ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
+              ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
               ASSERT_EQ(transitionService.Mailbox().ActivationDeferral(),
                         successorFirstPresentation->reservation.correlation);
               descriptionHarness->executor->SetOwnerUnavailableForTesting(true);
               const bool cancelled = system.CancelUnsubmittedPqVideoGuiGeometryCandidate(
                   *pqGeometrySuccessor, activation, successorFirstPresentation->reservation);
               const bool pendingAfter =
-                  transitionService.Observer().Coordinator().GetPending().has_value();
+                  transitionService.Authority().Coordinator().GetPending().has_value();
               const bool deferralAfter =
                   transitionService.Mailbox().ActivationDeferral().has_value();
               descriptionHarness->executor->SetOwnerUnavailableForTesting(false);
@@ -16524,7 +16524,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED);
         EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
             system));
-        const auto promotedOutput = transitionService.Observer().Coordinator().GetActive();
+        const auto promotedOutput = transitionService.Authority().Coordinator().GetActive();
         ASSERT_TRUE(promotedOutput);
         // OutputActiveOwnerIdentity and OutputOwnerInstanceIdentity are separate identity
         // namespaces. Physical promotion allocates the former in the coordinator, while the
@@ -16557,7 +16557,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                "runtime output target and successor runtime owner";
         EXPECT_EQ(promotedCandidateOutputBinding->creationOwnerInstanceIdentity,
                   pqGeometrySuccessor->OwnerInstanceIdentity());
-        EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+        EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
         if (observations)
         {
           observations->pqVideoGuiDrawableSuccessorOutputCompleted = true;
@@ -16750,7 +16750,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           CTestVulkanNativeTransportAccess::PrepareCurrentOutputTargetBeforePresentationAdmission(
               renderManager);
           RenderFrame(renderManager, false);
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
           ASSERT_TRUE(system.EndRender());
           RenderFrame(renderManager, true);
           renderManager.FrameMove();
@@ -16804,7 +16804,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << "ordinary post-promotion preparation must converge on the exact active lease";
         EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system)->
                       OwnerInstanceIdentity(), settledOwner);
-        EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+        EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
         // The ordinary dispatch boundary must recognize the promoted metadata owner.
         // The external platform records any redundant requests.
         struct OrdinaryDescriptionPlatform final
@@ -16863,10 +16863,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           }
           CRenderManager& manager;
         };
-        const auto& shadow = transitionService.Observer();
-        const auto beforeDescription = shadow.CurrentCommand();
+        const auto& authority = transitionService.Authority();
+        const auto beforeDescription = authority.CurrentCommand();
         ASSERT_TRUE(beforeDescription);
-        const auto* metadata = shadow.MetadataOwnerBinding();
+        const auto* metadata = authority.MetadataOwnerBinding();
         ASSERT_NE(metadata, nullptr);
         ASSERT_EQ(metadata->ownerInstanceIdentity, settledOwner);
         const auto promotedMetadata = *metadata;
@@ -16912,31 +16912,31 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           EXPECT_EQ(completion.status, OutputImageDescriptionPreparationCommitStatus::UNCHANGED)
               << "same image-description semantics with a new prepared-resource generation must "
                  "traverse the production UNCHANGED commit path";
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
         }
-        CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
-        ASSERT_TRUE(shadow.CurrentCommand())
+        CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
+        ASSERT_TRUE(authority.CurrentCommand())
             << "ordinary description completion for the promoted contract must preserve "
-               "the exact active shadow authorization";
-        EXPECT_EQ(shadow.CurrentCommand()->authorization.identity,
+               "the exact active output authorization";
+        EXPECT_EQ(authority.CurrentCommand()->authorization.identity,
                   beforeDescription->authorization.identity);
-        EXPECT_EQ(shadow.CurrentCommand()->authorization.handle,
+        EXPECT_EQ(authority.CurrentCommand()->authorization.handle,
                   beforeDescription->authorization.handle);
-        EXPECT_EQ(shadow.CurrentCommand()->authorization.targetUse,
+        EXPECT_EQ(authority.CurrentCommand()->authorization.targetUse,
                   beforeDescription->authorization.targetUse);
-        EXPECT_EQ(shadow.CurrentCommand()->qualificationGeneration,
+        EXPECT_EQ(authority.CurrentCommand()->qualificationGeneration,
                   beforeDescription->qualificationGeneration);
-        EXPECT_FALSE(shadow.Coordinator().GetPending());
-        ASSERT_NE(shadow.MetadataOwnerBinding(), nullptr);
-        EXPECT_EQ(shadow.MetadataOwnerBinding()->requirement.token,
+        EXPECT_FALSE(authority.Coordinator().GetPending());
+        ASSERT_NE(authority.MetadataOwnerBinding(), nullptr);
+        EXPECT_EQ(authority.MetadataOwnerBinding()->requirement.token,
                   promotedMetadata.requirement.token);
-        EXPECT_EQ(shadow.MetadataOwnerBinding()->ownerInstanceIdentity, settledOwner);
+        EXPECT_EQ(authority.MetadataOwnerBinding()->ownerInstanceIdentity, settledOwner);
         EXPECT_TRUE(pqGeometrySuccessor->PqPresentationGraph()->CanPresent());
         EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsSteadyPqPresentationReady(
             system, *pqGeometrySuccessor));
 
-        const auto& exactCommand = *shadow.CurrentCommand();
-        const auto description = shadow.Coordinator().GetActive()->contracts.metadata;
+        const auto& exactCommand = *authority.CurrentCommand();
+        const auto description = authority.Coordinator().GetActive()->contracts.metadata;
         EXPECT_TRUE(CTestVulkanNativeTransportAccess::ActiveRuntimeMetadataFor(
             renderManager, exactCommand, description));
         auto changedDescription = description;
@@ -17035,7 +17035,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       ASSERT_TRUE(deferredPhysicalCommand->command);
       const uint64_t stalePhysicalMailboxGeneration =
           deferredPhysicalCommand->command->mailboxGeneration;
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
       const auto afterStalePhysicalCommandDrain =
           CTestVulkanNativeTransportAccess::OutputMailboxEvent(renderManager);
       EXPECT_FALSE(afterStalePhysicalCommandDrain && afterStalePhysicalCommandDrain->command &&
@@ -17044,7 +17044,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << "exact stale physical transition must be terminal before the next HDR frame";
 
       const uint64_t outputQualificationBeforeFollowingFrame =
-          CTestVulkanNativeTransportAccess::OutputShadowQualificationGeneration(renderManager);
+          CTestVulkanNativeTransportAccess::OutputAuthorityQualificationGeneration(renderManager);
       using NativeAttempt = VideoPresentationNativeAttemptIdentity;
       using PresentOperation =
           KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity;
@@ -17128,7 +17128,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       CompleteTimeline(state);
       RenderFrame(renderManager, false);
       RenderFrame(renderManager, true);
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
       const auto* followingOutput = stagedHdrCandidate->PqOutputGraph()
                                         ? &stagedHdrCandidate->PqOutputGraph()
                                                ->Publication().Current()
@@ -17148,16 +17148,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 completedHdrTargetGeneration)
           << "each VIDEO_GUI frame retains its own exact completed T even when output policy and "
              "physical target stay stable";
-      EXPECT_EQ(CTestVulkanNativeTransportAccess::OutputShadowQualificationGeneration(renderManager),
+      EXPECT_EQ(CTestVulkanNativeTransportAccess::OutputAuthorityQualificationGeneration(renderManager),
                 outputQualificationBeforeFollowingFrame)
           << "frame-local T advancement must not revoke the persistent output authority";
       EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->identity,
                 firstPresentation->candidateTarget.identity);
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
                 firstPresentation->reservation.coordinator.successorOwnerIdentity);
-      const auto coordinatorAfterB = transitionService.Observer().Coordinator().GetActive();
+      const auto coordinatorAfterB = transitionService.Authority().Coordinator().GetActive();
       ASSERT_TRUE(coordinatorAfterB);
-      const auto pendingAfterB = transitionService.Observer().Coordinator().GetPending();
+      const auto pendingAfterB = transitionService.Authority().Coordinator().GetPending();
       EXPECT_FALSE(pendingAfterB)
           << "same active VIDEO_GUI policy/environment and a frame-local B target must not create "
              "a second persistent output correlation; activeMetadataState="
@@ -17274,7 +17274,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       CompleteTimeline(state);
       RenderFrame(renderManager, false);
       RenderFrame(renderManager, true);
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
       const auto* completedVideoC = mutableHdrCandidate->VideoGraph()
                                         ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph())
                                               .Publication()
@@ -17294,7 +17294,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       CompleteTimeline(state);
       RenderFrame(renderManager, false);
       RenderFrame(renderManager, true);
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
       const auto* thirdOutput = stagedHdrCandidate->PqOutputGraph()
                                     ? &stagedHdrCandidate->PqOutputGraph()
                                            ->Publication().Current()
@@ -17466,7 +17466,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       CompleteTimeline(state);
       RenderFrame(renderManager, false);
       RenderFrame(renderManager, true);
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
       const auto* completedVideoD = mutableHdrCandidate->VideoGraph()
                                         ? KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*mutableHdrCandidate->VideoGraph())
                                               .Publication()
@@ -17479,7 +17479,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       CompleteTimeline(state);
       RenderFrame(renderManager, false);
       RenderFrame(renderManager, true);
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
       const auto* fourthOutput = stagedHdrCandidate->PqOutputGraph()
                                      ? &stagedHdrCandidate->PqOutputGraph()
                                             ->Publication()
@@ -17662,10 +17662,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << "predecessor resource completion must not disturb the ACTIVE PQ successor";
       return;
     }
-    const auto coordinatorAfter = transitionService.Observer().Coordinator().GetActive();
+    const auto coordinatorAfter = transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(coordinatorAfter);
     EXPECT_EQ(coordinatorAfter->ownerIdentity, startupCoordinatorOwner);
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
     system.DetachVideoRenderManager(renderManager);
     return;
   }
@@ -17749,8 +17749,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             heldPta.preparing->generation.value);
   EXPECT_EQ(staged->request.generation, staged->sigtQualification->requestGeneration);
 
-  const auto* const pending = transitionService.Observer().Coordinator().GetPending()
-                                  ? &*transitionService.Observer().Coordinator().GetPending()
+  const auto* const pending = transitionService.Authority().Coordinator().GetPending()
+                                  ? &*transitionService.Authority().Coordinator().GetPending()
                                   : nullptr;
   ASSERT_NE(pending, nullptr)
       << "real application request reached staged S/I/G but production candidate admission did "
@@ -17761,12 +17761,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             heldPta.preparing->generation);
   EXPECT_EQ(pending->authorization.targetUse->targetIdentity,
             heldPta.preparing->identity);
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse->targetIdentity,
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->targetUse->targetIdentity,
             startupPta.active->identity);
   EXPECT_EQ(pending->preparedResources.target.state,
             OutputResourceRequirementState::NOT_REQUIRED);
-  const auto& admittedCommand = transitionService.Observer().CurrentCommand();
+  const auto& admittedCommand = transitionService.Authority().CurrentCommand();
   ASSERT_TRUE(admittedCommand);
   ASSERT_TRUE(admittedCommand->runtimeOutputCandidateScope);
   const auto& admittedScope = *admittedCommand->runtimeOutputCandidateScope;
@@ -17791,7 +17791,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
   EXPECT_EQ(staged->candidateScope, std::optional{admittedScope});
   const auto admittedCorrelation =
-      transitionService.Observer().Coordinator().Correlate(pending->transitionGeneration);
+      transitionService.Authority().Coordinator().Correlate(pending->transitionGeneration);
   ASSERT_TRUE(admittedCorrelation);
   EXPECT_EQ(staged->presentationCorrelation, admittedCorrelation);
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::ArmStagedRuntimeOutputCandidate(
@@ -17838,13 +17838,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   ASSERT_TRUE(finalPta.preparing);
   EXPECT_EQ(finalPta.active->identity, startupPta.active->identity);
   EXPECT_EQ(finalPta.preparing->identity, heldPta.preparing->identity);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse->targetIdentity,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->targetUse->targetIdentity,
             startupPta.active->identity);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
             startupCoordinatorOwner);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->state,
             PendingOutputState::READY);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->transitionGeneration,
             pending->transitionGeneration);
 
   // Before Slice 2B progression, the predecessor is still the execution route.
@@ -17856,7 +17856,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   EXPECT_EQ(candidate->PresentationGraph(), nullptr);
   EXPECT_EQ(state.presents, startupPresentCount);
   const auto candidateBindings =
-      transitionService.Observer().OwnerBindingsFor(*admittedCorrelation);
+      transitionService.Authority().OwnerBindingsFor(*admittedCorrelation);
   EXPECT_FALSE(std::any_of(candidateBindings.begin(), candidateBindings.end(), [](const auto& binding) {
     return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
   }));
@@ -17945,7 +17945,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(executionBeforeGui.active.owner, activeRuntime->OwnerInstanceIdentity());
     EXPECT_EQ(executionBeforeGui.active.runtimeGeneration, activeRuntime->Generation());
     EXPECT_FALSE(transitionService.Mailbox().ActivationDeferred());
-    EXPECT_FALSE(transitionService.Observer().Coordinator().HasPreparedActivation());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().HasPreparedActivation());
     const bool firstPresentationWasSubmittedBeforeBlock =
         WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system);
     EXPECT_EQ(state.presents, startupPresentCount);
@@ -17984,13 +17984,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << " deferral=" << transitionService.Mailbox().ActivationDeferred()
           << " mailboxPending=" << transitionService.Mailbox().PendingCount()
           << " prepared="
-          << transitionService.Observer().Coordinator().HasPreparedActivation()
+          << transitionService.Authority().Coordinator().HasPreparedActivation()
           << " firstPresentBefore=" << firstPresentationWasSubmittedBeforeBlock;
       EXPECT_EQ(executionAuthority->ObserveExecution().active.owner,
                 activeRuntime->OwnerInstanceIdentity());
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->transitionGeneration,
                 pending->transitionGeneration);
-      EXPECT_FALSE(transitionService.Observer().Coordinator().HasPreparedActivation());
+      EXPECT_FALSE(transitionService.Authority().Coordinator().HasPreparedActivation());
       EXPECT_EQ(state.presents, startupPresentCount);
     }
 
@@ -18008,12 +18008,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::OutputProgressionState(system)
                       .blockedOutputPlan);
       const auto coordinatorBeforeInvalidation =
-          transitionService.Observer().Coordinator().GenerationState();
+          transitionService.Authority().Coordinator().GenerationState();
       invalidatedCandidateEvidence = InvalidatedCandidateEvidence{
           parkedAuthority, candidate->OwnerInstanceIdentity(), candidate->Generation(),
           heldPta.preparing->generation, heldPta.preparing->identity, admittedScope,
           oldCorrelation, std::nullopt};
-      ASSERT_EQ(transitionService.Observer().Coordinator().Correlate(pending->transitionGeneration),
+      ASSERT_EQ(transitionService.Authority().Coordinator().Correlate(pending->transitionGeneration),
                 std::optional{oldCorrelation});
 
       CDVDClock mailboxOwnerClock;
@@ -18022,9 +18022,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                   system.GetPresentationTargetAuthority(),
                                   system.GetVideoColorPolicyAuthority(),
                                   system.GetVideoOutputPreparationAuthority(), transitionService);
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(mailboxOwner);
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(mailboxOwner);
 
-      const auto& coordinatorAfterInvalidation = transitionService.Observer().Coordinator();
+      const auto& coordinatorAfterInvalidation = transitionService.Authority().Coordinator();
       EXPECT_TRUE(transitionService.Mailbox().Empty());
       EXPECT_FALSE(coordinatorAfterInvalidation.GetPending());
       ASSERT_TRUE(coordinatorAfterInvalidation.GetActive());
@@ -18041,20 +18041,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_FALSE(system.IsRuntimeOutputCandidateArmCurrent(*staged->candidateScope,
                                                                oldCorrelation));
 
-      EXPECT_FALSE(transitionService.Observer().Coordinator().HasPreparedActivation());
+      EXPECT_FALSE(transitionService.Authority().Coordinator().HasPreparedActivation());
       EXPECT_EQ(state.presents, startupPresentCount);
       EXPECT_EQ(oldCandidateOwner, invalidatedCandidateEvidence->candidateOwner);
       EXPECT_EQ(oldCandidateGeneration, invalidatedCandidateEvidence->candidateRuntimeGeneration);
       EXPECT_EQ(oldTargetGeneration, invalidatedCandidateEvidence->targetGeneration);
       EXPECT_EQ(oldTargetIdentity, invalidatedCandidateEvidence->targetIdentity);
       const auto stateBeforeDuplicateDrain =
-          transitionService.Observer().Coordinator().GenerationState();
-      CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(mailboxOwner);
+          transitionService.Authority().Coordinator().GenerationState();
+      CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(mailboxOwner);
       EXPECT_TRUE(transitionService.Mailbox().Empty());
-      EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
-      EXPECT_EQ(transitionService.Observer().Coordinator().GenerationState().transitionGeneration,
+      EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
+      EXPECT_EQ(transitionService.Authority().Coordinator().GenerationState().transitionGeneration,
                 stateBeforeDuplicateDrain.transitionGeneration);
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
                 startupCoordinatorOwner);
       EXPECT_FALSE(system.IsRuntimeOutputCandidateArmCurrent(
           invalidatedCandidateEvidence->candidateScope, oldCorrelation));
@@ -18122,7 +18122,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         if (hostRetirement != VulkanRuntimeRetiredResourcesProgress::COMPLETE)
         {
           const auto staleBindings =
-              transitionService.Observer().OwnerBindingsFor(
+              transitionService.Authority().OwnerBindingsFor(
                   invalidatedCandidateEvidence->correlation);
           for (const auto& binding : staleBindings)
           {
@@ -18183,7 +18183,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           << "fresh policy intent must remain queued while the revoked candidate's target is "
              "being terminalized";
       EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::StagedOutputRequestObservation(system));
-      EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+      EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
     }
     EXPECT_EQ(system.BeginGuiComposite(true), GuiCompositeRenderDisposition::COMPOSITED);
     system.ObserveGuiRenderExecution(true);
@@ -18278,7 +18278,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
               activeRuntime);
 
-    const auto& coordinator = transitionService.Observer().Coordinator();
+    const auto& coordinator = transitionService.Authority().Coordinator();
     ASSERT_TRUE(coordinator.GetPending());
     EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::READY);
     EXPECT_EQ(coordinator.Correlate(coordinator.GetPending()->transitionGeneration),
@@ -18638,16 +18638,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   EXPECT_EQ(postHandoffPta.active->identity, startupPta.active->identity);
   EXPECT_EQ(postHandoffPta.preparing->generation, heldPta.preparing->generation);
   EXPECT_EQ(postHandoffPta.preparing->identity, heldPta.preparing->identity);
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
             startupCoordinatorOwner);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->state,
             PendingOutputState::READY);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->transitionGeneration,
             pending->transitionGeneration);
   const auto afterHandoffBindings =
-      transitionService.Observer().OwnerBindingsFor(*admittedCorrelation);
+      transitionService.Authority().OwnerBindingsFor(*admittedCorrelation);
   EXPECT_FALSE(std::any_of(afterHandoffBindings.begin(), afterHandoffBindings.end(),
                            [](const auto& binding) {
                              return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE;
@@ -18670,7 +18670,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   const auto activationDiagnostics =
       WaylandVulkanOutputRealizationTestAccess::ActivationTransactionState(system);
   const auto& currentPhysicalPlan =
-      transitionService.Observer().Coordinator().GetPhysicalActivationPlan();
+      transitionService.Authority().Coordinator().GetPhysicalActivationPlan();
   const auto candidateOutputCorrelation = candidate->OutputTransitionProvenance();
   ASSERT_TRUE(firstPresentation)
       << "the armed GUI-only PQ candidate did not traverse the exact activation transaction; "
@@ -18736,22 +18736,22 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       << " txPhysicalPlanRejection="
       << activationDiagnostics.physicalPlanPreflightRejection
       << " coordinatorActive="
-      << transitionService.Observer().Coordinator().GetActive().has_value()
+      << transitionService.Authority().Coordinator().GetActive().has_value()
       << " coordinatorPending="
-      << transitionService.Observer().Coordinator().GetPending().has_value()
+      << transitionService.Authority().Coordinator().GetPending().has_value()
       << " coordinatorPendingState="
-      << (transitionService.Observer().Coordinator().GetPending()
-              ? static_cast<int>(transitionService.Observer().Coordinator().GetPending()->state)
+      << (transitionService.Authority().Coordinator().GetPending()
+              ? static_cast<int>(transitionService.Authority().Coordinator().GetPending()->state)
               : -1)
       << " coordinatorPendingGeneration="
-      << (transitionService.Observer().Coordinator().GetPending()
-              ? transitionService.Observer().Coordinator().GetPending()->transitionGeneration
+      << (transitionService.Authority().Coordinator().GetPending()
+              ? transitionService.Authority().Coordinator().GetPending()->transitionGeneration
               : 0)
       << " coordinatorPreparedActivation="
-      << transitionService.Observer().Coordinator().HasPreparedActivation()
+      << transitionService.Authority().Coordinator().HasPreparedActivation()
       << " coordinatorPlanPresent=" << currentPhysicalPlan.has_value()
       << " coordinatorPlanCurrent="
-      << (currentPhysicalPlan && transitionService.Observer().Coordinator()
+      << (currentPhysicalPlan && transitionService.Authority().Coordinator()
                                      .IsPhysicalActivationPlanCurrent(*currentPhysicalPlan))
       << " coordinatorPlanCandidate="
       << (currentPhysicalPlan && currentPhysicalPlan->candidateRuntimeIdentity
@@ -18782,20 +18782,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       << " admittedCorrelation=" << admittedCorrelation->coordinatorLifetimeIdentity.value << ":"
       << admittedCorrelation->transitionGeneration
       << " coordinatorPendingCorrelation="
-      << (transitionService.Observer().Coordinator().GetPending() &&
-                  transitionService.Observer().Coordinator().Correlate(
-                      transitionService.Observer().Coordinator().GetPending()->transitionGeneration)
-              ? transitionService.Observer().Coordinator()
-                    .Correlate(transitionService.Observer().Coordinator().GetPending()
+      << (transitionService.Authority().Coordinator().GetPending() &&
+                  transitionService.Authority().Coordinator().Correlate(
+                      transitionService.Authority().Coordinator().GetPending()->transitionGeneration)
+              ? transitionService.Authority().Coordinator()
+                    .Correlate(transitionService.Authority().Coordinator().GetPending()
                                    ->transitionGeneration)
                     ->coordinatorLifetimeIdentity.value
               : 0)
       << ":"
-      << (transitionService.Observer().Coordinator().GetPending() &&
-                  transitionService.Observer().Coordinator().Correlate(
-                      transitionService.Observer().Coordinator().GetPending()->transitionGeneration)
-              ? transitionService.Observer().Coordinator()
-                    .Correlate(transitionService.Observer().Coordinator().GetPending()
+      << (transitionService.Authority().Coordinator().GetPending() &&
+                  transitionService.Authority().Coordinator().Correlate(
+                      transitionService.Authority().Coordinator().GetPending()->transitionGeneration)
+              ? transitionService.Authority().Coordinator()
+                    .Correlate(transitionService.Authority().Coordinator().GetPending()
                                    ->transitionGeneration)
                     ->transitionGeneration
               : 0)
@@ -18853,13 +18853,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   EXPECT_EQ(heldFinalPta.active->generation, startupPta.active->generation);
   EXPECT_EQ(heldFinalPta.preparing->identity, heldPta.preparing->identity);
   EXPECT_EQ(heldFinalPta.preparing->generation, heldPta.preparing->generation);
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
             startupCoordinatorOwner);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->transitionGeneration,
             pending->transitionGeneration);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->state,
             PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsExactRetiredPredecessorProvenanceCurrent(
       system, *firstPresentation));
@@ -19265,11 +19265,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   EXPECT_EQ(pendingAfterSubmit.preparing->identity, firstPresentation->candidateTarget.identity);
   EXPECT_EQ(pendingAfterSubmit.active->lifecycle, PresentationTargetLifecycle::ACTIVE);
   EXPECT_EQ(pendingAfterSubmit.preparing->lifecycle, PresentationTargetLifecycle::PREPARING);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
             startupCoordinatorOwner);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->transitionGeneration,
             pending->transitionGeneration);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->state,
             PendingOutputState::PREVIOUS_SURFACE_DESTROYED);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system), candidate);
   EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
@@ -19354,7 +19354,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           beforeShutdown.active && beforeShutdown.preparing &&
           beforeShutdown.active->generation == startupPta.active->generation &&
           beforeShutdown.preparing->generation == firstPresentation->candidateTarget.generation &&
-          transitionService.Observer().Coordinator().GetPending() &&
+          transitionService.Authority().Coordinator().GetPending() &&
           !WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system) &&
           WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system);
     }
@@ -19413,10 +19413,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       EXPECT_EQ(authorityAfterShutdownProgress.retiring->useAdmission,
                 PresentationTargetUseAdmission::CLOSED);
       EXPECT_FALSE(authorityAfterShutdownProgress.terminal);
-      ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+      ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
                 firstPresentation->reservation.coordinator.successorOwnerIdentity);
-      EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+      EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
       EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationPromotionConsumed(
           system));
       EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(
@@ -19450,11 +19450,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
                     FirstPresentationAttemptState::ABANDONED);
       EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::FirstPresentationOutcome(system));
-      ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+      ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
                 startupCoordinatorOwner);
-      ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
-      EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+      ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->state,
                 PendingOutputState::PREVIOUS_SURFACE_DESTROYED)
           << "abandonment consumes candidate promotion authority but retains exact destroyed-"
              "predecessor transition history";
@@ -19462,7 +19462,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 std::optional{newerDesired.request})
           << "shutdown must not consume the queued desire by starting another transition";
       const auto abandonedBindings =
-          transitionService.Observer().OwnerBindingsFor(*admittedCorrelation);
+          transitionService.Authority().OwnerBindingsFor(*admittedCorrelation);
       EXPECT_FALSE(std::any_of(abandonedBindings.begin(), abandonedBindings.end(),
                                [](const auto& binding) {
                                  return binding.lifecycle == OutputOwnerBindingLifecycle::PREPARED;
@@ -19558,11 +19558,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   EXPECT_FALSE(afterDiscardA.retiring);
   EXPECT_EQ(afterDiscardA.active->identity, startupPta.active->identity);
   EXPECT_EQ(afterDiscardA.preparing->identity, firstPresentation->candidateTarget.identity);
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-  ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+  ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
             startupCoordinatorOwner);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->transitionGeneration,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->transitionGeneration,
             pending->transitionGeneration);
 
   if (qualifyGuiAfterDiscardRecovery)
@@ -19884,7 +19884,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             KODI::RENDERING::VULKAN::VulkanRuntimeGenerationState::State::ACTIVE)
       << "controller must remain active immediately after exact PRESENTED promotion";
 
-  const auto& promotedCoordinator = transitionService.Observer().Coordinator();
+  const auto& promotedCoordinator = transitionService.Authority().Coordinator();
   ASSERT_TRUE(promotedCoordinator.GetActive());
   EXPECT_FALSE(promotedCoordinator.GetPending());
   EXPECT_EQ(promotedCoordinator.GetActive()->transitionGeneration,
@@ -19894,7 +19894,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   EXPECT_EQ(candidate->ActiveOutputOwnerIdentity(),
             firstPresentation->reservation.coordinator.successorOwnerIdentity);
   const auto promotedBindings =
-      transitionService.Observer().OwnerBindingsFor(*admittedCorrelation);
+      transitionService.Authority().OwnerBindingsFor(*admittedCorrelation);
   EXPECT_TRUE(std::any_of(promotedBindings.begin(), promotedBindings.end(), [&](const auto& binding) {
     return binding.ownerInstanceIdentity ==
                std::optional{candidate->OwnerInstanceIdentity()} &&
@@ -19966,7 +19966,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   ASSERT_TRUE(afterRetirement.terminal);
   EXPECT_EQ(afterRetirement.terminal->generation, retiringGeneration);
   EXPECT_EQ(afterRetirement.terminal->identity, retiringIdentity);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
             firstPresentation->reservation.coordinator.successorOwnerIdentity);
   EXPECT_EQ(candidate->ActiveOutputOwnerIdentity(),
             firstPresentation->reservation.coordinator.successorOwnerIdentity);
@@ -20279,20 +20279,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                       .value
                 : 0)
         << " coordinatorActiveOwner="
-        << (transitionService.Observer().Coordinator().GetActive()
-                ? transitionService.Observer().Coordinator().GetActive()->ownerIdentity.value
+        << (transitionService.Authority().Coordinator().GetActive()
+                ? transitionService.Authority().Coordinator().GetActive()->ownerIdentity.value
                 : 0)
         << " coordinatorPending="
-        << static_cast<bool>(transitionService.Observer().Coordinator().GetPending())
+        << static_cast<bool>(transitionService.Authority().Coordinator().GetPending())
         << " coordinatorActiveTransition="
-        << (transitionService.Observer().Coordinator().GetActive()
-                ? transitionService.Observer().Coordinator().GetActive()->transitionGeneration
+        << (transitionService.Authority().Coordinator().GetActive()
+                ? transitionService.Authority().Coordinator().GetActive()->transitionGeneration
                 : 0)
         << " coordinatorActiveRequest="
-        << (transitionService.Observer().Coordinator().GetActive() &&
-                    transitionService.Observer().Coordinator().GetActive()->authorization
+        << (transitionService.Authority().Coordinator().GetActive() &&
+                    transitionService.Authority().Coordinator().GetActive()->authorization
                         .runtimeOutputRequest
-                ? transitionService.Observer().Coordinator().GetActive()->authorization
+                ? transitionService.Authority().Coordinator().GetActive()->authorization
                       .runtimeOutputRequest->generation
                 : 0)
         << " currentActiveOutputOwner="
@@ -20334,7 +20334,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << sdrObservation->candidateRuntimeGeneration << " correlation="
         << sdrObservation->presentationCorrelation.has_value() << " candidateScope="
         << sdrObservation->candidateScope.has_value() << " coordinatorPending="
-        << transitionService.Observer().Coordinator().GetPending().has_value()
+        << transitionService.Authority().Coordinator().GetPending().has_value()
         << " progress=" << reverseProgressTrace;
     EXPECT_TRUE(sdrObservation->sigtQualification->surfaceQualified);
     EXPECT_TRUE(sdrObservation->sigtQualification->imageDescriptionQualified);
@@ -20369,7 +20369,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_FALSE(sdrCandidate->CandidateImageDescription());
     EXPECT_FALSE(sdrCandidate->PqOutputContract());
 
-    const auto& coordinator = transitionService.Observer().Coordinator();
+    const auto& coordinator = transitionService.Authority().Coordinator();
     ASSERT_TRUE(coordinator.GetActive());
     ASSERT_TRUE(coordinator.GetPending())
         << "reverse SDR candidate has no coordinator pending transaction: request="
@@ -20966,7 +20966,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     // the exact request and the ordinary staged-candidate/ARM/activation path consumes it.
     const auto previousSdrTarget = sdrPromotedPta.active.value();
     const auto previousSdrCoordinatorOwner =
-        transitionService.Observer().Coordinator().GetActive()->ownerIdentity;
+        transitionService.Authority().Coordinator().GetActive()->ownerIdentity;
     const auto previousSdrDrawable = previousSdrTarget.identity.drawable;
     const auto previousSdrFeedbackId = sdrFeedbackId;
     const auto previousSdrFeedbackAuthority = sdrFirstPresentation->feedbackProvenanceIdentity;
@@ -21068,11 +21068,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               repeatedPqPreparing.preparing->identity);
     EXPECT_EQ(repeatedPqCandidate->OutputPresentationTargetGeneration(),
               repeatedPqPreparing.preparing->generation.value);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               previousSdrCoordinatorOwner);
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->authorization
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->authorization
                   .runtimeOutputRequest,
               repeatedPqRequest.request);
 
@@ -21225,10 +21225,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(repeatedPqPromoted.retiring->useAdmission, PresentationTargetUseAdmission::CLOSED);
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
               repeatedPqCandidate);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               repeatedPqFirstPresentation->reservation.coordinator.successorOwnerIdentity);
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
 
     WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
     const auto repeatedPqTerminal = system.GetPresentationTargetAuthority().Snapshot();
@@ -21335,9 +21335,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               preservedObservation->sigtQualification->presentationIdentity);
     EXPECT_EQ(preservedPredecessorTarget.preparing->generation,
               preservedObservation->sigtQualification->presentationGeneration);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->state,
               PendingOutputState::READY);
     std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
         FirstPresentationAuthority>
@@ -21436,8 +21436,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               preservedFirstPresentation->predecessorTarget->generation);
     EXPECT_EQ(heldPreservedPta.preparing->identity,
               preservedFirstPresentation->candidateTarget.identity);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetPending());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetPending()->state,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetPending());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetPending()->state,
               PendingOutputState::READY);
 
     auto preservedOutputCompletion = VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
@@ -21526,9 +21526,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               preservedFirstPresentation->predecessorTarget->generation);
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
               preservedCandidate);
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               preservedFirstPresentation->reservation.coordinator.successorOwnerIdentity);
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
 
     WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
     const auto preservedTerminal = system.GetPresentationTargetAuthority().Snapshot();
@@ -21567,9 +21567,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(state.surfaceDestroys, nativeSurfaceDestroyCount)
         << "predecessor-specific swapchain/runtime retirement must not destroy the shared native "
            "surface still owned by the active successor";
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive())
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive())
         << "reaping the exact predecessor must not remove the promoted coordinator active owner";
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               preservedFirstPresentation->reservation.coordinator.successorOwnerIdentity);
     const auto successorSurfaceBindings = transitionService.OwnerBindingsForRuntimeOwner(
         preservedCandidate->OwnerInstanceIdentity());
@@ -21808,7 +21808,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     graphicsContext.SetViewWindow(0.0F, 0.0F, 3840.0F, 2160.0F);
     admissionStateBinding.Bind();
     const auto coordinatorActiveBeforeAdmission =
-        system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+        system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
     ASSERT_TRUE(coordinatorActiveBeforeAdmission);
     const auto ptaBeforeAdmission = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_TRUE(ptaBeforeAdmission.active);
@@ -22040,7 +22040,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     runtimeTargetBindingBeforeAdmission->ownerResourceGeneration
                 ? *runtimeTargetBindingBeforeAdmission->ownerResourceGeneration
                 : 0);
-    ASSERT_TRUE(system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive())
+    ASSERT_TRUE(system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive())
         << "first native-video admission must not discard the already-promoted GUI-only PQ owner";
     ASSERT_TRUE(admissionCoordinator->HasPendingVideoGraphAttachment())
         << "the active fused GUI-only output remains the exact owner transaction; video graph "
@@ -22103,17 +22103,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     // publication and renderer context have the same lifetime as a playback session.
     ASSERT_TRUE(system.AdmitNativeVideo(VideoGraphAttachRequest(), renderManager));
     const auto coordinatorBeforeContent =
-        system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+        system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
     ASSERT_TRUE(coordinatorBeforeContent)
         << "idempotent native-video admission must preserve the already-promoted GUI-only PQ owner";
     const auto expectedPhysicalOutputOwner = coordinatorBeforeContent->ownerIdentity;
     WaylandVulkanOutputRealizationTestAccess::UpdateNativeRuntimeSnapshotForTesting(system,
                                                                                      nativeSnapshot);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive())
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive())
         << "updating the runtime test snapshot must not mutate output ownership";
 
     WaylandVulkanOutputRealizationTestAccess::RefreshOutputEnvironmentForTesting(system);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive())
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive())
         << "owner loss occurred while refreshing output-environment state";
     const auto refreshedPolicySnapshots =
         system.GetVideoColorPolicyAuthority().GetPublished();
@@ -22123,7 +22123,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         refreshedPolicySnapshots->outputEnvironment.Identity();
     WaylandVulkanOutputRealizationTestAccess::UpdateNativeRuntimeSnapshotForTesting(
         system, contentSnapshot);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive())
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive())
         << "updating the content snapshot must not mutate output ownership";
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::DesiredRecipe(system)
                   .outputEnvironment.Identity(),
@@ -22131,7 +22131,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
     const auto sourcePolicy = renderManager.ResolveColorPolicy(picture);
     const auto ownerAfterColorPolicy =
-        transitionService.Observer().Coordinator().GetActive();
+        transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(ownerAfterColorPolicy)
         << "color-policy resolution must not mutate physical output ownership";
     EXPECT_EQ(ownerAfterColorPolicy->ownerIdentity, expectedPhysicalOutputOwner)
@@ -22145,11 +22145,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
     renderManager.UpdateSourceLifetimeEpoch(picture.identity.epoch,
                                             "PHASE6_SDR_CONTENT_PUBLICATION");
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive())
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive())
         << "source-lifetime publication must not revoke the committed physical output owner";
     renderManager.PublishQualifiedRuntimeContentRequirement(picture, sourcePolicy);
     const auto ownerAfterContentPublication =
-        transitionService.Observer().Coordinator().GetActive();
+        transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(ownerAfterContentPublication)
         << "content-requirement publication must not replace the committed physical output owner";
     EXPECT_EQ(ownerAfterContentPublication->ownerIdentity, expectedPhysicalOutputOwner);
@@ -22164,10 +22164,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
     const auto activeBeforeContent = system.GetPresentationTargetAuthority().Snapshot();
     ASSERT_TRUE(activeBeforeContent.active);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive())
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive())
         << "the active physical PQ target must have its exact coordinator owner before content "
            "changes its participant set";
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               expectedPhysicalOutputOwner);
     EXPECT_EQ(activeBeforeContent.active->identity.output.surfaceEncoding,
               OutputSurfaceEncoding::PQ);
@@ -22180,7 +22180,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(publication->rendererPolicyGeneration, systemPolicySnapshots->renderer.generation);
     EXPECT_EQ(publication->displayPolicyGeneration, systemPolicySnapshots->display.generation);
     EXPECT_EQ(publication->settingsPolicyGeneration, systemPolicySnapshots->settings.generation);
-    EXPECT_TRUE(systemPolicySnapshots->display.hdrEnabled);
+    EXPECT_TRUE(systemPolicySnapshots->display.hdrOutputRouteEnabled);
     EXPECT_TRUE(systemPolicySnapshots->display.pqBt2020);
     EXPECT_TRUE(systemPolicySnapshots->display.peakLuminanceNits);
     EXPECT_TRUE(systemPolicySnapshots->outputEnvironment.IsValidForDisplay(
@@ -22996,7 +22996,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << "the real SDR source policy has no exact executable route while both physical/current "
            "and staged VIDEO_GUI candidates are PQ";
     EXPECT_FALSE(heldVideoObservation->presentationCorrelation);
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending())
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending())
         << "do not fabricate an output-transition transaction for a participant-only change";
 
     // Continue through the ordinary scheduler/render/window-system bridge. The frame identity
@@ -23073,7 +23073,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           // creates neither an output command nor physical-presentation evidence.
           const auto currentFrame = renderManager.GetVideoPresentationInfo();
           const auto pta = system.GetPresentationTargetAuthority().Snapshot();
-          const auto* const active = transitionService.Observer().Coordinator().GetDrawableActive();
+          const auto* const active = transitionService.Authority().Coordinator().GetDrawableActive();
           const bool exactActiveCommand =
               !command.candidatePreparationScope && !command.candidateFrameAuthorization &&
               command.authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
@@ -23498,7 +23498,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const auto candidateTrace = CTestVulkanNativeTransportAccess::InspectCandidatePreparation(
         renderManager, *exactCandidateScope);
     ASSERT_TRUE(handedOffCandidateCommand)
-        << "the real output-shadow command must cross the deterministic platform handoff"
+        << "the real output-authority command must cross the deterministic platform handoff"
         << " candidateRecord=" << candidateTrace.candidateRecordPresent
         << " components=" << static_cast<unsigned int>(candidateTrace.candidateComponents)
         << " prepared=" << candidateTrace.candidatePrepared
@@ -23506,10 +23506,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << " requestPresent=" << candidateTrace.requestPresent
         << " requestCurrent=" << candidateTrace.requestCurrent
         << " requestIntentMatches=" << candidateTrace.requestIntentMatches
-        << " shadowCommand=" << candidateTrace.shadowCommandPresent
-        << " shadowCandidate=" << candidateTrace.shadowCommandCandidate
-        << " shadowPrepared=" << candidateTrace.shadowCommandPrepared
-        << " shadowGui=" << candidateTrace.shadowCommandGui
+        << " authorityCommand=" << candidateTrace.authorityCommandPresent
+        << " authorityCandidate=" << candidateTrace.authorityCommandCandidate
+        << " authorityPrepared=" << candidateTrace.authorityCommandPrepared
+        << " authorityGui=" << candidateTrace.authorityCommandGui
         << " mailboxEvent=" << candidateTrace.mailboxEventPresent
         << " mailboxCandidate=" << candidateTrace.mailboxEventCandidate
         << " mailboxTransportValid=" << candidateTrace.mailboxCommandTransportValid
@@ -23706,9 +23706,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               pqVideoCandidate->OwnerInstanceIdentity());
     EXPECT_EQ(qualifiedVideoObservation->candidateRuntimeGeneration,
               pqVideoCandidate->Generation());
-    const auto videoPending = transitionService.Observer().Coordinator().GetPending();
+    const auto videoPending = transitionService.Authority().Coordinator().GetPending();
     const auto ownerWhileVideoPending =
-        transitionService.Observer().Coordinator().GetActive();
+        transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(ownerWhileVideoPending)
         << "VIDEO_GUI candidate readiness must not unpublish its physical predecessor";
     EXPECT_EQ(ownerWhileVideoPending->ownerIdentity, expectedPhysicalOutputOwner);
@@ -23801,10 +23801,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << " candidatePrepared=" << candidatePreparationTrace.candidatePrepared
         << " candidateCorrelation=" << candidatePreparationTrace.candidateCorrelation
         << " activationDeferred=" << candidatePreparationTrace.activationDeferred
-        << " shadowCommand=" << candidatePreparationTrace.shadowCommandPresent
-        << ":" << candidatePreparationTrace.shadowCommandCandidate
-        << ":" << candidatePreparationTrace.shadowCommandPrepared
-        << ":" << candidatePreparationTrace.shadowCommandGui
+        << " authorityCommand=" << candidatePreparationTrace.authorityCommandPresent
+        << ":" << candidatePreparationTrace.authorityCommandCandidate
+        << ":" << candidatePreparationTrace.authorityCommandPrepared
+        << ":" << candidatePreparationTrace.authorityCommandGui
         << " mailboxEvent=" << candidatePreparationTrace.mailboxEventPresent
         << ":" << candidatePreparationTrace.mailboxEventCandidate
         << " frameRecord=" << videoTargetTrace.frameRecord
@@ -23832,7 +23832,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(videoPending->authorization.identity.sequence, picture.identity.sequence);
     EXPECT_EQ(videoPending->authorization.identity.timelineGeneration,
               picture.identity.timelineGeneration);
-    EXPECT_EQ(transitionService.Observer().Coordinator().Correlate(
+    EXPECT_EQ(transitionService.Authority().Coordinator().Correlate(
                   videoPending->transitionGeneration),
               qualifiedVideoObservation->presentationCorrelation);
     if (stopAfterVideoCandidateArm)
@@ -23983,7 +23983,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       state.autoComplete = true;
       // Match the application loop: player FrameMove runs before DriveRenderLoop even when the
       // window system cannot begin a frame during candidate activation. It drains accepted
-      // output-shadow commands through the same production observer path.
+      // output-authority commands through the same production observer path.
       playerFrameMove();
       bool renderPermissionReady{};
       bool began{};
@@ -24205,16 +24205,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << WaylandVulkanOutputRealizationTestAccess::OutputActivationDiagnostics(system)
                .ownerBindingMatchCount
         << " pendingCoordinator="
-        << static_cast<bool>(transitionService.Observer().Coordinator().GetPending())
+        << static_cast<bool>(transitionService.Authority().Coordinator().GetPending())
         << " pendingCoordinatorState="
-        << (transitionService.Observer().Coordinator().GetPending()
-                ? static_cast<int>(transitionService.Observer().Coordinator().GetPending()->state)
+        << (transitionService.Authority().Coordinator().GetPending()
+                ? static_cast<int>(transitionService.Authority().Coordinator().GetPending()->state)
                 : -1)
         << " coordinatorActive="
-        << static_cast<bool>(transitionService.Observer().Coordinator().GetActive())
+        << static_cast<bool>(transitionService.Authority().Coordinator().GetActive())
         << " coordinatorActiveOwner="
-        << (transitionService.Observer().Coordinator().GetActive()
-                ? transitionService.Observer().Coordinator().GetActive()->ownerIdentity.value
+        << (transitionService.Authority().Coordinator().GetActive()
+                ? transitionService.Authority().Coordinator().GetActive()->ownerIdentity.value
                 : 0)
         << " predecessorRuntimeOwner=" << exactActiveOwner->OwnerInstanceIdentity().value
         << " predecessorRuntimeGeneration=" << exactActiveOwner->Generation()
@@ -24232,7 +24232,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << " candidateOwner=" << pqVideoCandidate->OwnerInstanceIdentity().value
         << " pendingCorrelationMatchesRuntime="
         << (videoPending && pqVideoCandidate->OutputTransitionProvenance() &&
-            transitionService.Observer().Coordinator().Correlate(
+            transitionService.Authority().Coordinator().Correlate(
                 videoPending->transitionGeneration) ==
                 pqVideoCandidate->OutputTransitionProvenance())
         << " outputMailboxEmpty=" << transitionService.Mailbox().Empty()
@@ -24376,7 +24376,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     ASSERT_TRUE(videoSharedSurfaceDomain);
     EXPECT_EQ(videoSharedSurfaceDomain, exactActiveOwner->WaylandTarget()->SurfaceDomain());
     const auto videoPredecessorCoordinator =
-        transitionService.Observer().Coordinator().GetActive();
+        transitionService.Authority().Coordinator().GetActive();
     ASSERT_TRUE(videoPredecessorCoordinator);
     const auto videoPredecessorOwner = videoPredecessorCoordinator->ownerIdentity;
     EXPECT_EQ(videoPredecessorOwner, expectedPhysicalOutputOwner)
@@ -24432,8 +24432,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               pqVideoCandidate)
         << "execution handoff may precede presentation, but PTA must still identify the "
            "predecessor as physically ACTIVE";
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               expectedPhysicalOutputOwner)
         << "execution-current candidate is not physical-current before PRESENTED";
 
@@ -24495,8 +24495,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED);
     EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsPendingFirstPresentationAuthorityCurrent(
         system, *videoFpa));
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               expectedPhysicalOutputOwner)
         << "queued image-description work does not promote the successor";
 
@@ -24789,8 +24789,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(videoDescriptionAttached->drawable,
               pqVideoCandidate->WaylandTarget()->Target().Identity().drawable);
     EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::IsFirstPresentationPending(system));
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               expectedPhysicalOutputOwner)
         << "native present submission is not physical promotion";
     const auto afterVideoSubmit = system.GetPresentationTargetAuthority().Snapshot();
@@ -24973,13 +24973,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 ? static_cast<int>(videoFpa->runtimeOutputCandidateScope->request.participants)
                 : -1)
         << " pendingParticipants="
-        << (transitionService.Observer().Coordinator().GetPending()
-                ? static_cast<int>(transitionService.Observer().Coordinator().GetPending()
+        << (transitionService.Authority().Coordinator().GetPending()
+                ? static_cast<int>(transitionService.Authority().Coordinator().GetPending()
                                        ->contracts.participants)
                 : -1)
         << " pendingVideoTargetRequired="
-        << (transitionService.Observer().Coordinator().GetPending()
-                ? transitionService.Observer().Coordinator().GetPending()
+        << (transitionService.Authority().Coordinator().GetPending()
+                ? transitionService.Authority().Coordinator().GetPending()
                       ->contracts.videoRenderTargetRequired
                 : false)
         << " physicalPromotionRejection="
@@ -25028,9 +25028,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
                   system, videoPromotedPta.active->generation, videoPromotedPta.active->identity),
               pqVideoCandidate);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               videoFpa->reservation.coordinator.successorOwnerIdentity);
 
     if (firstPresentationSourceAdvances != 0)
@@ -25497,7 +25497,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 [&] {
                   RenderFrame(renderManager, false);
                   RenderFrame(renderManager, true);
-                  CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                  CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
                   system.PresentRender(true, false);
                 },
                 ApplicationOwnerLifecycleOptions{.completePriorTimeline = true,
@@ -25644,7 +25644,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(system.BeginRender());
           RenderFrame(renderManager, false);
           RenderFrame(renderManager, true);
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
           system.PresentRender(true, false);
           ASSERT_TRUE(system.EndRender());
 
@@ -25669,7 +25669,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_TRUE(system.BeginRender());
             RenderFrame(renderManager, false);
             RenderFrame(renderManager, true);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             system.PresentRender(true, false);
             ASSERT_TRUE(system.EndRender());
           }
@@ -25910,7 +25910,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                     ->LastCompositionDecisionForDiagnostics();
             RenderFrame(renderManager, false);
             RenderFrame(renderManager, true);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             system.PresentRender(true, false);
             if (!system.EndRender())
               return false;
@@ -26290,7 +26290,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               system, state, renderPermissionReady, renderBegan, [](bool) {}, [&] {
                 RenderFrame(renderManager, false);
                 RenderFrame(renderManager, true);
-                CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
                 system.PresentRender(true, false);
               },
               ApplicationOwnerLifecycleOptions{.completePriorTimeline = false,
@@ -26429,7 +26429,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     if (options.drawSchedulerVideo)
                       RenderFrame(renderManager, false);
                     RenderFrame(renderManager, true);
-                    CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                    CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
                     if (captureAStartBoundaries)
                     {
                       const auto scheduler = renderManager.GetVideoPresentationInfo();
@@ -27202,7 +27202,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_TRUE(system.BeginRender());
             RenderFrame(renderManager, false);
             RenderFrame(renderManager, true);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             system.PresentRender(true, false);
             ASSERT_TRUE(system.EndRender());
             if (qualifyPqCallbackRetainedPreparation)
@@ -27951,7 +27951,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 ASSERT_TRUE(system.BeginRender());
                 RenderFrame(renderManager, false);
                 RenderFrame(renderManager, true);
-                CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+                CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
                 system.PresentRender(true, false);
                 ASSERT_TRUE(system.EndRender());
                 CompleteTimeline(state);
@@ -28192,7 +28192,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   << "the selected exact queued composition must enter the ordinary render path";
               RenderFrame(renderManager, false);
               RenderFrame(renderManager, true);
-              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
               system.PresentRender(true, false);
               ASSERT_TRUE(system.EndRender());
               CompleteTimeline(state);
@@ -28567,6 +28567,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             const auto queuedGuiReferenceWhite =
                 mutablePqVideoCandidate->GuiReferenceWhiteNits();
             ASSERT_TRUE(queuedGuiReferenceWhite);
+            ASSERT_TRUE(futureBPreparationSnapshot)
+                << "the queued-B preparation identity must exist before envelope diagnostics";
             GTEST_LOG_(INFO) << "H4_QUEUED_GUI_ENVELOPE source="
                              << futureBPreparationSnapshot->workTicket.source.epoch << ':'
                              << futureBPreparationSnapshot->workTicket.source.sequence << ':'
@@ -28838,10 +28840,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(stopPhysicalBeforeDetach.active);
               EXPECT_FALSE(renderManager.TerminalVideoProducerHandoffQualification())
                   << "live RenderManager authority cannot seed a terminal producer handoff";
-              const auto preDetachShadow =
-                  CTestVulkanNativeTransportAccess::InspectOutputShadowState(renderManager);
+              const auto preDetachAuthority =
+                  CTestVulkanNativeTransportAccess::InspectOutputAuthorityState(renderManager);
               const auto& preDetachCoordinator =
-                  system.GetVideoOutputTransitionService().Observer().Coordinator();
+                  system.GetVideoOutputTransitionService().Authority().Coordinator();
               const auto preDetachCoordinatorActive = preDetachCoordinator.GetActive();
               auto* const stopBaselineOwner =
                   WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
@@ -28866,19 +28868,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                    stopBaselineOwner->WaylandTarget()->Target().IsReady())
                                << " coordinatorActive="
                                << system.GetVideoOutputTransitionService()
-                                      .Observer()
+                                      .Authority()
                                       .Coordinator()
                                       .GetActive()
                                       .has_value()
                                << " coordinatorPending="
                                << system.GetVideoOutputTransitionService()
-                                      .Observer()
+                                      .Authority()
                                       .Coordinator()
                                       .GetPending()
                                       .has_value()
-                               << " coordinatorTarget=" << preDetachShadow.activeTargetGeneration
-                               << ":" << preDetachShadow.activeSurfaceGeneration << ":"
-                               << preDetachShadow.activeDrawable
+                               << " coordinatorTarget=" << preDetachAuthority.activeTargetGeneration
+                               << ":" << preDetachAuthority.activeSurfaceGeneration << ":"
+                               << preDetachAuthority.activeDrawable
                                << " coordinatorParticipants="
                                << (preDetachCoordinatorActive
                                        ? static_cast<int>(preDetachCoordinatorActive->contracts
@@ -28916,13 +28918,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                              .videoRenderTargetRequired
                                        : false)
                                << " coordinatorOutputGeneration="
-                               << preDetachShadow.activeOutputGeneration
-                               << " coordinatorOwner=" << preDetachShadow.activeOwner;
+                               << preDetachAuthority.activeOutputGeneration
+                               << " coordinatorOwner=" << preDetachAuthority.activeOwner;
               CScopedVulkanTestProcessThread processThread;
               if (qualifyStopBaselineAdoption)
               {
                 const auto liveCoordinator =
-                    system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+                    system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
                 ASSERT_TRUE(liveCoordinator);
                 EXPECT_EQ(liveCoordinator->contracts.participants,
                           OutputParticipantComposition::VIDEO_GUI);
@@ -28944,8 +28946,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                      "video authorization";
               GTEST_LOG_(INFO) << "STOP_TO_GUI_TERMINAL_PRODUCER qualification="
                                << *terminalProducerQualification;
-              const auto postUnInitShadow =
-                  CTestVulkanNativeTransportAccess::InspectOutputShadowState(renderManager);
+              const auto postUnInitAuthority =
+                  CTestVulkanNativeTransportAccess::InspectOutputAuthorityState(renderManager);
               const auto postUnInitTargets = system.GetPresentationTargetAuthority().Snapshot();
               GTEST_LOG_(INFO)
                   << "STOP_TO_GUI_POST_UNINIT requestGeneration="
@@ -28964,19 +28966,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   << (postUnInitTargets.preparing
                           ? postUnInitTargets.preparing->generation.value
                           : 0)
-                  << " baseline=" << postUnInitShadow.baseline
-                  << " coordinatorActive=" << postUnInitShadow.active
-                  << " coordinatorPending=" << postUnInitShadow.pending
-                  << " activeOwner=" << postUnInitShadow.activeOwner
-                  << " activeOutputGeneration=" << postUnInitShadow.activeOutputGeneration
+                  << " baseline=" << postUnInitAuthority.baseline
+                  << " coordinatorActive=" << postUnInitAuthority.active
+                  << " coordinatorPending=" << postUnInitAuthority.pending
+                  << " activeOwner=" << postUnInitAuthority.activeOwner
+                  << " activeOutputGeneration=" << postUnInitAuthority.activeOutputGeneration
                   << " activeTransitionGeneration="
-                  << postUnInitShadow.activeTransitionGeneration << " activeTarget="
-                  << postUnInitShadow.activeTargetGeneration << ":"
-                  << postUnInitShadow.activeSurfaceGeneration << ":"
-                  << postUnInitShadow.activeDrawable << " activeDrawablePhysical="
-                  << postUnInitShadow.activeDrawablePhysical << " pendingTransition="
-                  << postUnInitShadow.pendingTransitionGeneration << " pendingState="
-                  << postUnInitShadow.pendingState;
+                  << postUnInitAuthority.activeTransitionGeneration << " activeTarget="
+                  << postUnInitAuthority.activeTargetGeneration << ":"
+                  << postUnInitAuthority.activeSurfaceGeneration << ":"
+                  << postUnInitAuthority.activeDrawable << " activeDrawablePhysical="
+                  << postUnInitAuthority.activeDrawablePhysical << " pendingTransition="
+                  << postUnInitAuthority.pendingTransitionGeneration << " pendingState="
+                  << postUnInitAuthority.pendingState;
               if (qualifyStopBaselineAdoption)
               {
                 ASSERT_TRUE(postUnInitTargets.active);
@@ -29005,7 +29007,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     WaylandVulkanOutputRealizationTestAccess::OutputPreparationFactsDiagnostic(
                         system);
                 const auto& baselineCoordinator =
-                    system.GetVideoOutputTransitionService().Observer().Coordinator();
+                    system.GetVideoOutputTransitionService().Authority().Coordinator();
                 const auto adoptedBaseline = baselineCoordinator.GetActive();
                 GTEST_LOG_(INFO)
                     << "STOP_TO_GUI_EXPLICIT_BASELINE status=" << baselineStatus
@@ -29110,7 +29112,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               state.autoComplete = true;
               system.ProgressRuntimeStateBeforeRender();
               const auto postCompletionBaseline =
-                  system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+                  system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
               ASSERT_TRUE(postCompletionBaseline)
                   << "the surviving owner must adopt the exact physical baseline after producer "
                      "completion, before graph detachment removes the structural graph marker";
@@ -29347,7 +29349,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               // active coordinator record—not a repeated publication call—is the authority.
               system.ProgressRuntimeStateBeforeRender();
               const auto terminalBaselineCoordinator =
-                  system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+                  system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
               ASSERT_TRUE(terminalBaselineCoordinator);
               ASSERT_TRUE(terminalBaselineCoordinator->targetUse);
               EXPECT_TRUE(
@@ -29491,8 +29493,8 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               }
               if (!stopSuccessorAuthority)
               {
-                const auto progressedShadow =
-                    CTestVulkanNativeTransportAccess::InspectOutputShadowState(renderManager);
+                const auto progressedAuthority =
+                    CTestVulkanNativeTransportAccess::InspectOutputAuthorityState(renderManager);
                 const auto pta = system.GetPresentationTargetAuthority().Snapshot();
                 const auto* const staged =
                     WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
@@ -29577,18 +29579,18 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                             : false)
                     << " retainedEncodedOutputSlots=";
                 GTEST_LOG_(INFO)
-                    << "STOP_TO_GUI_OUTPUT_SHADOW_AFTER_PROGRESS baseline="
-                    << progressedShadow.baseline << " active=" << progressedShadow.active
-                    << " pending=" << progressedShadow.pending << " activeOwner="
-                    << progressedShadow.activeOwner << " activeOutputGeneration="
-                    << progressedShadow.activeOutputGeneration << " activeTransitionGeneration="
-                    << progressedShadow.activeTransitionGeneration << " activeTarget="
-                    << progressedShadow.activeTargetGeneration << ":"
-                    << progressedShadow.activeSurfaceGeneration << ":"
-                    << progressedShadow.activeDrawable << " activeDrawablePhysical="
-                    << progressedShadow.activeDrawablePhysical << " pendingTransition="
-                    << progressedShadow.pendingTransitionGeneration << " pendingState="
-                    << progressedShadow.pendingState;
+                    << "STOP_TO_GUI_OUTPUT_AUTHORITY_AFTER_PROGRESS baseline="
+                    << progressedAuthority.baseline << " active=" << progressedAuthority.active
+                    << " pending=" << progressedAuthority.pending << " activeOwner="
+                    << progressedAuthority.activeOwner << " activeOutputGeneration="
+                    << progressedAuthority.activeOutputGeneration << " activeTransitionGeneration="
+                    << progressedAuthority.activeTransitionGeneration << " activeTarget="
+                    << progressedAuthority.activeTargetGeneration << ":"
+                    << progressedAuthority.activeSurfaceGeneration << ":"
+                    << progressedAuthority.activeDrawable << " activeDrawablePhysical="
+                    << progressedAuthority.activeDrawablePhysical << " pendingTransition="
+                    << progressedAuthority.pendingTransitionGeneration << " pendingState="
+                    << progressedAuthority.pendingState;
                 if (retainedRuntime && retainedRuntime->PqOutputGraph())
                 {
                   const auto& pool = retainedRuntime->PqOutputGraph()->Targets();
@@ -29640,7 +29642,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system);
                 const auto candidatePta = system.GetPresentationTargetAuthority().Snapshot();
                 const auto pendingOutput =
-                    transitionService.Observer().Coordinator().GetPending();
+                    transitionService.Authority().Coordinator().GetPending();
                 const auto candidatePreparation =
                     candidateRuntime && candidateRuntime->CompositionGraph()
                         ? candidateRuntime->CompositionGraph()->ObserveLogicalPreparation()
@@ -29976,7 +29978,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               if (qualifyStablePromotedGuiRuntime)
               {
                 const auto& promotedCoordinator =
-                    system.GetVideoOutputTransitionService().Observer().Coordinator();
+                    system.GetVideoOutputTransitionService().Authority().Coordinator();
                 ASSERT_TRUE(promotedCoordinator.GetActive());
                 EXPECT_FALSE(promotedCoordinator.GetPending())
                     << "the exact activation must terminalize its correlated coordinator "
@@ -30117,7 +30119,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                     : system.GetVideoOutputTransitionService().OwnerBindingsForRuntimeOwner(
                           *retiredOwner);
                 const auto activeOutput =
-                    system.GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+                    system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
                 ASSERT_TRUE(activeOutput);
                 for (const auto& binding : bindings)
                 {
@@ -31007,7 +31009,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               RenderFrame(renderManager, true);
               ASSERT_EQ(renderManager.GetVideoPresentationWorkTicketState(issue.ticket),
                         VideoPresentationWorkTicketState::REVOKED);
-              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
               system.PresentRender(true, false);
               ASSERT_TRUE(system.EndRender());
               const auto& runtimeDisposition =
@@ -31053,7 +31055,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_TRUE(system.BeginRender());
             RenderFrame(renderManager, false);
             RenderFrame(renderManager, true);
-            CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+            CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
             system.PresentRender(true, false);
             ASSERT_TRUE(system.EndRender());
             EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(issue.ticket),
@@ -31142,7 +31144,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               RenderFrame(renderManager, false);
               RenderFrame(renderManager, true);
               traceAOwnerBoundary("AFTER_RENDER");
-              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
               system.PresentRender(true, false);
               traceAOwnerBoundary("AFTER_PRESENT");
               ASSERT_TRUE(system.EndRender());
@@ -31454,6 +31456,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               preparedVideoGuiAdoptedByOwner = true;
               if (qualifyQueuedGuiWatermarkProvenance)
               {
+                ASSERT_TRUE(futureBPreparationSnapshot)
+                    << "the exact queued-B preparation snapshot must exist before its GUI envelope "
+                       "is observed";
+                ASSERT_TRUE(queuedGuiIdentityUnderTest)
+                    << "the GUI_NAVIGATION producer snapshot must be captured before envelope "
+                       "adoption is checked";
                 const auto exactAdoptedGuiIdentity =
                     mutablePqVideoCandidate->GuiGraph()->Targets().CurrentContentIdentity();
                 ASSERT_TRUE(exactAdoptedGuiIdentity);
@@ -31510,7 +31518,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   newlyPublishedOutput->workTicket == std::optional{issue.ticket})
                 issue.outputCompletion = newlyPublishedOutput->completion;
               observeTicket("after-render-calls");
-              CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+              CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
               observeTicket("after-mailbox-drain");
             }
           const uint32_t compositionSubmissionsBeforeLatePresent =
@@ -31541,8 +31549,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             exactOutputReady = issue.output.IsValid();
             if (qualifyFutureTBeforeCurrentSelection && index == 1)
             {
+              ASSERT_TRUE(futureBPreparationSnapshot)
+                  << "the queued-B preparation snapshot must survive owner callback boundaries";
               ASSERT_EQ(issue.source, futureBPreparationSnapshot->workTicket.source);
-              ASSERT_TRUE(futureBPreparationSnapshot);
               ASSERT_EQ(issue.ticket, futureBPreparationSnapshot->workTicket);
               if (qualifyQueuedGuiWatermarkProvenance)
               {
@@ -31972,7 +31981,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << " candidatePrepared=" << progressedCandidate.candidatePrepared
             << " candidateCorrelation=" << progressedCandidate.candidateCorrelation
             << " candidatePendingHandoff=" << progressedCandidate.mailboxPendingCount
-            << " shadowCommand=" << progressedCandidate.shadowCommandPresent
+            << " authorityCommand=" << progressedCandidate.authorityCommandPresent
             << " candidateScopeLatest="
             << (system.GetVideoOutputPreparationAuthority().CandidateScope().has_value())
             << " renderSystemBundleOwner="
@@ -32236,7 +32245,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(system.BeginRender());
           RenderFrame(renderManager, false);
           RenderFrame(renderManager, true);
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
           system.PresentRender(true, false);
           ASSERT_TRUE(system.EndRender());
           const auto* const publicationAfterDisposition =
@@ -32594,7 +32603,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           ASSERT_TRUE(system.BeginRender());
           RenderFrame(renderManager, false);
           RenderFrame(renderManager, true);
-          CTestVulkanNativeTransportAccess::DrainOutputShadowMailbox(renderManager);
+          CTestVulkanNativeTransportAccess::DrainOutputAuthorizationMailbox(renderManager);
           system.PresentRender(true, false);
           ASSERT_TRUE(system.EndRender());
           ASSERT_EQ(state.presents, presentCount + 1)
@@ -33179,7 +33188,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(retainedVideoPredecessor->OwnerInstanceIdentity(), videoPredecessorRuntimeOwner);
     EXPECT_EQ(retainedVideoPredecessor->Generation(), videoPredecessorRuntimeGeneration);
     const auto videoGuiOutputOwner =
-        transitionService.Observer().Coordinator().GetActive()->ownerIdentity;
+        transitionService.Authority().Coordinator().GetActive()->ownerIdentity;
     const auto predecessorCommandObservationBeforeDetach =
         retainedVideoPredecessor->ObserveRuntimeCommands();
     const auto commandInventoryBeforeDetach =
@@ -33449,7 +33458,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               predecessorSwapchainDestroyCount)
         << "a pending exact WSI release must retain the predecessor-specific swapchain";
     const auto predecessorBindingsWhileReleasePending =
-        transitionService.Observer().OwnerBindingsFor(videoPredecessorOwner);
+        transitionService.Authority().OwnerBindingsFor(videoPredecessorOwner);
     ASSERT_FALSE(predecessorBindingsWhileReleasePending.empty());
     EXPECT_TRUE(std::none_of(predecessorBindingsWhileReleasePending.begin(),
                              predecessorBindingsWhileReleasePending.end(),
@@ -33650,7 +33659,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               pqVideoCandidate);
     EXPECT_EQ(pqVideoCandidate->State(), VulkanRuntimeState::ACTIVE);
     const auto videoPredecessorBindings =
-        transitionService.Observer().OwnerBindingsFor(videoPredecessorOwner);
+        transitionService.Authority().OwnerBindingsFor(videoPredecessorOwner);
     ASSERT_FALSE(videoPredecessorBindings.empty());
     for (const auto& binding : videoPredecessorBindings)
     {
@@ -33873,10 +33882,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(reversePromotedPta.retiring->generation, reverseFpa->predecessorTarget->generation);
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system),
               reverseGuiCandidate);
-    ASSERT_TRUE(transitionService.Observer().Coordinator().GetActive());
-    EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity,
+    ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+    EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
               reverseFpa->reservation.coordinator.successorOwnerIdentity);
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
 
     WaylandVulkanOutputRealizationTestAccess::ProgressPresentationTargetRetirement(system);
     const auto reverseTerminal = system.GetPresentationTargetAuthority().Snapshot();
@@ -33970,7 +33979,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         << "VIDEO_GUI predecessor retirement must preserve the successor's native Wayland surface";
     EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system), nullptr);
     const auto retiredVideoBindings =
-        transitionService.Observer().OwnerBindingsFor(videoGuiOutputOwner);
+        transitionService.Authority().OwnerBindingsFor(videoGuiOutputOwner);
     ASSERT_FALSE(retiredVideoBindings.empty());
     for (const auto& binding : retiredVideoBindings)
     {
@@ -35585,6 +35594,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       },
       .frameOrdering = {
           .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedNearDueOutput = true,
       },
       .compositionProgress = {
           .qualifyFutureTBeforeCurrentSelection = true,

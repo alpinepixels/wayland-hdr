@@ -169,7 +169,7 @@ std::string ToString(const VideoColorSemanticCandidate& candidate)
       "SOURCE[classification={} primaries={}({}) transfer={}({}) matrix={}({}) range={}({}) "
       "staticMetadata=[{}] "
       "hdr10Plus={} dolbyVisionRpu={} dvProfile={} reshape={}] "
-      "DISPLAY[valid={} generation={} hdr={} pq={} hlg={} hdr10Plus={} dv={} min={} peak={}] "
+      "DISPLAY[valid={} generation={} hdrRoute={} pqCapability={} compositorHdrWitness={} hlg={} hdr10Plus={} dv={} min={} peak={}] "
       "POLICY[disposition={} execution={} fallback={} reason={} path={} reshape={} toneMap={} "
       "dynamic={} requestPresent={} requestValid={} generations={}/{}/{}] "
       "RENDER_TARGET[encoding={} mode={} min={} peak={} luminanceSource={}] "
@@ -187,7 +187,11 @@ std::string ToString(const VideoColorSemanticCandidate& candidate)
       ToString(source.dolbyVisionRpu),
       source.dolbyVisionProfile ? fmt::format("PRESENT({})", *source.dolbyVisionProfile) : "ABSENT",
       static_cast<int>(source.dolbyVisionReshape), display.generation != 0, display.generation,
-      display.hdrEnabled, display.pqBt2020, static_cast<int>(display.hlg), display.hdr10Plus,
+      display.hdrOutputRouteEnabled, display.pqBt2020,
+      display.compositorOutputHdrState
+          ? (*display.compositorOutputHdrState ? "WITNESS_HDR" : "WITNESS_SDR")
+          : "WITNESS_UNKNOWN",
+      static_cast<int>(display.hlg), display.hdr10Plus,
       display.nativeDolbyVision,
       display.minimumLuminanceNits ? fmt::format("PRESENT({})", *display.minimumLuminanceNits)
                                    : "ABSENT",

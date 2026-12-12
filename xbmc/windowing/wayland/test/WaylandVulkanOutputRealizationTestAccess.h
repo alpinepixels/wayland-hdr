@@ -1596,7 +1596,7 @@ public:
   {
     auto& service = system.GetVideoOutputTransitionService();
     std::lock_guard lock(service.Mutex());
-    const auto& coordinator = service.Observer().Coordinator();
+    const auto& coordinator = service.Authority().Coordinator();
     const auto& pending = coordinator.GetPending();
     return pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
   }

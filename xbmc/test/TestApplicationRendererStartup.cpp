@@ -5,7 +5,7 @@
 
 #include "application/ApplicationRendererSelection.h"
 #include "application/ApplicationPresentationPolicy.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 #include "rendering/gl/RenderSystemGL.h"
 #include "windowing/WindowSystemFactory.h"
 #include "windowing/wayland/WinSystemWaylandEGLContextGL.h"

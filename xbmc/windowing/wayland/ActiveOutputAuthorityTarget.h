@@ -10,7 +10,7 @@
 
 #include "ActivationMailboxAuthorityTarget.h"
 #include "ImageDescriptionPreparation.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1606,7 +1606,7 @@ public:
 
     // F-01 can advance the logical output without a second image-description
     // mutation. A READY GUI candidate joins this same locked equivalent-
-    // successor commit; it is never independently installed by the shadow
+    // successor commit; it is never independently installed by the authority
     // coordinator or the GL backend.
     KODI::VIDEO::GuiCompositeParticipantStatus guiStatus{
         KODI::VIDEO::GuiCompositeParticipantStatus::ACCEPTED};

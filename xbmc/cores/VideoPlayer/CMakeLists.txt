@@ -44,7 +44,7 @@ set(SOURCES AudioSinkAE.cpp
             PresentationTargetRealization.cpp
             VideoOutputCoordinator.cpp
             VideoOutputPreparationCollector.cpp
-            VideoOutputShadow.cpp
+            VideoOutputAuthority.cpp
             VideoPlayer.cpp
             VideoPlayerAudio.cpp
             VideoPlayerAudioID3.cpp
@@ -102,7 +102,7 @@ set(HEADERS AudioSinkAE.h
             VideoOutputContractBuilder.h
             VideoOutputCoordinator.h
             VideoOutputPreparationCollector.h
-            VideoOutputShadow.h
+            VideoOutputAuthority.h
             VideoPlayer.h
             VideoPlayerAudio.h
             VideoPlayerAudioID3.h

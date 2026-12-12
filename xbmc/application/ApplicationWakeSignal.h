@@ -36,7 +36,7 @@ enum class ApplicationWakeReason : std::uint16_t
   PRESENTATION_CANDIDATE = 14,
   RENDER_MANAGER_MAINTENANCE = 15,
   RENDER_MANAGER_RETIREMENT = 16,
-  OUTPUT_SHADOW_MAILBOX = 17, // Wake-only: drain after platform callbacks, not GUI/media work.
+  OUTPUT_AUTHORITY_MAILBOX = 17, // Wake-only: drain after platform callbacks, not GUI/media work.
   PLAYER_CACHE_LEVEL = 18, // Routine percentage change, not a buffering transition.
   COUNT,
 };
@@ -534,7 +534,7 @@ private:
              ReasonBit(ApplicationWakeReason::GPU_COMPLETION) |
              ReasonBit(ApplicationWakeReason::RENDER_MANAGER_MAINTENANCE) |
              ReasonBit(ApplicationWakeReason::RENDER_MANAGER_RETIREMENT) |
-             ReasonBit(ApplicationWakeReason::OUTPUT_SHADOW_MAILBOX));
+             ReasonBit(ApplicationWakeReason::OUTPUT_AUTHORITY_MAILBOX));
   }
 
   Generation LatestGenerationLocked(ReasonMask reasons) const noexcept

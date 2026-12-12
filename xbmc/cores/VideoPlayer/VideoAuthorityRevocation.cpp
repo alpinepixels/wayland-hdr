@@ -18,13 +18,13 @@ namespace
 {
 constexpr VideoAuthorityRevocationScope PRESENTATION_OUTPUT_SCOPES =
     VideoAuthorityRevocationScope::PRESENTATION | VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-    VideoAuthorityRevocationScope::OUTPUT_SHADOW;
+    VideoAuthorityRevocationScope::OUTPUT_AUTHORITY;
 
 constexpr VideoAuthorityRevocationScope PREPARATION_AWARE_PRESENTATION_OUTPUT_SCOPES =
     PRESENTATION_OUTPUT_SCOPES | VideoAuthorityRevocationScope::PLATFORM_PREPARATION;
 
 constexpr VideoAuthorityRevocationScope PREPARATION_AWARE_OUTPUT_SCOPES =
-    VideoAuthorityRevocationScope::CURRENT_OUTPUT | VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+    VideoAuthorityRevocationScope::CURRENT_OUTPUT | VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
     VideoAuthorityRevocationScope::PLATFORM_PREPARATION;
 
 constexpr std::optional<VideoAuthorityRevocationScope> RequiredScopes(
@@ -51,12 +51,12 @@ constexpr std::optional<VideoAuthorityRevocationScope> RequiredScopes(
              VideoAuthorityRevocationScope::OUTPUT_TRANSITION;
     case VideoAuthorityRevocationEvent::NEWER_OUTPUT_AUTHORIZATION:
       return VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-             VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
              VideoAuthorityRevocationScope::OUTPUT_TRANSITION;
     case VideoAuthorityRevocationEvent::PLATFORM_CAPABILITY_LOSS:
     case VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT:
       return VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-             VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+             VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
              VideoAuthorityRevocationScope::PLATFORM_PREPARATION;
     case VideoAuthorityRevocationEvent::FLUSH_PRESERVE:
       return PREPARATION_AWARE_OUTPUT_SCOPES |
@@ -78,7 +78,7 @@ constexpr std::array<ScopeName, 7> SCOPE_NAMES{{
     {VideoAuthorityRevocationScope::PRESENTATION, "PRESENTATION"},
     {VideoAuthorityRevocationScope::ADMISSION, "ADMISSION"},
     {VideoAuthorityRevocationScope::CURRENT_OUTPUT, "CURRENT_OUTPUT"},
-    {VideoAuthorityRevocationScope::OUTPUT_SHADOW, "OUTPUT_SHADOW"},
+    {VideoAuthorityRevocationScope::OUTPUT_AUTHORITY, "OUTPUT_AUTHORITY"},
     {VideoAuthorityRevocationScope::POLICY_QUALIFICATION, "POLICY_QUALIFICATION"},
     {VideoAuthorityRevocationScope::OUTPUT_TRANSITION, "OUTPUT_TRANSITION"},
     {VideoAuthorityRevocationScope::PLATFORM_PREPARATION, "PLATFORM_PREPARATION"},
@@ -109,7 +109,7 @@ const std::vector<Target> TARGETS{
     Target::ADMISSION_SUBMISSION,
     Target::CURRENT_PRESENTATION,
     Target::POLICY_INPUT_SNAPSHOT_AUTHORITY,
-    Target::OUTPUT_SHADOW_AUTHORIZATION,
+    Target::OUTPUT_AUTHORIZATION,
     Target::OUTPUT_PREPARATION_COLLECTOR,
     Target::PREPARING_RESOURCE_OWNER,
     Target::SURFACE_ACTIVATION_MAILBOX,
@@ -125,7 +125,7 @@ constexpr Binding ExpectedBinding(Target target)
     case Target::ADMISSION_SUBMISSION:
     case Target::CURRENT_PRESENTATION:
     case Target::POLICY_INPUT_SNAPSHOT_AUTHORITY:
-    case Target::OUTPUT_SHADOW_AUTHORIZATION:
+    case Target::OUTPUT_AUTHORIZATION:
     case Target::OUTPUT_PREPARATION_COLLECTOR:
       return Binding::CURRENTLY_REQUIRED;
     case Target::PREPARING_RESOURCE_OWNER:
@@ -158,7 +158,7 @@ constexpr Rule Optional(Target target, bool cleanup = false)
 const std::vector<Rule> TIMELINE_RULES{
     Required(Target::ADMISSION_SUBMISSION),
     Required(Target::CURRENT_PRESENTATION, true),
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -171,7 +171,7 @@ const std::vector<Rule> TERMINAL_RULES{
     Required(Target::ADMISSION_SUBMISSION),
     Required(Target::CURRENT_PRESENTATION, true),
     Required(Target::POLICY_INPUT_SNAPSHOT_AUTHORITY),
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -182,7 +182,7 @@ const std::vector<Rule> TERMINAL_RULES{
 
 const std::vector<Rule> PRESENTATION_RULES{
     Required(Target::CURRENT_PRESENTATION, true),
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
     Required(Target::IMAGE_DESCRIPTION_ACTIVATION_MAILBOX, true),
     Required(Target::ACTIVE_OUTPUT_RESOURCE_AUTHORITY, true),
@@ -193,7 +193,7 @@ const std::vector<Rule> RECONFIGURE_RULES{
     Required(Target::ADMISSION_SUBMISSION),
     Required(Target::CURRENT_PRESENTATION, true),
     Required(Target::POLICY_INPUT_SNAPSHOT_AUTHORITY),
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -204,7 +204,7 @@ const std::vector<Rule> RECONFIGURE_RULES{
 
 const std::vector<Rule> POLICY_RULES{
     Required(Target::POLICY_INPUT_SNAPSHOT_AUTHORITY),
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -214,7 +214,7 @@ const std::vector<Rule> POLICY_RULES{
 };
 
 const std::vector<Rule> OUTPUT_RULES{
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -223,16 +223,16 @@ const std::vector<Rule> OUTPUT_RULES{
     Optional(Target::CLEANUP_OBLIGATION_REPORTER, true),
 };
 
-// A newer exact frame invalidates the old output-shadow authorization, but is
+// A newer exact frame invalidates the old output-authority authorization, but is
 // not by itself evidence that collector facts or any physical output resource
 // lifetime changed. Physical invalidation remains owned by policy, adapter,
 // platform, surface, reconfigure, reset, timeline and terminal events.
 const std::vector<Rule> NEWER_OUTPUT_RULES{
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
 };
 
 const std::vector<Rule> PLATFORM_RULES{
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -246,7 +246,7 @@ const std::vector<Rule> PLATFORM_RULES{
 // longer be able to publish or activate.
 const std::vector<Rule> FLUSH_PRESERVE_RULES{
     Required(Target::POLICY_INPUT_SNAPSHOT_AUTHORITY),
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -259,7 +259,7 @@ const std::vector<Rule> FLUSH_PRESERVE_RULES{
 const std::vector<Rule> FLUSH_INVALIDATE_RULES{
     Required(Target::CURRENT_PRESENTATION, true),
     Required(Target::POLICY_INPUT_SNAPSHOT_AUTHORITY),
-    Required(Target::OUTPUT_SHADOW_AUTHORIZATION),
+    Required(Target::OUTPUT_AUTHORIZATION),
     Required(Target::OUTPUT_PREPARATION_COLLECTOR),
     Required(Target::PREPARING_RESOURCE_OWNER, true),
     Required(Target::SURFACE_ACTIVATION_MAILBOX, true),
@@ -957,8 +957,8 @@ const char* ToString(VideoAuthorityRevocationTarget target)
       return "CURRENT_PRESENTATION";
     case Target::POLICY_INPUT_SNAPSHOT_AUTHORITY:
       return "POLICY_INPUT_SNAPSHOT_AUTHORITY";
-    case Target::OUTPUT_SHADOW_AUTHORIZATION:
-      return "OUTPUT_SHADOW_AUTHORIZATION";
+    case Target::OUTPUT_AUTHORIZATION:
+      return "OUTPUT_AUTHORIZATION";
     case Target::OUTPUT_PREPARATION_COLLECTOR:
       return "OUTPUT_PREPARATION_COLLECTOR";
     case Target::PREPARING_RESOURCE_OWNER:

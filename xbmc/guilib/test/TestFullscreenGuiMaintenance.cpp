@@ -697,7 +697,7 @@ TEST(TestFullscreenGuiMaintenance, NativeOwnerMediaReasonsRemainIndependent)
   CApplicationWakeSignal wake;
   const auto generation = wake.Snapshot();
   const auto guiWork = wake.SnapshotGuiWork();
-  wake.Notify(Reason::OUTPUT_SHADOW_MAILBOX);
+  wake.Notify(Reason::OUTPUT_AUTHORITY_MAILBOX);
   EXPECT_NE(wake.Snapshot(), generation);
   EXPECT_EQ(wake.SnapshotGuiWork(), guiWork);
 }
