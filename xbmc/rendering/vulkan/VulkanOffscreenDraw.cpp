@@ -153,8 +153,8 @@ void VulkanOffscreenDraw::Contain() noexcept
 {
   if (m_target)
   {
-    if (m_target->m_image)
-      m_target->m_image->AbandonForDeviceTeardown();
+    if (m_target->Image())
+      m_target->Image()->AbandonForDeviceTeardown();
   }
   if (m_pipeline)
     m_pipeline->AbandonForDeviceTeardown();

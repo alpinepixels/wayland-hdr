@@ -552,6 +552,28 @@ std::optional<VulkanGuiCompletedTargetLease> VulkanGuiTargetPool::
   return std::nullopt;
 }
 
+bool VulkanGuiTargetPool::RegisterLibplaceboGuiImage(
+    const VulkanGuiCompletedTargetLease& lease, VulkanLibplaceboBackend& backend) noexcept
+{
+  auto* slot = Find(lease.m_identity);
+  const auto* consumer = FindConsumer(lease);
+  if (!slot || !consumer || consumer->pending || consumer->completionRecorded ||
+      slot->state != VulkanGuiTargetSlotState::CONSUMER_OWNED || !slot->contentValid ||
+      slot->contentGeneration == 0 || slot->contentGeneration != lease.m_contentGeneration ||
+      !slot->target || slot->target->State() != VulkanOffscreenTargetState::READY ||
+      slot->target->ExecutionContext() != m_executionContext ||
+      slot->target->ImageGeneration() != slot->identity.targetGeneration ||
+      !slot->target->Image() || !slot->target->Image()->IsValid() ||
+      lease.m_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+      slot->target->Image()->Layout() != lease.m_layout ||
+      !VulkanGuiWorkingTargetContract::Matches(*slot->target) ||
+      slot->guiToken.IsValid() || slot->pixelProbeToken.IsValid() || slot->pixelProbe ||
+      std::any_of(slot->consumers.begin(), slot->consumers.end(),
+                  [](const ConsumerUse& use) { return use.pending || use.completionRecorded; }))
+    return false;
+  return slot->target->RegisterLibplaceboGuiImage(backend);
+}
+
 bool VulkanGuiTargetPool::HasCurrentContent() const noexcept
 {
   if (!m_currentContentSlot || *m_currentContentSlot >= m_slots.size())

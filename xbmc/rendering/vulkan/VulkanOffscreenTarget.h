@@ -8,6 +8,8 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+class VulkanLibplaceboBackend;
+class VulkanLibplaceboGuiImage;
 
 enum class VulkanOffscreenTargetState
 {
@@ -84,8 +86,8 @@ public:
   VulkanOffscreenTarget& operator=(VulkanOffscreenTarget&& other) noexcept;
 
   [[nodiscard]] VulkanOffscreenTargetState State() const noexcept { return m_state; }
-  [[nodiscard]] VulkanOwnedImage* Image() noexcept { return m_image.get(); }
-  [[nodiscard]] const VulkanOwnedImage* Image() const noexcept { return m_image.get(); }
+  [[nodiscard]] VulkanOwnedImage* Image() noexcept { return m_image; }
+  [[nodiscard]] const VulkanOwnedImage* Image() const noexcept { return m_image; }
   [[nodiscard]] uint64_t ImageGeneration() const noexcept;
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept { m_commandOrigin = origin; }
   [[nodiscard]] const VulkanCommandOrigin& CommandOrigin() const noexcept
@@ -131,7 +133,15 @@ private:
       VulkanCommandPollStatus status) noexcept;
   void Contain() noexcept;
 
-  std::unique_ptr<VulkanOwnedImage> m_image;
+  //! Only the GUI pool may register an already completed, native-held image.
+  [[nodiscard]] bool RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& backend) noexcept;
+
+  // Exactly one of these owns the allocation. The stable non-owning image
+  // pointer follows that owner across promotion and target moves. The native
+  // rendering path retains its direct image access; no second image is made.
+  std::unique_ptr<VulkanOwnedImage> m_nativeImage;
+  std::shared_ptr<VulkanLibplaceboGuiImage> m_guiImage;
+  VulkanOwnedImage* m_image{};
   VulkanCommandPool* m_commandPool{};
   VulkanCompletionAuthority* m_completion{};
   GraphicsExecutionContextIdentity m_executionContext;

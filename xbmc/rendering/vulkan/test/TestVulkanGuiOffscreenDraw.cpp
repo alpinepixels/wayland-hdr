@@ -8,6 +8,7 @@
 #include "rendering/vulkan/VulkanGuiTargetPool.h"
 #include "rendering/vulkan/VulkanGuiTextureUpload.h"
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
+#include "rendering/vulkan/VulkanLibplaceboBackend.h"
 #include "rendering/vulkan/VulkanQualificationShaders.h"
 #include "rendering/vulkan/test/VulkanGuiTextureTestRenderSystem.h"
 #include "utils/MemUtils.h"
@@ -113,6 +114,47 @@ struct State
   VkImageLayout pixelCopyLayout{VK_IMAGE_LAYOUT_UNDEFINED};
 };
 State* state{};
+
+// Native-held registration only: these fakes deliberately expose no rendering
+// or submission interfaces. The real GUI pool and native ownership code run.
+struct GuiInteropFixture
+{
+  pl_log_t log{};
+  pl_vulkan_t vulkan{};
+  pl_gpu_t gpu{};
+  pl_vulkan_wrap_params wrap{};
+  int wraps{};
+  int drops{};
+  bool allowWrap{true};
+};
+GuiInteropFixture guiInterop;
+
+VulkanLibplaceboApi GuiInteropApi()
+{
+  return {
+      [](int, const pl_log_params*) -> pl_log { return &guiInterop.log; },
+      [](pl_log* log) { *log = nullptr; },
+      [](pl_log, const pl_vulkan_import_params* params) -> pl_vulkan
+      {
+        guiInterop.vulkan = {};
+        guiInterop.vulkan.gpu = &guiInterop.gpu;
+        guiInterop.vulkan.device = params->device;
+        guiInterop.vulkan.phys_device = params->phys_device;
+        return &guiInterop.vulkan;
+      },
+      [](pl_vulkan* vk) { *vk = nullptr; },
+      [](pl_gpu, const pl_vulkan_wrap_params* params) -> pl_tex
+      {
+        ++guiInterop.wraps;
+        guiInterop.wrap = *params;
+        return guiInterop.allowWrap ? reinterpret_cast<pl_tex>(0x1234) : nullptr;
+      },
+      [](pl_gpu, pl_tex* tex)
+      {
+        ++guiInterop.drops;
+        *tex = nullptr;
+      }};
+}
 
 class PendingSourceTexture final : public CTexture
 {
@@ -1728,6 +1770,122 @@ TEST_F(VulkanGuiOffscreenDrawTest, RetainedConsumerReadUsesLatestMarker)
   state->command.counter = tokens[2].timelineValue;
   EXPECT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
   EXPECT_EQ(targetPool->State(0), VulkanGuiTargetSlotState::FREE);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, RegistersExactGuiAllocationAcrossFourLeasesAndBackendHandover)
+{
+  guiInterop = {};
+  VulkanDevice device(reinterpret_cast<VkInstance>(0x10),
+                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3, 3, Queue,
+                      Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {TEST::BeginRendering, TEST::EndRendering});
+  VulkanLibplaceboBackend backend(device, GuiInteropApi());
+  ASSERT_TRUE(backend.Initialize());
+  ASSERT_TRUE(backend.BindExecutionDomain(
+      {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+       Identity().contextGeneration}));
+  auto targetPool = MakeTwoSlotPool(612);
+  ASSERT_TRUE(targetPool);
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, transaction));
+  ASSERT_TRUE(first);
+  const auto handle = first->View().Image();
+  const auto view = first->View().ImageView();
+  const auto generation = first->View().ImageGeneration();
+  const auto content = first->View().ContentGeneration();
+  const auto queries = state->command.counterQueries;
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*first, backend));
+  EXPECT_EQ(guiInterop.wrap.image, handle);
+  EXPECT_EQ(guiInterop.wraps, 1);
+  std::vector<VulkanGuiCompletedTargetLease> readers;
+  for (std::size_t i = 1; i < VulkanGuiTargetPool::MAX_CONCURRENT_CONTENT_READERS; ++i)
+  {
+    auto reader = targetPool->AcquireCurrentContentLease();
+    ASSERT_TRUE(reader);
+    EXPECT_TRUE(targetPool->RegisterLibplaceboGuiImage(*reader, backend));
+    EXPECT_EQ(reader->View().Image(), handle);
+    EXPECT_EQ(reader->View().ImageView(), view);
+    EXPECT_EQ(reader->View().ImageGeneration(), generation);
+    EXPECT_EQ(reader->View().ContentGeneration(), content);
+    readers.emplace_back(std::move(*reader));
+  }
+  EXPECT_FALSE(targetPool->AcquireCurrentContentLease());
+  EXPECT_EQ(guiInterop.wraps, 1);
+  EXPECT_EQ(state->command.counterQueries, queries);
+  for (auto& reader : readers)
+    ASSERT_EQ(targetPool->ReleaseUnconsumed(reader), VulkanGuiTargetPoolStatus::ACQUIRED);
+  backend.Shutdown();
+  EXPECT_EQ(guiInterop.drops, 1);
+  EXPECT_EQ(first->View().ImageGeneration(), generation);
+  EXPECT_EQ(first->View().ContentGeneration(), content);
+  VulkanLibplaceboBackend successor(device, GuiInteropApi());
+  ASSERT_TRUE(successor.Initialize());
+  ASSERT_TRUE(successor.BindExecutionDomain(
+      {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+       Identity().contextGeneration}));
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*first, successor));
+  EXPECT_EQ(guiInterop.wraps, 2);
+  EXPECT_EQ(guiInterop.wrap.image, handle);
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*first), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*first, successor));
+  const auto destroyedBefore = state->command.imageDestroy;
+  targetPool.reset();
+  // The unregistered slot is destroyed immediately; the registered slot's
+  // allocation is still pinned by the backend.
+  EXPECT_EQ(state->command.imageDestroy, destroyedBefore + 1);
+  successor.Shutdown();
+  EXPECT_EQ(guiInterop.drops, 2);
+  EXPECT_EQ(state->command.imageDestroy, destroyedBefore + 2);
+}
+
+TEST_F(VulkanGuiOffscreenDrawTest, GuiWrapperRegistrationRejectsPendingAndPreservesFailedOwner)
+{
+  guiInterop = {};
+  VulkanDevice device(reinterpret_cast<VkInstance>(0x10),
+                      reinterpret_cast<VkPhysicalDevice>(0x11), Device, nullptr, 3, 3, Queue,
+                      Queue, Identity(), {VK_KHR_SWAPCHAIN_EXTENSION_NAME}, UINT64_MAX,
+                      {TEST::BeginRendering, TEST::EndRendering});
+  VulkanLibplaceboBackend backend(device, GuiInteropApi());
+  ASSERT_TRUE(backend.Initialize());
+  ASSERT_TRUE(backend.BindExecutionDomain(
+      {KODI::VIDEO::LIBPLACEBO::LibplaceboExecutionDomainKind::EXPLICIT_DEVICE_QUEUE,
+       Identity().contextGeneration}));
+  auto targetPool = MakeTwoSlotPool(613);
+  ASSERT_TRUE(targetPool);
+  VulkanGuiCompletedTargetLease invalid;
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(invalid, backend));
+  std::optional<VulkanGuiCompletedTargetLease> first;
+  VulkanGuiFrameTransaction transaction;
+  ASSERT_TRUE(ProducePoolSlot(*targetPool, first, transaction));
+  ASSERT_TRUE(first);
+  auto second = targetPool->AcquireCurrentContentLease();
+  ASSERT_TRUE(second);
+  VulkanCompletionToken token;
+  state->command.counter = completion->LastAllocatedValue();
+  ASSERT_EQ(completion->IssueMarker(token), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(targetPool->MarkConsumerPending(*second, token), VulkanGuiTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*first, backend));
+  EXPECT_EQ(guiInterop.wraps, 0);
+  state->command.counter = token.timelineValue;
+  ASSERT_EQ(targetPool->Poll(), VulkanGuiTargetPoolStatus::ACQUIRED);
+  const auto handle = first->View().Image();
+  const auto generation = first->View().ImageGeneration();
+  const auto destroyedBefore = state->command.imageDestroy;
+  guiInterop.allowWrap = false;
+  EXPECT_FALSE(targetPool->RegisterLibplaceboGuiImage(*first, backend));
+  EXPECT_TRUE(first->IsValid());
+  EXPECT_EQ(first->View().Image(), handle);
+  EXPECT_EQ(first->View().ImageGeneration(), generation);
+  EXPECT_EQ(state->command.imageDestroy, destroyedBefore);
+  EXPECT_EQ(guiInterop.wraps, 1);
+  guiInterop.allowWrap = true;
+  ASSERT_TRUE(targetPool->RegisterLibplaceboGuiImage(*first, backend));
+  EXPECT_EQ(guiInterop.wraps, 2);
+  EXPECT_EQ(guiInterop.wrap.image, handle);
+  ASSERT_EQ(targetPool->ReleaseUnconsumed(*first), VulkanGuiTargetPoolStatus::ACQUIRED);
+  backend.Shutdown();
+  EXPECT_EQ(guiInterop.drops, 1);
 }
 
 TEST_F(VulkanGuiOffscreenDrawTest, CurrentGuiContentSupportsIndependentExactGpuReaders)

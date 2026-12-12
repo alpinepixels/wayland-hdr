@@ -237,6 +237,12 @@ public:
   // after the prior consumer use has completed. This does not expose or mutate
   // content while its slot is owned by GUI recording or an in-flight reader.
   [[nodiscard]] std::optional<VulkanGuiCompletedTargetLease> AcquireCurrentContentLease() noexcept;
+  //! Dormant native-held wrapper registration. Requires an exact, unconsumed
+  //! completed GUI lease and no recorded or pending reader uses of its image.
+  //! Does not release the image to libplacebo or grant texture access. Caller
+  //! must serialize with GUI and backend ownership operations.
+  [[nodiscard]] bool RegisterLibplaceboGuiImage(
+      const VulkanGuiCompletedTargetLease& lease, VulkanLibplaceboBackend& backend) noexcept;
   [[nodiscard]] bool HasCurrentContent() const noexcept;
   [[nodiscard]] bool HasQualifiedGuiOnlyContent() const noexcept;
   [[nodiscard]] std::optional<VulkanGuiCurrentContentIdentity> CurrentContentIdentity() const noexcept;

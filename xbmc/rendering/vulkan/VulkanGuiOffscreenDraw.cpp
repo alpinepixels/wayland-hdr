@@ -220,8 +220,8 @@ bool VulkanGuiOffscreenDraw::InstallTarget(std::unique_ptr<VulkanOffscreenTarget
 
 void VulkanGuiOffscreenDraw::Contain() noexcept
 {
-  if (m_target && m_target->m_image)
-    m_target->m_image->AbandonForDeviceTeardown();
+  if (m_target && m_target->Image())
+    m_target->Image()->AbandonForDeviceTeardown();
   if (m_pipelines)
     m_pipelines->AbandonForDeviceTeardown();
   if (m_pendingGeometry)

@@ -1,6 +1,7 @@
 #include "VulkanOffscreenTarget.h"
 
 #include "VulkanImageLayout.h"
+#include "VulkanLibplaceboBackend.h"
 #include "utils/FlightRecorder.h"
 
 #include <type_traits>
@@ -48,7 +49,8 @@ VulkanOffscreenTarget::VulkanOffscreenTarget(
     VulkanCompletionAuthority& completion,
     GraphicsExecutionContextIdentity executionContext,
     VulkanOffscreenNativeApi api)
-  : m_image(std::move(image)),
+  : m_nativeImage(std::move(image)),
+    m_image(m_nativeImage.get()),
     m_commandPool(&commandPool),
     m_completion(&completion),
     m_executionContext(executionContext),
@@ -68,7 +70,9 @@ VulkanOffscreenTarget::~VulkanOffscreenTarget()
 }
 
 VulkanOffscreenTarget::VulkanOffscreenTarget(VulkanOffscreenTarget&& other) noexcept
-  : m_image(std::move(other.m_image)),
+  : m_nativeImage(std::move(other.m_nativeImage)),
+    m_guiImage(std::move(other.m_guiImage)),
+    m_image(std::exchange(other.m_image, nullptr)),
     m_commandPool(std::exchange(other.m_commandPool, nullptr)),
     m_completion(std::exchange(other.m_completion, nullptr)),
     m_executionContext(other.m_executionContext),
@@ -88,7 +92,9 @@ VulkanOffscreenTarget& VulkanOffscreenTarget::operator=(VulkanOffscreenTarget&& 
   {
     if (m_state != VulkanOffscreenTargetState::READY && m_image)
       m_image->AbandonForDeviceTeardown();
-    m_image = std::move(other.m_image);
+    m_nativeImage = std::move(other.m_nativeImage);
+    m_guiImage = std::move(other.m_guiImage);
+    m_image = std::exchange(other.m_image, nullptr);
     m_commandPool = std::exchange(other.m_commandPool, nullptr);
     m_completion = std::exchange(other.m_completion, nullptr);
     m_executionContext = other.m_executionContext;
@@ -101,6 +107,31 @@ VulkanOffscreenTarget& VulkanOffscreenTarget::operator=(VulkanOffscreenTarget&& 
     other.m_pending = {};
   }
   return *this;
+}
+
+bool VulkanOffscreenTarget::RegisterLibplaceboGuiImage(VulkanLibplaceboBackend& backend) noexcept
+{
+  if (m_state != VulkanOffscreenTargetState::READY || !m_image || !m_image->IsValid() ||
+      m_image->Layout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+      m_executionContext != backend.ExecutionContext())
+    return false;
+
+  const bool promote = !m_guiImage;
+  if (promote)
+  {
+    m_guiImage = VulkanLibplaceboGuiImage::Create(m_nativeImage);
+    if (!m_guiImage)
+      return false;
+  }
+  if (backend.RegisterGuiImage(m_guiImage))
+    return true;
+
+  // On first registration failure, restore the original unique owner. The
+  // allocation address never changes. Do not disturb an existing association
+  // when registration with a different backend is refused.
+  if (promote)
+    m_nativeImage = VulkanLibplaceboGuiImage::TakeNativeImage(m_guiImage);
+  return false;
 }
 
 uint64_t VulkanOffscreenTarget::ImageGeneration() const noexcept
