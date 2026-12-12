@@ -80,13 +80,38 @@ bool HasSameDisplayColorCapabilities(const DisplayColorCapabilities& left,
                                      const DisplayColorCapabilities& right)
 {
   return left.capabilityQueryStatus == right.capabilityQueryStatus &&
-         left.hdrOutputRouteEnabled == right.hdrOutputRouteEnabled && left.pqBt2020 == right.pqBt2020 &&
-         left.compositorOutputHdrState == right.compositorOutputHdrState && left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
+         left.hdrOutputRouteEnabled == right.hdrOutputRouteEnabled &&
+         left.pqBt2020 == right.pqBt2020 &&
+         left.compositorOutputHdrState == right.compositorOutputHdrState &&
+         left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
          left.nativeDolbyVision == right.nativeDolbyVision &&
          SameOptionalFloat(left.minimumLuminanceNits, right.minimumLuminanceNits) &&
          SameOptionalFloat(left.peakLuminanceNits, right.peakLuminanceNits) &&
          left.luminanceSource == right.luminanceSource;
 }
+
+namespace
+{
+bool HasSameDisplayColorPolicyCapabilities(const DisplayColorCapabilities& left,
+                                          const DisplayColorCapabilities& right)
+{
+  // The compositor witness remains part of each published snapshot. It changes the policy
+  // generation only when the HDR route is enabled and the compositor specifically witnesses
+  // SDR, which is the condition that changes the selected output policy.
+  auto leftPolicy = left;
+  auto rightPolicy = right;
+  const auto policyRelevantWitness = [](const DisplayColorCapabilities& display)
+  {
+    return display.hdrOutputRouteEnabled &&
+                   display.compositorOutputHdrState == std::optional<bool>{false}
+               ? std::optional<bool>{false}
+               : std::optional<bool>{true};
+  };
+  leftPolicy.compositorOutputHdrState = policyRelevantWitness(left);
+  rightPolicy.compositorOutputHdrState = policyRelevantWitness(right);
+  return HasSameDisplayColorCapabilities(leftPolicy, rightPolicy);
+}
+} // namespace
 
 VideoColorPolicySettings NormalizeVideoColorPolicySettings(VideoColorPolicySettings settings)
 {
@@ -219,7 +244,7 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
             ? m_published->renderer.generation
             : NextSemanticGeneration(m_published->renderer.generation);
     candidate.display.generation =
-        HasSameDisplayColorCapabilities(candidate.display, m_published->display) &&
+        HasSameDisplayColorPolicyCapabilities(candidate.display, m_published->display) &&
                 candidate.hasOutputEnvironment == m_published->hasOutputEnvironment &&
                 (!candidate.hasOutputEnvironment ||
                  HasSameOutputEnvironmentDisplayFacts(candidate.outputEnvironment,

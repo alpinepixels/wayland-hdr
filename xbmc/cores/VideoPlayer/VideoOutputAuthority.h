@@ -779,10 +779,10 @@ struct OutputOwnerBindingPromotionTicket
 
 struct OutputActivationTransaction
 {
-  // One VideoOutputAuthority owner seals proofs from two independently mutable registries: the
-  // coordinator's output record and the runtime-resource binding registry. Their tickets are
-  // independently invalidatable proofs, both revalidated at the common commit boundary; they are
-  // not separate output authorities.
+  // One VideoOutputAuthority owns both the coordinator-output and runtime-binding registries.
+  // The owner-binding proof incorporates the coordinator activation proof and additionally seals
+  // the exact runtime bindings to mutate. Either registry can invalidate its proof independently;
+  // the transaction revalidates both at the common commit boundary.
   OutputTransitionCorrelation correlation;
   OutputCoordinatorActivationTicket coordinator;
   OutputOwnerBindingPromotionTicket ownerBindings;

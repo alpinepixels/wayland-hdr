@@ -562,13 +562,50 @@ TEST(TestVideoColorPolicySnapshots, UnknownHdrWitnessDiffersFromWitnessedHdrAndS
 
   candidate.display.compositorOutputHdrState = true;
   const auto witnessedHdr = owner.Publish(candidate);
-  EXPECT_EQ(witnessedHdr.display.generation, unknown.display.generation + 1);
+  EXPECT_EQ(witnessedHdr.display.generation, unknown.display.generation);
+  EXPECT_EQ(witnessedHdr.outputEnvironment.displayGeneration,
+            unknown.outputEnvironment.displayGeneration);
   EXPECT_EQ(witnessedHdr.display.compositorOutputHdrState, std::optional<bool>{true});
+  EXPECT_FALSE(HasSameDisplayColorCapabilities(unknown.display, witnessedHdr.display));
 
   candidate.display.compositorOutputHdrState = false;
   const auto witnessedSdr = owner.Publish(candidate);
   EXPECT_EQ(witnessedSdr.display.generation, witnessedHdr.display.generation + 1);
   EXPECT_EQ(witnessedSdr.display.compositorOutputHdrState, std::optional<bool>{false});
+
+  candidate.display.compositorOutputHdrState = true;
+  const auto restoredHdr = owner.Publish(candidate);
+  EXPECT_EQ(restoredHdr.display.generation, witnessedSdr.display.generation + 1);
+  EXPECT_EQ(restoredHdr.display.compositorOutputHdrState, std::optional<bool>{true});
+
+  candidate.display.compositorOutputHdrState = std::nullopt;
+  const auto restoredUnknown = owner.Publish(candidate);
+  EXPECT_EQ(restoredUnknown.display.generation, restoredHdr.display.generation);
+  EXPECT_FALSE(restoredUnknown.display.compositorOutputHdrState);
+  EXPECT_FALSE(HasSameDisplayColorCapabilities(restoredHdr.display, restoredUnknown.display));
+}
+
+TEST(TestVideoColorPolicySnapshots, CompositorWitnessChangesWithoutHdrRouteDoNotAdvanceGeneration)
+{
+  VideoColorPolicySnapshotOwner owner;
+  auto candidate = CandidateWithEnvironment();
+  candidate.display.hdrOutputRouteEnabled = false;
+  candidate.display.compositorOutputHdrState = std::nullopt;
+  const auto unknown = owner.Publish(candidate);
+
+  candidate.display.compositorOutputHdrState = true;
+  const auto witnessedHdr = owner.Publish(candidate);
+  EXPECT_EQ(witnessedHdr.display.generation, unknown.display.generation);
+  EXPECT_EQ(witnessedHdr.display.compositorOutputHdrState, std::optional<bool>{true});
+  EXPECT_FALSE(HasSameDisplayColorCapabilities(unknown.display, witnessedHdr.display));
+
+  candidate.display.compositorOutputHdrState = false;
+  const auto witnessedSdr = owner.Publish(candidate);
+  EXPECT_EQ(witnessedSdr.display.generation, unknown.display.generation);
+  EXPECT_EQ(witnessedSdr.outputEnvironment.displayGeneration,
+            unknown.outputEnvironment.displayGeneration);
+  EXPECT_EQ(witnessedSdr.display.compositorOutputHdrState, std::optional<bool>{false});
+  EXPECT_TRUE(witnessedSdr.HasValidGenerations());
 }
 
 TEST(TestVideoColorPolicySnapshots, DisplayLuminanceChangeAdvancesOnlyDisplayGeneration)
