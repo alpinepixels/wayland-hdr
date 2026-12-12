@@ -44,6 +44,7 @@ struct VulkanLibplaceboCompletionProvider::NativeRegistry
     RendererCompletionReservation reservation;
     RendererCompletionReservationState state{RendererCompletionReservationState::INVALID};
     KODI::RENDERING::VULKAN::VulkanCompletionToken token;
+    KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency dependency;
     uint64_t pollCount{};
     LibplaceboPostRenderReceipt receipt;
     RendererCompletionPollDisposition containedDisposition{
@@ -143,8 +144,8 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfter
   // The Vulkan execution receipt proves that the flush and hold have already
   // been submitted on the serialized queue. This is the sole semantic marker.
   record->receipt = receipt;
-  KODI::RENDERING::VULKAN::VulkanCompletionToken token;
-  const auto issue = m_authority->IssueMarker(token);
+  KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency dependency;
+  const auto issue = m_authority->IssueMarkerWithDependency(dependency);
   if (issue != KODI::RENDERING::VULKAN::VulkanCompletionIssueStatus::SUCCESS)
   {
     record->state = RendererCompletionReservationState::ISSUE_OCCURRED_EVIDENCE_UNAVAILABLE;
@@ -156,7 +157,8 @@ RendererCompletionProviderStatus VulkanLibplaceboCompletionProvider::AttachAfter
                ? RendererCompletionProviderStatus::BACKEND_LOST
                : RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE;
   }
-  record->token = token;
+  record->dependency = dependency;
+  record->token = dependency.Token();
   record->state = RendererCompletionReservationState::ATTACHED_PENDING;
   return RendererCompletionProviderStatus::SUCCESS;
 }
@@ -304,5 +306,25 @@ VulkanLibplaceboCompletionProvider::CompletionToken(
       record->state != RendererCompletionReservationState::TERMINAL)
     return std::nullopt;
   return record->token;
+}
+std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+VulkanLibplaceboCompletionProvider::AcceptedCompletionDependency(
+    const RendererCompletionReservation& reservation) const
+{
+  if (!m_registry || !m_authority || !reservation.IsValid() ||
+      reservation.executionContext != m_context || reservation.executionDomain != m_domain ||
+      m_authority->ExecutionContext() != m_context)
+    return std::nullopt;
+  const auto record = std::find_if(m_registry->records.cbegin(), m_registry->records.cend(),
+                                   [&reservation](const auto& item)
+                                   { return item.reservation == reservation; });
+  if (record == m_registry->records.cend() ||
+      (record->state != RendererCompletionReservationState::ATTACHED_PENDING &&
+       record->state != RendererCompletionReservationState::TERMINAL) ||
+      !record->dependency.IsValid() || record->dependency.Token() != record->token ||
+      record->token.semaphore != m_authority->Semaphore() ||
+      record->token.queue != m_authority->QueueCoordinate())
+    return std::nullopt;
+  return record->dependency;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

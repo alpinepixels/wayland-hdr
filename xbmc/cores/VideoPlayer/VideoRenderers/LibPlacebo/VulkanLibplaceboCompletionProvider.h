@@ -55,6 +55,11 @@ public:
   [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanCompletionToken> CompletionToken(
       const RendererCompletionReservation& reservation) const;
 
+  //! Accepted marker for this exact reservation, including while it is pending.
+  //! Does not observe completion and does not relax CompletionToken's terminal-only contract.
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+  AcceptedCompletionDependency(const RendererCompletionReservation& reservation) const;
+
 private:
   struct NativeRegistry;
 

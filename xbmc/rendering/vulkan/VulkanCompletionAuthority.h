@@ -190,6 +190,10 @@ public:
   [[nodiscard]] VulkanCompletionCreateStatus Initialize() noexcept;
   [[nodiscard]] VulkanCompletionIssueStatus IssueMarker(
       VulkanCompletionToken& token, uint64_t* queueSubmissionSequence = nullptr) noexcept;
+  //! Issue a marker and mint its immutable accepted-submission dependency only on success.
+  //! The dependency is not evidence that the marker has completed.
+  [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerWithDependency(
+      VulkanGpuCompletionDependency& dependency) noexcept;
   // Reserves a monotonic value for inclusion in a caller-owned VkSubmitInfo.
   // The value is consumed even when the caller's submission subsequently fails.
   [[nodiscard]] VulkanCompletionIssueStatus ReserveMarker(VulkanCompletionToken& token) noexcept;

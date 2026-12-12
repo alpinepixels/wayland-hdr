@@ -240,4 +240,103 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, NoWaitOrIdleApi)
   EXPECT_EQ(observation.order, (std::vector<int>{2, 3}));
 }
 
+TEST_F(VulkanLibplaceboCompletionProviderTest, AcceptedDependenciesRemainDistinctWhilePending)
+{
+  auto provider = MakeProvider(4);
+  std::vector<RendererCompletionReservation> reservations;
+  for (uint64_t i = 1; i <= 4; ++i)
+  {
+    const auto result = provider.Reserve(RendererCompletionKey::Render(Work(i)), Context(), Domain());
+    ASSERT_TRUE(result.IsAccepted());
+    EXPECT_FALSE(provider.AcceptedCompletionDependency(result.reservation));
+    ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
+              RendererCompletionProviderStatus::SUCCESS);
+    reservations.push_back(result.reservation);
+    const auto dependency = provider.AcceptedCompletionDependency(result.reservation);
+    ASSERT_TRUE(dependency && dependency->IsValid());
+    EXPECT_EQ(dependency->Token().timelineValue, i);
+    EXPECT_EQ(dependency->Token().executionContext, Context());
+    EXPECT_EQ(dependency->Token().semaphore, Semaphore);
+    EXPECT_FALSE(provider.CompletionToken(result.reservation));
+  }
+  EXPECT_EQ(observation.order, (std::vector<int>{2, 3, 2, 3, 2, 3, 2, 3}));
+  for (uint64_t i = 1; i <= 4; ++i)
+  {
+    const auto dependency = provider.AcceptedCompletionDependency(reservations[i - 1]);
+    ASSERT_TRUE(dependency);
+    EXPECT_EQ(dependency->Token().timelineValue, i);
+  }
+  observation.counter = 2;
+  ASSERT_EQ(provider.Poll(Context(), Domain()).results.size(), 4U);
+  for (uint64_t i = 1; i <= 4; ++i)
+  {
+    const auto dependency = provider.AcceptedCompletionDependency(reservations[i - 1]);
+    ASSERT_TRUE(dependency);
+    const auto complete = provider.CompletionToken(reservations[i - 1]);
+    EXPECT_EQ(complete.has_value(), i <= 2);
+    if (complete)
+      EXPECT_EQ(*complete, dependency->Token());
+  }
+  ASSERT_EQ(provider.RemoveTerminal(reservations.front()), RendererCompletionProviderStatus::SUCCESS);
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(reservations.front()));
+}
+
+TEST_F(VulkanLibplaceboCompletionProviderTest, AcceptedDependencyRejectsUnissuedAndFailedWork)
+{
+  auto provider = MakeProvider(4);
+  const auto cancelled = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
+  ASSERT_TRUE(cancelled.IsAccepted());
+  ASSERT_EQ(provider.CancelPreIssue(cancelled.reservation), RendererCompletionProviderStatus::SUCCESS);
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(cancelled.reservation));
+
+  const auto missing = provider.Reserve(RendererCompletionKey::Render(Work(2)), Context(), Domain());
+  ASSERT_TRUE(missing.IsAccepted());
+  EXPECT_EQ(provider.AttachAfterIssue(missing.reservation),
+            RendererCompletionProviderStatus::ATTACH_FAILED_AFTER_ISSUE);
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(missing.reservation));
+
+  const auto failed = provider.Reserve(RendererCompletionKey::Render(Work(3)), Context(), Domain());
+  ASSERT_TRUE(failed.IsAccepted());
+  observation.submitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(provider.AttachAfterIssue(failed.reservation, Receipt()),
+            RendererCompletionProviderStatus::BACKEND_LOST);
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(failed.reservation));
+  EXPECT_FALSE(provider.CompletionToken(failed.reservation));
+}
+
+TEST_F(VulkanLibplaceboCompletionProviderTest, AcceptedDependencyRejectsStaleAndContainedEvidence)
+{
+  auto provider = MakeProvider();
+  const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
+  ASSERT_TRUE(result.IsAccepted());
+  ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
+            RendererCompletionProviderStatus::SUCCESS);
+  ASSERT_TRUE(provider.AcceptedCompletionDependency(result.reservation));
+  auto stale = result.reservation;
+  stale.executionContext = Context(8);
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(stale));
+  stale = result.reservation;
+  stale.executionDomain = Domain(6);
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(stale));
+  stale = result.reservation;
+  ++stale.reservationGeneration;
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(stale));
+  observation.queryResult = VK_ERROR_DEVICE_LOST;
+  ASSERT_EQ(provider.Poll(Context(), Domain()).results.front().disposition,
+            RendererCompletionPollDisposition::BACKEND_LOST);
+  EXPECT_FALSE(provider.AcceptedCompletionDependency(result.reservation));
+  EXPECT_FALSE(provider.CompletionToken(result.reservation));
+}
+
+TEST_F(VulkanLibplaceboCompletionProviderTest, FailedMarkerClearsPreviouslyAcceptedDependency)
+{
+  auto provider = MakeProvider();
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_EQ(authority->IssueMarkerWithDependency(dependency), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_TRUE(dependency.IsValid());
+  observation.submitResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_EQ(authority->IssueMarkerWithDependency(dependency), VulkanCompletionIssueStatus::DEVICE_LOST);
+  EXPECT_FALSE(dependency.IsValid());
+}
+
 } // namespace

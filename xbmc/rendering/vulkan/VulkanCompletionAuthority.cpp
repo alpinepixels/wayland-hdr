@@ -348,6 +348,17 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
   return VulkanCompletionIssueStatus::SUCCESS;
 }
 
+VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerWithDependency(
+    VulkanGpuCompletionDependency& dependency) noexcept
+{
+  dependency = {};
+  VulkanCompletionToken token;
+  const auto status = IssueMarker(token);
+  if (status == VulkanCompletionIssueStatus::SUCCESS)
+    dependency = VulkanGpuCompletionDependency{token};
+  return status;
+}
+
 VulkanCompletionIssueStatus VulkanCompletionAuthority::ReserveMarker(
     VulkanCompletionToken& token) noexcept
 {
