@@ -113,6 +113,17 @@ enum class VulkanOutputTargetState
   PENDING,
   COMPLETE,
   RETIRING,
+  // The exclusive output lease has crossed an external GPU issue boundary.
+  // It cannot return to FREE as an unsubmitted native command reservation.
+  EXTERNAL_WRITE,
+};
+
+//! Exact existing output allocation, not a new image owner or a colour contract.
+//! The backend must separately establish wrapper lifetime and format compatibility.
+struct VulkanOutputExternalWriteView
+{
+  VulkanOutputTargetView target;
+  VkImageUsageFlags usage{};
 };
 
 // Read-only owner-local facts for one physical output slot. No polling, acquisition, or
@@ -145,6 +156,17 @@ public:
 
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
       const VulkanCompletionToken& token) noexcept;
+  //! Inspect the exact acquired allocation before backend registration. No GPU access granted.
+  [[nodiscard]] std::optional<VulkanOutputExternalWriteView> ObserveExternalWriteTarget()
+      const noexcept;
+  //! Immediately before external release/issue, revoke ordinary native write/cancel access.
+  //! No GPU command is issued here. On any subsequent uncertainty, contain the lease.
+  [[nodiscard]] bool BeginExternalWrite() noexcept;
+  //! Caller must supply the existing render execution's exact accepted marker covering the
+  //! external ownership return, in shader-read layout. A newer unrelated marker is not proof.
+  //! Layout becomes authoritative only when this marker is observed by the pool.
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkExternalWriteSubmitted(
+      const VulkanGpuCompletionDependency& dependency) noexcept;
   //! Permanently contain this exact target after queue work may have been issued but its
   //! completion/ownership marker could not be committed. The image is never returned to FREE.
   [[nodiscard]] VulkanOutputTargetPoolStatus ContainAfterIssue() noexcept;
@@ -260,8 +282,16 @@ private:
     VulkanOutputTargetHandle handle;
     VulkanOutputTargetView view;
     VulkanCompletionToken token;
+    uint64_t externalWriteMarkerFloor{};
+    bool externalWriteLayoutPending{};
+    bool externalWriteCompleted{};
   };
 
+  [[nodiscard]] std::optional<VulkanOutputExternalWriteView> ObserveExternalWriteTarget(
+      const VulkanOutputTargetLease& lease) const noexcept;
+  [[nodiscard]] bool BeginExternalWrite(const VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkExternalWriteSubmitted(
+      VulkanOutputTargetLease& lease, const VulkanGpuCompletionDependency& dependency) noexcept;
   [[nodiscard]] Target* Find(const VulkanOutputTargetHandle& handle) noexcept;
   [[nodiscard]] const Target* Find(const VulkanOutputTargetHandle& handle) const noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus PollTarget(Target& target) noexcept;

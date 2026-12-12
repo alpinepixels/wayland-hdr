@@ -500,3 +500,115 @@ TEST_F(VulkanOutputTargetPoolTest, HeldVideoOutputObservationRejectsReplacement)
   pq.completion = {};
   EXPECT_FALSE(ObserveHeldVideoOutput(&pq));
 }
+
+
+TEST_F(VulkanOutputTargetPoolTest, ExternalWriteUsesExactExistingAllocationAndCompletes)
+{
+  constexpr auto usage = VULKAN_OUTPUT_TARGET_REQUIRED_USAGE | VK_IMAGE_USAGE_SAMPLED_BIT;
+  auto pool = MakePool(VK_FORMAT_A2B10G10R10_UNORM_PACK32, usage);
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto native = lease.View();
+  state.counterQueries = 0;
+  const auto external = lease.ObserveExternalWriteTarget();
+  ASSERT_TRUE(external);
+  EXPECT_EQ(external->target.handle, native.handle);
+  EXPECT_EQ(external->target.image, native.image);
+  EXPECT_EQ(external->target.imageView, native.imageView);
+  EXPECT_EQ(external->target.format, native.format);
+  EXPECT_EQ(external->target.layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(external->usage, usage);
+  ASSERT_TRUE(lease.BeginExternalWrite());
+  EXPECT_EQ(state.counterQueries, 0U);
+  EXPECT_FALSE(lease.BeginExternalWrite());
+  EXPECT_FALSE(lease.ObserveExternalWriteTarget());
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::EXTERNAL_WRITE);
+  EXPECT_EQ(lease.ReleaseAcquired(), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+  EXPECT_FALSE(lease.CommitLayout(VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+  EXPECT_EQ(lease.MarkSubmitted({}), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+  EXPECT_FALSE(pool->HasFreeTarget());
+  state.counter = 0;
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_EQ(completion->IssueMarkerWithDependency(dependency), VulkanCompletionIssueStatus::SUCCESS);
+  const auto queries = state.counterQueries;
+  ASSERT_EQ(lease.MarkExternalWriteSubmitted(dependency), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(state.counterQueries, queries);
+  EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_FALSE(lease.CommitLayout(VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+  state.counter = 0;
+  EXPECT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::PENDING);
+  state.counter = dependency.Token().timelineValue;
+  ASSERT_EQ(pool->Poll(lease.Handle()), VulkanOutputTargetPoolStatus::COMPLETE);
+  ASSERT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_EQ(lease.View().image, native.image);
+  EXPECT_EQ(lease.View().handle, native.handle);
+  ASSERT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_NE(lease.Handle(), native.handle);
+  EXPECT_EQ(lease.View().image, native.image);
+  EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_TRUE(lease.ObserveExternalWriteTarget());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, ExternalWriteRequiresSampledUsageAndExactLiveLease)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  EXPECT_FALSE(lease.ObserveExternalWriteTarget());
+  EXPECT_FALSE(lease.BeginExternalWrite());
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_FALSE(lease.ObserveExternalWriteTarget());
+  EXPECT_FALSE(lease.BeginExternalWrite());
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::ACQUIRED);
+  EXPECT_EQ(lease.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+
+  auto eligible = MakePool(VK_FORMAT_R8G8B8A8_UNORM,
+                           VULKAN_OUTPUT_TARGET_REQUIRED_USAGE | VK_IMAGE_USAGE_SAMPLED_BIT);
+  ASSERT_EQ(eligible->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  VulkanOutputTargetLease moved(std::move(lease));
+  EXPECT_FALSE(lease.BeginExternalWrite());
+  EXPECT_TRUE(moved.ObserveExternalWriteTarget());
+  EXPECT_EQ(moved.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+  EXPECT_FALSE(moved.ObserveExternalWriteTarget());
+  EXPECT_TRUE(eligible->HasFreeTarget());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, ExternalWriteRejectsOldAcceptedMarkerAndContainsOutput)
+{
+  auto pool = MakePool(VK_FORMAT_R8G8B8A8_UNORM,
+                       VULKAN_OUTPUT_TARGET_REQUIRED_USAGE | VK_IMAGE_USAGE_SAMPLED_BIT);
+  state.counter = 0;
+  VulkanGpuCompletionDependency old;
+  ASSERT_EQ(completion->IssueMarkerWithDependency(old), VulkanCompletionIssueStatus::SUCCESS);
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto identity = lease.Handle();
+  ASSERT_TRUE(lease.BeginExternalWrite());
+  EXPECT_EQ(lease.MarkExternalWriteSubmitted(old), VulkanOutputTargetPoolStatus::CONTAINED);
+  EXPECT_FALSE(lease.IsValid());
+  EXPECT_EQ(pool->State(identity.slot), VulkanOutputTargetState::RETIRING);
+  EXPECT_FALSE(pool->HasFreeTarget());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, ExternalWriteAbandonmentNeverReturnsIssuedImageToFree)
+{
+  constexpr auto usage = VULKAN_OUTPUT_TARGET_REQUIRED_USAGE | VK_IMAGE_USAGE_SAMPLED_BIT;
+  auto pool = MakePool(VK_FORMAT_R8G8B8A8_UNORM, usage);
+  {
+    VulkanOutputTargetLease lease;
+    ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+    ASSERT_TRUE(lease.BeginExternalWrite());
+  }
+  EXPECT_EQ(pool->State(0), VulkanOutputTargetState::RETIRING);
+  EXPECT_FALSE(pool->HasFreeTarget());
+  auto second = MakePool(VK_FORMAT_R8G8B8A8_UNORM, usage);
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(second->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  ASSERT_TRUE(lease.BeginExternalWrite());
+  EXPECT_EQ(lease.MarkExternalWriteSubmitted({}), VulkanOutputTargetPoolStatus::CONTAINED);
+  EXPECT_FALSE(lease.IsValid());
+  EXPECT_FALSE(second->HasFreeTarget());
+}

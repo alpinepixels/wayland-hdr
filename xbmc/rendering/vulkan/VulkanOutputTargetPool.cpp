@@ -83,6 +83,24 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkSubmitted(
                 : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
 }
 
+std::optional<VulkanOutputExternalWriteView> VulkanOutputTargetLease::ObserveExternalWriteTarget()
+    const noexcept
+{
+  return m_pool ? m_pool->ObserveExternalWriteTarget(*this) : std::nullopt;
+}
+
+bool VulkanOutputTargetLease::BeginExternalWrite() noexcept
+{
+  return m_pool && m_pool->BeginExternalWrite(*this);
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkExternalWriteSubmitted(
+    const VulkanGpuCompletionDependency& dependency) noexcept
+{
+  return m_pool ? m_pool->MarkExternalWriteSubmitted(*this, dependency)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetLease::ContainAfterIssue() noexcept
 {
   return m_pool ? m_pool->ContainAfterIssue(*this)
@@ -112,9 +130,20 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::Poll() noexcept
     return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
   // The pool may already have observed this exact lease's completion independently.
   // This does not retire the lease or authorize a different target generation.
-  if (m_pool->State(m_handle.slot) == VulkanOutputTargetState::COMPLETE)
-    return VulkanOutputTargetPoolStatus::COMPLETE;
-  return m_pool->Poll(m_handle);
+  const auto result = m_pool->State(m_handle.slot) == VulkanOutputTargetState::COMPLETE
+                          ? VulkanOutputTargetPoolStatus::COMPLETE
+                          : m_pool->Poll(m_handle);
+  if (result == VulkanOutputTargetPoolStatus::COMPLETE)
+  {
+    // An external producer's layout is committed by the pool on exact completion.
+    // Refresh even if the pool observed that marker before this lease did.
+    const auto* target = m_pool->Find(m_handle);
+    if (!target)
+      return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+    if (target->externalWriteCompleted)
+      m_view = target->view;
+  }
+  return result;
 }
 
 bool VulkanOutputTargetLease::RecordLayoutBarrier(VkCommandBuffer commandBuffer,
@@ -194,7 +223,8 @@ VulkanOutputTargetPool::~VulkanOutputTargetPool()
   for (auto& target : m_targets)
   {
     if (target.state == VulkanOutputTargetState::PENDING ||
-        target.state == VulkanOutputTargetState::ACQUIRED)
+        target.state == VulkanOutputTargetState::ACQUIRED ||
+        target.state == VulkanOutputTargetState::EXTERNAL_WRITE)
     {
       Contain(target);
     }
@@ -261,13 +291,76 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkSubmitted(
   return VulkanOutputTargetPoolStatus::PENDING;
 }
 
+std::optional<VulkanOutputExternalWriteView> VulkanOutputTargetPool::ObserveExternalWriteTarget(
+    const VulkanOutputTargetLease& lease) const noexcept
+{
+  const auto* target = Find(lease.m_handle);
+  if (!m_valid || lease.m_pool != this || !lease.m_active || !target ||
+      target->state != VulkanOutputTargetState::ACQUIRED || !target->target ||
+      !target->target->IsValid() || !target->view.IsValid() ||
+      target->view.handle != lease.m_handle || target->token.IsValid())
+    return std::nullopt;
+  const auto* image = target->target->Resource()->Image();
+  constexpr auto required = VULKAN_OUTPUT_TARGET_REQUIRED_USAGE | VK_IMAGE_USAGE_SAMPLED_BIT;
+  if (!image || (image->Usage() & required) != required ||
+      image->Image() != target->view.image || image->View() != target->view.imageView ||
+      image->Generation() != target->handle.imageGeneration ||
+      image->ExecutionContext() != m_executionContext ||
+      image->Layout() != target->view.layout)
+    return std::nullopt;
+  return VulkanOutputExternalWriteView{target->view, image->Usage()};
+}
+
+bool VulkanOutputTargetPool::BeginExternalWrite(const VulkanOutputTargetLease& lease) noexcept
+{
+  if (!ObserveExternalWriteTarget(lease))
+    return false;
+  auto* target = Find(lease.m_handle);
+  // Owner-serialized allocation watermark is only a rejection bound, not a
+  // causal proof of GPU issue. The render adapter must supply its exact receipt.
+  target->externalWriteMarkerFloor = m_completion->LastAllocatedValue();
+  const auto before = target->state;
+  target->state = VulkanOutputTargetState::EXTERNAL_WRITE;
+  RecordSlotTransition(*target, before, target->state,
+                       VulkanOutputTargetPoolStatus::ACQUIRED, 10);
+  return true;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkExternalWriteSubmitted(
+    VulkanOutputTargetLease& lease, const VulkanGpuCompletionDependency& dependency) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (lease.m_pool != this || !lease.m_active || !target ||
+      target->state != VulkanOutputTargetState::EXTERNAL_WRITE)
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  const auto& token = dependency.Token();
+  if (!dependency.IsValid() || !ValidToken(token, *m_completion, m_executionContext) ||
+      token.timelineValue <= target->externalWriteMarkerFloor ||
+      token.timelineValue > m_completion->LastAllocatedValue())
+  {
+    // Release or rendering may already have happened. An invalid or old marker
+    // must not turn this image into an ordinary free output reservation.
+    Contain(*target);
+    InvalidateLease(lease);
+    return VulkanOutputTargetPoolStatus::CONTAINED;
+  }
+  target->token = token;
+  target->externalWriteLayoutPending = true;
+  const auto before = target->state;
+  target->state = VulkanOutputTargetState::PENDING;
+  RecordSlotTransition(*target, before, target->state,
+                       VulkanOutputTargetPoolStatus::PENDING, 11);
+  return VulkanOutputTargetPoolStatus::PENDING;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::ContainAfterIssue(
     VulkanOutputTargetLease& lease) noexcept
 {
   auto* target = Find(lease.m_handle);
   if (!target || !lease.m_active ||
       (target->state != VulkanOutputTargetState::ACQUIRED &&
-       target->state != VulkanOutputTargetState::PENDING))
+       target->state != VulkanOutputTargetState::PENDING &&
+       target->state != VulkanOutputTargetState::EXTERNAL_WRITE))
     return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
   Contain(*target);
   InvalidateLease(lease);
@@ -338,6 +431,22 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::PollTarget(Target& target) 
     return VulkanOutputTargetPoolStatus::PENDING;
   if (status == VulkanCompletionPollStatus::COMPLETE)
   {
+    if (target.externalWriteLayoutPending)
+    {
+      // The external adapter promises an exact shader-read ownership return.
+      // Do not update the native layout tracker merely on accepted GPU issue.
+      if (!target.target || !target.target->Resource() ||
+          !target.target->Resource()->CommitRecordedLayout(
+              target.view.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+      {
+        Contain(target);
+        return VulkanOutputTargetPoolStatus::CONTAINED;
+      }
+      target.view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      target.externalWriteLayoutPending = false;
+      target.externalWriteCompleted = true;
+      target.externalWriteMarkerFloor = 0;
+    }
     const auto before = target.state;
     const auto completion = target.token;
     target.token = {};
@@ -409,7 +518,8 @@ bool VulkanOutputTargetPool::CommitLayout(const VulkanOutputTargetLease& lease,
                                           VkImageLayout newLayout) noexcept
 {
   auto* target = Find(lease.m_handle);
-  if (!target || !lease.m_active || !target->target || !target->target->Resource() ||
+  if (!target || !lease.m_active || target->state == VulkanOutputTargetState::EXTERNAL_WRITE ||
+      target->externalWriteLayoutPending || !target->target || !target->target->Resource() ||
       !target->target->Resource()->CommitRecordedLayout(expectedOld, newLayout))
     return false;
   target->view.layout = newLayout;
@@ -505,6 +615,9 @@ void VulkanOutputTargetPool::Contain(Target& target) noexcept
     target.target->Contain();
   target.state = VulkanOutputTargetState::RETIRING;
   target.token = {};
+  target.externalWriteLayoutPending = false;
+  target.externalWriteCompleted = false;
+  target.externalWriteMarkerFloor = 0;
   RecordSlotTransition(target, before, target.state,
                        VulkanOutputTargetPoolStatus::CONTAINED, 8, &completion);
 }
@@ -553,6 +666,7 @@ void VulkanOutputTargetPool::RecordSlotTransition(
 
 void VulkanOutputTargetPool::AdvanceGeneration(Target& target) noexcept
 {
+  target.externalWriteCompleted = false;
   target.handle.slotGeneration = NextGeneration();
   target.handle.targetGeneration = NextGeneration();
   target.view.handle = target.handle;
@@ -571,7 +685,8 @@ void VulkanOutputTargetPool::AbandonLease(VulkanOutputTargetLease& lease) noexce
                            VulkanOutputTargetPoolStatus::RETIRED, 9);
       AdvanceGeneration(*target);
     }
-    else if (target->state == VulkanOutputTargetState::PENDING)
+    else if (target->state == VulkanOutputTargetState::PENDING ||
+             target->state == VulkanOutputTargetState::EXTERNAL_WRITE)
       Contain(*target);
   }
   InvalidateLease(lease);
