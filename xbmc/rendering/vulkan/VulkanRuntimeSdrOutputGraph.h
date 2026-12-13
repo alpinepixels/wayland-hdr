@@ -128,12 +128,15 @@ private:
       m_realization(std::move(realization)),
       m_identity(identity)
   {
+    const auto encoding = m_realization.IsLinearSdrStorage()
+                              ? VulkanFusedOutputEncoding::SDR_LINEAR
+                              : VulkanFusedOutputEncoding::SDR_BT1886;
     m_fusedExecutor = std::make_unique<VulkanFusedOutputExecutor>(
         nullptr, composition.GuiPool(), *m_targets, foundation.Commands(), foundation.Completion(),
-        m_fusedPipelines, VulkanFusedOutputEncoding::SDR_BT1886, identity, fusedOutputApi);
+        m_fusedPipelines, encoding, identity, fusedOutputApi);
     m_fusedPreparationExecutor = std::make_unique<VulkanFusedOutputExecutor>(
         nullptr, composition.GuiPool(), *m_targets, foundation.Commands(), foundation.Completion(),
-        m_fusedPipelines, VulkanFusedOutputEncoding::SDR_BT1886, identity, fusedOutputApi);
+        m_fusedPipelines, encoding, identity, fusedOutputApi);
   }
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanOutputTargetPool> m_targets;

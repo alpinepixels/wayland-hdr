@@ -1690,3 +1690,62 @@ TEST(VulkanGamescopePqVideoSignalTest, NoNamedRepresentationFailsClosed)
                 fixture.authority, fixture.surface, fixture.authority.target, std::nullopt),
             VulkanGamescopePqVideoSignalCheck::STALE_REPRESENTATION);
 }
+
+TEST(VulkanWaylandOutputRealizationTest, LinearFp16RequiresExactPassthroughTransport)
+{
+  auto contract = Contract();
+  const auto bound = BindOutputTransformToLogicalComposition(
+      contract, {Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+                 VulkanCompositionWorkingMode::SDR_LINEAR_BT709, true, true});
+  ASSERT_TRUE(bound);
+  contract = *bound;
+  contract.channelDepth = 16;
+  contract.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+  ASSERT_TRUE(contract.IsValid());
+  auto surface = CapabilitySurface(VulkanSwapchainColorSpaceExtension::ENABLED,
+      {Format(VK_FORMAT_B8G8R8A8_UNORM), Format(VK_FORMAT_R16G16B16A16_SFLOAT),
+       Format(VK_FORMAT_R16G16B16A16_UNORM)});
+  const auto selected = ResolveVulkanWaylandOutputRealization(contract, surface);
+  ASSERT_TRUE(selected.IsValid());
+  EXPECT_TRUE(selected.realization->IsLinearSdrStorage());
+  const auto signal = MakeVulkanWaylandPresentationFormatContract(*selected.realization);
+  EXPECT_EQ(signal.signal, VulkanWaylandPresentationSignal::SDR_LINEAR);
+  EXPECT_TRUE(signal.IsValidFor(VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_PASS_THROUGH_EXT));
+  EXPECT_FALSE(signal.IsValidFor(VK_FORMAT_R16G16B16A16_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT));
+  EXPECT_FALSE(signal.IsValidFor(VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR));
+  auto noPair = surface;
+  noPair.formats[1].colorSpace = VK_COLOR_SPACE_BT709_LINEAR_EXT;
+  EXPECT_FALSE(ResolveVulkanWaylandOutputRealization(contract, noPair).IsValid());
+  auto noTransfer = surface;
+  noTransfer.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  EXPECT_EQ(ResolveVulkanWaylandOutputRealization(contract, noTransfer).status,
+            VulkanWaylandOutputRealizationStatus::TRANSFER_DESTINATION_UNSUPPORTED);
+  auto noOpaque = surface;
+  noOpaque.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+  EXPECT_FALSE(ResolveVulkanWaylandOutputRealization(contract, noOpaque).IsValid());
+  auto wrong = contract;
+  wrong.range = OutputColorRange::LIMITED;
+  EXPECT_FALSE(ResolveVulkanWaylandOutputRealization(wrong, surface).IsValid());
+  wrong = contract;
+  wrong.sdrPixelTransfer = VulkanSdrPixelTransfer::BT1886;
+  EXPECT_FALSE(ResolveVulkanWaylandOutputRealization(wrong, surface).IsValid());
+  // Exercise the two real SDR candidate routes, which lack videoProvenance.
+  for (auto candidate : {GuiOnlySdrContract(), NativeSdrVideoContract()})
+  {
+    const auto logical = BindOutputTransformToLogicalComposition(candidate,
+        {Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+         VulkanCompositionWorkingMode::SDR_LINEAR_BT709, true, true});
+    ASSERT_TRUE(logical);
+    candidate = *logical;
+    candidate.channelDepth = 16;
+    candidate.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+    ASSERT_TRUE(candidate.IsValid());
+    const auto exact = ResolveVulkanWaylandOutputRealization(candidate, surface);
+    ASSERT_TRUE(exact.IsValid());
+    EXPECT_TRUE(exact.realization->IsLinearSdrStorage());
+  }
+  // Automatic/legacy SDR must not silently change just because FP16 is advertised.
+  const auto ordinary = ResolveVulkanWaylandOutputRealization(Contract(), surface);
+  ASSERT_TRUE(ordinary.IsValid());
+  EXPECT_EQ(ordinary.realization->format, VK_FORMAT_B8G8R8A8_UNORM);
+}

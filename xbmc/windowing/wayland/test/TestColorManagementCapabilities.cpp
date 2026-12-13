@@ -962,7 +962,8 @@ TEST(TestWaylandColorManagementCapabilities, UnrelatedProtocolFeaturesAuthorizeN
   CWaylandColorCapabilityState state;
   const auto binding = Begin(state);
   EXPECT_EQ(state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::SET_LUMINANCES),
-            WaylandColorCapabilityUpdateStatus::UNCHANGED);
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_TRUE(state.GetSnapshot().supportsSetLuminances);
   EXPECT_EQ(state.AdvertiseFeature(binding, WaylandColorCapabilityFeature::EXTENDED_TARGET_VOLUME),
             WaylandColorCapabilityUpdateStatus::UNCHANGED);
   const auto snapshot = state.GetSnapshot();
@@ -1607,6 +1608,52 @@ TEST(TestWaylandVulkanHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences
   WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(system, query);
   EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrEnabled);
   EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
+}
+
+TEST(TestWaylandColorManagementCapabilities, LinearSdrRequiresExactCurrentProtocolCapabilities)
+{
+  auto state = std::make_shared<CWaylandColorCapabilityCallbackState>();
+  const auto binding = state->BeginDiscovery(81).bindingGeneration;
+  ASSERT_NE(binding, 0U);
+  auto callbacks = CreateColorManagerCallbackBundle(
+      state, binding,
+      static_cast<uint32_t>(wayland::color_manager_v1_render_intent::perceptual));
+  EXPECT_EQ(NormalizeCapabilityTransfer(wayland::color_manager_v1_transfer_function::ext_linear),
+            WaylandColorCapabilityTransfer::LINEAR);
+  EXPECT_EQ(callbacks.supportedFeature(wayland::color_manager_v1_feature::parametric),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(callbacks.supportedTransfer(wayland::color_manager_v1_transfer_function::ext_linear),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(callbacks.supportedFeature(wayland::color_manager_v1_feature::set_luminances),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_EQ(callbacks.supportedPrimaries(wayland::color_manager_v1_primaries::srgb),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  ASSERT_EQ(callbacks.supportedIntent(wayland::color_manager_v1_render_intent::perceptual),
+            WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_TRUE(state->GetPublication().snapshot.supportsPerceptualRenderingIntent);
+  EXPECT_FALSE(state->GetPublication().SupportsLinearSdrImageDescription());
+  ASSERT_EQ(callbacks.done(), WaylandColorCapabilityUpdateStatus::UPDATED);
+  const auto publication = state->GetPublication();
+  EXPECT_TRUE(publication.SupportsLinearSdrImageDescription());
+  EXPECT_FALSE(publication.SupportsPqImageDescription());
+  EXPECT_FALSE(publication.snapshot.supportsSdrTransfer);
+  auto missing = publication;
+  missing.snapshot.supportsSetLuminances = false;
+  EXPECT_FALSE(missing.SupportsLinearSdrImageDescription());
+  missing = publication;
+  missing.snapshot.supportsLinearTransfer = false;
+  EXPECT_FALSE(missing.SupportsLinearSdrImageDescription());
+  missing = publication;
+  missing.snapshot.supportsBt709Primaries = false;
+  EXPECT_FALSE(missing.SupportsLinearSdrImageDescription());
+  missing = publication;
+  missing.snapshot.supportsPerceptualRenderingIntent = false;
+  EXPECT_FALSE(missing.SupportsLinearSdrImageDescription());
+  EXPECT_EQ(state->RemoveBinding(81, binding), WaylandColorCapabilityUpdateStatus::UPDATED);
+  EXPECT_FALSE(state->GetPublication().SupportsLinearSdrImageDescription());
+  EXPECT_EQ(callbacks.supportedTransfer(wayland::color_manager_v1_transfer_function::ext_linear),
+            WaylandColorCapabilityUpdateStatus::STALE_BINDING);
+  EXPECT_FALSE(state->GetPublication().snapshot.supportsLinearTransfer);
 }
 
 } // namespace KODI::WINDOWING::WAYLAND

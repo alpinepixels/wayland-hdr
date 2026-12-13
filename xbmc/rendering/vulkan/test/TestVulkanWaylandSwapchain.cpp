@@ -468,3 +468,23 @@ TEST(TestVulkanWaylandSwapchain, PreservesNativeCreateFailureForRollbackDiagnost
   EXPECT_FALSE(swapchain.IsValid());
   createSwapchainResult = VK_SUCCESS;
 }
+
+TEST(TestVulkanWaylandSwapchain, LinearFp16PreservesExactNativeStorageContract)
+{
+  auto request = Request();
+  request.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  request.presentationContract.signal = VulkanWaylandPresentationSignal::SDR_LINEAR;
+  request.presentationContract.channelDepth = 16;
+  request.presentationContract.requireOpaqueComposite = true;
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(request, NativeApi()), VulkanWaylandSwapchainStatus::SUCCESS);
+  EXPECT_EQ(lastFormat, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(lastColorSpace, VK_COLOR_SPACE_PASS_THROUGH_EXT);
+  EXPECT_EQ(lastUsage, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+  EXPECT_EQ(lastCompositeAlpha, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+  EXPECT_EQ(swapchain.PresentationContract(), request.presentationContract);
+  auto nonlinear = request;
+  nonlinear.presentationContract.signal = VulkanWaylandPresentationSignal::SDR;
+  VulkanWaylandSwapchain rejected;
+  EXPECT_EQ(rejected.Create(nonlinear, NativeApi()), VulkanWaylandSwapchainStatus::INVALID_REQUEST);
+}

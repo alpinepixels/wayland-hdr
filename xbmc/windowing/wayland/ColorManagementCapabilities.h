@@ -40,6 +40,7 @@ enum class WaylandColorCapabilityTransfer
   PQ,
   HLG,
   OTHER,
+  LINEAR,
 };
 
 enum class WaylandColorCapabilityPrimaries
@@ -66,6 +67,8 @@ struct WaylandColorCapabilitySnapshot
   // generation-bearing publication rather than consulting the callback mask separately.
   bool supportsPerceptualRenderingIntent{false};
   uint64_t generation{0};
+  bool supportsLinearTransfer{false};
+  bool supportsSetLuminances{false};
 
   [[nodiscard]] bool IsStructurallyValid() const;
 
@@ -119,6 +122,17 @@ struct WaylandColorCapabilityPublication
   {
     return publicationStatus == WaylandColorCapabilityPublicationStatus::TRUSTED &&
            snapshot.IsStructurallyValid();
+  }
+
+  //! Parametric linear BT.709 with explicit reference luminance. Capability only;
+  //! an exact prepared description and attachment are still required for presentation.
+  [[nodiscard]] bool SupportsLinearSdrImageDescription() const noexcept
+  {
+    return IsTrustworthy() && snapshot.status == WaylandColorCapabilityStatus::AVAILABLE &&
+           snapshot.supportsParametricImageDescription && snapshot.supportsLinearTransfer &&
+           snapshot.supportsBt709Primaries && snapshot.supportsSetLuminances &&
+           snapshot.supportsPerceptualRenderingIntent && activeGlobalName != 0 &&
+           activeBindingGeneration != 0;
   }
 
   [[nodiscard]] bool SupportsPqImageDescription() const noexcept

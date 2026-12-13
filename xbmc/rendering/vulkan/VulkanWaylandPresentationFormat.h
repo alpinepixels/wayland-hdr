@@ -52,6 +52,7 @@ enum class VulkanWaylandPresentationSignal
 {
   SDR,
   PQ,
+  SDR_LINEAR,
 };
 
 //! Typed signal/format pairing required before a Vulkan swapchain may be used by a renderer.
@@ -84,6 +85,16 @@ struct VulkanWaylandPresentationFormatContract
         !alphaOpaque || requiredImageUsage != VK_IMAGE_USAGE_TRANSFER_DST_BIT ||
         (gamescopePq && signal != VulkanWaylandPresentationSignal::PQ))
       return false;
+
+    if (signal == VulkanWaylandPresentationSignal::SDR_LINEAR)
+    {
+      return wsiColorAuthority == VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE &&
+             surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+             primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+             transfer == KODI::VIDEO::OutputColorTransfer::SDR && channelDepth == 16 &&
+             range == KODI::VIDEO::OutputColorRange::FULL &&
+             format == VK_FORMAT_R16G16B16A16_SFLOAT && requireOpaqueComposite;
+    }
 
     if (signal == VulkanWaylandPresentationSignal::SDR)
     {

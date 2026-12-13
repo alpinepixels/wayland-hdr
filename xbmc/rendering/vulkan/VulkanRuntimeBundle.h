@@ -989,6 +989,8 @@ public:
       return "wayland_output_surface_encoding_mismatch";
     if (wayland.primaries != output.primaries) return "wayland_output_primaries_mismatch";
     if (wayland.transfer != output.transfer) return "wayland_output_transfer_mismatch";
+    if (wayland.sdrPixelTransfer != output.sdrPixelTransfer)
+      return "wayland_output_sdr_pixel_transfer_mismatch";
     if (wayland.range != output.range) return "wayland_output_range_mismatch";
     if (wayland.sdrReferenceWhiteNits != output.sdrReferenceWhiteNits)
       return "wayland_output_sdr_white_mismatch";

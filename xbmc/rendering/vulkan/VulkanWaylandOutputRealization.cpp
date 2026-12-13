@@ -79,7 +79,9 @@ bool IsGuiOnlySdrContract(const VulkanOutputTransformContract& contract) noexcep
          contract.surfaceEncoding == OutputSurfaceEncoding::SDR &&
          contract.primaries == OutputColorPrimaries::BT709 &&
          contract.transfer == OutputColorTransfer::SDR &&
-         contract.encoding == OutputEncoding::SDR_BT709 && contract.channelDepth == 8 &&
+         contract.encoding == OutputEncoding::SDR_BT709 &&
+         (contract.channelDepth == 8 ||
+          contract.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT)) &&
          contract.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
          contract.targetFormat == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
          !contract.minimumLuminanceNits && !contract.peakLuminanceNits &&
@@ -103,7 +105,9 @@ bool IsNativeSdrVideoContract(const VulkanOutputTransformContract& contract) noe
          contract.surfaceEncoding == OutputSurfaceEncoding::SDR &&
          contract.primaries == OutputColorPrimaries::BT709 &&
          contract.transfer == OutputColorTransfer::SDR &&
-         contract.encoding == OutputEncoding::SDR_BT709 && contract.channelDepth == 8 &&
+         contract.encoding == OutputEncoding::SDR_BT709 &&
+         (contract.channelDepth == 8 ||
+          contract.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT)) &&
          contract.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
          contract.targetFormat == VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
          !contract.minimumLuminanceNits && !contract.peakLuminanceNits &&
@@ -337,6 +341,60 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandOutputRealization(
     result.status = VulkanWaylandOutputRealizationStatus::HLG_NUMERICAL_POLICY_UNRESOLVED;
     return result;
   }
+  // A linear request is exact and never silently falls back to nonlinear storage. Surface
+  // facts establish a transport candidate only; they cannot authorize compositor colour state.
+  if (contract.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+  {
+    if (!contract.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT))
+      return result;
+    const auto authority = ResolveVulkanWaylandWsiColorAuthority(surface);
+    if (const auto rejection = AuthorityRejection(authority))
+    {
+      result.status = *rejection;
+      return result;
+    }
+    if (authority.authority != VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE ||
+        !HasFormatWithColorSpace(surface, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                 VK_COLOR_SPACE_PASS_THROUGH_EXT))
+    {
+      result.status = VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT;
+      return result;
+    }
+    if (!HasVulkanSurfaceUsage(surface.capabilities, VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+    {
+      result.status = VulkanWaylandOutputRealizationStatus::TRANSFER_DESTINATION_UNSUPPORTED;
+      return result;
+    }
+    if (!(surface.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+    {
+      result.status = VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT;
+      return result;
+    }
+    VulkanWaylandOutputRealization realization;
+    realization.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    realization.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+    realization.storagePrecision = VulkanWaylandStoragePrecision::FLOAT16;
+    realization.channelDepth = contract.channelDepth;
+    realization.surfaceEncoding = contract.surfaceEncoding;
+    realization.primaries = contract.primaries;
+    realization.transfer = contract.transfer;
+    realization.range = contract.range;
+    realization.sdrReferenceWhiteNits = contract.sdrReferenceWhiteNits;
+    realization.minimumLuminanceNits = contract.minimumLuminanceNits;
+    realization.peakLuminanceNits = contract.peakLuminanceNits;
+    realization.luminanceSource = contract.luminanceSource;
+    realization.executionContext = contract.inputExecutionContext;
+    if (contract.videoProvenance)
+      realization.generations = *contract.videoProvenance;
+    realization.quantisationOwner = VulkanWaylandQuantisationOwner::VULKAN_FLOAT_ATTACHMENT;
+    realization.ditherPolicy = VulkanWaylandDitherPolicy::NONE;
+    realization.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+    if (!realization.IsLinearSdrStorage())
+      return result;
+    result.status = VulkanWaylandOutputRealizationStatus::VALID;
+    result.realization = std::move(realization);
+    return result;
+  }
   if (contract.channelDepth != 8 && contract.channelDepth != 10)
   {
     result.status = VulkanWaylandOutputRealizationStatus::UNSUPPORTED_CHANNEL_DEPTH;
@@ -554,16 +612,18 @@ VulkanWaylandPresentationFormatContract MakeVulkanWaylandPresentationFormatContr
     const VulkanWaylandOutputRealization& realization) noexcept
 {
   VulkanWaylandPresentationFormatContract contract;
-  contract.signal = realization.transfer == OutputColorTransfer::PQ
-                        ? VulkanWaylandPresentationSignal::PQ
-                        : VulkanWaylandPresentationSignal::SDR;
+  contract.signal = realization.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR
+                        ? VulkanWaylandPresentationSignal::SDR_LINEAR
+                        : realization.transfer == OutputColorTransfer::PQ
+                              ? VulkanWaylandPresentationSignal::PQ
+                              : VulkanWaylandPresentationSignal::SDR;
   contract.surfaceEncoding = realization.surfaceEncoding;
   contract.primaries = realization.primaries;
   contract.transfer = realization.transfer;
   contract.range = realization.range;
   contract.channelDepth = realization.channelDepth;
   contract.alphaOpaque = realization.opaqueAlpha;
-  contract.requireOpaqueComposite = contract.signal == VulkanWaylandPresentationSignal::PQ;
+  contract.requireOpaqueComposite = contract.signal != VulkanWaylandPresentationSignal::SDR;
   contract.wsiColorAuthority = realization.wsiColorAuthority;
   return contract;
 }

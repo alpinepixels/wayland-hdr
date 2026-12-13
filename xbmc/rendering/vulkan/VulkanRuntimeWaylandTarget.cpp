@@ -390,6 +390,10 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
       m_presentationGeneration == 0 || swapchainGeneration == 0 ||
       swapchainGeneration == std::numeric_limits<uint64_t>::max())
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
+  // The ordinary SDR owner currently unsets the image description. A linear transport
+  // candidate is not permission to present through that nonlinear transition.
+  if (m_realization.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+    return VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT;
   // The Gamescope route requires its *explicit* policy and live owner reader.
   // A null HDR metadata payload is never permission to omit it.
   const bool gamescope = m_preparedGamescopePqAuthority.has_value();

@@ -31,7 +31,9 @@ bool HasSameSemantics(const WaylandColorCapabilitySnapshot& left,
          left.supportsMasteringLuminance == right.supportsMasteringLuminance &&
          left.supportsMaxCll == right.supportsMaxCll &&
          left.supportsMaxFall == right.supportsMaxFall &&
-         left.supportsPerceptualRenderingIntent == right.supportsPerceptualRenderingIntent;
+         left.supportsPerceptualRenderingIntent == right.supportsPerceptualRenderingIntent &&
+         left.supportsLinearTransfer == right.supportsLinearTransfer &&
+         left.supportsSetLuminances == right.supportsSetLuminances;
 }
 
 bool HasAnySupport(const WaylandColorCapabilitySnapshot& snapshot)
@@ -41,7 +43,8 @@ bool HasAnySupport(const WaylandColorCapabilitySnapshot& snapshot)
          snapshot.supportsBt2020Primaries || snapshot.supportsParametricImageDescription ||
          snapshot.supportsMasteringDisplayPrimaries || snapshot.supportsMasteringLuminance ||
          snapshot.supportsMaxCll || snapshot.supportsMaxFall ||
-         snapshot.supportsPerceptualRenderingIntent;
+         snapshot.supportsPerceptualRenderingIntent || snapshot.supportsLinearTransfer ||
+         snapshot.supportsSetLuminances;
 }
 } // namespace
 
@@ -155,6 +158,8 @@ WaylandColorCapabilityUpdateStatus CWaylandColorCapabilityState::AdvertiseFeatur
       candidate.supportsMasteringLuminance = true;
       break;
     case WaylandColorCapabilityFeature::SET_LUMINANCES:
+      candidate.supportsSetLuminances = true;
+      break;
     case WaylandColorCapabilityFeature::EXTENDED_TARGET_VOLUME:
     case WaylandColorCapabilityFeature::OTHER:
       break;
@@ -194,6 +199,9 @@ WaylandColorCapabilityUpdateStatus CWaylandColorCapabilityState::AdvertiseTransf
       break;
     case WaylandColorCapabilityTransfer::HLG:
       candidate.advertisesHlgTransfer = true;
+      break;
+    case WaylandColorCapabilityTransfer::LINEAR:
+      candidate.supportsLinearTransfer = true;
       break;
     case WaylandColorCapabilityTransfer::OTHER:
       break;

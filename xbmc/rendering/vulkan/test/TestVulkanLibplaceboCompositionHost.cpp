@@ -14,6 +14,7 @@
 #include "rendering/vulkan/VulkanLibplaceboRenderTargetProvider.h"
 #include "rendering/vulkan/VulkanRuntimeFoundation.h"
 #include "rendering/vulkan/VulkanRuntimeGuiGraph.h"
+#include "rendering/vulkan/VulkanWaylandSwapchain.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboImportedResource.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderCore.h"
@@ -40,6 +41,7 @@
 #include <gtest/gtest.h>
 #include <vulkan/vulkan_wayland.h>
 #include <wayland-client-core.h>
+#include <wayland-client-protocol.h>
 
 using namespace KODI::RENDERING;
 using namespace KODI::RENDERING::VULKAN;
@@ -487,6 +489,128 @@ TEST(VulkanLibplaceboCompositionHost,
   auto [guiStatus, guiGraph] = VulkanRuntimeGuiGraph::Create(guiInput);
   ASSERT_EQ(guiStatus, VulkanRuntimeGuiGraphStatus::SUCCESS);
   ASSERT_NE(guiGraph, nullptr);
+  // Exercise the actual production format resolver, native swapchain allocation and
+  // runtime SDR graph on the same device. This temporary, unmapped Wayland surface
+  // is never committed or presented: it has no qualified linear colour description.
+  {
+    wl_compositor* discoveredCompositor = nullptr;
+    std::unique_ptr<wl_registry, decltype(&wl_registry_destroy)> registry{
+        wl_display_get_registry(display.get()), wl_registry_destroy};
+    ASSERT_TRUE(registry);
+    const wl_registry_listener listener{
+        [](void* data, wl_registry* source, uint32_t name, const char* interface, uint32_t)
+        {
+          auto& compositor = *static_cast<wl_compositor**>(data);
+          if (!compositor && std::string_view{interface} == wl_compositor_interface.name)
+            compositor = static_cast<wl_compositor*>(
+                wl_registry_bind(source, name, &wl_compositor_interface, 1));
+        },
+        [](void*, wl_registry*, uint32_t) {}};
+    ASSERT_EQ(wl_registry_add_listener(registry.get(), &listener, &discoveredCompositor), 0);
+    const int registryResult = wl_display_roundtrip(display.get());
+    std::unique_ptr<wl_compositor, decltype(&wl_compositor_destroy)> compositor{
+        discoveredCompositor, wl_compositor_destroy};
+    ASSERT_GE(registryResult, 0);
+    ASSERT_TRUE(compositor);
+    std::unique_ptr<wl_surface, decltype(&wl_surface_destroy)> surface{
+        wl_compositor_create_surface(compositor.get()), wl_surface_destroy};
+    ASSERT_TRUE(surface);
+    VulkanWaylandSurfaceOwner nativeSurface;
+    ASSERT_EQ(nativeSurface.Create({foundation->Instance().Get(), display.get(), surface.get(),
+                                    context, {1}}), VulkanWaylandSurfaceStatus::SUCCESS);
+    VulkanWaylandSurfaceSnapshot facts;
+    facts.generation = 1;
+    facts.colorSpaceExtension = foundation->Instance().SwapchainColorSpaceEnabled()
+                                    ? VulkanSwapchainColorSpaceExtension::ENABLED
+                                    : VulkanSwapchainColorSpaceExtension::ABSENT;
+    const auto physical = foundation->Device().PhysicalDevice();
+    ASSERT_EQ(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, nativeSurface.Surface(),
+                                                       &facts.capabilities), VK_SUCCESS);
+    VkBool32 supported = VK_FALSE;
+    ASSERT_EQ(vkGetPhysicalDeviceSurfaceSupportKHR(physical, foundation->Device().PresentFamily(),
+                                                 nativeSurface.Surface(), &supported), VK_SUCCESS);
+    ASSERT_EQ(supported, VK_TRUE);
+    uint32_t formatCount = 0;
+    ASSERT_EQ(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, nativeSurface.Surface(),
+                                                  &formatCount, nullptr), VK_SUCCESS);
+    ASSERT_GT(formatCount, 0U);
+    facts.formats.resize(formatCount);
+    ASSERT_EQ(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, nativeSurface.Surface(),
+                                                  &formatCount, facts.formats.data()), VK_SUCCESS);
+    facts.formats.resize(formatCount);
+    VkExtent2D nativeExtent{Width, Height};
+    if (IsFixedVulkanSurfaceExtent(facts.capabilities))
+      nativeExtent = facts.capabilities.currentExtent;
+    else
+    {
+      nativeExtent.width = std::clamp(nativeExtent.width, facts.capabilities.minImageExtent.width,
+                                      facts.capabilities.maxImageExtent.width);
+      nativeExtent.height = std::clamp(nativeExtent.height, facts.capabilities.minImageExtent.height,
+                                       facts.capabilities.maxImageExtent.height);
+    }
+    ASSERT_GT(nativeExtent.width, 0U);
+    ASSERT_GT(nativeExtent.height, 0U);
+    VulkanOutputTransformContract linear;
+    linear.inputExecutionContext = context;
+    linear.inputExtent = nativeExtent;
+    linear.inputFormat = VulkanGuiWorkingTargetContract::FORMAT;
+    linear.inputMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+    linear.inputReferenceWhiteIsSdr = true;
+    linear.inputPremultipliedAlpha = true;
+    linear.logicalComposition = VulkanLogicalCompositionContract{
+        context, nativeExtent, linear.inputFormat, linear.inputMode, true, true};
+    linear.encoding = OutputEncoding::SDR_BT709;
+    linear.channelDepth = 16;
+    linear.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+    linear.outputWidth = nativeExtent.width;
+    linear.outputHeight = nativeExtent.height;
+    linear.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+    linear.sdrReferenceWhiteNits = 100.0F;
+    linear.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+        1, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+        KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+    ASSERT_TRUE(linear.IsValid());
+    const auto selected = ResolveVulkanWaylandOutputRealization(linear, facts);
+    ASSERT_TRUE(selected.IsValid()) << static_cast<int>(selected.status);
+    ASSERT_TRUE(selected.realization->IsLinearSdrStorage());
+    VulkanWaylandSwapchainRequest swapchainRequest;
+    swapchainRequest.device = foundation->Device().Get();
+    swapchainRequest.surface = nativeSurface.Surface();
+    swapchainRequest.executionContext = context;
+    swapchainRequest.swapchainGeneration = 1;
+    swapchainRequest.surfaceGeneration = nativeSurface.SurfaceGeneration();
+    swapchainRequest.format = selected.realization->format;
+    swapchainRequest.colorSpace = selected.realization->colorSpace;
+    swapchainRequest.extent = nativeExtent;
+    swapchainRequest.capabilities = facts.capabilities;
+    swapchainRequest.graphicsFamily = foundation->Device().GraphicsFamily();
+    swapchainRequest.presentFamily = foundation->Device().PresentFamily();
+    swapchainRequest.presentationContract =
+        MakeVulkanWaylandPresentationFormatContract(*selected.realization);
+    VulkanWaylandSwapchain swapchain;
+    ASSERT_EQ(swapchain.Create(swapchainRequest), VulkanWaylandSwapchainStatus::SUCCESS);
+    EXPECT_EQ(swapchain.Format(), VK_FORMAT_R16G16B16A16_SFLOAT);
+    EXPECT_EQ(swapchain.ColorSpace(), VK_COLOR_SPACE_PASS_THROUGH_EXT);
+    EXPECT_GT(swapchain.ImageCount(), 0U);
+    RecordProperty("g3_linear_native_swapchain_images", static_cast<int>(swapchain.ImageCount()));
+    // Build the actual runtime graph with its existing GUI owner. No output is issued or
+    // published. Graph extent is the fixture's GUI extent, not a fabricated swapchain size.
+    VulkanRuntimeCompositionGraphInput compositionInput{
+        *foundation, guiGraph.get(), {Width, Height}, 2, {},
+        {VulkanCompositionWorkingMode::SDR_LINEAR_BT709, {1, 1}}};
+    auto [compositionStatus, composition] = VulkanRuntimeCompositionGraph::Create(compositionInput);
+    ASSERT_EQ(compositionStatus, VulkanRuntimeCompositionGraphStatus::SUCCESS);
+    ASSERT_TRUE(composition);
+    VulkanRuntimeSdrOutputGraphInput outputInput{
+        *foundation, *composition, *selected.realization, {Width, Height}, 3};
+    auto [outputStatus, output] = VulkanRuntimeSdrOutputGraph::Create(outputInput);
+    ASSERT_EQ(outputStatus, VulkanRuntimeSdrOutputGraphStatus::SUCCESS);
+    ASSERT_TRUE(output);
+    EXPECT_EQ(output->Targets().Format(), VK_FORMAT_R16G16B16A16_SFLOAT);
+    EXPECT_TRUE(output->Realization().IsLinearSdrStorage());
+    EXPECT_FALSE(output->HasOutstandingOwnership());
+    RecordProperty("g3_linear_native_output_graph_created", 1);
+  }
   ASSERT_EQ(guiGraph->Frame().MaterializeInitialContent(), VulkanGuiFrameStatus::SUCCESS);
 
   constexpr uint32_t maxPolls = 5000;

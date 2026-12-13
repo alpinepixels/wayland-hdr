@@ -20,11 +20,15 @@ VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& inpu
       input.realization.format == VK_FORMAT_UNDEFINED ||
       input.realization.executionContext != input.foundation.Device().ExecutionContext())
     return {VulkanRuntimeSdrOutputGraphStatus::INVALID_INPUT, nullptr};
-  if (!IsVulkanSdrOutputTargetFormat(input.realization.format))
+  const bool linear = input.realization.IsLinearSdrStorage();
+  if (!linear && (input.realization.sdrPixelTransfer != VulkanSdrPixelTransfer::BT1886 ||
+                  !IsVulkanSdrOutputTargetFormat(input.realization.format)))
     return {VulkanRuntimeSdrOutputGraphStatus::PIPELINE_FAILED, nullptr};
+  const auto encoding = linear ? VulkanFusedOutputEncoding::SDR_LINEAR
+                               : VulkanFusedOutputEncoding::SDR_BT1886;
   VulkanFusedOutputPipelineSet fusedPipelines;
   if (!CreateVulkanFusedOutputPipelineSet(input.foundation.Device(), input.realization.format,
-                                          VulkanFusedOutputEncoding::SDR_BT1886,
+                                          encoding,
                                           fusedPipelines, input.pipelineApi,
                                           input.descriptorApi))
   {

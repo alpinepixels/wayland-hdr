@@ -441,6 +441,8 @@ KODI::WINDOWING::WAYLAND::WaylandColorCapabilityTransfer KODI::WINDOWING::WAYLAN
       return WaylandColorCapabilityTransfer::PQ;
     case wayland::color_manager_v1_transfer_function::hlg:
       return WaylandColorCapabilityTransfer::HLG;
+    case wayland::color_manager_v1_transfer_function::ext_linear:
+      return WaylandColorCapabilityTransfer::LINEAR;
     default:
       return WaylandColorCapabilityTransfer::OTHER;
   }

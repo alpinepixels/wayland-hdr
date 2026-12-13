@@ -94,3 +94,17 @@ TEST(VulkanSdrWaylandPresentationCoordinatorTest, PresentationGuardFollowsColorA
   EXPECT_FALSE(IsVulkanSdrPresentationCompatible(
       sdr, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM));
 }
+
+TEST(VulkanSdrWaylandPresentationCoordinatorTest, LinearStorageCannotUseLegacySdrPresentation)
+{
+  VulkanWaylandOutputRealization linear;
+  linear.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  linear.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  linear.storagePrecision = VulkanWaylandStoragePrecision::FLOAT16;
+  linear.channelDepth = 16;
+  linear.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+  linear.quantisationOwner = VulkanWaylandQuantisationOwner::VULKAN_FLOAT_ATTACHMENT;
+  linear.ditherPolicy = VulkanWaylandDitherPolicy::NONE;
+  ASSERT_TRUE(linear.IsLinearSdrStorage());
+  EXPECT_FALSE(IsVulkanSdrPresentationCompatible(linear, linear.format, linear.format));
+}

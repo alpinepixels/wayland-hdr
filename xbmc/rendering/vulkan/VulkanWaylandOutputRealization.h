@@ -42,6 +42,7 @@ enum class VulkanWaylandStoragePrecision
 {
   UNORM8,
   PACKED_UNORM10,
+  FLOAT16,
 };
 
 enum class VulkanWaylandTransferOwner
@@ -57,11 +58,13 @@ enum class VulkanWaylandRangeOwner
 enum class VulkanWaylandQuantisationOwner
 {
   VULKAN_UNORM_ATTACHMENT,
+  VULKAN_FLOAT_ATTACHMENT,
 };
 
 enum class VulkanWaylandDitherPolicy
 {
   REQUIRED_OR_ELIGIBLE,
+  NONE,
 };
 
 enum class VulkanWaylandSemanticAuthority
@@ -285,6 +288,24 @@ struct VulkanWaylandOutputRealization
   bool explicitTransfer{true};
   bool explicitRange{true};
   bool opaqueAlpha{true};
+  VulkanSdrPixelTransfer sdrPixelTransfer{VulkanSdrPixelTransfer::BT1886};
+
+  //! Storage/transfer match, not authorization to attach a linear image description.
+  [[nodiscard]] bool IsLinearSdrStorage() const noexcept
+  {
+    return sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+           format == VK_FORMAT_R16G16B16A16_SFLOAT && channelDepth == 16 &&
+           storagePrecision == VulkanWaylandStoragePrecision::FLOAT16 &&
+           surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+           primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
+           transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
+           range == KODI::VIDEO::OutputColorRange::FULL && opaqueAlpha &&
+           wsiColorAuthority == VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE &&
+           colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT &&
+           semanticAuthority == VulkanWaylandSemanticAuthority::KODI_WAYLAND_IMAGE_DESCRIPTION &&
+           quantisationOwner == VulkanWaylandQuantisationOwner::VULKAN_FLOAT_ATTACHMENT &&
+           ditherPolicy == VulkanWaylandDitherPolicy::NONE;
+  }
 
   friend bool operator==(const VulkanWaylandOutputRealization&,
                          const VulkanWaylandOutputRealization&) = default;
