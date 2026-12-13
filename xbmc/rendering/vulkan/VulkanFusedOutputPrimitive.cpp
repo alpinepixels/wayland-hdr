@@ -60,12 +60,14 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
       transform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
     return VulkanFusedOutputRecordStatus::UNSUPPORTED_OUTPUT_ENCODING;
   const bool expectedPq = transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  const bool linear = transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
   const auto expectedEncoding = expectedPq ? VulkanFusedOutputEncoding::PQ_ST2084
-                                           : VulkanFusedOutputEncoding::SDR_BT1886;
+      : linear ? VulkanFusedOutputEncoding::SDR_LINEAR
+               : VulkanFusedOutputEncoding::SDR_BT1886;
   if (encoding != expectedEncoding ||
       (expectedPq ? (request.output.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
                      request.output.format != VK_FORMAT_A2R10G10B10_UNORM_PACK32)
-                  : !IsVulkanSdrOutputTargetFormat(request.output.format)))
+                  : !transform.MatchesSdrOutputFormat(request.output.format)))
     return VulkanFusedOutputRecordStatus::UNSUPPORTED_OUTPUT_ENCODING;
 
   const bool hasVideo = IsVideoCompositionMode(request.compositionMode);
@@ -100,9 +102,9 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
        !ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)))
     return VulkanFusedOutputRecordStatus::INCOMPATIBLE_COLOR_DOMAIN;
 
-  const auto bt1886 = expectedPq ? std::optional<VulkanSdrBt1886Parameters>{}
-                                  : ResolveVulkanSdrBt1886Parameters(transform);
-  if (!expectedPq && !bt1886)
+  const auto bt1886 = (expectedPq || linear) ? std::optional<VulkanSdrBt1886Parameters>{}
+                                               : ResolveVulkanSdrBt1886Parameters(transform);
+  if (!expectedPq && !linear && !bt1886)
     return VulkanFusedOutputRecordStatus::UNSUPPORTED_OUTPUT_ENCODING;
   if (!api.beginRendering || !api.endRendering || !api.bindPipeline || !api.setViewport ||
       !api.setScissor || !api.bindDescriptorSets || !api.pushConstants || !api.draw)
@@ -143,7 +145,7 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
     constants.c2 = pq.c2;
     constants.c3 = pq.c3;
   }
-  else
+  else if (bt1886)
   {
     constants.bt1886A = bt1886->a;
     constants.bt1886B = bt1886->b;

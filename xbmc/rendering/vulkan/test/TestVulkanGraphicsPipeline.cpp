@@ -307,7 +307,8 @@ TEST_F(VulkanGraphicsPipelineTest, FusedPipelineVariantsUseExactInputsAndStayWit
       VulkanCompositionMode::GUI_ONLY, VulkanCompositionMode::VIDEO_ONLY,
       VulkanCompositionMode::VIDEO_GUI};
   constexpr std::array encodings{VulkanFusedOutputEncoding::SDR_BT1886,
-                                VulkanFusedOutputEncoding::PQ_ST2084};
+                                VulkanFusedOutputEncoding::PQ_ST2084,
+                                VulkanFusedOutputEncoding::SDR_LINEAR};
   for (const auto encoding : encodings)
   {
     for (const auto mode : modes)
@@ -315,7 +316,9 @@ TEST_F(VulkanGraphicsPipelineTest, FusedPipelineVariantsUseExactInputsAndStayWit
       state = {};
       const VkFormat outputFormat = encoding == VulkanFusedOutputEncoding::SDR_BT1886
                                         ? VK_FORMAT_B8G8R8A8_UNORM
-                                        : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+                                        : encoding == VulkanFusedOutputEncoding::SDR_LINEAR
+                                              ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                              : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
       auto result = CreateVulkanFusedOutputPipeline(device, outputFormat, mode, encoding,
                                                     Api(), DescriptorApi());
       ASSERT_NE(result.descriptorLayout, VK_NULL_HANDLE);
@@ -356,6 +359,14 @@ TEST_F(VulkanGraphicsPipelineTest, FusedPipelineRejectsMismatchedPhysicalEncodin
       VulkanFusedOutputEncoding::PQ_ST2084, Api(), DescriptorApi());
   EXPECT_EQ(pqFormat.pipeline, nullptr);
   EXPECT_EQ(pqFormat.descriptorLayout, VK_NULL_HANDLE);
+  const auto linearWrong = CreateVulkanFusedOutputPipeline(
+      device, VK_FORMAT_B8G8R8A8_UNORM, VulkanCompositionMode::GUI_ONLY,
+      VulkanFusedOutputEncoding::SDR_LINEAR, Api(), DescriptorApi());
+  EXPECT_EQ(linearWrong.pipeline, nullptr);
+  const auto nonlinearWrong = CreateVulkanFusedOutputPipeline(
+      device, VK_FORMAT_R16G16B16A16_SFLOAT, VulkanCompositionMode::GUI_ONLY,
+      VulkanFusedOutputEncoding::SDR_BT1886, Api(), DescriptorApi());
+  EXPECT_EQ(nonlinearWrong.pipeline, nullptr);
   EXPECT_EQ(state.descriptorLayoutCreateCalls, 0);
   EXPECT_EQ(state.shaderCreateCalls, 0);
 }

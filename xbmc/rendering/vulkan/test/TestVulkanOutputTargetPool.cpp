@@ -119,8 +119,20 @@ TEST_F(VulkanOutputTargetPoolTest, SrgbAndUnsupportedFormatAreRejected)
 {
   auto srgb = MakePool(VK_FORMAT_R8G8B8A8_SRGB);
   EXPECT_FALSE(srgb->IsValid());
-  auto unsupported = MakePool(VK_FORMAT_R16G16B16A16_SFLOAT);
+  auto unsupported = MakePool(VK_FORMAT_R32G32B32A32_SFLOAT);
   EXPECT_FALSE(unsupported->IsValid());
+}
+
+TEST_F(VulkanOutputTargetPoolTest, LinearFp16StorageAcceptedWithoutNonlinearSdrAuthority)
+{
+  auto pool = MakePool(VK_FORMAT_R16G16B16A16_SFLOAT);
+  ASSERT_TRUE(pool->IsValid());
+  EXPECT_FALSE(IsVulkanSdrOutputTargetFormat(pool->Format()));
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_TRUE(lease.View().IsValid());
+  EXPECT_EQ(lease.View().format, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(lease.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
 }
 
 TEST_F(VulkanOutputTargetPoolTest, PackedTenBitFormatsAreAcceptedWithExactViewIdentity)
@@ -155,7 +167,7 @@ TEST_F(VulkanOutputTargetPoolTest, TargetViewRejectsUnsupportedFormat)
   VulkanOutputTargetView view;
   view.image = TEST::Image;
   view.imageView = TEST::View;
-  view.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  view.format = VK_FORMAT_R32G32B32A32_SFLOAT;
   view.extent = {640, 360};
   view.handle = {9, 0, 1, 2, 3, TEST::Identity()};
   EXPECT_FALSE(view.IsValid());

@@ -96,7 +96,7 @@ const char* VulkanCompletedFusedOutput::ValidationFailure() const noexcept
   const bool hasGui = HasGuiCompositionInput(compositionMode);
   const bool encodingFormatMatches = transform.surfaceEncoding ==
                                             KODI::VIDEO::OutputSurfaceEncoding::SDR
-                                        ? IsVulkanSdrOutputTargetFormat(view.format)
+                                        ? transform.MatchesSdrOutputFormat(view.format)
                                         : (view.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
                                            view.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
   if (!lease.IsValid())
@@ -360,6 +360,11 @@ bool VulkanFusedOutputExecutor::ValidateRequest(
   if (request.outputTransformGeneration == 0 || request.realizationGeneration == 0 ||
       !request.transform.IsValid() || !request.transform.logicalComposition)
     return reject("OUTPUT_TRANSFORM_INVALID");
+  if (request.transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      (!request.transform.MatchesSdrOutputFormat(m_outputPool->Format()) ||
+       (request.transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR) !=
+           (m_encoding == VulkanFusedOutputEncoding::SDR_LINEAR)))
+    return reject("SDR_PIXEL_TRANSFER_FORMAT_MISMATCH");
   if (request.transform.inputTarget.IsValid())
     return reject("FUSED_TRANSFORM_HAS_PHYSICAL_COMPOSITION_TARGET");
   if (request.transform.logicalComposition->executionContext != m_executionContext ||

@@ -98,7 +98,8 @@ bool SameOutputTransform(const VulkanOutputTransformContract& left,
          left.sdrReferenceWhiteNits == right.sdrReferenceWhiteNits &&
          SameVideoContractGenerations(left.videoProvenance, right.videoProvenance) &&
          left.runtimeOutputRequest == right.runtimeOutputRequest &&
-         left.nativeSdrVideoPreparation == right.nativeSdrVideoPreparation;
+         left.nativeSdrVideoPreparation == right.nativeSdrVideoPreparation &&
+         left.sdrPixelTransfer == right.sdrPixelTransfer;
 }
 
 bool VulkanLogicalCompositionContract::IsValid() const noexcept
@@ -164,13 +165,31 @@ bool VulkanOutputTransformContract::IsValid() const noexcept
       (inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
        (encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 ||
         encoding == KODI::VIDEO::OutputEncoding::HLG_BT2020));
-  return (physicalComposition || fusedComposition) && outputRangeValid &&
+  const bool pixelTransferValid =
+      sdrPixelTransfer == VulkanSdrPixelTransfer::BT1886 ||
+      (sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR && sdrOutput && fusedComposition &&
+       inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+       range == KODI::VIDEO::OutputColorRange::FULL && channelDepth == 16);
+  return pixelTransferValid && (physicalComposition || fusedComposition) && outputRangeValid &&
          outputWidth != 0 && outputHeight != 0 &&
          channelDepth != 0 && encoding != KODI::VIDEO::OutputEncoding::INVALID &&
          targetFormat != KODI::VIDEO::VideoRenderTargetFormat::RGBA8 &&
          (!logicalComposition || fusedOutputDomainMatches) &&
          (guiOnlyRequest || nativeSdrVideoRequest) && std::isfinite(sdrReferenceWhiteNits) &&
          sdrReferenceWhiteNits > 0.0F && (!videoProvenance || ValidGenerations(*videoProvenance));
+}
+
+bool VulkanOutputTransformContract::MatchesSdrOutputFormat(VkFormat format) const noexcept
+{
+  if (!IsValid() || surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
+      primaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
+      encoding != KODI::VIDEO::OutputEncoding::SDR_BT709)
+    return false;
+  if (sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+    return format == VK_FORMAT_R16G16B16A16_SFLOAT;
+  return channelDepth == 8 &&
+         (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM);
 }
 
 bool VulkanOutputTransformContract::HasValidVideoProvenance() const noexcept

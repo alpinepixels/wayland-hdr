@@ -116,6 +116,40 @@ TEST(VulkanOutputTransformContractTest, SdrPqAndHlgMappingsAreExplicit)
   EXPECT_EQ(hlg.contract->encoding, OutputEncoding::HLG_BT2020);
 }
 
+TEST(VulkanOutputTransformContractTest, LinearSdrRequiresExactFp16AndLogicalComposition)
+{
+  const auto sdr = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709), NativeSdrOutputFromBuilder());
+  ASSERT_TRUE(sdr.IsValid());
+  const auto fused = BindOutputTransformToLogicalComposition(*sdr.contract,
+      {Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+       VulkanCompositionWorkingMode::SDR_LINEAR_BT709, true, true});
+  ASSERT_TRUE(fused);
+  EXPECT_TRUE(fused->MatchesSdrOutputFormat(VK_FORMAT_B8G8R8A8_UNORM));
+  EXPECT_FALSE(fused->MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT));
+  auto linear = *fused;
+  linear.channelDepth = 16;
+  linear.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+  ASSERT_TRUE(linear.IsValid());
+  EXPECT_TRUE(linear.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT));
+  EXPECT_FALSE(linear.MatchesSdrOutputFormat(VK_FORMAT_B8G8R8A8_UNORM));
+  EXPECT_FALSE(linear.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_UNORM));
+  auto wrong = linear;
+  wrong.sdrPixelTransfer = VulkanSdrPixelTransfer::BT1886;
+  EXPECT_FALSE(SameOutputTransform(wrong, linear));
+  EXPECT_FALSE(wrong.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT));
+  wrong = linear;
+  wrong.range = OutputColorRange::LIMITED;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = linear;
+  wrong.channelDepth = 8;
+  EXPECT_FALSE(wrong.IsValid());
+  wrong = *sdr.contract;
+  wrong.channelDepth = 16;
+  wrong.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+  EXPECT_FALSE(wrong.IsValid());
+}
+
 TEST(VulkanOutputTransformContractTest, CrossDomainModesFailClosed)
 {
   EXPECT_EQ(ResolveVulkanOutputTransformContract(Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709),

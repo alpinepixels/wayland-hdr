@@ -67,6 +67,14 @@ struct VulkanLogicalCompositionContract
                          const VulkanLogicalCompositionContract&) noexcept;
 };
 
+//! Physical SDR sample transfer, independent of the logical SDR output policy.
+//! LINEAR is reference-white-relative BT.709, not an HDR or scRGB declaration.
+enum class VulkanSdrPixelTransfer : uint8_t
+{
+  BT1886,
+  LINEAR,
+};
+
 struct VulkanOutputTransformContract
 {
   //! Present only for the legacy sampled-composition output path. Fused execution leaves this
@@ -100,6 +108,9 @@ struct VulkanOutputTransformContract
   std::optional<KODI::VIDEO::VideoOutputContractGenerations> videoProvenance;
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
   std::optional<VulkanNativeSdrVideoPreparationIdentity> nativeSdrVideoPreparation;
+  VulkanSdrPixelTransfer sdrPixelTransfer{VulkanSdrPixelTransfer::BT1886};
+
+  [[nodiscard]] bool MatchesSdrOutputFormat(VkFormat format) const noexcept;
 
   [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] bool HasValidVideoProvenance() const noexcept;

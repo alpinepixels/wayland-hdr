@@ -77,6 +77,8 @@ std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOu
 {
   if (!output.IsValid() || output.transform.surfaceEncoding !=
                                KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      output.transform.sdrPixelTransfer != VulkanSdrPixelTransfer::BT1886 ||
+      !IsVulkanSdrOutputTargetFormat(output.view.format) ||
       output.view.handle.executionContext != identity || !output.logicalComposition.IsValid())
     return std::nullopt;
   VulkanCompletedSdrOutput wrapped{std::move(output.lease), output.view, {},

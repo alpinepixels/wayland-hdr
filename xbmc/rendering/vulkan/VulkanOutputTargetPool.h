@@ -19,6 +19,7 @@ inline constexpr VkImageUsageFlags VULKAN_OUTPUT_TARGET_REQUIRED_USAGE =
 //! Physical image representations accepted by the generic offscreen output-target owner.
 //! This does not assign transfer, primaries, range, or other signal semantics.
 [[nodiscard]] bool IsVulkanOutputTargetFormat(VkFormat format) noexcept;
+//! Legacy nonlinear 8-bit SDR publication storage. Generic FP16 storage is not presentation authority.
 [[nodiscard]] bool IsVulkanSdrOutputTargetFormat(VkFormat format) noexcept;
 
 struct VulkanOutputTargetHandle

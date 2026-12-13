@@ -9,6 +9,9 @@
 #include "VulkanFusedGuiOnlyPqShaderSet.h"
 #include "VulkanFusedVideoOnlyPqShaderSet.h"
 #include "VulkanFusedVideoGuiPqShaderSet.h"
+#include "VulkanFusedGuiOnlyLinearSdrShaderSet.h"
+#include "VulkanFusedVideoOnlyLinearSdrShaderSet.h"
+#include "VulkanFusedVideoGuiLinearSdrShaderSet.h"
 
 #include <array>
 #include <span>
@@ -27,8 +30,11 @@ VulkanFusedOutputPipelineResult CreateVulkanFusedOutputPipeline(
   const bool validFormat =
       encoding == VulkanFusedOutputEncoding::SDR_BT1886
           ? IsVulkanSdrOutputTargetFormat(outputFormat)
-          : outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-                outputFormat == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+          : encoding == VulkanFusedOutputEncoding::SDR_LINEAR
+                ? outputFormat == VK_FORMAT_R16G16B16A16_SFLOAT
+                : encoding == VulkanFusedOutputEncoding::PQ_ST2084 &&
+                      (outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                       outputFormat == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
   if (device.Get() == VK_NULL_HANDLE || !validFormat ||
       (compositionMode != VulkanCompositionMode::GUI_ONLY &&
        compositionMode != VulkanCompositionMode::VIDEO_ONLY &&
@@ -53,6 +59,21 @@ VulkanFusedOutputPipelineResult CreateVulkanFusedOutputPipeline(
         break;
       case VulkanCompositionMode::VIDEO_GUI:
         fragment = VulkanFusedVideoGuiSdrShaderSet::Fragment();
+        break;
+    }
+  }
+  else if (encoding == VulkanFusedOutputEncoding::SDR_LINEAR)
+  {
+    switch (compositionMode)
+    {
+      case VulkanCompositionMode::GUI_ONLY:
+        fragment = VulkanFusedGuiOnlyLinearSdrShaderSet::Fragment();
+        break;
+      case VulkanCompositionMode::VIDEO_ONLY:
+        fragment = VulkanFusedVideoOnlyLinearSdrShaderSet::Fragment();
+        break;
+      case VulkanCompositionMode::VIDEO_GUI:
+        fragment = VulkanFusedVideoGuiLinearSdrShaderSet::Fragment();
         break;
     }
   }

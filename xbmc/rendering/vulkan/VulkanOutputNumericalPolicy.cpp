@@ -61,6 +61,7 @@ VulkanOutputTransferResult EvaluateVulkanSdrBt1886InverseReference(
       contract.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
       contract.primaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
       contract.transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
+      contract.sdrPixelTransfer != VulkanSdrPixelTransfer::BT1886 ||
       contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709)
     return {VulkanOutputTransferStatus::UNSUPPORTED_TRANSFER, 0.0F};
   if (!std::isfinite(component))
@@ -84,6 +85,7 @@ std::optional<VulkanSdrBt1886Parameters> ResolveVulkanSdrBt1886Parameters(
       contract.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
       contract.primaries != KODI::VIDEO::OutputColorPrimaries::BT709 ||
       contract.transfer != KODI::VIDEO::OutputColorTransfer::SDR ||
+      contract.sdrPixelTransfer != VulkanSdrPixelTransfer::BT1886 ||
       contract.encoding != KODI::VIDEO::OutputEncoding::SDR_BT709)
     return std::nullopt;
 

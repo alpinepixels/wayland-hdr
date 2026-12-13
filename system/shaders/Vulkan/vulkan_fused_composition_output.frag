@@ -3,7 +3,7 @@
 // The same shader source is compiled for the three logical input sets and the two physical
 // output encodings. The preprocessor variants remove unused descriptor bindings entirely.
 // FUSED_MODE: 0=GUI_ONLY, 1=VIDEO_ONLY, 2=VIDEO_GUI.
-// FUSED_OUTPUT: 0=SDR BT.1886, 1=PQ ST.2084.
+// FUSED_OUTPUT: 0=SDR BT.1886, 1=PQ ST.2084, 2=SDR linear FP16.
 
 #if FUSED_MODE == 0
 layout(set = 0, binding = 1) uniform sampler2D guiTexture;
@@ -126,6 +126,10 @@ void main()
   linear = vec4(guiRgb + video * (1.0 - gui.a), gui.a + videoAlpha * (1.0 - gui.a));
 #endif
 
+#if FUSED_OUTPUT == 2
+  // The native FP16 attachment supplies the only final rounding. No transfer encoding.
+  outputColor = vec4(linear.rgb, 1.0);
+#else
   linear = HalfRoundTrip(linear);
 #if FUSED_OUTPUT == 0
   const vec3 clampedLinear = max(linear.rgb, vec3(0.0));
@@ -148,5 +152,6 @@ void main()
   const float high = pc.limitedRange != 0u ? 940.0 / codeMax : 1.0;
   const vec3 ranged = low + encoded * (high - low);
   outputColor = vec4(ranged, 1.0);
+#endif
 #endif
 }

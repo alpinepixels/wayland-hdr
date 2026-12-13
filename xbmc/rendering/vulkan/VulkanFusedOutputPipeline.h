@@ -15,6 +15,7 @@ enum class VulkanFusedOutputEncoding : uint8_t
 {
   SDR_BT1886,
   PQ_ST2084,
+  SDR_LINEAR,
 };
 
 //! One mode/encoding specialization of the common linear-compose and output-encode shader.

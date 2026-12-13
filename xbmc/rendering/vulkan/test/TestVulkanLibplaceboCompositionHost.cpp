@@ -2,6 +2,7 @@
 
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
 #include "rendering/vulkan/VulkanFusedOutputExecutor.h"
+#include "rendering/vulkan/VulkanFusedOutputPipeline.h"
 #include "rendering/vulkan/VulkanRuntimeSdrOutputGraph.h"
 #include "rendering/vulkan/VulkanRuntimePqOutputGraph.h"
 #include "rendering/vulkan/VulkanOutputTargetPool.h"
@@ -999,7 +1000,16 @@ TEST(VulkanLibplaceboCompositionHost,
   // Exercise the actual decoded-picture producer, not only the joined core. The
   // ordinary target realizer is deliberately forbidden from allocating a processed image.
   ASSERT_FALSE(HasFailure());
+  VulkanFusedOutputPipelineSet linearPipelines;
+  ASSERT_TRUE(CreateVulkanFusedOutputPipelineSet(foundation->Device(),
+      VK_FORMAT_R16G16B16A16_SFLOAT, VulkanFusedOutputEncoding::SDR_LINEAR, linearPipelines));
+  DestroyVulkanFusedOutputPipelineSet(foundation->Device(), linearPipelines, {});
+  RecordProperty("g3_linear_fallback_pipeline_variants", 3);
   int producerWrites = 0;
+  int linearWrites = 0;
+  int linearDirectWrites = 0;
+  int linearRecoveries = 0;
+  int linearPublicationRejections = 0;
   int directProducerWrites = 0;
   int directRecoveries = 0;
   int publishedProducts = 0;
@@ -1011,6 +1021,8 @@ TEST(VulkanLibplaceboCompositionHost,
        {std::pair{VK_FORMAT_R8G8B8A8_UNORM, false},
         std::pair{VK_FORMAT_B8G8R8A8_UNORM, false},
         std::pair{VK_FORMAT_B8G8R8A8_UNORM, true},
+        std::pair{VK_FORMAT_R16G16B16A16_SFLOAT, false},
+        std::pair{VK_FORMAT_R16G16B16A16_SFLOAT, true},
         std::pair{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false}})
   {
     ProducerHostBuffer buffer;
@@ -1120,7 +1132,10 @@ TEST(VulkanLibplaceboCompositionHost,
     transform.primaries = pq ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709;
     transform.transfer = pq ? OutputColorTransfer::PQ : OutputColorTransfer::SDR;
     transform.range = OutputColorRange::FULL;
-    transform.channelDepth = pq ? 10 : 8;
+    const bool linear = format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    transform.channelDepth = pq ? 10 : linear ? 16 : 8;
+    if (linear)
+      transform.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
     transform.encoding = color.desiredOutput.encoding;
     transform.outputWidth = Width;
     transform.outputHeight = Height;
@@ -1155,6 +1170,20 @@ TEST(VulkanLibplaceboCompositionHost,
     EXPECT_TRUE(output.IsValid());
     EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore);
     destination.binding.transform = transform;
+    if (linear)
+    {
+      destination.binding.transform.sdrPixelTransfer = VulkanSdrPixelTransfer::BT1886;
+      destination.binding.transform.channelDepth = 8;
+      const auto beforeReads = buffer.PlaneReads();
+      const auto wrongTransfer = producer.ExecuteProduction(picture, execution, field, color,
+          importer, Width, Height, 1, nullptr, nullptr, &destination);
+      EXPECT_EQ(wrongTransfer.status, LibplaceboOperationStatus::UNSUPPORTED);
+      EXPECT_EQ(buffer.PlaneReads(), beforeReads);
+      EXPECT_TRUE(guiLease->IsValid());
+      EXPECT_TRUE(output.IsValid());
+      EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore);
+      destination.binding.transform = transform;
+    }
     const auto rendered = producer.ExecuteProduction(picture, execution, field, color, importer,
         Width, Height, 1, nullptr, nullptr, &destination);
     // The importer retains its own source ownership if accepted; remove the fixture's alias.
@@ -1263,7 +1292,20 @@ TEST(VulkanLibplaceboCompositionHost,
     }
     auto completed = MakeCompletedJoinedOutput(*receipt, output, transform,
                                                transformGeneration, realizationGeneration);
-    if (pqQualified)
+    if (linear)
+    {
+      ASSERT_TRUE(completed);
+      EXPECT_TRUE(completed->IsValid());
+      EXPECT_EQ(completed->view.format, VK_FORMAT_R16G16B16A16_SFLOAT);
+      EXPECT_EQ(completed->view.image, image);
+      EXPECT_FALSE(output.IsValid());
+      // The legacy SDR owner cannot publish a linear image without a linear description.
+      EXPECT_FALSE(VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(*completed), context));
+      ASSERT_TRUE(completed->IsValid());
+      ASSERT_EQ(completed->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+      ++linearPublicationRejections;
+    }
+    else if (pqQualified)
     {
       ASSERT_TRUE(completed);
       EXPECT_FALSE(output.IsValid());
@@ -1385,6 +1427,13 @@ TEST(VulkanLibplaceboCompositionHost,
       ASSERT_TRUE(product);
       EXPECT_TRUE(product->IsValid());
       EXPECT_EQ(product->view.image, image);
+      if (linear)
+      {
+        EXPECT_FALSE(VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(*product), context));
+        ASSERT_TRUE(product->IsValid());
+        ++linearPublicationRejections;
+        ++linearRecoveries;
+      }
       ASSERT_EQ(product->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
       // The earlier retired handle is no longer the latest exact producer receipt.
       static_cast<void>(gui->Targets().Poll());
@@ -1437,16 +1486,30 @@ TEST(VulkanLibplaceboCompositionHost,
     EXPECT_TRUE(producer.CanShutdownBackend());
     EXPECT_TRUE(foundation->IsQuiescent());
     ++producerWrites;
+    if (linear)
+    {
+      ++linearWrites;
+      if (directRoute)
+        ++linearDirectWrites;
+    }
     if (directRoute)
       ++directProducerWrites;
   }
-  EXPECT_EQ(producerWrites, 4);
-  EXPECT_EQ(directProducerWrites, 1);
-  EXPECT_EQ(directRecoveries, 1);
+  EXPECT_EQ(producerWrites, 6);
+  EXPECT_EQ(directProducerWrites, 2);
+  EXPECT_EQ(directRecoveries, 2);
+  EXPECT_EQ(linearWrites, 2);
+  EXPECT_EQ(linearDirectWrites, 1);
+  EXPECT_EQ(linearRecoveries, 2);
+  EXPECT_EQ(linearPublicationRejections, 4);
+  RecordProperty("g3_linear_producer_writes", linearWrites);
+  RecordProperty("g3_linear_direct_writes", linearDirectWrites);
+  RecordProperty("g3_linear_recoveries", linearRecoveries);
+  RecordProperty("g3_linear_legacy_publication_rejections", linearPublicationRejections);
   RecordProperty("g3_joined_direct_producer_writes", directProducerWrites);
   RecordProperty("g3_joined_direct_recoveries", directRecoveries);
-  EXPECT_EQ(sameTicketRecoveries, 3);
-  EXPECT_EQ(sameTicketImportReuses, 3);
+  EXPECT_EQ(sameTicketRecoveries, 5);
+  EXPECT_EQ(sameTicketImportReuses, 5);
   EXPECT_EQ(g_processedAllocationAttempts, 0U);
   EXPECT_GE(publishedProducts, 3);
   EXPECT_EQ(publishedProducts + unqualifiedPqProducts, 4);

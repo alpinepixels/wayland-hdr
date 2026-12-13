@@ -769,12 +769,20 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       joinedFormat = LibplaceboRenderTargetFormat::UNORM_A2B10G10R10;
       joinedTransfer = PL_COLOR_TRC_PQ;
     }
-    else if (output && sdr && IsVulkanSdrOutputTargetFormat(output->target.format))
+    else if (output && sdr && joined->binding.transform.MatchesSdrOutputFormat(output->target.format))
     {
-      joinedFormat = output->target.format == VK_FORMAT_B8G8R8A8_UNORM
-                         ? LibplaceboRenderTargetFormat::UNORM_BGRA_8
-                         : LibplaceboRenderTargetFormat::UNORM_RGBA_8;
-      joinedTransfer = PL_COLOR_TRC_BT_1886;
+      if (joined->binding.transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+      {
+        joinedFormat = LibplaceboRenderTargetFormat::FLOAT_RGBA_16;
+        joinedTransfer = PL_COLOR_TRC_LINEAR;
+      }
+      else
+      {
+        joinedFormat = output->target.format == VK_FORMAT_B8G8R8A8_UNORM
+                           ? LibplaceboRenderTargetFormat::UNORM_BGRA_8
+                           : LibplaceboRenderTargetFormat::UNORM_RGBA_8;
+        joinedTransfer = PL_COLOR_TRC_BT_1886;
+      }
     }
     const auto context = m_backend->ExecutionContext();
     const auto& transform = joined->binding.transform;
@@ -793,7 +801,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                   transform.inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
             : sdr && transform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
                   transform.primaries == OutputColorPrimaries::BT709 &&
-                  transform.transfer == OutputColorTransfer::SDR && transform.channelDepth == 8 &&
+                  transform.transfer == OutputColorTransfer::SDR && output &&
+                  transform.MatchesSdrOutputFormat(output->target.format) &&
                   transform.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
     const bool policyMatches = ticket &&
         (transform.videoProvenance
