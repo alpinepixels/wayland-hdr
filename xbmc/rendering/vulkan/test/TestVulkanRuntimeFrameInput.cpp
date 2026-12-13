@@ -74,6 +74,63 @@ TEST(VulkanRuntimeFrameInputTest, ValidVideoFrameCarriesExactIdentityAndPlacemen
   EXPECT_EQ(frame.placement.destination.height, 36.0F);
 }
 
+TEST(VulkanRuntimeFrameInputTest, JoinedOutputCannotMasqueradeAsUnqualifiedRawVideoFrame)
+{
+  auto frame = ValidVideoFrame();
+  ASSERT_TRUE(frame.IsValid());
+  frame.joinedOutput = VulkanOutputTargetHandle{};
+  EXPECT_FALSE(frame.IsValid());
+  frame.joinedOutput.reset();
+  EXPECT_TRUE(frame.IsValid());
+}
+
+TEST(VulkanRuntimeFrameInputTest, JoinedSelectionResolvesOnlyExactFullCanvasOutput)
+{
+  using namespace KODI::VIDEO;
+  const auto publication = GeometryPublication({1, 2, 3});
+  VideoPresentationWorkTicket ticket;
+  ticket.identity = {1, 1};
+  ticket.source = publication.frame;
+  ticket.handle = {1, 1};
+  ticket.timelineGeneration = publication.frame.timelineGeneration;
+  ticket.schedulerLifecycleGeneration = 1;
+  ticket.rendererLifecycleGeneration = 1;
+  ticket.rendererExecutionGeneration = 7;
+  ticket.runtimeOwnerIdentity = 1;
+  ticket.runtimeGeneration = 1;
+  ticket.executionContextGeneration = 19;
+  ticket.presentationTargetGeneration = 1;
+  ticket.presentationTargetIdentity = TargetIdentity(1);
+  ticket.outputPolicyAuthorityIdentity = 1;
+  ticket.outputPolicyGeneration = 1;
+  ticket.rendererPolicyGeneration = 1;
+  ticket.displayPolicyGeneration = 1;
+  ticket.settingsPolicyGeneration = 1;
+  ASSERT_TRUE(ticket.IsValid());
+  VulkanOutputTargetView output{reinterpret_cast<VkImage>(0x11),
+      reinterpret_cast<VkImageView>(0x12), VK_FORMAT_R8G8B8A8_UNORM, {64, 36},
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      {1, 0, 1, 8, 9, {KODI::RENDERING::GraphicsBackendType::VULKAN, {7}, 19}}};
+  ASSERT_TRUE(output.IsValid());
+  auto resolved = ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output);
+  ASSERT_TRUE(resolved);
+  EXPECT_TRUE(resolved->IsValid());
+  EXPECT_EQ(resolved->joinedOutput, std::optional{output.handle});
+  EXPECT_EQ(resolved->workTicket, std::optional{ticket});
+  EXPECT_EQ(resolved->geometry->compositionResourceIdentity.targetGeneration, 8u);
+  EXPECT_EQ(resolved->geometry->compositionResourceIdentity.imageGeneration, 9u);
+  ++resolved->joinedOutput->imageGeneration;
+  EXPECT_FALSE(resolved->IsValid());
+  auto wrong = ticket;
+  ++wrong.executionContextGeneration;
+  EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(publication, wrong, output));
+  auto cropped = publication;
+  cropped.semantic.source.x2 = 32;
+  EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(cropped, ticket, output));
+  output.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output));
+}
+
 TEST(VulkanRuntimeFrameInputTest, MissingExpectedVideoFrameIsNotGuiOnly)
 {
   VulkanRuntimeFrameInput input;

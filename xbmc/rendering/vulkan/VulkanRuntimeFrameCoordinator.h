@@ -147,6 +147,8 @@ struct VulkanRuntimeFrameInput
     std::optional<KODI::VIDEO::ResolvedPresentationGeometry> geometry;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket{};
     std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation{};
+    //! Exact encoded output resource, not a processed video target or a read permit.
+    std::optional<VulkanOutputTargetHandle> joinedOutput{};
     // Candidate execution authority travels with the exact admitted first frame while its
     // preparation completes. This exact RenderManager lease keeps its source slot alive until
     // the completed candidate output takes over retention; it grants no presentation authority.
@@ -198,6 +200,14 @@ struct VulkanRuntimeFrameInput
                geometry->targetIdentity == workTicket->presentationTargetIdentity &&
                geometry->targetGeneration.value == workTicket->presentationTargetGeneration &&
                workTicket->rendererExecutionGeneration == rendererExecutionGeneration)) &&
+             (!joinedOutput ||
+              (joinedOutput->IsValid() && workTicket && !fieldOperation &&
+               !candidateAuthorization && !candidateInputRetentionLease &&
+               joinedOutput->executionContext.contextGeneration ==
+                   workTicket->executionContextGeneration &&
+               geometry->compositionResourceIdentity.targetGeneration == joinedOutput->targetGeneration &&
+               geometry->compositionResourceIdentity.imageGeneration == joinedOutput->imageGeneration &&
+               geometry->compositionResourceExtent == geometry->targetExtent)) &&
              (!candidateAuthorization ||
               (candidateAuthorization->IsValid() && workTicket &&
                candidateAuthorization->frameIdentity == source &&
@@ -230,7 +240,7 @@ struct VulkanRuntimeFrameInput
                 current.presentationEligibilityReason ==
                     KODI::VIDEO::VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE
           : current.IsCurrent();
-      return IsValid() && !fieldOperation && selectedRole && !current.selectedFieldSample &&
+      return IsValid() && !joinedOutput && !fieldOperation && selectedRole && !current.selectedFieldSample &&
              current.fieldRequirement.deinterlace != KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
              current.workTicket == std::optional{requested} && workTicket == current.workTicket &&
              current.geometryPublication && current.geometryPublication->IsStructurallyValid() &&
@@ -310,6 +320,13 @@ struct VulkanFirstCandidateSdrBinding
         std::nullopt,
     std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> candidateAuthorization =
         std::nullopt) noexcept;
+
+//! Resolve geometry from an actual joined destination; the result is explicitly
+//! tagged and cannot be used as a processed-video target.
+[[nodiscard]] std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanJoinedOutputVideoFrame(
+    const KODI::VIDEO::VideoPresentationGeometryPublication& publication,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const VulkanOutputTargetView& output) noexcept;
 
 //! Advances the existing graph owners without duplicating device, queue,
 //! command-pool or completion authority.
@@ -522,6 +539,10 @@ public:
       const KODI::VIDEO::PresentationTargetIdentity& target) noexcept;
 
   [[nodiscard]] bool HasPreparedVideoGuiOutput() const noexcept;
+  [[nodiscard]] std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveSelectedJoinedVideoFrame(
+      CRenderManager& renderManager,
+      const KODI::VIDEO::VideoPresentationInfo& current,
+      uint64_t outputTransformGeneration, uint64_t realizationGeneration) const noexcept;
   //! Read-only exact accepted/completed queued preparation observations.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObservePendingQueuedVideoGuiCompletion(
       const CRenderManager& renderManager, uint64_t outputTransformGeneration,

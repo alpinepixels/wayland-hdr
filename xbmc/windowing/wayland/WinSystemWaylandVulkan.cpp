@@ -13419,6 +13419,17 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     }
     if (!completedVideo)
     {
+      // Exact joined output is an alternative selected product, never a raw
+      // video publication. The independent raw/candidate fast paths stay raw-only.
+      if (!ownerSelectedTicket && !candidateAuthorization && !fieldOperation && owner.IsActive() &&
+          owner.FrameCoordinator())
+      {
+        auto joined = owner.FrameCoordinator()->ResolveSelectedJoinedVideoFrame(
+            *m_renderManager, sourcePresentation, owner.OutputTransformGeneration(),
+            owner.RealizationGeneration());
+        if (joined)
+          return joined;
+      }
       logGeometryResolutionRejection("EXACT_COMPLETED_VIDEO_TARGET_ABSENT", owner);
       return std::nullopt;
     }
