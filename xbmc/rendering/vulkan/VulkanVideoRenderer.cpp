@@ -1057,6 +1057,32 @@ RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
   return RendererSubmissionCapacity::UNKNOWN;
 }
 
+RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacityForOutput(
+    const KODI::VIDEO::VideoOutputColorState& output) const
+{
+  using namespace KODI::VIDEO;
+  if (output.encoding == OutputEncoding::SDR_BT709 && output.mode == VideoOutputMode::SDR)
+  {
+    if (m_executionAuthority)
+    {
+      // Only park on the exact executable active route. A staged candidate or a
+      // different output must still reach the existing output admission protocol.
+      auto executable = m_executionAuthority->AcquireExecutableForOutput(output);
+      if (executable &&
+          executable.SelectedRoute() == VulkanRuntimeExecutionAuthority::Route::ACTIVE)
+      {
+        auto pin = m_executionAuthority->AcquireGraphLifetimePin(executable);
+        if (pin && pin.Graph()->JoinedSubmissionBlocksCapacity())
+          return RendererSubmissionCapacity::BLOCKED;
+      }
+    }
+    else if (m_graph && GetSubmissionCapacity() != RendererSubmissionCapacity::BLOCKED &&
+             m_graph->JoinedSubmissionBlocksCapacity())
+      return RendererSubmissionCapacity::BLOCKED;
+  }
+  return GetSubmissionCapacity();
+}
+
 std::optional<KODI::VIDEO::RendererColorCapabilities>
 VulkanVideoRenderer::GetRealizedColorCapabilities() const
 {

@@ -812,6 +812,8 @@ public:
   void ShowVideo(bool enable);
   void LogPresentationState(const char* reason);
   void NotifyWaitForBuffer();
+  //! Owner-side capacity publication after the graph operation claim has been released.
+  void NotifyBackendCapacityChanged();
   void HandleGUIRenderStarvation();
   //! Final defensive boundary for producer output during player shutdown.
   void ClosePresentationAdmission();
@@ -1844,7 +1846,8 @@ protected:
   void ApplyRendererFlushResult(const RendererFlushResult& result);
   void LogFrameTransition(const char* from, const char* to, const PresentationFrame& frame) const;
   std::optional<int> FindFreeSlotIndex() const;
-  PresentationResourceSnapshot GetResourceSnapshotLocked() const;
+  PresentationResourceSnapshot GetResourceSnapshotLocked(
+      const KODI::VIDEO::VideoOutputColorState* output = nullptr) const;
   [[nodiscard]] RetirementLivenessSnapshot BuildRetirementLivenessSnapshotLocked(
       std::chrono::steady_clock::time_point now,
       const RetirementLivenessThresholds& thresholds) const;

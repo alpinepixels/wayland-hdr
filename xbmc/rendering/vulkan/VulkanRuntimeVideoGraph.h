@@ -286,6 +286,9 @@ public:
       std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> operation,
       uint64_t rendererExecutionGeneration) const noexcept;
   [[nodiscard]] bool ProducerTransactionMayBeActive() const noexcept;
+  //! A bounded observation of actual joined producer ownership, not a new grant.
+  //! Contended observations are unknown and must not park the decoder.
+  [[nodiscard]] bool JoinedSubmissionBlocksCapacity() const noexcept;
   [[nodiscard]] constexpr KODI::VIDEO::VideoRenderTargetColorState::TargetMode RenderTargetMode()
       const noexcept
   {

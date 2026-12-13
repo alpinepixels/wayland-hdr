@@ -16376,6 +16376,14 @@ void CRenderManager::NotifyWaitForBuffer()
   m_presentevent.notifyAll();
 }
 
+void CRenderManager::NotifyBackendCapacityChanged()
+{
+  // Serialize with the wait predicate and its unlock-and-park boundary. The graph
+  // owner must have released its operation claim before entering this function.
+  std::unique_lock lock(m_presentlock);
+  m_presentevent.notifyAll();
+}
+
 void CRenderManager::HandleGUIRenderStarvation()
 {
   std::unique_lock lock(m_presentlock);
@@ -16713,7 +16721,8 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
                           std::optional<PresentationReservation> reservation,
                           uint64_t branch) -> BufferWaitOutcome
   {
-    const PresentationResourceSnapshot resources = GetResourceSnapshotLocked();
+    const PresentationResourceSnapshot resources = GetResourceSnapshotLocked(
+        selectionPolicy ? &selectionPolicy->desiredOutput : nullptr);
     if (diagnostics)
     {
       const uint64_t endNs = KODI::UTILS::FlightRecorderMonotonicNowNs();
@@ -16762,10 +16771,13 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
                         });
   }
 
-  const auto backendCapacityBlocked = [this]
+  const auto backendCapacityBlocked = [this, selectionPolicy]
   {
     return m_pRenderer &&
-           m_pRenderer->GetSubmissionCapacity() == RendererSubmissionCapacity::BLOCKED;
+           (selectionPolicy ? m_pRenderer->GetSubmissionCapacityForOutput(
+                                  selectionPolicy->desiredOutput)
+                            : m_pRenderer->GetSubmissionCapacity()) ==
+               RendererSubmissionCapacity::BLOCKED;
   };
   const auto admissionCapacity = [&]
   {
@@ -19372,7 +19384,8 @@ bool CRenderManager::RecordRetirementReleasePollLocked(
   return true;
 }
 
-CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshotLocked() const
+CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshotLocked(
+    const KODI::VIDEO::VideoOutputColorState* output) const
 {
   PresentationResourceSnapshot snapshot;
   snapshot.logicalFreeSlots = static_cast<size_t>(CountSlots(RenderSlotState::FREE));
@@ -19380,8 +19393,9 @@ CRenderManager::PresentationResourceSnapshot CRenderManager::GetResourceSnapshot
   snapshot.admissionOpen = m_acceptingPresentations &&
                            m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING;
   snapshot.reservationSlots = snapshot.admissionOpen ? snapshot.logicalFreeSlots : 0;
-  snapshot.backendCapacity =
-      m_pRenderer ? m_pRenderer->GetSubmissionCapacity() : RendererSubmissionCapacity::UNKNOWN;
+  snapshot.backendCapacity = !m_pRenderer ? RendererSubmissionCapacity::UNKNOWN
+      : output ? m_pRenderer->GetSubmissionCapacityForOutput(*output)
+               : m_pRenderer->GetSubmissionCapacity();
 
   snapshot.producerBlock = ClassifyProducerBlock(snapshot.admissionOpen, snapshot.reservationSlots,
                                                  snapshot.backendCapacity);

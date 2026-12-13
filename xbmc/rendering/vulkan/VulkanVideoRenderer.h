@@ -44,6 +44,8 @@ public:
   bool Configure(const VideoPicture& picture, float fps, unsigned int orientation) override;
   CRenderInfo GetRenderInfo() override;
   RendererSubmissionCapacity GetSubmissionCapacity() const override;
+  RendererSubmissionCapacity GetSubmissionCapacityForOutput(
+      const KODI::VIDEO::VideoOutputColorState& output) const override;
   bool IsConfigured() override;
   // Native Vulkan video is consumed by the non-GUI RenderManager pass and is
   // then composed with GUI content by the Vulkan runtime. It is neither a

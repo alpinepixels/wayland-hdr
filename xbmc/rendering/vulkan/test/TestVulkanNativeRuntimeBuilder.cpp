@@ -4701,6 +4701,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   using KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
   using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
   graph->SetCanonicalSourceLifetimeAuthority({source.epoch, source.timelineGeneration});
+  VulkanVideoRenderer capacityRenderer(*graph, graph->RuntimeValidityToken());
+  EXPECT_FALSE(graph->JoinedSubmissionBlocksCapacity());
+  EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(color.desiredOutput),
+            RendererSubmissionCapacity::UNKNOWN);
   const auto signals = state.timelineSignals.size();
   {
     VulkanRuntimeVideoGraph::OperationClaim claim;
@@ -4734,6 +4738,14 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
               LibplaceboOperationStatus::RETRY_LATER);
   }
   EXPECT_TRUE(graph->HasOutstandingOwnership());
+  EXPECT_TRUE(graph->JoinedSubmissionBlocksCapacity());
+  EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(color.desiredOutput),
+            RendererSubmissionCapacity::BLOCKED);
+  auto unrelatedOutput = color.desiredOutput;
+  unrelatedOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(unrelatedOutput),
+            RendererSubmissionCapacity::UNKNOWN);
+  EXPECT_EQ(capacityRenderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
   EXPECT_FALSE(graph->CanRetireBackend());
   EXPECT_EQ(graph->ReconcilePendingSubmission().status, RendererCompletionReconcileStatus::PENDING);
   EXPECT_EQ(graph->ReconcileJoinedPreparation(ticket).status,
@@ -4761,6 +4773,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(graph->TryReleaseBuffer(ticket.handle), RendererReleaseStatus::RELEASED);
   EXPECT_FALSE(graph->HasOutstandingOwnership());
   EXPECT_FALSE(graph->ObserveProducerState().facts->deferredJoinedTicket);
+  EXPECT_FALSE(graph->JoinedSubmissionBlocksCapacity());
+  EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(color.desiredOutput),
+            RendererSubmissionCapacity::UNKNOWN);
   // A legitimate new scheduler generation can progress after the old source is released.
   auto nextColor = color;
   ++nextColor.handle.generation;

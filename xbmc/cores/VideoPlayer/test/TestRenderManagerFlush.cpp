@@ -490,7 +490,7 @@ private:
   std::shared_ptr<KODI::MESSAGING::CApplicationMessenger> m_messenger;
 };
 
-class CTestSubmissionRenderer final : public CBaseRenderer
+class CTestSubmissionRenderer : public CBaseRenderer
 {
 public:
   struct RetirementNotification
@@ -20846,6 +20846,61 @@ TEST(TestRenderManagerResources, BackendBlockedCapacityDoesNotReserveOrDiscardPi
   EXPECT_FALSE(outcome.reservation.IsValid());
   EXPECT_EQ(outcome.resources.backendCapacity, RendererSubmissionCapacity::BLOCKED);
   EXPECT_EQ(outcome.resources.logicalFreeSlots, 2U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerResources, ProspectiveBackendCapacityWakeReservesOnlyAfterRelease)
+{
+  class OutputCapacityRenderer : public CTestSubmissionRenderer
+  {
+  public:
+    OutputCapacityRenderer()
+      : CTestSubmissionRenderer(RendererSubmissionStatus::RETRY_LATER,
+                                RendererSubmissionCapacity::UNKNOWN)
+    {
+    }
+    RendererSubmissionCapacity GetSubmissionCapacityForOutput(
+        const KODI::VIDEO::VideoOutputColorState&) const override
+    {
+      return occupied.load() ? RendererSubmissionCapacity::BLOCKED
+                             : RendererSubmissionCapacity::UNKNOWN;
+    }
+    std::atomic_bool occupied{true};
+  } renderer;
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
+  volatile std::atomic_bool stop{false};
+  KODI::VIDEO::VideoColorPolicyResult policy;
+  const VideoPictureIdentity identity{1, 232, 1};
+  const auto blocked = manager.WaitForBuffer(stop, 0ms, {}, identity,
+      CRenderManager::PresentationRequestType::NORMAL, nullptr, &policy);
+  EXPECT_EQ(blocked.result, CRenderManager::BufferWaitResult::TIMEOUT);
+  EXPECT_FALSE(blocked.reservation.IsValid());
+  EXPECT_EQ(blocked.resources.logicalFreeSlots, 2U);
+  EXPECT_EQ(blocked.resources.backendCapacity, RendererSubmissionCapacity::BLOCKED);
+  std::promise<void> waiting;
+  std::atomic_bool announced{false};
+  auto ready = waiting.get_future();
+  auto waiter = std::async(std::launch::async, [&]() {
+    return manager.WaitForBuffer(stop, 5s, [&]() {
+      if (!announced.exchange(true))
+        waiting.set_value();
+      return false;
+    }, identity, CRenderManager::PresentationRequestType::NORMAL, nullptr, &policy);
+  });
+  EXPECT_EQ(ready.wait_for(1s), std::future_status::ready);
+  manager.NotifyBackendCapacityChanged();
+  EXPECT_EQ(waiter.wait_for(0ms), std::future_status::timeout);
+  renderer.occupied.store(false);
+  manager.NotifyBackendCapacityChanged();
+  EXPECT_EQ(waiter.wait_for(1s), std::future_status::ready);
+  const auto outcome = waiter.get();
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::AVAILABLE);
+  EXPECT_TRUE(outcome.reservation.IsValid());
+  if (outcome.reservation.IsValid())
+    EXPECT_TRUE(manager.CancelPresentation(outcome.reservation));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
 }
 

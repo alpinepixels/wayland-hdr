@@ -293,6 +293,16 @@ VulkanRuntimeVideoGraph::ObserveProducerStateOwned(const OperationClaim& claim) 
   return {OperationClaimStatus::ACQUIRED, std::move(facts)};
 }
 
+bool VulkanRuntimeVideoGraph::JoinedSubmissionBlocksCapacity() const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return false;
+  return m_deferredJoinedSource.has_value() ||
+         (m_producer && (m_producer->HasJoinedTransaction() || m_producer->JoinedReadyTicket()));
+}
+
 bool VulkanRuntimeVideoGraph::ProducerTransactionMayBeActive() const noexcept
 {
   const auto observation = ObserveProducerState();

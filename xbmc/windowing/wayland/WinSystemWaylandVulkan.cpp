@@ -12390,6 +12390,10 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
       // stale/attempted ticket, even if renderer retirement raced this owner opportunity.
       static_cast<void>(videoGraph->ExecuteDeferredJoinedSource(*m_renderManager, *snapshot, nullptr));
     }
+    // Pre-issue fallback or terminal failure can release the deferred joined source
+    // without creating a coordinator transaction. The decoder must see that edge too.
+    if (!retiredJoinedOutput && !videoGraph->JoinedSubmissionBlocksCapacity())
+      m_renderManager->NotifyBackendCapacityChanged();
     return;
   }
   const auto producerTicket = !producer.facts ? std::nullopt

@@ -859,15 +859,21 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
     CRenderManager& renderManager, uint64_t outputTransformGeneration,
     uint64_t realizationGeneration) noexcept
 {
-  if (m_preparedVideoGui &&
+  const bool joinedInFlight = m_preparedVideoGui && m_preparedVideoGui->joinedOutput;
+  const bool revoked = m_preparedVideoGui &&
       (m_preparedVideoGui->joinedOutput || (m_preparedVideoGui->completed &&
                                          m_preparedVideoGui->completed->joinedProducer)) &&
       ((outputTransformGeneration && m_preparedVideoGui->input.outputTransformGeneration !=
                                          outputTransformGeneration) ||
        (realizationGeneration && m_preparedVideoGui->input.realizationGeneration !=
-                                    realizationGeneration)))
-    return ProgressQueuedVideoGuiPreparationImpl(nullptr, true);
-  return ProgressQueuedVideoGuiPreparationImpl(&renderManager, false);
+                                    realizationGeneration));
+  const auto status = revoked ? ProgressQueuedVideoGuiPreparationImpl(nullptr, true)
+                              : ProgressQueuedVideoGuiPreparationImpl(&renderManager, false);
+  // Receipt transfer or terminal containment frees the producer independently of
+  // native output presentation. Notify only after graph operations have returned.
+  if (joinedInFlight && m_video && !m_video->JoinedSubmissionBlocksCapacity())
+    renderManager.NotifyBackendCapacityChanged();
+  return status;
 }
 
 void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(

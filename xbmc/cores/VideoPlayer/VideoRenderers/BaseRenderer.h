@@ -799,6 +799,13 @@ public:
   {
     return RendererSubmissionCapacity::UNKNOWN;
   }
+  // A prospective output can refine the hint without authorizing execution or hiding
+  // a different output's runtime transition. Legacy backends retain their existing query.
+  virtual RendererSubmissionCapacity GetSubmissionCapacityForOutput(
+      const KODI::VIDEO::VideoOutputColorState& /*output*/) const
+  {
+    return GetSubmissionCapacity();
+  }
 
 protected:
   // Bound once per renderer instance by CRenderManager's lifecycle owner.
