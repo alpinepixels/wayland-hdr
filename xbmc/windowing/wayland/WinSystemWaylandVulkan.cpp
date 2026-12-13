@@ -91,6 +91,42 @@ namespace KODI::WINDOWING::WAYLAND
 {
 namespace
 {
+// This predicate qualifies the physical SDR candidate resource only. In particular,
+// a READY description is not evidence of a surface attachment or a presented frame.
+// Native commitment remains guarded until the surface transition can settle it.
+bool MatchesPreparedNativeSdrDescription(
+    const VulkanRuntimeBundle& runtime,
+    const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope)
+{
+  const auto* wayland = runtime.WaylandTarget();
+  const auto& owner = runtime.CandidateImageDescription();
+  if (!wayland || scope.imageDescriptionResourceGeneration != 0)
+    return false;
+  if (!scope.nativeLinearSdr)
+    return !owner && !wayland->Realization().IsLinearSdrStorage();
+  if (!owner || !wayland->Realization().IsLinearSdrStorage() ||
+      !runtime.OutputTransform().MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT))
+    return false;
+  const auto description = owner->GetSnapshot();
+  const auto& witness = *scope.nativeLinearSdr;
+  return description.state == WaylandCandidateImageDescriptionState::READY &&
+         description.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
+         description.physicalCompletionCount == 0 &&
+         description.attachmentState == WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED &&
+         description.preparedResourceGeneration == witness.descriptionResourceGeneration &&
+         description.parameters && description.parameters->IsLinearSdrDescription() &&
+         *description.parameters->linearSdrReferenceWhiteNits == witness.referenceWhiteNits &&
+         static_cast<double>(runtime.OutputTransform().sdrReferenceWhiteNits) ==
+             static_cast<double>(witness.referenceWhiteNits) &&
+         description.identity.runtimeCandidate == scope.runtimeCandidateOwner &&
+         description.identity.runtimeCandidate == runtime.OwnerInstanceIdentity() &&
+         description.identity.runtimeGeneration == scope.runtimeGeneration &&
+         description.identity.runtimeGeneration == runtime.Generation() &&
+         description.identity.outputPolicy == scope.outputPolicy &&
+         description.identity.surface == scope.presentationIdentity.surface &&
+         description.identity.drawable == scope.presentationIdentity.drawable;
+}
+
 template<typename Release>
 void TraceReleaseDeadline(const Release& release, KODI::UTILS::FlightEvent event)
 {
@@ -16445,7 +16481,7 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
   // signal certificate distinguishes WSI HDR10 from Kodi's image description.
   // Neither branch grants physical presentation or swapchain activation.
   const auto& gamescopeSignal = runtime.PreparedGamescopePqVideoSignal();
-  const auto domain = ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode,
+  auto domain = ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode,
                                                       gamescopeSignal.has_value());
   const auto& pq = runtime.PqOutputContract();
   const auto& descriptionOwner = runtime.CandidateImageDescription();
@@ -16520,9 +16556,34 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
     return reject("CANDIDATE", "IMAGE_DESCRIPTION_OWNER_ABSENT");
   if (gamescopeSignal && descriptionOwner)
     return reject("CANDIDATE", "MIXED_GAMESCOPE_AND_KODI_METADATA_OWNER");
+  const bool linearSdr = wayland->Realization().IsLinearSdrStorage();
   if (domain->metadataKind == OutputMetadataPreparationKind::NATIVE_SDR &&
-      (pq || descriptionOwner))
-    return reject("CANDIDATE", "NATIVE_SDR_HAS_IMAGE_DESCRIPTION_RESOURCE");
+      (pq || (descriptionOwner && !linearSdr)))
+    return reject("CANDIDATE", "NATIVE_SDR_HAS_UNEXPECTED_IMAGE_DESCRIPTION_RESOURCE");
+  if (linearSdr)
+  {
+    if (domain->surfaceEncoding != OutputSurfaceEncoding::SDR || !descriptionOwner ||
+        !policy || !environment || !environment->guiReferenceWhiteNits ||
+        description.state != WaylandCandidateImageDescriptionState::READY ||
+        description.createStatus != WaylandImageDescriptionPreparationCreateStatus::CREATED ||
+        description.physicalCompletionCount != 0 ||
+        description.preparedResourceGeneration == 0 || !description.parameters ||
+        !description.parameters->IsLinearSdrDescription() ||
+        description.attachmentState !=
+            WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED ||
+        !runtime.OutputTransform().MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT) ||
+        static_cast<double>(*description.parameters->linearSdrReferenceWhiteNits) !=
+            static_cast<double>(runtime.OutputTransform().sdrReferenceWhiteNits) ||
+        static_cast<double>(*description.parameters->linearSdrReferenceWhiteNits) !=
+            static_cast<double>(*environment->guiReferenceWhiteNits) ||
+        !descriptionOwner->IsCurrent(runtime.OwnerInstanceIdentity(), runtime.Generation(),
+            {policy->authorityIdentity, policy->generation},
+            intent.presentationTargetIdentity.surface, intent.presentationTargetIdentity.drawable,
+            m_candidateImageDescriptionAuthorityForTesting.value_or(
+                GetCandidateImageDescriptionAuthoritySnapshot())))
+      return reject("RESOURCE", "LINEAR_SDR_DESCRIPTION_NOT_CURRENT");
+    domain->surfaceChannelDepth = 16;
+  }
   if (!composition)
     return reject("CANDIDATE", "COMPOSITION_GRAPH_ABSENT");
   if (!compositionPreparation)
@@ -16678,6 +16739,9 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
         target.executionContext.contextGeneration, scope.outputPolicy,
         scope.outputEnvironment};
   }
+  if (linearSdr)
+    scope.nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{
+        description.preparedResourceGeneration, *description.parameters->linearSdrReferenceWhiteNits};
   auto& authority = GetVideoOutputPreparationAuthority();
   const auto previousScope = authority.CandidateScope();
   if (previousScope && *previousScope != scope)
@@ -19470,10 +19534,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
     // The Gamescope WSI HDR10 route carries native metadata authority, not a
     // Wayland image-description resource. Resolve the prepared scope's exact
     // domain once and retain its metadata ownership requirements.
-    const auto domain = scope ? ExpectedVideoGuiDomainContract(
-                                    scope->desiredOutputState.encoding,
-                                    scope->desiredOutputState.mode,
-                                    scope->gamescopeWsiHdr10.has_value())
+    const auto domain = scope ? ExpectedVideoGuiDomainContract(*scope)
                               : std::nullopt;
     const auto& command = observer.CurrentCommand();
     const auto candidateEnvironment = candidate.OutputEnvironment();
@@ -19734,13 +19795,12 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
           exactPreparation.outputIdentity.realizationGeneration !=
               VulkanRuntimeBundle::PRE_PRESENTATION_SDR_REALIZATION_GENERATION;
     }
-    if (!exactPreparation.IsValid() ||
-        (imageDescriptionRequired &&
-         (!imageDescription ||
-          imageDescription->GetSnapshot().preparedResourceGeneration !=
-              scope->imageDescriptionResourceGeneration)) ||
-        (!imageDescriptionRequired && imageDescription) ||
-        (!imageDescriptionRequired && scope->imageDescriptionResourceGeneration != 0) ||
+    const bool exactDescription = imageDescriptionRequired
+        ? imageDescription && imageDescription->GetSnapshot().preparedResourceGeneration ==
+                                  scope->imageDescriptionResourceGeneration
+        : pqDomain ? !imageDescription && scope->imageDescriptionResourceGeneration == 0
+                   : MatchesPreparedNativeSdrDescription(candidate, *scope);
+    if (!exactPreparation.IsValid() || !exactDescription ||
         !completedOutput || !exactOutputIdentity ||
         (preparation.videoOutputPreparation && !exactPriorSeal &&
          !authorizedSdrRealizationRecomposition))
@@ -19751,7 +19811,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
           : imageDescriptionRequired && imageDescription->GetSnapshot().preparedResourceGeneration !=
                                             scope->imageDescriptionResourceGeneration
               ? "IMAGE_DESCRIPTION_GENERATION_MISMATCH"
-          : !imageDescriptionRequired && imageDescription ? "UNEXPECTED_NATIVE_IMAGE_DESCRIPTION"
+          : !exactDescription ? "NATIVE_DESCRIPTION_WITNESS_MISMATCH"
           : !completedOutput ? "VIDEO_OUTPUT_INCOMPLETE"
           : !exactOutputIdentity ? "VIDEO_OUTPUT_RUNTIME_OR_CONTEXT_MISMATCH"
               : "SEALED_TUPLE_CHANGED";
@@ -20135,9 +20195,7 @@ bool CWinSystemWaylandVulkan::IsSealedCandidateVideoOutputOvertaken(
       !HasSameCandidateOutputEnvironment(sealed->candidateScope, *scope))
     return false;
 
-  const auto domain = ExpectedVideoGuiDomainContract(
-      scope->desiredOutputState.encoding, scope->desiredOutputState.mode,
-      scope->gamescopeWsiHdr10.has_value());
+  const auto domain = ExpectedVideoGuiDomainContract(*scope);
   if (!domain)
     return false;
 
@@ -20230,10 +20288,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
     // but PrepareOutputActivation rejected the combined sealed tuple.
     // Validate the exact output tuple before quiescence. Before retention, only the
     // reversible preflight check is applicable; after sealing, use the strict contract.
-    const auto domain = scope ? ExpectedVideoGuiDomainContract(
-                                    scope->desiredOutputState.encoding,
-                                    scope->desiredOutputState.mode,
-                                    scope->gamescopeWsiHdr10.has_value())
+    const auto domain = scope ? ExpectedVideoGuiDomainContract(*scope)
                               : std::nullopt;
     const bool pqDomain = domain && domain->surfaceEncoding == OutputSurfaceEncoding::PQ;
     const auto* const pqPresentation = candidate.PqPresentationGraph();
@@ -20315,7 +20370,8 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
              ? imageDescription &&
                    imageDescription->GetSnapshot().preparedResourceGeneration ==
                        scope->imageDescriptionResourceGeneration
-             : !imageDescription && scope->imageDescriptionResourceGeneration == 0);
+             : pqDomain ? !imageDescription && scope->imageDescriptionResourceGeneration == 0
+                        : MatchesPreparedNativeSdrDescription(candidate, *scope));
     const bool completedCandidateTuple = sealedTupleValid && outputComplete &&
                                          outputIdentityExact && descriptionExact &&
                                          (!outputAlreadySealed ||
@@ -20719,9 +20775,7 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
     const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
     const bool gamescopeWsiHdr10 =
         scope && scope->gamescopeWsiHdr10.has_value();
-    const auto domain = scope ? ExpectedVideoGuiDomainContract(scope->desiredOutputState.encoding,
-                                                               scope->desiredOutputState.mode,
-                                                               gamescopeWsiHdr10)
+    const auto domain = scope ? ExpectedVideoGuiDomainContract(*scope)
                               : std::nullopt;
     const auto expectedRequestDomain =
         domain && domain->surfaceEncoding != OutputSurfaceEncoding::SDR
@@ -22132,11 +22186,10 @@ void CWinSystemWaylandVulkan::OutputActivationCommitted(
   {
     const auto scope = GetVideoOutputPreparationAuthority().CandidateScope();
     const auto presentation = GetPresentationTargetAuthority().Snapshot();
-    const auto domain = scope ? ExpectedVideoGuiDomainContract(scope->desiredOutputState.encoding,
-                                                               scope->desiredOutputState.mode)
+    const auto domain = scope ? ExpectedVideoGuiDomainContract(*scope)
                               : std::nullopt;
     const auto expectedRequestDomain =
-        domain && domain->imageDescriptionResourceRequired
+        domain && domain->surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ
             ? KODI::WINDOWING::RuntimeOutputDomain::HDR
             : KODI::WINDOWING::RuntimeOutputDomain::SDR;
     if (!candidatePolicy || !reservation.IsValid() || !scope || !domain ||
@@ -23284,13 +23337,26 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
   const auto compositionPreparation = composition ? composition->ObserveLogicalPreparation()
                                                   : std::nullopt;
 
-  // Native SDR VIDEO_GUI candidate: the same exact facts as the PQ branch below, compared against
-  // the SDR domain contract. An SDR candidate has no PQ output contract, no prepared PQ
-  // presentation representation and no candidate image-description resource.
-  const auto domain = ExpectedVideoGuiDomainContract(intent->desiredEncoding, intent->desiredMode);
-  if (domain && !domain->imageDescriptionResourceRequired)
+  // The native linear description is separate from the semantic SDR metadata.
+  // Revalidate its exact physical witness on the same candidate, not on a newer surface.
+  const auto domain = ExpectedVideoGuiDomainContract(scope);
+  if (domain && domain->surfaceEncoding == OutputSurfaceEncoding::SDR)
   {
+    bool nativeDescriptionCurrent = MatchesPreparedNativeSdrDescription(*runtime, scope);
+    if (scope.nativeLinearSdr)
+    {
+      nativeDescriptionCurrent = nativeDescriptionCurrent && descriptionOwner && environment &&
+          environment->guiReferenceWhiteNits &&
+          static_cast<double>(*environment->guiReferenceWhiteNits) ==
+              static_cast<double>(scope.nativeLinearSdr->referenceWhiteNits) &&
+          descriptionOwner->IsCurrent(runtime->OwnerInstanceIdentity(), runtime->Generation(),
+              scope.outputPolicy, scope.presentationIdentity.surface,
+              scope.presentationIdentity.drawable,
+              m_candidateImageDescriptionAuthorityForTesting.value_or(
+                  GetCandidateImageDescriptionAuthoritySnapshot()));
+    }
     const bool sdrCurrent =
+        nativeDescriptionCurrent &&
         policy && policy->authorityIdentity == scope.outputPolicy.authorityIdentity &&
         policy->generation == scope.outputPolicy.generation &&
         policy->encoding == domain->surfaceEncoding &&

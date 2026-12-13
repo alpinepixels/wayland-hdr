@@ -222,9 +222,7 @@ private:
   [[nodiscard]] bool Validate(bool requireRetentionLease) const noexcept
   {
     using namespace KODI::VIDEO;
-    const auto domain = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode,
-                                                       scope.gamescopeWsiHdr10.has_value());
+    const auto domain = ExpectedVideoGuiDomainContract(scope);
     const bool exactFrameAuthorization =
         frameAuthorization && frameAuthorization->IsValid() &&
         HasSameCandidateOutputEnvironment(frameAuthorization->candidateScope, scope) &&
@@ -297,6 +295,9 @@ private:
         domain && preparation.gui.generation != 0 &&
         preparation.gui.encoding == domain->guiEncoding &&
         preparation.gui.sdrReferenceWhiteNits > 0.0F &&
+        (!scope.nativeLinearSdr ||
+         static_cast<double>(preparation.gui.sdrReferenceWhiteNits) ==
+             static_cast<double>(scope.nativeLinearSdr->referenceWhiteNits)) &&
         preparation.gui.range == scope.presentationIdentity.output.range &&
         preparation.gui.preparedResourceGeneration != 0;
     return scope.IsValid() && correlation.IsValid() && exactFrameAuthorization &&
@@ -362,9 +363,7 @@ struct VulkanVideoOutputActivationAuthority
   {
     using namespace KODI::VIDEO;
     const auto& scope = candidatePreparation.scope;
-    const auto domain = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode,
-                                                       scope.gamescopeWsiHdr10.has_value());
+    const auto domain = ExpectedVideoGuiDomainContract(scope);
     if (!intent.IsValid() || !candidatePreparation.IsValid() ||
         scope.sourceIdentity.epoch != intent.sourceIdentity.epoch ||
         scope.sourceIdentity.sequence != intent.sourceIdentity.sequence ||

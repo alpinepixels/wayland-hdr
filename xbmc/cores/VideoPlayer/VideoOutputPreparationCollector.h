@@ -217,6 +217,17 @@ struct VideoOutputPreparationCandidateScope
   };
   std::optional<GamescopeWsiHdr10Witness> gamescopeWsiHdr10{};
 
+  // Physical SDR transport evidence, not an HDR metadata preparation resource.
+  // The native owner must validate this exact description against the enclosing
+  // candidate identity. It does not authorize attachment or presentation.
+  struct NativeLinearSdrWitness
+  {
+    uint64_t descriptionResourceGeneration{};
+    uint32_t referenceWhiteNits{};
+    friend bool operator==(const NativeLinearSdrWitness&, const NativeLinearSdrWitness&) = default;
+  };
+  std::optional<NativeLinearSdrWitness> nativeLinearSdr{};
+
   [[nodiscard]] bool IsValid() const noexcept;
   friend bool operator==(const VideoOutputPreparationCandidateScope& left,
                          const VideoOutputPreparationCandidateScope& right)
@@ -238,6 +249,7 @@ struct VideoOutputPreparationCandidateScope
            left.executionContextGeneration == right.executionContextGeneration &&
            left.imageDescriptionResourceGeneration == right.imageDescriptionResourceGeneration &&
            left.gamescopeWsiHdr10 == right.gamescopeWsiHdr10 &&
+           left.nativeLinearSdr == right.nativeLinearSdr &&
            left.desiredOutputState.encoding == right.desiredOutputState.encoding &&
            left.desiredOutputState.mode == right.desiredOutputState.mode &&
            left.desiredOutputState.renderTarget.mode == right.desiredOutputState.renderTarget.mode &&
@@ -323,6 +335,27 @@ ExpectedVideoGuiDomainContract(OutputEncoding encoding,
   return std::nullopt;
 }
 
+// The storage representation changes the physical surface facts, not the
+// logical SDR domain or its semantic metadata preparation kind.
+[[nodiscard]] inline std::optional<VideoGuiOutputDomainContract>
+ExpectedVideoGuiDomainContract(const VideoOutputPreparationCandidateScope& scope) noexcept
+{
+  auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
+                                                  scope.desiredOutputState.mode,
+                                                  scope.gamescopeWsiHdr10.has_value());
+  if (scope.nativeLinearSdr)
+  {
+    if (!contract || scope.gamescopeWsiHdr10 ||
+        contract->surfaceEncoding != OutputSurfaceEncoding::SDR ||
+        scope.presentationIdentity.output.range != OutputColorRange::FULL ||
+        scope.nativeLinearSdr->descriptionResourceGeneration == 0 ||
+        scope.nativeLinearSdr->referenceWhiteNits == 0)
+      return std::nullopt;
+    contract->surfaceChannelDepth = 16;
+  }
+  return contract;
+}
+
 enum class VideoGuiTargetNomination
 {
   REJECT,
@@ -376,8 +409,7 @@ enum class VideoGuiTargetNomination
 inline bool VideoOutputPreparationCandidateScope::IsValid() const noexcept
 {
   const bool gamescope = gamescopeWsiHdr10.has_value();
-  const auto contract = ExpectedVideoGuiDomainContract(desiredOutputState.encoding,
-                                                       desiredOutputState.mode, gamescope);
+  const auto contract = ExpectedVideoGuiDomainContract(*this);
   return contract && (!gamescope || gamescopeWsiHdr10->Matches(*this)) &&
          sourceIdentity.IsPresentationAdmissible() && intentGeneration != 0 &&
          rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&

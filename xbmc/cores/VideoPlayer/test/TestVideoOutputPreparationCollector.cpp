@@ -761,6 +761,62 @@ TEST(TestVideoOutputPreparationCollector,
             std::optional<CandidateFrameExecutionAuthorization>{FrameAuthorization(advanced)});
 }
 
+TEST(TestVideoOutputPreparationCollector, LinearSdrScopePreservesSemanticDomainAndNativeWitness)
+{
+  auto scope = SdrCandidateScope();
+  scope.nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{101, 100};
+  ASSERT_TRUE(scope.IsValid());
+  const auto domain = ExpectedVideoGuiDomainContract(scope);
+  ASSERT_TRUE(domain);
+  EXPECT_EQ(domain->surfaceEncoding, OutputSurfaceEncoding::SDR);
+  EXPECT_EQ(domain->surfaceChannelDepth, 16);
+  EXPECT_EQ(domain->metadataKind, OutputMetadataPreparationKind::NATIVE_SDR);
+  EXPECT_FALSE(domain->imageDescriptionResourceRequired);
+
+  auto stale = scope;
+  ++stale.nativeLinearSdr->descriptionResourceGeneration;
+  EXPECT_FALSE(HasSameCandidateOutputEnvironment(scope, stale));
+  stale.nativeLinearSdr->descriptionResourceGeneration = 0;
+  EXPECT_FALSE(stale.IsValid());
+  stale = scope;
+  ++stale.nativeLinearSdr->referenceWhiteNits;
+  EXPECT_FALSE(HasSameCandidateOutputEnvironment(scope, stale));
+  stale.nativeLinearSdr->referenceWhiteNits = 0;
+  EXPECT_FALSE(stale.IsValid());
+  stale = PqCandidateScope();
+  stale.nativeLinearSdr = scope.nativeLinearSdr;
+  EXPECT_FALSE(stale.IsValid());
+  stale = scope;
+  stale.imageDescriptionResourceGeneration = 101;
+  EXPECT_FALSE(stale.IsValid());
+
+  VideoOutputPreparationAuthority authority;
+  ASSERT_TRUE(authority.BeginCandidate(scope));
+  auto oldDescription = scope;
+  ++oldDescription.nativeLinearSdr->descriptionResourceGeneration;
+  EXPECT_FALSE(authority.CandidateMatches(oldDescription));
+  EXPECT_EQ(authority.PublishCandidateSurface(oldDescription, SdrSurface()).status,
+            OutputPreparationPublicationStatus::STALE);
+  auto surface = SdrSurface();
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, surface).status,
+            OutputPreparationPublicationStatus::INVALID);
+  surface.channelDepth = 16;
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, surface).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, ResourceSdrMetadata()).status,
+            OutputPreparationPublicationStatus::INVALID);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, NativeSdrMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = SdrGui();
+  gui.preparedResourceGeneration = scope.runtimeGeneration;
+  gui.sdrReferenceWhiteNits = 99.0F;
+  EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::INVALID);
+  gui.sdrReferenceWhiteNits = 100.0F;
+  EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+}
+
 TEST(TestVideoOutputPreparationCollector,
      NativeSdrCandidateRejectsForeignTargetOwnerAndColourDomain)
 {

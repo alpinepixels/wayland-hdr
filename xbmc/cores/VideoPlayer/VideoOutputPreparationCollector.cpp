@@ -803,8 +803,7 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
   std::scoped_lock lock(m_mutex);
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
-  const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode);
+  const auto contract = ExpectedVideoGuiDomainContract(scope);
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
       (!contract || publication.encoding != contract->surfaceEncoding ||
        publication.channelDepth != contract->surfaceChannelDepth ||
@@ -821,9 +820,7 @@ VideoOutputPreparationAuthority::PublishCandidateImageDescription(
   std::scoped_lock lock(m_mutex);
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
-  const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode,
-                                                       scope.gamescopeWsiHdr10.has_value());
+  const auto contract = ExpectedVideoGuiDomainContract(scope);
   if (publication.retainedRuntimeMetadata ||
       (publication.availability == OutputPreparationAvailability::AVAILABLE &&
       (!contract || publication.kind != contract->metadataKind ||
@@ -872,9 +869,7 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
       m_candidate->correlation || m_candidate->prepared)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
 
-  const auto contract = ExpectedVideoGuiDomainContract(
-      authorization.candidateScope.desiredOutputState.encoding,
-      authorization.candidateScope.desiredOutputState.mode);
+  const auto contract = ExpectedVideoGuiDomainContract(authorization.candidateScope);
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
       (!contract || publication.encoding != contract->targetEncoding ||
        publication.identity != authorization.frameIdentity ||
@@ -909,12 +904,14 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
   std::scoped_lock lock(m_mutex);
   if (!scope.IsValid() || !m_candidate || m_candidate->scope != scope)
     return {OutputPreparationPublicationStatus::STALE, 0, publication.publicationGeneration};
-  const auto contract = ExpectedVideoGuiDomainContract(scope.desiredOutputState.encoding,
-                                                       scope.desiredOutputState.mode);
+  const auto contract = ExpectedVideoGuiDomainContract(scope);
   if (publication.availability == OutputPreparationAvailability::AVAILABLE &&
       (!contract || publication.encoding != contract->guiEncoding ||
        publication.preparedResourceGeneration != scope.runtimeGeneration ||
-       publication.range != scope.presentationIdentity.output.range))
+       publication.range != scope.presentationIdentity.output.range ||
+       (scope.nativeLinearSdr &&
+        static_cast<double>(publication.sdrReferenceWhiteNits) !=
+            static_cast<double>(scope.nativeLinearSdr->referenceWhiteNits))))
     return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
   return m_candidate->collector.PublishGui(publication);
 }
