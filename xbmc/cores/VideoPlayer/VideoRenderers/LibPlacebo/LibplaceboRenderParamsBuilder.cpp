@@ -368,10 +368,16 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
       (state->referenceWhite && !state->referenceWhite->applied))
     return FailedHdr10ContainmentHook();
 
-  const int width = state->request.targetTexture->params.w;
-  const int height = state->request.targetTexture->params.h;
-  if (params->dst_rect.x0 != 0 || params->dst_rect.y0 != 0 ||
-      params->dst_rect.x1 != width || params->dst_rect.y1 != height)
+  const int canvasWidth = state->request.targetTexture->params.w;
+  const int canvasHeight = state->request.targetTexture->params.h;
+  const auto rectangle = state->request.videoRectangle.value_or(KODI::VIDEO::TargetPixelBounds{
+      0, 0, static_cast<uint32_t>(canvasWidth), static_cast<uint32_t>(canvasHeight)});
+  const int width = static_cast<int>(rectangle.right - rectangle.left);
+  const int height = static_cast<int>(rectangle.bottom - rectangle.top);
+  if (params->dst_rect.x0 != static_cast<int>(rectangle.left) ||
+      params->dst_rect.y0 != static_cast<int>(rectangle.top) ||
+      params->dst_rect.x1 != static_cast<int>(rectangle.right) ||
+      params->dst_rect.y1 != static_cast<int>(rectangle.bottom))
     return FailedHdr10ContainmentHook();
   int shaderWidth{}, shaderHeight{};
   const bool sized = pl_shader_output_size(params->sh, &shaderWidth, &shaderHeight);
@@ -382,10 +388,16 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
   const auto uvFormat = pl_find_vertex_fmt(params->gpu, PL_FMT_FLOAT, 2);
   if (!uvFormat)
     return FailedHdr10ContainmentHook();
-  const float top = state->request.rowOrder == LibplaceboGuiRowOrder::REVERSE_DESTINATION
-                        ? 1.0F : 0.0F;
-  const float bottom = 1.0F - top;
-  const float uv[4][2]{{0.0F, top}, {1.0F, top}, {0.0F, bottom}, {1.0F, bottom}};
+  const float left = static_cast<float>(rectangle.left) / canvasWidth;
+  const float right = static_cast<float>(rectangle.right) / canvasWidth;
+  float top = static_cast<float>(rectangle.top) / canvasHeight;
+  float bottom = static_cast<float>(rectangle.bottom) / canvasHeight;
+  if (state->request.rowOrder == LibplaceboGuiRowOrder::REVERSE_DESTINATION)
+  {
+    top = 1.0F - top;
+    bottom = 1.0F - bottom;
+  }
+  const float uv[4][2]{{left, top}, {right, top}, {left, bottom}, {right, bottom}};
   pl_shader_va coordinates{};
   coordinates.attr.name = "kodiG3GuiUv";
   coordinates.attr.fmt = uvFormat;
@@ -1213,7 +1225,12 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
        composition.rowOrder != LibplaceboGuiRowOrder::REVERSE_DESTINATION) ||
       !IsRgba16FloatTexture(composition.guiTexture, true) ||
       composition.guiTexture->params.w != composition.targetTexture->params.w ||
-      composition.guiTexture->params.h != composition.targetTexture->params.h)
+      composition.guiTexture->params.h != composition.targetTexture->params.h ||
+      (composition.videoRectangle &&
+       (!sdrOutput || composition.destinationTransfer != PL_COLOR_TRC_LINEAR ||
+        composition.targetFormat != LibplaceboRenderTargetFormat::FLOAT_RGBA_16 ||
+        !IsLibplaceboPartialCanvasRectangleValid(*composition.videoRectangle,
+            composition.targetTexture->params.w, composition.targetTexture->params.h))))
     return reject();
   float scale = 1.0F;
   if (pqOutput)

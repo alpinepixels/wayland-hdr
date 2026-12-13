@@ -14,6 +14,9 @@
 #include "utils/FlightRecorder.h"
 #include "utils/log.h"
 
+#include <cmath>
+#include <limits>
+
 namespace
 {
 #if !defined(HAVE_LIBVA)
@@ -149,6 +152,42 @@ private:
 
 namespace KODI::RENDERING::VULKAN
 {
+std::optional<KODI::VIDEO::TargetPixelBounds> ResolveVulkanJoinedVideoRectangle(
+    const KODI::VIDEO::VideoPresentationGeometryPublication& publication,
+    KODI::VIDEO::PixelExtent outputExtent,
+    bool allowPartialCanvas) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (!publication.IsStructurallyValid() || !outputExtent.IsValid() ||
+      outputExtent.width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      outputExtent.height > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    return std::nullopt;
+  const auto source = ExpectedCompositionResourceExtent(publication.source);
+  const auto& layout = publication.source.layout;
+  const auto& semantic = publication.semantic;
+  const auto mapped = MapViewRectToTarget(semantic.destination, semantic.view, outputExtent);
+  if (!source.IsValid() || layout.cropLeft || layout.cropTop || layout.cropRight ||
+      layout.cropBottom || semantic.rotation != VideoQuarterTurn::DEG_0 ||
+      semantic.warp != VideoSpatialWarp::LINEAR ||
+      semantic.source != VisibleSourceRectF{0, 0, static_cast<double>(source.width),
+                                           static_cast<double>(source.height)} ||
+      !mapped || mapped->x1 < 0 || mapped->y1 < 0 ||
+      mapped->x2 > outputExtent.width || mapped->y2 > outputExtent.height)
+    return std::nullopt;
+  if (!allowPartialCanvas &&
+      *mapped != TargetRectF{0, 0, static_cast<double>(outputExtent.width),
+                             static_cast<double>(outputExtent.height)})
+    return std::nullopt;
+  // Pixel-center coverage for the rasterized output. Never rederive this from
+  // the libplacebo source dimensions or the GUI dimensions at a later stage.
+  const auto edge = [](double value) { return static_cast<uint32_t>(std::ceil(value - 0.5)); };
+  const TargetPixelBounds rectangle{edge(mapped->x1), edge(mapped->y1),
+                                     edge(mapped->x2), edge(mapped->y2)};
+  if (rectangle.left >= rectangle.right || rectangle.top >= rectangle.bottom)
+    return std::nullopt;
+  return rectangle;
+}
+
 VulkanRuntimeVideoGraph::OperationClaimStatus
 VulkanRuntimeVideoGraph::TryAcquireOperationClaim(OperationClaim& claim) noexcept
 {
@@ -804,18 +843,24 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   if (m_pendingSubmission || m_pendingBobOperation || m_producer->HasActiveTransaction() ||
       m_producer->JoinedReadyTicket())
     return reject(LibplaceboOperationStatus::RETRY_LATER, "DEFERRED_SOURCE_PRODUCER_OCCUPIED");
-  // The initial joined route is full-canvas, 1:1 and unwarped. Check the authentic semantic
-  // snapshot before any source import. Other geometry must choose the existing route.
+  // Qualify authentic source and raster destination before importing anything.
+  // Partial-canvas output is presently qualified only for native linear FP16 SDR.
   if (destination)
   {
-    const auto& semantic = snapshot.geometry.semantic;
-    const auto width = source.inputs->width;
-    const auto height = source.inputs->height;
-    const auto mapped = MapViewRectToTarget(semantic.destination, semantic.view, {width, height});
-    if (semantic.rotation != VideoQuarterTurn::DEG_0 || semantic.warp != VideoSpatialWarp::LINEAR ||
-        semantic.source != VisibleSourceRectF{0, 0, static_cast<double>(width), static_cast<double>(height)} ||
-        !mapped || *mapped != TargetRectF{0, 0, static_cast<double>(width), static_cast<double>(height)})
+    const auto& transform = destination->binding.transform;
+    const PixelExtent sourceExtent{source.inputs->width, source.inputs->height};
+    const PixelExtent outputExtent{transform.outputWidth, transform.outputHeight};
+    const bool partial = transform.encoding == OutputEncoding::SDR_BT709 &&
+                         transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
+    const auto rectangle = ResolveVulkanJoinedVideoRectangle(snapshot.geometry, outputExtent,
+                                                             partial);
+    if (ExpectedCompositionResourceExtent(snapshot.geometry.source) != sourceExtent ||
+        !rectangle ||
+        (transform.encoding != OutputEncoding::SDR_BT709 && sourceExtent != outputExtent))
       return reject(LibplaceboOperationStatus::UNSUPPORTED, "DEFERRED_JOINED_GEOMETRY_NOT_QUALIFIED");
+    destination->videoRectangle = *rectangle == TargetPixelBounds{0, 0, outputExtent.width,
+                                                                  outputExtent.height}
+                                      ? std::nullopt : rectangle;
   }
   const auto inputs = source.inputs;
   const auto handle = source.ticket.handle;

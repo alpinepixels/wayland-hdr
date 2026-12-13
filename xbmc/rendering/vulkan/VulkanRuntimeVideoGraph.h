@@ -32,6 +32,14 @@ namespace TEST
 class VulkanRuntimeVideoGraphTestAccess;
 }
 
+//! Exact visible-picture mapping for joined SDR. Partial destinations are rasterized
+//! once, with the same rectangle used for reconstruction, GUI sampling and bar writes.
+//! Cropped, clipped, rotated or warped source mappings remain on the ordinary route.
+[[nodiscard]] std::optional<KODI::VIDEO::TargetPixelBounds> ResolveVulkanJoinedVideoRectangle(
+    const KODI::VIDEO::VideoPresentationGeometryPublication& publication,
+    KODI::VIDEO::PixelExtent outputExtent,
+    bool allowPartialCanvas) noexcept;
+
 enum class VulkanRuntimeVideoGraphStatus
 {
   SUCCESS,

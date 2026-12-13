@@ -19,6 +19,7 @@
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/VideoColorPolicy.h"
+#include "cores/VideoPlayer/VideoPresentationGeometry.h"
 #include "cores/VideoPlayer/VideoSignalEnvelopePolicy.h"
 #include "rendering/vulkan/VulkanCompletedVideoTargetPublication.h"
 
@@ -110,6 +111,8 @@ struct VulkanJoinedProducerDestination
   // Call-scoped proof from the owner of the physically active PTA target.
   // Never supplied by a preparing successor or reconstructed from a work ticket.
   std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget{};
+  // Set only by the exact geometry preparation owner. Absent means full canvas.
+  std::optional<KODI::VIDEO::TargetPixelBounds> videoRectangle{};
 };
 
 //! Producer completion only; does not grant selection/adoption or native presentation.

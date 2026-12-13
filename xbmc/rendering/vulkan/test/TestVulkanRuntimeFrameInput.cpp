@@ -1,5 +1,6 @@
 #include "../VulkanRuntimeFrameCoordinator.h"
 #include "../VulkanRuntimeBundle.h"
+#include "../VulkanRuntimeVideoGraph.h"
 #include "VulkanRuntimeGenerationControllerTestAccess.h"
 
 #include <gtest/gtest.h>
@@ -138,6 +139,51 @@ TEST(VulkanRuntimeFrameInputTest, JoinedSelectionResolvesOnlyExactFullCanvasOutp
   EXPECT_EQ(linear->joinedOutput, std::optional{output.handle});
   EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(cropped, ticket, output));
   EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(publication, wrong, output));
+  // Upscale and downscale to a full canvas, independently of source dimensions.
+  for (const auto extent : {VkExtent2D{128, 72}, VkExtent2D{32, 18}})
+  {
+    output.extent = extent;
+    const auto scaled = ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output);
+    ASSERT_TRUE(scaled);
+    EXPECT_TRUE(scaled->IsValid());
+    EXPECT_EQ(scaled->joinedOutput, std::optional{output.handle});
+    EXPECT_EQ(scaled->workTicket, std::optional{ticket});
+    EXPECT_EQ(scaled->geometry->decodedSampleProvenance,
+              linear->geometry->decodedSampleProvenance);
+    EXPECT_EQ(scaled->geometry->compositionResourceExtent,
+              (PixelExtent{extent.width, extent.height}));
+    EXPECT_EQ(scaled->geometry->sample,
+              (CompositionResourceSampleRectF{0, 0, static_cast<double>(extent.width),
+                                               static_cast<double>(extent.height)}));
+    EXPECT_EQ(scaled->placement.source, scaled->placement.destination);
+    auto bars = publication;
+    bars.semantic.destination.y1 = 4;
+    bars.semantic.destination.y2 = 32;
+    const auto letterboxed = ResolveVulkanJoinedOutputVideoFrame(bars, ticket, output);
+    ASSERT_TRUE(letterboxed);
+    EXPECT_TRUE(letterboxed->IsValid());
+    EXPECT_EQ(letterboxed->geometry->decodedSampleProvenance,
+              scaled->geometry->decodedSampleProvenance);
+    EXPECT_EQ(letterboxed->geometry->coverage, (TargetPixelBounds{0, 0, extent.width, extent.height}));
+    EXPECT_EQ(letterboxed->placement.source, letterboxed->placement.destination);
+    const auto rect = ResolveVulkanJoinedVideoRectangle(bars, {extent.width, extent.height}, true);
+    ASSERT_TRUE(rect);
+    EXPECT_EQ(*rect, (TargetPixelBounds{0, extent.height == 72 ? 8U : 2U,
+                                       extent.width, extent.height == 72 ? 64U : 16U}));
+    auto clipped = bars;
+    clipped.semantic.destination.x1 = -1;
+    EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(clipped, ticket, output));
+    auto rotated = publication;
+    rotated.semantic.rotation = VideoQuarterTurn::DEG_90;
+    EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(rotated, ticket, output));
+    EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(cropped, ticket, output));
+    EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(publication, wrong, output));
+    output.format = VK_FORMAT_B8G8R8A8_UNORM;
+    EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(bars, ticket, output));
+    EXPECT_TRUE(ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output));
+    output.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  }
+  output.extent = {64, 36};
   output.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
   EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output));
 }

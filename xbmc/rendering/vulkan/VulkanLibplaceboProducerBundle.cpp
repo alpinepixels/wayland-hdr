@@ -749,8 +749,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   }
 
   // Only an explicit owner-supplied destination can bypass the ordinary target allocation.
-  // Restrict the initial route to progressive 1:1 full-canvas processing. The runtime
-  // selection owner must establish the full presentation geometry before supplying it.
+  // The runtime selection owner establishes full-canvas presentation geometry before
+  // supplying the destination. SDR scaling happens in the same libplacebo render.
   LibplaceboRenderTargetFormat joinedFormat{LibplaceboRenderTargetFormat::NONE};
   pl_color_transfer joinedTransfer{PL_COLOR_TRC_UNKNOWN};
   LinearSignalEnvelope joinedGuiEnvelope;
@@ -789,9 +789,10 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     const auto& targetColor = color.desiredOutput.renderTarget;
     const bool transformMatches = joined->binding.IsValid() &&
         transform.inputExecutionContext == context && transform.range == OutputColorRange::FULL &&
-        transform.inputExtent.width == width &&
-        transform.inputExtent.height == height && transform.outputWidth == width &&
-        transform.outputHeight == height && transform.encoding == color.desiredOutput.encoding &&
+        transform.inputExtent.width == transform.outputWidth &&
+        transform.inputExtent.height == transform.outputHeight &&
+        (sdr || (transform.outputWidth == width && transform.outputHeight == height)) &&
+        transform.encoding == color.desiredOutput.encoding &&
         transform.minimumLuminanceNits == targetColor.minimumLuminanceNits &&
         transform.peakLuminanceNits == targetColor.peakLuminanceNits &&
         transform.luminanceSource == targetColor.luminanceSource &&
@@ -829,16 +830,22 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         !color.outputEnvironment->IsValidForDisplay(color.displayGeneration) ||
         color.outputEnvironment->range != std::optional{OutputColorRange::FULL} ||
         color.outputEnvironment->guiReferenceWhiteNits != std::optional{transform.sdrReferenceWhiteNits} ||
+        (joined->videoRectangle &&
+         (joinedFormat != LibplaceboRenderTargetFormat::FLOAT_RGBA_16 ||
+          !IsLibplaceboPartialCanvasRectangleValid(*joined->videoRectangle,
+                                                   transform.outputWidth, transform.outputHeight))) ||
         joinedFormat == LibplaceboRenderTargetFormat::NONE || !output ||
         output->target.handle != joined->outputHandle ||
         output->target.handle.executionContext != context ||
-        output->target.extent.width != width || output->target.extent.height != height ||
+        output->target.extent.width != transform.outputWidth ||
+        output->target.extent.height != transform.outputHeight ||
         !gui.IsValid() || !gui.PremultipliedAlpha() ||
         !joined->guiContent.IsValid() || gui.Identity() != joined->guiContent.target ||
         gui.Identity().executionContext != context ||
         gui.ContentGeneration() != joined->guiContent.contentGeneration ||
         gui.ImageGeneration() != joined->guiContent.imageGeneration ||
-        gui.Extent().width != width || gui.Extent().height != height ||
+        gui.Extent().width != transform.outputWidth ||
+        gui.Extent().height != transform.outputHeight ||
         joined->guiPool.CurrentContentIdentity() != std::optional{joined->guiContent} ||
         joined->rowOrder == LibplaceboGuiRowOrder::UNKNOWN ||
         color.scanMode != SourceScanMode::PROGRESSIVE ||
@@ -1384,7 +1391,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     }
     const auto context = snapshot.executionContext;
     const LibplaceboRenderTargetDescriptor descriptor{
-        {context, joined->outputHandle.targetGeneration}, width, height, joinedFormat};
+        {context, joined->outputHandle.targetGeneration}, joinedBinding.transform.outputWidth,
+        joinedBinding.transform.outputHeight, joinedFormat};
     // Reserve CPU work-accounting storage before either native ownership transfer.
     // This resource never owns the pl_tex; the original output pool retains it.
     auto target = std::unique_ptr<LibplaceboRenderTargetResource>(
@@ -1435,7 +1443,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
           snapshot.gpu, read->Texture(), texture, joinedFormat,
           {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
            GuiColorDomainQualification::QUALIFIED}, GuiCompositeAlphaSemantics::Canonical(),
-          joined->rowOrder, joinedTransfer};
+          joined->rowOrder, joinedTransfer, joined->videoRectangle};
       m_core->SetExecutionApi(adapter.Api());
       render = m_executor->ExecutePrimary(*m_backend, *m_core, *m_completionProvider, *m_slots,
                                           *target, staged.handle, picture.identity,
@@ -1503,11 +1511,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         pq ? GuiColorPrimaries::BT2020 : GuiColorPrimaries::BT709,
         GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED};
     auto envelope = LinearSignalEnvelope::Unknown(domain, generation);
-    if (!m_renderFailed)
+    // The video-only interval does not bound the black and GUI border strips.
+    if (!m_renderFailed && !joined->videoRectangle)
     {
       const auto video = ResolveVideoSignalEnvelopePolicy(
           picture.sourceColorState, colorWithImportedLayout, render.reconstructionGain,
-          width, height, true, generation, render.hdr10Containment,
+          descriptor.width, descriptor.height, true, generation, render.hdr10Containment,
           render.work.workGeneration, render.outputDomainContainment);
       if (pq)
       {

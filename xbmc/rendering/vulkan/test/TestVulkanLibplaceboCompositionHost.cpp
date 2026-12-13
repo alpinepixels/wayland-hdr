@@ -223,7 +223,7 @@ VulkanDeviceNativeApi NativeDeviceApi()
           vkGetDeviceQueue};
 }
 
-VideoColorRenderRequest PqRequest()
+VideoColorRenderRequest PqRequest(uint32_t sourceWidth = Width, uint32_t sourceHeight = Height)
 {
   VideoColorRenderRequest request;
   request.identity = {1, 1, 1};
@@ -239,7 +239,7 @@ VideoColorRenderRequest PqRequest()
   request.processing.colorMap.mode = VideoColorMapMode::SDR_TO_PQ_REFERENCE_WHITE;
   const VideoSourceColorEncoding encoding{AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_SPC_BT709,
                                            VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
-  request.source = BuildUnknownVideoSourceColorState(Width, Height, Width, Height,
+  request.source = BuildUnknownVideoSourceColorState(sourceWidth, sourceHeight, sourceWidth, sourceHeight,
                                                       AV_PIX_FMT_YUV420P, encoding);
   request.source.classification = VideoSourceClassification::SDR;
   request.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
@@ -281,9 +281,9 @@ VideoColorRenderRequest PqRequest()
   return request;
 }
 
-VideoColorRenderRequest SdrRequest()
+VideoColorRenderRequest SdrRequest(uint32_t sourceWidth = Width, uint32_t sourceHeight = Height)
 {
-  auto request = PqRequest();
+  auto request = PqRequest(sourceWidth, sourceHeight);
   request.desiredOutput.encoding = OutputEncoding::SDR_BT709;
   request.desiredOutput.mode = VideoOutputMode::SDR;
   request.desiredOutput.renderTarget.peakLuminanceNits.reset();
@@ -359,8 +359,9 @@ public:
 class ProducerHostBuffer final : public CVideoBuffer
 {
 public:
-  ProducerHostBuffer() : CVideoBuffer(12), m_y(Width * Height, 96),
-    m_u(Width * Height / 4, 128), m_v(Width * Height / 4, 128)
+  ProducerHostBuffer(uint32_t width = Width, uint32_t height = Height)
+    : CVideoBuffer(12), m_width(width), m_y(width * height, 96),
+      m_u(width * height / 4, 128), m_v(width * height / 4, 128)
   {
     Acquire(std::make_shared<ProducerHostBufferPool>());
     m_pixFormat = AV_PIX_FMT_YUV420P;
@@ -377,11 +378,12 @@ public:
   void GetStrides(int (&strides)[YuvImage::MAX_PLANES]) override
   {
     std::fill(std::begin(strides), std::end(strides), 0);
-    strides[0] = Width;
-    strides[1] = strides[2] = Width / 2;
+    strides[0] = m_width;
+    strides[1] = strides[2] = m_width / 2;
   }
   unsigned PlaneReads() const { return m_planeReads; }
 private:
+  uint32_t m_width;
   unsigned m_planeReads{};
   std::vector<uint8_t> m_y, m_u, m_v;
 };
@@ -1580,15 +1582,24 @@ TEST(VulkanLibplaceboCompositionHost,
   int sameTicketRecoveries = 0;
   int sameTicketImportReuses = 0;
   g_processedAllocationAttempts = 0;
-  for (const auto& [format, directRoute] :
-       {std::pair{VK_FORMAT_R8G8B8A8_UNORM, false},
-        std::pair{VK_FORMAT_B8G8R8A8_UNORM, false},
-        std::pair{VK_FORMAT_B8G8R8A8_UNORM, true},
-        std::pair{VK_FORMAT_R16G16B16A16_SFLOAT, false},
-        std::pair{VK_FORMAT_R16G16B16A16_SFLOAT, true},
-        std::pair{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false}})
+  struct ProducerCase { VkFormat format; bool directRoute; bool scaled; bool partial{}; };
+  int scaledWrites = 0;
+  int scaledRecoveries = 0;
+  int partialWrites = 0;
+  int partialRecoveries = 0;
+  for (const auto& [format, directRoute, scaled, partial] :
+       {ProducerCase{VK_FORMAT_R8G8B8A8_UNORM, false, false},
+        ProducerCase{VK_FORMAT_B8G8R8A8_UNORM, false, false},
+        ProducerCase{VK_FORMAT_B8G8R8A8_UNORM, true, false},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, false},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, true, false},
+        ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, false},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, true, true},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, true, false, true}})
   {
-    ProducerHostBuffer buffer;
+    const uint32_t sourceWidth = (scaled || partial) ? Width / 2 : Width;
+    const uint32_t sourceHeight = (scaled || partial) ? Height / 2 : Height;
+    ProducerHostBuffer buffer(sourceWidth, sourceHeight);
     CSoftwareFrameImporter importer;
     VulkanLibplaceboProducerBundleRequest producerRequest;
     producerRequest.device = &foundation->Device();
@@ -1661,7 +1672,8 @@ TEST(VulkanLibplaceboCompositionHost,
     VulkanOutputTargetLease output;
     ASSERT_EQ(pool.Acquire(output), VulkanOutputTargetPoolStatus::ACQUIRED);
     const auto image = output.View().image;
-    auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? PqRequest() : SdrRequest();
+    auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                     ? PqRequest() : SdrRequest(sourceWidth, sourceHeight);
     if (directRoute)
     {
       color.execution = ColorExecutionDisposition::DIRECT;
@@ -1671,8 +1683,8 @@ TEST(VulkanLibplaceboCompositionHost,
     picture.identity = color.identity;
     picture.sourceColorState = color.source;
     picture.pixelFormat = AV_PIX_FMT_YUV420P;
-    picture.iWidth = Width;
-    picture.iHeight = Height;
+    picture.iWidth = sourceWidth;
+    picture.iHeight = sourceHeight;
     const auto ticket = ProducerTicket(color, context);
     ASSERT_TRUE(ticket.IsValid());
     QualifiedVideoExecutionContributors contributors;
@@ -1741,9 +1753,20 @@ TEST(VulkanLibplaceboCompositionHost,
         {transform, transformGeneration, realizationGeneration}};
     const auto markerBefore = foundation->Completion().LastAllocatedValue();
     picture.videoBuffer = &buffer;
+    if (partial)
+    {
+      destination.videoRectangle = TargetPixelBounds{16, 30, Width + 1, Height - 30};
+      const auto bad = producer.ExecuteProduction(picture, execution, field, color, importer,
+          sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
+      EXPECT_EQ(bad.status, LibplaceboOperationStatus::UNSUPPORTED);
+      EXPECT_TRUE(guiLease->IsValid());
+      EXPECT_TRUE(output.IsValid());
+      EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore);
+      destination.videoRectangle = TargetPixelBounds{16, 30, Width - 16, Height - 30};
+    }
     ++destination.ticket.identity.value;
     const auto rejected = producer.ExecuteProduction(picture, execution, field, color, importer,
-        Width, Height, 1, nullptr, nullptr, &destination);
+        sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
     EXPECT_EQ(rejected.status, LibplaceboOperationStatus::UNSUPPORTED);
     EXPECT_TRUE(guiLease->IsValid());
     EXPECT_TRUE(output.IsValid());
@@ -1751,7 +1774,7 @@ TEST(VulkanLibplaceboCompositionHost,
     destination.ticket = ticket;
     ++destination.binding.transform.outputWidth;
     const auto wrongTransform = producer.ExecuteProduction(picture, execution, field, color,
-        importer, Width, Height, 1, nullptr, nullptr, &destination);
+        importer, sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
     EXPECT_EQ(wrongTransform.status, LibplaceboOperationStatus::UNSUPPORTED);
     EXPECT_TRUE(guiLease->IsValid());
     EXPECT_TRUE(output.IsValid());
@@ -1763,7 +1786,7 @@ TEST(VulkanLibplaceboCompositionHost,
       destination.binding.transform.channelDepth = 8;
       const auto beforeReads = buffer.PlaneReads();
       const auto wrongTransfer = producer.ExecuteProduction(picture, execution, field, color,
-          importer, Width, Height, 1, nullptr, nullptr, &destination);
+          importer, sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
       EXPECT_EQ(wrongTransfer.status, LibplaceboOperationStatus::UNSUPPORTED);
       EXPECT_EQ(buffer.PlaneReads(), beforeReads);
       EXPECT_TRUE(guiLease->IsValid());
@@ -1772,7 +1795,7 @@ TEST(VulkanLibplaceboCompositionHost,
       destination.binding.transform = transform;
     }
     const auto rendered = producer.ExecuteProduction(picture, execution, field, color, importer,
-        Width, Height, 1, nullptr, nullptr, &destination);
+        sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
     // The importer retains its own source ownership if accepted; remove the fixture's alias.
     picture.videoBuffer = nullptr;
     ASSERT_EQ(rendered.status, LibplaceboOperationStatus::SUCCESS)
@@ -1781,6 +1804,13 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(rendered.work.IsValid());
     ASSERT_TRUE(rendered.completion);
     EXPECT_EQ(g_processedAllocationAttempts, 0U);
+    if (partial)
+      ++partialWrites;
+    if (scaled)
+    {
+      EXPECT_FALSE(rendered.reconstructionGain.IsValid());
+      ++scaledWrites;
+    }
     EXPECT_EQ(foundation->Completion().LastAllocatedValue(), markerBefore + 1);
     EXPECT_EQ(producer.Target(), nullptr);
     EXPECT_FALSE(producer.Publication().Current());
@@ -1860,10 +1890,11 @@ TEST(VulkanLibplaceboCompositionHost,
       VulkanJoinedProducerDestination premature{gui->Targets(), *nextGui, spare, ticket,
           *nextContent, spare.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
           {transform, transformGeneration, realizationGeneration}, receipt->outputHandle};
+      premature.videoRectangle = destination.videoRectangle;
       const auto before = foundation->Completion().LastAllocatedValue();
       picture.videoBuffer = &buffer;
       const auto refused = producer.ExecuteProduction(picture, execution, field, color, importer,
-          Width, Height, 1, nullptr, nullptr, &premature);
+          sourceWidth, sourceHeight, 1, nullptr, nullptr, &premature);
       picture.videoBuffer = nullptr;
       EXPECT_EQ(refused.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(refused.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
@@ -1891,7 +1922,7 @@ TEST(VulkanLibplaceboCompositionHost,
       EXPECT_FALSE(VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(*completed), context));
       ASSERT_TRUE(completed->IsValid());
       ++linearPublicationRejections;
-      publishLinear(*linearGraph, *completed, directRoute);
+      publishLinear(*linearGraph, *completed, directRoute && !scaled && !partial);
       ASSERT_FALSE(HasFailure());
     }
     else if (pqQualified)
@@ -1966,18 +1997,19 @@ TEST(VulkanLibplaceboCompositionHost,
       VulkanJoinedProducerDestination recovery{gui->Targets(), *recoveryGui, recovered, ticket,
           *recoveryContent, recovered.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
           {transform, transformGeneration, realizationGeneration}};
+      recovery.videoRectangle = destination.videoRectangle;
       const auto marker = foundation->Completion().LastAllocatedValue();
       const auto planeReads = buffer.PlaneReads();
       ASSERT_GT(planeReads, 0U);
       picture.videoBuffer = &buffer;
       auto duplicate = producer.ExecuteProduction(picture, execution, field, color, importer,
-          Width, Height, 1, nullptr, nullptr, &recovery);
+          sourceWidth, sourceHeight, 1, nullptr, nullptr, &recovery);
       EXPECT_EQ(duplicate.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(duplicate.rejectionPredicate, "JOINED_RECOVERY_REQUIRES_EXACT_RETIRED_OUTPUT");
       recovery.retiredOutput = receipt->outputHandle;
       ++recovery.retiredOutput->targetGeneration;
       auto wrong = producer.ExecuteProduction(picture, execution, field, color, importer,
-          Width, Height, 1, nullptr, nullptr, &recovery);
+          sourceWidth, sourceHeight, 1, nullptr, nullptr, &recovery);
       EXPECT_EQ(wrong.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(wrong.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
       EXPECT_EQ(foundation->Completion().LastAllocatedValue(), marker);
@@ -1985,10 +2017,17 @@ TEST(VulkanLibplaceboCompositionHost,
       EXPECT_TRUE(recovered.IsValid());
       recovery.retiredOutput = receipt->outputHandle;
       const auto rerendered = producer.ExecuteProduction(picture, execution, field, color, importer,
-          Width, Height, 1, nullptr, nullptr, &recovery);
+          sourceWidth, sourceHeight, 1, nullptr, nullptr, &recovery);
       picture.videoBuffer = nullptr;
       ASSERT_EQ(rerendered.status, LibplaceboOperationStatus::SUCCESS) << rerendered.rejectionPredicate;
       ASSERT_EQ(rerendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
+      if (partial)
+        ++partialRecoveries;
+      if (scaled)
+      {
+        EXPECT_FALSE(rerendered.reconstructionGain.IsValid());
+        ++scaledRecoveries;
+      }
       EXPECT_EQ(rerendered.work.slot, rendered.work.slot);
       EXPECT_EQ(rerendered.work.resource, rendered.work.resource);
       EXPECT_NE(rerendered.work.workGeneration, rendered.work.workGeneration);
@@ -2038,9 +2077,10 @@ TEST(VulkanLibplaceboCompositionHost,
       VulkanJoinedProducerDestination replay{gui->Targets(), *replayGui, replayOutput, ticket,
           *replayContent, replayOutput.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
           {transform, transformGeneration, realizationGeneration}, receipt->outputHandle};
+      replay.videoRectangle = destination.videoRectangle;
       picture.videoBuffer = &buffer;
       const auto staleRecovery = producer.ExecuteProduction(picture, execution, field, color, importer,
-          Width, Height, 1, nullptr, nullptr, &replay);
+          sourceWidth, sourceHeight, 1, nullptr, nullptr, &replay);
       picture.videoBuffer = nullptr;
       EXPECT_EQ(staleRecovery.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(staleRecovery.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
@@ -2091,25 +2131,33 @@ TEST(VulkanLibplaceboCompositionHost,
     if (directRoute)
       ++directProducerWrites;
   }
-  EXPECT_EQ(producerWrites, 6);
-  EXPECT_EQ(directProducerWrites, 2);
-  EXPECT_EQ(directRecoveries, 2);
-  EXPECT_EQ(linearWrites, 2);
-  EXPECT_EQ(linearDirectWrites, 1);
-  EXPECT_EQ(linearRecoveries, 2);
-  EXPECT_EQ(linearPublicationRejections, 4);
+  EXPECT_EQ(partialWrites, 1);
+  EXPECT_EQ(partialRecoveries, 1);
+  RecordProperty("g3_partial_fp16_producer_writes", partialWrites);
+  RecordProperty("g3_partial_fp16_same_ticket_recoveries", partialRecoveries);
+  EXPECT_EQ(scaledWrites, 1);
+  EXPECT_EQ(scaledRecoveries, 1);
+  RecordProperty("g3_scaled_fp16_producer_writes", scaledWrites);
+  RecordProperty("g3_scaled_fp16_same_ticket_recoveries", scaledRecoveries);
+  EXPECT_EQ(producerWrites, 8);
+  EXPECT_EQ(directProducerWrites, 4);
+  EXPECT_EQ(directRecoveries, 4);
+  EXPECT_EQ(linearWrites, 4);
+  EXPECT_EQ(linearDirectWrites, 3);
+  EXPECT_EQ(linearRecoveries, 4);
+  EXPECT_EQ(linearPublicationRejections, 8);
   RecordProperty("g3_linear_producer_writes", linearWrites);
   RecordProperty("g3_linear_direct_writes", linearDirectWrites);
   RecordProperty("g3_linear_recoveries", linearRecoveries);
   RecordProperty("g3_linear_legacy_publication_rejections", linearPublicationRejections);
-  EXPECT_EQ(linearPublications, 4);
-  EXPECT_EQ(linearMismatchedRealizationsRejected, 8);
+  EXPECT_EQ(linearPublications, 8);
+  EXPECT_EQ(linearMismatchedRealizationsRejected, 16);
   RecordProperty("g3_linear_exact_publications", linearPublications);
   RecordProperty("g3_linear_mismatched_realizations_rejected", linearMismatchedRealizationsRejected);
   RecordProperty("g3_joined_direct_producer_writes", directProducerWrites);
   RecordProperty("g3_joined_direct_recoveries", directRecoveries);
-  EXPECT_EQ(sameTicketRecoveries, 5);
-  EXPECT_EQ(sameTicketImportReuses, 5);
+  EXPECT_EQ(sameTicketRecoveries, 7);
+  EXPECT_EQ(sameTicketImportReuses, 7);
   EXPECT_EQ(g_processedAllocationAttempts, 0U);
   EXPECT_GE(publishedProducts, 3);
   EXPECT_EQ(publishedProducts + unqualifiedPqProducts, 4);

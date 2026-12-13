@@ -9,6 +9,8 @@
 #include "LibplaceboRenderOperation.h"
 #include "utils/FlightRecorder.h"
 
+#include <libplacebo/dispatch.h>
+
 #include <mutex>
 #include <optional>
 
@@ -99,6 +101,7 @@ private:
   LibplaceboRendererApi m_rendererApi;
   LibplaceboRenderExecutionApi m_executionApi;
   pl_renderer m_renderer{};
+  pl_dispatch m_borderDispatch{};
   pl_log m_log{};
   pl_gpu m_gpu{};
   GraphicsExecutionContextIdentity m_executionContext;

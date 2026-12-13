@@ -124,21 +124,35 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanJoinedOutputVide
       publication.semantic.warp != VideoSpatialWarp::LINEAR)
     return std::nullopt;
   const PixelExtent extent{output.extent.width, output.extent.height};
-  const auto mapped = MapViewRectToTarget(publication.semantic.destination,
-                                         publication.semantic.view, extent);
-  if (publication.semantic.source != VisibleSourceRectF{0, 0, static_cast<double>(extent.width),
-                                                       static_cast<double>(extent.height)} ||
-      !mapped || *mapped != TargetRectF{0, 0, static_cast<double>(extent.width),
-                                        static_cast<double>(extent.height)})
+  const auto rectangle = ResolveVulkanJoinedVideoRectangle(
+      publication, extent, output.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+  if (!rectangle)
     return std::nullopt;
-  auto frame = ResolveVulkanRuntimeVideoFrame(
-      publication, ticket.rendererExecutionGeneration, ticket.runtimeGeneration,
-      ticket.presentationTargetIdentity, {ticket.presentationTargetGeneration}, extent,
-      {{output.handle.targetGeneration, output.handle.imageGeneration}, extent}, ticket);
-  if (!frame)
+  const auto sourceExtent = ExpectedCompositionResourceExtent(publication.source);
+  const PresentationTargetGeometry target{ticket.presentationTargetIdentity,
+      {ticket.presentationTargetGeneration}, extent, std::nullopt, std::nullopt};
+  auto geometry = ResolvePresentationGeometry(publication.source, publication.semantic,
+      {{output.handle.targetGeneration, output.handle.imageGeneration}, sourceExtent}, target);
+  if (!geometry || !geometry->visible || geometry->frameIdentity != publication.frame)
     return std::nullopt;
-  frame->joinedOutput = output.handle;
-  return frame->IsValid() ? frame : std::nullopt;
+  // The producer has already reconstructed the source into the encoded output.
+  // Preserve decoded sample provenance, but the completed resource now covers the
+  // output canvas, not the original source. No second scaling/read is authorized.
+  geometry->compositionResourceExtent = extent;
+  geometry->sample = {0, 0, static_cast<double>(extent.width), static_cast<double>(extent.height)};
+  // The output already contains the video rectangle, bars and full-canvas GUI.
+  // Preserve original decoded provenance and semantic identity, but describe
+  // the complete encoded image as the resource used by presentation.
+  geometry->destination = {0, 0, static_cast<double>(extent.width),
+                           static_cast<double>(extent.height)};
+  geometry->coverage = {0, 0, extent.width, extent.height};
+  auto placement = MakeVulkanCompositionVideoPlacement(*geometry, output.extent);
+  if (!placement)
+    return std::nullopt;
+  VulkanRuntimeFrameInput::VideoFrame frame{publication.frame, std::move(*placement),
+      ticket.rendererExecutionGeneration, ticket.runtimeGeneration, *geometry, ticket};
+  frame.joinedOutput = output.handle;
+  return frame.IsValid() ? std::optional{std::move(frame)} : std::nullopt;
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Advance(

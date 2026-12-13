@@ -4,6 +4,7 @@
 #include "cores/VideoPlayer/GuiCompositionAlphaBlend.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoSignalEnvelope.h"
+#include "cores/VideoPlayer/VideoPresentationGeometry.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 #include "RendererWork.h"
@@ -84,7 +85,17 @@ struct LibplaceboLinearCompositionRequest
   // Actual stored transfer; independent of physical storage and display encoding.
   // UNKNOWN is not a qualified destination.
   pl_color_transfer destinationTransfer{PL_COLOR_TRC_UNKNOWN};
+  // Partial canvas: absolute raster bounds of the video. Only native linear
+  // SDR is admitted until encoded-border transfer/dither is qualified.
+  std::optional<KODI::VIDEO::TargetPixelBounds> videoRectangle{};
 };
+
+[[nodiscard]] inline bool IsLibplaceboPartialCanvasRectangleValid(
+    const KODI::VIDEO::TargetPixelBounds& rect, uint32_t width, uint32_t height) noexcept
+{
+  return rect.left < rect.right && rect.top < rect.bottom && rect.right <= width &&
+         rect.bottom <= height && rect != KODI::VIDEO::TargetPixelBounds{0, 0, width, height};
+}
 
 enum class LibplaceboCompositionHookStatus
 {
