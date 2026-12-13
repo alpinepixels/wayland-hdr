@@ -577,6 +577,14 @@ public:
         std::move(clearCandidateAttachmentAuthority);
   }
 
+  static void SetCandidateAttachmentReplacementForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<bool(const WaylandCandidateImageDescriptionIdentity&,
+                         const WaylandCandidateImageDescriptionIdentity&)> replace)
+  {
+    system.m_replaceCandidatePqAttachmentAuthorityForTesting = std::move(replace);
+  }
+
   // Change only protocol feedback hooks. Keep the existing frame-callback,
   // first-candidate attachment and uncommitted-request cancellation seams.
   static void SetOrdinaryPresentationFeedbackHooksForTesting(
@@ -588,6 +596,51 @@ public:
     system.m_prepareFramePresentationForTesting = std::move(prepareFeedback);
     system.m_associatePresentationFeedbackForTesting = std::move(associateFeedback);
     system.m_cancelPresentationFeedbackForTesting = std::move(cancelFeedback);
+  }
+
+  //! Models the runtime-owned unset_image_description() marshal for an SDR successor.
+  static void SetRuntimeSurfaceDescriptionUnsetForTesting(
+      CWinSystemWaylandVulkan& system,
+      std::function<bool(PresentationSurfaceIdentity, PresentationDrawableGeneration)> unset)
+  {
+    system.m_unsetRuntimeSurfaceDescriptionForTesting = std::move(unset);
+    system.m_prepareRuntimeUnsetFeedbackForTesting = [&system](
+        const WaylandSdrPresentationBinding& binding, uint64_t authority) {
+      if (!binding.IsValid() || binding.settlementOwner !=
+              WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET)
+        return false;
+      // The native-feedback hook has already admitted this request. Model the real
+      // protocol submission record, then let production AssociateVulkanSdrPresentationFeedback
+      // bind it. Do not manufacture the settlement witness at feedback delivery.
+      std::unique_lock lock(system.m_surfaceSubmissionsMutex);
+      auto existing = std::find_if(system.m_surfaceSubmissions.begin(),
+                                  system.m_surfaceSubmissions.end(),
+                                  [&binding](const auto& submission) {
+                                    return submission.feedbackId == binding.feedbackId;
+                                  });
+      if (existing != system.m_surfaceSubmissions.end())
+        return existing->surfaceIdentityAtSubmission == binding.surface &&
+               existing->nativePresentationAuthorityBound &&
+               existing->nativePresentationAuthorityIdentity == authority &&
+               !existing->nativePresentationFeedbackTerminal && !existing->sdrPresentationBinding;
+      auto& submission = system.m_surfaceSubmissions.emplace_back(
+          binding.feedbackId, timespec{}, wayland::presentation_feedback_t{}, binding.surface);
+      submission.nativePresentationAuthorityBound = true;
+      submission.nativePresentationAuthorityIdentity = authority;
+      return true;
+    };
+  }
+
+  static std::optional<WaylandSdrPresentationBinding> RuntimeUnsetFeedbackBindingForTesting(
+      CWinSystemWaylandVulkan& system, uint64_t feedbackId)
+  {
+    std::unique_lock lock(system.m_surfaceSubmissionsMutex);
+    for (const auto& submission : system.m_surfaceSubmissions)
+      if (submission.feedbackId == feedbackId && submission.sdrPresentationBinding &&
+          submission.sdrPresentationBinding->settlementOwner ==
+              WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET)
+        return submission.sdrPresentationBinding;
+    return std::nullopt;
   }
 
   static void SetApplicationCandidateWakeForTesting(
@@ -981,7 +1034,33 @@ public:
       CWinSystemWaylandVulkan& system,
       const CWinSystemWayland::NativePresentationFeedback& feedback)
   {
-    system.HandleNativePresentationFeedback(feedback);
+    auto delivered = feedback;
+    if (system.m_prepareRuntimeUnsetFeedbackForTesting)
+    {
+      std::unique_lock lock(system.m_surfaceSubmissionsMutex);
+      const auto submission = std::find_if(
+          system.m_surfaceSubmissions.begin(), system.m_surfaceSubmissions.end(),
+          [&feedback](const auto& candidate) {
+            return candidate.feedbackId == feedback.feedbackId &&
+                   candidate.nativePresentationAuthorityBound &&
+                   candidate.nativePresentationAuthorityIdentity == feedback.authorityIdentity &&
+                   !candidate.nativePresentationFeedbackTerminal &&
+                   candidate.sdrPresentationBinding &&
+                   candidate.sdrPresentationBinding->settlementOwner ==
+                       WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET &&
+                   (!feedback.surfaceIdentityAtSubmission.IsValid() ||
+                    feedback.surfaceIdentityAtSubmission == candidate.surfaceIdentityAtSubmission) &&
+                   (!feedback.sdrPresentationBinding ||
+                    feedback.sdrPresentationBinding == candidate.sdrPresentationBinding);
+          });
+      if (submission != system.m_surfaceSubmissions.end())
+      {
+        delivered.surfaceIdentityAtSubmission = submission->surfaceIdentityAtSubmission;
+        delivered.sdrPresentationBinding = submission->sdrPresentationBinding;
+        system.m_surfaceSubmissions.erase(submission);
+      }
+    }
+    system.HandleNativePresentationFeedback(delivered);
   }
 
   static void SetFeedbackContinuationInboxForTesting(

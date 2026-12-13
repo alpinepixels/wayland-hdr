@@ -193,7 +193,9 @@ VulkanLibplaceboApi GuiInteropApi()
       {
         ++guiInterop.ownershipSemaphoresDestroyed;
       },
-      [](pl_gpu, pl_tex, uint64_t) { return false; }};
+      [](pl_gpu, pl_tex, uint64_t) { return false; },
+      pl_gpu_flush,
+      [](pl_gpu) { return false; }};
 }
 
 class PendingSourceTexture final : public CTexture

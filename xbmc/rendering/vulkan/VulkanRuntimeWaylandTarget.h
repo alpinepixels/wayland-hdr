@@ -205,11 +205,20 @@ public:
   }
 
 private:
+  friend class VulkanRuntimeBundle;
+  // Only the runtime owner that validates the exact unattached description may realize
+  // linear SDR. This authorizes storage, not attachment or a native presentation.
+  [[nodiscard]] VulkanRuntimeWaylandTargetStatus RealizeLinearSdrOutput(
+      const VulkanOutputTransformContract& contract,
+      uint64_t presentationGeneration,
+      uint64_t swapchainGeneration,
+      VkSwapchainKHR oldSwapchain);
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus CommitPresentationImpl(
       uint64_t swapchainGeneration,
       VkSwapchainKHR oldSwapchain,
       const VulkanGamescopePqSignalCertificate* gamescopeCertificate,
-      const GamescopePqAuthorityRefresh* refreshLiveAuthority);
+      const GamescopePqAuthorityRefresh* refreshLiveAuthority,
+      bool linearSdrCommitAuthorized = false);
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus PreparePqRepresentation(
       const VulkanWaylandOutputRealization& realization,
       uint64_t presentationGeneration);

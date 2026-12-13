@@ -254,7 +254,9 @@ public:
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept;
   //! Called only by an owner which has revoked this output graph. Once begun, no
   //! further leases are admitted. Ready images retire independently; busy images stay pinned.
-  [[nodiscard]] bool PrepareForLibplaceboRetirement() noexcept;
+  //! Final shutdown alone may wait for an exact released libplacebo wrapper.
+  [[nodiscard]] bool PrepareForLibplaceboRetirement(
+      bool waitForFinalShutdown = false) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus Poll(
       const VulkanOutputTargetHandle& handle) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus RetireComplete(

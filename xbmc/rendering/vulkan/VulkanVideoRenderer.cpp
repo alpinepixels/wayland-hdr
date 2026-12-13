@@ -885,9 +885,9 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
     binding.presentationGeneration =
         PresentationTargetGeneration{runtime->OutputPresentationTargetGeneration()};
     binding.presentationIdentity = runtime->OutputPresentationTargetIdentity();
-    if (const auto& description = runtime->CandidateImageDescription(); description)
-      binding.imageDescriptionResourceGeneration =
-          description->GetSnapshot().preparedResourceGeneration;
+    const auto& description = runtime->CandidateImageDescription();
+    binding.BindSemanticImageDescriptionResource(
+        description ? description->GetSnapshot().preparedResourceGeneration : 0);
     if (!binding.IsValid())
     {
       logSdrBobAdmissionFailure(24, "OUTPUT_EXECUTION_BINDING_INVALID", &binding);
@@ -929,9 +929,9 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
   binding.presentationGeneration =
       PresentationTargetGeneration{runtime->OutputPresentationTargetGeneration()};
   binding.presentationIdentity = runtime->OutputPresentationTargetIdentity();
-  if (const auto& description = runtime->CandidateImageDescription(); description)
-    binding.imageDescriptionResourceGeneration =
-        description->GetSnapshot().preparedResourceGeneration;
+  const auto& description = runtime->CandidateImageDescription();
+  binding.BindSemanticImageDescriptionResource(
+      description ? description->GetSnapshot().preparedResourceGeneration : 0);
   if (binding.IsValid())
     admission.outputBinding = std::move(binding);
   return AttachAdmissionContext(execution, std::move(admission), acknowledgement,

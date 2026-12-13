@@ -123,7 +123,8 @@ private:
   friend class VulkanGuiFrameRetirement;
   friend class VulkanLibplaceboBackendTestAccess;
   [[nodiscard]] bool PrepareForPermanentRetirement(
-      const VulkanCompletionToken* completed = nullptr) noexcept;
+      const VulkanCompletionToken* completed = nullptr,
+      bool waitForFinalShutdown = false) noexcept;
   [[nodiscard]] bool RecordLayoutBarrier(VkCommandBuffer commandBuffer,
                                           VkImageLayout oldLayout,
                                           VkImageLayout newLayout) noexcept;

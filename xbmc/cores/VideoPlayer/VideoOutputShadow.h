@@ -100,6 +100,11 @@ struct CurrentOutputAuthorizationCommand
              contracts.participants == OutputParticipantComposition::GUI_ONLY &&
              !contracts.videoRenderTargetRequired &&
              contracts.surface.encoding == expectedSurface &&
+             (!runtimeOutputCandidateScope->nativeLinearSdr ||
+              (contracts.surface.channelDepth == 16 &&
+               contracts.surface.range == OutputColorRange::FULL &&
+               runtimeOutputCandidateScope->nativeLinearSdr->MatchesReferenceWhite(
+                   contracts.gui.sdrReferenceWhiteNits))) &&
              contracts.metadata.primaries == expectedPrimaries &&
              contracts.metadata.transfer == expectedTransfer &&
              contracts.surface.range == contracts.metadata.range &&

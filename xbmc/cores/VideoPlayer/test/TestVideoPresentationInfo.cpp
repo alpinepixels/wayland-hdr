@@ -1042,3 +1042,45 @@ TEST(TestVideoPresentationInfo, NativeStorageRequiresExactActivePhysicalTarget)
   pq.physical.status = VideoRealizedOutputStatus::UNCORRELATED;
   EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(pq.physical, native));
 }
+
+TEST(TestVideoPresentationInfo, NativePqReportRequiresCommittedExactPhysicalAuthority)
+{
+  MediaInfoPhysicalFixture fixture;
+  const VideoNativeOutputStorageObservation storage{
+      fixture.active, 43, VideoNativeOutputStorage::A2B10G10R10_UNORM};
+  ActiveOutputRecord active;
+  active.ownerIdentity = {9};
+  active.outputGeneration = 5;
+  active.authorization = fixture.command;
+  active.targetUse = fixture.active;
+  active.contracts.surface.encoding = OutputSurfaceEncoding::PQ;
+  active.contracts.participants = OutputParticipantComposition::VIDEO_GUI;
+  active.contracts.videoRenderTargetRequired = true;
+  EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(active, storage, 0));
+  const auto observation = ObserveNativePqOutputForMediaInfo(active, storage, 7);
+  ASSERT_TRUE(observation);
+  ASSERT_TRUE(observation->nativePqProof);
+  EXPECT_EQ(observation->outputLifetimeGeneration, 0U);
+  EXPECT_EQ(observation->bindingGeneration, 0U);
+  EXPECT_EQ(observation->imageDescriptionGeneration, 0U);
+  fixture.physical = *observation;
+  EXPECT_TRUE(fixture.Accepts());
+  EXPECT_EQ(ExactNativeOutputStorageForMediaInfo(fixture.physical, storage),
+            std::optional{VideoNativeOutputStorage::A2B10G10R10_UNORM});
+  auto wrongStorage = storage;
+  ++wrongStorage.swapchainGeneration;
+  EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(fixture.physical, wrongStorage));
+  wrongStorage = storage;
+  wrongStorage.storage = VideoNativeOutputStorage::RGBA16_FLOAT;
+  EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(active, wrongStorage, 7));
+  active.targetUse = PhysicalOutputTarget(1, 3, 5);
+  EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(active, storage, 7));
+  active.targetUse = fixture.active;
+  active.physicalAvailability = ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED;
+  EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(active, storage, 7));
+  ++fixture.picture.timelineGeneration;
+  EXPECT_FALSE(fixture.Accepts());
+  --fixture.picture.timelineGeneration;
+  fixture.physical.nativePqProof->descriptionResourceGeneration = 0;
+  EXPECT_FALSE(fixture.Accepts());
+}

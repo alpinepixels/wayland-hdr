@@ -159,7 +159,7 @@ bool VulkanOffscreenTarget::RegisterLibplaceboOutputImage(VulkanLibplaceboBacken
 }
 
 bool VulkanOffscreenTarget::PrepareForPermanentRetirement(
-    const VulkanCompletionToken* completed) noexcept
+    const VulkanCompletionToken* completed, bool waitForFinalShutdown) noexcept
 {
   if (m_state != VulkanOffscreenTargetState::READY || !m_image || !m_image->IsValid())
     return false;
@@ -178,7 +178,8 @@ bool VulkanOffscreenTarget::PrepareForPermanentRetirement(
        completed->semaphore != m_completion->Semaphore()))
     return false;
   if (m_guiImage->m_backend &&
-      !m_guiImage->m_backend->PrepareGuiImageForPermanentRetirement(m_guiImage, completed))
+      !m_guiImage->m_backend->PrepareGuiImageForPermanentRetirement(
+          m_guiImage, completed, waitForFinalShutdown))
     return false;
 
   // Backend replacement may already have drained this wrapper. In either case,

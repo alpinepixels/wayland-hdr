@@ -91,19 +91,42 @@ namespace KODI::WINDOWING::WAYLAND
 {
 namespace
 {
+// A candidate description is either still unattached, or its exact attachment (QUEUED or
+// MARSHALLED) is owned by the surface-description activation authority: armed for this
+// description's first commit, or already committed by it. Any other attachment is not lawful.
+bool IsCandidateDescriptionAttachmentLawful(
+    const WaylandCandidateImageDescriptionSnapshot& description,
+    const VulkanPqSurfaceActivation& activation)
+{
+  using AttachmentState = WaylandCandidateImageDescriptionAttachmentState;
+  if (description.attachmentState == AttachmentState::NOT_REQUESTED)
+    return true;
+  const auto& armed = activation.Transition();
+  const auto& committed = activation.FirstPresentationSubmitted();
+  return (description.attachmentState == AttachmentState::QUEUED ||
+          description.attachmentState == AttachmentState::MARSHALLED) &&
+         ((armed && armed->description == description.identity) ||
+          (description.attachmentState == AttachmentState::MARSHALLED && committed &&
+           committed->description == description.identity));
+}
+
 // This predicate qualifies the physical SDR candidate resource only. In particular,
 // a READY description is not evidence of a surface attachment or a presented frame.
-// Native commitment remains guarded until the surface transition can settle it.
+// Once the candidate's first commit is armed, its exact attachment (QUEUED/MARSHALLED) is owned
+// by the surface-description activation authority; that is the only accepted non-initial state.
+template<typename CandidateScope>
 bool MatchesPreparedNativeSdrDescription(
     const VulkanRuntimeBundle& runtime,
-    const KODI::VIDEO::VideoOutputPreparationCandidateScope& scope)
+    const CandidateScope& scope,
+    const VulkanPqSurfaceActivation& activation)
 {
   const auto* wayland = runtime.WaylandTarget();
   const auto& owner = runtime.CandidateImageDescription();
   if (!wayland || scope.imageDescriptionResourceGeneration != 0)
     return false;
   if (!scope.nativeLinearSdr)
-    return !owner && !wayland->Realization().IsLinearSdrStorage();
+    return !owner && !wayland->Realization().IsLinearSdrStorage() &&
+           runtime.OutputTransform().sdrPixelTransfer == VulkanSdrPixelTransfer::BT1886;
   if (!owner || !wayland->Realization().IsLinearSdrStorage() ||
       !runtime.OutputTransform().MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT))
     return false;
@@ -112,12 +135,11 @@ bool MatchesPreparedNativeSdrDescription(
   return description.state == WaylandCandidateImageDescriptionState::READY &&
          description.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
          description.physicalCompletionCount == 0 &&
-         description.attachmentState == WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED &&
+         IsCandidateDescriptionAttachmentLawful(description, activation) &&
          description.preparedResourceGeneration == witness.descriptionResourceGeneration &&
          description.parameters && description.parameters->IsLinearSdrDescription() &&
          *description.parameters->linearSdrReferenceWhiteNits == witness.referenceWhiteNits &&
-         static_cast<double>(runtime.OutputTransform().sdrReferenceWhiteNits) ==
-             static_cast<double>(witness.referenceWhiteNits) &&
+         witness.MatchesReferenceWhite(runtime.OutputTransform().sdrReferenceWhiteNits) &&
          description.identity.runtimeCandidate == scope.runtimeCandidateOwner &&
          description.identity.runtimeCandidate == runtime.OwnerInstanceIdentity() &&
          description.identity.runtimeGeneration == scope.runtimeGeneration &&
@@ -908,10 +930,17 @@ std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
 CWinSystemWaylandVulkan::GetVideoRealizedOutputObservation() const
 {
   auto observation = CWinSystemWayland::GetVideoRealizedOutputObservation();
-  if (!observation || !observation->IsActive())
-    return observation;
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
   {
     std::lock_guard lock(m_nativeOutputStorageMutex);
+    if (m_nativePqOutputObservation && m_nativePqOutputObservation->nativePqProof &&
+        targets.active && targets.active->AdmitsNewUse() && m_nativeOutputStorage &&
+        m_nativePqOutputObservation->nativePqProof->storage == *m_nativeOutputStorage &&
+        m_nativeOutputStorage->target == KODI::VIDEO::PresentationTargetUseCorrelation{
+            targets.active->generation, targets.active->identity})
+      observation = m_nativePqOutputObservation;
+    if (!observation || !observation->IsActive())
+      return observation;
     if (m_nativeOutputStorage)
       observation->nativeStorage = KODI::VIDEO::ExactNativeOutputStorageForMediaInfo(
           *observation, *m_nativeOutputStorage);
@@ -1246,6 +1275,42 @@ CWinSystemWaylandVulkan::PublishGuiPresentationTarget(
         "oldTargetGeneration={} oldDrawable={} newDrawable={}",
         before.preparing->generation.value, before.preparing->identity.drawable.value,
         identity->drawable.value);
+    // PTA has revoked an exact initial target which never submitted a native frame. If its
+    // linear description was already marshalled, Wayland still owns that pending state even
+    // after the runtime is retired. Keep the barrier and the exact write authority; a freshly
+    // qualified initial successor must replace it before any surface commit.
+    const auto descriptionTransition = m_pqSurfaceActivation.Transition();
+    if (descriptionTransition && m_pqSurfaceActivationOwner &&
+        RuntimeUsesLinearSdrDescription(*runtime) &&
+        runtime->CandidateImageDescription() == m_pqSurfaceActivationOwner &&
+        descriptionTransition->description == m_pqSurfaceActivationOwner->GetSnapshot().identity &&
+        descriptionTransition->target.surface == before.preparing->identity.surface &&
+        descriptionTransition->target.drawable == before.preparing->identity.drawable &&
+        descriptionTransition->target.presentationGeneration == before.preparing->generation.value &&
+        identity->surface == descriptionTransition->target.surface)
+    {
+      using AttachmentState = WaylandCandidateImageDescriptionAttachmentState;
+      using Phase = VulkanPqSurfaceActivationPhase;
+      // Retirement serializes with the owner-thread marshal. Observe the result after marking
+      // stale, not before: otherwise QUEUED could be misclassified as a cancellable mutation.
+      static_cast<void>(m_pqSurfaceActivationOwner->MarkStale());
+      const auto oldDescription = m_pqSurfaceActivationOwner->GetSnapshot();
+      if (oldDescription.attachmentState == AttachmentState::MARSHALLED)
+      {
+        if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+          static_cast<void>(m_pqSurfaceActivation.MarkDescriptionMarshalled(*descriptionTransition));
+        if (m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
+          m_initialLinearDescriptionSuccessor = authority.Snapshot().preparing;
+      }
+      else if (oldDescription.attachmentState == AttachmentState::MUTATION_UNCERTAIN ||
+               m_pqSurfaceActivation.ReplacingUncommittedDescription())
+      {
+        FailPqSurfaceActivation(descriptionTransition->target.surface,
+                                "INITIAL_SUPERSESSION_MUTATION_UNCERTAIN");
+      }
+      else if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+        CancelPqSurfaceActivationBeforeMarshal();
+    }
     m_unpresentedInitialActivationTicket.reset();
     tryNativeSdrDrawableRequalification("INITIAL_ACTIVATION_SUPERSESSION");
     return PresentationTargetCoordinatorResult::ACCEPTED;
@@ -1514,7 +1579,25 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
   };
   for (const auto& feedback : feedbacks)
   {
-    if (feedback.sdrPresentationBinding)
+    if (feedback.sdrPresentationBinding &&
+        feedback.sdrPresentationBinding->settlementOwner ==
+            WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET)
+    {
+      // A runtime-owned unset has no output-authority transition. The compositor processed the
+      // exact commit that carried (or followed) the marshalled unset whether its content was
+      // PRESENTED or DISCARDED, so either terminal result proves the surface is untagged.
+      const auto& sdrBinding = *feedback.sdrPresentationBinding;
+      const bool exactSubmission = feedback.feedbackId == sdrBinding.feedbackId &&
+                                   feedback.surfaceIdentityAtSubmission == sdrBinding.surface;
+      if (exactSubmission &&
+          !m_pqSurfaceActivation.MarkDescriptionUnset(
+              MakeVulkanSdrDescriptionSettlementIdentity(sdrBinding)))
+        CLog::LogF(LOGDEBUG,
+                   "VULKAN-SDR-SURFACE-DESCRIPTION runtime unset witness superseded feedback={} "
+                   "surface={}",
+                   sdrBinding.feedbackId, sdrBinding.surface.generation);
+    }
+    else if (feedback.sdrPresentationBinding)
     {
       const auto& sdrBinding = *feedback.sdrPresentationBinding;
       const bool exactSubmission = feedback.feedbackId == sdrBinding.feedbackId &&
@@ -1529,8 +1612,11 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
             sdrBinding.runtimeOwner, sdrBinding.runtimeGeneration, sdrBinding.surface,
             sdrBinding.targetIdentity.drawable, sdrBinding.targetGeneration.value,
             sdrBinding.swapchainGeneration, sdrBinding.feedbackId, sdrBinding.imageGeneration};
-        // Nothing to clear when the unset was issued over an already-untagged surface.
-        const bool trackedUnset = m_pqSurfaceActivation.SdrDescriptionSettlement().has_value();
+        // Nothing to clear when the unset was issued over an already-untagged surface, or when
+        // the settling commit carried an attached linear SDR description (no unset was issued).
+        const bool trackedUnset =
+            sdrBinding.surfaceRepresentation == WaylandSdrSurfaceRepresentation::UNSET &&
+            m_pqSurfaceActivation.SdrDescriptionSettlement().has_value();
         if (trackedUnset && !m_pqSurfaceActivation.MarkDescriptionUnset(settlement))
         {
           m_pqSurfaceActivation.PoisonSurface(sdrBinding.surface);
@@ -1835,6 +1921,7 @@ bool CWinSystemWaylandVulkan::IsRuntimeOutputCandidateCurrent(
   const auto& qualification = *staged->sigtQualification;
   if (qualification.imageDescriptionResourceGeneration !=
           scope.imageDescriptionResourceGeneration ||
+      qualification.nativeLinearSdr != scope.nativeLinearSdr ||
       qualification.guiTargetPoolGeneration != scope.guiResourceGeneration ||
       qualification.executionContextGeneration != scope.executionContextGeneration)
     return false;
@@ -1857,8 +1944,8 @@ bool CWinSystemWaylandVulkan::IsRuntimeOutputCandidateCurrent(
   }
   else if (scope.request.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR)
   {
-    if (scope.imageDescriptionResourceGeneration != 0 ||
-        candidate->CandidateImageDescription() || candidate->PqOutputContract())
+    if (candidate->PqOutputContract() ||
+        !MatchesPreparedNativeSdrDescription(*candidate, scope, m_pqSurfaceActivation))
       return false;
   }
   else
@@ -6636,6 +6723,9 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
 
   const auto policy = runtime.OutputPolicy();
   const bool pqSelected = policy && policy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  // Linear SDR uses this same physical description authority for its first commit, but keeps
+  // SDR execution semantics: it is reconciled here and never reported as PQ readiness.
+  const bool descriptionSelected = pqSelected || RuntimeUsesLinearSdrDescription(runtime);
   const auto currentSurface = GetNativeSurfaceSnapshotForRuntime();
   const auto currentTarget = runtime.WaylandTarget() &&
                                      runtime.WaylandTarget()->Target().IsReady()
@@ -6694,23 +6784,10 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
   };
 
   std::shared_ptr<CWaylandCandidateImageDescriptionOwner> descriptionOwner =
-      pqSelected ? runtime.CandidateImageDescription() : nullptr;
-  std::optional<VulkanPqSurfaceActivationIdentity> currentIdentity;
-  if (pqSelected && descriptionOwner && currentTarget && currentSurface &&
-      currentTarget->surface == currentSurface->surfaceIdentity &&
-      currentTarget->drawable == currentSurface->geometry.drawableGeneration.value_or(
-                                     PresentationDrawableGeneration{}))
-  {
-    currentIdentity = VulkanPqSurfaceActivationIdentity{descriptionOwner->GetSnapshot().identity,
-                                                        *currentTarget};
-    if (!currentIdentity->IsValid() ||
-        currentIdentity->description.runtimeCandidate != runtime.OwnerInstanceIdentity() ||
-        currentIdentity->description.runtimeGeneration != runtime.Generation() ||
-        currentIdentity->description.outputPolicy !=
-            KODI::VIDEO::OutputPolicyGenerationIdentity{policy->authorityIdentity,
-                                                       policy->generation})
-      currentIdentity.reset();
-  }
+      descriptionSelected ? runtime.CandidateImageDescription() : nullptr;
+  const auto currentIdentity = descriptionSelected
+                                   ? MakeSurfaceDescriptionActivationIdentity(runtime)
+                                   : std::nullopt;
 
   const auto transition = m_pqSurfaceActivation.Transition();
   if (transition)
@@ -6747,7 +6824,7 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
       return PqFrameReadiness::FAILED_CLOSED;
     }
 
-    if (!pqSelected || !currentIdentity || *currentIdentity != *transition ||
+    if (!descriptionSelected || !currentIdentity || *currentIdentity != *transition ||
         descriptionOwner != m_pqSurfaceActivationOwner)
     {
       if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
@@ -6758,6 +6835,9 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
       }
       else if (m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
       {
+        if (!pqSelected && RuntimeUsesLinearSdrDescription(runtime) &&
+            IsInitialLinearDescriptionSuccessor(runtime))
+          return PqFrameReadiness::NOT_PQ;
         static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
         FailPqSurfaceActivation(transition->target.surface,
                                 "IDENTITY_CHANGED_AFTER_DESCRIPTION_MARSHAL");
@@ -7470,72 +7550,9 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
     return PqFrameReadiness::WAITING;
   }
 
+  std::function<void()> attachmentCompletionWake;
   if (!hasTransition)
   {
-    if (!m_pqSurfaceActivation.CanArm(
-            *currentIdentity,
-            snapshot.state == WaylandCandidateImageDescriptionState::READY, destinationReady))
-    {
-      recordCandidateReadinessWait(18, "PQ_ACTIVATION_CANNOT_ARM",
-                                   static_cast<uint64_t>(snapshot.state),
-                                   static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                                   destinationReady);
-      return PqFrameReadiness::WAITING;
-    }
-    if (!m_pqSurfaceActivation.Arm(*currentIdentity))
-    {
-      recordCandidateReadinessWait(19, "PQ_ACTIVATION_ARM_REJECTED",
-                                   static_cast<uint64_t>(snapshot.state),
-                                   static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                                   destinationReady);
-      return PqFrameReadiness::WAITING;
-    }
-    m_pqSurfaceActivationOwner = descriptionOwner;
-    if (!SetRuntimeCandidatePqAttachmentAuthority(currentIdentity->description))
-    {
-      static_cast<void>(descriptionOwner->MarkStale());
-      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*currentIdentity));
-      m_pqSurfaceActivationOwner.reset();
-      recordCandidateReadinessWait(20, "PQ_ATTACHMENT_AUTHORITY_REJECTED",
-                                   static_cast<uint64_t>(snapshot.state),
-                                   static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                                   destinationReady);
-      return PqFrameReadiness::WAITING;
-    }
-
-    if (snapshot.attachmentState == AttachmentState::QUEUED)
-    {
-      recordCandidateReadinessWait(21, "PQ_ATTACHMENT_QUEUED",
-                                   static_cast<uint64_t>(snapshot.state),
-                                   static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                                   destinationReady);
-      return PqFrameReadiness::WAITING;
-    }
-    if (snapshot.attachmentState == AttachmentState::MARSHALLED)
-    {
-      if (!m_pqSurfaceActivation.MarkDescriptionMarshalled(*currentIdentity))
-      {
-        FailPqSurfaceActivation(currentIdentity->target.surface,
-                                "UNTRACKED_MARSHALLED_DESCRIPTION");
-        return PqFrameReadiness::FAILED_CLOSED;
-      }
-      if (m_pqSurfaceActivation.CanPresentFirst(*currentIdentity, destinationReady))
-        return PqFrameReadiness::FIRST_PRESENT_READY;
-      recordCandidateReadinessWait(22, "PQ_FIRST_PRESENT_NOT_READY",
-                                   static_cast<uint64_t>(snapshot.state),
-                                   static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                                   destinationReady);
-      return PqFrameReadiness::WAITING;
-    }
-    if (snapshot.attachmentState == AttachmentState::REJECTED_BEFORE_MARSHAL)
-    {
-      static_cast<void>(ClearRuntimeCandidatePqAttachmentAuthority(currentIdentity->description));
-      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*currentIdentity));
-      m_pqSurfaceActivationOwner.reset();
-      return PqFrameReadiness::WAITING;
-    }
-
-    std::function<void()> attachmentCompletionWake;
     if (firstPresentation && firstPresentation->IsValid() &&
         firstPresentation->videoOutputActivationAuthority)
     {
@@ -7630,58 +7647,441 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
                   publicationGeneration);
       };
     }
+  }
+  return AdvanceSurfaceDescriptionActivation(
+      descriptionOwner, *currentIdentity, snapshot, destinationReady, readyOutput != nullptr,
+      std::move(attachmentCompletionWake),
+      [&recordCandidateReadinessWait](uint64_t gate, const char* reason,
+                                      uint64_t descriptionState, uint64_t attachmentState,
+                                      bool outputAvailable, bool destinationReady)
+      {
+        recordCandidateReadinessWait(gate, reason, descriptionState, attachmentState,
+                                     outputAvailable, destinationReady);
+      });
+}
+
+bool CWinSystemWaylandVulkan::RuntimeUsesLinearSdrDescription(
+    const VulkanRuntimeBundle& runtime) const noexcept
+{
+  const auto& policy = runtime.OutputPolicy();
+  return policy && policy->encoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+         runtime.OutputTransform().sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+         runtime.CandidateImageDescription() != nullptr;
+}
+
+std::optional<uint32_t> CWinSystemWaylandVulkan::LinearSdrReferenceWhiteNits(
+    const VulkanRuntimeBundle& runtime) const noexcept
+{
+  if (!RuntimeUsesLinearSdrDescription(runtime))
+    return std::nullopt;
+  const auto snapshot = runtime.CandidateImageDescription()->GetSnapshot();
+  if (!snapshot.parameters || !snapshot.parameters->IsLinearSdrDescription() ||
+      !snapshot.parameters->MatchesLinearSdrReferenceWhite(
+          runtime.OutputTransform().sdrReferenceWhiteNits))
+    return std::nullopt;
+  return snapshot.parameters->linearSdrReferenceWhiteNits;
+}
+
+std::optional<VulkanPqSurfaceActivationIdentity>
+CWinSystemWaylandVulkan::MakeSurfaceDescriptionActivationIdentity(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  // The runtime's exact candidate description paired with the runtime's current, ready native
+  // target on the current native surface. Shared by PQ and linear SDR.
+  const auto policy = runtime.OutputPolicy();
+  const auto& descriptionOwner = runtime.CandidateImageDescription();
+  const auto currentSurface = GetNativeSurfaceSnapshotForRuntime();
+  auto* const waylandTarget = runtime.WaylandTarget();
+  if (!policy || !descriptionOwner || !currentSurface || !waylandTarget ||
+      !waylandTarget->Target().IsReady())
+    return std::nullopt;
+  const auto currentTarget = waylandTarget->Target().Identity();
+  if (currentTarget.surface != currentSurface->surfaceIdentity ||
+      currentTarget.drawable != currentSurface->geometry.drawableGeneration.value_or(
+                                    PresentationDrawableGeneration{}))
+    return std::nullopt;
+  VulkanPqSurfaceActivationIdentity identity{descriptionOwner->GetSnapshot().identity,
+                                             currentTarget};
+  if (!identity.IsValid() ||
+      identity.description.runtimeCandidate != runtime.OwnerInstanceIdentity() ||
+      identity.description.runtimeGeneration != runtime.Generation() ||
+      identity.description.outputPolicy !=
+          KODI::VIDEO::OutputPolicyGenerationIdentity{policy->authorityIdentity,
+                                                     policy->generation})
+    return std::nullopt;
+  return identity;
+}
+
+bool CWinSystemWaylandVulkan::IsInitialLinearDescriptionSuccessor(
+    const VulkanRuntimeBundle& runtime) const noexcept
+{
+  if (!m_initialLinearDescriptionSuccessor || !m_runtimeController ||
+      !m_unpresentedInitialActivationTicket || !runtime.IsActive() ||
+      m_runtimeController->CurrentExecutionRuntime() != &runtime ||
+      m_finalShutdownRequested)
+    return false;
+  const auto& target = *m_initialLinearDescriptionSuccessor;
+  const auto pending = m_runtimeController->PendingFirstPresentationAuthority();
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  return pending && pending->provenance == VulkanRuntimeGenerationController::
+             FirstPresentationProvenance::INITIAL_NO_PREDECESSOR &&
+         pending->hostTicket.presentation == m_unpresentedInitialActivationTicket &&
+         pending->candidateTarget.identity == target.identity &&
+         pending->candidateTarget.generation == target.generation &&
+         runtime.OutputPresentationTargetIdentity() == target.identity &&
+         runtime.OutputPresentationTargetGeneration() == target.generation.value &&
+         !targets.active && !targets.retiring && targets.preparing &&
+         targets.preparing->identity == target.identity &&
+         targets.preparing->generation == target.generation &&
+         m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*pending);
+}
+
+bool CWinSystemWaylandVulkan::IsLinearSdrDescriptionCommitted(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  const auto identity = RuntimeUsesLinearSdrDescription(runtime)
+                            ? MakeSurfaceDescriptionActivationIdentity(runtime)
+                            : std::nullopt;
+  const auto white = LinearSdrReferenceWhiteNits(runtime);
+  if (!identity || !white)
+    return false;
+  if (m_pqSurfaceActivation.HasFirstPresentation(*identity))
+    return true;
+  const auto snapshot = runtime.CandidateImageDescription()->GetSnapshot();
+  return snapshot.attachmentState == WaylandCandidateImageDescriptionAttachmentState::MARSHALLED &&
+         m_pqSurfaceActivation.CanReuseCommittedLinearSdrDescription(*identity, *white);
+}
+
+CWinSystemWaylandVulkan::PqFrameReadiness
+CWinSystemWaylandVulkan::PrepareLinearSdrSurfaceActivation(VulkanRuntimeBundle& runtime,
+                                                           bool destinationReady) noexcept
+{
+  using AttachmentState = WaylandCandidateImageDescriptionAttachmentState;
+  using Phase = VulkanPqSurfaceActivationPhase;
+  if (!RuntimeUsesLinearSdrDescription(runtime))
+    return PqFrameReadiness::NOT_PQ;
+
+  // PreparePqSurfaceActivation() already reconciled this PresentRender pass: a transition whose
+  // exact runtime/description/target identity is no longer current was cancelled or poisoned
+  // there. This function only advances the linear runtime's own first description commit.
+  const auto descriptionOwner = runtime.CandidateImageDescription();
+  const auto identity = MakeSurfaceDescriptionActivationIdentity(runtime);
+  const auto referenceWhite = LinearSdrReferenceWhiteNits(runtime);
+  const auto wait = [this, &runtime](uint64_t gate, const char* reason, uint64_t descriptionState,
+                                     uint64_t attachmentState, bool outputAvailable,
+                                     bool destination)
+  {
+    const auto key = StringUtils::Format("{}:{}:{}:{}:{}:{}:{}", runtime.OwnerInstanceIdentity().value,
+                                         runtime.Generation(), gate, descriptionState,
+                                         attachmentState, outputAvailable, destination);
+    if (key == m_lastLinearSdrActivationWaitDiagnostic)
+      return;
+    m_lastLinearSdrActivationWaitDiagnostic = key;
+    // Waiting for the owner-thread attachment or for a completed output is normal progress.
+    CLog::Log(LOGDEBUG,
+              "VULKAN-LINEAR-SDR-ACTIVATION result=WAITING gate={} reason={} runtime={}/{} "
+              "descriptionState={} attachmentState={} outputAvailable={} destinationReady={} "
+              "activationPhase={}",
+              gate, reason, runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+              descriptionState, attachmentState, outputAvailable, destination,
+              static_cast<uint64_t>(m_pqSurfaceActivation.Phase()));
+  };
+
+  if (!identity || !descriptionOwner || !referenceWhite)
+  {
+    wait(16, "CANDIDATE_DESCRIPTION_IDENTITY_MISSING", 0, 0, false, destinationReady);
+    return PqFrameReadiness::WAITING;
+  }
+
+  const auto transition = m_pqSurfaceActivation.Transition();
+  const bool ownsTransition = transition && *transition == *identity;
+  if (!runtime.IsActive())
+  {
+    if (ownsTransition && m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
+    {
+      static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
+      FailPqSurfaceActivation(identity->target.surface,
+                              "LINEAR_RUNTIME_INACTIVE_AFTER_DESCRIPTION_MARSHAL");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+    if (ownsTransition && m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+    {
+      CancelPqSurfaceActivationBeforeMarshal();
+      if (m_pqSurfaceActivation.Phase() == Phase::POISONED)
+        return PqFrameReadiness::FAILED_CLOSED;
+    }
+    wait(15, "CANDIDATE_RUNTIME_NOT_ACTIVE", 0, 0, false, destinationReady);
+    return PqFrameReadiness::WAITING;
+  }
+
+  // Steady state: this exact description is the surface's committed description.
+  if (m_pqSurfaceActivation.HasFirstPresentation(*identity))
+    return PqFrameReadiness::STEADY_STATE;
+
+  const bool replacingInitial = transition && !ownsTransition &&
+      IsInitialLinearDescriptionSuccessor(runtime) &&
+      m_pqSurfaceActivation.CanReplaceUncommittedDescription(*transition, *identity);
+  if (transition && !ownsTransition && !replacingInitial)
+  {
+    // Another runtime's description owns the surface's next commit.
+    wait(25, "SURFACE_DESCRIPTION_TRANSITION_NOT_OWNED", 0, 0, false, destinationReady);
+    return PqFrameReadiness::WAITING;
+  }
+
+  const auto snapshot = descriptionOwner->GetSnapshot();
+  if (snapshot.attachmentState == AttachmentState::MUTATION_UNCERTAIN)
+  {
+    if (!transition && m_pqSurfaceActivation.Arm(*identity))
+      m_pqSurfaceActivationOwner = descriptionOwner;
+    if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
+      static_cast<void>(m_pqSurfaceActivation.PoisonUncertainMutation(*identity));
+    FailPqSurfaceActivation(identity->target.surface, "LINEAR_DESCRIPTION_MUTATION_UNCERTAIN");
+    return PqFrameReadiness::FAILED_CLOSED;
+  }
+
+  if (!transition && snapshot.attachmentState == AttachmentState::MARSHALLED)
+  {
+    // A candidate owner attaches once. Its description was committed by an earlier first present
+    // of this runtime on another swapchain realization, or this runtime is a retained linear
+    // predecessor resuming after an abandoned successor. Only an equivalent committed linear SDR
+    // description may carry these pixels; anything else cannot be lawfully restored here.
+    if (m_pqSurfaceActivation.CanReuseCommittedLinearSdrDescription(*identity, *referenceWhite))
+      return PqFrameReadiness::STEADY_STATE;
+    FailPqSurfaceActivation(identity->target.surface, "LINEAR_SDR_DESCRIPTION_NOT_REATTACHABLE");
+    return PqFrameReadiness::FAILED_CLOSED;
+  }
+
+  if (!transition || replacingInitial)
+  {
+    // Never arm over an issued, unsettled description unset or a pinned SDR authority witness:
+    // their PRESENTED/DISCARDED settlement would otherwise clear this commit's record.
+    if (m_pqSurfaceActivation.SdrDescriptionSettlement() ||
+        HasPendingVulkanOwnedSdrPresentation(identity->target.surface))
+    {
+      wait(26, "SDR_DESCRIPTION_SETTLEMENT_PENDING", static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), destinationReady, destinationReady);
+      return PqFrameReadiness::WAITING;
+    }
+    const auto authority = m_candidateImageDescriptionAuthorityForTesting.value_or(
+        GetCandidateImageDescriptionAuthoritySnapshot());
+    if (!descriptionOwner->IsCurrent(runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                                     identity->description.outputPolicy,
+                                     identity->target.surface, identity->target.drawable,
+                                     authority))
+    {
+      wait(17, "CANDIDATE_DESCRIPTION_NOT_CURRENT", static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), destinationReady, destinationReady);
+      return PqFrameReadiness::WAITING;
+    }
+  }
+
+  // The owner task completion is only a progress hint for the application owner, exactly as for
+  // PQ. Without it a still GUI could leave a marshalled first commit waiting for unrelated work.
+  std::function<void()> attachmentCompletionWake;
+  if (!transition || replacingInitial)
+  {
+    const std::weak_ptr<CWaylandCandidateImageDescriptionOwner> weakDescriptionOwner{
+        descriptionOwner};
+    const std::weak_ptr<CAppInboundProtocol> weakAppPort{CServiceBroker::GetAppPort()};
+    const auto wakeForTesting = m_applicationCandidateWakeForTesting;
+    const auto descriptionIdentity = identity->description;
+    const auto preparedResourceGeneration = snapshot.preparedResourceGeneration;
+    const auto relatedIdentity = runtime.OwnerInstanceIdentity().value;
+    const auto delivered = std::make_shared<std::atomic_bool>(false);
+    attachmentCompletionWake = [weakDescriptionOwner, weakAppPort, wakeForTesting,
+                                descriptionIdentity, preparedResourceGeneration, relatedIdentity,
+                                delivered]
+    {
+      if (delivered->exchange(true, std::memory_order_acq_rel))
+        return;
+      const auto owner = weakDescriptionOwner.lock();
+      const auto current = owner ? owner->GetSnapshot()
+                                 : WaylandCandidateImageDescriptionSnapshot{};
+      if (!owner || current.identity != descriptionIdentity ||
+          current.preparedResourceGeneration != preparedResourceGeneration ||
+          current.state != WaylandCandidateImageDescriptionState::READY)
+        return;
+      if (wakeForTesting)
+        wakeForTesting(relatedIdentity);
+      else if (const auto port = weakAppPort.lock())
+        port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_CANDIDATE, relatedIdentity);
+    };
+  }
+
+  if (replacingInitial)
+  {
+    // Do not disturb the old pending state while the new description or exact output is not
+    // ready. Replacement must be a scoped owner-thread write, never an unscoped unset or commit.
+    if (!destinationReady || snapshot.state != WaylandCandidateImageDescriptionState::READY ||
+        snapshot.attachmentState != AttachmentState::NOT_REQUESTED)
+      return PqFrameReadiness::WAITING;
+    const auto oldSnapshot = m_pqSurfaceActivationOwner
+                                 ? m_pqSurfaceActivationOwner->GetSnapshot()
+                                 : WaylandCandidateImageDescriptionSnapshot{};
+    if (oldSnapshot.identity != transition->description || !oldSnapshot.parameters ||
+        !oldSnapshot.parameters->IsLinearSdrDescription() ||
+        oldSnapshot.attachmentState != AttachmentState::MARSHALLED ||
+        oldSnapshot.parameters->linearSdrReferenceWhiteNits != referenceWhite ||
+        !ReplaceRuntimeCandidatePqAttachmentAuthority(transition->description,
+                                                      identity->description) ||
+        !m_pqSurfaceActivation.ReplaceUncommittedDescription(*transition, *identity))
+    {
+      FailPqSurfaceActivation(identity->target.surface, "INITIAL_LINEAR_DESCRIPTION_REPLACEMENT_REJECTED");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+    m_pqSurfaceActivationOwner = descriptionOwner;
+    m_initialLinearDescriptionSuccessor.reset();
+    const auto queued = descriptionOwner->RequestAttachment(std::move(attachmentCompletionWake));
+    if (queued != WaylandImageDescriptionAttachmentResult::ACCEPTED)
+    {
+      FailPqSurfaceActivation(identity->target.surface, "INITIAL_LINEAR_DESCRIPTION_REPLACEMENT_NOT_QUEUED");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+    CLog::Log(LOGINFO,
+              "VULKAN-LINEAR-SDR-ACTIVATION phase=INITIAL_DESCRIPTION_REPLACEMENT oldDrawable={} newDrawable={}",
+              transition->target.drawable.value, identity->target.drawable.value);
+    return PqFrameReadiness::WAITING;
+  }
+
+  return AdvanceSurfaceDescriptionActivation(descriptionOwner, *identity, snapshot,
+                                             destinationReady, destinationReady,
+                                             std::move(attachmentCompletionWake), wait);
+}
+
+CWinSystemWaylandVulkan::PqFrameReadiness
+CWinSystemWaylandVulkan::AdvanceSurfaceDescriptionActivation(
+    const std::shared_ptr<CWaylandCandidateImageDescriptionOwner>& descriptionOwner,
+    const VulkanPqSurfaceActivationIdentity& identity,
+    const WaylandCandidateImageDescriptionSnapshot& snapshot,
+    bool destinationReady,
+    bool outputAvailable,
+    std::function<void()> attachmentCompletionWake,
+    const SurfaceDescriptionActivationWait& wait) noexcept
+{
+  // The single arm/attach/marshal/first-present protocol for every runtime-owned surface
+  // description (PQ and linear SDR). Physical currentness and destination readiness are proven
+  // by the caller; this only advances VulkanPqSurfaceActivation and the exact candidate owner.
+  using AttachmentState = WaylandCandidateImageDescriptionAttachmentState;
+  using Phase = VulkanPqSurfaceActivationPhase;
+  const bool hasTransition = m_pqSurfaceActivation.Transition().has_value();
+
+  if (!hasTransition)
+  {
+    if (!m_pqSurfaceActivation.CanArm(
+            identity,
+            snapshot.state == WaylandCandidateImageDescriptionState::READY, destinationReady))
+    {
+      wait(18, "PQ_ACTIVATION_CANNOT_ARM",
+           static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+           destinationReady);
+      return PqFrameReadiness::WAITING;
+    }
+    if (!m_pqSurfaceActivation.Arm(identity))
+    {
+      wait(19, "PQ_ACTIVATION_ARM_REJECTED",
+           static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+           destinationReady);
+      return PqFrameReadiness::WAITING;
+    }
+    m_pqSurfaceActivationOwner = descriptionOwner;
+    if (!SetRuntimeCandidatePqAttachmentAuthority(identity.description))
+    {
+      static_cast<void>(descriptionOwner->MarkStale());
+      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(identity));
+      m_pqSurfaceActivationOwner.reset();
+      wait(20, "PQ_ATTACHMENT_AUTHORITY_REJECTED",
+           static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+           destinationReady);
+      return PqFrameReadiness::WAITING;
+    }
+
+    if (snapshot.attachmentState == AttachmentState::QUEUED)
+    {
+      wait(21, "PQ_ATTACHMENT_QUEUED",
+           static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+           destinationReady);
+      return PqFrameReadiness::WAITING;
+    }
+    if (snapshot.attachmentState == AttachmentState::MARSHALLED)
+    {
+      if (!m_pqSurfaceActivation.MarkDescriptionMarshalled(identity))
+      {
+        FailPqSurfaceActivation(identity.target.surface, "UNTRACKED_MARSHALLED_DESCRIPTION");
+        return PqFrameReadiness::FAILED_CLOSED;
+      }
+      if (m_pqSurfaceActivation.CanPresentFirst(identity, destinationReady))
+        return PqFrameReadiness::FIRST_PRESENT_READY;
+      wait(22, "PQ_FIRST_PRESENT_NOT_READY",
+           static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+           destinationReady);
+      return PqFrameReadiness::WAITING;
+    }
+    if (snapshot.attachmentState == AttachmentState::REJECTED_BEFORE_MARSHAL)
+    {
+      static_cast<void>(ClearRuntimeCandidatePqAttachmentAuthority(identity.description));
+      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(identity));
+      m_pqSurfaceActivationOwner.reset();
+      return PqFrameReadiness::WAITING;
+    }
 
     const auto queued = descriptionOwner->RequestAttachment(std::move(attachmentCompletionWake));
     if (queued != WaylandImageDescriptionAttachmentResult::ACCEPTED)
     {
       if (queued == WaylandImageDescriptionAttachmentResult::MUTATION_UNCERTAIN)
       {
-        static_cast<void>(m_pqSurfaceActivation.PoisonUncertainMutation(*currentIdentity));
-        FailPqSurfaceActivation(currentIdentity->target.surface,
+        static_cast<void>(m_pqSurfaceActivation.PoisonUncertainMutation(identity));
+        FailPqSurfaceActivation(identity.target.surface,
                                 "ATTACHMENT_REQUEST_MUTATION_UNCERTAIN");
         return PqFrameReadiness::FAILED_CLOSED;
       }
-      static_cast<void>(ClearRuntimeCandidatePqAttachmentAuthority(currentIdentity->description));
-      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*currentIdentity));
+      static_cast<void>(ClearRuntimeCandidatePqAttachmentAuthority(identity.description));
+      static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(identity));
       m_pqSurfaceActivationOwner.reset();
-      recordCandidateReadinessWait(23, "PQ_ATTACHMENT_REQUEST_NOT_ACCEPTED",
-                                   static_cast<uint64_t>(snapshot.state),
-                                   static_cast<uint64_t>(snapshot.attachmentState),
-                                   static_cast<uint64_t>(queued), destinationReady);
+      wait(23, "PQ_ATTACHMENT_REQUEST_NOT_ACCEPTED",
+           static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState),
+           static_cast<uint64_t>(queued) != 0, destinationReady);
       return PqFrameReadiness::WAITING;
     }
-    recordCandidateReadinessWait(21, "PQ_ATTACHMENT_QUEUED",
-                                 static_cast<uint64_t>(snapshot.state),
-                                 static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                                 destinationReady);
+    wait(21, "PQ_ATTACHMENT_QUEUED",
+         static_cast<uint64_t>(snapshot.state),
+         static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+         destinationReady);
     return PqFrameReadiness::WAITING;
   }
 
   if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
   {
     if (snapshot.attachmentState == AttachmentState::MARSHALLED)
-      static_cast<void>(m_pqSurfaceActivation.MarkDescriptionMarshalled(*currentIdentity));
+      static_cast<void>(m_pqSurfaceActivation.MarkDescriptionMarshalled(identity));
     else if (snapshot.attachmentState == AttachmentState::REJECTED_BEFORE_MARSHAL)
     {
       CancelPqSurfaceActivationBeforeMarshal();
-      return PqFrameReadiness::WAITING;
+      return m_pqSurfaceActivation.Phase() == Phase::POISONED
+                 ? PqFrameReadiness::FAILED_CLOSED
+                 : PqFrameReadiness::WAITING;
     }
     else
     {
-      recordCandidateReadinessWait(24, "PQ_ATTACHMENT_MARSHAL_WAITING",
-                                   static_cast<uint64_t>(snapshot.state),
-                                   static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                                   destinationReady);
+      wait(24, "PQ_ATTACHMENT_MARSHAL_WAITING",
+           static_cast<uint64_t>(snapshot.state),
+           static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+           destinationReady);
       return PqFrameReadiness::WAITING;
     }
   }
 
-  if (m_pqSurfaceActivation.CanPresentFirst(*currentIdentity, destinationReady))
+  if (m_pqSurfaceActivation.CanPresentFirst(identity, destinationReady))
     return PqFrameReadiness::FIRST_PRESENT_READY;
-  recordCandidateReadinessWait(22, "PQ_FIRST_PRESENT_NOT_READY",
-                               static_cast<uint64_t>(snapshot.state),
-                               static_cast<uint64_t>(snapshot.attachmentState), readyOutput,
-                               destinationReady);
+  wait(22, "PQ_FIRST_PRESENT_NOT_READY",
+       static_cast<uint64_t>(snapshot.state),
+       static_cast<uint64_t>(snapshot.attachmentState), outputAvailable,
+       destinationReady);
   return PqFrameReadiness::WAITING;
 }
 
@@ -8115,6 +8515,24 @@ bool CWinSystemWaylandVulkan::SetRuntimeCandidatePqAttachmentAuthority(
   return SetCandidatePqAttachmentAuthority(identity);
 }
 
+bool CWinSystemWaylandVulkan::UnsetRuntimeSurfaceDescriptionForSuccessor(
+    PresentationSurfaceIdentity surface,
+    KODI::WINDOWING::PresentationDrawableGeneration drawable)
+{
+  if (m_unsetRuntimeSurfaceDescriptionForTesting)
+    return m_unsetRuntimeSurfaceDescriptionForTesting(surface, drawable);
+  return UnsetRuntimeSurfaceImageDescription(surface, drawable);
+}
+
+bool CWinSystemWaylandVulkan::ReplaceRuntimeCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& previous,
+    const WaylandCandidateImageDescriptionIdentity& successor)
+{
+  if (m_replaceCandidatePqAttachmentAuthorityForTesting)
+    return m_replaceCandidatePqAttachmentAuthorityForTesting(previous, successor);
+  return ReplaceCandidatePqAttachmentAuthority(previous, successor);
+}
+
 bool CWinSystemWaylandVulkan::ClearRuntimeCandidatePqAttachmentAuthority(
     const WaylandCandidateImageDescriptionIdentity& identity)
 {
@@ -8149,6 +8567,12 @@ void CWinSystemWaylandVulkan::CancelPqSurfaceActivationBeforeMarshal() noexcept
                               "STALE_CANDIDATE_MUTATION_UNCERTAIN");
       return;
     }
+  }
+  if (m_pqSurfaceActivation.ReplacingUncommittedDescription())
+  {
+    FailPqSurfaceActivation(transition->target.surface,
+                            "INITIAL_REPLACEMENT_CANCELLED_WITH_PENDING_DESCRIPTION");
+    return;
   }
   static_cast<void>(ClearRuntimeCandidatePqAttachmentAuthority(transition->description));
   static_cast<void>(m_pqSurfaceActivation.CancelBeforeMarshal(*transition));
@@ -8325,6 +8749,16 @@ bool CWinSystemWaylandVulkan::ShouldIssueVulkanSdrUnset(PqFrameReadiness readine
   return readiness == PqFrameReadiness::NOT_PQ;
 }
 
+VulkanSdrDescriptionSettlementIdentity
+CWinSystemWaylandVulkan::MakeVulkanSdrDescriptionSettlementIdentity(
+    const WaylandSdrPresentationBinding& binding) noexcept
+{
+  return {binding.runtimeOwner,          binding.runtimeGeneration,
+          binding.surface,               binding.targetIdentity.drawable,
+          binding.targetGeneration.value, binding.swapchainGeneration,
+          binding.feedbackId,            binding.imageGeneration};
+}
+
 bool CWinSystemWaylandVulkan::ShouldDeferSdrNonSubmissionCommit(
     bool reservationOpen,
     KODI::WINDOWING::PresentationSurfaceIdentity commitSurface,
@@ -8353,6 +8787,8 @@ struct CWinSystemWaylandVulkan::NativePresentationAttemptInput
   bool callbackIndependentFirstPresentation{false};
   bool continueAcceptedPqAcquire{false};
   bool firstCandidateSdrOutputReady{true};
+  // Separate from pqReadiness: a linear SDR runtime's surface-description readiness.
+  PqFrameReadiness linearDescriptionReadiness{PqFrameReadiness::NOT_PQ};
 };
 
 struct CWinSystemWaylandVulkan::NativePresentationAttemptResult
@@ -9583,7 +10019,18 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
   else if (const auto transition = m_pqSurfaceActivation.Transition())
   {
-    if (m_pqSurfaceActivation.Phase() == VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED)
+    if (m_initialLinearDescriptionSuccessor && presentation.preparing &&
+        !presentation.active && !presentation.retiring &&
+        presentation.preparing->identity == m_initialLinearDescriptionSuccessor->identity &&
+        presentation.preparing->generation == m_initialLinearDescriptionSuccessor->generation &&
+        transition->target.surface == presentation.preparing->identity.surface &&
+        m_pqSurfaceActivation.Phase() == VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED)
+    {
+      // The old runtime is being drained; the exact accepted initial successor still owes a
+      // replacement attachment. No native or metadata-only commit is authorized here.
+      pqReadiness = PqFrameReadiness::WAITING;
+    }
+    else if (m_pqSurfaceActivation.Phase() == VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED)
     {
       static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
       FailPqSurfaceActivation(transition->target.surface, "ACTIVE_RUNTIME_DISAPPEARED_AFTER_MARSHAL");
@@ -9599,6 +10046,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 
   uint64_t presentationFeedbackId{};
   const bool pqSelected = pqReadiness != PqFrameReadiness::NOT_PQ;
+  PqFrameReadiness linearDescriptionReadiness = PqFrameReadiness::NOT_PQ;
   std::optional<KODI::RENDERING::VULKAN::VulkanFirstCandidateSdrBinding>
       firstCandidateSdrBinding;
   std::optional<VulkanRuntimeFrameCoordinatorStatus> firstCandidateSdrObservation;
@@ -9633,7 +10081,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       presentation.preparing->generation == presentationTarget->generation &&
       presentation.preparing->identity == presentationTarget->identity &&
       presentation.preparing->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
-      !m_pqSurfaceActivation.HasTransition();
+      (!m_pqSurfaceActivation.HasTransition() || IsInitialLinearDescriptionSuccessor(*runtime));
   // This is a bounded, exact retry edge for the initial SDR GUI candidate only. It does not
   // create presentation feedback or call the native presenter until the held output exists.
   // What it waits for is GPU completion of that output, so the application owner waits on the
@@ -9774,9 +10222,35 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
   else if (!pqSelected)
   {
+    // Linear SDR keeps every SDR execution/scheduling path (pqSelected remains false). Only its
+    // surface-description readiness is separate: no feedback is created and no native issue is
+    // admitted until the exact attached description owns this commit or is already committed.
+    if (RuntimeUsesLinearSdrDescription(*runtime))
+    {
+      const auto* const sdrOutputGraph = runtime->OutputGraph();
+      const auto* const sdrPublished =
+          sdrOutputGraph && sdrOutputGraph->Publication().Current()
+              ? &*sdrOutputGraph->Publication().Current()
+              : nullptr;
+      const bool linearOutputPublished =
+          sdrPublished && sdrPublished->IsValid() &&
+          sdrPublished->sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+          sdrPublished->executionContext == sdrOutputGraph->ExecutionContext() &&
+          sdrPublished->outputTransformGeneration == runtime->OutputTransformGeneration();
+      // GUI_ONLY first candidates use their candidate-owned publication (already adopted by the
+      // exact readiness check above); every other linear SDR present uses the runtime output.
+      const bool linearDestinationReady =
+          firstCandidateSdrBinding ? firstCandidateSdrOutputReady : linearOutputPublished;
+      linearDescriptionReadiness =
+          PrepareLinearSdrSurfaceActivation(*runtime, linearDestinationReady);
+    }
+    const bool linearDescriptionPresentable =
+        linearDescriptionReadiness == PqFrameReadiness::NOT_PQ ||
+        linearDescriptionReadiness == PqFrameReadiness::FIRST_PRESENT_READY ||
+        linearDescriptionReadiness == PqFrameReadiness::STEADY_STATE;
     if (frameCallbackReady && !retryFirstCandidateAfterFrameCallback && !settledOrdinaryGui)
     {
-      if (firstCandidateSdrOutputReady)
+      if (firstCandidateSdrOutputReady && linearDescriptionPresentable)
         presentationFeedbackId = PrepareRuntimeFramePresentation(true, false,
                                                                  presentOpportunityIdentity,
                                                                  !firstCandidatePresentation);
@@ -9865,7 +10339,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       sdrPresentationAttemptedDuringProgression, pqSelected, firstCandidateSdrBinding,
       presentationFeedbackId, presentOpportunityIdentity, genericSdrDiagnostics,
       callbackIndependentFirstPresentation && firstCandidatePresentation,
-      false, firstCandidateSdrOutputReady};
+      false, firstCandidateSdrOutputReady, linearDescriptionReadiness};
   const auto attempt = AttemptNativePresentation(attemptInput);
   presentationFeedbackId = attempt.presentationFeedbackId;
   const bool latchWindowHeld = attempt.latchWindowHeld;
@@ -10514,6 +10988,17 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
   const bool genericSdrDiagnostics = input.genericSdrDiagnostics;
   const bool callbackIndependentFirstPresentation =
       input.callbackIndependentFirstPresentation && firstCandidatePresentation;
+  // Linear SDR surface-description readiness (never PQ readiness). The identity is resolved once
+  // for this attempt and revalidated against the live activation record at native issue.
+  const auto linearDescriptionReadiness = input.linearDescriptionReadiness;
+  const bool linearRuntime = runtime && RuntimeUsesLinearSdrDescription(*runtime);
+  const bool linearFirstPresent =
+      linearRuntime && linearDescriptionReadiness == PqFrameReadiness::FIRST_PRESENT_READY;
+  const auto linearDescriptionIdentity =
+      linearRuntime ? MakeSurfaceDescriptionActivationIdentity(*runtime) : std::nullopt;
+  const bool linearDescriptionPresentable =
+      !linearRuntime || linearDescriptionReadiness == PqFrameReadiness::FIRST_PRESENT_READY ||
+      linearDescriptionReadiness == PqFrameReadiness::STEADY_STATE;
   const auto isExactFirstCandidateSdrOutputReady = [&]() {
     if (!firstCandidateSdrBinding)
       return true;
@@ -10618,9 +11103,10 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
            !(sdrPresentationAttemptedDuringProgression && !firstCandidatePresentation &&
              !pqSelected))
   {
-    if (pqReadiness == PqFrameReadiness::NOT_PQ ||
-        pqReadiness == PqFrameReadiness::FIRST_PRESENT_READY ||
-        pqReadiness == PqFrameReadiness::STEADY_STATE)
+    if ((pqReadiness == PqFrameReadiness::NOT_PQ ||
+         pqReadiness == PqFrameReadiness::FIRST_PRESENT_READY ||
+         pqReadiness == PqFrameReadiness::STEADY_STATE) &&
+        linearDescriptionPresentable)
     {
       bool firstFeedbackAssociated{};
       std::optional<KODI::VIDEO::VideoPresentationPermit> videoPermit;
@@ -10892,27 +11378,161 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                 KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity>
                                 descriptionPresentOperation;
                             const auto prepareSdrForIssue =
-                                [this, runtimeOwner = runtime->OwnerInstanceIdentity(),
+                                [this, runtime, runtimeOwner = runtime->OwnerInstanceIdentity(),
                                  runtimeGeneration = runtime->Generation(),
                                  presentationTarget = *presentationTarget, nativeTarget,
-                                 presentationFeedbackId, pqReadiness](
+                                 presentationFeedbackId, pqReadiness, linearRuntime,
+                                 linearFirstPresent, linearDescriptionIdentity,
+                                 firstCandidatePresentation](
                                     const VulkanWaylandPresentOperationIdentity& presentOperation,
                                     std::optional<WaylandSdrPresentationBinding>& sdrPresentationBinding)
                                 {
                                   const auto surface = presentationTarget.identity.surface;
-                                  if (!HasOpenVulkanSdrReservation(surface))
+                                  const bool reservationOpen = HasOpenVulkanSdrReservation(surface);
+                                  // The physical description currently committed (or pending in
+                                  // this commit) on the surface, independent of logical SDR.
+                                  const bool carriesDescription =
+                                      m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(
+                                          surface);
+                                  if (linearRuntime)
                                   {
-                                    if (m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(
-                                            surface))
+                                    // Linear SDR never marshals an unset: its pixels are valid
+                                    // only under its attached linear SDR description. A reserved
+                                    // SDR authority transition is settled by the exact commit
+                                    // that carries (or already carries) that description.
+                                    if (!reservationOpen ||
+                                        HasPendingVulkanOwnedSdrPresentation(surface))
+                                      return true;
+                                    const auto failLinearReservation = [this, surface](
+                                                                           const char* reason)
                                     {
-                                      static std::atomic<uint64_t> loggedSurface{0};
-                                      if (loggedSurface.exchange(surface.generation + 1) !=
-                                          surface.generation + 1)
-                                        KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGWARNING,
-                                                  "VULKAN-SDR-UNSET-PROBE result=NO_RESERVATION "
-                                                  "surface={} feedback={}",
-                                                  surface.generation, presentationFeedbackId);
+                                      CLog::Log(LOGDEBUG,
+                                                "VULKAN-SDR-UNSET-PROBE result=RESERVATION_FAILED "
+                                                "reason={} representation=LINEAR_SDR surface={}",
+                                                reason, surface.generation);
+                                      static_cast<void>(FailVulkanOwnedSdrReservation(surface));
+                                      return false;
+                                    };
+                                    if (!nativeTarget || presentationFeedbackId == 0 ||
+                                        !linearDescriptionIdentity)
+                                      return failLinearReservation("NO_TARGET_OR_FEEDBACK");
+                                    const auto transition = m_pqSurfaceActivation.Transition();
+                                    const bool descriptionCarried =
+                                        !m_pqSurfaceActivation.SdrDescriptionSettlement() &&
+                                        (linearFirstPresent
+                                             ? transition &&
+                                                   *transition == *linearDescriptionIdentity &&
+                                                   m_pqSurfaceActivation.CanPresentFirst(
+                                                       *transition, true)
+                                             : IsLinearSdrDescriptionCommitted(*runtime));
+                                    if (!descriptionCarried)
+                                      return failLinearReservation("LINEAR_DESCRIPTION_NOT_CARRIED");
+                                    WaylandSdrPresentationBinding binding{
+                                        presentationFeedbackId,
+                                        surface,
+                                        runtimeOwner,
+                                        runtimeGeneration,
+                                        presentationTarget.generation,
+                                        presentationTarget.identity,
+                                        nativeTarget->swapchainGeneration,
+                                        presentOperation.imageGeneration};
+                                    binding.surfaceRepresentation =
+                                        WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION;
+                                    if (!binding.IsValid())
+                                      return failLinearReservation("BINDING_INVALID");
+                                    if (!AssociateVulkanSdrPresentationFeedback(
+                                            presentationFeedbackId, binding))
+                                      return failLinearReservation("FEEDBACK_ASSOCIATION_REJECTED");
+                                    if (!BindVulkanOwnedSdrDescriptionPresentation(binding))
+                                    {
+                                      static_cast<void>(CancelVulkanSdrPresentationFeedback(
+                                          presentationFeedbackId, binding));
+                                      return failLinearReservation("SETTLEMENT_BIND_REJECTED");
                                     }
+                                    sdrPresentationBinding = binding;
+                                    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO,
+                                              "VULKAN-SDR-UNSET-PROBE result=LINEAR_DESCRIPTION_BOUND "
+                                              "surface={} feedback={} firstPresent={}",
+                                              surface.generation, presentationFeedbackId,
+                                              linearFirstPresent);
+                                    return true;
+                                  }
+                                  if (!reservationOpen)
+                                  {
+                                    // A PQ frame replaces the description with its own attach.
+                                    if (!carriesDescription || !ShouldIssueVulkanSdrUnset(pqReadiness))
+                                      return true;
+                                    // A nonlinear SDR runtime succeeding a description-carrying
+                                    // runtime (linear SDR, or PQ without an authority change)
+                                    // must not present untagged pixels under that description.
+                                    // No output-authority transition exists, so the runtime's
+                                    // surface-description authority owns this exact unset.
+                                    if (!nativeTarget || presentationFeedbackId == 0)
+                                      return false;
+                                    const VulkanSdrDescriptionSettlementIdentity settlement{
+                                        runtimeOwner, runtimeGeneration,
+                                        nativeTarget->surface, nativeTarget->drawable,
+                                        nativeTarget->presentationGeneration,
+                                        nativeTarget->swapchainGeneration, presentationFeedbackId,
+                                        presentOperation.imageGeneration};
+                                    const auto prior =
+                                        m_pqSurfaceActivation.SdrDescriptionSettlement();
+                                    const bool rebind = prior && prior->surface == surface;
+                                    if (rebind && !m_pqSurfaceActivation.HasReleasedDescriptionUnsetWitness(
+                                                      surface))
+                                      return true;
+                                    if (!m_pqSurfaceActivation.CanRecordDescriptionUnsetIssued(settlement))
+                                      return false;
+                                    WaylandSdrPresentationBinding binding{
+                                        presentationFeedbackId,
+                                        surface,
+                                        runtimeOwner,
+                                        runtimeGeneration,
+                                        presentationTarget.generation,
+                                        presentationTarget.identity,
+                                        nativeTarget->swapchainGeneration,
+                                        presentOperation.imageGeneration};
+                                    binding.settlementOwner =
+                                        WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET;
+                                    // Establish the exact feedback association before any irreversible
+                                    // surface mutation. A mock protocol request must supply the same
+                                    // submission record as the real Wayland request.
+                                    if (!binding.IsValid())
+                                      return false;
+                                    if (m_prepareRuntimeUnsetFeedbackForTesting &&
+                                        !m_prepareRuntimeUnsetFeedbackForTesting(
+                                            binding, firstCandidatePresentation && m_claimedFirstPresentationAuthority
+                                                         ? m_claimedFirstPresentationAuthority->feedbackProvenanceIdentity
+                                                         : 0))
+                                      return false;
+                                    if (!AssociateVulkanSdrPresentationFeedback(presentationFeedbackId, binding))
+                                      return false;
+                                    const auto cancelBinding = [&] {
+                                      static_cast<void>(CancelVulkanSdrPresentationFeedback(
+                                          presentationFeedbackId, binding));
+                                    };
+                                    if (!rebind && !UnsetRuntimeSurfaceDescriptionForSuccessor(
+                                                       surface, nativeTarget->drawable))
+                                    {
+                                      cancelBinding();
+                                      return false;
+                                    }
+                                    const bool recorded = rebind
+                                        ? m_pqSurfaceActivation.RebindDescriptionUnsetFeedback(settlement)
+                                        : m_pqSurfaceActivation.RecordDescriptionUnsetIssued(settlement);
+                                    if (!recorded)
+                                    {
+                                      cancelBinding();
+                                      if (!rebind)
+                                        m_pqSurfaceActivation.PoisonSurface(surface);
+                                      return false;
+                                    }
+                                    sdrPresentationBinding = binding;
+                                    KODI_OUTPUT_TRANSITION_DIAG_LOG(LOGINFO,
+                                              "VULKAN-SDR-UNSET-PROBE result=RUNTIME_UNSET_ISSUED "
+                                              "surface={} feedback={} rebind={}",
+                                              surface.generation, presentationFeedbackId,
+                                              prior.has_value());
                                     return true;
                                   }
                                   // Only an SDR frame may carry the unset. A PQ predecessor
@@ -10923,9 +11543,14 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                   // Keep the first submitted SDR image as the immutable witness
                                   // for this reservation. Later frames may still present, but
                                   // cannot replace its feedback identity while the compositor
-                                  // has not yet reported PRESENTED or DISCARDED.
+                                  // has not yet reported PRESENTED or DISCARDED. A witness that
+                                  // carried a linear description (no unset recorded while the
+                                  // surface still carries a description) cannot cover nonlinear
+                                  // pixels: wait for its feedback instead.
                                   if (HasPendingVulkanOwnedSdrPresentation(surface))
-                                    return true;
+                                    return !carriesDescription ||
+                                           m_pqSurfaceActivation.SdrDescriptionSettlement()
+                                               .has_value();
                                   const auto failUnissuedReservation = [this, surface](
                                                                            const char* reason)
                                   {
@@ -10961,9 +11586,6 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                   // A surface without a committed PQ description is already
                                   // untagged: the unset is a protocol no-op, but the reservation
                                   // still needs this exact SDR present to settle on PRESENTED.
-                                  const bool carriesDescription =
-                                      m_pqSurfaceActivation.SurfaceCarriesCommittedDescription(
-                                          surface);
                                   const auto prior =
                                       m_pqSurfaceActivation.SdrDescriptionSettlement();
                                   const auto retired =
@@ -11019,12 +11641,32 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                  &sdrPresentationBinding, &descriptionTransitionForPresent,
                                  &attachedDescriptionForPresent,
                                  &descriptionMarshalledForPresent,
-                                 &descriptionPresentOperation](
+                                 &descriptionPresentOperation, linearRuntime, linearFirstPresent,
+                                 linearDescriptionIdentity, runtime](
                                     const KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity&
                                         presentOperation)
                                 {
                                   const auto descriptionTransition =
                                       m_pqSurfaceActivation.Transition();
+                                  // Revalidate this exact commit's surface-description owner at
+                                  // issue. A linear first present must carry its own marshalled
+                                  // description; any other linear present needs its (or an
+                                  // equivalent) committed description and no pending one.
+                                  if (linearRuntime)
+                                  {
+                                    const bool descriptionOwnsCommit =
+                                        linearDescriptionIdentity &&
+                                        (linearFirstPresent
+                                             ? descriptionTransition &&
+                                                   *descriptionTransition ==
+                                                       *linearDescriptionIdentity &&
+                                                   m_pqSurfaceActivation.CanPresentFirst(
+                                                       *descriptionTransition, true)
+                                             : !descriptionTransition &&
+                                                   IsLinearSdrDescriptionCommitted(*runtime));
+                                    if (!descriptionOwnsCommit)
+                                      return false;
+                                  }
                                   if (descriptionTransition &&
                                       m_pqSurfaceActivation.Phase() ==
                                           VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED &&
@@ -11124,6 +11766,24 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                           attempted.imageGeneration};
                                       if (CancelVulkanSdrPresentationFeedback(presentationFeedbackId, binding))
                                         static_cast<void>(ReconcileVulkanOwnedSdrPresentation(binding, false));
+                                      // The same exact submission may instead carry a linear
+                                      // reservation witness or a runtime-owned unset witness.
+                                      auto linearBinding = binding;
+                                      linearBinding.surfaceRepresentation =
+                                          WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION;
+                                      if (CancelVulkanSdrPresentationFeedback(presentationFeedbackId,
+                                                                              linearBinding))
+                                        static_cast<void>(
+                                            ReconcileVulkanOwnedSdrPresentation(linearBinding, false));
+                                      auto runtimeUnsetBinding = binding;
+                                      runtimeUnsetBinding.settlementOwner =
+                                          WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET;
+                                      if (CancelVulkanSdrPresentationFeedback(presentationFeedbackId,
+                                                                              runtimeUnsetBinding))
+                                        static_cast<void>(
+                                            m_pqSurfaceActivation.ReleaseDescriptionUnsetWitness(
+                                                MakeVulkanSdrDescriptionSettlementIdentity(
+                                                    runtimeUnsetBinding)));
                                     }
                                     static_cast<void>(CancelRuntimePresentationFeedback(presentationFeedbackId, 0));
                                     if (!m_prepareFramePresentationForTesting)
@@ -11237,8 +11897,15 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                             {
                               static_cast<void>(CancelVulkanSdrPresentationFeedback(
                                   sdrPresentationBinding->feedbackId, *sdrPresentationBinding));
-                              static_cast<void>(ReconcileVulkanOwnedSdrPresentation(
-                                  *sdrPresentationBinding, false));
+                              if (sdrPresentationBinding->settlementOwner ==
+                                  WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET)
+                                static_cast<void>(
+                                    m_pqSurfaceActivation.ReleaseDescriptionUnsetWitness(
+                                        MakeVulkanSdrDescriptionSettlementIdentity(
+                                            *sdrPresentationBinding)));
+                              else
+                                static_cast<void>(ReconcileVulkanOwnedSdrPresentation(
+                                    *sdrPresentationBinding, false));
                             }
                             else if (!sdrPresentationBinding &&
                                      outcome.presentation !=
@@ -11400,6 +12067,56 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
         }
       }
 
+      if (linearFirstPresent)
+      {
+        // Same irreversible first-commit settlement as PQ, recorded with the linear reference
+        // white so a later nonlinear SDR successor unsets it and only an equivalent linear
+        // runtime may reuse it. PRESENTED/DISCARDED remain owned by first-presentation feedback.
+        const auto transition = m_pqSurfaceActivation.Transition();
+        const bool exactTransition = transition && linearDescriptionIdentity &&
+                                     *transition == *linearDescriptionIdentity;
+        if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED)
+        {
+          const auto referenceWhite = LinearSdrReferenceWhiteNits(*runtime);
+          if (exactTransition && referenceWhite &&
+              m_pqSurfaceActivation.MarkFirstPresentationSubmitted(*transition, *referenceWhite))
+          {
+            static_cast<void>(
+                ClearRuntimeCandidatePqAttachmentAuthority(transition->description));
+            m_pqSurfaceActivationOwner.reset();
+            CLog::Log(LOGINFO,
+                      "VULKAN-LINEAR-SDR-ACTIVATION phase=FIRST_PRESENT_SUBMITTED runtime={}/{} "
+                      "surface={} drawable={} presentationGeneration={} swapchainGeneration={} "
+                      "feedbackId={} referenceWhite={} firstCandidate={}",
+                      transition->description.runtimeCandidate.value,
+                      transition->description.runtimeGeneration,
+                      transition->target.surface.generation, transition->target.drawable.value,
+                      transition->target.presentationGeneration,
+                      transition->target.swapchainGeneration, presentationFeedbackId,
+                      *referenceWhite, firstCandidatePresentation);
+          }
+          else
+          {
+            // vkQueuePresentKHR accepted the image: keep SUBMITTED as the factual result.
+            FailPqSurfaceActivation(
+                transition ? transition->target.surface
+                           : GetPresentationSurfaceIdentity().value_or(
+                                 PresentationSurfaceIdentity{}),
+                "FIRST_LINEAR_SDR_PRESENT_SUBMITTED_WITH_UNRECONCILED_ACTIVATION");
+          }
+        }
+        else if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::FAILED)
+        {
+          if (exactTransition)
+            static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
+          FailPqSurfaceActivation(
+              transition ? transition->target.surface
+                         : GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{}),
+              "FIRST_LINEAR_SDR_PRESENT_FAILED_AFTER_DESCRIPTION_MARSHAL");
+          disposition =
+              VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
+        }
+      }
       if (pqReadiness == PqFrameReadiness::FIRST_PRESENT_READY)
       {
         const auto transition = m_pqSurfaceActivation.Transition();
@@ -11497,7 +12214,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT;
       }
     }
-    else if (pqReadiness == PqFrameReadiness::FAILED_CLOSED ||
+    else if (pqReadiness == PqFrameReadiness::FAILED_CLOSED || !linearDescriptionPresentable ||
              m_pqSurfaceActivation.ShouldDeferSurfaceCommit(
                  GetPresentationSurfaceIdentity().value_or(PresentationSurfaceIdentity{})))
       disposition =
@@ -11863,7 +12580,10 @@ CWinSystemWaylandVulkan::CompleteNativePresentationAttempt(
     const auto issuedUnset = m_pqSurfaceActivation.SdrDescriptionSettlement();
     if (ShouldDeferSdrNonSubmissionCommit(
             commitSurface && HasOpenVulkanSdrReservation(*commitSurface),
-            commitSurface.value_or(PresentationSurfaceIdentity{}), issuedUnset))
+            commitSurface.value_or(PresentationSurfaceIdentity{}), issuedUnset) ||
+        // A queued/marshalled candidate description (PQ or linear SDR) owns this surface's next
+        // commit; an unrelated metadata-only or retry commit would apply it without its frame.
+        (commitSurface && m_pqSurfaceActivation.ShouldDeferSurfaceCommit(*commitSurface)))
     {
       // Only an issued, unsettled unset is buffered surface state. A callback-only/retry commit
       // here could consume it without its SDR frame, so skip the commit. An unissued
@@ -12108,6 +12828,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
     return false;
 
   PqFrameReadiness readiness = PqFrameReadiness::NOT_PQ;
+  PqFrameReadiness linearReadiness = PqFrameReadiness::NOT_PQ;
   std::optional<VulkanHeldVideoOutputIdentity> exactPqOutput;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> exactPqTicket;
   std::optional<VulkanHeldVideoOutputIdentity> exactSdrOutput;
@@ -12172,6 +12893,14 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
     // pending geometry/recipe change. Those have their own lifecycle consumer.
     if (!ordinarySdrRuntimeCurrent())
       return false;
+    // Like PQ, this steady-state lane may only present under an already-committed linear SDR
+    // description; it never arms a description or takes first-presentation authority.
+    if (RuntimeUsesLinearSdrDescription(*runtime))
+    {
+      if (m_pqSurfaceActivation.HasTransition() || !IsLinearSdrDescriptionCommitted(*runtime))
+        return false;
+      linearReadiness = PqFrameReadiness::STEADY_STATE;
+    }
     const auto currentVideo = m_renderManager->ObserveCurrentPresentationTransport();
     if (!currentVideo.IsCurrent() || !currentVideo.workTicket ||
         !m_renderManager->ValidateVideoPresentationWorkTicket(*currentVideo.workTicket))
@@ -12283,7 +13012,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
   const NativePresentationAttemptInput input{
       runtime, presentation, presentation.active, readiness, true,
       false, false, false, false, pq, noFirstCandidate, feedback, opportunity, diagnostics,
-      false, continueAccepted};
+      false, continueAccepted, true, linearReadiness};
   const uint64_t newCallbackIdentity = ArmNativePresentationCallback(presentation.active);
   const auto attempt = AttemptNativePresentation(input);
   const auto closeout = CompleteNativePresentationAttempt(input, attempt, true, false, true,
@@ -12424,8 +13153,29 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
     if (retiredJoinedOutput &&
         runtime->FrameCoordinator()->JoinedSelectionAlreadySubmitted(*snapshot, joinedInput))
       return;
+    // A candidate's original preparation picture remains exact until physical
+    // activation. For an already-active target, use the live PTA owner and the
+    // exact RenderManager work ticket (validated again in the video graph).
+    const auto targets = GetPresentationTargetAuthority().Snapshot();
+    const auto* wayland = runtime->WaylandTarget();
+    const auto& ticket = snapshot->workTicket;
+    std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget;
+    if (runtime->IsActive() && targets.active && targets.active->AdmitsNewUse() &&
+        m_runtimeController &&
+        m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+            targets.active->generation, targets.active->identity) == runtime &&
+        wayland && wayland->Target().IsReady() &&
+        wayland->Target().Identity().presentationGeneration == targets.active->generation.value &&
+        wayland->Target().Identity().surface == targets.active->identity.surface &&
+        wayland->Target().Identity().drawable == targets.active->identity.drawable &&
+        ticket.runtimeOwnerIdentity == runtime->OwnerInstanceIdentity().value &&
+        ticket.runtimeGeneration == runtime->Generation() &&
+        ticket.presentationTargetGeneration == targets.active->generation.value &&
+        ticket.presentationTargetIdentity == targets.active->identity)
+      activeTarget = KODI::VIDEO::PresentationTargetUseCorrelation{
+          targets.active->generation, targets.active->identity};
     const auto status = runtime->FrameCoordinator()->PrepareDeferredJoinedVideoGui(
-        *m_renderManager, *snapshot, joinedInput, retiredJoinedOutput);
+        *m_renderManager, *snapshot, joinedInput, retiredJoinedOutput, activeTarget);
     if (!retiredJoinedOutput && (status == VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT ||
                                  status == VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE))
     {
@@ -14870,22 +15620,13 @@ void CWinSystemWaylandVulkan::ReconcileReadyStagedVideoCandidatePreparation() no
     return;
 
   const auto& intent = staged->intent;
-  const VideoOutputPreparationCandidateScope exactScope{
-      intent.sourceIdentity,
-      intent.intentGeneration,
-      intent.rendererPolicyGeneration,
-      intent.displayPolicyGeneration,
-      intent.settingsPolicyGeneration,
-      intent.presentationTargetGeneration,
-      intent.presentationTargetIdentity,
-      runtime->OwnerInstanceIdentity(),
-      runtime->Generation(),
-      {policy->authorityIdentity, policy->generation},
-      environment->Identity(),
-      compositionPreparation->executionContext.contextGeneration,
-      descriptionOwner->GetSnapshot().preparedResourceGeneration,
-      intent.desiredOutputState,
-      std::nullopt};
+  // Same authoritative scope as PublishVideoCandidatePreparationFacts(); a divergent local
+  // construction (missing linear witness, different resource generation) would never match and
+  // would republish (revoke/reissue) an already-current candidate on every READY wake.
+  const auto scope = MakeVideoCandidatePreparationScope(*runtime, intent);
+  if (!scope)
+    return;
+  const auto& exactScope = *scope;
   const auto currentScope = GetVideoOutputPreparationAuthority().CandidateScope();
   const auto candidateMask =
       GetVideoOutputPreparationAuthority().CandidateStoredComponentMask(exactScope);
@@ -15481,7 +16222,7 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
                 candidate->OutputPolicy()->outputPrimaries == OutputColorPrimaries::BT2020 &&
                 composition && composition->workingDomain.mode ==
                                    VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
-          : !candidate->CandidateImageDescription() && !candidate->PqOutputContract() &&
+          : !candidate->PqOutputContract() &&
                 transform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
                 transform.primaries == OutputColorPrimaries::BT709 &&
                 transform.transfer == OutputColorTransfer::SDR &&
@@ -15511,6 +16252,7 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
   scope.surfaceResourceGeneration = surfaceOwner->SurfaceGeneration();
   scope.imageDescriptionResourceGeneration =
       hdr ? description.preparedResourceGeneration : 0;
+  scope.nativeLinearSdr = staged->sigtQualification->nativeLinearSdr;
   const auto* const guiGraph = candidate->GuiGraph();
   scope.guiResourceGeneration = guiGraph ? guiGraph->Targets().PoolGeneration() : 0;
   scope.outputWidth = composition->extent.width;
@@ -16471,6 +17213,72 @@ void CWinSystemWaylandVulkan::ReportCandidateImageDescriptionPreparationState(
                                   : 0);
 }
 
+std::optional<KODI::VIDEO::VideoOutputPreparationCandidateScope>
+CWinSystemWaylandVulkan::MakeVideoCandidatePreparationScope(
+    const VulkanRuntimeBundle& runtime,
+    const VulkanVideoOutputPreparationIntent& intent) const noexcept
+{
+  // The single authoritative S/I/G candidate scope. Publication and the asynchronous READY
+  // reconciliation must construct the same value, including the native linear SDR witness and
+  // the description resource generation rule (PQ resource only; linear SDR uses its witness).
+  using namespace KODI::VIDEO;
+  const auto& wayland = runtime.WaylandTarget();
+  const auto& gamescopeSignal = runtime.PreparedGamescopePqVideoSignal();
+  const auto domain = ExpectedVideoGuiDomainContract(intent.desiredEncoding, intent.desiredMode,
+                                                     gamescopeSignal.has_value());
+  const auto* composition = runtime.CompositionGraph();
+  const auto compositionPreparation = composition ? composition->ObserveLogicalPreparation()
+                                                  : std::nullopt;
+  const auto& environment = runtime.OutputEnvironment();
+  const auto policy = runtime.OutputPolicy();
+  const auto& descriptionOwner = runtime.CandidateImageDescription();
+  const auto description = descriptionOwner ? descriptionOwner->GetSnapshot()
+                                             : WaylandCandidateImageDescriptionSnapshot{};
+  if (!domain || !wayland || !compositionPreparation || !environment || !policy)
+    return std::nullopt;
+
+  VideoOutputPreparationCandidateScope scope{
+      intent.sourceIdentity,
+      intent.intentGeneration,
+      intent.rendererPolicyGeneration,
+      intent.displayPolicyGeneration,
+      intent.settingsPolicyGeneration,
+      intent.presentationTargetGeneration,
+      intent.presentationTargetIdentity,
+      runtime.OwnerInstanceIdentity(),
+      runtime.Generation(),
+      {policy->authorityIdentity, policy->generation},
+      environment->Identity(),
+      compositionPreparation->executionContext.contextGeneration,
+      domain->imageDescriptionResourceRequired ? description.preparedResourceGeneration : 0,
+      intent.desiredOutputState,
+      std::nullopt};
+  if (gamescopeSignal)
+  {
+    const auto& target = gamescopeSignal->authority.target;
+    scope.gamescopeWsiHdr10 = VideoOutputPreparationCandidateScope::GamescopeWsiHdr10Witness{
+        target.connectionGeneration, target.outputGeneration,
+        gamescopeSignal->authority.control.bindingGeneration,
+        gamescopeSignal->authority.control.displayInfoGeneration,
+        gamescopeSignal->authority.transport.surfaceGeneration,
+        target.surfaceIdentity, target.drawableGeneration,
+        runtime.OwnerInstanceIdentity(), runtime.Generation(),
+        target.executionContext.contextGeneration, scope.outputPolicy,
+        scope.outputEnvironment};
+  }
+  if (wayland->Realization().IsLinearSdrStorage())
+  {
+    if (!descriptionOwner || !description.parameters ||
+        !description.parameters->linearSdrReferenceWhiteNits)
+      return std::nullopt;
+    scope.nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{
+        description.preparedResourceGeneration,
+        *description.parameters->linearSdrReferenceWhiteNits,
+        runtime.OutputTransform().sdrReferenceWhiteNits};
+  }
+  return scope;
+}
+
 bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
     const VulkanRuntimeBundle& runtime,
     const VulkanVideoOutputPreparationIntent& intent) noexcept
@@ -16569,13 +17377,13 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
         description.physicalCompletionCount != 0 ||
         description.preparedResourceGeneration == 0 || !description.parameters ||
         !description.parameters->IsLinearSdrDescription() ||
-        description.attachmentState !=
-            WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED ||
+        // Later observations during the activation-owned QUEUED/MARSHALLED attachment (or after
+        // its first commit) must not revoke an otherwise current candidate.
+        !IsCandidateDescriptionAttachmentLawful(description, m_pqSurfaceActivation) ||
         !runtime.OutputTransform().MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT) ||
-        static_cast<double>(*description.parameters->linearSdrReferenceWhiteNits) !=
-            static_cast<double>(runtime.OutputTransform().sdrReferenceWhiteNits) ||
-        static_cast<double>(*description.parameters->linearSdrReferenceWhiteNits) !=
-            static_cast<double>(*environment->guiReferenceWhiteNits) ||
+        !description.parameters->MatchesLinearSdrReferenceWhite(
+            runtime.OutputTransform().sdrReferenceWhiteNits) ||
+        runtime.OutputTransform().sdrReferenceWhiteNits != *environment->guiReferenceWhiteNits ||
         !descriptionOwner->IsCurrent(runtime.OwnerInstanceIdentity(), runtime.Generation(),
             {policy->authorityIdentity, policy->generation},
             intent.presentationTargetIdentity.surface, intent.presentationTargetIdentity.drawable,
@@ -16710,38 +17518,10 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
     return false;
   }
 
-  VideoOutputPreparationCandidateScope scope{
-      intent.sourceIdentity,
-      intent.intentGeneration,
-      intent.rendererPolicyGeneration,
-      intent.displayPolicyGeneration,
-      intent.settingsPolicyGeneration,
-      intent.presentationTargetGeneration,
-      intent.presentationTargetIdentity,
-      runtime.OwnerInstanceIdentity(),
-      runtime.Generation(),
-      {policy->authorityIdentity, policy->generation},
-      environment->Identity(),
-      compositionPreparation->executionContext.contextGeneration,
-      domain->imageDescriptionResourceRequired ? description.preparedResourceGeneration : 0,
-      intent.desiredOutputState,
-      std::nullopt};
-  if (gamescopeSignal)
-  {
-    const auto& target = gamescopeSignal->authority.target;
-    scope.gamescopeWsiHdr10 = VideoOutputPreparationCandidateScope::GamescopeWsiHdr10Witness{
-        target.connectionGeneration, target.outputGeneration,
-        gamescopeSignal->authority.control.bindingGeneration,
-        gamescopeSignal->authority.control.displayInfoGeneration,
-        gamescopeSignal->authority.transport.surfaceGeneration,
-        target.surfaceIdentity, target.drawableGeneration,
-        runtime.OwnerInstanceIdentity(), runtime.Generation(),
-        target.executionContext.contextGeneration, scope.outputPolicy,
-        scope.outputEnvironment};
-  }
-  if (linearSdr)
-    scope.nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{
-        description.preparedResourceGeneration, *description.parameters->linearSdrReferenceWhiteNits};
+  const auto exactScope = MakeVideoCandidatePreparationScope(runtime, intent);
+  if (!exactScope)
+    return reject("COLLECTOR", "CANDIDATE_SCOPE_UNAVAILABLE");
+  const auto& scope = *exactScope;
   auto& authority = GetVideoOutputPreparationAuthority();
   const auto previousScope = authority.CandidateScope();
   if (previousScope && *previousScope != scope)
@@ -16941,6 +17721,90 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
   VulkanRuntimeBundle::OutputRealizationInput output;
   output.intent = *intent;
 
+  // Opt-in physical representation of the existing logical SDR policy. Selection never changes
+  // the policy, domain or recipe: it either prepares the runtime's single linear SDR image
+  // description (FP16 extended-linear storage) or leaves this candidate on conventional nonlinear
+  // SDR storage and reports why. An unavailable linear representation is a lawful fallback, not
+  // a candidate failure. The description is attached later by the surface-description activation
+  // authority for this runtime's first commit; nothing here mutates the surface.
+  const auto selectLinearSdr = [&](const char* stage)
+  {
+    const char* requested = std::getenv("KODI_VULKAN_LINEAR_FP16");
+    if (!requested || std::string_view{requested} != "1")
+      return;
+    const auto fallback = [&](const char* reason)
+    {
+      const auto key = StringUtils::Format("{}:{}", stage, reason);
+      if (key == m_lastLinearSdrSelectionDiagnostic)
+        return;
+      m_lastLinearSdrSelectionDiagnostic = key;
+      CLog::Log(LOGINFO,
+                "VULKAN-LINEAR-FP16 selection=CONVENTIONAL_SDR stage={} reason={} runtime={}/{}",
+                stage, reason, runtime.OwnerInstanceIdentity().value, runtime.Generation());
+    };
+    using namespace KODI::VIDEO;
+    if (!output.contract || !output.runtimeOutputRequest ||
+        output.runtimeOutputRequest->domain != RuntimeOutputDomain::SDR)
+      return fallback("NOT_SDR_RUNTIME_OUTPUT");
+    if (output.contract->range != OutputColorRange::FULL)
+      return fallback("LIMITED_RANGE");
+    if (!runtime.WaylandTarget() || drawableGeneration == 0)
+      return fallback("NATIVE_TARGET_UNAVAILABLE");
+    const auto white = output.contract->sdrReferenceWhiteNits;
+    const auto wireWhite = LinearSdrWireReferenceWhiteNits(white);
+    if (!wireWhite)
+      return fallback("REFERENCE_WHITE_NOT_REPRESENTABLE");
+
+    auto linear = *output.contract;
+    linear.channelDepth = 16;
+    linear.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+    if (!linear.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT) ||
+        !ResolveVulkanWaylandOutputRealization(linear, runtime.WaylandTarget()->SurfaceFacts())
+             .IsValid())
+      return fallback("SURFACE_FP16_PASS_THROUGH_UNAVAILABLE");
+    const auto authority = m_candidateImageDescriptionAuthorityForTesting.value_or(
+        GetCandidateImageDescriptionAuthoritySnapshot());
+    if (!authority.IsValid() || !authority.publication.SupportsLinearSdrImageDescription())
+      return fallback("COMPOSITOR_LINEAR_SDR_DESCRIPTION_UNAVAILABLE");
+
+    OutputImageDescriptionContract parameters;
+    parameters.linearSdrReferenceWhiteNits = wireWhite;
+    const OutputPolicyGenerationIdentity policyIdentity{outputPolicy->authorityIdentity,
+                                                         outputPolicy->generation};
+    const PresentationDrawableGeneration drawable{drawableGeneration};
+    auto description =
+        m_prepareCandidateImageDescriptionForTesting
+            ? m_prepareCandidateImageDescriptionForTesting(runtime.OwnerInstanceIdentity(),
+                                                           runtime.Generation(), policyIdentity,
+                                                           parameters, snapshot.surfaceIdentity,
+                                                           drawable)
+            : PrepareCandidateImageDescription(runtime.OwnerInstanceIdentity(),
+                                               runtime.Generation(), policyIdentity, parameters,
+                                               snapshot.surfaceIdentity, drawable);
+    if (!description)
+      return fallback("DESCRIPTION_PREPARATION_REJECTED");
+    const auto state = description->GetSnapshot();
+    if (state.createStatus != WaylandImageDescriptionPreparationCreateStatus::CREATED ||
+        !state.parameters || !state.parameters->IsLinearSdrDescription() ||
+        state.parameters->linearSdrReferenceWhiteNits != parameters.linearSdrReferenceWhiteNits ||
+        !description->IsCurrent(runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                                policyIdentity, snapshot.surfaceIdentity, drawable, authority))
+    {
+      // Retire the unused candidate-local description through its owner; never attached.
+      static_cast<void>(description->MarkStale());
+      return fallback("DESCRIPTION_NOT_CURRENT");
+    }
+    output.contract = std::move(linear);
+    output.candidateImageDescription = std::move(description);
+    m_lastLinearSdrSelectionDiagnostic.clear();
+    CLog::Log(LOGINFO,
+              "VULKAN-LINEAR-FP16 selection=LINEAR_FP16 stage={} runtime={}/{} "
+              "referenceWhite={} wireReferenceWhite={} surface={} drawable={}",
+              stage, runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+              white, *wireWhite, snapshot.surfaceIdentity.generation,
+              drawableGeneration);
+  };
+
   // PQ preparation belongs to an exact future physical target already nominated by
   // PresentationTargetAuthority. Runtime-local realization generations are not PTA authority.
   if (outputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
@@ -17116,6 +17980,7 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
     output.outputPipelineApi = m_runtimeRecipe.outputPipelineApi;
     output.outputImageApi = m_runtimeRecipe.outputImageApi;
     output.outputOffscreenApi = m_runtimeRecipe.outputOffscreenApi;
+    selectLinearSdr("GUI_ONLY_SDR_CANDIDATE");
     CLog::Log(LOGINFO,
               "VULKAN_OUTPUT_RESOLVE stage=GUI_ONLY_SDR_CANDIDATE status=SUCCESS "
               "requestGeneration={} runtimeGeneration={} presentationGeneration={} "
@@ -17245,6 +18110,7 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
     output.outputPipelineApi = m_runtimeRecipe.outputPipelineApi;
     output.outputImageApi = m_runtimeRecipe.outputImageApi;
     output.outputOffscreenApi = m_runtimeRecipe.outputOffscreenApi;
+    selectLinearSdr("NATIVE_SDR_VIDEO_CANDIDATE");
     CLog::Log(LOGDEBUG,
               "VULKAN_OUTPUT_RESOLVE stage=NATIVE_SDR_VIDEO_CANDIDATE status=SUCCESS "
               "requestGeneration={} intent={} source={}:{}:{} runtimeGeneration={} "
@@ -17563,6 +18429,7 @@ bool CWinSystemWaylandVulkan::DestroyWindow()
   if (destroyed && destroyedSurface)
   {
     m_pqSurfaceActivation.ForgetDestroyedSurface(*destroyedSurface);
+    m_initialLinearDescriptionSuccessor.reset();
     m_pqSurfaceActivationOwner.reset();
   }
   return destroyed;
@@ -19799,7 +20666,7 @@ CWinSystemWaylandVulkan::PrepareOutputActivationUnreported(
         ? imageDescription && imageDescription->GetSnapshot().preparedResourceGeneration ==
                                   scope->imageDescriptionResourceGeneration
         : pqDomain ? !imageDescription && scope->imageDescriptionResourceGeneration == 0
-                   : MatchesPreparedNativeSdrDescription(candidate, *scope);
+                   : MatchesPreparedNativeSdrDescription(candidate, *scope, m_pqSurfaceActivation);
     if (!exactPreparation.IsValid() || !exactDescription ||
         !completedOutput || !exactOutputIdentity ||
         (preparation.videoOutputPreparation && !exactPriorSeal &&
@@ -20371,7 +21238,7 @@ bool CWinSystemWaylandVulkan::PreparePhysicalActivationPlan(
                    imageDescription->GetSnapshot().preparedResourceGeneration ==
                        scope->imageDescriptionResourceGeneration
              : pqDomain ? !imageDescription && scope->imageDescriptionResourceGeneration == 0
-                        : MatchesPreparedNativeSdrDescription(candidate, *scope));
+                        : MatchesPreparedNativeSdrDescription(candidate, *scope, m_pqSurfaceActivation));
     const bool completedCandidateTuple = sealedTupleValid && outputComplete &&
                                          outputIdentityExact && descriptionExact &&
                                          (!outputAlreadySealed ||
@@ -20763,8 +21630,8 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
         wayland->Target().Identity().drawable == scope.presentationIdentity.drawable &&
         (hdr ? candidate.CandidateImageDescription() && candidate.PqOutputContract() &&
                    scope.imageDescriptionResourceGeneration != 0
-             : sdr && !candidate.CandidateImageDescription() && !candidate.PqOutputContract() &&
-                   scope.imageDescriptionResourceGeneration == 0);
+             : sdr && !candidate.PqOutputContract() &&
+                   MatchesPreparedNativeSdrDescription(candidate, scope, m_pqSurfaceActivation));
   }
   else if (request && request->IsValid() &&
            request->participants == RuntimeOutputParticipants::VIDEO_GUI)
@@ -20796,8 +21663,10 @@ void CWinSystemWaylandVulkan::OutputExecutionPublished(
              : scope->imageDescriptionResourceGeneration == 0) &&
         (domain->imageDescriptionResourceRequired
              ? candidate.CandidateImageDescription() && candidate.PqOutputContract()
-             : !candidate.CandidateImageDescription() &&
-                   (static_cast<bool>(candidate.PqOutputContract()) == gamescopeWsiHdr10)) &&
+             : gamescopeWsiHdr10
+                   ? !candidate.CandidateImageDescription() && candidate.PqOutputContract()
+                   : !candidate.PqOutputContract() &&
+                         MatchesPreparedNativeSdrDescription(candidate, *scope, m_pqSurfaceActivation)) &&
         GetVideoOutputPreparationAuthority().CandidateCorrelation(*scope) ==
             reservation.correlation &&
         scope->presentationGeneration.value == candidate.OutputPresentationTargetGeneration() &&
@@ -20965,7 +21834,14 @@ bool CWinSystemWaylandVulkan::CommitPresentedOutputActivation(
       (hdr ? ((nativeGamescopeHdr10 ? !candidate.CandidateImageDescription()
                                      : static_cast<bool>(candidate.CandidateImageDescription())) &&
               candidate.PqOutputContract())
-           : sdr && !candidate.CandidateImageDescription() && !candidate.PqOutputContract());
+           : sdr && !candidate.PqOutputContract() &&
+                 (guiOnlyActivation
+                      ? MatchesPreparedNativeSdrDescription(candidate, *runtimeOutputScope,
+                                                            m_pqSurfaceActivation)
+                      : MatchesPreparedNativeSdrDescription(candidate, *videoScope,
+                                                            m_pqSurfaceActivation)) &&
+                 (!RuntimeUsesLinearSdrDescription(candidate) ||
+                  IsLinearSdrDescriptionCommitted(candidate)));
   const auto& nativeIdentity = wayland ? wayland->Target().Identity()
                                        : VulkanWaylandPresentationTargetIdentity{};
   if ((!hdr && !sdr) || !candidateDomainMatches ||
@@ -21855,6 +22731,31 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
   {
     const auto pending = m_runtimeController->PendingFirstPresentationAuthority();
     const auto targets = GetPresentationTargetAuthority().Snapshot();
+    if (pending && pending->provenance == VulkanRuntimeGenerationController::
+                       FirstPresentationProvenance::INITIAL_NO_PREDECESSOR &&
+        pending->hostTicket == hostTicket && !pending->predecessorTarget &&
+        m_unpresentedInitialActivationTicket == hostTicket.presentation &&
+        m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*pending) &&
+        !targets.active && !targets.retiring && targets.preparing &&
+        targets.preparing->generation == pending->candidateTarget.generation &&
+        targets.preparing->identity == pending->candidateTarget.identity &&
+        GetPresentationTargetAuthority().AbandonActivation(*hostTicket.presentation) ==
+            PresentationTargetCoordinatorResult::ACCEPTED)
+    {
+      const VulkanFirstCandidateSdrBinding binding{
+          pending->hostTicket.value, pending->feedbackProvenanceIdentity,
+          pending->candidateRuntime, pending->candidateTarget};
+      static_cast<void>(candidate.CancelFirstCandidateGuiOnlySdr(binding));
+      m_unpresentedInitialActivationTicket.reset();
+      m_initialLinearDescriptionSuccessor.reset();
+      m_claimedFirstPresentationAuthority.reset();
+      // Do not clear a pending description or a poisoned surface here. Its barrier survives
+      // terminal runtime retirement and is released only on actual wl_surface destruction.
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+                                "PHYSICAL_ACTIVATION_ABANDON phase=INITIAL result=COMPLETE target={}",
+                                pending->candidateTarget.generation.value);
+      return OutputActivationCommitGateResult::COMMITTED;
+    }
     if (pending &&
         (pending->provenance == VulkanRuntimeGenerationController::FirstPresentationProvenance::
                                     GUI_ONLY_SDR_REPLACEMENT ||
@@ -22669,6 +23570,26 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
     };
 
     auto bindings = getBindings();
+    if (m_finalShutdownRequested)
+    {
+      CLog::Log(LOGINFO,
+                "F10-SHUTDOWN stage=BINDINGS owner={} runtime={} count={} published={} "
+                "activeOwner={} correlation={}:{} descriptionTerminal={}",
+                runtime.OwnerInstanceIdentity().value, runtime.Generation(), bindings.size(),
+                runtime.HasOutputOwnerBindingsPublished(), runtime.ActiveOutputOwnerIdentity().value,
+                correlation ? correlation->coordinatorLifetimeIdentity.value : 0,
+                correlation ? correlation->transitionGeneration : 0, candidateDescriptionTerminal);
+      for (const auto& binding : bindings)
+        CLog::Log(LOGINFO,
+                  "F10-SHUTDOWN stage=BINDING kind={} lifecycle={} owner={} creationOwner={} "
+                  "currentOwner={} resource={} token={}",
+                  static_cast<int>(binding.kind), static_cast<int>(binding.lifecycle),
+                  binding.ownerInstanceIdentity ? binding.ownerInstanceIdentity->value : 0,
+                  binding.creationOwnerInstanceIdentity ? binding.creationOwnerInstanceIdentity->value : 0,
+                  binding.currentOwner.value,
+                  binding.ownerResourceGeneration.value_or(0),
+                  binding.requirement.token ? binding.requirement.token->generation : 0);
+    }
     if (bindings.empty())
     {
       if (runtime.HasOutputOwnerBindingsPublished())
@@ -23049,7 +23970,11 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
         case KODI::VIDEO::OutputResourceKind::RUNTIME_OUTPUT_TARGET:
           ownerTerminal = binding.ownerInstanceIdentity == runtime.OwnerInstanceIdentity() &&
                           (runtime.IsFinalShutdownTerminal() ||
-                           runtime.ReleaseRetiredOutputTarget());
+                           runtime.ReleaseRetiredOutputTarget(m_finalShutdownRequested));
+          if (m_finalShutdownRequested)
+            CLog::Log(LOGINFO,
+                      "F10-SHUTDOWN stage=OUTPUT_TARGET owner={} runtime={} terminal={}",
+                      runtime.OwnerInstanceIdentity().value, runtime.Generation(), ownerTerminal);
           break;
         case KODI::VIDEO::OutputResourceKind::METADATA:
           ownerTerminal = imageDescriptionResourceTerminal(binding);
@@ -23227,6 +24152,8 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
   }
   catch (...)
   {
+    if (m_finalShutdownRequested)
+      CLog::Log(LOGERROR, "F10-SHUTDOWN stage=OWNER_RESOURCE_EXCEPTION");
     return Progress::FAILED;
   }
 }
@@ -23342,13 +24269,12 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
   const auto domain = ExpectedVideoGuiDomainContract(scope);
   if (domain && domain->surfaceEncoding == OutputSurfaceEncoding::SDR)
   {
-    bool nativeDescriptionCurrent = MatchesPreparedNativeSdrDescription(*runtime, scope);
+    bool nativeDescriptionCurrent = MatchesPreparedNativeSdrDescription(*runtime, scope, m_pqSurfaceActivation);
     if (scope.nativeLinearSdr)
     {
       nativeDescriptionCurrent = nativeDescriptionCurrent && descriptionOwner && environment &&
           environment->guiReferenceWhiteNits &&
-          static_cast<double>(*environment->guiReferenceWhiteNits) ==
-              static_cast<double>(scope.nativeLinearSdr->referenceWhiteNits) &&
+          scope.nativeLinearSdr->MatchesReferenceWhite(*environment->guiReferenceWhiteNits) &&
           descriptionOwner->IsCurrent(runtime->OwnerInstanceIdentity(), runtime->Generation(),
               scope.outputPolicy, scope.presentationIdentity.surface,
               scope.presentationIdentity.drawable,
@@ -23958,6 +24884,7 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
     {
       std::lock_guard lock(m_nativeOutputStorageMutex);
       m_nativeOutputStorage.reset();
+      m_nativePqOutputObservation.reset();
     }
     if (m_outputPreparationRuntimeOwner.IsValid())
     {
@@ -24296,12 +25223,36 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
             {presentation.active->generation, presentation.active->identity}, physicalGeneration,
             *format};
     }
+    // The legacy active-output mailbox is not the owner of native Vulkan PQ
+    // candidate descriptions. Use only the exact, promoted physical runtime and
+    // its retained coordinator authorization; keep the two lifetime domains separate.
+    std::optional<VideoRealizedOutputObservation> nativePqObservation;
+    if (storage && imageDescriptionPqRoute && description &&
+        description->attachmentState == WaylandCandidateImageDescriptionAttachmentState::MARSHALLED &&
+        m_pqSurfaceActivation.HasFirstPresentation(
+            VulkanPqSurfaceActivationIdentity{description->identity, identity}) &&
+        !m_pqSurfaceActivation.IsPoisonedSurface(identity.surface))
+    {
+      const auto& active = GetVideoOutputTransitionService().Observer().Coordinator().GetActive();
+      if (active && active->ownerIdentity == baselineRuntime->ActiveOutputOwnerIdentity())
+        nativePqObservation = ObserveNativePqOutputForMediaInfo(
+            *active, *storage, description->preparedResourceGeneration);
+    }
     bool changed{};
+    bool pqChanged{};
     {
       std::lock_guard lock(m_nativeOutputStorageMutex);
       changed = m_nativeOutputStorage != storage;
+      pqChanged = m_nativePqOutputObservation.has_value() != nativePqObservation.has_value() ||
+                  (changed && nativePqObservation.has_value());
       m_nativeOutputStorage = storage;
+      m_nativePqOutputObservation = nativePqObservation;
     }
+    if (pqChanged)
+      CLog::Log(LOGINFO, "VULKAN-NATIVE-PQ-REPORT available={} target={} description={}",
+                nativePqObservation.has_value(), presentation.active->generation.value,
+                nativePqObservation ?
+                    nativePqObservation->nativePqProof->descriptionResourceGeneration : 0);
     // One bounded diagnostic per new recognized native representation. Enumerate
     // the existing surface snapshot; this is not another Vulkan capability query.
     if (changed && storage)
@@ -24339,6 +25290,7 @@ void CWinSystemWaylandVulkan::RetireActiveOutputPreparationFacts(
   {
     std::lock_guard lock(m_nativeOutputStorageMutex);
     m_nativeOutputStorage.reset();
+    m_nativePqOutputObservation.reset();
   }
 }
 

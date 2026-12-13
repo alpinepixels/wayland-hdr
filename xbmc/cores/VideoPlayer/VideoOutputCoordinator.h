@@ -13,7 +13,9 @@
 #include "VideoRenderers/RenderFrameHandle.h"
 #include "windowing/RuntimeOutputRequest.h"
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -72,6 +74,20 @@ struct PhysicalOutputSurfaceContract
   OutputColorRange range{OutputColorRange::FULL};
 };
 
+// Wayland set_luminances carries reference luminance in whole cd/m². Quantize
+// only the wire representation; the exact floating-point GUI policy remains
+// authoritative for the transform and the candidate's logical colour witness.
+[[nodiscard]] inline std::optional<uint32_t> LinearSdrWireReferenceWhiteNits(
+    double referenceWhiteNits) noexcept
+{
+  if (!std::isfinite(referenceWhiteNits) || referenceWhiteNits <= 0.0)
+    return std::nullopt;
+  const double rounded = std::round(referenceWhiteNits);
+  if (rounded < 1.0 || rounded > static_cast<double>(std::numeric_limits<uint32_t>::max()))
+    return std::nullopt;
+  return static_cast<uint32_t>(rounded);
+}
+
 struct OutputImageDescriptionContract
 {
   // Semantic output requirements only. Native image-description objects and their physical
@@ -84,6 +100,12 @@ struct OutputImageDescriptionContract
   // Candidate-scoped linear SDR description only. Linear pixel value 1.0 is
   // reference white. Absence preserves the established nonlinear SDR/PQ/HLG contract.
   std::optional<uint32_t> linearSdrReferenceWhiteNits{};
+
+  [[nodiscard]] bool MatchesLinearSdrReferenceWhite(double referenceWhiteNits) const noexcept
+  {
+    return IsLinearSdrDescription() &&
+           linearSdrReferenceWhiteNits == LinearSdrWireReferenceWhiteNits(referenceWhiteNits);
+  }
 
   [[nodiscard]] bool IsLinearSdrDescription() const noexcept
   {

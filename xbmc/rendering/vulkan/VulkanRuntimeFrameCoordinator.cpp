@@ -22,6 +22,19 @@ bool SameContext(const GraphicsExecutionContextIdentity& a,
   return a.IsValid() && a == b;
 }
 
+// Logical SDR policy alone does not select the physical fused shader encoding.
+// Both ordinary composition and advance preparation must use the bound transform,
+// exactly as the output graph's pipeline and the executor validate it.
+VulkanFusedOutputEncoding FusedEncodingForTransform(
+    const VulkanOutputTransformContract& transform) noexcept
+{
+  if (transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return VulkanFusedOutputEncoding::PQ_ST2084;
+  return transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR
+             ? VulkanFusedOutputEncoding::SDR_LINEAR
+             : VulkanFusedOutputEncoding::SDR_BT1886;
+}
+
 // Observe the execution lanes, not published images. A completed publication can
 // remain available for presentation after its executor has relinquished ownership.
 // Containment is an outstanding obligation even when the local leases were moved
@@ -639,9 +652,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
   VulkanFusedOutputRequest fusedRequest{
       std::move(compositionInput), *boundOutputTransform,
       input.outputTransformGeneration, input.realizationGeneration,
-      input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ
-          ? VulkanFusedOutputEncoding::PQ_ST2084
-          : VulkanFusedOutputEncoding::SDR_BT1886};
+      FusedEncodingForTransform(*boundOutputTransform)};
   const auto fusedStatus = fusedPreparationExecutor->Execute(std::move(fusedRequest));
   if (fusedStatus != VulkanFusedOutputExecutorStatus::PENDING)
   {
@@ -677,7 +688,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
     CRenderManager& renderManager,
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
     const VulkanRuntimeFrameInput& input,
-    std::optional<VulkanOutputTargetHandle> retiredOutput) noexcept
+    std::optional<VulkanOutputTargetHandle> retiredOutput,
+    std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget) noexcept
 {
   using namespace KODI::VIDEO;
   using namespace KODI::VIDEO::LIBPLACEBO;
@@ -743,7 +755,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   }
   VulkanJoinedProducerDestination destination{m_gui->Targets(), *gui, output,
       snapshot.workTicket, *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
-      {*bound, input.outputTransformGeneration, input.realizationGeneration}, retiredOutput};
+      {*bound, input.outputTransformGeneration, input.realizationGeneration}, retiredOutput,
+      activeTarget};
   const auto render = m_video->ExecuteDeferredJoinedSource(renderManager, snapshot, &destination);
   if (render.status != LibplaceboOperationStatus::SUCCESS)
   {
@@ -2091,8 +2104,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   VulkanFusedOutputRequest request{
       std::move(compositionInput), *boundTransform, effectiveInput.outputTransformGeneration,
       effectiveInput.realizationGeneration,
-      pqFusedRoute ? VulkanFusedOutputEncoding::PQ_ST2084
-                   : VulkanFusedOutputEncoding::SDR_BT1886};
+      FusedEncodingForTransform(*boundTransform)};
   const auto fusedStatus = pqFusedRoute
                                ? m_pqOutput->ExecuteFused(std::move(request))
                                : m_output->ExecuteFused(std::move(request));

@@ -775,13 +775,15 @@ void VulkanLibplaceboBackend::ContainGuiImage(
 
 bool VulkanLibplaceboBackend::PrepareGuiImageForPermanentRetirement(
     const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
-    const VulkanCompletionToken* completed) noexcept
+    const VulkanCompletionToken* completed,
+    bool waitForFinalShutdown) noexcept
 {
   if (!image || image->m_backend != this || !m_gpu || !m_vulkan || !m_device ||
       !image->m_image || !image->m_image->IsValid() || !image->m_texture ||
       image->m_ownershipSemaphore == VK_NULL_HANDLE || !m_api.releaseGuiImage ||
       !m_api.pollGuiTexture || !m_api.destroyGuiTexture ||
-      !m_api.destroyGuiOwnershipSemaphore)
+      !m_api.destroyGuiOwnershipSemaphore ||
+      (waitForFinalShutdown && (!m_api.gpuFailed || m_api.gpuFailed(m_gpu))))
     return false;
 
   const auto registered = std::find(m_guiImages.begin(), m_guiImages.end(), image);
@@ -837,18 +839,34 @@ bool VulkanLibplaceboBackend::PrepareGuiImageForPermanentRetirement(
     image->m_retirementState = VulkanLibplaceboGuiImage::RetirementState::RELEASE_ISSUED;
     image->m_libplaceboOwned = true;
     m_api.releaseGuiImage(m_gpu, &params);
-    return false;
+    if (!waitForFinalShutdown)
+      return false;
   }
 
   if (image->m_retirementState != VulkanLibplaceboGuiImage::RetirementState::RELEASE_ISSUED ||
-      !image->m_libplaceboOwned || image->m_accessActive || image->m_openReadAccesses != 0 ||
-      !image->m_pendingReadCompletions.empty())
+      !image->m_libplaceboOwned || image->m_accessActive || image->m_contained ||
+      image->m_openReadAccesses != 0 || !image->m_pendingReadCompletions.empty())
     return false;
 
-  // This is the only per-image poll: the exact wrapper has already been
-  // released to libplacebo. A busy result retains the same wrapper, semaphore,
-  // backend association and native allocation for the next owner poll.
-  if (m_api.pollGuiTexture(m_gpu, image->m_texture, 0))
+  // During ordinary replacement, never block the owner. At final shutdown,
+  // there is no next render opportunity: wait on this exact released wrapper
+  // before destroying it. pl_tex_poll may return busy even with an unbounded
+  // wait, so repeat only that blocking wait, not a zero-timeout owner poll.
+  // Device failure is not a completion certificate.
+  if (waitForFinalShutdown)
+  {
+    for (;;)
+    {
+      if (m_api.gpuFailed(m_gpu))
+        return false;
+      const bool busy = m_api.pollGuiTexture(m_gpu, image->m_texture, UINT64_MAX);
+      if (m_api.gpuFailed(m_gpu))
+        return false;
+      if (!busy)
+        break;
+    }
+  }
+  else if (m_api.pollGuiTexture(m_gpu, image->m_texture, 0))
     return false;
 
   m_api.destroyGuiTexture(m_gpu, &image->m_texture);

@@ -6,6 +6,7 @@
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -74,6 +75,7 @@ public:
       // A new wl_surface identity is a new physical lifetime. A poison record is never
       // transferred to it; retain the old surface's commit barrier until destruction is proven.
       m_transition.reset();
+      m_replacingUncommittedDescription = false;
       m_phase = m_firstPresentSubmitted ? VulkanPqSurfaceActivationPhase::FIRST_PRESENT_SUBMITTED
                                         : VulkanPqSurfaceActivationPhase::IDLE;
     }
@@ -139,6 +141,41 @@ public:
     return accepted;
   }
 
+  [[nodiscard]] bool CanReplaceUncommittedDescription(
+      const VulkanPqSurfaceActivationIdentity& previous,
+      const VulkanPqSurfaceActivationIdentity& successor) const noexcept
+  {
+    return m_phase == VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED &&
+           m_transition && *m_transition == previous && successor.IsValid() &&
+           previous.target.surface == successor.target.surface &&
+           previous.target.drawable != successor.target.drawable &&
+           previous.target.presentationGeneration != successor.target.presentationGeneration &&
+           !m_firstPresentSubmitted && !m_sdrDescriptionSettlement &&
+           !IsPoisonedSurface(previous.target.surface);
+  }
+
+  //! Host has revoked the old unsubmitted first-presentation authority and atomically
+  //! transferred the surface write gate. The old pending protocol state still exists until
+  //! the new owner marshals its own description. Do not allow cancellation to expose it.
+  [[nodiscard]] bool ReplaceUncommittedDescription(
+      const VulkanPqSurfaceActivationIdentity& previous,
+      const VulkanPqSurfaceActivationIdentity& successor) noexcept
+  {
+    if (!CanReplaceUncommittedDescription(previous, successor))
+      return false;
+    const auto oldPhase = m_phase;
+    m_transition = successor;
+    m_replacingUncommittedDescription = true;
+    m_phase = VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED;
+    RecordTransition(KODI::UTILS::FlightEvent::ADMIT, successor, oldPhase, m_phase);
+    return true;
+  }
+
+  [[nodiscard]] bool ReplacingUncommittedDescription() const noexcept
+  {
+    return m_replacingUncommittedDescription;
+  }
+
   [[nodiscard]] bool MarkDescriptionMarshalled(
       const VulkanPqSurfaceActivationIdentity& identity) noexcept
   {
@@ -147,6 +184,7 @@ public:
         !m_transition || *m_transition != identity)
       return false;
     m_phase = VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED;
+    m_replacingUncommittedDescription = false;
     RecordTransition(KODI::UTILS::FlightEvent::STATE, identity, oldPhase, m_phase);
     return true;
   }
@@ -156,7 +194,7 @@ public:
   {
     const auto oldPhase = m_phase;
     if (m_phase != VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED ||
-        !m_transition || *m_transition != identity)
+        !m_transition || *m_transition != identity || m_replacingUncommittedDescription)
       return false;
     m_transition.reset();
     m_phase = m_firstPresentSubmitted ? VulkanPqSurfaceActivationPhase::FIRST_PRESENT_SUBMITTED
@@ -174,13 +212,19 @@ public:
            m_transition && *m_transition == identity;
   }
 
+  //! Records the irreversible first commit carrying the exact candidate description. A linear
+  //! SDR description records its explicit reference white so that only an equivalent linear SDR
+  //! surface state can later be reused; PQ and every other description record none.
   [[nodiscard]] bool MarkFirstPresentationSubmitted(
-      const VulkanPqSurfaceActivationIdentity& identity) noexcept
+      const VulkanPqSurfaceActivationIdentity& identity,
+      std::optional<uint32_t> linearSdrReferenceWhiteNits = std::nullopt) noexcept
   {
     const auto oldPhase = m_phase;
-    if (!CanPresentFirst(identity, true))
+    if (!CanPresentFirst(identity, true) ||
+        (linearSdrReferenceWhiteNits && *linearSdrReferenceWhiteNits == 0))
       return false;
     m_firstPresentSubmitted = identity;
+    m_committedLinearSdrReferenceWhiteNits = linearSdrReferenceWhiteNits;
     m_transition.reset();
     m_phase = VulkanPqSurfaceActivationPhase::FIRST_PRESENT_SUBMITTED;
     RecordTransition(KODI::UTILS::FlightEvent::SUBMIT, identity, oldPhase, m_phase);
@@ -235,6 +279,32 @@ public:
     return m_firstPresentSubmitted && *m_firstPresentSubmitted == identity;
   }
 
+  //! True only when this exact surface/drawable already carries a committed linear SDR
+  //! description with the same explicit reference white, no other description transition or
+  //! unset settlement owns the surface, and the surface is not poisoned. The committed
+  //! description may belong to another runtime (an abandoned successor or a swapchain
+  //! realization of the same runtime): Wayland interprets the pixels identically, and the
+  //! original record remains the one an SDR successor must unset.
+  [[nodiscard]] bool CanReuseCommittedLinearSdrDescription(
+      const VulkanPqSurfaceActivationIdentity& identity,
+      uint32_t linearSdrReferenceWhiteNits) const noexcept
+  {
+    return identity.IsValid() && linearSdrReferenceWhiteNits != 0 && !m_transition &&
+           !m_sdrDescriptionSettlement && !IsPoisonedSurface(identity.target.surface) &&
+           m_firstPresentSubmitted &&
+           m_firstPresentSubmitted->target.surface == identity.target.surface &&
+           m_firstPresentSubmitted->target.drawable == identity.target.drawable &&
+           m_committedLinearSdrReferenceWhiteNits == linearSdrReferenceWhiteNits;
+  }
+
+  [[nodiscard]] std::optional<uint32_t> CommittedLinearSdrReferenceWhiteNits(
+      KODI::WINDOWING::PresentationSurfaceIdentity surface) const noexcept
+  {
+    if (!SurfaceCarriesCommittedDescription(surface))
+      return std::nullopt;
+    return m_committedLinearSdrReferenceWhiteNits;
+  }
+
   [[nodiscard]] bool ShouldDeferSurfaceCommit(
       KODI::WINDOWING::PresentationSurfaceIdentity surface) const noexcept
   {
@@ -257,11 +327,20 @@ public:
   {
     std::erase(m_poisonedSurfaces, surface);
     if (m_transition && m_transition->target.surface == surface)
+    {
       m_transition.reset();
+      m_replacingUncommittedDescription = false;
+    }
     if (m_firstPresentSubmitted && m_firstPresentSubmitted->target.surface == surface)
+    {
       m_firstPresentSubmitted.reset();
+      m_committedLinearSdrReferenceWhiteNits.reset();
+    }
     if (m_sdrDescriptionSettlement && m_sdrDescriptionSettlement->surface == surface)
+    {
       m_sdrDescriptionSettlement.reset();
+      m_sdrDescriptionSettlementWitnessReleased = false;
+    }
     if (!m_transition)
       m_phase = !m_poisonedSurfaces.empty()
                     ? VulkanPqSurfaceActivationPhase::POISONED
@@ -290,6 +369,7 @@ public:
     if (m_sdrDescriptionSettlement)
       return *m_sdrDescriptionSettlement == identity;
     m_sdrDescriptionSettlement = identity;
+    m_sdrDescriptionSettlementWitnessReleased = false;
     return true;
   }
 
@@ -323,7 +403,28 @@ public:
         IsPoisonedSurface(identity.surface))
       return false;
     m_sdrDescriptionSettlement = identity;
+    m_sdrDescriptionSettlementWitnessReleased = false;
     return true;
+  }
+
+  //! The exact submission that carried (or followed) a runtime-owned unset was not enqueued, so
+  //! no compositor feedback will settle it. The marshalled unset remains pending surface state;
+  //! the next exact SDR submission of the same runtime/target rebinds the witness without a
+  //! second unset. Output-authority reservations keep their own witness in ColorManager.
+  [[nodiscard]] bool ReleaseDescriptionUnsetWitness(
+      const VulkanSdrDescriptionSettlementIdentity& identity) noexcept
+  {
+    if (!m_sdrDescriptionSettlement || *m_sdrDescriptionSettlement != identity)
+      return false;
+    m_sdrDescriptionSettlementWitnessReleased = true;
+    return true;
+  }
+
+  [[nodiscard]] bool HasReleasedDescriptionUnsetWitness(
+      KODI::WINDOWING::PresentationSurfaceIdentity surface) const noexcept
+  {
+    return m_sdrDescriptionSettlement && m_sdrDescriptionSettlement->surface == surface &&
+           m_sdrDescriptionSettlementWitnessReleased;
   }
 
   //! Transfer a discarded settlement witness to an exact later SDR
@@ -362,6 +463,7 @@ public:
       return false;
 
     m_sdrDescriptionSettlement = identity;
+    m_sdrDescriptionSettlementWitnessReleased = false;
     return true;
   }
 
@@ -378,7 +480,9 @@ public:
     const auto oldPhase = m_phase;
     const auto previous = *m_firstPresentSubmitted;
     m_firstPresentSubmitted.reset();
+    m_committedLinearSdrReferenceWhiteNits.reset();
     m_sdrDescriptionSettlement.reset();
+    m_sdrDescriptionSettlementWitnessReleased = false;
     m_phase = m_poisonedSurfaces.empty() ? VulkanPqSurfaceActivationPhase::IDLE
                                          : VulkanPqSurfaceActivationPhase::POISONED;
     RecordTransition(KODI::UTILS::FlightEvent::REVOKE, previous, oldPhase, m_phase);
@@ -454,7 +558,11 @@ private:
   std::optional<VulkanPqSurfaceActivationIdentity> m_transition;
   std::optional<VulkanPqSurfaceActivationIdentity> m_firstPresentSubmitted;
   std::optional<VulkanSdrDescriptionSettlementIdentity> m_sdrDescriptionSettlement;
+  // Facts of the existing committed-description and unset-settlement records, not new phases.
+  std::optional<uint32_t> m_committedLinearSdrReferenceWhiteNits;
+  bool m_sdrDescriptionSettlementWitnessReleased{false};
   std::vector<KODI::WINDOWING::PresentationSurfaceIdentity> m_poisonedSurfaces;
+  bool m_replacingUncommittedDescription{false};
   bool m_globalCommitPoisoned{false};
 };
 } // namespace KODI::RENDERING::VULKAN

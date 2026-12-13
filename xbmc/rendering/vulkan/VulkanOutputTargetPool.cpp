@@ -561,7 +561,7 @@ bool VulkanOutputTargetPool::HasOutstandingOwnership() const noexcept
   return false;
 }
 
-bool VulkanOutputTargetPool::PrepareForLibplaceboRetirement() noexcept
+bool VulkanOutputTargetPool::PrepareForLibplaceboRetirement(bool waitForFinalShutdown) noexcept
 {
   if (HasOutstandingOwnership())
     return false;
@@ -574,7 +574,7 @@ bool VulkanOutputTargetPool::PrepareForLibplaceboRetirement() noexcept
   for (auto& target : m_targets)
   {
     if (target.target && target.target->Resource() &&
-        !target.target->Resource()->PrepareForPermanentRetirement())
+        !target.target->Resource()->PrepareForPermanentRetirement(nullptr, waitForFinalShutdown))
       ready = false;
   }
   return ready;

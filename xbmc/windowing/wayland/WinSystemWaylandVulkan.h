@@ -528,6 +528,8 @@ private:
   };
 
   [[nodiscard]] static bool ShouldIssueVulkanSdrUnset(PqFrameReadiness readiness) noexcept;
+  [[nodiscard]] static KODI::RENDERING::VULKAN::VulkanSdrDescriptionSettlementIdentity
+  MakeVulkanSdrDescriptionSettlementIdentity(const WaylandSdrPresentationBinding& binding) noexcept;
   [[nodiscard]] static bool ShouldDeferSdrNonSubmissionCommit(
       bool reservationOpen,
       KODI::WINDOWING::PresentationSurfaceIdentity commitSurface,
@@ -601,6 +603,37 @@ private:
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
           FirstPresentationAuthority* firstPresentation = nullptr,
       bool acceptedVideoAcquire = false) noexcept;
+  //! Linear SDR (FP16 extended-linear storage, logical SDR policy) whose surface carries the
+  //! runtime's own linear BT.709 image description. Not PQ; keeps SDR execution semantics.
+  [[nodiscard]] bool RuntimeUsesLinearSdrDescription(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
+  [[nodiscard]] std::optional<uint32_t> LinearSdrReferenceWhiteNits(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanPqSurfaceActivationIdentity>
+  MakeSurfaceDescriptionActivationIdentity(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+  //! True when the surface's committed description is this runtime's (or an equivalent)
+  //! linear SDR description. Steady-state presenters may not arm a description.
+  [[nodiscard]] bool IsLinearSdrDescriptionCommitted(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+  //! Description readiness for a linear SDR runtime, reported separately from PQ readiness.
+  //! NOT_PQ for every other runtime. destinationReady is the caller's exact SDR output proof.
+  [[nodiscard]] PqFrameReadiness PrepareLinearSdrSurfaceActivation(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime, bool destinationReady) noexcept;
+  using SurfaceDescriptionActivationWait =
+      std::function<void(uint64_t gate, const char* reason, uint64_t descriptionState,
+                         uint64_t attachmentState, bool outputAvailable, bool destinationReady)>;
+  //! The one arm/attach/marshal/first-present protocol of VulkanPqSurfaceActivation, shared by
+  //! PQ and linear SDR. Callers prove physical currentness and destination readiness.
+  [[nodiscard]] PqFrameReadiness AdvanceSurfaceDescriptionActivation(
+      const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+          descriptionOwner,
+      const KODI::RENDERING::VULKAN::VulkanPqSurfaceActivationIdentity& identity,
+      const KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionSnapshot& snapshot,
+      bool destinationReady,
+      bool outputAvailable,
+      std::function<void()> attachmentCompletionWake,
+      const SurfaceDescriptionActivationWait& wait) noexcept;
   [[nodiscard]] uint64_t PrepareRuntimeFramePresentation(bool requestFeedback,
                                                          bool waitForFrameCallback,
                                                          uint64_t diagnosticOpportunityIdentity = 0,
@@ -610,6 +643,16 @@ private:
       uint64_t diagnosticOpportunityIdentity = 0);
   [[nodiscard]] bool SetRuntimeCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
+  //! Marshals the runtime-owned unset for a nonlinear SDR successor of a description-carrying
+  //! runtime when no output-authority transition exists. Does not commit.
+  [[nodiscard]] bool UnsetRuntimeSurfaceDescriptionForSuccessor(
+      KODI::WINDOWING::PresentationSurfaceIdentity surface,
+      KODI::WINDOWING::PresentationDrawableGeneration drawable);
+  [[nodiscard]] bool ReplaceRuntimeCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& previous,
+      const WaylandCandidateImageDescriptionIdentity& successor);
+  [[nodiscard]] bool IsInitialLinearDescriptionSuccessor(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
   [[nodiscard]] bool ClearRuntimeCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
   void CancelPqSurfaceActivationBeforeMarshal() noexcept;
@@ -637,6 +680,10 @@ private:
       const WaylandCandidateImageDescriptionSnapshot& description,
       const char* stage,
       const char* reason) noexcept;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoOutputPreparationCandidateScope>
+  MakeVideoCandidatePreparationScope(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) const noexcept;
   [[nodiscard]] bool PublishVideoCandidatePreparationFacts(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanVideoOutputPreparationIntent& intent) noexcept;
@@ -797,6 +844,9 @@ private:
   // A copied value for Media Info only. Readers do not borrow a runtime or swapchain.
   mutable std::mutex m_nativeOutputStorageMutex;
   std::optional<KODI::VIDEO::VideoNativeOutputStorageObservation> m_nativeOutputStorage;
+  // Value-only native PQ observation, published with the exact storage snapshot.
+  // Readers never inspect mutable runtime or transition records across threads.
+  std::optional<KODI::VIDEO::VideoRealizedOutputObservation> m_nativePqOutputObservation;
   OutputPreparationFactsDiagnostic m_outputPreparationFactsDiagnostic;
   std::optional<TerminalVideoProducerBaselineHandoff> m_terminalVideoProducerBaselineHandoff;
 
@@ -969,6 +1019,9 @@ private:
   const char* m_lastPhysicalPromotionRejection{};
   KODI::RENDERING::VULKAN::VulkanPqSurfaceActivation m_pqSurfaceActivation;
   std::string m_lastPqSteadyStateReadinessDiagnostic;
+  std::string m_lastLinearSdrActivationWaitDiagnostic;
+  // Process-wide opt-in fallback reasons already reported (one INFO line per distinct reason).
+  std::string m_lastLinearSdrSelectionDiagnostic;
   // Diagnostics only; no permission to present and no WSI swapchain authority.
   std::optional<GamescopeHdrOutputObservation> m_lastGamescopeControlObservation;
   uint64_t m_lastGamescopeProbeRuntimeGeneration{};
@@ -1038,6 +1091,9 @@ private:
   // supersede its PREPARING target before any first-present feedback authority exists.
   std::optional<KODI::VIDEO::PresentationTargetActivationTicket>
       m_unpresentedInitialActivationTicket;
+  // Exact PREPARING target authorized by successful unsubmitted initial geometry supersession.
+  // The previous marshalled description remains behind the shared commit barrier until replaced.
+  std::optional<KODI::VIDEO::PresentationTargetInstance> m_initialLinearDescriptionSuccessor;
   KODI::RENDERING::VULKAN::VulkanRuntimeBundle* m_stagedHostBundle{};
   uint64_t m_hostActivationTicketGeneration{};
   std::thread::id m_runtimeOwnerThread;
@@ -1114,6 +1170,15 @@ private:
       m_setCandidatePqAttachmentAuthorityForTesting;
   std::function<bool(const WaylandCandidateImageDescriptionIdentity&)>
       m_clearCandidatePqAttachmentAuthorityForTesting;
+  std::function<bool(const WaylandCandidateImageDescriptionIdentity&,
+                     const WaylandCandidateImageDescriptionIdentity&)>
+      m_replaceCandidatePqAttachmentAuthorityForTesting;
+  std::function<bool(KODI::WINDOWING::PresentationSurfaceIdentity,
+                     KODI::WINDOWING::PresentationDrawableGeneration)>
+      m_unsetRuntimeSurfaceDescriptionForTesting;
+  // Joined tests model the protocol submission record, not the settlement decision.
+  std::function<bool(const WaylandSdrPresentationBinding&, uint64_t)>
+      m_prepareRuntimeUnsetFeedbackForTesting;
   std::function<void(uint64_t)> m_applicationCandidateWakeForTesting;
   std::function<KODI::RENDERING::VULKAN::VulkanRuntimeShutdownWaitStatus()>
       m_waitForFinalShutdownOwnerTasksForTesting;

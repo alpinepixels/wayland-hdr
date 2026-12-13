@@ -1,6 +1,10 @@
 #include "VulkanNativeRuntimeTestSupport.h"
 #include "application/ApplicationRenderWaitPolicy.h"
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <optional>
+#include <string>
 #include <map>
 #include <memory>
 #include <sys/socket.h>
@@ -1577,6 +1581,18 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       });
   WaylandVulkanOutputRealizationTestAccess::SetCandidateImageDescriptionAuthorityForTesting(
       system, descriptionAuthority);
+
+  // This fixture has fake Wayland protocol objects, not a native ColorManager. Model the
+  // runtime-owned unset marshal on its exact current WSI target; production still owns the
+  // settlement record and binds it to the real (fixture) feedback submission.
+  WaylandVulkanOutputRealizationTestAccess::SetRuntimeSurfaceDescriptionUnsetForTesting(
+      system, [&system](PresentationSurfaceIdentity surface, PresentationDrawableGeneration drawable) {
+        const auto* runtime = WaylandVulkanOutputRealizationTestAccess::CurrentExecutionRuntime(system);
+        const auto* wayland = runtime ? runtime->WaylandTarget() : nullptr;
+        return wayland && wayland->Target().IsReady() &&
+               wayland->Target().Identity().surface == surface &&
+               wayland->Target().Identity().drawable == drawable;
+      });
 
   // Enter startup through the production generation controller. The initial no-predecessor
   // route must acquire a one-shot FPA, but neither runtime commitment nor FPA creation is
@@ -37163,4 +37179,641 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
   EXPECT_EQ(override.executionProgress.delayedGpuCompletionOwnerPasses, 2U);
   EXPECT_TRUE(override.mailbox.qualifyHeldBMailboxHandoff);
   EXPECT_EQ(override.mailbox.heldBMailboxTargetCount, 1U);
+}
+
+// ---------------------------------------------------------------------------------------------
+// G3 F10: joined production transactions for opt-in linear FP16 SDR (KODI_VULKAN_LINEAR_FP16).
+// These drive the real generation controller, PresentRender(), the surface-description
+// activation authority, first-presentation feedback and the runtime-owned unset. Only the
+// Wayland protocol edges are modelled (feedback objects, callback gate, main-surface commit,
+// unset marshal) and the candidate description owner runs on the joined fake executor.
+// ---------------------------------------------------------------------------------------------
+namespace
+{
+VKAPI_ATTR VkResult VKAPI_CALL LinearSdrAndConventionalPassThroughSurfaceFormats(
+    VkPhysicalDevice, VkSurfaceKHR, uint32_t* count, VkSurfaceFormatKHR* formats)
+{
+  if (!formats)
+  {
+    *count = 2;
+    return VK_SUCCESS;
+  }
+  const uint32_t capacity = *count;
+  const VkSurfaceFormatKHR available[]{
+      {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_PASS_THROUGH_EXT},
+      {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_PASS_THROUGH_EXT}};
+  const uint32_t written = std::min<uint32_t>(capacity, 2U);
+  for (uint32_t i = 0; i < written; ++i)
+    formats[i] = available[i];
+  *count = written;
+  return written == 2U ? VK_SUCCESS : VK_INCOMPLETE;
+}
+
+class CScopedLinearFp16OptIn final
+{
+public:
+  CScopedLinearFp16OptIn()
+  {
+    if (const char* previous = std::getenv("KODI_VULKAN_LINEAR_FP16"))
+      m_previous = previous;
+    ::setenv("KODI_VULKAN_LINEAR_FP16", "1", 1);
+  }
+  ~CScopedLinearFp16OptIn()
+  {
+    if (m_previous)
+      ::setenv("KODI_VULKAN_LINEAR_FP16", m_previous->c_str(), 1);
+    else
+      ::unsetenv("KODI_VULKAN_LINEAR_FP16");
+  }
+  void Disable() { ::unsetenv("KODI_VULKAN_LINEAR_FP16"); }
+
+private:
+  std::optional<std::string> m_previous;
+};
+
+enum class LinearSdrJoinedCase
+{
+  STARTUP,
+  INITIAL_DRAWABLE_SUPERSESSION,
+  INITIAL_ABANDONMENT,
+  GUI_ONLY_LINEAR_REPLACEMENT,
+  CONVENTIONAL_SDR_SUCCESSOR,
+};
+
+struct LinearSdrJoinedObservations
+{
+  uint64_t feedbackId{8100};
+  unsigned int feedbackRequests{};
+  unsigned int associations{};
+  uint64_t associatedFeedback{};
+  uint64_t associatedAuthority{};
+  unsigned int surfaceCommits{};
+  unsigned int callbackArms{};
+  unsigned int callbackCancels{};
+  unsigned int wakes{};
+  unsigned int unsets{};
+  unsigned int presentsAtLastUnset{};
+  unsigned int attachmentReplacements{};
+  std::optional<KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionIdentity> armedAuthority;
+  std::optional<KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionIdentity> clearedAuthority;
+};
+
+void RunJoinedLinearSdrActivation(LinearSdrJoinedCase joinedCase)
+{
+  namespace VTEST = KODI::RENDERING::VULKAN::TEST;
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  using namespace KODI::WINDOWING::WAYLAND;
+  using KODI::WINDOWING::WAYLAND::TEST::WaylandVulkanOutputRealizationTestAccess;
+  using Access = WaylandVulkanOutputRealizationTestAccess;
+
+  CScopedRuntimeProgressGuiRegistration runtimeProgressGuiRegistration;
+  CScopedLinearFp16OptIn optIn;
+  JoinedNativeRuntimeFixtureState fixtureState;
+  auto& state = fixtureState.nativeGraph;
+  VTEST::ScopedNativeGraphStateBinding nativeGraphStateBinding{state};
+  state.enableSwapchainMaintenance1 = true;
+  state.presentFenceStatus = VK_NOT_READY;
+  CScopedWinSystemRestore restoreWinSystem;
+  // Installed hooks outlive the scenario body; keep their state alive through system teardown.
+  auto observations = std::make_shared<LinearSdrJoinedObservations>();
+  auto descriptionHarness = std::make_shared<CJoinedCandidateDescriptionHarness>();
+  CWinSystemWaylandVulkan system;
+  CServiceBroker::RegisterWinSystem(&system);
+  ASSERT_TRUE(Access::EstablishOwnerThread(system));
+
+  CScopedApplicationPresentationPolicy applicationPolicyScope(system.SupportsHDRGuiOutput());
+  auto& applicationPolicy = applicationPolicyScope.Get();
+  const auto startupRequest =
+      applicationPolicy.SetGuiOutputMode(GuiOutputMode::SDR, system.SupportsHDRGuiOutput())
+          .request;
+  ASSERT_TRUE(startupRequest.IsValid());
+  ASSERT_EQ(startupRequest.domain, RuntimeOutputDomain::SDR);
+  system.OnRuntimeOutputRequestChanged(startupRequest);
+  auto recipe = VTEST::GuiOnlyRecipe();
+
+  DisplayCapabilityQuery displayQuery{DisplayCapabilityQueryStatus::AVAILABLE};
+  Access::SetDisplayCapabilityQueryForTesting(system, displayQuery);
+  Access::SetImageDescriptionPlatformAvailableForTesting(system, true);
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.displayQuery = displayQuery;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 219.7096F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::SYSTEM_POLICY;
+  const auto colorPublication =
+      system.GetVideoColorPolicyAuthority().Publish(std::move(snapshots));
+  ASSERT_TRUE(colorPublication.HasValidGenerations());
+  recipe.outputEnvironment = colorPublication.outputEnvironment;
+
+  auto nativeSnapshot = VTEST::GuiOnlySnapshot(recipe, 1);
+  auto nativeApis = VTEST::NativeApis();
+  nativeApis.surfaceFacts.getFormats = LinearSdrAndConventionalPassThroughSurfaceFormats;
+  WaylandColorCapabilityPublication capability;
+  capability.snapshot.status = WaylandColorCapabilityStatus::AVAILABLE;
+  capability.snapshot.supportsParametricImageDescription = true;
+  capability.snapshot.supportsLinearTransfer = true;
+  capability.snapshot.supportsBt709Primaries = true;
+  capability.snapshot.supportsSetLuminances = true;
+  capability.snapshot.supportsPerceptualRenderingIntent = true;
+  capability.snapshot.generation = 84;
+  capability.activeGlobalName = 81;
+  capability.activeBindingGeneration = 82;
+  ASSERT_TRUE(capability.SupportsLinearSdrImageDescription());
+  const WaylandCandidateImageDescriptionAuthoritySnapshot descriptionAuthority{capability, 83};
+  Access::ConfigureJoinedOutputRequestTest(
+      system, nativeSnapshot, nativeApis,
+      [descriptionHarness, descriptionAuthority](
+          OutputOwnerInstanceIdentity candidate, uint64_t runtimeGeneration,
+          OutputPolicyGenerationIdentity policy, OutputImageDescriptionContract parameters,
+          PresentationSurfaceIdentity surface, PresentationDrawableGeneration drawable) {
+        return descriptionHarness->Prepare(candidate, runtimeGeneration, policy,
+                                           std::move(parameters), surface, drawable,
+                                           descriptionAuthority);
+      },
+      [](VulkanRuntimeBundle::OutputRealizationInput& output) {
+        output.outputPipelineApi = VTEST::PipelineApi();
+        output.outputImageApi = VTEST::ImageApi();
+        output.outputOffscreenApi = VTEST::OffscreenApi();
+        output.pqOutputApi = VTEST::PqOutputApi();
+        output.descriptorApi = VTEST::DescriptorApi();
+        output.presentationApi = VTEST::NativeApis().presentation;
+      });
+  Access::SetCandidateImageDescriptionAuthorityForTesting(system, descriptionAuthority);
+
+  // Protocol edges only. Every hook records; none grants authority.
+  Access::SetFirstPresentationPlatformHooksForTesting(
+      system,
+      [observations](bool requestFeedback, bool) {
+        if (!requestFeedback)
+          return uint64_t{0};
+        ++observations->feedbackRequests;
+        return ++observations->feedbackId;
+      },
+      [observations](uint64_t feedbackId, uint64_t authority) {
+        ++observations->associations;
+        observations->associatedFeedback = feedbackId;
+        observations->associatedAuthority = authority;
+        return feedbackId == observations->feedbackId;
+      },
+      [](uint64_t feedbackId, uint64_t authority) { return feedbackId != 0 && authority != 0; },
+      [observations](const WaylandCandidateImageDescriptionIdentity& identity) {
+        if (!identity.IsValid())
+          return false;
+        observations->armedAuthority = identity;
+        return true;
+      },
+      [observations](const WaylandCandidateImageDescriptionIdentity& identity) {
+        if (!identity.IsValid())
+          return false;
+        observations->clearedAuthority = identity;
+        return true;
+      });
+  Access::SetCandidateAttachmentReplacementForTesting(
+      system, [observations](const WaylandCandidateImageDescriptionIdentity& previous,
+                             const WaylandCandidateImageDescriptionIdentity& successor) {
+        if (observations->armedAuthority != previous || !successor.IsValid() ||
+            previous.surface != successor.surface || previous.drawable == successor.drawable)
+          return false;
+        ++observations->attachmentReplacements;
+        observations->armedAuthority = successor;
+        return true;
+      });
+  Access::SetWsiAcquireRetryHooksForTesting(
+      system,
+      [observations](bool requestFeedback, bool) {
+        if (!requestFeedback)
+          return uint64_t{0};
+        ++observations->feedbackRequests;
+        return ++observations->feedbackId;
+      },
+      [observations](uint64_t feedbackId, uint64_t authority) {
+        ++observations->associations;
+        observations->associatedFeedback = feedbackId;
+        observations->associatedAuthority = authority;
+        return feedbackId == observations->feedbackId;
+      },
+      [](uint64_t feedbackId) { return feedbackId != 0; },
+      [observations] { ++observations->callbackArms; },
+      [observations] { ++observations->callbackCancels; });
+  Access::SetFrameCallbackGateForTesting(system, [](uint64_t& completedGeneration) {
+    completedGeneration = 91;
+    return true;
+  });
+  Access::SetMainSurfaceCommitForTesting(system,
+                                         [observations] { ++observations->surfaceCommits; });
+  Access::SetApplicationCandidateWakeForTesting(system,
+                                                [observations](uint64_t) { ++observations->wakes; });
+  Access::SetRuntimeSurfaceDescriptionUnsetForTesting(
+      system, [observations, &state](PresentationSurfaceIdentity, PresentationDrawableGeneration) {
+        ++observations->unsets;
+        observations->presentsAtLastUnset = state.presents;
+        return true;
+      });
+
+  const WaylandNativeSurfaceSnapshot initialSurface{
+      nativeSnapshot.display, nativeSnapshot.surface, nativeSnapshot.surfaceIdentity,
+      nativeSnapshot.geometry, std::nullopt, 0};
+  ASSERT_TRUE(Access::PrepareInitialRuntimeOutputRequest(system, initialSurface, recipe));
+  ASSERT_TRUE(Access::InstallRuntimeControllerWithRecipe(system, recipe));
+
+  const auto& activation = Access::PqSurfaceActivation(system);
+  const auto surface = nativeSnapshot.surfaceIdentity;
+
+  const auto publishGuiOutput = [&](VulkanRuntimeBundle& runtime) -> ::testing::AssertionResult {
+    if (!SubmitEmptyGuiFrame(runtime))
+      return ::testing::AssertionFailure() << "GUI frame was not submitted";
+    CompleteTimeline(state);
+    if (runtime.GuiGraph()->Frame().Poll() != VulkanGuiConsumerStatus::RECORDED)
+      return ::testing::AssertionFailure() << "GUI frame was not recorded";
+    auto* const coordinator = runtime.FrameCoordinator();
+    const auto advanced = coordinator->Advance(GuiOnlyFrameInput(runtime));
+    if (advanced != VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+        advanced != VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+      return ::testing::AssertionFailure()
+             << "GUI composition rejected: advance=" << static_cast<int>(advanced)
+             << " fused=" << coordinator->LastFusedOutputFailureForDiagnostics();
+    for (unsigned int attempt = 0;
+         attempt < 32 && !runtime.OutputGraph()->Publication().Current(); ++attempt)
+    {
+      CompleteTimeline(state);
+      runtime.ProgressNativeFrameWork();
+      static_cast<void>(runtime.FrameCoordinator()->Reconcile());
+    }
+    const auto& publication = runtime.OutputGraph()->Publication().Current();
+    if (!publication)
+      return ::testing::AssertionFailure()
+             << "SDR output was not published: coordinator="
+             << static_cast<int>(coordinator->State())
+             << " fused=" << coordinator->LastFusedOutputFailureForDiagnostics()
+             << " join=" << coordinator->LastFusedOutputJoinFailureForDiagnostics();
+    if (publication->sdrPixelTransfer != runtime.OutputTransform().sdrPixelTransfer ||
+        publication->view.format != runtime.OutputGraph()->Realization().format ||
+        publication->realizationGeneration != runtime.RealizationGeneration() ||
+        publication->outputTransformGeneration != runtime.OutputTransformGeneration())
+      return ::testing::AssertionFailure() << "SDR publication representation or generation mismatch";
+    return ::testing::AssertionSuccess();
+  };
+
+  // First commit of a linear runtime: attach, marshal, then exactly one native present that
+  // carries the description. No feedback, native present or unrelated surface commit may occur
+  // while the attachment is pending; linear never issues an unset.
+  const auto presentLinearFirst =
+      [&](VulkanRuntimeBundle& runtime,
+          const VulkanRuntimeGenerationController::FirstPresentationAuthority& fpa) {
+        ASSERT_EQ(runtime.OutputTransform().sdrPixelTransfer, VulkanSdrPixelTransfer::LINEAR);
+        EXPECT_EQ(runtime.OutputTransform().sdrReferenceWhiteNits, 219.7096F);
+        ASSERT_TRUE(runtime.WaylandTarget());
+        EXPECT_TRUE(runtime.WaylandTarget()->Realization().IsLinearSdrStorage());
+        EXPECT_FALSE(runtime.PqOutputGraph()) << "linear SDR keeps SDR execution semantics";
+        const auto owner = runtime.CandidateImageDescription();
+        ASSERT_TRUE(owner);
+        const auto identity = owner->GetSnapshot().identity;
+        ASSERT_TRUE(owner->GetSnapshot().parameters &&
+                    owner->GetSnapshot().parameters->IsLinearSdrDescription());
+        ASSERT_EQ(owner->GetSnapshot().attachmentState,
+                  WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED);
+        ASSERT_FALSE(descriptionHarness->backend.facts.empty());
+        const auto& facts = descriptionHarness->backend.facts.back();
+        const auto attachCallsBefore = facts->setImageDescriptionCalls;
+        const auto presentsBefore = state.presents;
+        const auto requestsBefore = observations->feedbackRequests;
+        const auto commitsBefore = observations->surfaceCommits;
+        const auto wakesBefore = observations->wakes;
+        const auto unsetsBefore = observations->unsets;
+        ASSERT_TRUE(publishGuiOutput(runtime));
+
+        for (unsigned int pass = 0; pass < 2; ++pass)
+        {
+          SCOPED_TRACE(testing::Message() << "pending attachment pass " << pass);
+          ASSERT_TRUE(system.PrepareRenderFrame());
+          system.PresentRender(true, false);
+          EXPECT_EQ(state.presents, presentsBefore)
+              << "the first linear commit must wait for its exact attachment";
+          EXPECT_EQ(Access::PqActivationPhase(system),
+                    VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED);
+          EXPECT_EQ(observations->feedbackRequests, requestsBefore)
+              << "no presentation feedback before the description is marshalled";
+          EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(surface));
+          EXPECT_EQ(observations->surfaceCommits, commitsBefore)
+              << "an unrelated main-surface commit would apply the pending description early";
+          EXPECT_EQ(facts->setImageDescriptionCalls, attachCallsBefore);
+        }
+        ASSERT_TRUE(observations->armedAuthority);
+        EXPECT_EQ(*observations->armedAuthority, identity);
+        EXPECT_EQ(owner->GetSnapshot().attachmentState,
+                  WaylandCandidateImageDescriptionAttachmentState::QUEUED);
+
+        // Owner-thread marshal. The completion is a progress hint only.
+        descriptionHarness->executor->Drain();
+        EXPECT_GT(observations->wakes, wakesBefore);
+        EXPECT_EQ(facts->setImageDescriptionCalls, attachCallsBefore + 1);
+        EXPECT_EQ(owner->GetSnapshot().attachmentState,
+                  WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
+
+        ASSERT_TRUE(system.PrepareRenderFrame());
+        system.PresentRender(true, false);
+        ASSERT_EQ(state.presents, presentsBefore + 1)
+            << "the marshalled description and its first linear frame share one commit";
+        EXPECT_EQ(observations->associatedAuthority, fpa.feedbackProvenanceIdentity);
+        EXPECT_EQ(observations->unsets, unsetsBefore) << "linear SDR never unsets";
+        ASSERT_TRUE(activation.FirstPresentationSubmitted());
+        EXPECT_EQ(activation.FirstPresentationSubmitted()->description, identity);
+        EXPECT_EQ(activation.CommittedLinearSdrReferenceWhiteNits(surface),
+                  std::optional<uint32_t>{220U});
+        EXPECT_FALSE(activation.HasTransition());
+        ASSERT_TRUE(observations->clearedAuthority);
+        EXPECT_EQ(*observations->clearedAuthority, identity);
+        EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().active &&
+                     system.GetPresentationTargetAuthority().Snapshot().active->generation ==
+                         fpa.candidateTarget.generation)
+            << "submission is not physical presentation";
+
+        // Exact PRESENTED feedback settles the first-presentation transaction.
+        CWinSystemWayland::NativePresentationFeedback presented{
+            observations->associatedFeedback, fpa.feedbackProvenanceIdentity,
+            CWinSystemWayland::NativePresentationFeedback::Result::PRESENTED, {}, 16666667, 2};
+        presented.surfaceIdentityAtSubmission = surface;
+        Access::DeliverNativePresentationFeedback(system, presented);
+        // ConfigureJoinedOutputRequestTest installs a fake base BeginRender hook for
+        // controller-only progression. It does not open a CRenderSystemVulkan scope.
+        // The feedback-consuming pass below must use the real render lifecycle.
+        Access::UseProductionBaseRenderForTesting(system);
+        ASSERT_FALSE(Access::UsesFakeBaseRenderForTesting(system));
+        CompleteTimeline(state);
+        ASSERT_FALSE(system.IsFrameOpen());
+        ASSERT_TRUE(system.BeginRender()) << "real feedback-consuming owner pass";
+        ASSERT_TRUE(system.IsFrameOpen());
+        ASSERT_TRUE(system.EndRender()) << "close the real feedback-consuming render scope";
+        EXPECT_FALSE(system.IsFrameOpen());
+        EXPECT_EQ(Access::FirstPresentationAttemptStatus(system),
+                  VulkanRuntimeGenerationController::FirstPresentationAttemptState::PRESENTED);
+        EXPECT_TRUE(Access::FirstPresentationPromotionConsumed(system))
+            << (Access::PhysicalPromotionRejection(system)
+                    ? Access::PhysicalPromotionRejection(system)
+                    : "no physical promotion rejection recorded");
+        const auto active = system.GetPresentationTargetAuthority().Snapshot();
+        ASSERT_TRUE(active.active);
+        EXPECT_EQ(active.active->generation, fpa.candidateTarget.generation);
+        EXPECT_EQ(active.active->identity, fpa.candidateTarget.identity);
+        EXPECT_EQ(owner->GetSnapshot().attachmentState,
+                  WaylandCandidateImageDescriptionAttachmentState::MARSHALLED)
+            << "the committed description stays owned by its runtime until retirement";
+      };
+
+  std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> startupFpa;
+  for (unsigned int attempt = 0; attempt < 96 && !startupFpa; ++attempt)
+  {
+    ASSERT_NE(Access::ProgressRuntimeController(system),
+              VulkanRuntimeGenerationProgress::UNAVAILABLE)
+        << (Access::LastOutputResolveFailureReason(system)
+                ? Access::LastOutputResolveFailureReason(system)
+                : "no output-resolver reason");
+    startupFpa = Access::PendingFirstPresentationAuthority(system);
+  }
+  ASSERT_TRUE(startupFpa) << "linear GUI startup did not receive initial FPA";
+  EXPECT_EQ(startupFpa->provenance,
+            VulkanRuntimeGenerationController::FirstPresentationProvenance::
+                INITIAL_NO_PREDECESSOR);
+  auto* const startupRuntime = Access::CurrentExecutionRuntime(system);
+  ASSERT_NE(startupRuntime, nullptr);
+  EXPECT_TRUE(startupRuntime->IsActive());
+  EXPECT_GE(state.swapchainCreates, 1U) << "the linear swapchain is committed normally";
+  EXPECT_EQ(state.presents, 0U);
+  if (joinedCase == LinearSdrJoinedCase::INITIAL_DRAWABLE_SUPERSESSION ||
+      joinedCase == LinearSdrJoinedCase::INITIAL_ABANDONMENT)
+  {
+    const auto previousOwner = startupRuntime->CandidateImageDescription();
+    ASSERT_TRUE(previousOwner);
+    ASSERT_TRUE(publishGuiOutput(*startupRuntime));
+    ASSERT_TRUE(system.PrepareRenderFrame());
+    system.PresentRender(true, false);
+    ASSERT_EQ(activation.Phase(), VulkanPqSurfaceActivationPhase::ATTACHMENT_QUEUED);
+    descriptionHarness->executor->Drain();
+    ASSERT_EQ(previousOwner->GetSnapshot().attachmentState,
+              WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
+    ASSERT_EQ(state.presents, 0U);
+    ASSERT_EQ(observations->feedbackRequests, 0U);
+    const auto commitsBefore = observations->surfaceCommits;
+    if (joinedCase == LinearSdrJoinedCase::INITIAL_ABANDONMENT)
+    {
+      Access::RequestRuntimeShutdown(system);
+      CompleteTimeline(state);
+      // Progress is allowed to wait for independent retirement, but the exact unpresented
+      // target must cease being promotable rather than returning STALE on every shutdown pass.
+      ASSERT_NE(Access::ProgressRuntimeController(system),
+                VulkanRuntimeGenerationProgress::UNAVAILABLE);
+      EXPECT_FALSE(Access::PendingFirstPresentationAuthority(system));
+      EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().preparing);
+      EXPECT_FALSE(system.GetPresentationTargetAuthority().Snapshot().active);
+      EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(surface));
+      EXPECT_EQ(state.presents, 0U);
+      EXPECT_EQ(observations->surfaceCommits, commitsBefore);
+      return;
+    }
+    const auto oldTarget = system.GetPresentationTargetAuthority().Snapshot();
+    ASSERT_TRUE(oldTarget.preparing);
+    const PresentationDrawableGeneration drawableD2{oldTarget.preparing->identity.drawable.value + 1};
+    const PresentationGeometry geometryD2{
+        nativeSnapshot.geometry.logicalSurfaceExtent, nativeSnapshot.geometry.logicalSurfaceExtent,
+        nativeSnapshot.geometry.configuredExtent, nativeSnapshot.geometry.scale + 0.25,
+        PresentationGeneration{oldTarget.preparing->generation.value + 1}, drawableD2};
+    Access::SeedPresentationGeometryForTesting(system, surface, geometryD2);
+    auto nativeSnapshotD2 = nativeSnapshot;
+    nativeSnapshotD2.geometry = geometryD2;
+    nativeSnapshotD2.drawableGeneration = drawableD2;
+    nativeSnapshotD2.guiExtent = {static_cast<uint32_t>(geometryD2.drawableExtent.Width()),
+                                  static_cast<uint32_t>(geometryD2.drawableExtent.Height())};
+    Access::UpdateNativeRuntimeSnapshotForTesting(system, nativeSnapshotD2);
+    ASSERT_EQ(system.PublishGuiPresentationTarget(surface, drawableD2),
+              PresentationTargetCoordinatorResult::ACCEPTED);
+    EXPECT_FALSE(Access::PendingFirstPresentationAuthority(system));
+    EXPECT_TRUE(activation.ShouldDeferSurfaceCommit(surface));
+    EXPECT_FALSE(activation.IsPoisonedSurface(surface));
+    std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> nextFpa;
+    for (unsigned int attempt = 0; attempt < 96 && !nextFpa; ++attempt)
+    {
+      CompleteTimeline(state);
+      if (system.PrepareRenderFrame() && system.BeginRender())
+        static_cast<void>(system.EndRender());
+      nextFpa = Access::PendingFirstPresentationAuthority(system);
+      EXPECT_EQ(state.presents, 0U);
+      EXPECT_EQ(observations->surfaceCommits, commitsBefore);
+      EXPECT_FALSE(activation.IsPoisonedSurface(surface));
+    }
+    ASSERT_TRUE(nextFpa);
+    ASSERT_EQ(nextFpa->provenance, VulkanRuntimeGenerationController::
+                  FirstPresentationProvenance::INITIAL_NO_PREDECESSOR);
+    ASSERT_EQ(nextFpa->candidateTarget.identity.drawable, drawableD2);
+    auto* const nextRuntime = Access::CurrentExecutionRuntime(system);
+    ASSERT_NE(nextRuntime, nullptr);
+    ASSERT_NE(nextRuntime->OwnerInstanceIdentity(), previousOwner->GetSnapshot().identity.runtimeCandidate);
+    presentLinearFirst(*nextRuntime, *nextFpa);
+    EXPECT_EQ(observations->attachmentReplacements, 1U);
+    EXPECT_FALSE(activation.IsPoisonedSurface(surface));
+    EXPECT_EQ(state.presents, 1U);
+    return;
+  }
+  presentLinearFirst(*startupRuntime, *startupFpa);
+  if (::testing::Test::HasFatalFailure() || joinedCase == LinearSdrJoinedCase::STARTUP)
+    return;
+
+  // Runtime replacement on the same surface. The predecessor's committed linear description
+  // remains the surface state until the successor's own first commit replaces or unsets it.
+  const auto predecessorIdentity = startupRuntime->CandidateImageDescription()->GetSnapshot().identity;
+  if (joinedCase == LinearSdrJoinedCase::CONVENTIONAL_SDR_SUCCESSOR)
+    optIn.Disable();
+  const auto transientContent =
+      applicationPolicy.SetContentRequirement(RuntimeContentRequirement::SDR);
+  ASSERT_TRUE(transientContent.changed);
+  const auto successorUpdate =
+      applicationPolicy.SetContentRequirement(RuntimeContentRequirement::NONE);
+  ASSERT_TRUE(successorUpdate.changed);
+  const auto successorRequest = successorUpdate.request;
+  ASSERT_GT(successorRequest.generation, startupRequest.generation);
+  ASSERT_EQ(successorRequest.domain, RuntimeOutputDomain::SDR);
+  ASSERT_EQ(successorRequest.participants, RuntimeOutputParticipants::GUI_ONLY);
+  ASSERT_EQ(applicationPolicy.CurrentRequest(), std::optional{successorRequest});
+  system.OnRuntimeOutputRequestChanged(successorRequest);
+  // The first present's real feedback has arrived. Complete the independent fake
+  // WSI fence before requesting destructive swapchain replacement.
+  state.presentFenceStatus = VK_SUCCESS;
+  std::optional<VulkanRuntimeGenerationController::FirstPresentationAuthority> successorFpa;
+  for (unsigned int attempt = 0; attempt < 128 && !successorFpa; ++attempt)
+  {
+    CompleteTimeline(state);
+    system.ProgressRuntimeStateBeforeRender();
+    if (system.PrepareRenderFrame() && system.BeginRender())
+    {
+      ASSERT_TRUE(system.IsFrameOpen());
+      ASSERT_TRUE(system.EndRender()) << "close each actual successor progression pass";
+    }
+    ASSERT_FALSE(system.IsFrameOpen());
+    const auto pending = Access::PendingFirstPresentationAuthority(system);
+    if (pending && pending->candidateRuntime != startupFpa->candidateRuntime)
+      successorFpa = pending;
+  }
+  ASSERT_TRUE(successorFpa)
+      << "the valid application SDR request did not stage a GUI_ONLY successor; pending="
+      << Access::PendingRuntimeOutputRequest(system).has_value()
+      << " requestGeneration=" << Access::RuntimeControllerOutputRequestGeneration(system)
+      << " controllerReason="
+      << (Access::LastRuntimeProgressFailureReason(system)
+              ? Access::LastRuntimeProgressFailureReason(system) : "none")
+      << " last resolver reason="
+      << (Access::LastOutputResolveFailureReason(system)
+              ? Access::LastOutputResolveFailureReason(system)
+              : "none");
+  auto* const successor = Access::CurrentExecutionRuntime(system);
+  ASSERT_NE(successor, nullptr);
+  ASSERT_NE(successor, startupRuntime);
+  ASSERT_TRUE(successorFpa->runtimeOutputCandidateScope);
+  const auto& sealedScope = *successorFpa->runtimeOutputCandidateScope;
+  ASSERT_EQ(sealedScope.request, successorRequest);
+  EXPECT_EQ(sealedScope.imageDescriptionResourceGeneration, 0U);
+  if (joinedCase == LinearSdrJoinedCase::GUI_ONLY_LINEAR_REPLACEMENT)
+  {
+    ASSERT_TRUE(sealedScope.nativeLinearSdr);
+    ASSERT_TRUE(successor->CandidateImageDescription());
+    EXPECT_EQ(sealedScope.nativeLinearSdr->descriptionResourceGeneration,
+              successor->CandidateImageDescription()->GetSnapshot().preparedResourceGeneration);
+    EXPECT_EQ(sealedScope.nativeLinearSdr->referenceWhiteNits, 220U);
+    EXPECT_EQ(sealedScope.nativeLinearSdr->logicalReferenceWhiteNits, 219.7096F);
+    auto invalidScope = sealedScope;
+    invalidScope.nativeLinearSdr->descriptionResourceGeneration = 0;
+    EXPECT_FALSE(invalidScope.IsValid());
+    invalidScope = sealedScope;
+    invalidScope.nativeLinearSdr->referenceWhiteNits = 0;
+    EXPECT_FALSE(invalidScope.IsValid());
+  }
+  else
+    EXPECT_FALSE(sealedScope.nativeLinearSdr);
+  ASSERT_TRUE(activation.FirstPresentationSubmitted());
+  EXPECT_EQ(activation.FirstPresentationSubmitted()->description, predecessorIdentity)
+      << "until its own first commit the successor does not own the surface description";
+
+  if (joinedCase == LinearSdrJoinedCase::GUI_ONLY_LINEAR_REPLACEMENT)
+  {
+    ASSERT_TRUE(successor->CandidateImageDescription());
+    EXPECT_NE(successor->CandidateImageDescription()->GetSnapshot().identity, predecessorIdentity)
+        << "one description per runtime build; never reused across runtimes";
+    presentLinearFirst(*successor, *successorFpa);
+    EXPECT_EQ(observations->unsets, 0U);
+    return;
+  }
+
+  // CONVENTIONAL_SDR_SUCCESSOR: a nonlinear SDR runtime following the linear runtime with no
+  // output-authority transition must unset the committed description in its own first commit.
+  EXPECT_EQ(successor->OutputTransform().sdrPixelTransfer, VulkanSdrPixelTransfer::BT1886);
+  EXPECT_FALSE(successor->CandidateImageDescription());
+  ASSERT_TRUE(activation.SurfaceCarriesCommittedDescription(surface));
+  const auto presentsBefore = state.presents;
+  ASSERT_TRUE(publishGuiOutput(*successor));
+  ASSERT_TRUE(system.PrepareRenderFrame());
+  system.PresentRender(true, false);
+  ASSERT_EQ(state.presents, presentsBefore + 1);
+  ASSERT_EQ(observations->unsets, 1U) << "exactly one runtime-owned unset";
+  EXPECT_EQ(observations->presentsAtLastUnset, presentsBefore)
+      << "the unset is marshalled before the successor's native present";
+  const auto settlement = activation.SdrDescriptionSettlement();
+  ASSERT_TRUE(settlement);
+  EXPECT_EQ(settlement->runtimeOwner, successor->OwnerInstanceIdentity());
+  EXPECT_EQ(settlement->feedbackId, observations->associatedFeedback);
+  EXPECT_TRUE(activation.SurfaceCarriesCommittedDescription(surface))
+      << "the committed record stays until the unset commit is observed";
+
+  // The compositor processed that exact commit: either terminal result settles the unset.
+  const auto binding = Access::RuntimeUnsetFeedbackBindingForTesting(system, settlement->feedbackId);
+  ASSERT_TRUE(binding) << "production must bind the exact protocol feedback before the unset";
+  ASSERT_TRUE(binding->IsValid());
+  EXPECT_EQ(binding->runtimeOwner, settlement->runtimeOwner);
+  EXPECT_EQ(binding->runtimeGeneration, settlement->runtimeGeneration);
+  EXPECT_EQ(binding->targetGeneration.value, settlement->targetGeneration);
+  EXPECT_EQ(binding->targetIdentity, successorFpa->candidateTarget.identity);
+  EXPECT_EQ(binding->swapchainGeneration, settlement->swapchainGeneration);
+  EXPECT_EQ(binding->imageGeneration, settlement->imageGeneration);
+  CWinSystemWayland::NativePresentationFeedback discarded{
+      settlement->feedbackId, successorFpa->feedbackProvenanceIdentity,
+      CWinSystemWayland::NativePresentationFeedback::Result::DISCARDED, {}, 16666667, 3};
+  discarded.surfaceIdentityAtSubmission = surface;
+  // Deliver the compositor result; the fixture must recover the production-bound witness.
+  Access::DeliverNativePresentationFeedback(system, discarded);
+  Access::ConsumeNativePresentationFeedback(system);
+  EXPECT_FALSE(activation.SurfaceCarriesCommittedDescription(surface));
+  EXPECT_FALSE(activation.SdrDescriptionSettlement());
+  EXPECT_FALSE(activation.CommittedLinearSdrReferenceWhiteNits(surface).has_value());
+}
+} // namespace
+
+TEST_F(VulkanNativeRuntimeBuilderTest, LinearSdrGuiStartupAttachesBeforeFirstPresentAndSettles)
+{
+  RunJoinedLinearSdrActivation(LinearSdrJoinedCase::STARTUP);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       LinearSdrGuiOnlyReplacementAttachesItsOwnDescriptionWithoutUnset)
+{
+  RunJoinedLinearSdrActivation(LinearSdrJoinedCase::GUI_ONLY_LINEAR_REPLACEMENT);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       ConventionalSdrSuccessorUnsetsCommittedLinearDescriptionInItsFirstCommit)
+{
+  RunJoinedLinearSdrActivation(LinearSdrJoinedCase::CONVENTIONAL_SDR_SUCCESSOR);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       LinearSdrInitialDrawableSupersessionReplacesMarshalledDescription)
+{
+  RunJoinedLinearSdrActivation(LinearSdrJoinedCase::INITIAL_DRAWABLE_SUPERSESSION);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       LinearSdrInitialAbandonmentPreservesPendingDescriptionBarrier)
+{
+  RunJoinedLinearSdrActivation(LinearSdrJoinedCase::INITIAL_ABANDONMENT);
 }

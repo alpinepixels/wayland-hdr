@@ -130,6 +130,8 @@ struct VulkanRuntimeStagedOutputRequestObservation
       REQUIRED,
       NOT_REQUIRED,
     } videoRenderTarget{VideoRenderTargetRequirement::REQUIRED};
+    std::optional<KODI::VIDEO::VideoOutputPreparationCandidateScope::NativeLinearSdrWitness>
+        nativeLinearSdr{};
 
     [[nodiscard]] bool IsValidFor(
         const KODI::WINDOWING::RuntimeOutputRequest& outputRequest) const noexcept
@@ -140,7 +142,11 @@ struct VulkanRuntimeStagedOutputRequestObservation
               : outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR
                     ? imageDescriptionResourceGeneration == 0
                     : false;
-      return outputRequest.IsValid() &&
+      const bool linearWitnessValid = !nativeLinearSdr ||
+          (outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+           presentationIdentity.output.range == KODI::VIDEO::OutputColorRange::FULL &&
+           nativeLinearSdr->IsValid());
+      return outputRequest.IsValid() && linearWitnessValid &&
              requestGeneration == outputRequest.generation &&
              outputRequest.participants ==
                  KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
@@ -296,8 +302,7 @@ private:
         preparation.gui.encoding == domain->guiEncoding &&
         preparation.gui.sdrReferenceWhiteNits > 0.0F &&
         (!scope.nativeLinearSdr ||
-         static_cast<double>(preparation.gui.sdrReferenceWhiteNits) ==
-             static_cast<double>(scope.nativeLinearSdr->referenceWhiteNits)) &&
+         scope.nativeLinearSdr->MatchesReferenceWhite(preparation.gui.sdrReferenceWhiteNits)) &&
         preparation.gui.range == scope.presentationIdentity.output.range &&
         preparation.gui.preparedResourceGeneration != 0;
     return scope.IsValid() && correlation.IsValid() && exactFrameAuthorization &&

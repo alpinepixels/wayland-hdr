@@ -764,7 +764,7 @@ TEST(TestVideoOutputPreparationCollector,
 TEST(TestVideoOutputPreparationCollector, LinearSdrScopePreservesSemanticDomainAndNativeWitness)
 {
   auto scope = SdrCandidateScope();
-  scope.nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{101, 100};
+  scope.nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{101, 220, 219.7096F};
   ASSERT_TRUE(scope.IsValid());
   const auto domain = ExpectedVideoGuiDomainContract(scope);
   ASSERT_TRUE(domain);
@@ -812,9 +812,80 @@ TEST(TestVideoOutputPreparationCollector, LinearSdrScopePreservesSemanticDomainA
   gui.sdrReferenceWhiteNits = 99.0F;
   EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
             OutputPreparationPublicationStatus::INVALID);
-  gui.sdrReferenceWhiteNits = 100.0F;
+  // Different logical values in the same integer bin are NOT equivalent candidate facts.
+  gui.sdrReferenceWhiteNits = 219.8F;
+  EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::INVALID);
+  gui.sdrReferenceWhiteNits = 219.7096F;
   EXPECT_EQ(authority.PublishCandidateGui(scope, gui).status,
             OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(LinearSdrWireReferenceWhiteNits(219.7096), 220U);
+  EXPECT_EQ(LinearSdrWireReferenceWhiteNits(219.49), 219U);
+  EXPECT_EQ(LinearSdrWireReferenceWhiteNits(203.0), 203U);
+  EXPECT_FALSE(LinearSdrWireReferenceWhiteNits(0.0));
+  EXPECT_FALSE(LinearSdrWireReferenceWhiteNits(0.49));
+  EXPECT_FALSE(LinearSdrWireReferenceWhiteNits(-1.0));
+  EXPECT_FALSE(LinearSdrWireReferenceWhiteNits(std::numeric_limits<double>::infinity()));
+  EXPECT_FALSE(LinearSdrWireReferenceWhiteNits(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(LinearSdrWireReferenceWhiteNits(4294967296.0));
+}
+
+TEST(TestVideoOutputPreparationCollector,
+     LinearSdrVideoFrameBindingSeparatesPhysicalDescriptionFromSemanticMetadata)
+{
+  auto scope = SdrCandidateScope();
+  scope.nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{
+      101, 220, 219.7096F};
+  ASSERT_TRUE(scope.IsValid());
+  auto frame = FrameAuthorization(scope);
+  // Reproduce the old renderer binding: the physical linear description exists,
+  // but placing it in the semantic metadata field invalidates frame admission.
+  frame.executionBinding.imageDescriptionResourceGeneration = 101;
+  EXPECT_FALSE(frame.IsValid());
+  frame.executionBinding.BindSemanticImageDescriptionResource(101);
+  ASSERT_TRUE(frame.IsValid());
+  EXPECT_EQ(frame.executionBinding.imageDescriptionResourceGeneration, 0U);
+  EXPECT_EQ(frame.candidateScope.nativeLinearSdr, scope.nativeLinearSdr);
+
+  VideoOutputPreparationAuthority authority;
+  ASSERT_TRUE(authority.BeginCandidate(scope));
+  auto surface = SdrSurface();
+  surface.channelDepth = 16;
+  ASSERT_EQ(authority.PublishCandidateSurface(scope, surface).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishCandidateImageDescription(scope, NativeSdrMetadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto gui = SdrGui();
+  gui.preparedResourceGeneration = scope.runtimeGeneration;
+  gui.sdrReferenceWhiteNits = 219.7096F;
+  ASSERT_EQ(authority.PublishCandidateGui(scope, gui).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto foreign = frame;
+  ++foreign.candidateScope.nativeLinearSdr->descriptionResourceGeneration;
+  EXPECT_NE(authority.PublishCandidateRenderTarget(foreign, SdrTarget()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(authority.PublishCandidateRenderTarget(frame, SdrTarget()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  auto environment = CandidateEnvironment();
+  environment.guiReferenceWhiteNits = gui.sdrReferenceWhiteNits;
+  ASSERT_TRUE(authority.PrepareCandidate(frame, CandidateAuthorization(scope), SdrOutput(),
+                                        scope.executionContextGeneration, environment).IsValid());
+  EXPECT_EQ(authority.PreparedCandidateFrameAuthorization(), std::optional{frame});
+  const OutputTransitionCorrelation correlation{{7}, 9};
+  ASSERT_TRUE(authority.BindCandidateCorrelation(frame, correlation));
+  EXPECT_EQ(authority.CandidateCorrelation(frame), std::optional{correlation});
+  EXPECT_FALSE(authority.CandidateCorrelation(foreign));
+
+  auto pq = FrameAuthorization(PqCandidateScope());
+  pq.executionBinding.BindSemanticImageDescriptionResource(101);
+  EXPECT_TRUE(pq.IsValid());
+  EXPECT_EQ(pq.executionBinding.imageDescriptionResourceGeneration, 101U);
+  auto conventional = FrameAuthorization(SdrCandidateScope());
+  conventional.executionBinding.BindSemanticImageDescriptionResource(0);
+  EXPECT_TRUE(conventional.IsValid());
+  auto gamescope = FrameAuthorization(GamescopeWsiCandidateScope());
+  gamescope.executionBinding.BindSemanticImageDescriptionResource(0);
+  EXPECT_TRUE(gamescope.IsValid());
 }
 
 TEST(TestVideoOutputPreparationCollector,

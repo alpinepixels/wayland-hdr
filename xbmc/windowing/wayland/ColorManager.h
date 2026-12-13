@@ -382,6 +382,9 @@ public:
       KODI::WINDOWING::PresentationDrawableGeneration drawable);
   [[nodiscard]] bool SetCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
+  [[nodiscard]] bool ReplaceCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& previous,
+      const WaylandCandidateImageDescriptionIdentity& successor);
   [[nodiscard]] bool ClearCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
   void UnsetSurface();
@@ -392,6 +395,12 @@ public:
       KODI::WINDOWING::PresentationDrawableGeneration drawable);
   void SetVulkanRuntimeOwnsSurfaceTransaction(bool ownsSurface);
   [[nodiscard]] bool IssueVulkanOwnedSdrUnset(
+      const WaylandSdrPresentationBinding& binding);
+  //! Settles the reserved Vulkan-owned SDR authority transition with an exact SDR presentation
+  //! whose commit carries the runtime's own attached linear SDR image description (FP16 linear
+  //! storage). The candidate attachment already marshalled for that commit is the physical
+  //! mutation; this never marshals unset_image_description(), which would discard it.
+  [[nodiscard]] bool BindVulkanOwnedSdrDescriptionPresentation(
       const WaylandSdrPresentationBinding& binding);
   [[nodiscard]] bool ReconcileVulkanOwnedSdrPresentation(
       const WaylandSdrPresentationBinding& binding, bool presented);
@@ -581,10 +590,17 @@ private:
     WaylandSdrTransitionLease lease;
     std::function<WaylandSdrTransitionQualification()> currentQualification;
     uint64_t ticketId{0};
+    // "unset" names the historical mutation. Since linear SDR, these record the reserved
+    // transition's one physical settlement mutation: an unset, or the exact commit carrying an
+    // already-marshalled linear SDR description (binding.surfaceRepresentation says which).
     bool unsetInProgress{false};
     bool unsetIssued{false};
     std::optional<WaylandSdrPresentationBinding> binding;
+    // Representation most recently placed on the surface by this transition's mutation.
+    WaylandSdrSurfaceRepresentation issuedRepresentation{WaylandSdrSurfaceRepresentation::UNSET};
   };
+  [[nodiscard]] bool IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBinding& binding,
+                                                   bool marshalUnset);
   std::optional<VulkanOwnedSdrTransition> m_vulkanOwnedSdrTransition;
   // Exact system-neutral successor and replacement qualification retained for
   // later platform-owner service; this is scheduling state, not output authority.

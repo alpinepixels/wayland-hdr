@@ -517,7 +517,9 @@ public:
       CRenderManager& renderManager,
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       const VulkanRuntimeFrameInput& input,
-      std::optional<VulkanOutputTargetHandle> retiredOutput = std::nullopt) noexcept;
+      std::optional<VulkanOutputTargetHandle> retiredOutput = std::nullopt,
+      std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget =
+          std::nullopt) noexcept;
   //! A native submission is an observation, not a new output or presentation permit.
   void NoteJoinedNativeSubmission(const VulkanCompletedSdrOutput& output) noexcept;
   [[nodiscard]] bool JoinedSelectionAlreadySubmitted(

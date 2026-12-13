@@ -91,8 +91,7 @@ bool MatchesLinearSdrCandidateDescription(
   return transform.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT) &&
          CandidateImageDescriptionIdentityMatches(runtime, description) &&
          description.parameters && description.parameters->IsLinearSdrDescription() &&
-         static_cast<double>(*description.parameters->linearSdrReferenceWhiteNits) ==
-             static_cast<double>(transform.sdrReferenceWhiteNits) &&
+         description.parameters->MatchesLinearSdrReferenceWhite(transform.sdrReferenceWhiteNits) &&
          description.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
          description.preparedResourceGeneration != 0 && description.physicalCompletionCount == 0 &&
          (description.state == WaylandCandidateImageDescriptionState::PENDING ||
@@ -183,13 +182,28 @@ VulkanRuntimeBundle::ProgressCandidateImageDescriptionRetirement() noexcept
     if (!owner)
       return Status::NOT_REQUIRED;
     if (!CandidateImageDescriptionIdentityMatches(*this, owner->GetSnapshot()))
+    {
+      CLog::Log(LOGERROR, "F10-SHUTDOWN stage=DESCRIPTION_IDENTITY_MISMATCH owner={}",
+                OwnerInstanceIdentity().value);
       return Status::IDENTITY_MISMATCH;
+    }
     if (CandidateImageDescriptionRetirementIsTerminal(*this))
       return Status::COMPLETE;
     if (m_candidateImageDescriptionAdmissionClosed)
       return Status::OWNER_ADMISSION_CLOSED;
 
     const auto result = owner->MarkStale();
+    const auto snapshot = owner->GetSnapshot();
+    const auto completion = owner->GetPhysicalCompletionRecord();
+    const auto physical = completion ? completion->GetSnapshot()
+                                     : KODI::WINDOWING::WAYLAND::WaylandImageDescriptionPhysicalCompletionSnapshot{};
+    CLog::Log(LOGINFO,
+              "F10-SHUTDOWN stage=DESCRIPTION_RETIRE owner={} result={} state={} attachment={} "
+              "generation={} completion={} count={} cleanup={} submission={}",
+              OwnerInstanceIdentity().value, static_cast<int>(result),
+              static_cast<int>(snapshot.state), static_cast<int>(snapshot.attachmentState),
+              snapshot.preparedResourceGeneration, physical.complete, physical.completionCount,
+              static_cast<int>(physical.cleanupState), static_cast<int>(physical.ownerTaskSubmission));
     if (CandidateImageDescriptionRetirementIsTerminal(*this))
       return Status::COMPLETE;
     switch (result)
@@ -366,6 +380,13 @@ bool VulkanRuntimeBundle::MarkReady(VulkanRuntimeCapabilities capabilities) noex
   m_capabilities = std::move(capabilities);
   m_state = VulkanRuntimeState::READY;
   return true;
+}
+
+bool VulkanRuntimeBundle::HasExactUnattachedLinearSdrDescription() const noexcept
+{
+  return m_candidateImageDescription &&
+         MatchesLinearSdrCandidateDescription(*this, m_outputTransform,
+                                              m_candidateImageDescription->GetSnapshot());
 }
 
 bool VulkanRuntimeBundle::Activate() noexcept
@@ -2159,10 +2180,13 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
     const VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh& refreshGamescopeAuthority) noexcept
 {
   VulkanRuntimeOutputRealizationResult result;
-  // The prepared linear graph is not yet a host presentation activation ticket.
-  // Do not retire a predecessor or commit a swapchain through the legacy SDR
-  // transition, which requires an unset surface description.
-  if (m_outputPrepared && m_outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+  // Linear SDR realizes its swapchain exactly like conventional SDR. Its surface description is
+  // not committed here: after realization the platform owner arms the runtime's existing
+  // candidate-description activation, and the first linear present requires the exact
+  // DESCRIPTION_MARSHALLED attachment (never an unset). Commit only while the runtime still owns
+  // its exact prepared, unattached linear description.
+  if (m_outputPrepared && m_outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+      !HasExactUnattachedLinearSdrDescription())
   {
     result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE;
     return result;
@@ -2299,6 +2323,9 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
   else if (pqRoute)
     result.waylandTargetStatus =
         m_native.wayland->CommitPresentation(swapchainGeneration, oldSwapchain);
+  else if (m_outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+    result.waylandTargetStatus = m_native.wayland->RealizeLinearSdrOutput(
+        m_outputTransform, m_pendingPresentationGeneration, swapchainGeneration, oldSwapchain);
   else
     result.waylandTargetStatus = m_native.wayland->RealizeOutput(
         m_outputTransform, m_pendingPresentationGeneration, swapchainGeneration, oldSwapchain);
@@ -5325,6 +5352,10 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   request.presentationFeedbackId = presentationFeedbackId;
   request.beforeNativePresent = beforeNativePresent;
   request.feedbackOwner = feedbackOwner;
+  // Bind the runtime's existing description owner on every linear present. The coordinator
+  // validates it at request admission and again at native issue; no candidate is created here.
+  if (request.realization.IsLinearSdrStorage())
+    request.linearDescription = m_candidateImageDescription;
   if (!candidateSdrPublication && IsActive() && presentationFeedbackId != 0 &&
       permitCallbacks.reserveIssue && output.workTicket && !output.fieldOutputOperation)
   {
@@ -5489,7 +5520,7 @@ bool VulkanRuntimeBundle::Reset(int width, int height) noexcept
   return true;
 }
 
-bool VulkanRuntimeBundle::ReleaseRetiredOutputTarget() noexcept
+bool VulkanRuntimeBundle::ReleaseRetiredOutputTarget(bool waitForFinalShutdown) noexcept
 {
   if (!m_nativeReady ||
       (m_state != VulkanRuntimeState::QUIESCENT && m_state != VulkanRuntimeState::RETIRING))
@@ -5508,8 +5539,10 @@ bool VulkanRuntimeBundle::ReleaseRetiredOutputTarget() noexcept
 
   // A permanently retiring output graph can now own native-held libplacebo wrappers.
   // Retain the graph while exact per-image host destruction readiness is pending.
-  if ((m_native.output && !m_native.output->Targets().PrepareForLibplaceboRetirement()) ||
-      (m_native.pqOutput && !m_native.pqOutput->Targets().PrepareForLibplaceboRetirement()))
+  if ((m_native.output &&
+       !m_native.output->Targets().PrepareForLibplaceboRetirement(waitForFinalShutdown)) ||
+      (m_native.pqOutput &&
+       !m_native.pqOutput->Targets().PrepareForLibplaceboRetirement(waitForFinalShutdown)))
     return false;
 
   // The frame coordinator and presentation graph borrow the persistent output graph. Tear

@@ -177,6 +177,7 @@ QualifyGuiOnlyOutputCandidate(
   bool surfaceQualified = false;
   bool imageDescriptionQualified = false;
   uint64_t imageDescriptionResourceGeneration = 0;
+  std::optional<VideoOutputPreparationCandidateScope::NativeLinearSdrWitness> nativeLinearSdr;
   VulkanCompositionWorkingMode expectedWorkingMode{};
   if (request.domain == RuntimeOutputDomain::HDR)
   {
@@ -219,14 +220,14 @@ QualifyGuiOnlyOutputCandidate(
   }
   else if (request.domain == RuntimeOutputDomain::SDR)
   {
-    // SDR has no candidate-owned Wayland image-description resource. Its I semantic is the
-    // canonical native SDR contract; keep the physical resource generation explicitly absent.
+    // SDR keeps its canonical I semantic. Linear SDR additionally owns a physical
+    // description; correlate that resource separately from the semantic metadata binding.
     if (candidate.OutputPolicy()->encoding != OutputSurfaceEncoding::SDR ||
         candidate.OutputPolicy()->outputPrimaries != OutputColorPrimaries::BT709 ||
         targetIdentity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
         targetIdentity.output.primaries != OutputColorPrimaries::BT709 ||
         targetIdentity.output.transfer != OutputColorTransfer::SDR ||
-        targetIdentity.output.targetEncoding != OutputEncoding::SDR_BT709 || imageDescriptionOwner ||
+        targetIdentity.output.targetEncoding != OutputEncoding::SDR_BT709 ||
         candidate.PqOutputContract())
       return std::nullopt;
 
@@ -235,7 +236,37 @@ QualifyGuiOnlyOutputCandidate(
                        realization.transfer == OutputColorTransfer::SDR &&
                        realization.range == targetIdentity.output.range &&
                        realization.channelDepth != 0 && realization.format != VK_FORMAT_UNDEFINED;
-    imageDescriptionQualified = true;
+    if (realization.IsLinearSdrStorage())
+    {
+      if (!imageDescriptionOwner ||
+          !candidate.OutputTransform().MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT))
+        return std::nullopt;
+      const auto description = imageDescriptionOwner->GetSnapshot();
+      using namespace KODI::WINDOWING::WAYLAND;
+      imageDescriptionQualified =
+          description.state == WaylandCandidateImageDescriptionState::READY &&
+          description.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
+          description.physicalCompletionCount == 0 &&
+          description.preparedResourceGeneration != 0 && description.parameters &&
+          description.parameters->IsLinearSdrDescription() &&
+          description.identity.runtimeCandidate == candidate.OwnerInstanceIdentity() &&
+          description.identity.runtimeGeneration == candidate.Generation() &&
+          description.identity.outputPolicy == policyIdentity &&
+          description.identity.surface == targetIdentity.surface &&
+          description.identity.drawable == targetIdentity.drawable &&
+          description.parameters->MatchesLinearSdrReferenceWhite(
+              candidate.OutputTransform().sdrReferenceWhiteNits) &&
+          candidate.OutputTransform().sdrReferenceWhiteNits ==
+              *candidate.OutputEnvironment()->guiReferenceWhiteNits;
+      if (imageDescriptionQualified)
+        nativeLinearSdr = VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{
+            description.preparedResourceGeneration,
+            *description.parameters->linearSdrReferenceWhiteNits,
+            candidate.OutputTransform().sdrReferenceWhiteNits};
+    }
+    else
+      imageDescriptionQualified = !imageDescriptionOwner &&
+          candidate.OutputTransform().sdrPixelTransfer == VulkanSdrPixelTransfer::BT1886;
     expectedWorkingMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
   }
   else
@@ -260,6 +291,7 @@ QualifyGuiOnlyOutputCandidate(
   result.presentationGeneration = PresentationTargetGeneration{targetGeneration};
   result.presentationIdentity = targetIdentity;
   result.imageDescriptionResourceGeneration = imageDescriptionResourceGeneration;
+  result.nativeLinearSdr = nativeLinearSdr;
   const auto* gui = candidate.GuiGraph();
   result.guiTargetPoolGeneration = gui ? gui->Targets().PoolGeneration() : 0;
   result.executionContextGeneration =
@@ -301,6 +333,7 @@ bool IsExactArmedGuiOnlyOutputCandidate(
          qualification->presentationIdentity == scope.presentationIdentity &&
          qualification->imageDescriptionResourceGeneration ==
              scope.imageDescriptionResourceGeneration &&
+         qualification->nativeLinearSdr == scope.nativeLinearSdr &&
          qualification->guiTargetPoolGeneration == scope.guiResourceGeneration &&
          qualification->executionContextGeneration == scope.executionContextGeneration &&
          surfaceOwner && surfaceOwner->SurfaceGeneration() == scope.surfaceResourceGeneration &&
@@ -1806,6 +1839,7 @@ bool VulkanRuntimeGenerationController::ArmStagedRuntimeOutputCandidate(
       qualification->presentationIdentity != scope.presentationIdentity ||
       qualification->imageDescriptionResourceGeneration !=
           scope.imageDescriptionResourceGeneration ||
+      qualification->nativeLinearSdr != scope.nativeLinearSdr ||
       qualification->guiTargetPoolGeneration != scope.guiResourceGeneration ||
       qualification->executionContextGeneration != scope.executionContextGeneration ||
       OutputPolicyGenerationIdentity{policy->authorityIdentity, policy->generation} !=
@@ -2058,6 +2092,7 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
       qualification->presentationIdentity == scope.presentationIdentity &&
       qualification->imageDescriptionResourceGeneration ==
           scope.imageDescriptionResourceGeneration &&
+      qualification->nativeLinearSdr == scope.nativeLinearSdr &&
       qualification->guiTargetPoolGeneration == scope.guiResourceGeneration &&
       qualification->executionContextGeneration == scope.executionContextGeneration;
   if (!resourcesMatch)
@@ -2936,6 +2971,16 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
         return VulkanRuntimeGenerationProgress::WAITING;
 
       const auto description = m_currentRuntime->ProgressCandidateImageDescriptionRetirement();
+      CLog::Log(LOGINFO,
+                "F10-SHUTDOWN stage=DESCRIPTION owner={} runtime={} result={} terminal={} "
+                "localQuiescent={} foundationQuiescent={} finalTerminal={} presentOutstanding={}",
+                m_currentRuntime->OwnerInstanceIdentity().value, m_currentRuntime->Generation(),
+                static_cast<int>(description),
+                m_currentRuntime->IsCandidateImageDescriptionRetirementTerminal(),
+                m_currentRuntime->IsLocallyQuiescent(),
+                m_currentRuntime->IsSharedFoundationQuiescent(),
+                m_currentRuntime->IsFinalShutdownTerminal(),
+                m_currentRuntime->HasOutstandingPresentationOwnership());
       if (description == VulkanRuntimeCandidateImageDescriptionRetirementStatus::OWNER_ADMISSION_CLOSED)
         return VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED;
       if (description == VulkanRuntimeCandidateImageDescriptionRetirementStatus::PENDING ||
@@ -2959,6 +3004,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       // completion. This is distinct from the runtime-local quiescence certificate above.
       const auto currentResources =
           m_host.ProgressRetiredRuntimeResourcesWithStatus(*m_currentRuntime);
+      CLog::Log(LOGINFO, "F10-SHUTDOWN stage=OWNER_RESOURCES owner={} result={} terminal={}",
+                m_currentRuntime->OwnerInstanceIdentity().value,
+                static_cast<int>(currentResources),
+                m_host.RetiredRuntimeResourcesTerminal(*m_currentRuntime));
       if (currentResources == VulkanRuntimeRetiredResourcesProgress::OWNER_ADMISSION_CLOSED)
         return VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED;
       if (currentResources != VulkanRuntimeRetiredResourcesProgress::COMPLETE)
@@ -2989,7 +3038,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       if (m_activeExecutionRecord && m_activeExecutionRecord->OutstandingLeases() != 0)
         return VulkanRuntimeGenerationProgress::WAITING;
       if (!RetireActive())
+      {
+        CLog::Log(LOGERROR, "F10-SHUTDOWN stage=RETIRE_ACTIVE result=REJECTED");
         return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+      }
+      CLog::Log(LOGINFO, "F10-SHUTDOWN stage=RETIRE_ACTIVE result=COMPLETE");
       if (m_state.CurrentState() == State::QUIESCING)
         static_cast<void>(m_state.MarkQuiescent());
     }
@@ -3216,6 +3269,10 @@ std::vector<uint64_t> VulkanRuntimeGenerationController::ShutdownProgressSnapsho
 VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinalShutdown() noexcept
 {
   RequestShutdown();
+  const auto unavailable = [](const char* reason) {
+    CLog::Log(LOGERROR, "F10-SHUTDOWN stage=FINAL_PROGRESS result=UNAVAILABLE reason={}", reason);
+    return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+  };
   const auto hasOutstandingExecutionLease = [this]() noexcept {
     return (m_activeExecutionRecord && m_activeExecutionRecord->OutstandingLeases() != 0) ||
            (m_retainedExecutionRecord && m_retainedExecutionRecord->OutstandingLeases() != 0) ||
@@ -3229,7 +3286,11 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
     const auto before = ShutdownProgressSnapshot();
     const auto result = Progress();
     if (result != VulkanRuntimeGenerationProgress::WAITING)
+    {
+      CLog::Log(LOGINFO, "F10-SHUTDOWN stage=CONTROLLER_PROGRESS result={} reason={}",
+                static_cast<int>(result), LastProgressFailureReason());
       return result;
+    }
     // Existing execution leases are an explicit external owner event. Do not turn their
     // retryable drain into terminal device authority or an owner-task wait; the lease holder must
     // return before the controller can retire the exact bundle.
@@ -3273,7 +3334,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
     {
       const auto observation = foundation->ObserveShutdown();
       if (!observation.commandPoolAvailable)
-        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        return unavailable("COMMAND_POOL_UNAVAILABLE");
       bool hasGraphOwnedCommand = false;
       for (const auto& obligation : observation.obligations)
       {
@@ -3283,7 +3344,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
         if (obligation.action != VulkanCommandShutdownAction::WAIT_EXACT_SUBMISSION)
           continue; // Give recording/discard operations back to their graph owner.
         if (!obligation.completion.IsValid())
-          return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+          return unavailable("INVALID_COMMAND_COMPLETION");
         // Waiting supplies evidence but must not release an executor-owned command slot.
         const auto waited = foundation->Completion().Wait(obligation.completion, UINT64_MAX);
         if (waited == VulkanCompletionPollStatus::PENDING)
@@ -3302,7 +3363,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
           if (!m_host.HasFinalShutdownAuthority(*runtime))
           {
             if (!m_host.AuthorizeFinalShutdownRuntime(*runtime))
-              return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+              return unavailable("COMMAND_WAIT_TERMINAL_AUTHORITY_REJECTED");
             madeVulkanProgress = true;
           }
           break;
@@ -3334,13 +3395,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
           if (!m_host.HasFinalShutdownAuthority(*runtime))
           {
             if (!m_host.AuthorizeFinalShutdownRuntime(*runtime))
-              return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+              return unavailable("FOUNDATION_TERMINAL_AUTHORITY_REJECTED");
             madeVulkanProgress = true;
           }
           break;
         case VulkanRuntimeFoundationShutdownProgress::PENDING:
         case VulkanRuntimeFoundationShutdownProgress::FAILED:
-          return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+          return unavailable("FOUNDATION_COMMAND_PROGRESS_FAILED");
       }
       if (madeVulkanProgress)
         break;
@@ -3367,21 +3428,39 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
       }
       // A pending acquired/submitted image or failed exact fence query has no final-shutdown
       // release certificate. Do not fall through to terminal device authority.
-      return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+      return unavailable("NATIVE_PRESENT_RELEASE_NOT_PROVEN");
     }
     if (madeVulkanProgress)
       continue;
 
-    switch (m_host.WaitForFinalShutdownOwnerTasks())
+    const auto ownerTasks = m_host.WaitForFinalShutdownOwnerTasks();
+    CLog::Log(LOGINFO, "F10-SHUTDOWN stage=OWNER_TASK_WAIT result={}",
+              static_cast<int>(ownerTasks));
+    switch (ownerTasks)
     {
       case VulkanRuntimeShutdownWaitStatus::COMPLETE:
         continue;
       case VulkanRuntimeShutdownWaitStatus::OWNER_UNAVAILABLE:
       case VulkanRuntimeShutdownWaitStatus::WOULD_DEADLOCK:
-        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        return unavailable("OWNER_TASK_WAIT_FAILED");
       case VulkanRuntimeShutdownWaitStatus::NO_PENDING_TASKS:
       {
-        // No exact completion or owner-task event can advance the unchanged final snapshot.
+        // The queue may already be idle because an accepted task completed between Progress()
+        // and WaitForFinalShutdownOwnerTasks(). Idle is not proof that no completion occurred.
+        // Re-enter the exact runtime owner once to consume its completion records before
+        // deciding there is no progress source. Do not loop on an unchanged snapshot.
+        const auto reobserved = Progress();
+        const bool changed = ShutdownProgressSnapshot() != before;
+        CLog::Log(LOGINFO, "F10-SHUTDOWN stage=OWNER_TASK_REOBSERVE result={} changed={}",
+                  static_cast<int>(reobserved), changed);
+        if (reobserved != VulkanRuntimeGenerationProgress::WAITING)
+          return reobserved;
+        if (hasOutstandingExecutionLease())
+          return VulkanRuntimeGenerationProgress::WAITING;
+        if (changed)
+          continue;
+
+        // No exact completion or owner-task event advanced the reobserved final snapshot.
         // This is the final-use-only point where device-idle authority may replace missing
         // completion evidence; normal IsQuiescent() remains untouched.
         bool authorized = false;
@@ -3391,13 +3470,13 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressFinal
           if (runtime->IsQuiescent() || m_host.HasFinalShutdownAuthority(*runtime))
             continue;
           if (!m_host.AuthorizeFinalShutdownRuntime(*runtime))
-            return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+            return unavailable("FINAL_TERMINAL_AUTHORITY_REJECTED");
           authorized = true;
           break;
         }
         if (authorized)
           continue;
-        return VulkanRuntimeGenerationProgress::UNAVAILABLE;
+        return unavailable("NO_EXACT_PROGRESS_SOURCE");
       }
       case VulkanRuntimeShutdownWaitStatus::OWNER_ADMISSION_CLOSED:
         return VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED;

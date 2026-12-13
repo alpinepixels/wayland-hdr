@@ -156,10 +156,34 @@ MakeWaylandAuthoritativeSdrUnsetOutputIdentity(const WaylandSdrUnsetOutputQualif
          SameActivationAuthorization(left.authorization, right.authorization);
 }
 
+// Physical surface representation that realized a committed SDR authority. SDR authority is
+// logical; a Vulkan runtime may realize it either with an unset surface description
+// (conventional nonlinear SDR storage) or with its exact runtime-owned linear BT.709 SDR image
+// description (FP16 extended-linear storage). Storage format alone never implies either.
+enum class WaylandSdrSurfaceRepresentation
+{
+  UNSET,
+  ATTACHED_LINEAR_SDR_DESCRIPTION,
+};
+
+// Existing authority that settles an exact SDR presentation binding.
+enum class WaylandSdrPresentationSettlementOwner
+{
+  // ColorManager's reserved SDR authority transition (lease, mutation ticket, commit).
+  OUTPUT_AUTHORITY_TRANSITION,
+  // A Vulkan runtime successor removing a description committed by its runtime predecessor
+  // while the logical SDR authority is unchanged. Settled only by the Vulkan surface
+  // description activation authority; it never commits output-authority state.
+  RUNTIME_DESCRIPTION_UNSET,
+};
+
 // Owner-sourced proof of an SDR unset that actually completed. This is never
 // constructed by the logical-model commit or by the Media Info observer.
 struct WaylandSdrCommittedPhysicalCompletion
 {
+  // UNSET unless the exact presented Vulkan binding committed an attached linear SDR
+  // description. Restoration must never reproduce a linear representation with an unset.
+  WaylandSdrSurfaceRepresentation surfaceRepresentation{WaylandSdrSurfaceRepresentation::UNSET};
   uint64_t ticketId{0};
   WaylandActivationMutationOutcome outcome{WaylandActivationMutationOutcome::INVALID};
   uint64_t surfaceMailboxRequestGeneration{0};
@@ -453,12 +477,20 @@ struct WaylandSdrPresentationBinding
   KODI::VIDEO::PresentationTargetIdentity targetIdentity;
   uint64_t swapchainGeneration{0};
   uint64_t imageGeneration{0};
+  // Physical representation carried by this exact submission and the authority that settles
+  // it. Defaults preserve the conventional ColorManager-reserved unset.
+  WaylandSdrSurfaceRepresentation surfaceRepresentation{WaylandSdrSurfaceRepresentation::UNSET};
+  WaylandSdrPresentationSettlementOwner settlementOwner{
+      WaylandSdrPresentationSettlementOwner::OUTPUT_AUTHORITY_TRANSITION};
 
   [[nodiscard]] bool IsValid() const
   {
     return feedbackId != 0 && surface.IsValid() && runtimeOwner.value != 0 &&
            runtimeGeneration != 0 && targetGeneration.IsValid() && targetIdentity.IsValid() &&
-           targetIdentity.surface == surface && swapchainGeneration != 0 && imageGeneration != 0;
+           targetIdentity.surface == surface && swapchainGeneration != 0 &&
+           imageGeneration != 0 &&
+           (settlementOwner != WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET ||
+            surfaceRepresentation == WaylandSdrSurfaceRepresentation::UNSET);
   }
   friend bool operator==(const WaylandSdrPresentationBinding&,
                          const WaylandSdrPresentationBinding&) = default;
@@ -1053,7 +1085,11 @@ public:
       const WaylandSdrTransitionQualification& currentQualification,
       const WaylandSdrPresentationBinding& binding)
   {
-    if (!binding.IsValid() || !ValidateSdrTransitionLease(lease, currentQualification))
+    // A runtime-only description unset is not an output-authority settlement witness.
+    if (!binding.IsValid() ||
+        binding.settlementOwner !=
+            WaylandSdrPresentationSettlementOwner::OUTPUT_AUTHORITY_TRANSITION ||
+        !ValidateSdrTransitionLease(lease, currentQualification))
       return false;
     std::scoped_lock lock(m_mutex);
     if (m_closed || !m_sdrTransition ||
@@ -1076,6 +1112,8 @@ public:
       const WaylandSdrPresentationBinding& binding)
   {
     if (!lease.IsValid() || ticketId == 0 || !binding.IsValid() ||
+        binding.settlementOwner !=
+            WaylandSdrPresentationSettlementOwner::OUTPUT_AUTHORITY_TRANSITION ||
         binding.surface != lease.qualification.desired.surfaceIdentity ||
         binding.targetIdentity.drawable != lease.qualification.desired.drawable ||
         binding.targetIdentity.output.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
@@ -1207,6 +1245,9 @@ public:
          (!presented || *m_sdrPresentationBinding != *presented || !presented->IsValid())) ||
         (!m_sdrPresentationBinding && presented))
       return {WaylandSdrTransitionCommitStatus::STALE, false};
+    if (presented && presented->settlementOwner !=
+                         WaylandSdrPresentationSettlementOwner::OUTPUT_AUTHORITY_TRANSITION)
+      return {WaylandSdrTransitionCommitStatus::INVALID, false};
     const bool resolvingDivergence = m_supersessionDivergence.has_value();
     if (resolvingDivergence &&
         (!IsExactConvergenceSuccessorLocked(
@@ -1257,6 +1298,8 @@ public:
     WaylandSdrCommittedPhysicalCompletion physicalProof;
     physicalProof.ticketId = evidence.ticketId;
     physicalProof.outcome = evidence.outcome;
+    if (presented)
+      physicalProof.surfaceRepresentation = presented->surfaceRepresentation;
     physicalProof.surfaceMailboxRequestGeneration = desired.surfaceMailboxRequestGeneration;
     physicalProof.surfaceLifetimeToken = desired.surfaceLifetimeToken;
     physicalProof.outputLifetimeGeneration = desired.outputLifetimeGeneration;

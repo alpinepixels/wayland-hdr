@@ -5653,10 +5653,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   using namespace KODI::WINDOWING;
   using namespace KODI::WINDOWING::WAYLAND;
 
-  // A ready description alone cannot authorize the legacy SDR transition.
-  enum class DescriptionCase { MISSING, WRONG_WHITE, WRONG_DRAWABLE, EXACT };
+  // F10: only the runtime's exact, unattached linear description admits the ordinary SDR
+  // swapchain commitment. No legacy unset transition and no presentation before attachment.
+  enum class DescriptionCase { MISSING, WRONG_WHITE, WRONG_DRAWABLE, RETIRED_AFTER_BUILD, EXACT };
   for (const auto scenario : {DescriptionCase::MISSING, DescriptionCase::WRONG_WHITE,
-                              DescriptionCase::WRONG_DRAWABLE, DescriptionCase::EXACT})
+                              DescriptionCase::WRONG_DRAWABLE,
+                              DescriptionCase::RETIRED_AFTER_BUILD, DescriptionCase::EXACT})
   {
     SCOPED_TRACE(static_cast<int>(scenario));
     KODI::RENDERING::VULKAN::TEST::NativeGraphState state;
@@ -5720,7 +5722,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     };
     auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
         recipe, KODI::RENDERING::VULKAN::TEST::GuiOnlySnapshot(recipe, 1), resolver, apis);
-    EXPECT_EQ(state.swapchainCreates, 0U);
+    EXPECT_EQ(state.swapchainCreates, 0U) << "building never realizes a swapchain";
     if (scenario == DescriptionCase::EXACT)
     {
       ASSERT_TRUE(result.Succeeded())
@@ -5732,24 +5734,102 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       ASSERT_TRUE(owner);
       EXPECT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::PENDING);
       EXPECT_TRUE(runtime.IsPreparedWithoutPresentation());
-      EXPECT_EQ(runtime.PresentationEligibility(), VulkanRuntimePresentationEligibility::BLOCKED);
-      EXPECT_FALSE(runtime.CommitPresentation(nullptr).Succeeded());
-      EXPECT_TRUE(runtime.IsPreparedWithoutPresentation());
       executor->Drain();
       ASSERT_EQ(backend.callbacks.size(), 1U);
       ASSERT_EQ(backend.callbacks.front().Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
       EXPECT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+
+      // F10: the exact unattached linear description makes the candidate eligible for the
+      // ordinary SDR swapchain commitment. Commitment does not touch the surface description.
+      EXPECT_TRUE(runtime.HasExactUnattachedLinearSdrDescription());
+      EXPECT_EQ(runtime.PresentationEligibility(), VulkanRuntimePresentationEligibility::ELIGIBLE);
+      // An unqualified transport caller cannot bypass the runtime's description gate.
+      ASSERT_TRUE(runtime.WaylandTarget());
+      EXPECT_EQ(runtime.WaylandTarget()->RealizeOutput(runtime.OutputTransform(), 1, 1),
+                VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT);
+      EXPECT_EQ(state.swapchainCreates, 0U);
+      const auto commit = runtime.CommitPresentation(nullptr);
+      ASSERT_TRUE(commit.Succeeded())
+          << static_cast<int>(commit.status) << " target="
+          << VulkanRuntimeWaylandTargetStatusToString(commit.waylandTargetStatus);
+      EXPECT_EQ(state.swapchainCreates, 1U) << "exactly one linear swapchain realization";
+      EXPECT_FALSE(runtime.IsPreparedWithoutPresentation());
+      ASSERT_TRUE(runtime.WaylandTarget());
+      EXPECT_TRUE(runtime.WaylandTarget()->Realization().IsLinearSdrStorage());
+      EXPECT_EQ(runtime.WaylandTarget()->Realization().format, VK_FORMAT_R16G16B16A16_SFLOAT);
+      EXPECT_EQ(runtime.OutputTransform().sdrPixelTransfer, VulkanSdrPixelTransfer::LINEAR);
+      EXPECT_EQ(owner->GetSnapshot().attachmentState,
+                WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED)
+          << "commitment never requests attachment; the platform activation authority does";
+      EXPECT_EQ(backend.facts.front()->setImageDescriptionCalls, 0U);
+      ASSERT_TRUE(runtime.Activate());
+
+      // Before the description is attached and marshalled, no linear frame may be presented:
+      // the runtime-level present has no issue-time description owner, and the request carries
+      // the exact description, which is not MARSHALLED.
+      ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(runtime, state));
+      const auto advanced = runtime.FrameCoordinator()->Advance(GuiOnlyFrameInput(runtime));
+      ASSERT_TRUE(advanced == VulkanRuntimeFrameCoordinatorStatus::PENDING ||
+                  advanced == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+          << static_cast<int>(advanced) << " fused="
+          << runtime.FrameCoordinator()->LastFusedOutputFailureForDiagnostics();
+      for (unsigned int i = 0; i < 16 && !runtime.OutputGraph()->Publication().Current(); ++i)
+      {
+        CompleteTimeline(state);
+        static_cast<void>(runtime.FrameCoordinator()->Reconcile());
+      }
+      ASSERT_TRUE(runtime.OutputGraph()->Publication().Current())
+          << runtime.FrameCoordinator()->LastFusedOutputJoinFailureForDiagnostics();
+      const auto& output = *runtime.OutputGraph()->Publication().Current();
+      EXPECT_EQ(output.sdrPixelTransfer, VulkanSdrPixelTransfer::LINEAR);
+      EXPECT_EQ(output.view.format, VK_FORMAT_R16G16B16A16_SFLOAT);
+      EXPECT_EQ(output.realizationGeneration, runtime.RealizationGeneration());
+      for (unsigned int i = 0; i < 16; ++i)
+      {
+        state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
+        runtime.ProgressNativeFrameWork();
+        const auto attempt = runtime.PresentCompletedNativeFrame();
+        EXPECT_NE(attempt.presentation,
+                  VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
+      }
+      EXPECT_EQ(state.presents, 0U) << "no native presentation before attachment";
+      EXPECT_EQ(state.swapchainCreates, 1U);
+      EXPECT_EQ(backend.facts.front()->setImageDescriptionCalls, 0U);
+      if (const auto& published = runtime.OutputGraph()->Publication().Current())
+      {
+        EXPECT_EQ(published->sdrPixelTransfer, VulkanSdrPixelTransfer::LINEAR);
+        EXPECT_EQ(published->view.format, VK_FORMAT_R16G16B16A16_SFLOAT);
+      }
+    }
+    else if (scenario == DescriptionCase::RETIRED_AFTER_BUILD)
+    {
+      // A description that stops being the exact unattached owner after build blocks commitment.
+      ASSERT_TRUE(result.Succeeded())
+          << static_cast<int>(result.outputRealization.status);
+      auto& runtime = *result.bundle;
+      ASSERT_TRUE(owner);
+      executor->Drain();
+      ASSERT_EQ(backend.callbacks.size(), 1U);
+      ASSERT_EQ(backend.callbacks.front().Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+      static_cast<void>(owner->MarkStale());
+      executor->Drain();
+      EXPECT_FALSE(runtime.HasExactUnattachedLinearSdrDescription());
       EXPECT_EQ(runtime.PresentationEligibility(), VulkanRuntimePresentationEligibility::BLOCKED);
-      EXPECT_FALSE(runtime.CommitPresentation(nullptr).Succeeded());
+      const auto commit = runtime.CommitPresentation(nullptr);
+      EXPECT_FALSE(commit.Succeeded());
+      EXPECT_EQ(commit.status,
+                VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE);
       EXPECT_FALSE(runtime.Activate());
       EXPECT_TRUE(runtime.IsPreparedWithoutPresentation());
       EXPECT_EQ(state.swapchainCreates, 0U);
+      EXPECT_EQ(state.presents, 0U);
       EXPECT_EQ(backend.facts.front()->setImageDescriptionCalls, 0U);
     }
     else
     {
       EXPECT_FALSE(result.Succeeded());
       EXPECT_EQ(result.outputRealization.status, VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT);
+      EXPECT_EQ(state.presents, 0U);
     }
     if (owner)
     {

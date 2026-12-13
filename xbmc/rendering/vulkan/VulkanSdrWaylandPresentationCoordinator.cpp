@@ -79,8 +79,7 @@ bool MatchesVulkanLinearSdrPresentationDescription(
                           ticket->outputPolicyAuthorityIdentity, ticket->outputPolicyGeneration})) &&
          referenceWhiteNits == realization.sdrReferenceWhiteNits &&
          description.parameters && description.parameters->IsLinearSdrDescription() &&
-         static_cast<double>(*description.parameters->linearSdrReferenceWhiteNits) ==
-             static_cast<double>(referenceWhiteNits) &&
+         description.parameters->MatchesLinearSdrReferenceWhite(referenceWhiteNits) &&
          description.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
          description.preparedResourceGeneration != 0 && description.physicalCompletionCount == 0 &&
          description.state == WaylandCandidateImageDescriptionState::READY &&

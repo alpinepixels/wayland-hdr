@@ -4,6 +4,7 @@
 #include "cores/VideoPlayer/VideoOutputContractBuilder.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"
+#include "cores/VideoPlayer/PresentationTargetUseCorrelation.h"
 #include "windowing/RuntimeOutputRequest.h"
 
 #include <optional>
@@ -33,6 +34,29 @@ struct VulkanNativeSdrVideoPreparationIdentity
     return source.IsPresentationAdmissible() && intentGeneration != 0 &&
            outputPolicy.IsValid() && presentationGeneration.IsValid() &&
            presentationIdentity.IsValid();
+  }
+  // Candidate preparation still requires its original source lifetime. Once the
+  // exact target is physically active, a newly admitted timeline can use the
+  // same immutable output contract. The caller must independently validate the
+  // current work ticket and source lifetime; this is not a frame authorization.
+  [[nodiscard]] bool MatchesJoinedSource(
+      const ::VideoPictureIdentity& currentSource,
+      const KODI::VIDEO::OutputPolicyGenerationIdentity& currentPolicy,
+      const KODI::VIDEO::PresentationTargetUseCorrelation& ticketTarget,
+      const std::optional<KODI::VIDEO::PresentationTargetUseCorrelation>& activeTarget)
+      const noexcept
+  {
+    if (!IsValid() || !currentSource.IsPresentationAdmissible() ||
+        outputPolicy != currentPolicy || !ticketTarget.IsValid() ||
+        ticketTarget.targetGeneration != presentationGeneration ||
+        ticketTarget.targetIdentity != presentationIdentity)
+      return false;
+    if (source.epoch == currentSource.epoch &&
+        source.timelineGeneration == currentSource.timelineGeneration)
+      return source.sequence <= currentSource.sequence;
+    return activeTarget == std::optional{ticketTarget} &&
+           currentSource.timelineGeneration > source.timelineGeneration &&
+           currentSource.epoch >= source.epoch;
   }
   friend bool operator==(const VulkanNativeSdrVideoPreparationIdentity&,
                          const VulkanNativeSdrVideoPreparationIdentity&) = default;

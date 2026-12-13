@@ -88,6 +88,20 @@ public:
     return true;
   }
 
+  //! Replace an exact pending writer on the same wl_surface after its drawable was superseded.
+  //! This is not a clear/set pair: unscoped writers remain excluded throughout.
+  [[nodiscard]] bool ReplaceCandidateAuthority(
+      const WaylandCandidateImageDescriptionIdentity& previous,
+      const WaylandCandidateImageDescriptionIdentity& successor) noexcept
+  {
+    if (!m_candidate || *m_candidate != previous || !successor.IsValid() ||
+        previous.surface != m_surface || successor.surface != m_surface ||
+        previous.drawable == successor.drawable || successor.drawable != m_drawable)
+      return false;
+    m_candidate = successor;
+    return true;
+  }
+
   [[nodiscard]] bool ClearCandidateAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity) noexcept
   {
@@ -545,6 +559,9 @@ private:
   mutable std::mutex m_mutex;
   WaylandImageDescriptionPreparationState m_state{WaylandImageDescriptionPreparationState::ABSENT};
   uint32_t m_physicalCompletionCount{0};
+  // Destroying a description resource does not undo a marshalled wl_surface mutation.
+  WaylandCandidateImageDescriptionAttachmentState m_completedAttachmentState{
+      WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED};
   std::shared_ptr<CWaylandImageDescriptionPhysicalLifetime> m_physicalLifetime;
   std::shared_ptr<CWaylandImageDescriptionPhysicalCompletionRecord> m_completionRecord;
 };

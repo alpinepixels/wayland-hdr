@@ -152,6 +152,31 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::RealizeOutput(
   return CommitPresentation(swapchainGeneration, oldSwapchain);
 }
 
+VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::RealizeLinearSdrOutput(
+    const VulkanOutputTransformContract& contract,
+    uint64_t presentationGeneration,
+    uint64_t swapchainGeneration,
+    VkSwapchainKHR oldSwapchain)
+{
+  if (contract.sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR || !m_foundation ||
+      !m_surface || !m_surface->IsValid() || m_target.IsReady())
+    return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
+  // Refresh transport facts at native realization; a revoked FP16 format is not
+  // permission to create a nonlinear swapchain under the linear output graph.
+  VulkanWaylandSurfaceSnapshot current;
+  if (!QuerySurfaceFacts(m_foundation->Device().PhysicalDevice(), m_surface->Surface(),
+                         m_surfaceFacts.generation, m_foundation->Instance(), current,
+                         m_surfaceFactsApi))
+    return VulkanRuntimeWaylandTargetStatus::SURFACE_FACTS_FAILED;
+  m_surfaceFacts = std::move(current);
+  const auto prepared = PrepareOutput(contract, presentationGeneration);
+  if (prepared != VulkanRuntimeWaylandTargetStatus::SUCCESS)
+    return prepared;
+  if (!m_realization.IsLinearSdrStorage())
+    return VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT;
+  return CommitPresentationImpl(swapchainGeneration, oldSwapchain, nullptr, nullptr, true);
+}
+
 VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PrepareOutput(
     const VulkanOutputTransformContract& contract, uint64_t presentationGeneration)
 {
@@ -381,7 +406,8 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
     uint64_t swapchainGeneration,
     VkSwapchainKHR oldSwapchain,
     const VulkanGamescopePqSignalCertificate* gamescopeCertificate,
-    const GamescopePqAuthorityRefresh* refreshLiveAuthority)
+    const GamescopePqAuthorityRefresh* refreshLiveAuthority,
+    bool linearSdrCommitAuthorized)
 {
   if (m_foundation &&
       m_foundation->Device().QueueAuthority().IsClosedForTerminalTeardown())
@@ -390,9 +416,12 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
       m_presentationGeneration == 0 || swapchainGeneration == 0 ||
       swapchainGeneration == std::numeric_limits<uint64_t>::max())
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
-  // The ordinary SDR owner currently unsets the image description. A linear transport
-  // candidate is not permission to present through that nonlinear transition.
-  if (m_realization.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+  // Generic transport callers remain unable to realize linear SDR. The runtime's
+  // private realization path has already qualified its exact description owner.
+  // First native issue independently requires the marshalled attachment.
+  if ((m_realization.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR) !=
+          linearSdrCommitAuthorized ||
+      (linearSdrCommitAuthorized && !m_realization.IsLinearSdrStorage()))
     return VulkanRuntimeWaylandTargetStatus::STALE_PRESENTATION_FORMAT;
   // The Gamescope route requires its *explicit* policy and live owner reader.
   // A null HDR metadata payload is never permission to omit it.

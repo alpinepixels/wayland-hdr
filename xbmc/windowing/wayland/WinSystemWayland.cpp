@@ -2016,6 +2016,14 @@ bool CWinSystemWayland::SetCandidatePqAttachmentAuthority(
          m_colorManager->SetCandidatePqAttachmentAuthority(identity);
 }
 
+bool CWinSystemWayland::ReplaceCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& previous,
+    const WaylandCandidateImageDescriptionIdentity& successor)
+{
+  return m_colorManager &&
+         m_colorManager->ReplaceCandidatePqAttachmentAuthority(previous, successor);
+}
+
 bool CWinSystemWayland::ClearCandidatePqAttachmentAuthority(
     const WaylandCandidateImageDescriptionIdentity& identity)
 {
@@ -2040,6 +2048,12 @@ bool CWinSystemWayland::IssueVulkanOwnedSdrUnset(
     const WaylandSdrPresentationBinding& binding)
 {
   return m_colorManager && m_colorManager->IssueVulkanOwnedSdrUnset(binding);
+}
+
+bool CWinSystemWayland::BindVulkanOwnedSdrDescriptionPresentation(
+    const WaylandSdrPresentationBinding& binding)
+{
+  return m_colorManager && m_colorManager->BindVulkanOwnedSdrDescriptionPresentation(binding);
 }
 
 bool CWinSystemWayland::ReconcileVulkanOwnedSdrPresentation(

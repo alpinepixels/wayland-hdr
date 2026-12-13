@@ -364,6 +364,7 @@ public:
   bool holdRetiredResources{};
   const VulkanRuntimeBundle* failRetiredResourcesFor{};
   bool ownerTaskPending{};
+  bool ownerTaskCompletesBeforeWait{};
   bool outputTransitionPending{};
   bool allowActiveSuccessorPreparation{};
   bool nativeDisplayMutationInProgress{};
@@ -580,6 +581,13 @@ public:
   {
     ++finalOwnerWaitCalls;
     calls.emplace_back("final_owner_wait");
+    if (ownerTaskCompletesBeforeWait)
+    {
+      ownerTaskCompletesBeforeWait = false;
+      ownerTaskPending = false;
+      holdRetiredResources = false;
+      return VulkanRuntimeShutdownWaitStatus::NO_PENDING_TASKS;
+    }
     if (ownerTaskPending)
     {
       ownerTaskPending = false;
@@ -4786,6 +4794,45 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   EXPECT_LT(std::find(host.calls.begin(), host.calls.end(), "retired_resources_progress"),
             std::find(host.calls.begin(), host.calls.end(), "retire"));
   EXPECT_EQ(controller.CurrentExecutionRuntime(), nullptr);
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       FinalShutdownReobservesExactOwnerCompletionWhenQueueAlreadyIdle)
+{
+  PublishInitial();
+  auto* const runtime = controller.CurrentExecutionRuntime();
+  ASSERT_NE(runtime, nullptr);
+  host.holdRetiredResources = true;
+  host.ownerTaskCompletesBeforeWait = true;
+
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(host.finalOwnerWaitCalls, 1U);
+  EXPECT_EQ(host.retired.size(), 1U);
+  EXPECT_EQ(controller.CurrentExecutionRuntime(), nullptr);
+  ASSERT_GE(host.retiredResourceProgressOwners.size(), 2U);
+  EXPECT_TRUE(std::all_of(host.retiredResourceProgressOwners.begin(),
+                         host.retiredResourceProgressOwners.end(),
+                         [runtime](const auto* owner) { return owner == runtime; }));
+}
+
+TEST_F(VulkanRuntimeGenerationControllerTest,
+       FinalShutdownIdleQueueWithoutCompletionDoesNotRetireOrSpin)
+{
+  PublishInitial();
+  auto* const runtime = controller.CurrentExecutionRuntime();
+  ASSERT_NE(runtime, nullptr);
+  host.holdRetiredResources = true;
+
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::UNAVAILABLE);
+  EXPECT_EQ(host.finalOwnerWaitCalls, 1U);
+  EXPECT_TRUE(host.retired.empty());
+  EXPECT_FALSE(host.RetiredRuntimeResourcesTerminal(*runtime));
+
+  // The exact external owner may subsequently complete; the failed observation must not
+  // fabricate completion or discard the runtime before then.
+  host.holdRetiredResources = false;
+  EXPECT_EQ(controller.ProgressFinalShutdown(), VulkanRuntimeGenerationProgress::SHUTDOWN);
+  EXPECT_EQ(host.retired.size(), 1U);
 }
 
 TEST_F(VulkanRuntimeGenerationControllerTest, TwoCompleteReplacementTransactionsAdvanceRuntimeIdentityTwice)

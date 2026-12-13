@@ -450,3 +450,30 @@ TEST(VulkanOutputTransformContractTest, RejectsNativeDolbyVisionAndEightBitTarge
                 .status,
             VulkanOutputTransformResolveStatus::UNSUPPORTED_TARGET_FORMAT);
 }
+
+TEST(VulkanOutputTransformContractTest, JoinedSdrSeekRequiresExactPhysicallyActiveTarget)
+{
+  const PresentationTargetOutputProjection projection{
+      OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709, OutputColorTransfer::SDR,
+      OutputColorRange::FULL, OutputEncoding::SDR_BT709};
+  const auto format = BuildPresentationTargetFormatAlphaRequirements(projection);
+  ASSERT_TRUE(format);
+  const auto identity = BuildPresentationTargetIdentity(
+      KODI::WINDOWING::PresentationSurfaceIdentity{5},
+      KODI::WINDOWING::PresentationDrawableGeneration{6}, projection, *format);
+  ASSERT_TRUE(identity);
+  const VulkanNativeSdrVideoPreparationIdentity preparation{{2, 21, 3}, 17, {9, 3}, {22}, *identity};
+  const PresentationTargetUseCorrelation target{{22}, *identity};
+  ASSERT_TRUE(preparation.IsValid());
+  EXPECT_TRUE(preparation.MatchesJoinedSource({2, 22, 3}, {9, 3}, target, std::nullopt));
+  EXPECT_FALSE(preparation.MatchesJoinedSource({2, 20, 3}, {9, 3}, target, target));
+  EXPECT_FALSE(preparation.MatchesJoinedSource({3, 1, 4}, {9, 3}, target, std::nullopt));
+  EXPECT_TRUE(preparation.MatchesJoinedSource({3, 1, 4}, {9, 3}, target, target));
+  EXPECT_TRUE(preparation.MatchesJoinedSource({12, 1, 13}, {9, 3}, target, target));
+  EXPECT_FALSE(preparation.MatchesJoinedSource({1, 1, 2}, {9, 3}, target, target));
+  EXPECT_FALSE(preparation.MatchesJoinedSource({3, 1, 4}, {9, 4}, target, target));
+  auto wrong = target;
+  ++wrong.targetGeneration.value;
+  EXPECT_FALSE(preparation.MatchesJoinedSource({3, 1, 4}, {9, 3}, target, wrong));
+  EXPECT_FALSE(preparation.MatchesJoinedSource({3, 1, 4}, {9, 3}, wrong, wrong));
+}

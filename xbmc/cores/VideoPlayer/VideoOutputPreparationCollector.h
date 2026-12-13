@@ -223,7 +223,18 @@ struct VideoOutputPreparationCandidateScope
   struct NativeLinearSdrWitness
   {
     uint64_t descriptionResourceGeneration{};
-    uint32_t referenceWhiteNits{};
+    uint32_t referenceWhiteNits{}; // exact integer protocol value
+    float logicalReferenceWhiteNits{}; // exact unquantized policy value
+
+    [[nodiscard]] bool IsValid() const noexcept
+    {
+      return descriptionResourceGeneration != 0 && referenceWhiteNits != 0 &&
+             LinearSdrWireReferenceWhiteNits(logicalReferenceWhiteNits) == referenceWhiteNits;
+    }
+    [[nodiscard]] bool MatchesReferenceWhite(float white) const noexcept
+    {
+      return IsValid() && white == logicalReferenceWhiteNits;
+    }
     friend bool operator==(const NativeLinearSdrWitness&, const NativeLinearSdrWitness&) = default;
   };
   std::optional<NativeLinearSdrWitness> nativeLinearSdr{};
@@ -348,8 +359,7 @@ ExpectedVideoGuiDomainContract(const VideoOutputPreparationCandidateScope& scope
     if (!contract || scope.gamescopeWsiHdr10 ||
         contract->surfaceEncoding != OutputSurfaceEncoding::SDR ||
         scope.presentationIdentity.output.range != OutputColorRange::FULL ||
-        scope.nativeLinearSdr->descriptionResourceGeneration == 0 ||
-        scope.nativeLinearSdr->referenceWhiteNits == 0)
+        !scope.nativeLinearSdr->IsValid())
       return std::nullopt;
     contract->surfaceChannelDepth = 16;
   }
@@ -546,9 +556,15 @@ struct RuntimeOutputCandidateScope
   uint32_t outputWidth{};
   uint32_t outputHeight{};
   uint64_t executionContextGeneration{};
+  // Keep the semantic SDR metadata resource absent; seal the physical description separately.
+  std::optional<VideoOutputPreparationCandidateScope::NativeLinearSdrWitness> nativeLinearSdr{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
+    const bool linearWitnessValid = !nativeLinearSdr ||
+        (request.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+         presentationIdentity.output.range == OutputColorRange::FULL &&
+         nativeLinearSdr->IsValid());
     const bool imageDescriptionRequirementMatches =
         request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR
             ? imageDescriptionResourceGeneration != 0 &&
@@ -568,7 +584,7 @@ struct RuntimeOutputCandidateScope
            presentationGeneration.IsValid() && presentationIdentity.IsValid() &&
            runtimeCandidateOwner.IsValid() && runtimeGeneration != 0 && outputPolicy.IsValid() &&
            outputEnvironment.IsValid() && surfaceResourceGeneration != 0 &&
-           imageDescriptionRequirementMatches && guiResourceGeneration != 0 &&
+           imageDescriptionRequirementMatches && linearWitnessValid && guiResourceGeneration != 0 &&
            outputWidth != 0 && outputHeight != 0 && executionContextGeneration != 0;
   }
   friend bool operator==(const RuntimeOutputCandidateScope&,

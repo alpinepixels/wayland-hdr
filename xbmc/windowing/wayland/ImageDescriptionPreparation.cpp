@@ -827,9 +827,10 @@ CWaylandImageDescriptionPreparation::CandidateAttachmentState() const
   {
     std::unique_lock lock(m_mutex);
     lifetime = m_physicalLifetime;
+    if (!lifetime)
+      return m_completedAttachmentState;
   }
-  return lifetime ? lifetime->CandidateAttachmentState()
-                  : WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED;
+  return lifetime->CandidateAttachmentState();
 }
 
 WaylandImageDescriptionPromotionTransferResult
@@ -934,6 +935,8 @@ void CWaylandImageDescriptionPreparation::HandlePhysicalComplete(uint64_t genera
     return;
   m_state = WaylandImageDescriptionPreparationState::COMPLETE;
   ++m_physicalCompletionCount;
+  if (m_physicalLifetime)
+    m_completedAttachmentState = m_physicalLifetime->CandidateAttachmentState();
   m_physicalLifetime.reset();
 }
 

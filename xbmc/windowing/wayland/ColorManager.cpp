@@ -298,6 +298,14 @@ public:
     return !m_closed && m_surface && m_writeGate.SetCandidateAuthority(identity);
   }
 
+  [[nodiscard]] bool ReplaceCandidateAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& previous,
+      const WaylandCandidateImageDescriptionIdentity& successor)
+  {
+    std::scoped_lock lock(m_mutex);
+    return !m_closed && m_surface && m_writeGate.ReplaceCandidateAuthority(previous, successor);
+  }
+
   [[nodiscard]] bool ClearCandidateAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity)
   {
@@ -1824,6 +1832,14 @@ bool CColorManager::SetCandidatePqAttachmentAuthority(
          m_restorationSurfaceTarget->SetCandidateAttachmentAuthority(identity);
 }
 
+bool CColorManager::ReplaceCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity& previous,
+    const WaylandCandidateImageDescriptionIdentity& successor)
+{
+  return m_restorationSurfaceTarget &&
+         m_restorationSurfaceTarget->ReplaceCandidateAttachmentAuthority(previous, successor);
+}
+
 bool CColorManager::ClearCandidatePqAttachmentAuthority(
     const WaylandCandidateImageDescriptionIdentity& identity)
 {
@@ -2277,6 +2293,22 @@ void CColorManager::ScheduleQualifiedLkgRestoration(
   const auto operation = active->state == WaylandAuthoritativeActiveOutputState::IMAGE_DESCRIPTION_ACTIVE
                              ? WaylandActivationMutationOperation::HDR_LKG_RESTORATION
                              : WaylandActivationMutationOperation::SDR_UNSET_RESTORATION;
+  // A committed SDR authority realized by a Vulkan runtime's attached linear SDR description
+  // cannot be restored by unset_image_description(): that would present the runtime's linear
+  // pixels as nonlinear SDR. Its description belongs to the runtime candidate owner, not to
+  // this restoration path. Leave the obligation unclaimed (fail closed, no native mutation).
+  if (operation == WaylandActivationMutationOperation::SDR_UNSET_RESTORATION &&
+      active->sdrPhysicalCompletion &&
+      active->sdrPhysicalCompletion->surfaceRepresentation ==
+          WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION)
+  {
+    CLog::Log(LOGERROR,
+              "WAYLAND-SDR-RESTORATION result=UNSUPPORTED_LINEAR_SDR_PREDECESSOR surface={} "
+              "drawable={}; restoration not attempted",
+              active->sdrPhysicalCompletion->surface.generation,
+              active->sdrPhysicalCompletion->drawable.value);
+    return;
+  }
   const WaylandOutputMutationQualification qualification{operation, active->identity};
   WaylandActiveOutputRestorationLease lease;
   if (m_activeOutputTransactionCoordinator->ClaimRestoration(qualification, lease) !=
@@ -3456,6 +3488,13 @@ bool CColorManager::SetCandidatePqAttachmentAuthority(
   return false;
 }
 
+bool CColorManager::ReplaceCandidatePqAttachmentAuthority(
+    const WaylandCandidateImageDescriptionIdentity&,
+    const WaylandCandidateImageDescriptionIdentity&)
+{
+  return false;
+}
+
 bool CColorManager::ClearCandidatePqAttachmentAuthority(
     const WaylandCandidateImageDescriptionIdentity& /*identity*/)
 {
@@ -3661,6 +3700,27 @@ void CColorManager::SetVulkanRuntimeOwnsSurfaceTransaction(bool ownsSurface)
 
 bool CColorManager::IssueVulkanOwnedSdrUnset(const WaylandSdrPresentationBinding& binding)
 {
+  if (binding.surfaceRepresentation != WaylandSdrSurfaceRepresentation::UNSET ||
+      binding.settlementOwner !=
+          WaylandSdrPresentationSettlementOwner::OUTPUT_AUTHORITY_TRANSITION)
+    return false;
+  return IssueVulkanOwnedSdrSettlement(binding, true);
+}
+
+bool CColorManager::BindVulkanOwnedSdrDescriptionPresentation(
+    const WaylandSdrPresentationBinding& binding)
+{
+  if (binding.surfaceRepresentation !=
+          WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION ||
+      binding.settlementOwner !=
+          WaylandSdrPresentationSettlementOwner::OUTPUT_AUTHORITY_TRANSITION)
+    return false;
+  return IssueVulkanOwnedSdrSettlement(binding, false);
+}
+
+bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBinding& binding,
+                                                  bool marshalUnset)
+{
   std::unique_lock lock(m_vulkanSdrTransitionMutex);
   if (!m_vulkanRuntimeOwnsSurfaceTransaction || !binding.IsValid() ||
       !m_vulkanOwnedSdrTransition)
@@ -3713,6 +3773,33 @@ bool CColorManager::IssueVulkanOwnedSdrUnset(const WaylandSdrPresentationBinding
 
   if (pending.unsetIssued)
   {
+    // A DISCARDED witness was released and a later exact SDR presentation now carries the
+    // issued mutation. If that presentation needs an untagged surface but this transition last
+    // placed an attached linear description, the unset must be marshalled for this commit;
+    // reusing the earlier mutation would present nonlinear pixels as linear.
+    if (marshalUnset &&
+        pending.issuedRepresentation != WaylandSdrSurfaceRepresentation::UNSET)
+    {
+      const auto ticketId = pending.ticketId;
+      const auto lease = pending.lease;
+      lock.unlock();
+      const bool unset = UnsetRuntimeSurfaceImageDescription(binding.surface,
+                                                             binding.targetIdentity.drawable);
+      lock.lock();
+      if (!m_vulkanOwnedSdrTransition || m_vulkanOwnedSdrTransition->ticketId != ticketId)
+        return false;
+      if (!unset)
+      {
+        static_cast<void>(
+            m_activeOutputTransactionCoordinator->ClearSdrTransitionPresentationBinding(lease,
+                                                                                         binding));
+        return false;
+      }
+      m_vulkanOwnedSdrTransition->issuedRepresentation = WaylandSdrSurfaceRepresentation::UNSET;
+      m_vulkanOwnedSdrTransition->binding = binding;
+      return true;
+    }
+    pending.issuedRepresentation = binding.surfaceRepresentation;
     pending.binding = binding;
     return true;
   }
@@ -3736,6 +3823,15 @@ bool CColorManager::IssueVulkanOwnedSdrUnset(const WaylandSdrPresentationBinding
   }
   pending.ticketId = claim.ticketId;
   pending.binding = binding;
+  if (!marshalUnset)
+  {
+    // The exact linear SDR description was marshalled by its candidate owner for this commit
+    // (the caller proved DESCRIPTION_MARSHALLED or an already-committed equivalent). That is the
+    // reservation's physical mutation; an unset here would replace it with an untagged surface.
+    pending.unsetIssued = true;
+    pending.issuedRepresentation = binding.surfaceRepresentation;
+    return true;
+  }
   pending.unsetInProgress = true;
   const auto lease = pending.lease;
 
@@ -3761,6 +3857,7 @@ bool CColorManager::IssueVulkanOwnedSdrUnset(const WaylandSdrPresentationBinding
   }
   currentPending.unsetInProgress = false;
   currentPending.unsetIssued = true;
+  currentPending.issuedRepresentation = WaylandSdrSurfaceRepresentation::UNSET;
   return true;
 }
 

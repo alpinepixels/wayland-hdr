@@ -63,6 +63,8 @@ struct FakeState
   bool wrapSucceeds{true};
   bool holdSucceeds{true};
   bool guiTextureBusy{};
+  bool gpuFailed{};
+  bool failGpuOnTexturePoll{};
   std::vector<bool> guiTexturePollResults;
   int guiWrapCalls{};
   int guiDropCalls{};
@@ -197,6 +199,8 @@ bool FakePollGuiTexture(pl_gpu, pl_tex texture, uint64_t timeout)
   g_state->guiTexturePollHandles.push_back(texture);
   g_state->guiTexturePollTimeouts.push_back(timeout);
   g_state->guiTexturePollSawNativeHeld.push_back(g_state->nativeHeld[texture]);
+  if (g_state->failGpuOnTexturePoll)
+    g_state->gpuFailed = true;
   return index < g_state->guiTexturePollResults.size()
              ? g_state->guiTexturePollResults[index]
              : g_state->guiTextureBusy;
@@ -270,7 +274,8 @@ VulkanLibplaceboApi Api()
           FakeCreateGuiOwnershipSemaphore,
           FakeDestroyGuiOwnershipSemaphore,
           FakePollGuiTexture,
-          FakeFlushOutput};
+          FakeFlushOutput,
+          [](pl_gpu) { return g_state->gpuFailed; }};
 }
 
 GraphicsExecutionContextIdentity Identity(uint64_t generation = 17)
@@ -1207,6 +1212,76 @@ TEST_F(VulkanLibplaceboGuiImageTest, OutputWriteReusesExactAllocationAndWaitsFor
   pool.reset();
   EXPECT_EQ(imageState.imageDestroy, 1);
   EXPECT_EQ(imageState.viewDestroy, 1);
+  EXPECT_TRUE(backend.backend->TryShutdown());
+}
+
+TEST_F(VulkanLibplaceboGuiImageTest, FinalOutputRetirementWaitsForExactReleasedWrapper)
+{
+  auto device = MakeDevice();
+  auto backend = CreateVulkanLibplaceboBackend(*device, Api());
+  ASSERT_TRUE(backend.Succeeded());
+  ASSERT_TRUE(Bind(*backend.backend));
+  auto completionApi = TEST::CompletionApi();
+  completionApi.queueSubmit = CaptureOutputMarker;
+  VulkanCompletionAuthority completion(DeviceHandle, device->QueueAuthority(), Identity(), {3, 0},
+                                       UINT64_MAX, completionApi);
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCommandPool commands(DeviceHandle, device->QueueAuthority(), Identity(), {3, 0}, 1,
+                             TEST::CommandApi());
+  constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+  auto native = MakeImage(Identity(), VK_FORMAT_R8G8B8A8_UNORM, usage);
+  ASSERT_TRUE(native);
+  targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(std::move(native), commands,
+                                                               completion, Identity(), TEST::OffscreenApi()));
+  auto pool = std::make_unique<VulkanOutputTargetPool>(std::move(targets), completion, Identity(),
+                                                      VkExtent2D{64, 48}, VK_FORMAT_R8G8B8A8_UNORM, 1);
+  ASSERT_TRUE(pool->IsValid());
+  // This fixture defaults to counter 2; a fresh completion semaphore starts at zero.
+  imageState.counter = 0;
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto texture = lease.BeginLibplaceboWrite(*backend.backend);
+  ASSERT_NE(texture, nullptr);
+  EXPECT_FALSE(pool->PrepareForLibplaceboRetirement(true));
+  EXPECT_TRUE(state.guiTexturePollHandles.empty());
+  ASSERT_EQ(lease.FinishLibplaceboWrite(), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(state.markerSignalValue, 1U);
+  EXPECT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::PENDING);
+  imageState.counter = state.markerSignalValue;
+  ASSERT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  ASSERT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  ASSERT_FALSE(pool->HasOutstandingOwnership());
+  const auto releasesBeforeRetirement = state.guiReleases.size();
+  state.guiTexturePollResults = {true, true, false};
+  state.failGpuOnTexturePoll = true;
+  // Failure during the first exact wait must retain the wrapper, semaphore,
+  // native allocation and the already-issued release (no duplicate release).
+  EXPECT_FALSE(pool->PrepareForLibplaceboRetirement(true));
+  EXPECT_EQ(state.guiReleases.size(), releasesBeforeRetirement + 1);
+  EXPECT_EQ(state.guiTexturePollTimeouts, (std::vector<uint64_t>{UINT64_MAX}));
+  EXPECT_EQ(state.guiDropCalls, 0);
+  EXPECT_EQ(state.guiSemaphoreDestroys, 0);
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  EXPECT_FALSE(pool->HasFreeTarget());
+  // Synthetic recovery tests re-entry to the same released wrapper; a real
+  // failed GPU remains on its existing separate terminal-device route.
+  state.failGpuOnTexturePoll = false;
+  state.gpuFailed = false;
+  ASSERT_TRUE(pool->PrepareForLibplaceboRetirement(true));
+  EXPECT_EQ(state.guiReleases.size(), releasesBeforeRetirement + 1);
+  EXPECT_EQ(state.guiTexturePollHandles, (std::vector<pl_tex>{texture, texture, texture}));
+  EXPECT_EQ(state.guiTexturePollTimeouts,
+            (std::vector<uint64_t>{UINT64_MAX, UINT64_MAX, UINT64_MAX}));
+  EXPECT_EQ(state.guiTexturePollSawNativeHeld, (std::vector<bool>{false, false, false}));
+  EXPECT_EQ(state.guiDropCalls, 1);
+  EXPECT_EQ(state.guiSemaphoreDestroys, 1);
+  EXPECT_EQ(state.semaphoreDestroyCountsAtTextureDrop.back(), 0);
+  EXPECT_EQ(state.nativeDestroyCountsAtTextureDrop.back(), 0);
+  EXPECT_EQ(imageState.imageDestroy, 0);
+  pool.reset();
+  EXPECT_EQ(imageState.imageDestroy, 1);
   EXPECT_TRUE(backend.backend->TryShutdown());
 }
 

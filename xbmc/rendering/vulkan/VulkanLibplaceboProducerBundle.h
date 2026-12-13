@@ -107,6 +107,9 @@ struct VulkanJoinedProducerDestination
   VulkanJoinedProducerOutputBinding binding;
   //! Explicit same-ticket recovery, only after the previous exact output is retired.
   std::optional<VulkanOutputTargetHandle> retiredOutput{};
+  // Call-scoped proof from the owner of the physically active PTA target.
+  // Never supplied by a preparing successor or reconstructed from a work ticket.
+  std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget{};
 };
 
 //! Producer completion only; does not grant selection/adoption or native presentation.

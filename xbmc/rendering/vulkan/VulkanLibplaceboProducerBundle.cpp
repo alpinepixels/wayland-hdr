@@ -811,16 +811,11 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                    transform.videoProvenance->policySettingsGeneration == ticket->settingsPolicyGeneration &&
                    transform.videoProvenance->executionContextGeneration == ticket->executionContextGeneration
              : transform.nativeSdrVideoPreparation &&
-                   transform.nativeSdrVideoPreparation->source.epoch == ticket->source.epoch &&
-                   transform.nativeSdrVideoPreparation->source.timelineGeneration ==
-                       ticket->source.timelineGeneration &&
-                   transform.nativeSdrVideoPreparation->source.sequence <= ticket->source.sequence &&
-                   transform.nativeSdrVideoPreparation->outputPolicy.authorityIdentity ==
-                       ticket->outputPolicyAuthorityIdentity &&
-                   transform.nativeSdrVideoPreparation->outputPolicy.generation ==
-                       ticket->outputPolicyGeneration &&
-                   transform.nativeSdrVideoPreparation->presentationIdentity == ticket->presentationTargetIdentity &&
-                   transform.nativeSdrVideoPreparation->presentationGeneration.value == ticket->presentationTargetGeneration);
+                   transform.nativeSdrVideoPreparation->MatchesJoinedSource(
+                       ticket->source,
+                       {ticket->outputPolicyAuthorityIdentity, ticket->outputPolicyGeneration},
+                       {{ticket->presentationTargetGeneration}, ticket->presentationTargetIdentity},
+                       joined->activeTarget));
     const auto* direct = execution.DirectAuthorization();
     if ((!execution.ProcessRequest() && !direct) ||
         (direct && (!sdr || direct->execution != ColorExecutionDisposition::DIRECT ||

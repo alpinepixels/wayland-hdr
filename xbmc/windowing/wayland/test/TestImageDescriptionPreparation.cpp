@@ -705,6 +705,103 @@ TEST(TestWaylandImageDescriptionPreparation,
             WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
 }
 
+// F10: a reserved SDR authority transition may be realized by the exact commit carrying the
+// runtime's attached linear SDR description. It commits logical SDR and records that physical
+// representation; it never marshals an unset for that commit.
+TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedSdrTransitionSettlesWithAttachedLinearSdrDescriptionWitness)
+{
+  CConnection connection;
+  auto manager = CColorManagerTestAccess::Create(connection);
+  auto& coordinator = CColorManagerTestAccess::Coordinator(*manager);
+  const auto desired = SdrQualification();
+  const auto command = SdrCommand(desired.authorization, 181, 41);
+  const WaylandSdrTransitionPredecessor predecessor{
+      WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+  const auto discarded = SdrPresentationBinding(desired, 1101, 2101);
+  const auto ticket = CColorManagerTestAccess::InstallIssuedReservation(
+      *manager, command, desired, predecessor, discarded);
+  ASSERT_NE(ticket, 0U);
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(discarded, false));
+
+  auto linear = SdrPresentationBinding(desired, 1102, 2102);
+  linear.surfaceRepresentation = WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION;
+  ASSERT_TRUE(linear.IsValid());
+  EXPECT_FALSE(manager->IssueVulkanOwnedSdrUnset(linear))
+      << "the unset entry point never accepts a linear representation";
+  auto runtimeOwned = linear;
+  runtimeOwned.settlementOwner =
+      WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET;
+  EXPECT_FALSE(runtimeOwned.IsValid()) << "a runtime-owned settlement is always an unset";
+  auto runtimeUnset = SdrPresentationBinding(desired, 1103, 2103);
+  runtimeUnset.settlementOwner =
+      WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET;
+  ASSERT_TRUE(runtimeUnset.IsValid());
+  EXPECT_FALSE(manager->BindVulkanOwnedSdrDescriptionPresentation(runtimeUnset));
+  const auto lease = coordinator.GetSdrTransitionLease();
+  ASSERT_TRUE(lease);
+  EXPECT_FALSE(coordinator.BindSdrTransitionPresentation(*lease, lease->qualification,
+                                                         runtimeUnset))
+      << "a runtime-only unset is never an output-authority witness";
+
+  ASSERT_TRUE(manager->BindVulkanOwnedSdrDescriptionPresentation(linear));
+  EXPECT_TRUE(manager->HasPendingVulkanOwnedSdrPresentation(desired.surfaceIdentity));
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(linear, true));
+  EXPECT_FALSE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+
+  const auto active = manager->GetActiveOutputSnapshot();
+  ASSERT_TRUE(active);
+  EXPECT_TRUE(active->identity.IsSdrUnset()) << "logical authority remains SDR";
+  ASSERT_TRUE(active->sdrPhysicalCompletion);
+  EXPECT_EQ(active->sdrPhysicalCompletion->surfaceRepresentation,
+            WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION);
+  ASSERT_TRUE(CColorManagerTestAccess::Ticket(*manager, ticket));
+  EXPECT_EQ(CColorManagerTestAccess::Ticket(*manager, ticket)->terminalOutcome,
+            WaylandActivationMutationOutcome::SDR_TRANSITION_PHYSICAL_SUCCESS);
+}
+
+// F10: after a linear witness is DISCARDED, a nonlinear SDR frame cannot reuse the transition's
+// earlier mutation. It must marshal a real unset for its own commit; without a surface (this
+// fixture) that fails and nothing is bound.
+TEST(TestWaylandImageDescriptionPreparation,
+     VulkanOwnedSdrLinearWitnessNeverCoversNonlinearSuccessorWithoutUnset)
+{
+  CConnection connection;
+  auto manager = CColorManagerTestAccess::Create(connection);
+  auto& coordinator = CColorManagerTestAccess::Coordinator(*manager);
+  const auto desired = SdrQualification();
+  const auto command = SdrCommand(desired.authorization, 191, 51);
+  const WaylandSdrTransitionPredecessor predecessor{
+      WaylandSdrTransitionPredecessorKind::ABSENT, std::nullopt};
+  const auto first = SdrPresentationBinding(desired, 1201, 2201);
+  ASSERT_NE(CColorManagerTestAccess::InstallIssuedReservation(*manager, command, desired,
+                                                              predecessor, first),
+            0U);
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(first, false));
+
+  auto linear = SdrPresentationBinding(desired, 1202, 2202);
+  linear.surfaceRepresentation = WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION;
+  ASSERT_TRUE(manager->BindVulkanOwnedSdrDescriptionPresentation(linear));
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(linear, false));
+
+  const auto nonlinear = SdrPresentationBinding(desired, 1203, 2203);
+  EXPECT_FALSE(manager->IssueVulkanOwnedSdrUnset(nonlinear));
+  EXPECT_FALSE(coordinator.GetSdrTransitionPresentationBinding());
+  EXPECT_TRUE(manager->HasOpenVulkanSdrReservation(desired.surfaceIdentity));
+  EXPECT_FALSE(manager->HasPendingVulkanOwnedSdrPresentation(desired.surfaceIdentity));
+
+  // A later linear frame may still settle the transition truthfully.
+  auto laterLinear = SdrPresentationBinding(desired, 1204, 2204);
+  laterLinear.surfaceRepresentation =
+      WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION;
+  ASSERT_TRUE(manager->BindVulkanOwnedSdrDescriptionPresentation(laterLinear));
+  ASSERT_TRUE(manager->ReconcileVulkanOwnedSdrPresentation(laterLinear, true));
+  const auto active = manager->GetActiveOutputSnapshot();
+  ASSERT_TRUE(active && active->sdrPhysicalCompletion);
+  EXPECT_EQ(active->sdrPhysicalCompletion->surfaceRepresentation,
+            WaylandSdrSurfaceRepresentation::ATTACHED_LINEAR_SDR_DESCRIPTION);
+}
+
 TEST(TestWaylandImageDescriptionPreparation,
      VulkanOwnedSupersededSdrDiscardedMutationSettlesWithoutLogicalPromotion)
 {
@@ -3952,6 +4049,11 @@ TEST(TestWaylandCandidateImageDescriptionOwner,
   EXPECT_FALSE(backend.facts.front()->attachedOffOwnerThread);
   EXPECT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::DUPLICATE);
   EXPECT_EQ(executor->Pending(), 0U);
+  ASSERT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  EXPECT_EQ(owner->GetSnapshot().physicalCompletionCount, 1U);
+  EXPECT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
 }
 
 TEST(TestWaylandCandidateImageDescriptionSurfaceGate,
@@ -3978,6 +4080,31 @@ TEST(TestWaylandCandidateImageDescriptionSurfaceGate,
   EXPECT_TRUE(gate.ClearCandidateAuthority(identity));
   EXPECT_TRUE(gate.CanMutateUnscoped());
   gate.ClearSurface();
+  EXPECT_TRUE(gate.CanMutateUnscoped());
+}
+
+TEST(TestWaylandCandidateImageDescriptionSurfaceGate,
+     ExactPendingWriterReplacementNeverOpensUnscopedGate)
+{
+  WaylandCandidateImageDescriptionSurfaceGate gate;
+  const auto previous = CandidateIdentity();
+  gate.BindSurface(previous.surface, previous.drawable);
+  ASSERT_TRUE(gate.SetCandidateAuthority(previous));
+  auto successor = previous;
+  ++successor.drawable.value;
+  ++successor.runtimeCandidate.value;
+  EXPECT_FALSE(gate.ReplaceCandidateAuthority(previous, successor));
+  gate.UpdatePresentationTarget(successor.surface, successor.drawable);
+  auto wrongPrevious = previous;
+  ++wrongPrevious.runtimeGeneration;
+  EXPECT_FALSE(gate.ReplaceCandidateAuthority(wrongPrevious, successor));
+  EXPECT_FALSE(gate.CanMutateUnscoped());
+  EXPECT_FALSE(gate.CanMutateCandidate(previous));
+  ASSERT_TRUE(gate.ReplaceCandidateAuthority(previous, successor));
+  EXPECT_FALSE(gate.CanMutateUnscoped());
+  EXPECT_FALSE(gate.ClearCandidateAuthority(previous));
+  EXPECT_TRUE(gate.CanMutateCandidate(successor));
+  ASSERT_TRUE(gate.ClearCandidateAuthority(successor));
   EXPECT_TRUE(gate.CanMutateUnscoped());
 }
 

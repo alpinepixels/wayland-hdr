@@ -910,8 +910,7 @@ OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishCandi
        publication.preparedResourceGeneration != scope.runtimeGeneration ||
        publication.range != scope.presentationIdentity.output.range ||
        (scope.nativeLinearSdr &&
-        static_cast<double>(publication.sdrReferenceWhiteNits) !=
-            static_cast<double>(scope.nativeLinearSdr->referenceWhiteNits))))
+        !scope.nativeLinearSdr->MatchesReferenceWhite(publication.sdrReferenceWhiteNits))))
     return {OutputPreparationPublicationStatus::INVALID, 0, publication.publicationGeneration};
   return m_candidate->collector.PublishGui(publication);
 }

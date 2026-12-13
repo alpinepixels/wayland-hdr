@@ -425,7 +425,17 @@ struct RendererOutputExecutionBinding
   uint64_t executionContextGeneration{0};
   PresentationTargetGeneration presentationGeneration;
   PresentationTargetIdentity presentationIdentity;
+  // Semantic PQ metadata resource only. Native linear SDR owns its physical description
+  // separately in the exact candidate scope's NativeLinearSdrWitness.
   uint64_t imageDescriptionResourceGeneration{0};
+
+  void BindSemanticImageDescriptionResource(uint64_t physicalResourceGeneration) noexcept
+  {
+    imageDescriptionResourceGeneration =
+        presentationIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ
+            ? physicalResourceGeneration
+            : 0;
+  }
 
   [[nodiscard]] bool IsValid() const noexcept
   {

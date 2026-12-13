@@ -92,6 +92,26 @@ struct VideoNativeOutputStorageObservation
                          const VideoNativeOutputStorageObservation&) = default;
 };
 
+//! Native Wayland PQ reporting proof. This is deliberately not a legacy
+//! ColorManager binding/mailbox generation. The producer publishes it only
+//! after exact physical promotion and committed description validation.
+struct VideoNativePqOutputProof
+{
+  VideoNativeOutputStorageObservation storage;
+  OutputActiveOwnerIdentity owner;
+  uint64_t outputGeneration{};
+  uint64_t descriptionResourceGeneration{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return storage.target.IsValid() && storage.swapchainGeneration != 0 &&
+           storage.target.targetIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+           (storage.storage == VideoNativeOutputStorage::A2B10G10R10_UNORM ||
+            storage.storage == VideoNativeOutputStorage::A2R10G10B10_UNORM) &&
+           owner.IsValid() && outputGeneration != 0 && descriptionResourceGeneration != 0;
+  }
+};
+
 //! Value-only projection of the platform's realized output lifetime.
 //!
 //! The platform owns publication and lifetime. This value is only an
@@ -120,12 +140,41 @@ struct VideoRealizedOutputObservation
   // Only the Wayland active-output owner may populate this immutable proof.
   std::optional<VideoRealizedSdrPhysicalCompletion> sdrPhysicalCompletion{};
   std::optional<VideoNativeOutputStorage> nativeStorage{};
+  std::optional<VideoNativePqOutputProof> nativePqProof{};
 
   [[nodiscard]] bool IsActive() const noexcept
   {
     return status == VideoRealizedOutputStatus::ACTIVE;
   }
 };
+
+//! Construct a reporting observation from the committed native coordinator, not a
+//! candidate or a requested format. The caller supplies the exact, already
+//! committed Wayland description resource generation (zero means unavailable).
+[[nodiscard]] inline std::optional<VideoRealizedOutputObservation> ObserveNativePqOutputForMediaInfo(
+    const ActiveOutputRecord& active,
+    const VideoNativeOutputStorageObservation& storage,
+    uint64_t committedDescriptionResourceGeneration)
+{
+  const VideoNativePqOutputProof proof{storage, active.ownerIdentity,
+                                      active.outputGeneration,
+                                      committedDescriptionResourceGeneration};
+  if (!proof.IsValid() || !active.IsDrawable() ||
+      active.contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+      active.contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
+      !active.contracts.videoRenderTargetRequired ||
+      active.targetUse != std::optional{storage.target} ||
+      !active.authorization.IsValid() ||
+      active.authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      active.authorization.targetUse != std::optional{storage.target})
+    return std::nullopt;
+  VideoRealizedOutputObservation observation;
+  observation.status = VideoRealizedOutputStatus::ACTIVE;
+  observation.encoding = OutputSurfaceEncoding::PQ;
+  observation.authorization = active.authorization;
+  observation.nativePqProof = proof;
+  return observation;
+}
 
 //! Only the exact active native target may contribute a storage report. The SDR
 //! activation command does not itself carry the successor target; use its existing
@@ -135,6 +184,15 @@ struct VideoRealizedOutputObservation
     const VideoRealizedOutputObservation& output,
     const VideoNativeOutputStorageObservation& native) noexcept
 {
+  if (output.nativePqProof)
+  {
+    const auto& proof = *output.nativePqProof;
+    return output.IsActive() && output.encoding == OutputSurfaceEncoding::PQ &&
+                   proof.IsValid() && proof.storage == native && output.authorization.IsValid() &&
+                   output.authorization.owner == OutputAuthorizationOwner::PRESENTATION &&
+                   output.authorization.targetUse == std::optional{native.target}
+               ? std::optional{native.storage} : std::nullopt;
+  }
   if (!output.IsActive() || !output.encoding || !output.outputLifetimeGeneration ||
       !output.bindingGeneration || !native.target.IsValid() || !native.swapchainGeneration ||
       native.target.targetIdentity.output.surfaceEncoding != *output.encoding)
@@ -193,10 +251,13 @@ struct VideoRealizedOutputObservation
     uint64_t displayGeneration,
     uint64_t settingsGeneration)
 {
-  if (!observed.IsActive() || !observed.encoding ||
-      observed.outputLifetimeGeneration == 0 || observed.bindingGeneration == 0 ||
-      (*observed.encoding != OutputSurfaceEncoding::SDR &&
-       observed.imageDescriptionGeneration == 0) ||
+  const bool lifetimeProven = observed.nativePqProof
+      ? observed.encoding == OutputSurfaceEncoding::PQ && observed.nativePqProof->IsValid() &&
+            observed.nativePqProof->storage.target == activeTarget
+      : observed.outputLifetimeGeneration != 0 && observed.bindingGeneration != 0 &&
+            (observed.encoding == OutputSurfaceEncoding::SDR ||
+             observed.imageDescriptionGeneration != 0);
+  if (!observed.IsActive() || !observed.encoding || !lifetimeProven ||
       !activeTarget.IsValid() ||
       !currentPicture.IsPresentationAdmissible() ||
       !observed.authorization.IsValid() || !retainedAuthorization.IsValid() ||

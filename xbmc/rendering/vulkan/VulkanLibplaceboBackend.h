@@ -174,6 +174,7 @@ struct VulkanLibplaceboApi
   // timeout is a retirement observation only; it never waits for GPU work.
   bool (*pollGuiTexture)(pl_gpu, pl_tex, uint64_t){pl_tex_poll};
   void (*flushOutput)(pl_gpu){pl_gpu_flush};
+  bool (*gpuFailed)(pl_gpu){pl_gpu_is_failed};
 };
 
 class VulkanLibplaceboBackend final
@@ -254,7 +255,8 @@ private:
       const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept;
   [[nodiscard]] bool PrepareGuiImageForPermanentRetirement(
       const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
-      const VulkanCompletionToken* completed) noexcept;
+      const VulkanCompletionToken* completed,
+      bool waitForFinalShutdown = false) noexcept;
   [[nodiscard]] bool ReleaseGuiImage(
       const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
       const VulkanCompletionAuthority& completion) noexcept;

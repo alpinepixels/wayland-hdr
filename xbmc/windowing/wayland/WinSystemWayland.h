@@ -173,6 +173,9 @@ public:
       PresentationDrawableGeneration drawable);
   [[nodiscard]] bool SetCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
+  [[nodiscard]] bool ReplaceCandidatePqAttachmentAuthority(
+      const WaylandCandidateImageDescriptionIdentity& previous,
+      const WaylandCandidateImageDescriptionIdentity& successor);
   [[nodiscard]] bool ClearCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
   [[nodiscard]] bool UnsetRuntimeSurfaceImageDescription(
@@ -525,6 +528,8 @@ protected:
   void CancelSupersededDrawableFrameCallback() { InvalidateFrameCallback(5); }
   void SetVulkanRuntimeOwnsSurfaceTransaction(bool ownsSurface);
   [[nodiscard]] bool IssueVulkanOwnedSdrUnset(
+      const WaylandSdrPresentationBinding& binding);
+  [[nodiscard]] bool BindVulkanOwnedSdrDescriptionPresentation(
       const WaylandSdrPresentationBinding& binding);
   [[nodiscard]] bool ReconcileVulkanOwnedSdrPresentation(
       const WaylandSdrPresentationBinding& binding, bool presented);

@@ -388,8 +388,11 @@ public:
         !m_native.wayland || !m_native.wayland->IsCoreReady())
       return false;
 
+    // Linear SDR is eligible only while it owns its exact prepared, still-unattached linear
+    // description: the platform's surface-description activation attaches it after commit.
     if (m_native.output && !m_native.pqOutput && !m_native.pqPresentation)
-      return m_outputTransform.sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR;
+      return m_outputTransform.sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR ||
+             HasExactUnattachedLinearSdrDescription();
 
     const auto& pqRepresentation = m_native.wayland->PreparedPqPresentationRepresentation();
     return m_native.pqOutput && m_native.pqPresentation && m_pqOutputContract &&
@@ -404,6 +407,9 @@ public:
              (m_native.output && m_candidateImageDescription &&
               m_outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)));
   }
+  //! The runtime's own linear SDR candidate description matches its FP16 transform, identity and
+  //! reference white, is PENDING/READY, never retired and not yet attached.
+  [[nodiscard]] bool HasExactUnattachedLinearSdrDescription() const noexcept;
   [[nodiscard]] bool IsPreparedWithoutPresentation() const noexcept
   {
     // OutputRealizationInput may carry a prospective logical target identity. That identity is
@@ -1294,7 +1300,7 @@ public:
       bool presented) noexcept;
   void Present(bool rendered, bool videoLayer) noexcept;
   [[nodiscard]] bool Reset(int width, int height) noexcept;
-  [[nodiscard]] bool ReleaseRetiredOutputTarget() noexcept;
+  [[nodiscard]] bool ReleaseRetiredOutputTarget(bool waitForFinalShutdown = false) noexcept;
   [[nodiscard]] bool ReleaseRetiredWaylandTarget() noexcept;
   [[nodiscard]] bool DestroyWaylandTargetForFinalShutdown(
       const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
