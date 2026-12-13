@@ -872,8 +872,15 @@ std::optional<KODI::VIDEO::VideoRealizedOutputObservation>
 CWinSystemWaylandVulkan::GetVideoRealizedOutputObservation() const
 {
   auto observation = CWinSystemWayland::GetVideoRealizedOutputObservation();
-  if (!observation || !observation->IsActive() ||
-      observation->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
+  if (!observation || !observation->IsActive())
+    return observation;
+  {
+    std::lock_guard lock(m_nativeOutputStorageMutex);
+    if (m_nativeOutputStorage)
+      observation->nativeStorage = KODI::VIDEO::ExactNativeOutputStorageForMediaInfo(
+          *observation, *m_nativeOutputStorage);
+  }
+  if (observation->encoding != KODI::VIDEO::OutputSurfaceEncoding::PQ)
     return observation;
 
   const auto surface = GetPresentationSurfaceIdentity();
@@ -23882,6 +23889,10 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
 
   if (newPhysicalLifetime)
   {
+    {
+      std::lock_guard lock(m_nativeOutputStorageMutex);
+      m_nativeOutputStorage.reset();
+    }
     if (m_outputPreparationRuntimeOwner.IsValid())
     {
       static_cast<void>(m_outputPreparationSurfaceOwner.RetirePhysicalLifetime());
@@ -24193,6 +24204,56 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
             baselineRuntime->Generation(), physicalGeneration, surfaceSnapshot.IsValid(),
             surfaceSnapshot.publicationGeneration, guiSnapshot.IsValid(),
             guiSnapshot.publicationGeneration);
+  if (baselineAvailable)
+  {
+    // Observe the actual committed native swapchain, not a requested or advertised format.
+    const auto* swapchain = target.Swapchain();
+    std::optional<VideoNativeOutputStorageObservation> storage;
+    if (swapchain && swapchain->IsValid() && swapchain->Generation() == physicalGeneration &&
+        swapchain->Format() == realization.format && outputTargets->Format() == realization.format)
+    {
+      std::optional<VideoNativeOutputStorage> format;
+      switch (swapchain->Format())
+      {
+        case VK_FORMAT_B8G8R8A8_UNORM: format = VideoNativeOutputStorage::BGRA8_UNORM; break;
+        case VK_FORMAT_R8G8B8A8_UNORM: format = VideoNativeOutputStorage::RGBA8_UNORM; break;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+          format = VideoNativeOutputStorage::A2B10G10R10_UNORM; break;
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+          format = VideoNativeOutputStorage::A2R10G10B10_UNORM; break;
+        case VK_FORMAT_R16G16B16A16_UNORM: format = VideoNativeOutputStorage::RGBA16_UNORM; break;
+        case VK_FORMAT_R16G16B16A16_SFLOAT: format = VideoNativeOutputStorage::RGBA16_FLOAT; break;
+        default: break;
+      }
+      if (format)
+        storage = VideoNativeOutputStorageObservation{
+            {presentation.active->generation, presentation.active->identity}, physicalGeneration,
+            *format};
+    }
+    bool changed{};
+    {
+      std::lock_guard lock(m_nativeOutputStorageMutex);
+      changed = m_nativeOutputStorage != storage;
+      m_nativeOutputStorage = storage;
+    }
+    // One bounded diagnostic per new recognized native representation. Enumerate
+    // the existing surface snapshot; this is not another Vulkan capability query.
+    if (changed && storage)
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN-NATIVE-OUTPUT presentation={} swapchain={} format={} colorspace={} "
+                "transfer={} depth={} surfaceGeneration={} usage={}",
+                presentation.active->generation.value, physicalGeneration,
+                static_cast<int>(swapchain->Format()), static_cast<int>(swapchain->ColorSpace()),
+                static_cast<int>(realization.transfer), realization.channelDepth,
+                wayland->SurfaceFacts().generation,
+                wayland->SurfaceFacts().capabilities.supportedUsageFlags);
+      for (const auto& pair : wayland->SurfaceFacts().formats)
+        CLog::Log(LOGINFO, "VULKAN-NATIVE-OUTPUT-CAPABILITY swapchain={} format={} colorspace={}",
+                  physicalGeneration, static_cast<int>(pair.format),
+                  static_cast<int>(pair.colorSpace));
+    }
+  }
   return baselineAvailable ? finish(OutputPreparationFactsStatus::READY, "BASELINE_ADOPTED")
                            : finish(OutputPreparationFactsStatus::REJECTED,
                                     "TRANSITION_SERVICE_REJECTED", baselineTransitionStatus);
@@ -24209,6 +24270,10 @@ void CWinSystemWaylandVulkan::RetireActiveOutputPreparationFacts(
 
   m_outputPreparationRuntimeOwner = {};
   m_outputPreparationSwapchainGeneration = 0;
+  {
+    std::lock_guard lock(m_nativeOutputStorageMutex);
+    m_nativeOutputStorage.reset();
+  }
 }
 
 bool CWinSystemWaylandVulkan::Attach(VulkanRuntimeBundle& runtime) noexcept

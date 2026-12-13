@@ -69,6 +69,29 @@ struct VideoPresentedRpuExecutionObservation
   }
 };
 
+//! Native compositor-facing storage, independent of source depth, working-image
+//! precision, colour transfer and the physical display link.
+enum class VideoNativeOutputStorage
+{
+  BGRA8_UNORM,
+  RGBA8_UNORM,
+  A2B10G10R10_UNORM,
+  A2R10G10B10_UNORM,
+  RGBA16_UNORM,
+  RGBA16_FLOAT,
+};
+
+//! Reporting-only observation copied by the native owner, never a presentation permit.
+struct VideoNativeOutputStorageObservation
+{
+  PresentationTargetUseCorrelation target;
+  uint64_t swapchainGeneration{};
+  VideoNativeOutputStorage storage{};
+
+  friend bool operator==(const VideoNativeOutputStorageObservation&,
+                         const VideoNativeOutputStorageObservation&) = default;
+};
+
 //! Value-only projection of the platform's realized output lifetime.
 //!
 //! The platform owns publication and lifetime. This value is only an
@@ -96,12 +119,40 @@ struct VideoRealizedOutputObservation
   bool physicalLinkCharacteristicsObservable{false};
   // Only the Wayland active-output owner may populate this immutable proof.
   std::optional<VideoRealizedSdrPhysicalCompletion> sdrPhysicalCompletion{};
+  std::optional<VideoNativeOutputStorage> nativeStorage{};
 
   [[nodiscard]] bool IsActive() const noexcept
   {
     return status == VideoRealizedOutputStatus::ACTIVE;
   }
 };
+
+//! Only the exact active native target may contribute a storage report. The SDR
+//! activation command does not itself carry the successor target; use its existing
+//! physical completion witness. RenderManager still joins the physical observation
+//! with its current target and output authorization before reporting it to Media Info.
+[[nodiscard]] inline std::optional<VideoNativeOutputStorage> ExactNativeOutputStorageForMediaInfo(
+    const VideoRealizedOutputObservation& output,
+    const VideoNativeOutputStorageObservation& native) noexcept
+{
+  if (!output.IsActive() || !output.encoding || !output.outputLifetimeGeneration ||
+      !output.bindingGeneration || !native.target.IsValid() || !native.swapchainGeneration ||
+      native.target.targetIdentity.output.surfaceEncoding != *output.encoding)
+    return std::nullopt;
+  if (*output.encoding == OutputSurfaceEncoding::SDR)
+  {
+    const auto& proof = output.sdrPhysicalCompletion;
+    if (!proof || !proof->IsValid() ||
+        proof->outputLifetimeGeneration != output.outputLifetimeGeneration ||
+        proof->bindingGeneration != output.bindingGeneration ||
+        proof->presentedTarget != std::optional{native.target})
+      return std::nullopt;
+  }
+  else if (!output.authorization.IsValid() ||
+           output.authorization.targetUse != std::optional{native.target})
+    return std::nullopt;
+  return native.storage;
+}
 
 //! Reporting-only: the last compositor-PRESENTED video frame is not necessarily the
 //! scheduler-current picture. Keep its qualified witness visible as that picture advances

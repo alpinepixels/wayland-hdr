@@ -794,6 +794,9 @@ private:
   KODI::VIDEO::GuiCompositePreparationProducerOwner m_outputPreparationGuiOwner;
   KODI::VIDEO::OutputOwnerInstanceIdentity m_outputPreparationRuntimeOwner;
   uint64_t m_outputPreparationSwapchainGeneration{};
+  // A copied value for Media Info only. Readers do not borrow a runtime or swapchain.
+  mutable std::mutex m_nativeOutputStorageMutex;
+  std::optional<KODI::VIDEO::VideoNativeOutputStorageObservation> m_nativeOutputStorage;
   OutputPreparationFactsDiagnostic m_outputPreparationFactsDiagnostic;
   std::optional<TerminalVideoProducerBaselineHandoff> m_terminalVideoProducerBaselineHandoff;
 

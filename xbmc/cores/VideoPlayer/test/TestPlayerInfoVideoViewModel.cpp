@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -1145,4 +1146,35 @@ TEST(TestPlayerInfoVideoViewModel, E5PresentedRpuInvalidatesOnSessionAndOutputCh
   EXPECT_FALSE(ExactPresentedRpuInputForMediaInfo(output, {8, 9, 11}, std::nullopt));
   output.status = VideoRealizedOutputStatus::UNKNOWN;
   EXPECT_FALSE(ExactPresentedRpuInputForMediaInfo(output, {8, 9, 11}, std::nullopt));
+}
+
+TEST(TestPlayerInfoVideoViewModel, NativeStorageIsIndependentOfTransferAndWorkingPrecision)
+{
+  auto presentation = CurrentPresentation();
+  presentation.realizedOutput = RealizedOutput(OutputSurfaceEncoding::SDR);
+  for (const auto& [format, label] :
+       {std::pair{VideoNativeOutputStorage::BGRA8_UNORM, "BGRA8 UNORM"},
+        std::pair{VideoNativeOutputStorage::RGBA16_FLOAT, "RGBA16 FP16"},
+        std::pair{VideoNativeOutputStorage::RGBA16_UNORM, "RGBA16 UNORM"}})
+  {
+    presentation.realizedOutput->nativeStorage = format;
+    const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+    const auto* output = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT);
+    const auto* storage = FindRow(view.normalOutput, PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE);
+    const auto* technical = FindTechnicalRow(view, PlayerInfoVideoSection::PRESENTATION,
+                                             PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE);
+    ASSERT_NE(output, nullptr);
+    ASSERT_NE(storage, nullptr);
+    ASSERT_NE(technical, nullptr);
+    EXPECT_EQ(output->value, "SDR • BT.709");
+    EXPECT_EQ(storage->value, label);
+    EXPECT_EQ(technical->value, label);
+  }
+  presentation.realizedOutput->status = VideoRealizedOutputStatus::UNCORRELATED;
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation}).normalOutput,
+                    PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE), nullptr);
+  presentation.realizedOutput->status = VideoRealizedOutputStatus::ACTIVE;
+  presentation.realizedOutput->nativeStorage.reset();
+  EXPECT_EQ(FindRow(BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation}).normalOutput,
+                    PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE), nullptr);
 }

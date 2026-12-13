@@ -1013,3 +1013,32 @@ TEST(TestVideoPresentationInfo, StableOutputAdmitsLaterTargetUseUnderUnchangedCo
   ASSERT_TRUE(staleObservation);
   EXPECT_FALSE(staleObservation->nativeSubmission);
 }
+
+TEST(TestVideoPresentationInfo, NativeStorageRequiresExactActivePhysicalTarget)
+{
+  MediaInfoSdrFixture sdr;
+  VideoNativeOutputStorageObservation native{sdr.active, 42, VideoNativeOutputStorage::BGRA8_UNORM};
+  EXPECT_EQ(ExactNativeOutputStorageForMediaInfo(sdr.physical, native),
+            std::optional{VideoNativeOutputStorage::BGRA8_UNORM});
+  native.target = PhysicalSdrTarget(601, 701, 906);
+  EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(sdr.physical, native));
+  native.target = sdr.active;
+  native.swapchainGeneration = 0;
+  EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(sdr.physical, native));
+  native.swapchainGeneration = 42;
+  ++sdr.physical.bindingGeneration;
+  EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(sdr.physical, native));
+  --sdr.physical.bindingGeneration;
+  sdr.physical.sdrPhysicalCompletion.reset();
+  EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(sdr.physical, native));
+
+  MediaInfoPhysicalFixture pq;
+  native = {pq.active, 43, VideoNativeOutputStorage::A2B10G10R10_UNORM};
+  EXPECT_EQ(ExactNativeOutputStorageForMediaInfo(pq.physical, native),
+            std::optional{VideoNativeOutputStorage::A2B10G10R10_UNORM});
+  native.target = PhysicalOutputTarget(1, 3, 5);
+  EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(pq.physical, native));
+  native.target = pq.active;
+  pq.physical.status = VideoRealizedOutputStatus::UNCORRELATED;
+  EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(pq.physical, native));
+}

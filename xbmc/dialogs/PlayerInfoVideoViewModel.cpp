@@ -429,6 +429,23 @@ std::string NormalOutput(OutputSurfaceEncoding encoding)
   return {};
 }
 
+std::string NativeOutputStorage(const VideoPresentationInfo& presentation)
+{
+  if (!presentation.realizedOutput || !presentation.realizedOutput->IsActive() ||
+      !presentation.realizedOutput->encoding || !presentation.realizedOutput->nativeStorage)
+    return {};
+  switch (*presentation.realizedOutput->nativeStorage)
+  {
+    case VideoNativeOutputStorage::BGRA8_UNORM: return "BGRA8 UNORM";
+    case VideoNativeOutputStorage::RGBA8_UNORM: return "RGBA8 UNORM";
+    case VideoNativeOutputStorage::A2B10G10R10_UNORM: return "A2B10G10R10 UNORM";
+    case VideoNativeOutputStorage::A2R10G10B10_UNORM: return "A2R10G10B10 UNORM";
+    case VideoNativeOutputStorage::RGBA16_UNORM: return "RGBA16 UNORM";
+    case VideoNativeOutputStorage::RGBA16_FLOAT: return "RGBA16 FP16";
+  }
+  return {};
+}
+
 std::string RenderTargetFormat(VideoRenderTargetFormat format)
 {
   switch (format)
@@ -536,6 +553,8 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   const auto outputEncoding = RealizedOutputEncoding(presentation);
   Add(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT,
       outputEncoding ? NormalOutput(*outputEncoding) : std::string{});
+  Add(view.normalOutput, PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE,
+      NativeOutputStorage(presentation));
   Add(view.normalOutput, PlayerInfoVideoField::SCALING, Scaling(presentation.scale.relationship));
 
   std::vector<PlayerInfoVideoRow> sourceRows;
@@ -710,6 +729,8 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   }
   Add(presentationRows, PlayerInfoVideoField::VIDEO_OUTPUT,
       outputEncoding ? Output(*outputEncoding) : std::string{});
+  Add(presentationRows, PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE,
+      NativeOutputStorage(presentation));
   AddSection(view.technical, PlayerInfoVideoSection::PRESENTATION, std::move(presentationRows));
 
   return view;

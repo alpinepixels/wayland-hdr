@@ -266,6 +266,8 @@ std::optional<int> VideoFieldLabel(PlayerInfoVideoField field)
       return 39221;
     case PlayerInfoVideoField::VIDEO_OUTPUT:
       return 39222;
+    case PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE:
+      return 39310;
     case PlayerInfoVideoField::SCALING:
       return 39223;
     case PlayerInfoVideoField::CONTAINER:

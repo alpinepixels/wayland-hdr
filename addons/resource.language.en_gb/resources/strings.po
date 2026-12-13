@@ -25519,6 +25519,11 @@ msgctxt "#39309"
 msgid "Control the TV and connected devices over HDMI-CEC. When disabled, Kodi does not load libCEC or look for CEC adapters."
 msgstr ""
 
+# Player Info: native compositor-facing image storage, not the display link depth
+msgctxt "#39310"
+msgid "Native output format"
+msgstr ""
+
 # Player Info normal presentation row: decode
 msgctxt "#39218"
 msgid "Decode"
