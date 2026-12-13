@@ -8,6 +8,7 @@
 #include "cores/VideoPlayer/VideoFieldProcessingRequirement.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 
@@ -30,10 +31,24 @@ struct VulkanCompletedSdrOutput
   //! In that case `source` remains invalid: no physical composition image was produced.
   std::optional<VulkanLogicalCompositionContract> logicalComposition;
   std::optional<VulkanJoinedProducerCompletion> joinedProducer{};
+  // Storage is not surface-description permission. Keep the exact pixel encoding
+  // on the completed product through publication, selection and retirement.
+  VulkanSdrPixelTransfer sdrPixelTransfer{VulkanSdrPixelTransfer::BT1886};
+  float linearReferenceWhiteNits{};
+
+  [[nodiscard]] bool HasValidSdrStorage() const noexcept
+  {
+    if (sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+      return view.format == VK_FORMAT_R16G16B16A16_SFLOAT && !source.IsValid() &&
+             logicalComposition.has_value() && std::isfinite(linearReferenceWhiteNits) &&
+             linearReferenceWhiteNits > 0.0F;
+    return sdrPixelTransfer == VulkanSdrPixelTransfer::BT1886 &&
+           IsVulkanSdrOutputTargetFormat(view.format) && linearReferenceWhiteNits == 0.0F;
+  }
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return lease.IsValid() && view.IsValid() && IsVulkanSdrOutputTargetFormat(view.format) &&
+    return lease.IsValid() && view.IsValid() && HasValidSdrStorage() &&
            executionContext.IsValid() &&
            view.handle.executionContext == executionContext &&
            (source.IsValid() || logicalComposition.has_value()) &&
@@ -47,6 +62,9 @@ struct VulkanCompletedSdrOutput
              videoSourceIdentity == std::optional{joinedProducer->ticket.source} &&
              logicalComposition == joinedProducer->binding.transform.logicalComposition &&
              joinedProducer->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+             joinedProducer->binding.transform.sdrPixelTransfer == sdrPixelTransfer &&
+             (sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR ||
+              joinedProducer->binding.transform.sdrReferenceWhiteNits == linearReferenceWhiteNits) &&
              joinedProducer->Matches(view, lease, workTicket, guiContentIdentity, completion,
                                      outputTransformGeneration, realizationGeneration))) &&
            (!videoSourceIdentity || videoSourceIdentity->IsPresentationAdmissible()) &&

@@ -489,6 +489,7 @@ TEST(VulkanLibplaceboCompositionHost,
   auto [guiStatus, guiGraph] = VulkanRuntimeGuiGraph::Create(guiInput);
   ASSERT_EQ(guiStatus, VulkanRuntimeGuiGraphStatus::SUCCESS);
   ASSERT_NE(guiGraph, nullptr);
+  std::optional<VulkanWaylandOutputRealization> linearRealization;
   // Exercise the actual production format resolver, native swapchain allocation and
   // runtime SDR graph on the same device. This temporary, unmapped Wayland surface
   // is never committed or presented: it has no qualified linear colour description.
@@ -565,7 +566,7 @@ TEST(VulkanLibplaceboCompositionHost,
     linear.outputWidth = nativeExtent.width;
     linear.outputHeight = nativeExtent.height;
     linear.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
-    linear.sdrReferenceWhiteNits = 100.0F;
+    linear.sdrReferenceWhiteNits = *SdrRequest().outputEnvironment->guiReferenceWhiteNits;
     linear.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
         1, KODI::WINDOWING::RuntimeOutputDomain::SDR,
         KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
@@ -573,6 +574,7 @@ TEST(VulkanLibplaceboCompositionHost,
     const auto selected = ResolveVulkanWaylandOutputRealization(linear, facts);
     ASSERT_TRUE(selected.IsValid()) << static_cast<int>(selected.status);
     ASSERT_TRUE(selected.realization->IsLinearSdrStorage());
+    linearRealization = *selected.realization;
     VulkanWaylandSwapchainRequest swapchainRequest;
     swapchainRequest.device = foundation->Device().Get();
     swapchainRequest.surface = nativeSurface.Surface();
@@ -1134,6 +1136,46 @@ TEST(VulkanLibplaceboCompositionHost,
   int linearDirectWrites = 0;
   int linearRecoveries = 0;
   int linearPublicationRejections = 0;
+  int linearPublications = 0;
+  int linearMismatchedRealizationsRejected = 0;
+  ASSERT_TRUE(linearRealization);
+  const auto publishLinear = [&](VulkanRuntimeSdrOutputGraph& graph,
+                                 VulkanCompletedFusedOutput& product)
+  {
+    // Wrong reference white and wrong execution context must reject before moving the lease.
+    auto wrong = *linearRealization;
+    wrong.sdrReferenceWhiteNits += 1.0F;
+    EXPECT_FALSE(VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(product), context, &wrong));
+    ASSERT_TRUE(product.IsValid());
+    ++linearMismatchedRealizationsRejected;
+    wrong = *linearRealization;
+    ++wrong.executionContext.contextGeneration;
+    EXPECT_FALSE(VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(product), context, &wrong));
+    ASSERT_TRUE(product.IsValid());
+    ++linearMismatchedRealizationsRejected;
+    const auto original = product.view;
+    auto wrapped = graph.WrapFusedOutput(std::move(product));
+    ASSERT_TRUE(wrapped);
+    ASSERT_TRUE(wrapped->IsValid());
+    EXPECT_EQ(wrapped->sdrPixelTransfer, VulkanSdrPixelTransfer::LINEAR);
+    EXPECT_EQ(wrapped->linearReferenceWhiteNits, linearRealization->sdrReferenceWhiteNits);
+    wrapped->linearReferenceWhiteNits += 1.0F;
+    EXPECT_FALSE(wrapped->IsValid());
+    wrapped->linearReferenceWhiteNits = linearRealization->sdrReferenceWhiteNits;
+    wrapped->sdrPixelTransfer = VulkanSdrPixelTransfer::BT1886;
+    EXPECT_FALSE(wrapped->IsValid());
+    wrapped->sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+    auto& publication = graph.Publication();
+    ASSERT_EQ(publication.TryPublish(*wrapped),
+              VulkanCompletedSdrOutputPublication::PublishResult::PUBLISHED);
+    VulkanCompletedSdrOutputReadLease read;
+    ASSERT_TRUE(publication.AcquireRead(read));
+    EXPECT_EQ(read.View().image, original.image);
+    EXPECT_EQ(read.Handle(), original.handle);
+    read.Release();
+    EXPECT_TRUE(publication.Retire());
+    ++linearPublications;
+  };
   int directProducerWrites = 0;
   int directRecoveries = 0;
   int publishedProducts = 0;
@@ -1176,27 +1218,52 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(content);
     constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    auto native = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
-                                         foundation->Device().Get(),
-                                         {context, format, {Width, Height}, usage});
-    ASSERT_TRUE(native.image);
-    const auto image = native.image->Image();
-    std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
-    targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
-        std::move(native.image), foundation->Commands(), foundation->Completion(), context));
-    if (format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+    const bool linear = format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    std::unique_ptr<VulkanRuntimeCompositionGraph> linearComposition;
+    std::unique_ptr<VulkanRuntimeSdrOutputGraph> linearGraph;
+    std::unique_ptr<VulkanOutputTargetPool> ordinaryPool;
+    if (linear)
     {
-      auto spare = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
-                                          foundation->Device().Get(),
-                                          {context, format, {Width, Height}, usage});
-      ASSERT_TRUE(spare.image);
-      targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
-          std::move(spare.image), foundation->Commands(), foundation->Completion(), context));
+      VulkanRuntimeCompositionGraphInput compositionInput{
+          *foundation, gui.get(), {Width, Height}, 2, {},
+          {VulkanCompositionWorkingMode::SDR_LINEAR_BT709, {1, 1}}};
+      auto [compositionStatus, composition] = VulkanRuntimeCompositionGraph::Create(compositionInput);
+      ASSERT_EQ(compositionStatus, VulkanRuntimeCompositionGraphStatus::SUCCESS);
+      ASSERT_TRUE(composition);
+      linearComposition = std::move(composition);
+      VulkanRuntimeSdrOutputGraphInput outputInput{
+          *foundation, *linearComposition, *linearRealization, {Width, Height}, 1};
+      outputInput.targetCount = 2;
+      auto [outputStatus, outputGraph] = VulkanRuntimeSdrOutputGraph::Create(outputInput);
+      ASSERT_EQ(outputStatus, VulkanRuntimeSdrOutputGraphStatus::SUCCESS);
+      ASSERT_TRUE(outputGraph);
+      linearGraph = std::move(outputGraph);
     }
-    VulkanOutputTargetPool pool(std::move(targets), foundation->Completion(), context,
-                                {Width, Height}, format, 1);
+    else
+    {
+      auto native = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
+                                           foundation->Device().Get(),
+                                           {context, format, {Width, Height}, usage});
+      ASSERT_TRUE(native.image);
+      std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+      targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+          std::move(native.image), foundation->Commands(), foundation->Completion(), context));
+      if (format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+      {
+        auto spare = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
+                                            foundation->Device().Get(),
+                                            {context, format, {Width, Height}, usage});
+        ASSERT_TRUE(spare.image);
+        targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+            std::move(spare.image), foundation->Commands(), foundation->Completion(), context));
+      }
+      ordinaryPool = std::make_unique<VulkanOutputTargetPool>(
+          std::move(targets), foundation->Completion(), context, VkExtent2D{Width, Height}, format, 1);
+    }
+    auto& pool = linear ? linearGraph->Targets() : *ordinaryPool;
     VulkanOutputTargetLease output;
     ASSERT_EQ(pool.Acquire(output), VulkanOutputTargetPoolStatus::ACQUIRED);
+    const auto image = output.View().image;
     auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? PqRequest() : SdrRequest();
     if (directRoute)
     {
@@ -1256,7 +1323,6 @@ TEST(VulkanLibplaceboCompositionHost,
     transform.primaries = pq ? OutputColorPrimaries::BT2020 : OutputColorPrimaries::BT709;
     transform.transfer = pq ? OutputColorTransfer::PQ : OutputColorTransfer::SDR;
     transform.range = OutputColorRange::FULL;
-    const bool linear = format == VK_FORMAT_R16G16B16A16_SFLOAT;
     transform.channelDepth = pq ? 10 : linear ? 16 : 8;
     if (linear)
       transform.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
@@ -1423,11 +1489,13 @@ TEST(VulkanLibplaceboCompositionHost,
       EXPECT_EQ(completed->view.format, VK_FORMAT_R16G16B16A16_SFLOAT);
       EXPECT_EQ(completed->view.image, image);
       EXPECT_FALSE(output.IsValid());
-      // The legacy SDR owner cannot publish a linear image without a linear description.
+      // The legacy conversion cannot authorize linear storage. An exact linear
+      // realization can publish the product, but no WSI permission is granted.
       EXPECT_FALSE(VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(*completed), context));
       ASSERT_TRUE(completed->IsValid());
-      ASSERT_EQ(completed->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
       ++linearPublicationRejections;
+      publishLinear(*linearGraph, *completed);
+      ASSERT_FALSE(HasFailure());
     }
     else if (pqQualified)
     {
@@ -1557,8 +1625,11 @@ TEST(VulkanLibplaceboCompositionHost,
         ASSERT_TRUE(product->IsValid());
         ++linearPublicationRejections;
         ++linearRecoveries;
+        publishLinear(*linearGraph, *product);
+        ASSERT_FALSE(HasFailure());
       }
-      ASSERT_EQ(product->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+      else
+        ASSERT_EQ(product->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
       // The earlier retired handle is no longer the latest exact producer receipt.
       static_cast<void>(gui->Targets().Poll());
       auto replayGui = gui->Frame().AcquireCurrentLease();
@@ -1600,6 +1671,10 @@ TEST(VulkanLibplaceboCompositionHost,
       retired = pool.PrepareForLibplaceboRetirement();
     }
     ASSERT_TRUE(retired);
+    if (linearGraph)
+      EXPECT_FALSE(linearGraph->HasOutstandingOwnership());
+    linearGraph.reset();
+    linearComposition.reset();
     gui.reset();
     for (uint32_t poll = 0; poll < maxPolls && foundation->Retirement().PendingCount(); ++poll)
     {
@@ -1630,6 +1705,10 @@ TEST(VulkanLibplaceboCompositionHost,
   RecordProperty("g3_linear_direct_writes", linearDirectWrites);
   RecordProperty("g3_linear_recoveries", linearRecoveries);
   RecordProperty("g3_linear_legacy_publication_rejections", linearPublicationRejections);
+  EXPECT_EQ(linearPublications, 4);
+  EXPECT_EQ(linearMismatchedRealizationsRejected, 8);
+  RecordProperty("g3_linear_exact_publications", linearPublications);
+  RecordProperty("g3_linear_mismatched_realizations_rejected", linearMismatchedRealizationsRejected);
   RecordProperty("g3_joined_direct_producer_writes", directProducerWrites);
   RecordProperty("g3_joined_direct_recoveries", directRecoveries);
   EXPECT_EQ(sameTicketRecoveries, 5);

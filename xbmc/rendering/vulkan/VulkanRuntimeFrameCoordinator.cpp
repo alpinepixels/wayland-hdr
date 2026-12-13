@@ -101,7 +101,9 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanJoinedOutputVide
     const VulkanOutputTargetView& output) noexcept
 {
   using namespace KODI::VIDEO;
-  if (!output.IsValid() || !IsVulkanSdrOutputTargetFormat(output.format) ||
+  if (!output.IsValid() ||
+      (!IsVulkanSdrOutputTargetFormat(output.format) &&
+       output.format != VK_FORMAT_R16G16B16A16_SFLOAT) ||
       output.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || !ticket.IsValid() ||
       output.handle.executionContext.contextGeneration != ticket.executionContextGeneration ||
       publication.frame != ticket.source ||
@@ -686,7 +688,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
       !input.outputTransform.IsValid() || !input.outputTransformGeneration ||
       !input.realizationGeneration || !input.guiReferenceWhiteIsSdr ||
       !input.guiPremultipliedAlpha || input.outputTransform.surfaceEncoding != OutputSurfaceEncoding::SDR ||
-      !IsVulkanSdrOutputTargetFormat(m_output->Targets().Format()) ||
+      !input.outputTransform.MatchesSdrOutputFormat(m_output->Targets().Format()) ||
+      input.outputTransform.sdrPixelTransfer != m_output->Realization().sdrPixelTransfer ||
+      (input.outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+       (!m_output->Realization().IsLinearSdrStorage() ||
+        m_output->Realization().sdrReferenceWhiteNits != input.outputTransform.sdrReferenceWhiteNits)) ||
       m_output->Targets().Extent().width != input.outputTransform.outputWidth ||
       m_output->Targets().Extent().height != input.outputTransform.outputHeight ||
       m_video->ExecutionContext() != m_composition->ExecutionContext() ||

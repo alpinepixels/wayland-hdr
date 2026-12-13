@@ -73,17 +73,30 @@ VulkanRuntimeSdrOutputGraph::Create(const VulkanRuntimeSdrOutputGraphInput& inpu
 std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOutput(
     VulkanCompletedFusedOutput&& output) const noexcept
 {
-  return WrapFusedOutput(std::move(output), m_identity);
+  if (m_realization.IsLinearSdrStorage() &&
+      (output.lease.Owner() != m_targets.get() ||
+       !m_targets->IsExactHandleCurrent(output.view.handle) ||
+       output.view.format != m_targets->Format()))
+    return std::nullopt;
+  return WrapFusedOutput(std::move(output), m_identity, &m_realization);
 }
 
 std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOutput(
-    VulkanCompletedFusedOutput&& output, const GraphicsExecutionContextIdentity& identity) noexcept
+    VulkanCompletedFusedOutput&& output, const GraphicsExecutionContextIdentity& identity,
+    const VulkanWaylandOutputRealization* realization) noexcept
 {
-  if (!output.IsValid() || output.transform.surfaceEncoding !=
-                               KODI::VIDEO::OutputSurfaceEncoding::SDR ||
-      output.transform.sdrPixelTransfer != VulkanSdrPixelTransfer::BT1886 ||
-      !IsVulkanSdrOutputTargetFormat(output.view.format) ||
+  if (!output.IsValid() || !output.transform.MatchesSdrOutputFormat(output.view.format) ||
       output.view.handle.executionContext != identity || !output.logicalComposition.IsValid())
+    return std::nullopt;
+  const bool linear = output.transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
+  // The legacy conversion cannot authorize linear output. The graph must supply
+  // its exact negotiated storage and luminance; this still grants no WSI permit.
+  if (linear && (!realization || !realization->IsLinearSdrStorage() ||
+                 realization->executionContext != identity ||
+                 realization->format != output.view.format ||
+                 realization->sdrReferenceWhiteNits != output.transform.sdrReferenceWhiteNits))
+    return std::nullopt;
+  if (!linear && realization && realization->sdrPixelTransfer != VulkanSdrPixelTransfer::BT1886)
     return std::nullopt;
   VulkanCompletedSdrOutput wrapped{std::move(output.lease), output.view, {},
                                    output.videoSourceIdentity, identity,
@@ -93,6 +106,8 @@ std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOu
                                    output.fieldOutputOperation, output.logicalComposition};
   wrapped.logicalComposition = output.logicalComposition;
   wrapped.joinedProducer = std::move(output.joinedProducer);
+  wrapped.sdrPixelTransfer = output.transform.sdrPixelTransfer;
+  wrapped.linearReferenceWhiteNits = linear ? output.transform.sdrReferenceWhiteNits : 0.0F;
   return wrapped.IsValid() ? std::optional{std::move(wrapped)} : std::nullopt;
 }
 

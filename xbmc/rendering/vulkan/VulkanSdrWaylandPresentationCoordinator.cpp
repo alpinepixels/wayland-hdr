@@ -42,7 +42,8 @@ bool IsVulkanSdrPresentationCompatible(
     VkFormat completedOutputFormat,
     VkFormat swapchainFormat) noexcept
 {
-  return realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+  return realization.sdrPixelTransfer == VulkanSdrPixelTransfer::BT1886 &&
+         realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
          realization.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
          realization.transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
          KodiOwnedVulkanWaylandColorSpace(realization.wsiColorAuthority) ==
@@ -197,7 +198,8 @@ bool VulkanSdrWaylandPresentationCoordinator::ValidateRequest(
     return reject(VulkanSdrPresentationBlocker::OUTPUT_REALIZATION_GENERATION_MISMATCH);
   if (!output.IsValid())
     return reject(VulkanSdrPresentationBlocker::OUTPUT_INVALID);
-  if (!IsVulkanSdrPresentationCompatible(request.realization, output.view.format,
+  if (output.sdrPixelTransfer != request.realization.sdrPixelTransfer ||
+      !IsVulkanSdrPresentationCompatible(request.realization, output.view.format,
                                         m_target->Swapchain()->Format()))
     return reject(VulkanSdrPresentationBlocker::SDR_COMPATIBILITY_MISMATCH);
 
