@@ -1151,6 +1151,34 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
     bool enableHdr10Containment,
     const LibplaceboLinearCompositionRequest& composition) const
 {
+  return BuildWithLinearCompositionImpl(request, fieldRealization, enableHdr10Containment,
+                                        composition, nullptr);
+}
+
+LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinearComposition(
+    const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
+    RendererFieldRealizationIdentity fieldRealization,
+    const LibplaceboLinearCompositionRequest& composition) const
+{
+  using namespace KODI::VIDEO;
+  // Keep DIRECT's authorized no-colour-map execution. The request copy supplies
+  // only the exact composition destination and environment, not PROCESS policy.
+  if (!authorization.IsGenerationQualified() ||
+      authorization.execution != ColorExecutionDisposition::DIRECT ||
+      authorization.source.classification != VideoSourceClassification::SDR ||
+      authorization.desiredOutput.encoding != OutputEncoding::SDR_BT709)
+    return {};
+  return BuildWithLinearCompositionImpl(authorization.ToRenderRequest(), fieldRealization,
+                                        false, composition, &authorization);
+}
+
+LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinearCompositionImpl(
+    const KODI::VIDEO::VideoColorRenderRequest& request,
+    RendererFieldRealizationIdentity fieldRealization,
+    bool enableHdr10Containment,
+    const LibplaceboLinearCompositionRequest& composition,
+    const KODI::VIDEO::DirectVideoExecutionAuthorization* direct) const
+{
   using namespace KODI::VIDEO;
   const auto reject = [] { return LibplaceboRenderParamsBuildResult{}; };
   const GuiCompositionColorDomain linear709{GuiColorModel::RGB, GuiColorPrimaries::BT709,
@@ -1199,7 +1227,8 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
       return reject();
   }
 
-  auto result = Build(request, fieldRealization, enableHdr10Containment);
+  auto result = direct ? BuildDirect(*direct, fieldRealization)
+                       : Build(request, fieldRealization, enableHdr10Containment);
   if (!result.IsSuccess() || !result.prepared)
     return result;
   auto& prepared = *result.prepared;

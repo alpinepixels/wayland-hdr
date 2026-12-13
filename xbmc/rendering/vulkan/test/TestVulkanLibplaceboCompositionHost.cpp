@@ -33,6 +33,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -107,6 +108,7 @@ pl_tex WrapGuiTexture(pl_gpu gpu, const pl_vulkan_wrap_params* params)
     if (params->format == VK_FORMAT_R16G16B16A16_SFLOAT)
       registry->handles.insert(texture);
     else if (params->format == VK_FORMAT_R8G8B8A8_UNORM ||
+             params->format == VK_FORMAT_B8G8R8A8_UNORM ||
              params->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
       ++registry->outputWrapped;
     else
@@ -998,12 +1000,18 @@ TEST(VulkanLibplaceboCompositionHost,
   // ordinary target realizer is deliberately forbidden from allocating a processed image.
   ASSERT_FALSE(HasFailure());
   int producerWrites = 0;
+  int directProducerWrites = 0;
+  int directRecoveries = 0;
   int publishedProducts = 0;
   int unqualifiedPqProducts = 0;
   int sameTicketRecoveries = 0;
   int sameTicketImportReuses = 0;
   g_processedAllocationAttempts = 0;
-  for (const auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32})
+  for (const auto& [format, directRoute] :
+       {std::pair{VK_FORMAT_R8G8B8A8_UNORM, false},
+        std::pair{VK_FORMAT_B8G8R8A8_UNORM, false},
+        std::pair{VK_FORMAT_B8G8R8A8_UNORM, true},
+        std::pair{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false}})
   {
     ProducerHostBuffer buffer;
     CSoftwareFrameImporter importer;
@@ -1040,7 +1048,7 @@ TEST(VulkanLibplaceboCompositionHost,
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
     targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
         std::move(native.image), foundation->Commands(), foundation->Completion(), context));
-    if (format == VK_FORMAT_R8G8B8A8_UNORM)
+    if (format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
     {
       auto spare = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
                                           foundation->Device().Get(),
@@ -1053,7 +1061,12 @@ TEST(VulkanLibplaceboCompositionHost,
                                 {Width, Height}, format, 1);
     VulkanOutputTargetLease output;
     ASSERT_EQ(pool.Acquire(output), VulkanOutputTargetPoolStatus::ACQUIRED);
-    const auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? PqRequest() : SdrRequest();
+    auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? PqRequest() : SdrRequest();
+    if (directRoute)
+    {
+      color.execution = ColorExecutionDisposition::DIRECT;
+      color.processing.path = ProcessingPath::DIRECT;
+    }
     VideoPicture picture;
     picture.identity = color.identity;
     picture.sourceColorState = color.source;
@@ -1064,7 +1077,32 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(ticket.IsValid());
     QualifiedVideoExecutionContributors contributors;
     contributors.presentationWorkTicket = ticket;
-    const auto execution = QualifiedVideoExecution::Process(color, contributors);
+    DirectVideoExecutionAuthorization direct;
+    if (directRoute)
+    {
+      direct.identity = color.identity;
+      direct.handle = color.handle;
+      direct.source = color.source;
+      direct.processing = color.processing;
+      direct.desiredOutput = color.desiredOutput;
+      direct.disposition = color.disposition;
+      direct.execution = color.execution;
+      direct.safeFallbackExecution = color.safeFallbackExecution;
+      direct.reason = color.reason;
+      direct.rendererGeneration = color.rendererGeneration;
+      direct.rendererExecutionGeneration = color.rendererExecutionGeneration;
+      direct.displayGeneration = color.displayGeneration;
+      direct.settingsGeneration = color.settingsGeneration;
+      direct.scanMode = color.scanMode;
+      direct.visibleCrop = color.visibleCrop;
+      direct.displayPeakLuminanceNits = color.displayPeakLuminanceNits;
+      direct.outputEnvironment = color.outputEnvironment;
+      direct.fieldRequirement = color.fieldRequirement;
+    }
+    const auto execution = directRoute ? QualifiedVideoExecution::Direct(direct, contributors)
+                                       : QualifiedVideoExecution::Process(color, contributors);
+    ASSERT_TRUE(execution.IsGenerationQualified());
+    ASSERT_EQ(execution.DirectAuthorization() != nullptr, directRoute);
     const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
                                                   RendererFieldPass::FRAME};
     const bool pq = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
@@ -1155,6 +1193,7 @@ TEST(VulkanLibplaceboCompositionHost,
     EXPECT_FALSE(producer.TakeJoinedCompletion(ticket, output.Handle()));
     EXPECT_FALSE(producer.Publication().Current());
     ASSERT_EQ(output.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+    EXPECT_FALSE(producer.ObserveRetiredJoinedOutput(ticket, pool));
     EXPECT_EQ(output.View().image, image);
     EXPECT_TRUE(output.HasCompletedLibplaceboWrite(receipt->completion));
     auto wrongCompletion = receipt->completion;
@@ -1281,6 +1320,9 @@ TEST(VulkanLibplaceboCompositionHost,
     }
     if (!pq)
     {
+      EXPECT_EQ(producer.ObserveRetiredJoinedOutput(ticket, pool),
+                std::optional{receipt->outputHandle});
+      EXPECT_FALSE(producer.ObserveRetiredJoinedOutput(stale, pool));
       static_cast<void>(gui->Targets().Poll());
       auto recoveryGui = gui->Frame().AcquireCurrentLease();
       ASSERT_TRUE(recoveryGui);
@@ -1370,6 +1412,8 @@ TEST(VulkanLibplaceboCompositionHost,
       ASSERT_FALSE(HasFailure());
       ++sameTicketRecoveries;
       ++sameTicketImportReuses;
+      if (directRoute)
+        ++directRecoveries;
     }
     static_cast<void>(gui->Targets().Poll());
     ASSERT_EQ(producer.RetireRendererFrame(color.handle, RendererRetirementReason::SHUTDOWN),
@@ -1393,13 +1437,19 @@ TEST(VulkanLibplaceboCompositionHost,
     EXPECT_TRUE(producer.CanShutdownBackend());
     EXPECT_TRUE(foundation->IsQuiescent());
     ++producerWrites;
+    if (directRoute)
+      ++directProducerWrites;
   }
-  EXPECT_EQ(producerWrites, 2);
-  EXPECT_EQ(sameTicketRecoveries, 1);
-  EXPECT_EQ(sameTicketImportReuses, 1);
+  EXPECT_EQ(producerWrites, 4);
+  EXPECT_EQ(directProducerWrites, 1);
+  EXPECT_EQ(directRecoveries, 1);
+  RecordProperty("g3_joined_direct_producer_writes", directProducerWrites);
+  RecordProperty("g3_joined_direct_recoveries", directRecoveries);
+  EXPECT_EQ(sameTicketRecoveries, 3);
+  EXPECT_EQ(sameTicketImportReuses, 3);
   EXPECT_EQ(g_processedAllocationAttempts, 0U);
-  EXPECT_GE(publishedProducts, 1);
-  EXPECT_EQ(publishedProducts + unqualifiedPqProducts, 2);
+  EXPECT_GE(publishedProducts, 3);
+  EXPECT_EQ(publishedProducts + unqualifiedPqProducts, 4);
   RecordProperty("g3_joined_product_publications", publishedProducts);
   RecordProperty("g3_joined_pq_interval_rejections", unqualifiedPqProducts);
   RecordProperty("g3_joined_producer_writes", producerWrites);

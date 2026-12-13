@@ -5375,6 +5375,14 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
           static_cast<int>(receipt.nativeSubmitResult), presentResult, presentationFeedbackId != 0);
     }
     m_lastPresentedOutput = output.view.handle;
+    if (output.joinedProducer && output.workTicket && m_frameCoordinator)
+    {
+      m_frameCoordinator->NoteJoinedNativeSubmission(output);
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+          "VULKAN-G3-PRESENTATION submitted=true ticket={} target={} feedback={}",
+          output.workTicket->identity.value, output.view.handle.targetGeneration,
+          presentationFeedbackId);
+    }
     result.presentation = VulkanNativePresentationDisposition::SUBMITTED;
     result.submittedVideoWorkTicket = submittedVideoTicket;
   }

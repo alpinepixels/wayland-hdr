@@ -229,12 +229,6 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 {
   const auto* color = execution.ProcessRequest();
   const auto* direct = execution.DirectAuthorization();
-  if (composition && !color)
-  {
-    LibplaceboRenderResult result{{}, LibplaceboOperationStatus::UNSUPPORTED, std::nullopt};
-    result.rejectionPredicate = "COMPOSITION_REQUIRES_PROCESS_REQUEST";
-    return result;
-  }
   const bool policyResidualFel = color && IsS084DolbyVisionFelProcessingAdmitted(*color);
   const bool diagnosticP7BlOnly = DiagnosticP7BlOnlyProbeEnabled(color);
   const bool diagnosticP7SoftwarePrimary = DiagnosticP7SoftwarePrimaryProbeEnabled(color);
@@ -580,10 +574,13 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     result.rejectionPredicate = "COMPOSITION_DESTINATION_MISMATCH";
     return result;
   }
-  auto params = composition ? m_paramsBuilder.BuildWithLinearComposition(
-                                  *color, fieldRealization, requestHdr10Containment, *composition)
-                : color ? m_paramsBuilder.Build(*color, fieldRealization, requestHdr10Containment)
-                        : m_paramsBuilder.BuildDirect(*direct, fieldRealization);
+  auto params = composition
+                    ? (color ? m_paramsBuilder.BuildWithLinearComposition(
+                                   *color, fieldRealization, requestHdr10Containment, *composition)
+                             : m_paramsBuilder.BuildWithLinearComposition(
+                                   *direct, fieldRealization, *composition))
+                    : (color ? m_paramsBuilder.Build(*color, fieldRealization, requestHdr10Containment)
+                             : m_paramsBuilder.BuildDirect(*direct, fieldRealization));
   if (!params.IsSuccess())
   {
     if (residualFel)

@@ -12335,19 +12335,33 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
   auto* const videoGraph = runtime->VideoGraph();
   if (!requiredPendingProducer && runtime->FrameCoordinator())
     static_cast<void>(runtime->FrameCoordinator()->ProgressQueuedVideoGuiPreparation(
-        *m_renderManager));
+        *m_renderManager, runtime->OutputTransformGeneration(), runtime->RealizationGeneration()));
   const auto producer = videoGraph ? videoGraph->ObserveProducerState()
                                    : VulkanRuntimeVideoGraph::ProducerStateObservation{};
-  // A deferred source is not an accepted GPU timing witness. Execute it at the existing
-  // owner preparation opportunity, before the raw-T reconciliation route. No renderer
-  // admission switch is enabled until joined selection/recovery is integrated.
-  if (!requiredPendingProducer && videoGraph && producer.facts &&
-      producer.facts->deferredJoinedTicket && !producer.facts->deferredJoinedAttempted &&
-      !producer.facts->deferredJoinedRetiring && runtime->FrameCoordinator() &&
+  // Deferred CPU sources and retired joined products progress under this existing owner.
+  // Always prioritize a new exact source over GUI refresh of an already selected frame.
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> joinedTicket;
+  std::optional<VulkanOutputTargetHandle> retiredJoinedOutput;
+  if (!requiredPendingProducer && videoGraph && producer.facts && runtime->FrameCoordinator() &&
       !runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction())
   {
-    const auto snapshot = m_renderManager->GetVideoPresentationPreparationSnapshot(
-        *producer.facts->deferredJoinedTicket, false);
+    if (producer.facts->deferredJoinedTicket && !producer.facts->deferredJoinedAttempted &&
+        !producer.facts->deferredJoinedRetiring)
+      joinedTicket = producer.facts->deferredJoinedTicket;
+    else if (!producer.facts->deferredJoinedTicket && runtime->IsActive() &&
+             runtime->OutputGraph() && !runtime->PqOutputGraph() &&
+             !runtime->OutputGraph()->Publication().Current() && presentation.IsCurrent() &&
+             presentation.workTicket)
+    {
+      retiredJoinedOutput = videoGraph->ObserveJoinedRecoveryOutput(
+          *presentation.workTicket, runtime->OutputGraph()->Targets());
+      if (retiredJoinedOutput)
+        joinedTicket = presentation.workTicket;
+    }
+  }
+  if (joinedTicket)
+  {
+    const auto snapshot = m_renderManager->GetVideoPresentationPreparationSnapshot(*joinedTicket, false);
     if (!snapshot)
       return;
     using namespace KODI::RENDERING::VULKAN;
@@ -12364,10 +12378,13 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
     joinedInput.outputTransformGeneration = runtime->OutputTransformGeneration();
     joinedInput.realizationGeneration = runtime->RealizationGeneration();
     joinedInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+    if (retiredJoinedOutput &&
+        runtime->FrameCoordinator()->JoinedSelectionAlreadySubmitted(*snapshot, joinedInput))
+      return;
     const auto status = runtime->FrameCoordinator()->PrepareDeferredJoinedVideoGui(
-        *m_renderManager, *snapshot, joinedInput);
-    if (status == VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT ||
-        status == VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE)
+        *m_renderManager, *snapshot, joinedInput, retiredJoinedOutput);
+    if (!retiredJoinedOutput && (status == VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT ||
+                                 status == VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE))
     {
       // Explicitly pre-issue only. ExecuteDeferredJoinedSource independently rejects a
       // stale/attempted ticket, even if renderer retirement raced this owner opportunity.
@@ -13522,6 +13539,20 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     runtimeCandidateAuthorization = presentation.candidateFrameExecutionAuthorization;
   const auto currentFrame =
       resolveForRuntime(presentation, *runtime, runtimeCandidateAuthorization);
+  // No new live resource is fabricated for a submitted joined selection after its copy
+  // completes. Preserve only the existing semantic selection while it remains exact.
+  // Staged/runtime transition work must still run through the ordinary path.
+  if (!currentFrame && !ownerSelectedTicket && !m_runtimeController->StagedExecutionRuntime() &&
+      presentation.IsCurrent() && presentation.workTicket && runtime->FrameCoordinator())
+  {
+    const auto snapshot = m_renderManager->GetVideoPresentationPreparationSnapshot(
+        *presentation.workTicket, false);
+    VulkanRuntimeFrameInput observation;
+    observation.outputTransformGeneration = runtime->OutputTransformGeneration();
+    observation.realizationGeneration = runtime->RealizationGeneration();
+    if (snapshot && runtime->FrameCoordinator()->JoinedSelectionAlreadySubmitted(*snapshot, observation))
+      return;
+  }
   if (ownerSelectedTicket)
   {
     // A failed or stale independent resolution is not an instruction to clear

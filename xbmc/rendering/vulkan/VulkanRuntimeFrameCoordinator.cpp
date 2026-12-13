@@ -101,7 +101,7 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanJoinedOutputVide
     const VulkanOutputTargetView& output) noexcept
 {
   using namespace KODI::VIDEO;
-  if (!output.IsValid() || output.format != VK_FORMAT_R8G8B8A8_UNORM ||
+  if (!output.IsValid() || !IsVulkanSdrOutputTargetFormat(output.format) ||
       output.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || !ticket.IsValid() ||
       output.handle.executionContext.contextGeneration != ticket.executionContextGeneration ||
       publication.frame != ticket.source ||
@@ -674,7 +674,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareQueued
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferredJoinedVideoGui(
     CRenderManager& renderManager,
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
-    const VulkanRuntimeFrameInput& input) noexcept
+    const VulkanRuntimeFrameInput& input,
+    std::optional<VulkanOutputTargetHandle> retiredOutput) noexcept
 {
   using namespace KODI::VIDEO;
   using namespace KODI::VIDEO::LIBPLACEBO;
@@ -685,7 +686,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
       !input.outputTransform.IsValid() || !input.outputTransformGeneration ||
       !input.realizationGeneration || !input.guiReferenceWhiteIsSdr ||
       !input.guiPremultipliedAlpha || input.outputTransform.surfaceEncoding != OutputSurfaceEncoding::SDR ||
-      m_output->Targets().Format() != VK_FORMAT_R8G8B8A8_UNORM ||
+      !IsVulkanSdrOutputTargetFormat(m_output->Targets().Format()) ||
       m_output->Targets().Extent().width != input.outputTransform.outputWidth ||
       m_output->Targets().Extent().height != input.outputTransform.outputHeight ||
       m_video->ExecutionContext() != m_composition->ExecutionContext() ||
@@ -699,8 +700,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   const auto producer = m_video->ObserveProducerState();
   if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED || !producer.facts)
     return Status::CPU_BUSY;
-  if (producer.facts->deferredJoinedTicket != std::optional{snapshot.workTicket} ||
-      producer.facts->deferredJoinedAttempted || producer.facts->deferredJoinedRetiring)
+  if (retiredOutput ?
+          m_video->ObserveJoinedRecoveryOutput(snapshot.workTicket, m_output->Targets()) != retiredOutput :
+          (producer.facts->deferredJoinedTicket != std::optional{snapshot.workTicket} ||
+           producer.facts->deferredJoinedAttempted || producer.facts->deferredJoinedRetiring))
     return Status::VIDEO_UNAVAILABLE;
   const VulkanLogicalCompositionContract logical{
       m_composition->ExecutionContext(),
@@ -713,16 +716,28 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
       : BindOutputTransformToLogicalComposition(input.outputTransform, logical);
   if (!bound)
     return Status::INVALID_INPUT;
-  const auto content = m_gui->Targets().CurrentContentIdentity();
   auto gui = m_gui->Frame().AcquireCurrentLease();
-  if (!content || !gui || !gui->IsValid())
+  const auto content = m_gui->Targets().CurrentContentIdentity();
+  if (!gui || !gui->IsValid())
     return Status::GUI_UNAVAILABLE;
+  const auto releaseGui = [&]() noexcept {
+    if (gui->IsValid())
+      static_cast<void>(m_gui->Targets().ReleaseUnconsumed(*gui));
+  };
+  if (!content)
+  {
+    releaseGui();
+    return Status::GUI_UNAVAILABLE;
+  }
   VulkanOutputTargetLease output;
   if (m_output->Targets().Acquire(output) != VulkanOutputTargetPoolStatus::ACQUIRED)
+  {
+    releaseGui();
     return Status::CPU_BUSY;
+  }
   VulkanJoinedProducerDestination destination{m_gui->Targets(), *gui, output,
       snapshot.workTicket, *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
-      {*bound, input.outputTransformGeneration, input.realizationGeneration}};
+      {*bound, input.outputTransformGeneration, input.realizationGeneration}, retiredOutput};
   const auto render = m_video->ExecuteDeferredJoinedSource(renderManager, snapshot, &destination);
   if (render.status != LibplaceboOperationStatus::SUCCESS)
   {
@@ -731,11 +746,27 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
     const auto slot = m_output->Targets().ObserveSlot(output.Handle().slot);
     const bool unissued = output.IsValid() && slot && slot->handle == output.Handle() &&
                           slot->state == VulkanOutputTargetState::ACQUIRED;
+    if (render.status != LibplaceboOperationStatus::CPU_BUSY &&
+        render.status != LibplaceboOperationStatus::RETRY_LATER)
+    {
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+          "VULKAN-G3-PREPARATION rejected=true ticket={} status={} predicate={} unissued={} "
+          "outputValid={} outputState={}",
+          snapshot.workTicket.identity.value, static_cast<int>(render.status),
+          render.rejectionPredicate, unissued, output.IsValid(),
+          slot ? static_cast<int>(slot->state) : -1);
+    }
+    if (unissued)
+    {
+      releaseGui();
+      static_cast<void>(output.ReleaseAcquired());
+    }
     if (unissued && render.status == LibplaceboOperationStatus::UNSUPPORTED &&
         (render.rejectionPredicate == "DEFERRED_JOINED_GEOMETRY_NOT_QUALIFIED" ||
          render.rejectionPredicate == "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED"))
       return Status::INVALID_INPUT;
-    if (unissued && render.status == LibplaceboOperationStatus::CPU_BUSY)
+    if (unissued && (render.status == LibplaceboOperationStatus::CPU_BUSY ||
+                     render.status == LibplaceboOperationStatus::RETRY_LATER))
       return Status::CPU_BUSY;
     // If GPU access began, retain the accepted/pending native lease under this owner
     // for exact completion or containment. Never retry the source through G2 here.
@@ -755,7 +786,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   m_preparedVideoGui.emplace(PreparedVideoGuiTransaction{
       snapshot, std::move(preparedInput), *content, std::nullopt, std::move(output)});
   KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
-      "VULKAN-G3-PREPARATION issued=true ticket={} source={}:{}:{}",
+      "VULKAN-G3-PREPARATION issued=true recovery={} ticket={} source={}:{}:{}",
+      retiredOutput.has_value(),
       snapshot.workTicket.identity.value, snapshot.workTicket.source.epoch,
       snapshot.workTicket.source.sequence, snapshot.workTicket.source.timelineGeneration);
   return Status::PENDING;
@@ -824,9 +856,46 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressJoine
 
 VulkanRuntimeFrameCoordinatorStatus
 VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
-    CRenderManager& renderManager) noexcept
+    CRenderManager& renderManager, uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) noexcept
 {
+  if (m_preparedVideoGui &&
+      (m_preparedVideoGui->joinedOutput || (m_preparedVideoGui->completed &&
+                                         m_preparedVideoGui->completed->joinedProducer)) &&
+      ((outputTransformGeneration && m_preparedVideoGui->input.outputTransformGeneration !=
+                                         outputTransformGeneration) ||
+       (realizationGeneration && m_preparedVideoGui->input.realizationGeneration !=
+                                    realizationGeneration)))
+    return ProgressQueuedVideoGuiPreparationImpl(nullptr, true);
   return ProgressQueuedVideoGuiPreparationImpl(&renderManager, false);
+}
+
+void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(
+    const VulkanCompletedSdrOutput& output) noexcept
+{
+  if (output.joinedProducer && output.IsValid() && m_input.videoFrame &&
+      output.workTicket == m_input.videoFrame->workTicket &&
+      m_input.videoFrame->joinedOutput == std::optional{output.view.handle})
+    m_lastSubmittedJoinedOutput = output.view.handle;
+}
+
+bool VulkanRuntimeFrameCoordinator::JoinedSelectionAlreadySubmitted(
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (!m_gui || !m_input.videoFrame || !m_input.videoFrame->geometry ||
+      !m_lastVideoGuiTransaction || !m_lastSubmittedJoinedOutput ||
+      m_input.videoFrame->joinedOutput != m_lastSubmittedJoinedOutput ||
+      m_input.videoFrame->workTicket != std::optional{snapshot.workTicket} ||
+      m_input.videoFrame->geometry->semanticIdentity != snapshot.geometry.semantic.identity ||
+      m_input.outputTransformGeneration != input.outputTransformGeneration ||
+      m_input.realizationGeneration != input.realizationGeneration)
+    return false;
+  const auto gui = m_gui->Targets().CurrentContentIdentity();
+  const auto& prior = *m_lastVideoGuiTransaction;
+  return gui && gui->target.poolGeneration == prior.guiTarget.poolGeneration &&
+         gui->target.executionContext == prior.guiTarget.executionContext &&
+         gui->contentGeneration == prior.guiContentGeneration;
 }
 
 VulkanRuntimeFrameCoordinatorStatus
@@ -1430,7 +1499,14 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
         frame.workTicket == published->workTicket &&
         input.outputTransformGeneration == published->outputTransformGeneration &&
         input.realizationGeneration == published->realizationGeneration;
-    if (input.videoExpected && frame.IsValid() && (exactPrepared || exactPublished))
+    const bool exactAlreadySubmitted = m_lastSubmittedJoinedOutput &&
+        frame.joinedOutput == m_lastSubmittedJoinedOutput && m_input.videoFrame &&
+        frame.workTicket == m_input.videoFrame->workTicket &&
+        frame.geometry == m_input.videoFrame->geometry &&
+        input.outputTransformGeneration == m_input.outputTransformGeneration &&
+        input.realizationGeneration == m_input.realizationGeneration;
+    if (input.videoExpected && frame.IsValid() &&
+        (exactPrepared || exactPublished || exactAlreadySubmitted))
       return VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE;
     rejection = VulkanVideoAdmissionRejection::EXACT_PUBLICATION_LOST;
     return VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE;
@@ -3126,6 +3202,7 @@ bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGra
   m_lastVideoDetachBlocker = -1;
   m_input.videoExpected = false;
   m_input.videoFrame.reset();
+  m_lastSubmittedJoinedOutput.reset();
   m_input.compositionMode = VulkanCompositionMode::GUI_ONLY;
   return true;
 }

@@ -269,11 +269,15 @@ public:
       bool enableHdr10Containment = false) const;
   // Full-canvas, opaque-video composition in the linear working domain.
   // The destination transfer is explicit; linear output requires FP16.
-  // Nonlinear output is encoded once, after composition. No production caller yet.
+  // Nonlinear output is encoded once, after composition.
   [[nodiscard]] LibplaceboRenderParamsBuildResult BuildWithLinearComposition(
       const KODI::VIDEO::VideoColorRenderRequest& request,
       RendererFieldRealizationIdentity fieldRealization,
       bool enableHdr10Containment,
+      const LibplaceboLinearCompositionRequest& composition) const;
+  [[nodiscard]] LibplaceboRenderParamsBuildResult BuildWithLinearComposition(
+      const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
+      RendererFieldRealizationIdentity fieldRealization,
       const LibplaceboLinearCompositionRequest& composition) const;
   [[nodiscard]] LibplaceboRenderParamsBuildResult BuildDirect(
       const KODI::VIDEO::DirectVideoExecutionAuthorization& authorization,
@@ -286,5 +290,13 @@ public:
 
   [[nodiscard]] LibplaceboSamplerFamilyQualification DiagnoseOneToOneSamplerFamily(
       const pl_render_params& params) const noexcept;
+
+private:
+  [[nodiscard]] LibplaceboRenderParamsBuildResult BuildWithLinearCompositionImpl(
+      const KODI::VIDEO::VideoColorRenderRequest& request,
+      RendererFieldRealizationIdentity fieldRealization,
+      bool enableHdr10Containment,
+      const LibplaceboLinearCompositionRequest& composition,
+      const KODI::VIDEO::DirectVideoExecutionAuthorization* direct) const;
 };
 } // namespace KODI::VIDEO::LIBPLACEBO

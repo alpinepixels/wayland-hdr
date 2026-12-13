@@ -230,8 +230,8 @@ bool VulkanRuntimeVideoGraph::CanRetireBackend() const noexcept
           OperationClaimStatus::ACQUIRED ||
       !m_producer)
     return false;
-  return !m_deferredJoinedSource && !m_producer->JoinedReadyTicket() &&
-         m_producer->CanShutdownBackend();
+  return !m_deferredJoinedSource && m_retainedJoinedSources.empty() &&
+         !m_producer->JoinedReadyTicket() && m_producer->CanShutdownBackend();
 }
 
 bool VulkanRuntimeVideoGraph::AbandonLibplaceboImagesForDeviceLoss(
@@ -655,7 +655,8 @@ VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
     OperationClaim& claim, const VideoPicture& picture,
     const KODI::VIDEO::QualifiedVideoExecution& execution,
     KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
-    uint32_t width, uint32_t height) noexcept
+    uint32_t width, uint32_t height,
+    std::shared_ptr<const ProcessingReexecutionInputs>* retainedInputs) noexcept
 {
   using namespace KODI::VIDEO;
   using namespace KODI::VIDEO::LIBPLACEBO;
@@ -667,9 +668,11 @@ VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
   if (m_deferredJoinedSource || m_pendingSubmission || m_pendingBobOperation ||
       m_producer->HasActiveTransaction() || m_producer->JoinedReadyTicket())
     return LibplaceboOperationStatus::RETRY_LATER;
-  if (!execution.ProcessRequest())
+  const auto* process = execution.ProcessRequest();
+  const auto* direct = execution.DirectAuthorization();
+  if (!process && !direct)
     return LibplaceboOperationStatus::INVALID_REQUEST;
-  const auto& color = *execution.ProcessRequest();
+  const auto color = process ? *process : direct->ToRenderRequest();
   const auto& ticket = execution.contributors.presentationWorkTicket;
   if (!ticket || !ticket->IsValid() || !execution.IsGenerationQualified() ||
       !picture.identity.IsPresentationAdmissible() || ticket->handle.index < 0 ||
@@ -710,8 +713,38 @@ VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
   auto inputs = MakeProcessingReexecutionInputs(picture, execution, color, width, height);
   if (!inputs)
     return LibplaceboOperationStatus::BACKEND_ERROR;
+  if (m_retainedJoinedSources.size() >= m_presentationBufferCapacity ||
+      m_retainedJoinedSources.contains(ticket->handle.index))
+    return LibplaceboOperationStatus::RETRY_LATER;
+  try
+  {
+    m_retainedJoinedSources.emplace(ticket->handle.index, DeferredJoinedSource{inputs, field, *ticket});
+  }
+  catch (...)
+  {
+    return LibplaceboOperationStatus::BACKEND_ERROR;
+  }
+  if (retainedInputs)
+    *retainedInputs = inputs;
   m_deferredJoinedSource.emplace(DeferredJoinedSource{std::move(inputs), std::move(field), *ticket});
   return LibplaceboOperationStatus::SUCCESS;
+}
+
+std::optional<VulkanOutputTargetHandle> VulkanRuntimeVideoGraph::ObserveJoinedRecoveryOutput(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const VulkanOutputTargetPool& pool) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer ||
+      m_deferredJoinedSource || m_pendingSubmission || m_pendingBobOperation ||
+      m_producer->HasActiveTransaction() || m_producer->JoinedReadyTicket() ||
+      !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      !IsAcceptingNewWork() || AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+    return std::nullopt;
+  const auto it = m_retainedJoinedSources.find(ticket.handle.index);
+  if (it == m_retainedJoinedSources.end() || it->second.ticket != ticket || it->second.retiring)
+    return std::nullopt;
+  return m_producer->ObserveRetiredJoinedOutput(ticket, pool);
 }
 
 KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::ExecuteDeferredJoinedSource(
@@ -731,11 +764,19 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   OperationClaim claim;
   if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
     return reject(LibplaceboOperationStatus::CPU_BUSY, "GRAPH_OPERATION_BUSY");
-  if (!m_deferredJoinedSource || !m_producer || !m_runtimeValid ||
+  const bool recovery = destination && destination->retiredOutput.has_value();
+  if ((!recovery && !m_deferredJoinedSource) || (recovery && m_deferredJoinedSource) ||
+      !m_producer || !m_runtimeValid ||
       !m_runtimeValid->load(std::memory_order_acquire) || !IsAcceptingNewWork() ||
       AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
     return reject(LibplaceboOperationStatus::STALE_CONTEXT, "DEFERRED_SOURCE_UNAVAILABLE");
-  auto& source = *m_deferredJoinedSource;
+  const auto retained = m_retainedJoinedSources.find(snapshot.workTicket.handle.index);
+  if (recovery && (retained == m_retainedJoinedSources.end() ||
+                   !destination->output.Owner() ||
+                   m_producer->ObserveRetiredJoinedOutput(snapshot.workTicket,
+                       *destination->output.Owner()) != destination->retiredOutput))
+    return reject(LibplaceboOperationStatus::STALE_RESOURCE, "JOINED_RECOVERY_NOT_RETIRED");
+  auto& source = recovery ? retained->second : *m_deferredJoinedSource;
   if (source.attempted || source.retiring || source.ticket != snapshot.workTicket ||
       !snapshot.IsValid() || snapshot.fieldOutputOperation ||
       (destination && destination->ticket != source.ticket) ||
@@ -768,17 +809,30 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   }
   const auto inputs = source.inputs;
   const auto handle = source.ticket.handle;
-  source.attempted = true;
+  if (!recovery)
+    source.attempted = true;
   auto result = SubmitOperation(claim, inputs->picture, inputs->execution, source.field,
                                 inputs->color, inputs->width, inputs->height, destination);
   if (destination && (result.status == LibplaceboOperationStatus::SUCCESS ||
                       m_producer->HasJoinedTransaction()))
     m_joinedIssuedGeometry.emplace(snapshot.workTicket, snapshot.geometry.semantic);
+  if (recovery)
+  {
+    // Recovery is not a new scheduler admission. A failed post-issue operation is
+    // contained by the producer, never retried through the ordinary raw path.
+    if (result.status != LibplaceboOperationStatus::SUCCESS &&
+        !(result.status == LibplaceboOperationStatus::UNSUPPORTED &&
+          result.rejectionPredicate == "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED"))
+      m_retainedJoinedSources.erase(handle.index);
+    return result;
+  }
   if (result.status == LibplaceboOperationStatus::SUCCESS || m_producer->HasActiveTransaction() ||
       m_producer->ObserveRetainedRendererFrame(handle) == std::optional{true})
   {
     // Exact renderer-slot/transaction ownership has replaced the CPU source reservation.
     // A failed issued operation remains under the ordinary producer containment owner.
+    if (!destination || result.status != LibplaceboOperationStatus::SUCCESS)
+      m_retainedJoinedSources.erase(handle.index);
     m_deferredJoinedSource.reset();
   }
   else if (result.status == LibplaceboOperationStatus::UNSUPPORTED &&
@@ -2082,6 +2136,9 @@ RendererRetirementNotificationStatus VulkanRuntimeVideoGraph::RetireFrameOwned(
     return RendererRetirementNotificationStatus::OPERATION_BUSY;
   if (!m_producer || !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire))
     return RendererRetirementNotificationStatus::CONTEXT_UNAVAILABLE;
+  const auto retained = m_retainedJoinedSources.find(handle.index);
+  if (retained != m_retainedJoinedSources.end() && retained->second.ticket.handle == handle)
+    m_retainedJoinedSources.erase(retained);
   if (m_deferredJoinedSource && m_deferredJoinedSource->ticket.handle == handle)
   {
     auto& source = *m_deferredJoinedSource;
@@ -2135,8 +2192,15 @@ RendererReleaseStatus VulkanRuntimeVideoGraph::TryReleaseBufferOwned(
   }
   if (!m_softwareImporter || !m_vaapiImporter)
     return RendererReleaseStatus::BACKEND_ERROR;
-  return m_producer->ReleaseRendererFrame(handle, *m_softwareImporter, *m_vaapiImporter,
-                                          m_vulkanImporter.get());
+  const auto result = m_producer->ReleaseRendererFrame(handle, *m_softwareImporter, *m_vaapiImporter,
+                                                      m_vulkanImporter.get());
+  if (result == RendererReleaseStatus::RELEASED)
+  {
+    const auto retained = m_retainedJoinedSources.find(handle.index);
+    if (retained != m_retainedJoinedSources.end() && retained->second.ticket.handle == handle)
+      m_retainedJoinedSources.erase(retained);
+  }
+  return result;
 }
 
 std::pair<VulkanRuntimeVideoGraphStatus, std::unique_ptr<VulkanRuntimeVideoGraph>>

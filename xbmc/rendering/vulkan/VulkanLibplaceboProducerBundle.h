@@ -209,6 +209,11 @@ public:
   {
     return m_joinedReady ? std::optional{m_joinedReady->ticket} : std::nullopt;
   }
+  //! Non-owning observation. The caller holds the graph operation claim. The original
+  //! output pool must outlive the producer's retained renderer slot.
+  [[nodiscard]] std::optional<VulkanOutputTargetHandle> ObserveRetiredJoinedOutput(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const VulkanOutputTargetPool& pool) const noexcept;
   //! Nullopt means the physical slot owner could not be inspected; it is not absence.
   [[nodiscard]] std::optional<bool> ObserveRetainedRendererFrame(
       const RenderFrameHandle& handle) const noexcept;

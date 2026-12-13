@@ -516,10 +516,18 @@ public:
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus PrepareDeferredJoinedVideoGui(
       CRenderManager& renderManager,
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
-      const VulkanRuntimeFrameInput& input) noexcept;
+      const VulkanRuntimeFrameInput& input,
+      std::optional<VulkanOutputTargetHandle> retiredOutput = std::nullopt) noexcept;
+  //! A native submission is an observation, not a new output or presentation permit.
+  void NoteJoinedNativeSubmission(const VulkanCompletedSdrOutput& output) noexcept;
+  [[nodiscard]] bool JoinedSelectionAlreadySubmitted(
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const VulkanRuntimeFrameInput& input) const noexcept;
   //! Reconcile/cancel the bounded preparation transaction using exact existing authorities.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparation(
-      CRenderManager& renderManager) noexcept;
+      CRenderManager& renderManager,
+      uint64_t outputTransformGeneration = 0,
+      uint64_t realizationGeneration = 0) noexcept;
   //! Drain and discard the exact queued VIDEO_GUI preparation during video detach. This
   //! preserves accepted GPU/resource ownership while no longer requiring the dying RenderManager.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparationForDetach()
@@ -711,6 +719,7 @@ private:
   std::unique_ptr<VulkanCompositionDescriptorSet> m_compositionDescriptor;
   std::unique_ptr<VulkanCompositionDescriptorSet> m_preparationDescriptor;
   std::optional<LastVideoGuiTransaction> m_lastVideoGuiTransaction;
+  std::optional<VulkanOutputTargetHandle> m_lastSubmittedJoinedOutput;
   std::optional<PreparedVideoGuiTransaction> m_preparedVideoGui;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
       m_deferredPreparedVideoGuiTicket;

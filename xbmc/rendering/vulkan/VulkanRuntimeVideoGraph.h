@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -412,6 +413,7 @@ public:
       uint32_t height,
       std::optional<KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity>
           successorField = std::nullopt) noexcept;
+  struct ProcessingReexecutionInputs;
   //! Retain the exact scheduler-admitted source without importing or rendering it. This
   //! grants only source lifetime; no GPU completion, raw target, or presentation authority.
   //! The renderer may use this only when its runtime owner supports joined preparation.
@@ -421,7 +423,12 @@ public:
       const KODI::VIDEO::QualifiedVideoExecution& execution,
       KODI::VIDEO::LIBPLACEBO::RendererFieldRealizationIdentity field,
       uint32_t width,
-      uint32_t height) noexcept;
+      uint32_t height,
+      std::shared_ptr<const ProcessingReexecutionInputs>* retainedInputs = nullptr) noexcept;
+  //! Observe the exact retired product under the graph claim; no execution permit.
+  [[nodiscard]] std::optional<VulkanOutputTargetHandle> ObserveJoinedRecoveryOutput(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const VulkanOutputTargetPool& pool) noexcept;
   //! The existing preparation/selection owner supplies the authentic QUEUED or CURRENT
   //! snapshot. A null destination explicitly chooses the ordinary route before issue.
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult ExecuteDeferredJoinedSource(
@@ -466,7 +473,6 @@ public:
 
   // Exact inputs of one executed single-primary FRAME operation, retained by the frame's owner
   // for its slot lifetime so the same picture can be re-executed with new processing.
-  struct ProcessingReexecutionInputs;
   [[nodiscard]] static std::shared_ptr<const ProcessingReexecutionInputs>
   MakeProcessingReexecutionInputs(const VideoPicture& picture,
                                   const KODI::VIDEO::QualifiedVideoExecution& execution,
@@ -733,6 +739,9 @@ private:
     bool retiring{};
   };
   std::optional<DeferredJoinedSource> m_deferredJoinedSource;
+  // At most one reference per renderer handle, bounded by its existing slot capacity.
+  // The renderer record shares the input reference; recovery never imports a second source.
+  std::map<int, DeferredJoinedSource> m_retainedJoinedSources;
   // Geometry under which the exact joined product was issued; not a selection authority.
   std::optional<std::pair<KODI::VIDEO::VideoPresentationWorkTicket,
                           KODI::VIDEO::VideoSemanticGeometrySnapshot>> m_joinedIssuedGeometry;

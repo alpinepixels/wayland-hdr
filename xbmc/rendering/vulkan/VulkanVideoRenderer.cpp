@@ -1630,15 +1630,42 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
   }
   KODI::UTILS::FlightVideoSpan graphSubmitSpan{
       KODI::UTILS::FlightVideoStage::RENDERER_GRAPH_SUBMIT, flightIdentity};
-  const auto render = graph->SubmitOwned(operationClaim, picture, execution,
-                                         std::move(fieldSequence->first), color, width, height,
-                                         std::move(fieldSequence->successor));
+  using KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
+  using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult;
+  static const bool joinedEnabled = [] {
+    const char* value = std::getenv("KODI_VULKAN_G3");
+    return value && std::string_view{value} == "1";
+  }();
+  LibplaceboRenderResult render;
+  std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs> retainedInputs;
+  bool deferredAdmission = false;
+  bool ordinary = true;
+  if (joinedEnabled && frameRecord->executionLease &&
+      frameRecord->executionLease.SelectedRoute() == VulkanRuntimeExecutionAuthority::Route::ACTIVE &&
+      !fieldSequence->successor && color.source.classification == KODI::VIDEO::VideoSourceClassification::SDR &&
+      color.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      execution.contributors.presentationWorkTicket)
+  {
+    render.status = graph->AdmitDeferredJoinedSourceOwned(operationClaim, picture, execution,
+        fieldSequence->first, width, height, &retainedInputs);
+    deferredAdmission = render.status == LibplaceboOperationStatus::SUCCESS;
+    ordinary = render.status == LibplaceboOperationStatus::UNSUPPORTED;
+    if (deferredAdmission)
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+          "VULKAN-G3-ADMISSION deferred=true ticket={} source={}:{}:{}",
+          execution.contributors.presentationWorkTicket->identity.value,
+          picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration);
+  }
+  if (ordinary)
+    render = graph->SubmitOwned(operationClaim, picture, execution,
+                                std::move(fieldSequence->first), color, width, height,
+                                std::move(fieldSequence->successor));
   graphSubmitSpan.SetResult(static_cast<uint16_t>(render.status));
   graphSubmitSpan.Finish();
   KODI::UTILS::RecordFlightEvent(
       KODI::UTILS::FlightComponent::VIDEO_RENDERER,
       render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS
-          ? KODI::UTILS::FlightEvent::SUBMIT
+          ? (deferredAdmission ? KODI::UTILS::FlightEvent::STATE : KODI::UTILS::FlightEvent::SUBMIT)
           : (render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::RETRY_LATER ||
              render.status == KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::CPU_BUSY)
                 ? KODI::UTILS::FlightEvent::DEFER
@@ -1699,7 +1726,9 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
       "owner=runtime_graph",
       picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
       handle.ToString());
-  if (!fieldSequence->successor)
+  if (deferredAdmission)
+    frameRecord->SetReexecutionInputs(std::move(retainedInputs));
+  else if (!fieldSequence->successor)
     frameRecord->SetReexecutionInputs(VulkanRuntimeVideoGraph::MakeProcessingReexecutionInputs(
         picture, execution, color, width, height));
   RendererSubmissionResult accepted{RendererSubmissionStatus::ACCEPTED,

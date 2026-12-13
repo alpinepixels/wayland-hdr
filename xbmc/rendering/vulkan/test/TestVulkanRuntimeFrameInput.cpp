@@ -127,6 +127,11 @@ TEST(VulkanRuntimeFrameInputTest, JoinedSelectionResolvesOnlyExactFullCanvasOutp
   auto cropped = publication;
   cropped.semantic.source.x2 = 32;
   EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(cropped, ticket, output));
+  output.format = VK_FORMAT_B8G8R8A8_UNORM;
+  const auto bgra = ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output);
+  ASSERT_TRUE(bgra);
+  EXPECT_TRUE(bgra->IsValid());
+  EXPECT_EQ(bgra->joinedOutput, std::optional{output.handle});
   output.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
   EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output));
 }

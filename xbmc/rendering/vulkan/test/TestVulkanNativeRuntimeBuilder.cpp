@@ -4772,10 +4772,31 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     VulkanRuntimeVideoGraph::OperationClaim claim;
     ASSERT_EQ(graph->TryAcquireOperationClaim(claim),
               VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED);
-    EXPECT_EQ(graph->AdmitDeferredJoinedSourceOwned(
-                  claim, picture, KODI::VIDEO::QualifiedVideoExecution::Process(
-                                      nextColor, nextContributors), field, 64, 36),
+    KODI::VIDEO::DirectVideoExecutionAuthorization direct;
+    direct.identity = nextColor.identity;
+    direct.handle = nextColor.handle;
+    direct.source = nextColor.source;
+    direct.processing = nextColor.processing;
+    direct.desiredOutput = nextColor.desiredOutput;
+    direct.disposition = KODI::VIDEO::PolicyDisposition::SUPPORTED;
+    direct.execution = KODI::VIDEO::ColorExecutionDisposition::DIRECT;
+    direct.reason = nextColor.reason;
+    direct.rendererGeneration = nextColor.rendererGeneration;
+    direct.rendererExecutionGeneration = nextColor.rendererExecutionGeneration;
+    direct.displayGeneration = nextColor.displayGeneration;
+    direct.settingsGeneration = nextColor.settingsGeneration;
+    direct.scanMode = nextColor.scanMode;
+    direct.visibleCrop = nextColor.visibleCrop;
+    direct.displayPeakLuminanceNits = nextColor.displayPeakLuminanceNits;
+    direct.outputEnvironment = nextColor.outputEnvironment;
+    direct.fieldRequirement = nextColor.fieldRequirement;
+    const auto directExecution = KODI::VIDEO::QualifiedVideoExecution::Direct(direct, nextContributors);
+    ASSERT_TRUE(directExecution.IsGenerationQualified());
+    std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs> retained;
+    EXPECT_EQ(graph->AdmitDeferredJoinedSourceOwned(claim, picture, directExecution, field,
+                                                    64, 36, &retained),
               LibplaceboOperationStatus::SUCCESS);
+    EXPECT_TRUE(retained);
   }
   EXPECT_EQ(graph->RetireFrame(nextTicket.handle, RendererRetirementReason::SHUTDOWN),
             RendererRetirementNotificationStatus::ACCEPTED);
