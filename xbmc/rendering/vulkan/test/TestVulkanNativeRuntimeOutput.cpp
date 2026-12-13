@@ -5645,3 +5645,127 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_NE(std::find(state.shutdownEvents.begin(), state.shutdownEvents.end(), "swapchain"),
             state.shutdownEvents.end()) << "Unpublished swapchain must be destroyed";
 }
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       LinearSdrCandidateRequiresExactDescriptionWithoutLegacyCommit)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  using namespace KODI::WINDOWING::WAYLAND;
+
+  // A ready description alone cannot authorize the legacy SDR transition.
+  enum class DescriptionCase { MISSING, WRONG_WHITE, WRONG_DRAWABLE, EXACT };
+  for (const auto scenario : {DescriptionCase::MISSING, DescriptionCase::WRONG_WHITE,
+                              DescriptionCase::WRONG_DRAWABLE, DescriptionCase::EXACT})
+  {
+    SCOPED_TRACE(static_cast<int>(scenario));
+    KODI::RENDERING::VULKAN::TEST::NativeGraphState state;
+    KODI::RENDERING::VULKAN::TEST::ScopedNativeGraphStateBinding binding{state};
+    auto recipe = KODI::RENDERING::VULKAN::TEST::GuiOnlyRecipe();
+    recipe.runtimeOutputRequest = RuntimeOutputRequest{
+        1, RuntimeOutputDomain::SDR, RuntimeOutputParticipants::GUI_ONLY};
+    auto apis = KODI::RENDERING::VULKAN::TEST::NativeApis();
+    apis.surfaceFacts.getFormats = +[](VkPhysicalDevice, VkSurfaceKHR, uint32_t* count,
+                                      VkSurfaceFormatKHR* formats) -> VkResult {
+      if (formats)
+        formats[0] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_PASS_THROUGH_EXT};
+      *count = 1;
+      return VK_SUCCESS;
+    };
+    auto executor = std::make_shared<CCandidateDescriptionExecutor>();
+    CCandidateDescriptionBackend backend(*executor);
+    CWaylandImageDescriptionPreparationFactory factory{backend, executor};
+    std::shared_ptr<CWaylandCandidateImageDescriptionOwner> owner;
+    const auto resolver = [&](VulkanRuntimeBundle& runtime,
+                              const VulkanNativeRuntimeSnapshot& snapshot)
+        -> std::optional<VulkanRuntimeBundle::OutputRealizationInput> {
+      const auto& environment = runtime.OutputEnvironment();
+      const auto& policy = runtime.OutputPolicy();
+      if (!environment || !policy || !environment->range ||
+          !environment->guiReferenceWhiteNits || !runtime.CompositionGraph())
+        return std::nullopt;
+      const auto intent = policy->MakeRealizationIntent(environment->guiReferenceWhiteNits);
+      const auto composition = runtime.CompositionGraph()->ObserveLogicalPreparation();
+      if (!intent || !composition)
+        return std::nullopt;
+      auto transform = ResolveVulkanGuiOnlySdrOutputTransformContract(
+          *composition, *intent, *environment->range, *environment, *recipe.runtimeOutputRequest);
+      if (!transform.IsValid())
+        return std::nullopt;
+      transform.contract->channelDepth = 16;
+      transform.contract->sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+      if (scenario != DescriptionCase::MISSING)
+      {
+        WaylandCandidateImageDescriptionIdentity identity{
+            runtime.OwnerInstanceIdentity(), runtime.Generation(),
+            {policy->authorityIdentity, policy->generation}, 81, 82, 83, 84,
+            snapshot.surfaceIdentity, snapshot.drawableGeneration};
+        if (scenario == DescriptionCase::WRONG_DRAWABLE)
+          ++identity.drawable.value;
+        OutputImageDescriptionContract parameters;
+        parameters.linearSdrReferenceWhiteNits =
+            static_cast<uint32_t>(*environment->guiReferenceWhiteNits) +
+            (scenario == DescriptionCase::WRONG_WHITE ? 1U : 0U);
+        owner = CWaylandCandidateImageDescriptionOwner::Prepare(identity, parameters, factory);
+      }
+      VulkanRuntimeBundle::OutputRealizationInput output;
+      output.intent = *intent;
+      output.contract = *transform.contract;
+      output.runtimeOutputRequest = recipe.runtimeOutputRequest;
+      output.presentationGeneration = snapshot.drawableGeneration.value;
+      output.presentationTargetIdentity =
+          KODI::RENDERING::VULKAN::TEST::PresentationIdentity(snapshot.surfaceIdentity, snapshot.drawableGeneration);
+      output.candidateImageDescription = owner;
+      return output;
+    };
+    auto result = VulkanNativeRuntimeBuilder::CreateFromRecipe(
+        recipe, KODI::RENDERING::VULKAN::TEST::GuiOnlySnapshot(recipe, 1), resolver, apis);
+    EXPECT_EQ(state.swapchainCreates, 0U);
+    if (scenario == DescriptionCase::EXACT)
+    {
+      ASSERT_TRUE(result.Succeeded())
+          << static_cast<int>(result.outputRealization.status);
+      auto& runtime = *result.bundle;
+      ASSERT_TRUE(runtime.OutputGraph());
+      EXPECT_TRUE(runtime.OutputGraph()->Realization().IsLinearSdrStorage());
+      EXPECT_EQ(runtime.CandidateImageDescription(), owner);
+      ASSERT_TRUE(owner);
+      EXPECT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::PENDING);
+      EXPECT_TRUE(runtime.IsPreparedWithoutPresentation());
+      EXPECT_EQ(runtime.PresentationEligibility(), VulkanRuntimePresentationEligibility::BLOCKED);
+      EXPECT_FALSE(runtime.CommitPresentation(nullptr).Succeeded());
+      EXPECT_TRUE(runtime.IsPreparedWithoutPresentation());
+      executor->Drain();
+      ASSERT_EQ(backend.callbacks.size(), 1U);
+      ASSERT_EQ(backend.callbacks.front().Ready(), WaylandImageDescriptionCallbackResult::ACCEPTED);
+      EXPECT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+      EXPECT_EQ(runtime.PresentationEligibility(), VulkanRuntimePresentationEligibility::BLOCKED);
+      EXPECT_FALSE(runtime.CommitPresentation(nullptr).Succeeded());
+      EXPECT_FALSE(runtime.Activate());
+      EXPECT_TRUE(runtime.IsPreparedWithoutPresentation());
+      EXPECT_EQ(state.swapchainCreates, 0U);
+      EXPECT_EQ(backend.facts.front()->setImageDescriptionCalls, 0U);
+    }
+    else
+    {
+      EXPECT_FALSE(result.Succeeded());
+      EXPECT_EQ(result.outputRealization.status, VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT);
+    }
+    if (owner)
+    {
+      const auto completion = owner->GetPhysicalCompletionRecord();
+      ASSERT_TRUE(completion);
+      static_cast<void>(owner->MarkStale());
+      executor->Drain();
+      EXPECT_TRUE(completion->GetSnapshot().complete);
+      EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
+    }
+    if (result.bundle)
+    {
+      ASSERT_TRUE(result.bundle->BeginQuiesce());
+      ASSERT_TRUE(DrainBundle(*result.bundle, state));
+      ASSERT_TRUE(result.bundle->BeginRetire());
+      ASSERT_TRUE(result.bundle->FinishRetire());
+    }
+  }
+}

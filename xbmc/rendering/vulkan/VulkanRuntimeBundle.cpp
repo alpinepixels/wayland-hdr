@@ -80,6 +80,27 @@ bool CandidateImageDescriptionIdentityMatches(
          identity.surface == realization->surface && identity.drawable == realization->drawable;
 }
 
+// Linear SDR is a physical representation of the existing SDR policy. Its
+// candidate description is independent of the logical presentation domain.
+bool MatchesLinearSdrCandidateDescription(
+    const VulkanRuntimeBundle& runtime,
+    const VulkanOutputTransformContract& transform,
+    const KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionSnapshot& description)
+{
+  using namespace KODI::WINDOWING::WAYLAND;
+  return transform.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT) &&
+         CandidateImageDescriptionIdentityMatches(runtime, description) &&
+         description.parameters && description.parameters->IsLinearSdrDescription() &&
+         static_cast<double>(*description.parameters->linearSdrReferenceWhiteNits) ==
+             static_cast<double>(transform.sdrReferenceWhiteNits) &&
+         description.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
+         description.preparedResourceGeneration != 0 && description.physicalCompletionCount == 0 &&
+         (description.state == WaylandCandidateImageDescriptionState::PENDING ||
+          description.state == WaylandCandidateImageDescriptionState::READY) &&
+         description.attachmentState ==
+             WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED;
+}
+
 bool CandidateImageDescriptionRetirementIsTerminal(const VulkanRuntimeBundle& runtime)
 {
   const auto& owner = runtime.CandidateImageDescription();
@@ -1957,7 +1978,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
       input.contract->primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
       input.contract->transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
       input.contract->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
-      input.contract->channelDepth == 8 &&
+      (input.contract->MatchesSdrOutputFormat(VK_FORMAT_B8G8R8A8_UNORM) ||
+       input.contract->MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT)) &&
       input.contract->inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
       input.contract->targetFormat == KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
       !input.contract->minimumLuminanceNits && !input.contract->peakLuminanceNits &&
@@ -1975,7 +1997,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
       input.contract->primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
       input.contract->transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
       input.contract->encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
-      input.contract->channelDepth == 8 &&
+      (input.contract->MatchesSdrOutputFormat(VK_FORMAT_B8G8R8A8_UNORM) ||
+       input.contract->MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT)) &&
       input.contract->inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
       input.contract->targetFormat == KODI::VIDEO::VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER &&
       !input.contract->minimumLuminanceNits && !input.contract->peakLuminanceNits &&
@@ -1988,6 +2011,15 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
     return result;
   }
   const auto& transform = *input.contract;
+  const bool linearSdr = transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
+  if (linearSdr &&
+      ((!guiOnlySdrRequest && !nativeSdrVideoRequest) || !input.candidateImageDescription ||
+       !MatchesLinearSdrCandidateDescription(
+           *this, transform, input.candidateImageDescription->GetSnapshot())))
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+    return result;
+  }
   const auto expectedIntent = m_outputPolicy->MakeRealizationIntent(
       std::optional<float>{transform.sdrReferenceWhiteNits});
   if (!expectedIntent || input.intent != *expectedIntent ||
@@ -2022,7 +2054,7 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
         identity.output.primaries == KODI::VIDEO::OutputColorPrimaries::BT709 &&
         identity.output.transfer == KODI::VIDEO::OutputColorTransfer::SDR &&
         identity.output.targetEncoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
-        !m_native.video && !input.candidateImageDescription;
+        !m_native.video && (linearSdr || !input.candidateImageDescription);
     if (!exactSdrTarget)
     {
       result.status = VulkanRuntimeOutputRealizationStatus::INVALID_PRESENTATION_GENERATION;
@@ -2098,6 +2130,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
     return result;
   }
   m_native.output = std::move(output);
+  if (linearSdr)
+    m_candidateImageDescription = input.candidateImageDescription;
   m_pendingPresentationGeneration = input.presentationGeneration;
   m_pendingPresentationApi = input.presentationApi;
   m_pendingOldSwapchain = input.oldSwapchain;
@@ -2124,8 +2158,16 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::CommitPresentation(
     bool predecessorSurfaceDestructionAuthorized,
     const VulkanRuntimeWaylandTarget::GamescopePqAuthorityRefresh& refreshGamescopeAuthority) noexcept
 {
-  m_presentationCommitEntered = true;
   VulkanRuntimeOutputRealizationResult result;
+  // The prepared linear graph is not yet a host presentation activation ticket.
+  // Do not retire a predecessor or commit a swapchain through the legacy SDR
+  // transition, which requires an unset surface description.
+  if (m_outputPrepared && m_outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
+  {
+    result.status = VulkanRuntimeOutputRealizationStatus::PRESENTATION_CONTRACT_UNAVAILABLE;
+    return result;
+  }
+  m_presentationCommitEntered = true;
   auto* foundation = Foundation();
   const bool pqRoute = m_pqOutputContract.has_value();
   const bool outputGraphReady = pqRoute

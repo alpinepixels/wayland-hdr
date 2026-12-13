@@ -389,7 +389,7 @@ public:
       return false;
 
     if (m_native.output && !m_native.pqOutput && !m_native.pqPresentation)
-      return true;
+      return m_outputTransform.sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR;
 
     const auto& pqRepresentation = m_native.wayland->PreparedPqPresentationRepresentation();
     return m_native.pqOutput && m_native.pqPresentation && m_pqOutputContract &&
@@ -399,8 +399,10 @@ public:
   {
     return IsPreparedForActivation() ||
            (m_nativeReady && m_state == VulkanRuntimeState::PREPARING && m_outputPrepared &&
-            m_native.pqOutput && m_pqOutputContract && m_native.wayland &&
-            m_native.wayland->IsCoreReady());
+            m_native.wayland && m_native.wayland->IsCoreReady() &&
+            ((m_native.pqOutput && m_pqOutputContract) ||
+             (m_native.output && m_candidateImageDescription &&
+              m_outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)));
   }
   [[nodiscard]] bool IsPreparedWithoutPresentation() const noexcept
   {
