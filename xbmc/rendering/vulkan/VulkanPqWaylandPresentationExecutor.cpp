@@ -416,8 +416,7 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
-  if (!GetVulkanImageLayoutBarrierIntent(oldDestination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                          destinationToCopy))
+  if (!GetVulkanAcquiredImageCopyBarrierIntent(oldDestination, destinationToCopy))
   {
     m_invalidInput = VulkanWaylandPresentationInvalidInput::DESTINATION_BARRIER_INTENT;
     static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
@@ -522,7 +521,7 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
   }
   const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
   const VulkanBinarySemaphoreWait wait{m_acquired.acquireSemaphore,
-                                       VK_PIPELINE_STAGE_TRANSFER_BIT};
+                                       VULKAN_WSI_COPY_ACQUIRE_WAIT_STAGE};
   const VulkanCommandSubmitSynchronization sync{
       m_acquired.acquireSemaphore != VK_NULL_HANDLE ? &wait : nullptr,
       m_acquired.acquireSemaphore != VK_NULL_HANDLE ? 1U : 0U, &signal, 1};

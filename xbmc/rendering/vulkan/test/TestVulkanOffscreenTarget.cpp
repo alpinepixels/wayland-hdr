@@ -56,6 +56,23 @@ TEST(VulkanImageLayoutTest, SupportsTransferClearToColorAttachmentUse)
             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 }
 
+TEST(VulkanImageLayoutTest, AcquiredImageCopyBarrierChainsTransferSemaphoreWait)
+{
+  for (const auto oldLayout : {VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR})
+  {
+    VulkanImageLayoutBarrierIntent intent{};
+    ASSERT_TRUE(GetVulkanAcquiredImageCopyBarrierIntent(oldLayout, intent));
+    EXPECT_EQ(intent.srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    EXPECT_EQ(intent.srcStage, VULKAN_WSI_COPY_ACQUIRE_WAIT_STAGE);
+    EXPECT_EQ(intent.srcAccess, 0U);
+    EXPECT_EQ(intent.dstStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    EXPECT_EQ(intent.dstAccess, VK_ACCESS_TRANSFER_WRITE_BIT);
+  }
+  VulkanImageLayoutBarrierIntent invalid{};
+  EXPECT_FALSE(GetVulkanAcquiredImageCopyBarrierIntent(
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, invalid));
+}
+
 struct State
 {
   VkImageMemoryBarrier barrier{};

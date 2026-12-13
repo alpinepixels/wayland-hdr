@@ -16,4 +16,11 @@ struct VulkanImageLayoutBarrierIntent
     VkImageLayout oldLayout,
     VkImageLayout newLayout,
     VulkanImageLayoutBarrierIntent& intent) noexcept;
+// The acquire semaphore wait and the first acquired-image layout transition must
+// share an execution stage. Generic layout intents alone do not express WSI acquisition.
+inline constexpr VkPipelineStageFlags VULKAN_WSI_COPY_ACQUIRE_WAIT_STAGE =
+    VK_PIPELINE_STAGE_TRANSFER_BIT;
+
+[[nodiscard]] bool GetVulkanAcquiredImageCopyBarrierIntent(
+    VkImageLayout oldLayout, VulkanImageLayoutBarrierIntent& intent) noexcept;
 } // namespace KODI::RENDERING::VULKAN

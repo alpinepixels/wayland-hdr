@@ -15,6 +15,10 @@
 #include "rendering/vulkan/VulkanRuntimeFoundation.h"
 #include "rendering/vulkan/VulkanRuntimeGuiGraph.h"
 #include "rendering/vulkan/VulkanWaylandSwapchain.h"
+#include "rendering/vulkan/VulkanWaylandPresentationExecutor.h"
+#include "windowing/wayland/ImageDescriptionPreparationWayland.h"
+#include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/Connection.h"
 #include "cores/VideoPlayer/VideoColorRenderRequest.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboImportedResource.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderCore.h"
@@ -27,6 +31,8 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -417,6 +423,320 @@ VideoPresentationWorkTicket ProducerTicket(const VideoColorRenderRequest& color,
   ticket.displayPolicyGeneration = color.displayGeneration;
   ticket.settingsPolicyGeneration = color.settingsGeneration;
   return ticket;
+}
+
+
+// Fixture-only owner dispatch: use the actual protocol factory and candidate owner,
+// but execute their accepted tasks on this isolated connection's owning test thread.
+class LinearDescriptionFixtureExecutor final
+    : public KODI::WINDOWING::WAYLAND::IWaylandImageDescriptionOwnerExecutor
+{
+public:
+  KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult Enqueue(
+      KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTask task) override
+  {
+    using Result = KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTaskEnqueueResult;
+    if (!task.execute || !task.reconcile)
+      return Result::INVALID_TASK;
+    m_tasks.emplace_back(std::move(task));
+    return Result::ACCEPTED;
+  }
+
+  void Drain()
+  {
+    while (!m_tasks.empty())
+    {
+      auto task = std::move(m_tasks.front());
+      m_tasks.erase(m_tasks.begin());
+      try
+      {
+        task.execute();
+      }
+      catch (...)
+      {
+        task.reconcile();
+      }
+      if (task.ownerCompletionWake)
+        task.ownerCompletionWake();
+    }
+  }
+
+private:
+  std::vector<KODI::WINDOWING::WAYLAND::WaylandImageDescriptionOwnerTask> m_tasks;
+};
+
+// Present the actual completed joined producer allocation, not a clear/test
+// image or a separately generated substitute. This is a mapped test window,
+// not ordinary Kodi playback or scheduler/activation qualification.
+void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
+                               VulkanRuntimeSdrOutputGraph& graph)
+{
+  using namespace KODI::WINDOWING;
+  using namespace KODI::WINDOWING::WAYLAND;
+  auto& publication = graph.Publication();
+  ASSERT_TRUE(publication.Current());
+  const auto& output = *publication.Current();
+  ASSERT_TRUE(output.IsValid());
+  ASSERT_TRUE(output.joinedProducer);
+  ASSERT_TRUE(output.workTicket);
+  ASSERT_EQ(output.sdrPixelTransfer, VulkanSdrPixelTransfer::LINEAR);
+  ASSERT_TRUE(graph.Realization().IsLinearSdrStorage());
+  const auto ticket = *output.workTicket;
+  const auto handle = output.view.handle;
+  const auto context = foundation.Device().ExecutionContext();
+  const auto white = output.linearReferenceWhiteNits;
+  ASSERT_TRUE(std::isfinite(white));
+  ASSERT_GT(white, 0.0F);
+  ASSERT_LT(static_cast<double>(white),
+            static_cast<double>(std::numeric_limits<uint32_t>::max()));
+  ASSERT_EQ(std::floor(white), white);
+
+  CConnection connection;
+  ASSERT_TRUE(connection.HasDisplay());
+  auto& display = connection.GetDisplay();
+  auto registry = display.get_registry();
+  wayland::compositor_t compositor;
+  wayland::xdg_wm_base_t shell;
+  wayland::color_manager_v1_t manager;
+  wayland::presentation_t presentation;
+  auto capabilities = std::make_shared<CWaylandColorCapabilityCallbackState>();
+  registry.on_global() = [&](uint32_t name, const std::string& interface, uint32_t version)
+  {
+    if (version < 1)
+      return;
+    if (interface == "wl_compositor" && !compositor)
+      registry.bind(name, compositor, 1);
+    if (interface == "xdg_wm_base" && !shell)
+      registry.bind(name, shell, 1);
+    if (interface == "wp_presentation" && !presentation)
+      registry.bind(name, presentation, 1);
+    if (interface == "wp_color_manager_v1" && !manager)
+    {
+      const auto binding = capabilities->BeginDiscovery(name).bindingGeneration;
+      registry.bind(name, manager, 1);
+      auto callbacks = CreateColorManagerCallbackBundle(
+          capabilities, binding,
+          static_cast<uint32_t>(wayland::color_manager_v1_render_intent::perceptual));
+      manager.on_supported_intent() = std::move(callbacks.supportedIntent);
+      manager.on_supported_feature() = std::move(callbacks.supportedFeature);
+      manager.on_supported_tf_named() = std::move(callbacks.supportedTransfer);
+      manager.on_supported_primaries_named() = std::move(callbacks.supportedPrimaries);
+      manager.on_done() = std::move(callbacks.done);
+    }
+  };
+  display.roundtrip();
+  display.roundtrip();
+  ASSERT_TRUE(compositor);
+  ASSERT_TRUE(shell);
+  ASSERT_TRUE(manager);
+  ASSERT_TRUE(presentation);
+  const auto caps = capabilities->GetPublication();
+  ASSERT_TRUE(caps.SupportsLinearSdrImageDescription());
+  shell.on_ping() = [&](uint32_t serial) { shell.pong(serial); };
+  auto surface = compositor.create_surface();
+  auto xdgSurface = shell.get_xdg_surface(surface);
+  auto toplevel = xdgSurface.get_toplevel();
+  bool configured = false;
+  xdgSurface.on_configure() = [&](uint32_t serial)
+  {
+    xdgSurface.ack_configure(serial);
+    configured = true;
+  };
+  toplevel.set_title("Kodi G3 linear FP16 first presentation qualification");
+  toplevel.set_app_id("org.xbmc.kodi.g3-qualification");
+  toplevel.set_min_size(static_cast<int32_t>(output.view.extent.width),
+                        static_cast<int32_t>(output.view.extent.height));
+  toplevel.set_max_size(static_cast<int32_t>(output.view.extent.width),
+                        static_cast<int32_t>(output.view.extent.height));
+  auto colorSurface = manager.get_surface(surface);
+  surface.commit(); // XDG initial empty role commit, before any description is attached.
+  const auto configureDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!configured && std::chrono::steady_clock::now() < configureDeadline)
+    display.roundtrip();
+  ASSERT_TRUE(configured);
+
+  VulkanWaylandSurfaceOwner nativeSurface;
+  ASSERT_EQ(nativeSurface.Create({foundation.Instance().Get(),
+      reinterpret_cast<wl_display*>(display.c_ptr()),
+      reinterpret_cast<wl_surface*>(surface.c_ptr()), context,
+      ticket.presentationTargetIdentity.surface}), VulkanWaylandSurfaceStatus::SUCCESS);
+  VulkanWaylandSwapchainRequest swapchainRequest;
+  swapchainRequest.device = foundation.Device().Get();
+  swapchainRequest.surface = nativeSurface.Surface();
+  swapchainRequest.executionContext = context;
+  swapchainRequest.swapchainGeneration = 1;
+  swapchainRequest.surfaceGeneration = nativeSurface.SurfaceGeneration();
+  swapchainRequest.format = graph.Realization().format;
+  swapchainRequest.colorSpace = graph.Realization().colorSpace;
+  swapchainRequest.extent = output.view.extent;
+  swapchainRequest.graphicsFamily = foundation.Device().GraphicsFamily();
+  swapchainRequest.presentFamily = foundation.Device().PresentFamily();
+  swapchainRequest.presentationContract =
+      MakeVulkanWaylandPresentationFormatContract(graph.Realization());
+  ASSERT_EQ(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(foundation.Device().PhysicalDevice(),
+      nativeSurface.Surface(), &swapchainRequest.capabilities), VK_SUCCESS);
+  VkBool32 supported = VK_FALSE;
+  ASSERT_EQ(vkGetPhysicalDeviceSurfaceSupportKHR(foundation.Device().PhysicalDevice(),
+      swapchainRequest.presentFamily, nativeSurface.Surface(), &supported), VK_SUCCESS);
+  ASSERT_EQ(supported, VK_TRUE);
+  // Require exact release evidence; do not equate compositor presentation with WSI release.
+  ASSERT_TRUE(foundation.Device().Capabilities().SwapchainPresentFenceEnabled());
+  swapchainRequest.presentFenceEnabled = true;
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(swapchainRequest), VulkanWaylandSwapchainStatus::SUCCESS);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  const WaylandCandidateImageDescriptionIdentity identity{
+      {ticket.runtimeOwnerIdentity}, ticket.runtimeGeneration,
+      {ticket.outputPolicyAuthorityIdentity, ticket.outputPolicyGeneration},
+      1, caps.activeGlobalName, caps.activeBindingGeneration, caps.snapshot.generation,
+      ticket.presentationTargetIdentity.surface, ticket.presentationTargetIdentity.drawable};
+  ASSERT_TRUE(identity.IsValid());
+  OutputImageDescriptionContract description;
+  description.linearSdrReferenceWhiteNits = static_cast<uint32_t>(white);
+  ASSERT_TRUE(description.IsLinearSdrDescription());
+  const auto valid = [capabilities, identity](const WaylandImageDescriptionPreparationRequest& req)
+  {
+    const auto current = capabilities->GetPublication();
+    return req.IsValid() && req.candidateIdentity && *req.candidateIdentity == identity &&
+           SupportsWaylandImageDescriptionContract(current, req.parameters) &&
+           current.activeGlobalName == identity.capabilityGlobalName &&
+           current.activeBindingGeneration == identity.capabilityBindingGeneration &&
+           current.snapshot.generation == identity.capabilityGeneration;
+  };
+  WaylandCandidateImageDescriptionSurfaceGate gate;
+  gate.BindSurface(identity.surface, identity.drawable);
+  unsigned marshals = 0;
+  auto protocol = CreateWaylandImageDescriptionProtocolObjectFactory(
+      manager, capabilities, valid, {}, {},
+      [&](const WaylandImageDescriptionPreparationSnapshot& prep,
+          WaylandImageDescriptionNativeAttachment attach)
+      {
+        using Result = WaylandCandidateImageDescriptionAttachmentExecutionResult;
+        if (!valid(prep.request) || !gate.CanMutateCandidate(identity) ||
+            !attach(colorSurface, wayland::color_manager_v1_render_intent::perceptual))
+          return Result::REJECTED_BEFORE_MARSHAL;
+        ++marshals;
+        return Result::MARSHALLED;
+      });
+  ASSERT_TRUE(protocol);
+  CWaylandImageDescriptionPreparationBackend backend(protocol);
+  auto executor = std::make_shared<LinearDescriptionFixtureExecutor>();
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(identity, description, factory);
+  ASSERT_TRUE(owner);
+  executor->Drain();
+  const auto descriptionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (owner->GetSnapshot().state == WaylandCandidateImageDescriptionState::PENDING &&
+         std::chrono::steady_clock::now() < descriptionDeadline)
+    display.roundtrip();
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  const auto resourceGeneration = owner->GetSnapshot().preparedResourceGeneration;
+  ASSERT_NE(resourceGeneration, 0U);
+  ASSERT_TRUE(gate.SetCandidateAuthority(identity));
+  ASSERT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  executor->Drain();
+  ASSERT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
+  ASSERT_EQ(marshals, 1U);
+  // No surface commit between attachment and the actual WSI issue below.
+  VulkanWaylandPresentationExecutor presenter(publication, swapchain, lifecycle,
+      foundation.Commands(), foundation.Completion(), foundation.Device().QueueAuthority(),
+      {foundation.Device().PresentFamily(), 0}, context);
+  EXPECT_EQ(presenter.Execute(0), VulkanWaylandPresentationStatus::INVALID_INPUT);
+  ASSERT_FALSE(presenter.AcquireAttempted());
+  wayland::presentation_feedback_t feedback;
+  unsigned presented = 0;
+  unsigned discarded = 0;
+  unsigned issued = 0;
+  std::optional<VulkanWaylandPresentOperationIdentity> issuedIdentity;
+  const auto authorize = [&](const VulkanWaylandPresentOperationIdentity& operation)
+  {
+    const auto state = owner->GetSnapshot();
+    const auto current = capabilities->GetPublication();
+    if (issued || !operation.IsValid() || operation.executionContext != context ||
+        operation.surfaceGeneration != identity.surface.generation ||
+        operation.swapchainGeneration != swapchain.Generation() ||
+        !publication.Current() || publication.Current()->view.handle != handle ||
+        publication.Current()->workTicket != std::optional{ticket} ||
+        state.identity != identity || state.state != WaylandCandidateImageDescriptionState::READY ||
+        state.preparedResourceGeneration != resourceGeneration ||
+        state.attachmentState != WaylandCandidateImageDescriptionAttachmentState::MARSHALLED ||
+        !state.parameters || state.parameters->linearSdrReferenceWhiteNits !=
+            description.linearSdrReferenceWhiteNits || !gate.CanMutateCandidate(identity) ||
+        !owner->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+            identity.outputPolicy, identity.surface, identity.drawable,
+            {current, identity.colorManagerOwnerIdentity}))
+      return false;
+    feedback = presentation.feedback(surface);
+    feedback.on_presented() = [&](uint32_t, uint32_t, uint32_t, uint32_t,
+                                  uint32_t, uint32_t, const wayland::presentation_feedback_kind&)
+    { ++presented; };
+    feedback.on_discarded() = [&]() { ++discarded; };
+    issuedIdentity = operation;
+    ++issued;
+    return true;
+  };
+  std::optional<VulkanWaylandPresentOperation> operation;
+  const auto issueDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  auto status = presenter.Execute(0, 0, authorize, &operation);
+  while ((status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
+          status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT ||
+          status == VulkanWaylandPresentationStatus::ACQUIRE_PENDING) &&
+         std::chrono::steady_clock::now() < issueDeadline)
+  {
+    display.roundtrip();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    status = presenter.IsPending() ? presenter.Reconcile(authorize, &operation)
+                                   : presenter.Execute(0, 0, authorize, &operation);
+  }
+  ASSERT_TRUE(operation) << static_cast<int>(status);
+  EXPECT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+  ASSERT_TRUE(issuedIdentity);
+  EXPECT_EQ(operation->identity, *issuedIdentity);
+  EXPECT_TRUE(operation->releaseFenceRequired);
+  EXPECT_EQ(issued, 1U);
+  const auto completeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while ((presenter.IsPending() || (!presented && !discarded)) &&
+         std::chrono::steady_clock::now() < completeDeadline)
+  {
+    display.roundtrip();
+    if (presenter.IsPending())
+      static_cast<void>(presenter.Reconcile());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(presenter.Status(), VulkanWaylandPresentationStatus::COMPLETE);
+  EXPECT_FALSE(presenter.HasSourceReadLease());
+  EXPECT_EQ(presented, 1U);
+  EXPECT_EQ(discarded, 0U);
+  // Release the mapped surface and independently observe exact WSI release.
+  ASSERT_TRUE(gate.ClearCandidateAuthority(identity));
+  colorSurface.unset_image_description();
+  surface.attach(wayland::buffer_t{}, 0, 0);
+  surface.commit();
+  display.roundtrip();
+  const auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  auto release = lifecycle.ProgressPresentedReleases(swapchain);
+  while (release == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING &&
+         std::chrono::steady_clock::now() < releaseDeadline)
+  {
+    display.roundtrip();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    release = lifecycle.ProgressPresentedReleases(swapchain);
+  }
+  EXPECT_EQ(release, VulkanWaylandFrameStatus::SUCCESS);
+  auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+  ASSERT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  display.roundtrip();
+  EXPECT_TRUE(completion->GetSnapshot().complete);
+  EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
+  if (!::testing::Test::HasFailure())
+  {
+    ::testing::Test::RecordProperty("g3_linear_joined_native_presented", 1);
+    ::testing::Test::RecordProperty("g3_linear_joined_native_release", 1);
+    ::testing::Test::RecordProperty("g3_linear_joined_description_retirement", 1);
+  }
 }
 
 struct SubmittedRead
@@ -1140,7 +1460,8 @@ TEST(VulkanLibplaceboCompositionHost,
   int linearMismatchedRealizationsRejected = 0;
   ASSERT_TRUE(linearRealization);
   const auto publishLinear = [&](VulkanRuntimeSdrOutputGraph& graph,
-                                 VulkanCompletedFusedOutput& product)
+                                 VulkanCompletedFusedOutput& product,
+                                 bool nativePresentation = false)
   {
     // Wrong reference white and wrong execution context must reject before moving the lease.
     auto wrong = *linearRealization;
@@ -1173,6 +1494,11 @@ TEST(VulkanLibplaceboCompositionHost,
     EXPECT_EQ(read.View().image, original.image);
     EXPECT_EQ(read.Handle(), original.handle);
     read.Release();
+    if (nativePresentation)
+    {
+      PresentLinearJoinedFixture(*foundation, graph);
+      ASSERT_FALSE(HasFailure());
+    }
     EXPECT_TRUE(publication.Retire());
     ++linearPublications;
   };
@@ -1494,7 +1820,7 @@ TEST(VulkanLibplaceboCompositionHost,
       EXPECT_FALSE(VulkanRuntimeSdrOutputGraph::WrapFusedOutput(std::move(*completed), context));
       ASSERT_TRUE(completed->IsValid());
       ++linearPublicationRejections;
-      publishLinear(*linearGraph, *completed);
+      publishLinear(*linearGraph, *completed, directRoute);
       ASSERT_FALSE(HasFailure());
     }
     else if (pqQualified)

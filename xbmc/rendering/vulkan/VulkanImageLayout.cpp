@@ -96,4 +96,17 @@ bool GetVulkanImageLayoutBarrierIntent(VkImageLayout oldLayout,
   }
   return false;
 }
+
+bool GetVulkanAcquiredImageCopyBarrierIntent(VkImageLayout oldLayout,
+                                              VulkanImageLayoutBarrierIntent& intent) noexcept
+{
+  if (oldLayout != VK_IMAGE_LAYOUT_UNDEFINED && oldLayout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+    return false;
+  // The layout transition itself can write image memory, even for UNDEFINED.
+  // Chain it after vkAcquireNextImageKHR's semaphore wait at TRANSFER, not
+  // TOP_OF_PIPE/BOTTOM_OF_PIPE. No prior Vulkan memory access is required.
+  intent = {VULKAN_WSI_COPY_ACQUIRE_WAIT_STAGE, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT};
+  return true;
+}
 } // namespace KODI::RENDERING::VULKAN

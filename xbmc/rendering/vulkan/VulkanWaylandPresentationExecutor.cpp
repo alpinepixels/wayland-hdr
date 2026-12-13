@@ -208,7 +208,23 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   if (!m_identity.IsValid() || m_completion->ExecutionContext() != m_identity ||
       m_queueAuthority->ExecutionContext() != m_identity)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::EXECUTION_IDENTITY);
-  if (m_swapchain->Format() != VK_FORMAT_B8G8R8A8_UNORM)
+  // A typed linear transport may use the same bit-preserving native copy. Unlike
+  // ordinary SDR it must have an explicit surface-authority issue hook. The
+  // caller remains responsible for exact image-description attachment and settlement;
+  // this low-level copy does not confer either of those authorities.
+  const bool linear = m_swapchain->Format() == VK_FORMAT_R16G16B16A16_SFLOAT;
+  if (linear)
+  {
+    const auto& contract = m_swapchain->PresentationContract();
+    const auto& output = m_publication->Current();
+    if (contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR ||
+        !contract.IsValidFor(m_swapchain->Format(), m_swapchain->ColorSpace()) ||
+        !beforeNativePresent || !output || !output->IsValid() ||
+        output->sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR ||
+        output->view.format != m_swapchain->Format())
+      return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
+  }
+  else if (m_swapchain->Format() != VK_FORMAT_B8G8R8A8_UNORM)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
   if (m_swapchain->Extent().width == 0 || m_swapchain->Extent().height == 0)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_EXTENT);
@@ -290,7 +306,11 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     Contain(false);
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
-  if (source.format != VK_FORMAT_B8G8R8A8_UNORM)
+  const auto& currentOutput = m_publication->Current();
+  if (source.format != m_swapchain->Format() ||
+      (linear && (!currentOutput || !currentOutput->IsValid() ||
+                  currentOutput->view.handle != m_read.Handle() ||
+                  currentOutput->sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR)))
   {
     m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_FORMAT;
     Contain(false);
@@ -348,8 +368,7 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   const auto oldDestination = imageRecord->layout;
   if (!GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sourceIntent) ||
-      !GetVulkanImageLayoutBarrierIntent(oldDestination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                         destinationIntent))
+      !GetVulkanAcquiredImageCopyBarrierIntent(oldDestination, destinationIntent))
   {
     m_invalidInput = VulkanWaylandPresentationInvalidInput::BARRIER_INTENT;
     static_cast<void>(m_commandPool->Abort(m_recording, m_identity));
@@ -453,7 +472,7 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
   }
   const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(m_acquired.index)};
   const VulkanBinarySemaphoreWait wait{m_acquired.acquireSemaphore,
-                                       VK_PIPELINE_STAGE_TRANSFER_BIT};
+                                       VULKAN_WSI_COPY_ACQUIRE_WAIT_STAGE};
   const VulkanCommandSubmitSynchronization sync{
       m_acquired.acquireSemaphore != VK_NULL_HANDLE ? &wait : nullptr,
       m_acquired.acquireSemaphore != VK_NULL_HANDLE ? 1U : 0U, &signal, 1};

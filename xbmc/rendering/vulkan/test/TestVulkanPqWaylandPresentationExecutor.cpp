@@ -436,10 +436,14 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
   EXPECT_EQ(g_copyRegion.extent.height, 360U);
   EXPECT_EQ(swapchain.Format(), PqFormat);
   EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
-  EXPECT_EQ(g_barriers.size(), 3U);
+  ASSERT_EQ(g_barriers.size(), 3U);
   EXPECT_EQ(g_barriers[0].images[0].image, TEST::Image);
   EXPECT_EQ(g_barriers[0].images[0].oldLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   EXPECT_EQ(g_barriers[0].images[0].newLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  EXPECT_EQ(g_barriers[1].srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+  EXPECT_EQ(g_barriers[1].dstStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+  EXPECT_EQ(g_barriers[1].images[0].srcAccessMask, 0U);
+  EXPECT_EQ(g_barriers[1].images[0].dstAccessMask, VK_ACCESS_TRANSFER_WRITE_BIT);
   EXPECT_EQ(g_barriers[1].images[0].image, SwapchainImage);
   EXPECT_EQ(g_barriers[1].images[0].oldLayout, VK_IMAGE_LAYOUT_UNDEFINED);
   EXPECT_EQ(g_barriers[1].images[0].newLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
