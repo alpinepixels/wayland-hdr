@@ -289,6 +289,8 @@ struct VulkanWaylandOutputRealization
   bool explicitRange{true};
   bool opaqueAlpha{true};
   VulkanSdrPixelTransfer sdrPixelTransfer{VulkanSdrPixelTransfer::BT1886};
+  //! Physical storage of a logical PQ realization; PQ for every non-HDR realization.
+  VulkanHdrPixelTransfer hdrPixelTransfer{VulkanHdrPixelTransfer::PQ};
 
   //! Storage/transfer match, not authorization to attach a linear image description.
   [[nodiscard]] bool IsLinearSdrStorage() const noexcept
@@ -304,7 +306,25 @@ struct VulkanWaylandOutputRealization
            colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT &&
            semanticAuthority == VulkanWaylandSemanticAuthority::KODI_WAYLAND_IMAGE_DESCRIPTION &&
            quantisationOwner == VulkanWaylandQuantisationOwner::VULKAN_FLOAT_ATTACHMENT &&
-           ditherPolicy == VulkanWaylandDitherPolicy::NONE;
+           ditherPolicy == VulkanWaylandDitherPolicy::NONE &&
+           hdrPixelTransfer == VulkanHdrPixelTransfer::PQ;
+  }
+
+  [[nodiscard]] bool IsLinearHdrStorage() const noexcept
+  {
+    return format == VK_FORMAT_R16G16B16A16_SFLOAT && channelDepth == 16 &&
+           storagePrecision == VulkanWaylandStoragePrecision::FLOAT16 &&
+           surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+           primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+           transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+           range == KODI::VIDEO::OutputColorRange::FULL && opaqueAlpha &&
+           wsiColorAuthority == VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE &&
+           colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT &&
+           semanticAuthority == VulkanWaylandSemanticAuthority::KODI_WAYLAND_IMAGE_DESCRIPTION &&
+           quantisationOwner == VulkanWaylandQuantisationOwner::VULKAN_FLOAT_ATTACHMENT &&
+           ditherPolicy == VulkanWaylandDitherPolicy::NONE &&
+           sdrPixelTransfer == VulkanSdrPixelTransfer::BT1886 &&
+           hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR;
   }
 
   friend bool operator==(const VulkanWaylandOutputRealization&,
@@ -366,6 +386,15 @@ enum class VulkanWaylandPqRepresentationCurrentness
 [[nodiscard]] VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
     KODI::VIDEO::OutputColorRange range,
     uint8_t channelDepth,
+    const GraphicsExecutionContextIdentity& executionContext,
+    const VulkanWaylandSurfaceSnapshot& surface) noexcept;
+
+//! Resolve only the exact physical FP16/PASS_THROUGH pairing for a native HDR
+//! candidate. This is a format observation, not authorization to create a
+//! swapchain or attach an image description. The runtime must independently
+//! own a matching linear BT.2020 description before presentation.
+[[nodiscard]] VulkanWaylandOutputRealizationResult ResolveVulkanWaylandLinearHdrOutputRealization(
+    KODI::VIDEO::OutputColorRange range,
     const GraphicsExecutionContextIdentity& executionContext,
     const VulkanWaylandSurfaceSnapshot& surface) noexcept;
 

@@ -47,6 +47,7 @@ struct WaylandImageDescriptionProtocolParameters
   // Linear SDR is normalized to [0,1]; reference and primary-volume maximum
   // are the same. Minimum is zero. All three are explicit protocol parameters.
   std::optional<uint32_t> linearSdrReferenceWhiteNits{};
+  bool linearHdrBt2020{false};
   std::optional<WaylandImageDescriptionMasteringPrimaries> masteringPrimaries;
   std::optional<WaylandImageDescriptionMasteringLuminance> masteringLuminance;
   std::optional<uint32_t> maxCll;

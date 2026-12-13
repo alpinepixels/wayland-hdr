@@ -178,6 +178,7 @@ QualifyGuiOnlyOutputCandidate(
   bool imageDescriptionQualified = false;
   uint64_t imageDescriptionResourceGeneration = 0;
   std::optional<VideoOutputPreparationCandidateScope::NativeLinearSdrWitness> nativeLinearSdr;
+  bool nativeLinearHdr{false};
   VulkanCompositionWorkingMode expectedWorkingMode{};
   if (request.domain == RuntimeOutputDomain::HDR)
   {
@@ -198,8 +199,10 @@ QualifyGuiOnlyOutputCandidate(
                        realization.primaries == OutputColorPrimaries::BT2020 &&
                        realization.transfer == OutputColorTransfer::PQ &&
                        realization.range == targetIdentity.output.range &&
-                       realization.channelDepth == 10 &&
-                       realization.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+                       realization.hdrPixelTransfer == pqContract->hdrPixelTransfer &&
+                       realization.channelDepth ==
+                           VulkanHdrOutputChannelDepth(pqContract->hdrPixelTransfer) &&
+                       realization.format == VulkanHdrOutputFormat(pqContract->hdrPixelTransfer);
     const auto description = imageDescriptionOwner->GetSnapshot();
     imageDescriptionQualified =
         description.state ==
@@ -214,8 +217,16 @@ QualifyGuiOnlyOutputCandidate(
         description.parameters->primaries == OutputColorPrimaries::BT2020 &&
         description.parameters->transfer == OutputColorTransfer::PQ &&
         description.parameters->range == targetIdentity.output.range &&
-        description.parameters->staticMetadata.IsStructurallyValid();
+        description.parameters->staticMetadata.IsStructurallyValid() &&
+        !description.parameters->linearSdrReferenceWhiteNits &&
+        // The physical description must describe the candidate's own storage: native linear
+        // FP16 attaches ext_linear BT.2020, packed storage attaches ST 2084.
+        description.parameters->linearHdrBt2020 ==
+            (pqContract->hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR) &&
+        (!description.parameters->linearHdrBt2020 ||
+         description.parameters->IsLinearHdrDescription());
     imageDescriptionResourceGeneration = description.preparedResourceGeneration;
+    nativeLinearHdr = pqContract->hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR;
     expectedWorkingMode = VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
   }
   else if (request.domain == RuntimeOutputDomain::SDR)
@@ -292,6 +303,7 @@ QualifyGuiOnlyOutputCandidate(
   result.presentationIdentity = targetIdentity;
   result.imageDescriptionResourceGeneration = imageDescriptionResourceGeneration;
   result.nativeLinearSdr = nativeLinearSdr;
+  result.nativeLinearHdr = nativeLinearHdr;
   const auto* gui = candidate.GuiGraph();
   result.guiTargetPoolGeneration = gui ? gui->Targets().PoolGeneration() : 0;
   result.executionContextGeneration =
@@ -334,6 +346,7 @@ bool IsExactArmedGuiOnlyOutputCandidate(
          qualification->imageDescriptionResourceGeneration ==
              scope.imageDescriptionResourceGeneration &&
          qualification->nativeLinearSdr == scope.nativeLinearSdr &&
+         qualification->nativeLinearHdr == scope.nativeLinearHdr &&
          qualification->guiTargetPoolGeneration == scope.guiResourceGeneration &&
          qualification->executionContextGeneration == scope.executionContextGeneration &&
          surfaceOwner && surfaceOwner->SurfaceGeneration() == scope.surfaceResourceGeneration &&
@@ -1840,6 +1853,7 @@ bool VulkanRuntimeGenerationController::ArmStagedRuntimeOutputCandidate(
       qualification->imageDescriptionResourceGeneration !=
           scope.imageDescriptionResourceGeneration ||
       qualification->nativeLinearSdr != scope.nativeLinearSdr ||
+      qualification->nativeLinearHdr != scope.nativeLinearHdr ||
       qualification->guiTargetPoolGeneration != scope.guiResourceGeneration ||
       qualification->executionContextGeneration != scope.executionContextGeneration ||
       OutputPolicyGenerationIdentity{policy->authorityIdentity, policy->generation} !=
@@ -2093,6 +2107,7 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
       qualification->imageDescriptionResourceGeneration ==
           scope.imageDescriptionResourceGeneration &&
       qualification->nativeLinearSdr == scope.nativeLinearSdr &&
+      qualification->nativeLinearHdr == scope.nativeLinearHdr &&
       qualification->guiTargetPoolGeneration == scope.guiResourceGeneration &&
       qualification->executionContextGeneration == scope.executionContextGeneration;
   if (!resourcesMatch)

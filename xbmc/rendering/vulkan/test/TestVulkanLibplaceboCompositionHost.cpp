@@ -1610,6 +1610,9 @@ TEST(VulkanLibplaceboCompositionHost,
   int hdr10Writes = 0;
   int hdr10Publications = 0;
   int pqRecoveries = 0;
+  int linearHdrWrites = 0;
+  int linearHdrPublications = 0;
+  int linearHdrRecoveries = 0;
   int scaledWrites = 0;
   int scaledRecoveries = 0;
   int partialWrites = 0;
@@ -1624,7 +1627,10 @@ TEST(VulkanLibplaceboCompositionHost,
         ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, true, true},
         ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, true, false, true},
         ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, false, false, true},
-        ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, true, true, true}})
+        ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, true, true, true},
+        // Native linear FP16 storage of the same joined HDR10 product, full and letterboxed.
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, false, false, true},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, true, true, true}})
   {
     const uint32_t sourceWidth = (scaled || partial) ? Width / 2 : Width;
     const uint32_t sourceHeight = (scaled || partial) ? Height / 2 : Height;
@@ -1655,7 +1661,8 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(content);
     constexpr auto usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    const bool linear = format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool linearHdr = hdr10 && format == VK_FORMAT_R16G16B16A16_SFLOAT;
+    const bool linear = format == VK_FORMAT_R16G16B16A16_SFLOAT && !linearHdr;
     std::unique_ptr<VulkanRuntimeCompositionGraph> linearComposition;
     std::unique_ptr<VulkanRuntimeSdrOutputGraph> linearGraph;
     std::unique_ptr<VulkanOutputTargetPool> ordinaryPool;
@@ -1700,7 +1707,7 @@ TEST(VulkanLibplaceboCompositionHost,
     VulkanOutputTargetLease output;
     ASSERT_EQ(pool.Acquire(output), VulkanOutputTargetPoolStatus::ACQUIRED);
     const auto image = output.View().image;
-    auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+    auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || linearHdr
                      ? PqRequest(sourceWidth, sourceHeight) : SdrRequest(sourceWidth, sourceHeight);
     if (hdr10)
     {
@@ -1759,7 +1766,7 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_EQ(execution.DirectAuthorization() != nullptr, directRoute);
     const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
                                                   RendererFieldPass::FRAME};
-    const bool pq = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    const bool pq = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || linearHdr;
     VulkanOutputTransformContract transform;
     transform.inputExecutionContext = context;
     transform.inputExtent = {Width, Height};
@@ -1797,7 +1804,9 @@ TEST(VulkanLibplaceboCompositionHost,
           {policy, OutputColorTransfer::PQ, OutputColorPrimaries::BT2020, std::nullopt},
           {ticket.runtimeOwnerIdentity},
           {context, {Width, Height}, {VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, policy}, 1},
-          format, OutputColorRange::FULL, 10, HdrLinearWorkingScale::NITS_PER_UNIT, 19};
+          format, OutputColorRange::FULL, linearHdr ? uint8_t{16} : uint8_t{10},
+          HdrLinearWorkingScale::NITS_PER_UNIT, 19,
+          linearHdr ? VulkanHdrPixelTransfer::LINEAR : VulkanHdrPixelTransfer::PQ};
       const auto resolved = ResolveVulkanGuiOnlyPqOutputTransformContract(
           nativeContract, *color.outputEnvironment);
       ASSERT_TRUE(resolved.IsValid());
@@ -1806,6 +1815,8 @@ TEST(VulkanLibplaceboCompositionHost,
       EXPECT_FALSE(transform.videoProvenance);
       EXPECT_FALSE(transform.minimumLuminanceNits);
       EXPECT_FALSE(transform.peakLuminanceNits);
+      EXPECT_EQ(transform.IsLinearHdr(), linearHdr);
+      EXPECT_TRUE(transform.MatchesHdrOutputFormat(format));
     }
     ASSERT_TRUE(transform.IsValid());
     constexpr uint64_t transformGeneration = 19;
@@ -1888,7 +1899,9 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(rendered.completion);
     EXPECT_EQ(g_processedAllocationAttempts, 0U);
     EXPECT_EQ(rendered.joinedPqDomainBounded, pq);
-    if (hdr10)
+    if (linearHdr)
+      ++linearHdrWrites;
+    else if (hdr10)
       ++hdr10Writes;
     if (partial && !pq)
       ++partialWrites;
@@ -1962,10 +1975,12 @@ TEST(VulkanLibplaceboCompositionHost,
     }
     // A PQ product must now carry explicit post-blend bounds. Merely rendering
     // or allocating packed storage is not an accepted qualification outcome.
-    const bool pqQualified = !pq || QualifyVulkanPqInputEnvelope(transform,
+    const auto pqQualification = QualifyVulkanPqInputEnvelope(transform,
         receipt->signalEnvelope, output.Handle().targetGeneration,
-        output.Handle().targetGeneration).IsValid();
-    ASSERT_TRUE(pqQualified);
+        output.Handle().targetGeneration);
+    const bool pqQualified = !pq || pqQualification.IsValid();
+    ASSERT_TRUE(pqQualified) << "format=" << format << " linearHdr=" << linearHdr
+                             << " status=" << static_cast<int>(pqQualification.status);
     if (pq)
       EXPECT_EQ(receipt->signalEnvelope.provenance, LinearSignalEnvelopeProvenance::EXPLICITLY_BOUNDED);
 
@@ -2046,7 +2061,12 @@ TEST(VulkanLibplaceboCompositionHost,
         ASSERT_TRUE(published);
         EXPECT_TRUE(published->ExactPresentationOutputIdentity());
         EXPECT_EQ(published->view.image, image);
-        if (hdr10)
+        if (linearHdr)
+        {
+          EXPECT_EQ(published->view.format, VK_FORMAT_R16G16B16A16_SFLOAT);
+          ++linearHdrPublications;
+        }
+        else if (hdr10)
           ++hdr10Publications;
         ASSERT_EQ(published->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
       }
@@ -2115,7 +2135,9 @@ TEST(VulkanLibplaceboCompositionHost,
       ASSERT_EQ(rerendered.status, LibplaceboOperationStatus::SUCCESS) << rerendered.rejectionPredicate;
       ASSERT_EQ(rerendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
       EXPECT_EQ(rerendered.joinedPqDomainBounded, pq);
-      if (pq)
+      if (linearHdr)
+        ++linearHdrRecoveries;
+      else if (pq)
         ++pqRecoveries;
       if (partial && !pq)
         ++partialRecoveries;
@@ -2243,7 +2265,13 @@ TEST(VulkanLibplaceboCompositionHost,
   RecordProperty("g3_hdr10_joined_writes", hdr10Writes);
   RecordProperty("g3_hdr10_joined_publications", hdr10Publications);
   RecordProperty("g3_pq_same_ticket_recoveries", pqRecoveries);
-  EXPECT_EQ(producerWrites, 10);
+  EXPECT_EQ(linearHdrWrites, 2);
+  EXPECT_EQ(linearHdrPublications, 2);
+  EXPECT_EQ(linearHdrRecoveries, 2);
+  RecordProperty("g3_linear_hdr_joined_writes", linearHdrWrites);
+  RecordProperty("g3_linear_hdr_joined_publications", linearHdrPublications);
+  RecordProperty("g3_linear_hdr_same_ticket_recoveries", linearHdrRecoveries);
+  EXPECT_EQ(producerWrites, 12);
   EXPECT_EQ(directProducerWrites, 4);
   EXPECT_EQ(directRecoveries, 4);
   EXPECT_EQ(linearWrites, 4);
@@ -2260,10 +2288,10 @@ TEST(VulkanLibplaceboCompositionHost,
   RecordProperty("g3_linear_mismatched_realizations_rejected", linearMismatchedRealizationsRejected);
   RecordProperty("g3_joined_direct_producer_writes", directProducerWrites);
   RecordProperty("g3_joined_direct_recoveries", directRecoveries);
-  EXPECT_EQ(sameTicketRecoveries, 10);
-  EXPECT_EQ(sameTicketImportReuses, 10);
+  EXPECT_EQ(sameTicketRecoveries, 12);
+  EXPECT_EQ(sameTicketImportReuses, 12);
   EXPECT_EQ(g_processedAllocationAttempts, 0U);
-  EXPECT_EQ(publishedProducts, 6);
+  EXPECT_EQ(publishedProducts, 8);
   EXPECT_EQ(unqualifiedPqProducts, 0);
   RecordProperty("g3_joined_product_publications", publishedProducts);
   RecordProperty("g3_joined_pq_interval_rejections", unqualifiedPqProducts);

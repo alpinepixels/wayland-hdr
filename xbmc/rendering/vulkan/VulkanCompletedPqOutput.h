@@ -112,7 +112,8 @@ struct VulkanCompletedPqOutput
     }();
     return lease.IsValid() && view.IsValid() &&
            (view.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-            view.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
+            view.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+            view.format == VK_FORMAT_R16G16B16A16_SFLOAT) &&
            executionContext.IsValid() && view.handle.executionContext == executionContext &&
            (source.IsValid() || logicalComposition.has_value()) &&
            (!source.IsValid() || source.executionContext == executionContext) &&

@@ -308,7 +308,8 @@ TEST_F(VulkanGraphicsPipelineTest, FusedPipelineVariantsUseExactInputsAndStayWit
       VulkanCompositionMode::VIDEO_GUI};
   constexpr std::array encodings{VulkanFusedOutputEncoding::SDR_BT1886,
                                 VulkanFusedOutputEncoding::PQ_ST2084,
-                                VulkanFusedOutputEncoding::SDR_LINEAR};
+                                VulkanFusedOutputEncoding::SDR_LINEAR,
+                                VulkanFusedOutputEncoding::HDR_LINEAR};
   for (const auto encoding : encodings)
   {
     for (const auto mode : modes)
@@ -316,7 +317,8 @@ TEST_F(VulkanGraphicsPipelineTest, FusedPipelineVariantsUseExactInputsAndStayWit
       state = {};
       const VkFormat outputFormat = encoding == VulkanFusedOutputEncoding::SDR_BT1886
                                         ? VK_FORMAT_B8G8R8A8_UNORM
-                                        : encoding == VulkanFusedOutputEncoding::SDR_LINEAR
+                                        : (encoding == VulkanFusedOutputEncoding::SDR_LINEAR ||
+                                           encoding == VulkanFusedOutputEncoding::HDR_LINEAR)
                                               ? VK_FORMAT_R16G16B16A16_SFLOAT
                                               : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
       auto result = CreateVulkanFusedOutputPipeline(device, outputFormat, mode, encoding,
@@ -367,6 +369,11 @@ TEST_F(VulkanGraphicsPipelineTest, FusedPipelineRejectsMismatchedPhysicalEncodin
       device, VK_FORMAT_R16G16B16A16_SFLOAT, VulkanCompositionMode::GUI_ONLY,
       VulkanFusedOutputEncoding::SDR_BT1886, Api(), DescriptorApi());
   EXPECT_EQ(nonlinearWrong.pipeline, nullptr);
+  const auto linearHdrWrong = CreateVulkanFusedOutputPipeline(
+      device, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VulkanCompositionMode::VIDEO_GUI,
+      VulkanFusedOutputEncoding::HDR_LINEAR, Api(), DescriptorApi());
+  EXPECT_EQ(linearHdrWrong.pipeline, nullptr);
+  EXPECT_EQ(linearHdrWrong.descriptorLayout, VK_NULL_HANDLE);
   EXPECT_EQ(state.descriptorLayoutCreateCalls, 0);
   EXPECT_EQ(state.shaderCreateCalls, 0);
 }

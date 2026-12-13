@@ -12,6 +12,9 @@
 #include "VulkanFusedGuiOnlyLinearSdrShaderSet.h"
 #include "VulkanFusedVideoOnlyLinearSdrShaderSet.h"
 #include "VulkanFusedVideoGuiLinearSdrShaderSet.h"
+#include "VulkanFusedGuiOnlyLinearHdrShaderSet.h"
+#include "VulkanFusedVideoOnlyLinearHdrShaderSet.h"
+#include "VulkanFusedVideoGuiLinearHdrShaderSet.h"
 
 #include <array>
 #include <span>
@@ -30,7 +33,8 @@ VulkanFusedOutputPipelineResult CreateVulkanFusedOutputPipeline(
   const bool validFormat =
       encoding == VulkanFusedOutputEncoding::SDR_BT1886
           ? IsVulkanSdrOutputTargetFormat(outputFormat)
-          : encoding == VulkanFusedOutputEncoding::SDR_LINEAR
+          : encoding == VulkanFusedOutputEncoding::SDR_LINEAR ||
+                    encoding == VulkanFusedOutputEncoding::HDR_LINEAR
                 ? outputFormat == VK_FORMAT_R16G16B16A16_SFLOAT
                 : encoding == VulkanFusedOutputEncoding::PQ_ST2084 &&
                       (outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
@@ -74,6 +78,21 @@ VulkanFusedOutputPipelineResult CreateVulkanFusedOutputPipeline(
         break;
       case VulkanCompositionMode::VIDEO_GUI:
         fragment = VulkanFusedVideoGuiLinearSdrShaderSet::Fragment();
+        break;
+    }
+  }
+  else if (encoding == VulkanFusedOutputEncoding::HDR_LINEAR)
+  {
+    switch (compositionMode)
+    {
+      case VulkanCompositionMode::GUI_ONLY:
+        fragment = VulkanFusedGuiOnlyLinearHdrShaderSet::Fragment();
+        break;
+      case VulkanCompositionMode::VIDEO_ONLY:
+        fragment = VulkanFusedVideoOnlyLinearHdrShaderSet::Fragment();
+        break;
+      case VulkanCompositionMode::VIDEO_GUI:
+        fragment = VulkanFusedVideoGuiLinearHdrShaderSet::Fragment();
         break;
     }
   }

@@ -29,7 +29,8 @@ VulkanFusedOutputEncoding FusedEncodingForTransform(
     const VulkanOutputTransformContract& transform) noexcept
 {
   if (transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
-    return VulkanFusedOutputEncoding::PQ_ST2084;
+    return transform.IsLinearHdr() ? VulkanFusedOutputEncoding::HDR_LINEAR
+                                   : VulkanFusedOutputEncoding::PQ_ST2084;
   return transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR
              ? VulkanFusedOutputEncoding::SDR_LINEAR
              : VulkanFusedOutputEncoding::SDR_BT1886;
@@ -726,9 +727,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
       !input.outputTransform.IsValid() || !input.outputTransformGeneration ||
       !input.realizationGeneration || !input.guiReferenceWhiteIsSdr ||
       !input.guiPremultipliedAlpha ||
-      (pq ? (pool->Format() != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-             input.outputTransform.range != OutputColorRange::FULL ||
-             input.outputTransform.channelDepth != 10 || !activeTarget ||
+      (pq ? (!input.outputTransform.MatchesHdrOutputFormat(pool->Format()) ||
+             input.outputTransform.range != OutputColorRange::FULL || !activeTarget ||
              activeTarget->targetGeneration.value != snapshot.workTicket.presentationTargetGeneration ||
              activeTarget->targetIdentity != snapshot.workTicket.presentationTargetIdentity)
           : (input.outputTransform.surfaceEncoding != OutputSurfaceEncoding::SDR ||

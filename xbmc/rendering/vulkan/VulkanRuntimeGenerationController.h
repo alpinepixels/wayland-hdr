@@ -132,6 +132,8 @@ struct VulkanRuntimeStagedOutputRequestObservation
     } videoRenderTarget{VideoRenderTargetRequirement::REQUIRED};
     std::optional<KODI::VIDEO::VideoOutputPreparationCandidateScope::NativeLinearSdrWitness>
         nativeLinearSdr{};
+    //! FP16 linear storage of the logical PQ output (its PQ description is ext_linear).
+    bool nativeLinearHdr{false};
 
     [[nodiscard]] bool IsValidFor(
         const KODI::WINDOWING::RuntimeOutputRequest& outputRequest) const noexcept
@@ -142,10 +144,13 @@ struct VulkanRuntimeStagedOutputRequestObservation
               : outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR
                     ? imageDescriptionResourceGeneration == 0
                     : false;
-      const bool linearWitnessValid = !nativeLinearSdr ||
+      const bool linearWitnessValid = (!nativeLinearSdr ||
           (outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
            presentationIdentity.output.range == KODI::VIDEO::OutputColorRange::FULL &&
-           nativeLinearSdr->IsValid());
+           nativeLinearSdr->IsValid())) &&
+          (!nativeLinearHdr ||
+           (outputRequest.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR && !nativeLinearSdr &&
+            presentationIdentity.output.range == KODI::VIDEO::OutputColorRange::FULL));
       return outputRequest.IsValid() && linearWitnessValid &&
              requestGeneration == outputRequest.generation &&
              outputRequest.participants ==

@@ -325,9 +325,60 @@ TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrRequiresExactDescr
   EXPECT_FALSE(BuildWaylandImageDescriptionProtocolParameters(request.parameters));
 }
 
-TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrPhysicalDescriptionAndAttachment)
+TEST(TestWaylandImageDescriptionPreparationProtocol, LinearHdrContractKeepsLogicalPqSeparate)
 {
-  const auto* enabled = std::getenv("KODI_G3_LINEAR_DESCRIPTION_HOST");
+  using KODI::VIDEO::HdrLinearOutputScale;
+  const auto pq = Contract(OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                           OutputColorTransfer::PQ);
+  auto linear = pq;
+  linear.linearHdrBt2020 = true;
+  EXPECT_TRUE(linear.IsLinearHdrDescription());
+  EXPECT_FALSE(linear.IsLinearSdrDescription());
+  EXPECT_FALSE(KODI::VIDEO::HasSameOutputImageDescriptionContract(pq, linear));
+  // The physical linear description stores exactly the logical PQ contract.
+  EXPECT_TRUE(KODI::VIDEO::HasSameOutputImageDescriptionContract(
+      KODI::VIDEO::LogicalOutputImageDescriptionContract(linear), pq));
+  const auto protocol = BuildWaylandImageDescriptionProtocolParameters(linear);
+  ASSERT_TRUE(protocol);
+  EXPECT_EQ(protocol->transfer, wayland::color_manager_v1_transfer_function::ext_linear);
+  EXPECT_EQ(protocol->primaries, wayland::color_manager_v1_primaries::bt2020);
+  EXPECT_TRUE(protocol->linearHdrBt2020);
+  EXPECT_FALSE(protocol->linearSdrReferenceWhiteNits);
+  EXPECT_EQ(HdrLinearOutputScale::MAXIMUM_NITS, 10000U);
+  EXPECT_EQ(HdrLinearOutputScale::REFERENCE_WHITE_NITS, 203U);
+  auto request = Request();
+  request.parameters = linear;
+  EXPECT_FALSE(request.IsValid()); // Physical representation is candidate-only.
+  request = {};
+  request.parameters = linear;
+  request.candidateIdentity = CandidateIdentity();
+  EXPECT_TRUE(request.IsValid());
+  const auto reject = [&request](const OutputImageDescriptionContract& invalid)
+  {
+    request.parameters = invalid;
+    EXPECT_FALSE(request.IsValid());
+    EXPECT_FALSE(BuildWaylandImageDescriptionProtocolParameters(invalid));
+  };
+  auto invalid = linear;
+  invalid.range = OutputColorRange::LIMITED;
+  reject(invalid);
+  invalid = linear;
+  invalid.primaries = OutputColorPrimaries::BT709;
+  reject(invalid);
+  invalid = linear;
+  invalid.transfer = OutputColorTransfer::SDR;
+  reject(invalid);
+  invalid = linear;
+  invalid.linearSdrReferenceWhiteNits = 203;
+  reject(invalid);
+}
+
+namespace
+{
+void QualifyLinearPhysicalDescriptionAndAttachment(bool hdr)
+{
+  const auto* enabled = std::getenv(hdr ? "KODI_G3_LINEAR_HDR_DESCRIPTION_HOST"
+                                      : "KODI_G3_LINEAR_DESCRIPTION_HOST");
   if (!enabled || std::string_view{enabled} != "1")
     GTEST_SKIP() << "Requires explicit Wayland host qualification";
   CConnection connection;
@@ -360,16 +411,22 @@ TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrPhysicalDescriptio
   ASSERT_TRUE(manager);
   ASSERT_TRUE(compositor);
   const auto publication = state->GetPublication();
-  ASSERT_TRUE(publication.SupportsLinearSdrImageDescription());
+  ASSERT_TRUE(hdr ? publication.SupportsLinearHdrImageDescription()
+                  : publication.SupportsLinearSdrImageDescription());
   auto surface = compositor.create_surface();
   auto colorSurface = manager.get_surface(surface);
   auto identity = CandidateIdentity();
   identity.capabilityGlobalName = publication.activeGlobalName;
   identity.capabilityBindingGeneration = publication.activeBindingGeneration;
   identity.capabilityGeneration = publication.snapshot.generation;
-  auto linear = Contract(OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
-                         OutputColorTransfer::SDR);
-  linear.linearSdrReferenceWhiteNits = 100;
+  auto linear = hdr ? Contract(OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                               OutputColorTransfer::PQ)
+                    : Contract(OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                               OutputColorTransfer::SDR);
+  if (hdr)
+    linear.linearHdrBt2020 = true;
+  else
+    linear.linearSdrReferenceWhiteNits = 100;
   const auto valid = [state, identity](const WaylandImageDescriptionPreparationRequest& req)
   {
     const auto current = state->GetPublication();
@@ -419,6 +476,17 @@ TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrPhysicalDescriptio
   EXPECT_FALSE(owner->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
                                 identity.outputPolicy, identity.surface, identity.drawable,
                                 {missing, identity.colorManagerOwnerIdentity}));
+  if (hdr)
+  {
+    missing = publication;
+    missing.snapshot.supportsBt2020Primaries = false;
+    EXPECT_FALSE(owner->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+                                  identity.outputPolicy, identity.surface, identity.drawable,
+                                  {missing, identity.colorManagerOwnerIdentity}));
+    missing = publication;
+    missing.snapshot.supportsLinearTransfer = false;
+    EXPECT_FALSE(SupportsWaylandImageDescriptionContract(missing, linear));
+  }
   EXPECT_EQ(marshals, 0U);
   ASSERT_TRUE(gate.SetCandidateAuthority(identity));
   EXPECT_FALSE(gate.CanMutateUnscoped());
@@ -442,9 +510,21 @@ TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrPhysicalDescriptio
   display.roundtrip();
   EXPECT_TRUE(completion->GetSnapshot().complete);
   EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
-  RecordProperty("g3_linear_description_ready", 1);
-  RecordProperty("g3_linear_description_marshals", static_cast<int>(marshals));
-  RecordProperty("g3_linear_description_retirements", 1);
+  const std::string prefix = hdr ? "g3_linear_hdr_description_" : "g3_linear_description_";
+  ::testing::Test::RecordProperty(prefix + "ready", 1);
+  ::testing::Test::RecordProperty(prefix + "marshals", static_cast<int>(marshals));
+  ::testing::Test::RecordProperty(prefix + "retirements", 1);
+}
+} // namespace
+
+TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrPhysicalDescriptionAndAttachment)
+{
+  QualifyLinearPhysicalDescriptionAndAttachment(false);
+}
+
+TEST(TestWaylandImageDescriptionPreparationProtocol, LinearHdrPhysicalDescriptionAndAttachment)
+{
+  QualifyLinearPhysicalDescriptionAndAttachment(true);
 }
 
 TEST(TestWaylandImageDescriptionPreparationProtocol,

@@ -97,8 +97,10 @@ const char* VulkanCompletedFusedOutput::ValidationFailure() const noexcept
   const bool encodingFormatMatches = transform.surfaceEncoding ==
                                             KODI::VIDEO::OutputSurfaceEncoding::SDR
                                         ? transform.MatchesSdrOutputFormat(view.format)
-                                        : (view.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-                                           view.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+                                        : transform.IsLinearHdr()
+                                              ? transform.MatchesHdrOutputFormat(view.format)
+                                              : (view.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                                                 view.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
   if (!lease.IsValid())
     return "OUTPUT_LEASE_INVALID";
   if (!view.IsValid())
@@ -365,6 +367,12 @@ bool VulkanFusedOutputExecutor::ValidateRequest(
        (request.transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR) !=
            (m_encoding == VulkanFusedOutputEncoding::SDR_LINEAR)))
     return reject("SDR_PIXEL_TRANSFER_FORMAT_MISMATCH");
+  if (request.transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      (!IsVulkanFusedHdrOutputEncoding(m_encoding) ||
+       request.transform.IsLinearHdr() != (m_encoding == VulkanFusedOutputEncoding::HDR_LINEAR) ||
+       (request.transform.IsLinearHdr() &&
+        !request.transform.MatchesHdrOutputFormat(m_outputPool->Format()))))
+    return reject("HDR_PIXEL_TRANSFER_FORMAT_MISMATCH");
   if (request.transform.inputTarget.IsValid())
     return reject("FUSED_TRANSFORM_HAS_PHYSICAL_COMPOSITION_TARGET");
   if (request.transform.logicalComposition->executionContext != m_executionContext ||
@@ -583,7 +591,7 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Execute(
       outputTargetGeneration);
   // Qualify the same envelope as WrapFusedOutput, before any command is issued.
   // Only the two explicit signal failures are discardable by the active owner.
-  if (m_encoding == VulkanFusedOutputEncoding::PQ_ST2084)
+  if (IsVulkanFusedHdrOutputEncoding(m_encoding))
   {
     const auto qualification = QualifyVulkanPqInputEnvelope(
         m_request.transform, m_signalEnvelope, outputTargetGeneration, outputTargetGeneration);

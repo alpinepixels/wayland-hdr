@@ -106,6 +106,26 @@ struct HdrLinearWorkingScale final
   }
 };
 
+// Native linear HDR uses a normalized BT.2020 container, not the working
+// domain's 203 nits/unit. A primary-volume maximum of 10000 nits allows
+// the entire existing HDR signal interval without extended target volume.
+// Reference white is independent of the encoded unit (203/10000).
+struct HdrLinearOutputScale final
+{
+  static constexpr uint32_t MAXIMUM_NITS = 10000;
+  static constexpr uint32_t REFERENCE_WHITE_NITS = 203;
+  static_assert(REFERENCE_WHITE_NITS == HdrLinearWorkingScale::NITS_PER_UNIT);
+
+  [[nodiscard]] static constexpr float FromWorkingUnits(float component) noexcept
+  {
+    return HdrLinearWorkingScale::ToNits(component) / MAXIMUM_NITS;
+  }
+  [[nodiscard]] static constexpr float ToNits(float component) noexcept
+  {
+    return component * MAXIMUM_NITS;
+  }
+};
+
 // Provenance for a system-neutral request that is being carried toward output
 // realization. This is policy identity only; it is not a physical output or
 // presentation generation.

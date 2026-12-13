@@ -61,13 +61,16 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
     return VulkanFusedOutputRecordStatus::UNSUPPORTED_OUTPUT_ENCODING;
   const bool expectedPq = transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
   const bool linear = transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
-  const auto expectedEncoding = expectedPq ? VulkanFusedOutputEncoding::PQ_ST2084
+  const bool linearHdr = expectedPq && transform.IsLinearHdr();
+  const auto expectedEncoding = linearHdr ? VulkanFusedOutputEncoding::HDR_LINEAR
+      : expectedPq ? VulkanFusedOutputEncoding::PQ_ST2084
       : linear ? VulkanFusedOutputEncoding::SDR_LINEAR
                : VulkanFusedOutputEncoding::SDR_BT1886;
   if (encoding != expectedEncoding ||
-      (expectedPq ? (request.output.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
-                     request.output.format != VK_FORMAT_A2R10G10B10_UNORM_PACK32)
-                  : !transform.MatchesSdrOutputFormat(request.output.format)))
+      (linearHdr ? !transform.MatchesHdrOutputFormat(request.output.format)
+       : expectedPq ? (request.output.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                       request.output.format != VK_FORMAT_A2R10G10B10_UNORM_PACK32)
+                    : !transform.MatchesSdrOutputFormat(request.output.format)))
     return VulkanFusedOutputRecordStatus::UNSUPPORTED_OUTPUT_ENCODING;
 
   const bool hasVideo = IsVideoCompositionMode(request.compositionMode);

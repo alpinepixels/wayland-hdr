@@ -3316,19 +3316,18 @@ CColorManager::PrepareCandidateImageDescription(
   if (!identity.IsValid())
     return {};
 
-  const bool linear = parameters.linearSdrReferenceWhiteNits.has_value();
-  if (linear ? !authority.publication.SupportsLinearSdrImageDescription()
-             : !authority.publication.SupportsPqImageDescription())
-    return CWaylandCandidateImageDescriptionOwner::NotPrepared(std::move(identity), linear);
+  const auto kind = CandidateImageDescriptionKind(parameters);
+  if (!SupportsCandidateImageDescriptionKind(authority.publication, kind))
+    return CWaylandCandidateImageDescriptionOwner::NotPrepared(std::move(identity), kind);
 
   if (!SupportsWaylandImageDescriptionContract(authority.publication, parameters))
     return CWaylandCandidateImageDescriptionOwner::Failed(
-        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::INVALID_REQUEST, linear);
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::INVALID_REQUEST, kind);
 
   if (!m_colorManager || !m_preparationOwnerExecutor)
   {
     return CWaylandCandidateImageDescriptionOwner::Failed(
-        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE, linear);
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE, kind);
   }
 
   const auto expectedIdentity = identity;
@@ -3365,7 +3364,7 @@ CColorManager::PrepareCandidateImageDescription(
       });
   if (!protocolFactory)
     return CWaylandCandidateImageDescriptionOwner::Failed(
-        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE, linear);
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE, kind);
 
   CWaylandImageDescriptionPreparationBackend backend{std::move(protocolFactory)};
   CWaylandImageDescriptionPreparationFactory factory{backend, m_preparationOwnerExecutor};

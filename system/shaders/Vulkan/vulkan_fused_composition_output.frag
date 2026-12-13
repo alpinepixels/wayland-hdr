@@ -3,7 +3,8 @@
 // The same shader source is compiled for the three logical input sets and the two physical
 // output encodings. The preprocessor variants remove unused descriptor bindings entirely.
 // FUSED_MODE: 0=GUI_ONLY, 1=VIDEO_ONLY, 2=VIDEO_GUI.
-// FUSED_OUTPUT: 0=SDR BT.1886, 1=PQ ST.2084, 2=SDR linear FP16.
+// FUSED_OUTPUT: 0=SDR BT.1886, 1=PQ ST.2084, 2=SDR linear FP16,
+//               3=HDR linear FP16 (absolute BT.2020, 1.0 = maximumNits = 10000 cd/m2).
 
 #if FUSED_MODE == 0
 layout(set = 0, binding = 1) uniform sampler2D guiTexture;
@@ -129,6 +130,12 @@ void main()
 #if FUSED_OUTPUT == 2
   // The native FP16 attachment supplies the only final rounding. No transfer encoding.
   outputColor = vec4(linear.rgb, 1.0);
+#elif FUSED_OUTPUT == 3
+  // The same absolute signal as the PQ variant, bounded to the PQ signal interval, stored
+  // linearly. The FP16 attachment supplies the only rounding; there is no transfer, range
+  // or dither stage. Letterbox and transparent GUI pixels remain exactly 0.0.
+  const vec3 nits = clamp(linear.rgb * pc.nitsPerWorkingUnit, vec3(0.0), vec3(pc.maximumNits));
+  outputColor = vec4(nits / pc.maximumNits, 1.0);
 #else
   linear = HalfRoundTrip(linear);
 #if FUSED_OUTPUT == 0

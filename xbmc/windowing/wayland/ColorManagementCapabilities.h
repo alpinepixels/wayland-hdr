@@ -135,6 +135,15 @@ struct WaylandColorCapabilityPublication
            activeBindingGeneration != 0;
   }
 
+  [[nodiscard]] bool SupportsLinearHdrImageDescription() const noexcept
+  {
+    return IsTrustworthy() && snapshot.status == WaylandColorCapabilityStatus::AVAILABLE &&
+           snapshot.supportsParametricImageDescription && snapshot.supportsLinearTransfer &&
+           snapshot.supportsBt2020Primaries && snapshot.supportsSetLuminances &&
+           snapshot.supportsPerceptualRenderingIntent && activeGlobalName != 0 &&
+           activeBindingGeneration != 0;
+  }
+
   [[nodiscard]] bool SupportsPqImageDescription() const noexcept
   {
     return IsTrustworthy() && snapshot.status == WaylandColorCapabilityStatus::AVAILABLE &&

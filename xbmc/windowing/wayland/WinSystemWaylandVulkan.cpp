@@ -1922,6 +1922,7 @@ bool CWinSystemWaylandVulkan::IsRuntimeOutputCandidateCurrent(
   if (qualification.imageDescriptionResourceGeneration !=
           scope.imageDescriptionResourceGeneration ||
       qualification.nativeLinearSdr != scope.nativeLinearSdr ||
+      qualification.nativeLinearHdr != scope.nativeLinearHdr ||
       qualification.guiTargetPoolGeneration != scope.guiResourceGeneration ||
       qualification.executionContextGeneration != scope.executionContextGeneration)
     return false;
@@ -1939,7 +1940,10 @@ bool CWinSystemWaylandVulkan::IsRuntimeOutputCandidateCurrent(
         identity.runtimeGeneration != scope.runtimeGeneration ||
         identity.outputPolicy != scope.outputPolicy ||
         identity.surface != scope.presentationIdentity.surface ||
-        identity.drawable != scope.presentationIdentity.drawable)
+        identity.drawable != scope.presentationIdentity.drawable ||
+        !description.parameters ||
+        description.parameters->linearHdrBt2020 != scope.nativeLinearHdr ||
+        candidate->OutputTransform().IsLinearHdr() != scope.nativeLinearHdr)
       return false;
   }
   else if (scope.request.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR)
@@ -16256,6 +16260,7 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
   scope.imageDescriptionResourceGeneration =
       hdr ? description.preparedResourceGeneration : 0;
   scope.nativeLinearSdr = staged->sigtQualification->nativeLinearSdr;
+  scope.nativeLinearHdr = staged->sigtQualification->nativeLinearHdr;
   const auto* const guiGraph = candidate->GuiGraph();
   scope.guiResourceGeneration = guiGraph ? guiGraph->Targets().PoolGeneration() : 0;
   scope.outputWidth = composition->extent.width;
@@ -16266,8 +16271,9 @@ void CWinSystemWaylandVulkan::AdmitStagedRuntimeOutputCandidate() noexcept
 
   VideoOutputContracts contracts;
   contracts.surface = {transform.surfaceEncoding, transform.channelDepth, transform.range};
+  // Native linear HDR is a physical representation of the same logical PQ metadata.
   contracts.metadata = hdr
-                           ? *description.parameters
+                           ? KODI::VIDEO::LogicalOutputImageDescriptionContract(*description.parameters)
                            : OutputImageDescriptionContract{OutputSurfaceEncoding::SDR,
                                                             OutputColorPrimaries::BT709,
                                                             OutputColorTransfer::SDR,
@@ -17279,6 +17285,8 @@ CWinSystemWaylandVulkan::MakeVideoCandidatePreparationScope(
         *description.parameters->linearSdrReferenceWhiteNits,
         runtime.OutputTransform().sdrReferenceWhiteNits};
   }
+  // Linear HDR keeps the single semantic PQ resource; the scope records only its storage.
+  scope.nativeLinearHdr = wayland->Realization().IsLinearHdrStorage();
   return scope;
 }
 
@@ -17368,6 +17376,21 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
   if (gamescopeSignal && descriptionOwner)
     return reject("CANDIDATE", "MIXED_GAMESCOPE_AND_KODI_METADATA_OWNER");
   const bool linearSdr = wayland->Realization().IsLinearSdrStorage();
+  const bool linearHdr = pq && pq->hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR;
+  if (linearHdr)
+  {
+    // Native linear FP16 storage of the logical PQ domain. The logical HDR contract and its
+    // semantic metadata resource are unchanged; only the surface facts differ.
+    if (domain->surfaceEncoding != OutputSurfaceEncoding::PQ || gamescopeSignal ||
+        !wayland->Realization().IsLinearHdrStorage() ||
+        !runtime.OutputTransform().IsLinearHdr() ||
+        !runtime.OutputTransform().MatchesHdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT))
+      return reject("REALIZATION", "LINEAR_HDR_STORAGE_NOT_CURRENT");
+    domain->surfaceChannelDepth = 16;
+  }
+  else if (pq && (wayland->Realization().IsLinearHdrStorage() ||
+                  runtime.OutputTransform().IsLinearHdr()))
+    return reject("REALIZATION", "PACKED_PQ_STORAGE_MISMATCH");
   if (domain->metadataKind == OutputMetadataPreparationKind::NATIVE_SDR &&
       (pq || (descriptionOwner && !linearSdr)))
     return reject("CANDIDATE", "NATIVE_SDR_HAS_UNEXPECTED_IMAGE_DESCRIPTION_RESOURCE");
@@ -17505,9 +17528,11 @@ bool CWinSystemWaylandVulkan::PublishVideoCandidatePreparationFacts(
             OutputPolicyGenerationIdentity{policy->authorityIdentity, policy->generation} ||
         description.identity.surface != intent.presentationTargetIdentity.surface ||
         description.identity.drawable != intent.presentationTargetIdentity.drawable ||
-        !intent.outputImageDescription ||
-        !HasSameOutputImageDescriptionContract(*description.parameters,
-                                               *intent.outputImageDescription))
+        !intent.outputImageDescription || intent.outputImageDescription->linearHdrBt2020 ||
+        description.parameters->linearHdrBt2020 != linearHdr ||
+        !HasSameOutputImageDescriptionContract(
+            KODI::VIDEO::LogicalOutputImageDescriptionContract(*description.parameters),
+            *intent.outputImageDescription))
       return reject("RESOURCE", "PQ_DESCRIPTION_IDENTITY_OR_CONTRACT_MISMATCH");
   }
   if (!compositionPreparation->generation ||
@@ -17908,25 +17933,110 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
     }
     else if (drawableGeneration != 0)
     {
-      output.candidateImageDescription =
-          m_prepareCandidateImageDescriptionForTesting
-              ? m_prepareCandidateImageDescriptionForTesting(
-                    runtime.OwnerInstanceIdentity(), runtime.Generation(),
-                    {outputPolicy->authorityIdentity, outputPolicy->generation},
-                    *requestedDescription, snapshot.surfaceIdentity,
-                    KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration})
-              : PrepareCandidateImageDescription(
-                    runtime.OwnerInstanceIdentity(), runtime.Generation(),
-                    {outputPolicy->authorityIdentity, outputPolicy->generation},
-                    *requestedDescription, snapshot.surfaceIdentity,
-                    KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration});
+      // Opt-in native linear FP16 storage of the same logical PQ output. Selection never changes
+      // the policy, recipe, metadata or processing decisions: it prepares this runtime's single
+      // PQ image description with an ext_linear BT.2020 physical representation, or leaves the
+      // candidate on packed ST 2084 storage and reports why. Unavailability is a lawful fallback.
+      const auto selectLinearHdr = [&]() -> bool
+      {
+        const char* requested = std::getenv("KODI_VULKAN_LINEAR_FP16_HDR");
+        if (!requested || std::string_view{requested} != "1")
+          return false;
+        const auto fallback = [&](const char* reason)
+        {
+          const auto key = StringUtils::Format("{}:{}", preparationIntent ? "VIDEO" : "GUI", reason);
+          if (key != m_lastLinearHdrSelectionDiagnostic)
+          {
+            m_lastLinearHdrSelectionDiagnostic = key;
+            CLog::Log(LOGINFO,
+                      "VULKAN-LINEAR-FP16-HDR selection=PACKED_PQ reason={} runtime={}/{}",
+                      reason, runtime.OwnerInstanceIdentity().value, runtime.Generation());
+          }
+          return false;
+        };
+        if (preparing.identity.output.range != KODI::VIDEO::OutputColorRange::FULL ||
+            requestedDescription->range != KODI::VIDEO::OutputColorRange::FULL)
+          return fallback("LIMITED_RANGE");
+        if (!runtime.WaylandTarget() || !runtime.WaylandTarget()->SurfaceOwner())
+          return fallback("NATIVE_TARGET_UNAVAILABLE");
+        const auto* foundation = runtime.Foundation();
+        if (!foundation || !foundation->HasDevice() ||
+            !ResolveVulkanWaylandLinearHdrOutputRealization(
+                 KODI::VIDEO::OutputColorRange::FULL, foundation->Device().ExecutionContext(),
+                 runtime.WaylandTarget()->SurfaceFacts())
+                 .IsValid())
+          return fallback("SURFACE_FP16_PASS_THROUGH_UNAVAILABLE");
+        const auto authority = m_candidateImageDescriptionAuthorityForTesting.value_or(
+            GetCandidateImageDescriptionAuthoritySnapshot());
+        if (!authority.IsValid() || !authority.publication.SupportsLinearHdrImageDescription())
+          return fallback("COMPOSITOR_LINEAR_HDR_DESCRIPTION_UNAVAILABLE");
+        auto parameters = *requestedDescription;
+        parameters.linearHdrBt2020 = true;
+        // Mastering/target-volume feature support is enforced by the description owner itself.
+        if (!parameters.IsLinearHdrDescription())
+          return fallback("LINEAR_HDR_DESCRIPTION_CONTRACT_UNSUPPORTED");
+        const KODI::VIDEO::OutputPolicyGenerationIdentity policyIdentity{
+            outputPolicy->authorityIdentity, outputPolicy->generation};
+        const KODI::WINDOWING::PresentationDrawableGeneration drawable{drawableGeneration};
+        auto description =
+            m_prepareCandidateImageDescriptionForTesting
+                ? m_prepareCandidateImageDescriptionForTesting(
+                      runtime.OwnerInstanceIdentity(), runtime.Generation(), policyIdentity,
+                      parameters, snapshot.surfaceIdentity, drawable)
+                : PrepareCandidateImageDescription(runtime.OwnerInstanceIdentity(),
+                                                   runtime.Generation(), policyIdentity,
+                                                   parameters, snapshot.surfaceIdentity, drawable);
+        if (!description)
+          return fallback("DESCRIPTION_PREPARATION_REJECTED");
+        const auto state = description->GetSnapshot();
+        if (state.createStatus != WaylandImageDescriptionPreparationCreateStatus::CREATED ||
+            !state.parameters || !state.parameters->IsLinearHdrDescription() ||
+            !description->IsCurrent(runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                                    policyIdentity, snapshot.surfaceIdentity, drawable,
+                                    authority))
+        {
+          // Retire the unused candidate-local description through its owner; never attached.
+          static_cast<void>(description->MarkStale());
+          return fallback("DESCRIPTION_NOT_CURRENT");
+        }
+        output.candidateImageDescription = std::move(description);
+        output.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
+        m_lastLinearHdrSelectionDiagnostic.clear();
+        CLog::Log(LOGINFO,
+                  "VULKAN-LINEAR-FP16-HDR selection=LINEAR_FP16 stage={} runtime={}/{} "
+                  "encoding=EXT_LINEAR_BT2020 luminance=0/{}/{} surface={} drawable={}",
+                  preparationIntent ? "VIDEO_GUI" : "GUI_ONLY",
+                  runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+                  KODI::VIDEO::HdrLinearOutputScale::MAXIMUM_NITS,
+                  KODI::VIDEO::HdrLinearOutputScale::REFERENCE_WHITE_NITS,
+                  snapshot.surfaceIdentity.generation, drawableGeneration);
+        return true;
+      };
+      if (!selectLinearHdr())
+      {
+        output.candidateImageDescription =
+            m_prepareCandidateImageDescriptionForTesting
+                ? m_prepareCandidateImageDescriptionForTesting(
+                      runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                      {outputPolicy->authorityIdentity, outputPolicy->generation},
+                      *requestedDescription, snapshot.surfaceIdentity,
+                      KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration})
+                : PrepareCandidateImageDescription(
+                      runtime.OwnerInstanceIdentity(), runtime.Generation(),
+                      {outputPolicy->authorityIdentity, outputPolicy->generation},
+                      *requestedDescription, snapshot.surfaceIdentity,
+                      KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration});
+      }
     }
     CLog::Log(LOGINFO,
               "VULKAN_OUTPUT_RESOLVE stage=PQ_INTERNAL status=SELECTED transfer=PQ "
-              "primaries=BT2020 representation=VK_FORMAT_A2B10G10R10_UNORM_PACK32 "
+              "primaries=BT2020 representation={} "
               "presentation_format_status=NOT_YET_PREPARED attachment=UNREACHED "
               "authority={} policyGeneration={} runtimeGeneration={} boundPtaGeneration={} "
               "boundPtaSurface={} boundPtaDrawable={}",
+              output.hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR
+                  ? "VK_FORMAT_R16G16B16A16_SFLOAT_EXT_LINEAR"
+                  : "VK_FORMAT_A2B10G10R10_UNORM_PACK32",
               outputPolicy->authorityIdentity, outputPolicy->generation, runtime.Generation(),
               output.presentationGeneration, output.presentationTargetIdentity.surface.generation,
               output.presentationTargetIdentity.drawable.value);
@@ -24351,8 +24461,10 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
       wayland->Realization().primaries != OutputColorPrimaries::BT2020 ||
       wayland->Realization().transfer != OutputColorTransfer::PQ ||
       wayland->Realization().range != scope.presentationIdentity.output.range ||
-      wayland->Realization().channelDepth != 10 || !runtime->PqOutputContract() ||
-      !runtime->PqOutputContract()->IsValid() ||
+      !runtime->PqOutputContract() || !runtime->PqOutputContract()->IsValid() ||
+      wayland->Realization().hdrPixelTransfer != runtime->PqOutputContract()->hdrPixelTransfer ||
+      (runtime->PqOutputContract()->hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR) !=
+          scope.nativeLinearHdr ||
       runtime->PqOutputContract()->channelDepth != wayland->Realization().channelDepth ||
       !wayland->PreparedPqPresentationRepresentation() || !composition ||
       !compositionPreparation || !compositionPreparation->IsValid() ||
@@ -24411,8 +24523,12 @@ bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateCurrent(
          description.identity.surface == scope.presentationIdentity.surface &&
          description.identity.drawable == scope.presentationIdentity.drawable &&
          description.parameters && intent->outputImageDescription &&
-         HasSameOutputImageDescriptionContract(*description.parameters,
-                                               *intent->outputImageDescription);
+         description.parameters->linearHdrBt2020 == scope.nativeLinearHdr &&
+         runtime->OutputTransform().IsLinearHdr() == scope.nativeLinearHdr &&
+         !intent->outputImageDescription->linearHdrBt2020 &&
+         HasSameOutputImageDescriptionContract(
+             KODI::VIDEO::LogicalOutputImageDescriptionContract(*description.parameters),
+             *intent->outputImageDescription);
 }
 
 bool CWinSystemWaylandVulkan::IsOutputPreparationCandidateFrameCurrent(
@@ -24823,7 +24939,8 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
       description->parameters->encoding == realization.surfaceEncoding &&
       description->parameters->primaries == realization.primaries &&
       description->parameters->transfer == realization.transfer &&
-      description->parameters->range == realization.range;
+      description->parameters->range == realization.range &&
+      description->parameters->linearHdrBt2020 == realization.IsLinearHdrStorage();
 
   // Revalidate the exact PRESENTED surface and freshly selected Gamescope output.
   // A cached preparation certificate alone is NOT physical baseline authority.
@@ -24863,7 +24980,10 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
   if (!identity.IsValid() || !supportedRoute || realization.channelDepth == 0 ||
       realization.executionContext != identity.executionContext ||
       realization.range != *environment->range ||
-      (pqRoute && (realization.channelDepth != 10 || !activeGuiResourceGeneration)))
+      (pqRoute &&
+       (realization.channelDepth != VulkanHdrOutputChannelDepth(realization.hdrPixelTransfer) ||
+        (gamescopePqRoute && realization.hdrPixelTransfer != VulkanHdrPixelTransfer::PQ) ||
+        !activeGuiResourceGeneration)))
   {
     CLog::Log(LOGWARNING,
               "BASELINE-ADOPT stage=REJECT reason=ACTIVE_PRESENTATION_REALIZATION_INVALID");
@@ -24967,8 +25087,9 @@ CWinSystemWaylandVulkan::PublishActiveOutputPreparationFacts(
                          realization.range};
     // Gamescope supplies the semantic HDR metadata from its sealed signal
     // certificate; it never owns a Wayland image-description resource.
+    // A native linear HDR description is the physical storage of the same logical PQ metadata.
     contracts.metadata = imageDescriptionPqRoute
-                             ? *description->parameters
+                             ? KODI::VIDEO::LogicalOutputImageDescriptionContract(*description->parameters)
                              : OutputImageDescriptionContract{
                                    realization.surfaceEncoding, realization.primaries,
                                    realization.transfer, realization.range,

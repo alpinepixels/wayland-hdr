@@ -770,6 +770,53 @@ TEST(TestPlayerInfoVideoViewModel, ToneAndPeakPolicyDoNotClaimExecution)
   EXPECT_EQ(unknownTone->state, PlayerInfoVideoValueState::UNVERIFIED);
 }
 
+TEST(TestPlayerInfoVideoViewModel, Hdr10PeakAdaptationReportsConfigurationNotExecution)
+{
+  auto presentation = CurrentPresentation();
+  presentation.source.color.classification = VideoSourceClassification::HDR10;
+  presentation.rendererCapabilities.rendererExecutionGeneration = 7;
+  presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
+  presentation.realizedOutput = RealizedOutput(OutputSurfaceEncoding::PQ);
+  auto& policy = presentation.colorPolicy;
+  policy.disposition = PolicyDisposition::SUPPORTED;
+  policy.execution = ColorExecutionDisposition::QUALIFIED;
+  policy.processing.path = ProcessingPath::COLOR_PROCESSOR;
+  policy.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  policy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+
+  const auto expectTone = [](const VideoPresentationInfo& info,
+                             PlayerInfoVideoValueState state, const char* value)
+  {
+    const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{info});
+    const auto* row = FindRow(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ(row->state, state);
+    EXPECT_EQ(row->value, value);
+  };
+  expectTone(presentation, PlayerInfoVideoValueState::VALUE,
+             "Display peak adaptation · configured");
+  SetRendererExecution(presentation, std::nullopt);
+  expectTone(presentation, PlayerInfoVideoValueState::VALUE,
+             "Display peak adaptation · configured");
+
+  auto invalid = presentation;
+  invalid.realizedOutput.reset();
+  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  invalid = presentation;
+  invalid.realizedOutput = RealizedOutput(OutputSurfaceEncoding::SDR);
+  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  invalid = presentation;
+  invalid.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  invalid = presentation;
+  invalid.colorPolicy.disposition = PolicyDisposition::INVALID_INPUT;
+  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  invalid = presentation;
+  invalid.rendererExecution->rendererExecutionGeneration = 6;
+  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+}
+
 TEST(TestPlayerInfoVideoViewModel, ResolvedChromaLocationIsPublishedInTechnicalSource)
 {
   auto presentation = CurrentPresentation();
@@ -1146,6 +1193,26 @@ TEST(TestPlayerInfoVideoViewModel, E5PresentedRpuInvalidatesOnSessionAndOutputCh
   EXPECT_FALSE(ExactPresentedRpuInputForMediaInfo(output, {8, 9, 11}, std::nullopt));
   output.status = VideoRealizedOutputStatus::UNKNOWN;
   EXPECT_FALSE(ExactPresentedRpuInputForMediaInfo(output, {8, 9, 11}, std::nullopt));
+}
+
+TEST(TestPlayerInfoVideoViewModel, NativeLinearHdrReportsLogicalPqAndLinearStorage)
+{
+  auto presentation = CurrentPresentation();
+  presentation.realizedOutput = RealizedOutput(OutputSurfaceEncoding::PQ);
+  presentation.realizedOutput->nativeStorage = VideoNativeOutputStorage::RGBA16_FLOAT;
+  const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* output = FindRow(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT);
+  const auto* storage = FindRow(view.normalOutput, PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE);
+  ASSERT_NE(output, nullptr);
+  ASSERT_NE(storage, nullptr);
+  EXPECT_EQ(output->value, "PQ • BT.2020");
+  EXPECT_EQ(storage->value, "RGBA16 FP16 • linear");
+  presentation.realizedOutput->nativeStorage = VideoNativeOutputStorage::A2B10G10R10_UNORM;
+  const auto packed = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{presentation});
+  const auto* packedStorage =
+      FindRow(packed.normalOutput, PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE);
+  ASSERT_NE(packedStorage, nullptr);
+  EXPECT_EQ(packedStorage->value, "A2B10G10R10 UNORM");
 }
 
 TEST(TestPlayerInfoVideoViewModel, NativeStorageIsIndependentOfTransferAndWorkingPrecision)

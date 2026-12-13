@@ -340,6 +340,72 @@ TEST(VulkanOutputTransformContractTest, FusedPqContractPreservesOutputPolicyAndR
   EXPECT_FALSE(missingAlpha.IsValid());
 }
 
+TEST(VulkanOutputTransformContractTest, NativeLinearHdrIsPhysicalStorageOfLogicalPq)
+{
+  // The physical selector maps to exactly two storages; no other format is HDR output.
+  EXPECT_EQ(VulkanHdrOutputFormat(VulkanHdrPixelTransfer::PQ), VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+  EXPECT_EQ(VulkanHdrOutputFormat(VulkanHdrPixelTransfer::LINEAR), VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(VulkanHdrOutputChannelDepth(VulkanHdrPixelTransfer::PQ), 10);
+  EXPECT_EQ(VulkanHdrOutputChannelDepth(VulkanHdrPixelTransfer::LINEAR), 16);
+  EXPECT_EQ(VulkanHdrPixelTransferForFormat(VK_FORMAT_R16G16B16A16_SFLOAT),
+            std::optional{VulkanHdrPixelTransfer::LINEAR});
+  EXPECT_EQ(VulkanHdrPixelTransferForFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32),
+            std::optional{VulkanHdrPixelTransfer::PQ});
+  EXPECT_FALSE(VulkanHdrPixelTransferForFormat(VK_FORMAT_A2R10G10B10_UNORM_PACK32));
+  EXPECT_FALSE(VulkanHdrPixelTransferForFormat(VK_FORMAT_B8G8R8A8_UNORM));
+
+  const auto physical = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020), Output(OutputSurfaceEncoding::PQ));
+  ASSERT_TRUE(physical.IsValid());
+  const VulkanLogicalCompositionContract logical{
+      Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, true, true};
+  const auto fused = BindOutputTransformToLogicalComposition(*physical.contract, logical);
+  ASSERT_TRUE(fused);
+
+  // Native PQ policy shape, exactly as the runtime resolves it.
+  auto packed = *fused;
+  packed.videoProvenance.reset();
+  packed.minimumLuminanceNits.reset();
+  packed.peakLuminanceNits.reset();
+  packed.luminanceSource = HdrOutputLuminanceSource::NONE;
+  packed.range = OutputColorRange::FULL;
+  packed.nativePqPolicy = OutputPolicyGenerationIdentity{11, 12};
+  ASSERT_TRUE(packed.IsValid());
+  EXPECT_FALSE(packed.IsLinearHdr());
+  EXPECT_TRUE(packed.MatchesHdrOutputFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32));
+  EXPECT_FALSE(packed.MatchesHdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT));
+  EXPECT_FALSE(packed.MatchesSdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT));
+
+  auto linear = packed;
+  linear.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
+  EXPECT_FALSE(linear.IsValid()) << "depth must follow the storage";
+  linear.channelDepth = 16;
+  ASSERT_TRUE(linear.IsValid());
+  EXPECT_TRUE(linear.IsLinearHdr());
+  // The logical contract is unchanged.
+  EXPECT_EQ(linear.transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(linear.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_TRUE(linear.MatchesHdrOutputFormat(VK_FORMAT_R16G16B16A16_SFLOAT));
+  EXPECT_FALSE(linear.MatchesHdrOutputFormat(VK_FORMAT_A2B10G10R10_UNORM_PACK32));
+  EXPECT_FALSE(SameOutputTransform(linear, packed));
+
+  auto invalid = linear;
+  invalid.range = OutputColorRange::LIMITED;
+  EXPECT_FALSE(invalid.IsValid());
+  invalid = linear;
+  invalid.nativePqPolicy.reset();
+  EXPECT_FALSE(invalid.IsValid()) << "linear HDR is owned by the native PQ output policy";
+  invalid = linear;
+  invalid.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+  EXPECT_FALSE(invalid.IsValid());
+  // A per-video PQ transform without the native output policy cannot select linear storage.
+  auto perVideo = *fused;
+  perVideo.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
+  perVideo.channelDepth = 16;
+  EXPECT_FALSE(perVideo.IsValid());
+}
+
 TEST(VulkanOutputTransformContractTest, RejectsInvalidInputAndOutputFacts)
 {
   auto input = Input(VulkanCompositionWorkingMode::SDR_LINEAR_BT709);

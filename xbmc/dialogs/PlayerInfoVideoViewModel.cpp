@@ -441,7 +441,11 @@ std::string NativeOutputStorage(const VideoPresentationInfo& presentation)
     case VideoNativeOutputStorage::A2B10G10R10_UNORM: return "A2B10G10R10 UNORM";
     case VideoNativeOutputStorage::A2R10G10B10_UNORM: return "A2R10G10B10 UNORM";
     case VideoNativeOutputStorage::RGBA16_UNORM: return "RGBA16 UNORM";
-    case VideoNativeOutputStorage::RGBA16_FLOAT: return "RGBA16 FP16";
+    case VideoNativeOutputStorage::RGBA16_FLOAT:
+      // The logical PQ output stored natively as absolute extended-linear BT.2020.
+      return *presentation.realizedOutput->encoding == OutputSurfaceEncoding::PQ
+                 ? "RGBA16 FP16 • linear"
+                 : "RGBA16 FP16";
   }
   return {};
 }
@@ -546,11 +550,27 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
         policy.desiredOutput.mode == VideoOutputMode::SDR) ||
        (color.classification == VideoSourceClassification::HDR10 &&
         policy.desiredOutput.mode == VideoOutputMode::HDR_PQ));
-  Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, {},
-      toneMappingNotRequired ? PlayerInfoVideoValueState::NOT_REQUIRED
-                             : PlayerInfoVideoValueState::UNVERIFIED);
-
   const auto outputEncoding = RealizedOutputEncoding(presentation);
+  // A qualified HDR10 policy can configure display-peak adaptation without an
+  // explicit HDR-to-SDR tone map. Report configuration, not measured execution.
+  const bool displayPeakAdaptationConfigured =
+      color.classification == VideoSourceClassification::HDR10 &&
+      policy.disposition == PolicyDisposition::SUPPORTED &&
+      policy.execution == ColorExecutionDisposition::QUALIFIED &&
+      policy.safeFallbackExecution == SafeFallbackExecution::NONE &&
+      policy.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      policy.processing.toneMap == ToneMapMode::NONE &&
+      policy.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
+      policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+      policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      outputEncoding == OutputSurfaceEncoding::PQ && !ProcessingEngine(presentation).empty();
+  if (displayPeakAdaptationConfigured)
+    Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, "Display peak adaptation · configured");
+  else
+    Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, {},
+        toneMappingNotRequired ? PlayerInfoVideoValueState::NOT_REQUIRED
+                               : PlayerInfoVideoValueState::UNVERIFIED);
+
   Add(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT,
       outputEncoding ? NormalOutput(*outputEncoding) : std::string{});
   Add(view.normalOutput, PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE,

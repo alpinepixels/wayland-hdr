@@ -100,6 +100,7 @@ bool SameOutputTransform(const VulkanOutputTransformContract& left,
          left.runtimeOutputRequest == right.runtimeOutputRequest &&
          left.nativeSdrVideoPreparation == right.nativeSdrVideoPreparation &&
          left.sdrPixelTransfer == right.sdrPixelTransfer &&
+         left.hdrPixelTransfer == right.hdrPixelTransfer &&
          left.nativePqPolicy == right.nativePqPolicy;
 }
 
@@ -171,6 +172,12 @@ bool VulkanOutputTransformContract::IsValid() const noexcept
       (sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR && sdrOutput && fusedComposition &&
        inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
        range == KODI::VIDEO::OutputColorRange::FULL && channelDepth == 16);
+  const bool hdrPixelTransferValid =
+      hdrPixelTransfer == VulkanHdrPixelTransfer::PQ ||
+      (hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR && nativePqPolicy && fusedComposition &&
+       inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+       sdrPixelTransfer == VulkanSdrPixelTransfer::BT1886 &&
+       range == KODI::VIDEO::OutputColorRange::FULL);
   const bool nativePqPolicyValid = !nativePqPolicy ||
       (nativePqPolicy->IsValid() && !videoProvenance && !runtimeOutputRequest &&
        !nativeSdrVideoPreparation && !minimumLuminanceNits && !peakLuminanceNits &&
@@ -178,8 +185,9 @@ bool VulkanOutputTransformContract::IsValid() const noexcept
        inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
        surfaceEncoding == OutputSurfaceEncoding::PQ && primaries == OutputColorPrimaries::BT2020 &&
        transfer == OutputColorTransfer::PQ && encoding == OutputEncoding::PQ_BT2020 &&
-       range == KODI::VIDEO::OutputColorRange::FULL && channelDepth == 10);
-  return nativePqPolicyValid && pixelTransferValid && (physicalComposition || fusedComposition) && outputRangeValid &&
+       range == KODI::VIDEO::OutputColorRange::FULL &&
+       channelDepth == VulkanHdrOutputChannelDepth(hdrPixelTransfer));
+  return nativePqPolicyValid && pixelTransferValid && hdrPixelTransferValid && (physicalComposition || fusedComposition) && outputRangeValid &&
          outputWidth != 0 && outputHeight != 0 &&
          channelDepth != 0 && encoding != KODI::VIDEO::OutputEncoding::INVALID &&
          targetFormat != KODI::VIDEO::VideoRenderTargetFormat::RGBA8 &&
@@ -199,6 +207,16 @@ bool VulkanOutputTransformContract::MatchesSdrOutputFormat(VkFormat format) cons
     return format == VK_FORMAT_R16G16B16A16_SFLOAT;
   return channelDepth == 8 &&
          (format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM);
+}
+
+bool VulkanOutputTransformContract::MatchesHdrOutputFormat(VkFormat format) const noexcept
+{
+  return IsValid() && surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+         transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
+         primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+         encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+         channelDepth == VulkanHdrOutputChannelDepth(hdrPixelTransfer) &&
+         format == VulkanHdrOutputFormat(hdrPixelTransfer);
 }
 
 bool VulkanOutputTransformContract::HasValidVideoProvenance() const noexcept
@@ -458,6 +476,7 @@ VulkanOutputTransformResolveResult ResolveVulkanGuiOnlyPqOutputTransformContract
   contract.transfer = output.intent.transfer;
   contract.range = output.range;
   contract.channelDepth = output.channelDepth;
+  contract.hdrPixelTransfer = output.hdrPixelTransfer;
   contract.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
   contract.outputWidth = input.extent.width;
   contract.outputHeight = input.extent.height;

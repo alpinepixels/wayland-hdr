@@ -84,6 +84,20 @@ VulkanOutputTransformContract SdrContract(OutputColorRange range = OutputColorRa
 }
 } // namespace
 
+TEST(VulkanOutputNumericalPolicyTest, NativeLinearHdrUsesAbsoluteNormalizedContainerScale)
+{
+  // The internal HDR working unit is 203 nits; native linear output is not.
+  for (const float nits : {0.0F, 0.005F, 80.0F, 203.0F, 219.7096F, 1000.0F,
+                           4000.0F, 10000.0F})
+  {
+    const float working = HdrLinearWorkingScale::NitsToWorkingUnits(nits);
+    const float pixel = HdrLinearOutputScale::FromWorkingUnits(working);
+    EXPECT_NEAR(pixel, nits / 10000.0F, 1.0e-7F);
+    EXPECT_NEAR(HdrLinearOutputScale::ToNits(pixel), nits, 0.002F);
+  }
+  EXPECT_NEAR(HdrLinearOutputScale::FromWorkingUnits(1.0F), 0.0203F, 1.0e-7F);
+}
+
 TEST(VulkanOutputNumericalPolicyTest, EvaluatesKnownPqPoints)
 {
   const auto contract = Contract();
@@ -179,6 +193,61 @@ TEST(VulkanOutputNumericalPolicyTest, PqInputEnvelopeMustBeKnownCurrentAndInside
       LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 17);
   EXPECT_EQ(QualifyVulkanPqInputEnvelope(contract, nonFinite, 17, 23).status,
             VulkanPqEnvelopeQualificationStatus::INVALID_ENVELOPE);
+}
+
+TEST(VulkanOutputNumericalPolicyTest, NativeLinearHdrEnvelopeQualifiesExactFloatingStorage)
+{
+  auto packed = Contract();
+  const VulkanLogicalCompositionContract logical{
+      Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, true, true};
+  const auto fused = BindOutputTransformToLogicalComposition(packed, logical);
+  ASSERT_TRUE(fused);
+  packed = *fused;
+  packed.minimumLuminanceNits.reset();
+  packed.peakLuminanceNits.reset();
+  packed.luminanceSource = HdrOutputLuminanceSource::NONE;
+  packed.nativePqPolicy = OutputPolicyGenerationIdentity{11, 12};
+  ASSERT_TRUE(packed.IsValid());
+  auto linear = packed;
+  linear.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
+  linear.channelDepth = 16;
+  ASSERT_TRUE(linear.IsValid());
+  constexpr GuiCompositionColorDomain domain{
+      GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
+      GuiColorDomainQualification::QUALIFIED};
+  const auto input = LinearSignalEnvelope::Proven(
+      domain, 0.005F / 203.0F, 1000.0F / 203.0F, 203.0F,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 17);
+  const auto linearResult = QualifyVulkanPqInputEnvelope(linear, input, 17, 23);
+  ASSERT_TRUE(linearResult.IsValid());
+  EXPECT_NEAR(linearResult.outputEnvelope.minimumNormalizedCode, 0.0000005F, 1.0e-10F);
+  EXPECT_NEAR(linearResult.outputEnvelope.maximumNormalizedCode, 0.1F, 1.0e-7F);
+  EXPECT_NEAR(linearResult.outputEnvelope.maximumAbsoluteNits, 1000.0F, 1.0e-4F);
+  EXPECT_EQ(linearResult.outputEnvelope.targetGeneration, 23U);
+  EXPECT_FLOAT_EQ(EvaluateVulkanOutputTransferReference(linear, 0.0F).value, 0.0F);
+  EXPECT_NEAR(EvaluateVulkanOutputTransferReference(linear, 1.0F).value, 0.0203F, 1.0e-7F);
+  const auto packedResult = QualifyVulkanPqInputEnvelope(packed, input, 17, 23);
+  ASSERT_TRUE(packedResult.IsValid());
+  EXPECT_NEAR(packedResult.outputEnvelope.maximumNormalizedCode, ReferencePq(1000.0F), 1.0e-7F);
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(linear, input, 18, 23).status,
+            VulkanPqEnvelopeQualificationStatus::STALE_GENERATION);
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(linear, LinearSignalEnvelope::Unknown(domain, 17),
+                                         17, 23).status,
+            VulkanPqEnvelopeQualificationStatus::UNKNOWN);
+  const auto tooBright = LinearSignalEnvelope::Proven(
+      domain, 0.0F, 50.0F, 203.0F,
+      LinearSignalEnvelopeProvenance::PROVEN_BY_COMPOSITION, 17);
+  EXPECT_EQ(QualifyVulkanPqInputEnvelope(linear, tooBright, 17, 23).status,
+            VulkanPqEnvelopeQualificationStatus::OUT_OF_SIGNAL_DOMAIN);
+  auto wrong = linear;
+  wrong.range = OutputColorRange::LIMITED;
+  EXPECT_FALSE(QualifyVulkanPqInputEnvelope(wrong, input, 17, 23).IsValid());
+  wrong = linear;
+  wrong.channelDepth = 10;
+  EXPECT_FALSE(QualifyVulkanPqInputEnvelope(wrong, input, 17, 23).IsValid());
+  EXPECT_EQ(EvaluateVulkanRgbOutputRangeReference(0.1, OutputColorRange::FULL, 16).status,
+            VulkanRgbOutputRangeStatus::UNSUPPORTED_BIT_DEPTH);
 }
 
 TEST(VulkanOutputNumericalPolicyTest, PqEnvelopeAppliesNegativePolicyAndLimitedTenBitRange)

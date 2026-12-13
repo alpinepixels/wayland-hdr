@@ -112,7 +112,8 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
     return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
   const uint32_t resolvedImageCount =
       ResolveVulkanWaylandSwapchainImageCount(request.capabilities);
-  if (request.presentationContract.signal == VulkanWaylandPresentationSignal::PQ &&
+  if ((request.presentationContract.signal == VulkanWaylandPresentationSignal::PQ ||
+       request.presentationContract.signal == VulkanWaylandPresentationSignal::HDR_LINEAR) &&
       !request.presentationRepresentation)
     return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
   if (request.presentationRepresentation)

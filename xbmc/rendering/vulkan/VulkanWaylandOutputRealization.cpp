@@ -554,6 +554,63 @@ VulkanWaylandOutputRealizationResult ResolveVulkanWaylandPqOutputRealization(
   return result;
 }
 
+VulkanWaylandOutputRealizationResult ResolveVulkanWaylandLinearHdrOutputRealization(
+    OutputColorRange range,
+    const GraphicsExecutionContextIdentity& executionContext,
+    const VulkanWaylandSurfaceSnapshot& surface) noexcept
+{
+  VulkanWaylandOutputRealizationResult result;
+  if (!surface.IsValid())
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::SURFACE_FACTS_INVALID;
+    return result;
+  }
+  if (range != OutputColorRange::FULL || !executionContext.IsValid())
+    return result;
+  const auto authority = ResolveVulkanWaylandWsiColorAuthority(surface);
+  if (const auto rejection = AuthorityRejection(authority))
+  {
+    result.status = *rejection;
+    return result;
+  }
+  if (authority.authority != VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE)
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::PASS_THROUGH_UNAVAILABLE;
+    return result;
+  }
+  if (!HasFormatWithColorSpace(surface, VK_FORMAT_R16G16B16A16_SFLOAT,
+                               VK_COLOR_SPACE_PASS_THROUGH_EXT) ||
+      (surface.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0)
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::NO_COMPATIBLE_FORMAT;
+    return result;
+  }
+  if (!HasVulkanSurfaceUsage(surface.capabilities, VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+  {
+    result.status = VulkanWaylandOutputRealizationStatus::TRANSFER_DESTINATION_UNSUPPORTED;
+    return result;
+  }
+  VulkanWaylandOutputRealization realization;
+  realization.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  realization.colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  realization.storagePrecision = VulkanWaylandStoragePrecision::FLOAT16;
+  realization.channelDepth = 16;
+  realization.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  realization.primaries = OutputColorPrimaries::BT2020;
+  realization.transfer = OutputColorTransfer::PQ;
+  realization.range = range;
+  realization.executionContext = executionContext;
+  realization.wsiColorAuthority = *authority.authority;
+  realization.quantisationOwner = VulkanWaylandQuantisationOwner::VULKAN_FLOAT_ATTACHMENT;
+  realization.ditherPolicy = VulkanWaylandDitherPolicy::NONE;
+  realization.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
+  if (!realization.IsLinearHdrStorage())
+    return result;
+  result.status = VulkanWaylandOutputRealizationStatus::VALID;
+  result.realization = std::move(realization);
+  return result;
+}
+
 VulkanWaylandOutputRealizationResult ResolveVulkanWaylandGamescopePqOutputRealization(
     OutputColorRange range,
     uint8_t channelDepth,
@@ -612,7 +669,9 @@ VulkanWaylandPresentationFormatContract MakeVulkanWaylandPresentationFormatContr
     const VulkanWaylandOutputRealization& realization) noexcept
 {
   VulkanWaylandPresentationFormatContract contract;
-  contract.signal = realization.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR
+  contract.signal = realization.IsLinearHdrStorage()
+                        ? VulkanWaylandPresentationSignal::HDR_LINEAR
+                        : realization.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR
                         ? VulkanWaylandPresentationSignal::SDR_LINEAR
                         : realization.transfer == OutputColorTransfer::PQ
                               ? VulkanWaylandPresentationSignal::PQ
@@ -632,8 +691,12 @@ VulkanWaylandPqRepresentationCurrentness ValidateVulkanWaylandPqRepresentationCu
     const VulkanWaylandPresentationRepresentation& representation,
     const VulkanWaylandSurfaceSnapshot& currentSurface) noexcept
 {
-  if (!representation.IsValid() || representation.signal.signal !=
-                                       VulkanWaylandPresentationSignal::PQ ||
+  // Both physical storages of the logical PQ output are revalidated by the same owner: packed
+  // ST 2084 and native linear FP16 differ only in their exact format pair.
+  const bool linearHdr =
+      representation.signal.signal == VulkanWaylandPresentationSignal::HDR_LINEAR;
+  if (!representation.IsValid() ||
+      (representation.signal.signal != VulkanWaylandPresentationSignal::PQ && !linearHdr) ||
       !currentSurface.IsValid())
     return VulkanWaylandPqRepresentationCurrentness::INVALID_REPRESENTATION;
   // A recreated or re-queried surface must keep the exact colour authority the representation was
@@ -654,7 +717,9 @@ VulkanWaylandPqRepresentationCurrentness ValidateVulkanWaylandPqRepresentationCu
         authority.authority != representation.signal.wsiColorAuthority)
       return VulkanWaylandPqRepresentationCurrentness::WSI_COLOR_AUTHORITY_CHANGED;
   }
-  if (!HasFormatWithColorSpace(currentSurface, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+  if (!HasFormatWithColorSpace(currentSurface,
+                               linearHdr ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                         : VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                representation.colorSpace))
     return VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED;
   if (!HasVulkanSurfaceUsage(currentSurface.capabilities, VK_IMAGE_USAGE_TRANSFER_DST_BIT))

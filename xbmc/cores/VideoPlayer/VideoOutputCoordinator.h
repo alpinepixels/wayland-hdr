@@ -100,6 +100,17 @@ struct OutputImageDescriptionContract
   // Candidate-scoped linear SDR description only. Linear pixel value 1.0 is
   // reference white. Absence preserves the established nonlinear SDR/PQ/HLG contract.
   std::optional<uint32_t> linearSdrReferenceWhiteNits{};
+  // Candidate-only physical representation. The logical HDR/PQ contract
+  // continues to own colour policy, metadata and processing decisions.
+  bool linearHdrBt2020{false};
+
+  [[nodiscard]] bool IsLinearHdrDescription() const noexcept
+  {
+    return linearHdrBt2020 && !linearSdrReferenceWhiteNits &&
+           encoding == OutputSurfaceEncoding::PQ && primaries == OutputColorPrimaries::BT2020 &&
+           transfer == OutputColorTransfer::PQ && range == OutputColorRange::FULL &&
+           staticMetadata.IsStructurallyValid();
+  }
 
   [[nodiscard]] bool MatchesLinearSdrReferenceWhite(double referenceWhiteNits) const noexcept
   {
@@ -109,7 +120,7 @@ struct OutputImageDescriptionContract
 
   [[nodiscard]] bool IsLinearSdrDescription() const noexcept
   {
-    return linearSdrReferenceWhiteNits && *linearSdrReferenceWhiteNits > 0 &&
+    return !linearHdrBt2020 && linearSdrReferenceWhiteNits && *linearSdrReferenceWhiteNits > 0 &&
            encoding == OutputSurfaceEncoding::SDR && primaries == OutputColorPrimaries::BT709 &&
            transfer == OutputColorTransfer::SDR && range == OutputColorRange::FULL &&
            !staticMetadata.masteringDisplay && !staticMetadata.contentLight;
@@ -196,6 +207,15 @@ struct VideoOutputContractChangePlan
 
 [[nodiscard]] bool HasSamePhysicalOutputSurfaceContract(const PhysicalOutputSurfaceContract& left,
                                                         const PhysicalOutputSurfaceContract& right);
+//! A candidate's physical description may carry a linear storage representation of the same
+//! logical contract (linear HDR); the logical contract never does. Compare only the logical part.
+[[nodiscard]] inline OutputImageDescriptionContract LogicalOutputImageDescriptionContract(
+    OutputImageDescriptionContract physical) noexcept
+{
+  physical.linearHdrBt2020 = false;
+  return physical;
+}
+
 [[nodiscard]] bool HasSameOutputImageDescriptionContract(
     const OutputImageDescriptionContract& left, const OutputImageDescriptionContract& right);
 [[nodiscard]] bool HasSameVideoRenderTargetContract(const VideoRenderTargetContract& left,

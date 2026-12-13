@@ -1,5 +1,6 @@
 #pragma once
 
+#include "VulkanOutputTransformContract.h"
 #include "VulkanRuntimeCompositionGraph.h"
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 
@@ -17,6 +18,8 @@ struct VulkanRuntimePqOutputContract
   uint8_t channelDepth{};
   float workingUnitNits{KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT};
   uint64_t outputPoolGeneration{};
+  //! Physical storage of this logical PQ output. Format and depth must agree with it.
+  VulkanHdrPixelTransfer hdrPixelTransfer{VulkanHdrPixelTransfer::PQ};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -25,8 +28,9 @@ struct VulkanRuntimePqOutputContract
            candidate.IsValid() && input.IsValid() &&
            input.workingDomain.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
            input.executionContext.physicalDevice.IsValid() &&
-           outputFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
-           range == KODI::VIDEO::OutputColorRange::FULL && channelDepth == 10 &&
+           outputFormat == VulkanHdrOutputFormat(hdrPixelTransfer) &&
+           range == KODI::VIDEO::OutputColorRange::FULL &&
+           channelDepth == VulkanHdrOutputChannelDepth(hdrPixelTransfer) &&
            workingUnitNits == KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT &&
            outputPoolGeneration != 0;
   }

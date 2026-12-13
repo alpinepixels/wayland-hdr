@@ -211,8 +211,10 @@ const char* OutputSignalSupportFailure(
              candidate.state !=
                  KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionState::READY))
           return "CANDIDATE_IMAGE_DESCRIPTION_NOT_PREPARED";
-        if (!candidate.parameters ||
-            !HasSameOutputImageDescriptionContract(*candidate.parameters, *imageDescription))
+        // A native linear HDR description stores the same logical PQ contract.
+        if (!candidate.parameters || imageDescription->linearHdrBt2020 ||
+            !HasSameOutputImageDescriptionContract(
+                KODI::VIDEO::LogicalOutputImageDescriptionContract(*candidate.parameters), *imageDescription))
           return "CANDIDATE_IMAGE_DESCRIPTION_CONTRACT_MISMATCH";
       }
       return nullptr;

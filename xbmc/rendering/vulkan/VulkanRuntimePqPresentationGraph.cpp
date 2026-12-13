@@ -66,21 +66,27 @@ VulkanRuntimePqPresentationGraph::Create(const VulkanRuntimePqPresentationGraphI
   const bool realizationContextMatches = realization.executionContext == identity;
   const bool candidateValid = input.output.CandidateIdentity().IsValid();
   const bool runtimeGenerationValid = input.output.RuntimeGeneration() != 0;
-  const bool outputFormatValid = input.output.Format() == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-  const bool realizationFormatValid = realization.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  // Packed ST 2084 and native linear FP16 are the two physical storages of the logical PQ
+  // output; output target, realization and representation must agree on exactly one of them.
+  const auto hdrPixelTransfer = realization.hdrPixelTransfer;
+  const VkFormat expectedFormat = VulkanHdrOutputFormat(hdrPixelTransfer);
+  const bool outputFormatValid = input.output.Format() == expectedFormat;
+  const bool realizationFormatValid = realization.format == expectedFormat;
   const bool surfaceEncodingValid = realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ;
   const bool transferValid = realization.transfer == KODI::VIDEO::OutputColorTransfer::PQ;
   const bool primariesValid = realization.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020;
-  const bool depthValid = realization.channelDepth == 10;
+  const bool depthValid = realization.channelDepth == VulkanHdrOutputChannelDepth(hdrPixelTransfer);
   const bool representationPresent = representation.has_value();
   const bool representationValid = representationPresent && representation->IsValid();
   const bool representationFormatValid = representationValid &&
-      representation->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+      representation->format == expectedFormat;
   const bool representationExtentValid = representationValid &&
       representation->extent.width == input.output.Extent().width &&
       representation->extent.height == input.output.Extent().height;
   const bool representationSignalValid = representationValid &&
-      representation->signal.signal == VulkanWaylandPresentationSignal::PQ;
+      representation->signal.signal == (hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR
+                                            ? VulkanWaylandPresentationSignal::HDR_LINEAR
+                                            : VulkanWaylandPresentationSignal::PQ);
   invalid = !outputContextMatches || !realizationContextMatches
                 ? Invalid::EXECUTION_CONTEXT_MISMATCH
             : !candidateValid ? Invalid::CANDIDATE_IDENTITY_INVALID

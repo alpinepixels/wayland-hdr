@@ -70,10 +70,13 @@ public:
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus PrepareOutput(
       const VulkanOutputTransformContract& contract,
       uint64_t presentationGeneration);
+  //! Prepares the physical storage of the logical PQ output: packed ST 2084 or native linear
+  //! FP16. Both use the same PQ representation owner, currentness and commit path.
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus PreparePqPresentation(
       KODI::VIDEO::OutputColorRange range,
       uint8_t channelDepth,
-      uint64_t presentationGeneration);
+      uint64_t presentationGeneration,
+      VulkanHdrPixelTransfer hdrPixelTransfer = VulkanHdrPixelTransfer::PQ);
   //! Stage 2D transport preparation: consumes only an exact, still-current
   //! Gamescope authority candidate, not a surface-advertised HDR format alone.
   //! Native activation and HDR metadata submission are separate, guarded steps.

@@ -30,10 +30,15 @@ namespace
 bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompositionRequest& input,
                                const LibplaceboPreparedRenderParams& composition)
 {
-  const bool pq = input.destinationTransfer == PL_COLOR_TRC_PQ;
+  // The logical PQ domain selects the GUI mapping and signal bound; the destination transfer
+  // selects the stored representation (packed ST 2084, or absolute linear FP16 for native
+  // linear HDR, where 1.0 is 10000 cd/m2).
   const auto* encoded = composition.CompositionEncodedColor();
+  const bool pq = encoded && encoded->transfer == PL_COLOR_TRC_PQ;
+  const bool linearHdr = pq && input.destinationTransfer == PL_COLOR_TRC_LINEAR;
   const float whiteScale = composition.CompositionGuiWhiteScale();
-  if (pq && (!encoded || encoded->transfer != PL_COLOR_TRC_PQ || whiteScale <= 0.0F))
+  if ((input.destinationTransfer == PL_COLOR_TRC_PQ && !pq) ||
+      (pq && whiteScale <= 0.0F))
     return false;
   const auto& rect = *input.videoRectangle;
   const int w = input.targetTexture->params.w;
@@ -77,17 +82,20 @@ bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompo
     white.data = &whiteScale;
     white.dynamic = true;
     shader.description = "Kodi G3 linear GUI over black border";
-    shader.body = pq ?
-        "vec3 gui = textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb;\n"
-        "vec3 mapped = vec3(dot(vec3(0.6274040,0.3292820,0.0433136),gui),\n"
-        "                   dot(vec3(0.0690970,0.9195400,0.0113620),gui),\n"
-        "                   dot(vec3(0.0163916,0.0880132,0.8955950),gui)) * kodiBorderWhiteScale;\n"
-        "const float kodiJoinedPqMax = 10000.0 / 203.0;\n"
-        "if (any(isnan(mapped)) || any(isinf(mapped)))\n"
-        "  mapped = vec3(kodiJoinedPqMax, 0.0, kodiJoinedPqMax);\n"
+#define KODI_BORDER_PQ_BODY \
+        "vec3 gui = textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb;\n" \
+        "vec3 mapped = vec3(dot(vec3(0.6274040,0.3292820,0.0433136),gui),\n" \
+        "                   dot(vec3(0.0690970,0.9195400,0.0113620),gui),\n" \
+        "                   dot(vec3(0.0163916,0.0880132,0.8955950),gui)) * kodiBorderWhiteScale;\n" \
+        "const float kodiJoinedPqMax = 10000.0 / 203.0;\n" \
+        "if (any(isnan(mapped)) || any(isinf(mapped)))\n" \
+        "  mapped = vec3(kodiJoinedPqMax, 0.0, kodiJoinedPqMax);\n" \
         "else mapped = clamp(mapped, vec3(0.0), vec3(kodiJoinedPqMax));\n"
-        "color = vec4(mapped, 1.0);" :
-        "color = vec4(textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb, 1.0);";
+    // Native linear HDR stores the same bounded signal as absolute linear (1.0 = 10000 cd/m2).
+    shader.body = linearHdr ? KODI_BORDER_PQ_BODY "color = vec4(mapped * (203.0 / 10000.0), 1.0);"
+                  : pq      ? KODI_BORDER_PQ_BODY "color = vec4(mapped, 1.0);"
+                            : "color = vec4(textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb, 1.0);";
+#undef KODI_BORDER_PQ_BODY
     if (pq)
     {
       shader.variables = &white;
@@ -109,7 +117,7 @@ bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompo
       pl_dispatch_abort(dispatch, &sh);
       return false;
     }
-    if (pq)
+    if (pq && !linearHdr)
       pl_shader_delinearize(sh, encoded);
     struct pl_dispatch_params params{};
     params.shader = &sh;
@@ -474,8 +482,12 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
                                          : LibplaceboRenderedProduct::VIDEO_ONLY;
     // The PQ composition hook bounds the final blend; all requested border
     // strips have also completed submission through the same bounded shader.
-    result.joinedPqDomainBounded = compositionInput &&
-        compositionInput->destinationTransfer == PL_COLOR_TRC_PQ;
+    // Both physical storages of the logical PQ output apply the same post-blend bound.
+    result.joinedPqDomainBounded = compositionInput && composition &&
+        composition->CompositionEncodedColor() &&
+        composition->CompositionEncodedColor()->transfer == PL_COLOR_TRC_PQ &&
+        (compositionInput->destinationTransfer == PL_COLOR_TRC_PQ ||
+         compositionInput->destinationTransfer == PL_COLOR_TRC_LINEAR);
     result.dolbyVisionInput = doviInputAttached ? LibplaceboDolbyVisionInputEvidence::ATTACHED
                                               : LibplaceboDolbyVisionInputEvidence::ABSENT;
   }

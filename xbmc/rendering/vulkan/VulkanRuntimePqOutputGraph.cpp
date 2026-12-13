@@ -12,9 +12,15 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
-bool IsPackedTenBit(VkFormat format) noexcept
+//! The graph's physical target selects the fused encoding: packed ST 2084 or native linear FP16
+//! of the same logical PQ signal. There is no third HDR storage.
+std::optional<VulkanFusedOutputEncoding> HdrEncodingForFormat(VkFormat format) noexcept
 {
-  return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  const auto transfer = VulkanHdrPixelTransferForFormat(format);
+  if (!transfer)
+    return std::nullopt;
+  return *transfer == VulkanHdrPixelTransfer::LINEAR ? VulkanFusedOutputEncoding::HDR_LINEAR
+                                                     : VulkanFusedOutputEncoding::PQ_ST2084;
 }
 } // namespace
 
@@ -40,10 +46,10 @@ VulkanRuntimePqOutputGraph::VulkanRuntimePqOutputGraph(
 {
   m_fusedExecutor = std::make_unique<VulkanFusedOutputExecutor>(
       nullptr, guiPool, *m_targets, commands, completion, m_fusedPipelines,
-      VulkanFusedOutputEncoding::PQ_ST2084, identity, fusedOutputApi);
+      m_fusedPipelines[0].encoding, identity, fusedOutputApi);
   m_fusedPreparationExecutor = std::make_unique<VulkanFusedOutputExecutor>(
       nullptr, guiPool, *m_targets, commands, completion, m_fusedPipelines,
-      VulkanFusedOutputEncoding::PQ_ST2084, identity, fusedOutputApi);
+      m_fusedPipelines[0].encoding, identity, fusedOutputApi);
 }
 
 VulkanRuntimePqOutputGraph::~VulkanRuntimePqOutputGraph()
@@ -69,12 +75,12 @@ VulkanRuntimePqOutputGraph::Create(const VulkanRuntimePqOutputGraphInput& input)
       !input.guiPool || input.guiPool->ExecutionContext() != identity ||
       input.guiPool->CompletionAuthority() != &input.completion ||
       input.poolGeneration == 0 ||
-      !IsPackedTenBit(input.format) || input.targetCount == 0 || input.targetCount > 3)
+      !HdrEncodingForFormat(input.format) || input.targetCount == 0 || input.targetCount > 3)
     return {VulkanRuntimePqOutputGraphStatus::INVALID_INPUT, nullptr};
 
   VulkanFusedOutputPipelineSet fusedPipelines;
   if (!CreateVulkanFusedOutputPipelineSet(input.device, input.format,
-                                        VulkanFusedOutputEncoding::PQ_ST2084,
+                                        *HdrEncodingForFormat(input.format),
                                           fusedPipelines, input.pipelineApi,
                                           input.descriptorApi))
   {
@@ -142,7 +148,8 @@ std::optional<VulkanCompletedPqOutput> VulkanRuntimePqOutputGraph::WrapFusedOutp
       output.transform.encoding != KODI::VIDEO::OutputEncoding::PQ_BT2020 ||
       output.transform.transfer != KODI::VIDEO::OutputColorTransfer::PQ ||
       output.transform.primaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
-      output.transform.channelDepth != 10 || output.view.handle.executionContext != identity ||
+      !output.transform.MatchesHdrOutputFormat(output.view.format) ||
+      output.view.handle.executionContext != identity ||
       (output.joinedProducer &&
        (output.joinedProducer->ticket.runtimeOwnerIdentity != candidate.value ||
         output.joinedProducer->ticket.runtimeGeneration != runtimeGeneration)) ||

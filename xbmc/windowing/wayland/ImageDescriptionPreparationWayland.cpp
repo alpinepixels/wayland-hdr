@@ -172,7 +172,7 @@ public:
 
     const bool transferSupported =
         candidateScoped
-            ? (parameters->linearSdrReferenceWhiteNits
+            ? ((parameters->linearSdrReferenceWhiteNits || parameters->linearHdrBt2020)
                    ? parameters->transfer == wayland::color_manager_v1_transfer_function::ext_linear &&
                          candidatePublication->snapshot.supportsLinearTransfer
                    : parameters->transfer == wayland::color_manager_v1_transfer_function::st2084_pq &&
@@ -216,6 +216,12 @@ public:
     {
       const auto white = *parameters->linearSdrReferenceWhiteNits;
       creator.set_luminances(0, white, white);
+    }
+    else if (parameters->linearHdrBt2020)
+    {
+      using KODI::VIDEO::HdrLinearOutputScale;
+      creator.set_luminances(0, HdrLinearOutputScale::MAXIMUM_NITS,
+                             HdrLinearOutputScale::REFERENCE_WHITE_NITS);
     }
 
     if (parameters->masteringPrimaries)
@@ -421,6 +427,8 @@ BuildWaylandImageDescriptionProtocolParameters(
     result.linearSdrReferenceWhiteNits = contract.linearSdrReferenceWhiteNits;
     return result;
   }
+  if (contract.linearHdrBt2020 && !contract.IsLinearHdrDescription())
+    return std::nullopt;
   switch (contract.encoding)
   {
     case OutputSurfaceEncoding::SDR:
@@ -438,8 +446,11 @@ BuildWaylandImageDescriptionProtocolParameters(
       {
         return std::nullopt;
       }
-      result.transfer = wayland::color_manager_v1_transfer_function::st2084_pq;
+      result.transfer = contract.linearHdrBt2020
+                            ? wayland::color_manager_v1_transfer_function::ext_linear
+                            : wayland::color_manager_v1_transfer_function::st2084_pq;
       result.primaries = wayland::color_manager_v1_primaries::bt2020;
+      result.linearHdrBt2020 = contract.linearHdrBt2020;
       break;
     case OutputSurfaceEncoding::HLG:
       if (contract.primaries != OutputColorPrimaries::BT2020 ||
@@ -502,7 +513,9 @@ bool SupportsWaylandImageDescriptionContract(
 {
   if (contract.linearSdrReferenceWhiteNits)
     return contract.IsLinearSdrDescription() && publication.SupportsLinearSdrImageDescription();
-  if (!publication.SupportsPqImageDescription())
+  if (contract.linearHdrBt2020
+          ? !publication.SupportsLinearHdrImageDescription()
+          : !publication.SupportsPqImageDescription())
     return false;
 
   const auto protocol = BuildWaylandImageDescriptionProtocolParameters(contract);

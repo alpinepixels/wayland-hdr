@@ -11,7 +11,6 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
-constexpr VkFormat PQ_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr VkImageLayout SOURCE_LAYOUT = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 template<typename Handle>
 uint64_t HandleValue(Handle handle) noexcept
@@ -35,17 +34,21 @@ bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
       realization.wsiColorAuthority == VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ
           ? swapchain.ColorSpace() == VK_COLOR_SPACE_HDR10_ST2084_EXT
           : kodiOwnedColorSpace && *kodiOwnedColorSpace == swapchain.ColorSpace();
-  return output.IsValid() && output.view.format == PQ_FORMAT &&
+  // The logical PQ output has two physical storages. Output target, realization and swapchain
+  // must carry the same one; the presentation copy never converts between them.
+  const VkFormat storage = VulkanHdrOutputFormat(realization.hdrPixelTransfer);
+  return output.IsValid() && output.view.format == storage &&
          output.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
          output.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
          output.alpha == VulkanPqOutputAlphaContract::OPAQUE &&
-         realization.format == PQ_FORMAT &&
+         realization.format == storage &&
          realization.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
          realization.primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
          realization.transfer == KODI::VIDEO::OutputColorTransfer::PQ &&
-         realization.channelDepth == 10 && realization.opaqueAlpha &&
+         realization.channelDepth == VulkanHdrOutputChannelDepth(realization.hdrPixelTransfer) &&
+         realization.opaqueAlpha &&
          realization.executionContext == output.executionContext && swapchain.IsValid() &&
-         swapchain.Format() == PQ_FORMAT &&
+         swapchain.Format() == storage &&
          colorSpaceCompatible &&
          realization.colorSpace == swapchain.ColorSpace() &&
          swapchain.PresentationContract() == contract &&
@@ -383,7 +386,8 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
   }
 
   const auto source = m_output->view;
-  if (!source.IsValid() || source.format != PQ_FORMAT)
+  if (!source.IsValid() || !VulkanHdrPixelTransferForFormat(source.format) ||
+      source.format != m_swapchain->Format())
   {
     m_invalidInput = VulkanWaylandPresentationInvalidInput::SOURCE_VIEW_INVALID;
     Contain(false);

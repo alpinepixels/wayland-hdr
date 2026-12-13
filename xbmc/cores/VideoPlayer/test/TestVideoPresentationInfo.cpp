@@ -1054,6 +1054,7 @@ TEST(TestVideoPresentationInfo, NativePqReportRequiresCommittedExactPhysicalAuth
   active.authorization = fixture.command;
   active.targetUse = fixture.active;
   active.contracts.surface.encoding = OutputSurfaceEncoding::PQ;
+  active.contracts.surface.channelDepth = 10;
   active.contracts.participants = OutputParticipantComposition::VIDEO_GUI;
   active.contracts.videoRenderTargetRequired = true;
   EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(active, storage, 0));
@@ -1072,7 +1073,22 @@ TEST(TestVideoPresentationInfo, NativePqReportRequiresCommittedExactPhysicalAuth
   EXPECT_FALSE(ExactNativeOutputStorageForMediaInfo(fixture.physical, wrongStorage));
   wrongStorage = storage;
   wrongStorage.storage = VideoNativeOutputStorage::RGBA16_FLOAT;
+  // FP16 is native PQ storage only for an active native linear (16-bit) PQ surface.
   EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(active, wrongStorage, 7));
+  {
+    auto linear = active;
+    linear.contracts.surface.channelDepth = 16;
+    const auto linearObservation = ObserveNativePqOutputForMediaInfo(linear, wrongStorage, 7);
+    ASSERT_TRUE(linearObservation);
+    ASSERT_TRUE(linearObservation->nativePqProof);
+    EXPECT_EQ(linearObservation->nativePqProof->storage.storage,
+              VideoNativeOutputStorage::RGBA16_FLOAT);
+    EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(linear, storage, 7))
+        << "packed storage cannot prove a linear active surface";
+  }
+  auto unspecifiedDepth = active;
+  unspecifiedDepth.contracts.surface.channelDepth = 0;
+  EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(unspecifiedDepth, storage, 7));
   active.targetUse = PhysicalOutputTarget(1, 3, 5);
   EXPECT_FALSE(ObserveNativePqOutputForMediaInfo(active, storage, 7));
   active.targetUse = fixture.active;

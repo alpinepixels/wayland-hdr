@@ -1771,10 +1771,23 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
   {
     const auto expectedIntent = m_outputPolicy->MakeRealizationIntent();
     const auto preparation = m_native.composition->ObserveLogicalPreparation();
+    const bool linearHdr = input.hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR;
+    if (linearHdr && (!input.candidateImageDescription || input.gamescopePqAuthority))
+    {
+      result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+      return result;
+    }
     if (input.candidateImageDescription)
     {
       const auto description = input.candidateImageDescription->GetSnapshot();
       const auto& identity = description.identity;
+      // The description must describe this runtime's own physical storage.
+      if (!description.parameters || description.parameters->linearHdrBt2020 != linearHdr ||
+          (linearHdr && !description.parameters->IsLinearHdrDescription()))
+      {
+        result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
+        return result;
+      }
       const KODI::VIDEO::OutputPolicyGenerationIdentity policy{
           m_outputPolicy->authorityIdentity, m_outputPolicy->generation};
       if (!m_realizationKey || !identity.IsValid() ||
@@ -1804,9 +1817,10 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
 
     VulkanRuntimePqOutputContract contract{
         input.intent, m_ownerInstanceIdentity, *preparation,
-        VK_FORMAT_A2B10G10R10_UNORM_PACK32, KODI::VIDEO::OutputColorRange::FULL,
-        10, KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT,
-        m_nextOutputPoolGeneration};
+        VulkanHdrOutputFormat(input.hdrPixelTransfer), KODI::VIDEO::OutputColorRange::FULL,
+        VulkanHdrOutputChannelDepth(input.hdrPixelTransfer),
+        KODI::VIDEO::HdrLinearWorkingScale::NITS_PER_UNIT, m_nextOutputPoolGeneration,
+        input.hdrPixelTransfer};
     if (!contract.IsValid())
     {
       result.status = VulkanRuntimeOutputRealizationStatus::INVALID_CONTRACT;
@@ -1921,7 +1935,8 @@ VulkanRuntimeOutputRealizationResult VulkanRuntimeBundle::PrepareOutput(
         return result;
       }
       result.waylandTargetStatus = m_native.wayland->PreparePqPresentation(
-          contract.range, contract.channelDepth, presentationGeneration);
+          contract.range, contract.channelDepth, presentationGeneration,
+          contract.hdrPixelTransfer);
     }
     if (result.waylandTargetStatus != VulkanRuntimeWaylandTargetStatus::SUCCESS)
     {

@@ -153,8 +153,9 @@ struct VulkanJoinedProducerCompletion
            lease.View().extent.height == view.extent.height && lease.View().layout == view.layout &&
            completion == expectedCompletion && lease.HasCompletedLibplaceboWrite(completion) &&
            format == view.format && encoding == binding.transform.encoding &&
-           (binding.transform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
-            binding.transform.MatchesSdrOutputFormat(view.format)) &&
+           (binding.transform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR
+                ? binding.transform.MatchesSdrOutputFormat(view.format)
+                : binding.transform.MatchesHdrOutputFormat(view.format)) &&
            binding.transform.inputExecutionContext == view.handle.executionContext &&
            binding.transform.outputWidth == view.extent.width &&
            binding.transform.outputHeight == view.extent.height &&

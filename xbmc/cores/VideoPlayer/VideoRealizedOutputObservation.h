@@ -107,7 +107,8 @@ struct VideoNativePqOutputProof
     return storage.target.IsValid() && storage.swapchainGeneration != 0 &&
            storage.target.targetIdentity.output.surfaceEncoding == OutputSurfaceEncoding::PQ &&
            (storage.storage == VideoNativeOutputStorage::A2B10G10R10_UNORM ||
-            storage.storage == VideoNativeOutputStorage::A2R10G10B10_UNORM) &&
+            storage.storage == VideoNativeOutputStorage::A2R10G10B10_UNORM ||
+            storage.storage == VideoNativeOutputStorage::RGBA16_FLOAT) &&
            owner.IsValid() && outputGeneration != 0 && descriptionResourceGeneration != 0;
   }
 };
@@ -159,8 +160,12 @@ struct VideoRealizedOutputObservation
   const VideoNativePqOutputProof proof{storage, active.ownerIdentity,
                                       active.outputGeneration,
                                       committedDescriptionResourceGeneration};
+  // The two native storages of the logical PQ output are not interchangeable evidence: packed
+  // ST 2084 storage proves only a 10-bit active surface, FP16 only a native linear (16-bit) one.
+  const bool linearStorage = storage.storage == VideoNativeOutputStorage::RGBA16_FLOAT;
   if (!proof.IsValid() || !active.IsDrawable() ||
       active.contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+      active.contracts.surface.channelDepth != (linearStorage ? 16 : 10) ||
       active.contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
       !active.contracts.videoRenderTargetRequired ||
       active.targetUse != std::optional{storage.target} ||

@@ -238,6 +238,10 @@ struct VideoOutputPreparationCandidateScope
     friend bool operator==(const NativeLinearSdrWitness&, const NativeLinearSdrWitness&) = default;
   };
   std::optional<NativeLinearSdrWitness> nativeLinearSdr{};
+  // Physical storage of the logical PQ domain. The candidate's single PQ image-description
+  // resource (imageDescriptionResourceGeneration) is then the ext_linear BT.2020 description of
+  // FP16 storage. Logical metadata, processing and GUI semantics are unchanged.
+  bool nativeLinearHdr{false};
 
   [[nodiscard]] bool IsValid() const noexcept;
   friend bool operator==(const VideoOutputPreparationCandidateScope& left,
@@ -261,6 +265,7 @@ struct VideoOutputPreparationCandidateScope
            left.imageDescriptionResourceGeneration == right.imageDescriptionResourceGeneration &&
            left.gamescopeWsiHdr10 == right.gamescopeWsiHdr10 &&
            left.nativeLinearSdr == right.nativeLinearSdr &&
+           left.nativeLinearHdr == right.nativeLinearHdr &&
            left.desiredOutputState.encoding == right.desiredOutputState.encoding &&
            left.desiredOutputState.mode == right.desiredOutputState.mode &&
            left.desiredOutputState.renderTarget.mode == right.desiredOutputState.renderTarget.mode &&
@@ -360,6 +365,15 @@ ExpectedVideoGuiDomainContract(const VideoOutputPreparationCandidateScope& scope
         contract->surfaceEncoding != OutputSurfaceEncoding::SDR ||
         scope.presentationIdentity.output.range != OutputColorRange::FULL ||
         !scope.nativeLinearSdr->IsValid())
+      return std::nullopt;
+    contract->surfaceChannelDepth = 16;
+  }
+  if (scope.nativeLinearHdr)
+  {
+    if (!contract || scope.gamescopeWsiHdr10 || scope.nativeLinearSdr ||
+        contract->surfaceEncoding != OutputSurfaceEncoding::PQ ||
+        !contract->imageDescriptionResourceRequired ||
+        scope.presentationIdentity.output.range != OutputColorRange::FULL)
       return std::nullopt;
     contract->surfaceChannelDepth = 16;
   }
@@ -558,13 +572,18 @@ struct RuntimeOutputCandidateScope
   uint64_t executionContextGeneration{};
   // Keep the semantic SDR metadata resource absent; seal the physical description separately.
   std::optional<VideoOutputPreparationCandidateScope::NativeLinearSdrWitness> nativeLinearSdr{};
+  // FP16 linear storage of the logical PQ domain; see VideoOutputPreparationCandidateScope.
+  bool nativeLinearHdr{false};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    const bool linearWitnessValid = !nativeLinearSdr ||
+    const bool linearWitnessValid = (!nativeLinearSdr ||
         (request.domain == KODI::WINDOWING::RuntimeOutputDomain::SDR &&
          presentationIdentity.output.range == OutputColorRange::FULL &&
-         nativeLinearSdr->IsValid());
+         nativeLinearSdr->IsValid())) &&
+        (!nativeLinearHdr ||
+         (request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR && !nativeLinearSdr &&
+          presentationIdentity.output.range == OutputColorRange::FULL));
     const bool imageDescriptionRequirementMatches =
         request.domain == KODI::WINDOWING::RuntimeOutputDomain::HDR
             ? imageDescriptionResourceGeneration != 0 &&

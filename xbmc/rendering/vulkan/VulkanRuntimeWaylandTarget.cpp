@@ -200,13 +200,19 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PrepareOutput(
 VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::PreparePqPresentation(
     KODI::VIDEO::OutputColorRange range,
     uint8_t channelDepth,
-    uint64_t presentationGeneration)
+    uint64_t presentationGeneration,
+    VulkanHdrPixelTransfer hdrPixelTransfer)
 {
   if (!m_foundation || !m_surface || !m_surface->IsValid() || m_target.IsReady() ||
-      presentationGeneration == 0 || m_pqPresentationPrepared)
+      presentationGeneration == 0 || m_pqPresentationPrepared ||
+      channelDepth != VulkanHdrOutputChannelDepth(hdrPixelTransfer))
     return VulkanRuntimeWaylandTargetStatus::INVALID_INPUT;
-  const auto realization = ResolveVulkanWaylandPqOutputRealization(
-      range, channelDepth, m_foundation->Device().ExecutionContext(), m_surfaceFacts);
+  const auto realization =
+      hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR
+          ? ResolveVulkanWaylandLinearHdrOutputRealization(
+                range, m_foundation->Device().ExecutionContext(), m_surfaceFacts)
+          : ResolveVulkanWaylandPqOutputRealization(
+                range, channelDepth, m_foundation->Device().ExecutionContext(), m_surfaceFacts);
   m_lastPqPresentationFormatStatus = realization.status;
   if (!realization.IsValid())
     return VulkanRuntimeWaylandTargetStatus::OUTPUT_REALIZATION_FAILED;

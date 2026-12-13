@@ -105,6 +105,9 @@ struct CurrentOutputAuthorizationCommand
                contracts.surface.range == OutputColorRange::FULL &&
                runtimeOutputCandidateScope->nativeLinearSdr->MatchesReferenceWhite(
                    contracts.gui.sdrReferenceWhiteNits))) &&
+             (!runtimeOutputCandidateScope->nativeLinearHdr ||
+              (contracts.surface.channelDepth == 16 &&
+               contracts.surface.range == OutputColorRange::FULL)) &&
              contracts.metadata.primaries == expectedPrimaries &&
              contracts.metadata.transfer == expectedTransfer &&
              contracts.surface.range == contracts.metadata.range &&

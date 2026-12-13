@@ -761,6 +761,53 @@ TEST(TestVideoOutputPreparationCollector,
             std::optional<CandidateFrameExecutionAuthorization>{FrameAuthorization(advanced)});
 }
 
+TEST(TestVideoOutputPreparationCollector, LinearHdrScopeKeepsLogicalPqDomainAndPhysicalDepth)
+{
+  auto scope = PqCandidateScope();
+  ASSERT_TRUE(scope.IsValid());
+  const auto packedDomain = ExpectedVideoGuiDomainContract(scope);
+  ASSERT_TRUE(packedDomain);
+  EXPECT_EQ(packedDomain->surfaceChannelDepth, 10);
+
+  scope.nativeLinearHdr = true;
+  ASSERT_TRUE(scope.IsValid());
+  const auto domain = ExpectedVideoGuiDomainContract(scope);
+  ASSERT_TRUE(domain);
+  // Logical HDR policy and semantic metadata resource are unchanged.
+  EXPECT_EQ(domain->surfaceEncoding, OutputSurfaceEncoding::PQ);
+  EXPECT_EQ(domain->transfer, OutputColorTransfer::PQ);
+  EXPECT_EQ(domain->primaries, OutputColorPrimaries::BT2020);
+  EXPECT_EQ(domain->metadataKind, packedDomain->metadataKind);
+  EXPECT_TRUE(domain->imageDescriptionResourceRequired);
+  EXPECT_EQ(scope.imageDescriptionResourceGeneration, 101U);
+  EXPECT_EQ(domain->surfaceChannelDepth, 16);
+
+  auto packed = scope;
+  packed.nativeLinearHdr = false;
+  EXPECT_FALSE(packed == scope);
+  EXPECT_FALSE(HasSameCandidateOutputEnvironment(scope, packed));
+  auto invalid = scope;
+  invalid.nativeLinearSdr =
+      VideoOutputPreparationCandidateScope::NativeLinearSdrWitness{101, 220, 219.7096F};
+  EXPECT_FALSE(invalid.IsValid());
+  invalid = SdrCandidateScope();
+  invalid.nativeLinearHdr = true;
+  EXPECT_FALSE(invalid.IsValid());
+
+  VideoOutputPreparationAuthority authority;
+  ASSERT_TRUE(authority.BeginCandidate(scope));
+  EXPECT_FALSE(authority.CandidateMatches(packed));
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, Surface()).status,
+            OutputPreparationPublicationStatus::INVALID)
+      << "packed 10-bit surface facts cannot satisfy FP16 storage";
+  auto surface = Surface();
+  surface.channelDepth = 16;
+  EXPECT_EQ(authority.PublishCandidateSurface(scope, surface).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  EXPECT_EQ(authority.PublishCandidateImageDescription(scope, Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+}
+
 TEST(TestVideoOutputPreparationCollector, LinearSdrScopePreservesSemanticDomainAndNativeWitness)
 {
   auto scope = SdrCandidateScope();

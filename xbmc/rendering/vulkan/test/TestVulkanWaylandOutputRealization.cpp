@@ -154,6 +154,68 @@ VulkanWaylandPresentationRepresentation PqRepresentationFor(
 }
 } // namespace
 
+TEST(VulkanWaylandOutputRealizationTest, NativeLinearHdrFormatRequiresExactPassThroughPair)
+{
+  auto surface = MesaNativeSurface();
+  surface.formats.push_back(Format(VK_FORMAT_R16G16B16A16_SFLOAT));
+  const auto result = ResolveVulkanWaylandLinearHdrOutputRealization(
+      OutputColorRange::FULL, Context(), surface);
+  ASSERT_TRUE(result.IsValid());
+  ASSERT_TRUE(result.realization->IsLinearHdrStorage());
+  EXPECT_FALSE(result.realization->IsLinearSdrStorage());
+  EXPECT_EQ(result.realization->transfer, OutputColorTransfer::PQ); // logical HDR
+  const auto representation = PqRepresentationFor(*result.realization);
+  ASSERT_TRUE(representation.IsValid());
+  EXPECT_EQ(representation.signal.signal, VulkanWaylandPresentationSignal::HDR_LINEAR);
+  EXPECT_FALSE(representation.signal.IsValidFor(VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                                 VK_COLOR_SPACE_PASS_THROUGH_EXT));
+  EXPECT_FALSE(representation.signal.IsValidFor(VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                 VK_COLOR_SPACE_HDR10_ST2084_EXT));
+  // The PQ representation owner revalidates both physical storages of the logical PQ output.
+  EXPECT_EQ(result.realization->hdrPixelTransfer, VulkanHdrPixelTransfer::LINEAR);
+  EXPECT_EQ(result.realization->channelDepth, 16);
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, surface),
+            VulkanWaylandPqRepresentationCurrentness::CURRENT);
+  auto withdrawn = MesaNativeSurface();
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, withdrawn),
+            VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED);
+  // A packed representation is never current against only the FP16 pair, and vice versa.
+  auto fp16Only = surface;
+  fp16Only.formats.erase(
+      std::remove_if(fp16Only.formats.begin(), fp16Only.formats.end(), [](const auto& pair)
+                     { return pair.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32; }),
+      fp16Only.formats.end());
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, fp16Only),
+            VulkanWaylandPqRepresentationCurrentness::CURRENT);
+  const auto pq = ResolveVulkanWaylandPqOutputRealization(OutputColorRange::FULL, 10,
+                                                           Context(), surface);
+  ASSERT_TRUE(pq.IsValid());
+  EXPECT_FALSE(pq.realization->IsLinearHdrStorage());
+  EXPECT_EQ(pq.realization->hdrPixelTransfer, VulkanHdrPixelTransfer::PQ);
+  const auto packed = PqRepresentationFor(*pq.realization);
+  ASSERT_TRUE(packed.IsValid());
+  EXPECT_EQ(packed.signal.signal, VulkanWaylandPresentationSignal::PQ);
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(packed, fp16Only),
+            VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED);
+  EXPECT_FALSE(ResolveVulkanWaylandLinearHdrOutputRealization(OutputColorRange::LIMITED,
+                                                              Context(), surface).IsValid());
+  auto invalid = surface;
+  invalid.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  EXPECT_FALSE(ResolveVulkanWaylandLinearHdrOutputRealization(OutputColorRange::FULL,
+                                                              Context(), invalid).IsValid());
+  invalid = surface;
+  invalid.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
+  EXPECT_FALSE(ResolveVulkanWaylandLinearHdrOutputRealization(OutputColorRange::FULL,
+                                                              Context(), invalid).IsValid());
+  invalid = WsiManagedSurface();
+  invalid.formats.push_back(Format(VK_FORMAT_R16G16B16A16_SFLOAT,
+                                   VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT));
+  EXPECT_FALSE(ResolveVulkanWaylandLinearHdrOutputRealization(OutputColorRange::FULL,
+                                                              Context(), invalid).IsValid());
+  EXPECT_FALSE(ResolveVulkanWaylandLinearHdrOutputRealization(OutputColorRange::FULL,
+                                                              Context(), MesaNativeSurface()).IsValid());
+}
+
 TEST(VulkanWaylandOutputRealizationTest, SdrEightBitSelectsUnorm)
 {
   const auto result = ResolveVulkanWaylandOutputRealization(

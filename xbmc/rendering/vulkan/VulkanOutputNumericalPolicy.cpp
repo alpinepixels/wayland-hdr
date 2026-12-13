@@ -45,6 +45,10 @@ VulkanOutputTransferResult EvaluateVulkanOutputTransferReference(
   if (!std::isfinite(absoluteNits) || absoluteNits > PQ_CONSTANTS.maximumNits)
     return {VulkanOutputTransferStatus::OUT_OF_SIGNAL_DOMAIN, 0.0F};
 
+  if (contract.IsLinearHdr())
+    return {VulkanOutputTransferStatus::VALID,
+            KODI::VIDEO::HdrLinearOutputScale::FromWorkingUnits(std::max(component, 0.0F))};
+
   const float p = std::pow(absoluteNits / PQ_CONSTANTS.maximumNits, PQ_CONSTANTS.m1);
   const float encoded = std::pow((PQ_CONSTANTS.c1 + PQ_CONSTANTS.c2 * p) /
                                      (1.0F + PQ_CONSTANTS.c3 * p),
@@ -147,7 +151,8 @@ VulkanPqEnvelopeQualificationResult QualifyVulkanPqInputEnvelope(
   const GuiCompositionColorDomain expectedDomain{
       GuiColorModel::RGB, GuiColorPrimaries::BT2020, GuiColorTransfer::LINEAR,
       GuiColorDomainQualification::QUALIFIED};
-  if (!IsPqContract(contract) || contract.channelDepth != 10 ||
+  if (!IsPqContract(contract) ||
+      contract.channelDepth != VulkanHdrOutputChannelDepth(contract.hdrPixelTransfer) ||
       (contract.range != OutputColorRange::FULL && contract.range != OutputColorRange::LIMITED) ||
       inputEnvelope.domain != expectedDomain ||
       inputEnvelope.sdrReferenceWhiteNits != HdrLinearWorkingScale::NITS_PER_UNIT)
@@ -162,19 +167,25 @@ VulkanPqEnvelopeQualificationResult QualifyVulkanPqInputEnvelope(
       maximumNits > constants.maximumNits)
     return {VulkanPqEnvelopeQualificationStatus::OUT_OF_SIGNAL_DOMAIN, {}};
 
-  const auto minimumPq = EvaluateVulkanOutputTransferReference(contract, minimumWorking);
-  const auto maximumPq = EvaluateVulkanOutputTransferReference(contract, maximumWorking);
-  if (!minimumPq.IsValid() || !maximumPq.IsValid())
-    return {minimumPq.status == VulkanOutputTransferStatus::NON_FINITE_INPUT ||
-                    maximumPq.status == VulkanOutputTransferStatus::NON_FINITE_INPUT
+  const auto minimumEncoded = EvaluateVulkanOutputTransferReference(contract, minimumWorking);
+  const auto maximumEncoded = EvaluateVulkanOutputTransferReference(contract, maximumWorking);
+  if (!minimumEncoded.IsValid() || !maximumEncoded.IsValid())
+    return {minimumEncoded.status == VulkanOutputTransferStatus::NON_FINITE_INPUT ||
+                    maximumEncoded.status == VulkanOutputTransferStatus::NON_FINITE_INPUT
                 ? VulkanPqEnvelopeQualificationStatus::INVALID_ENVELOPE
                 : VulkanPqEnvelopeQualificationStatus::OUT_OF_SIGNAL_DOMAIN,
             {}};
 
-  const auto minimumCode = EvaluateVulkanRgbOutputRangeReference(
-      minimumPq.value, contract.range, contract.channelDepth);
-  const auto maximumCode = EvaluateVulkanRgbOutputRangeReference(
-      maximumPq.value, contract.range, contract.channelDepth);
+  // Native linear HDR is full-range floating-point storage, not integer PQ code values.
+  // The exact transform and absolute signal interval have already been qualified above.
+  const auto minimumCode = contract.IsLinearHdr()
+      ? VulkanRgbOutputRangeResult{VulkanRgbOutputRangeStatus::VALID, minimumEncoded.value}
+      : EvaluateVulkanRgbOutputRangeReference(minimumEncoded.value, contract.range,
+                                              contract.channelDepth);
+  const auto maximumCode = contract.IsLinearHdr()
+      ? VulkanRgbOutputRangeResult{VulkanRgbOutputRangeStatus::VALID, maximumEncoded.value}
+      : EvaluateVulkanRgbOutputRangeReference(maximumEncoded.value, contract.range,
+                                              contract.channelDepth);
   if (!minimumCode.IsValid() || !maximumCode.IsValid())
     return {VulkanPqEnvelopeQualificationStatus::UNSUPPORTED_DOMAIN, {}};
   VulkanPqOutputSignalEnvelope envelope{static_cast<float>(minimumCode.value),

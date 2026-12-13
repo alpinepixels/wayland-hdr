@@ -322,6 +322,9 @@ public:
     // Zero selects the runtime's mode-specific default. A nonzero value is an explicit,
     // bounded PQ-target capacity request (the graph independently validates its range).
     std::size_t pqOutputTargetCount{};
+    // Physical storage of a logical PQ output. LINEAR requires the candidate's own ext_linear
+    // BT.2020 image description (linearHdrBt2020) and is never used for Gamescope WSI PQ.
+    VulkanHdrPixelTransfer hdrPixelTransfer{VulkanHdrPixelTransfer::PQ};
     // Bounded output targets cover a published output, one queued prepared VIDEO_GUI output,
     // and one output transferred to presentation while the next frame is rendered. This is
     // allocation capacity only and grants no presentation or retirement authority.

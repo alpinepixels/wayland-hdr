@@ -16,7 +16,15 @@ enum class VulkanFusedOutputEncoding : uint8_t
   SDR_BT1886,
   PQ_ST2084,
   SDR_LINEAR,
+  //! The logical PQ signal stored as absolute FP16 linear BT.2020 (1.0 = 10000 cd/m2).
+  HDR_LINEAR,
 };
+
+[[nodiscard]] constexpr bool IsVulkanFusedHdrOutputEncoding(VulkanFusedOutputEncoding encoding) noexcept
+{
+  return encoding == VulkanFusedOutputEncoding::PQ_ST2084 ||
+         encoding == VulkanFusedOutputEncoding::HDR_LINEAR;
+}
 
 //! One mode/encoding specialization of the common linear-compose and output-encode shader.
 struct VulkanFusedOutputPipelineResult

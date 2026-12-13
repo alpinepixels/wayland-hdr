@@ -53,6 +53,7 @@ enum class VulkanWaylandPresentationSignal
   SDR,
   PQ,
   SDR_LINEAR,
+  HDR_LINEAR,
 };
 
 //! Typed signal/format pairing required before a Vulkan swapchain may be used by a renderer.
@@ -85,6 +86,18 @@ struct VulkanWaylandPresentationFormatContract
         !alphaOpaque || requiredImageUsage != VK_IMAGE_USAGE_TRANSFER_DST_BIT ||
         (gamescopePq && signal != VulkanWaylandPresentationSignal::PQ))
       return false;
+
+    // Logical HDR remains PQ; the physical transfer is carried by the
+    // explicit presentation signal and must match the attached description.
+    if (signal == VulkanWaylandPresentationSignal::HDR_LINEAR)
+    {
+      return wsiColorAuthority == VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE &&
+             surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+             primaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+             transfer == KODI::VIDEO::OutputColorTransfer::PQ && channelDepth == 16 &&
+             range == KODI::VIDEO::OutputColorRange::FULL &&
+             format == VK_FORMAT_R16G16B16A16_SFLOAT && requireOpaqueComposite;
+    }
 
     if (signal == VulkanWaylandPresentationSignal::SDR_LINEAR)
     {

@@ -450,13 +450,24 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
   if (!pl_shader_custom(params->sh, &shader))
     return FailedHdr10ContainmentHook();
 
-  if (state->request.destinationTransfer == PL_COLOR_TRC_PQ)
+  // Both physical storages of the logical PQ output bound the same signal interval. Native
+  // linear HDR then stores it as absolute linear BT.2020 normalised to the PQ peak
+  // (1.0 = 10000 cd/m2), matching its ext_linear description with max_lum = 10000.
+  const bool linearHdrDestination =
+      pq && state->request.destinationTransfer == PL_COLOR_TRC_LINEAR;
+  if (state->request.destinationTransfer == PL_COLOR_TRC_PQ || linearHdrDestination)
   {
     pl_custom_shader bound{};
-    bound.description = "Kodi G3 final PQ signal interval";
+    bound.description = linearHdrDestination ? "Kodi G3 final linear HDR signal"
+                                             : "Kodi G3 final PQ signal interval";
     bound.input = PL_SHADER_SIG_COLOR;
     bound.output = PL_SHADER_SIG_COLOR;
-    bound.body =
+    bound.body = linearHdrDestination ?
+      "const float kodiJoinedPqMax = 10000.0 / 203.0;\n"
+      "if (any(isnan(color.rgb)) || any(isinf(color.rgb)))\n"
+      "  color.rgb = vec3(kodiJoinedPqMax, 0.0, kodiJoinedPqMax);\n"
+      "else color.rgb = clamp(color.rgb, vec3(0.0), vec3(kodiJoinedPqMax));\n"
+      "color.rgb *= 203.0 / 10000.0;\n" :
       "const float kodiJoinedPqMax = 10000.0 / 203.0;\n"
       "if (any(isnan(color.rgb)) || any(isinf(color.rgb)))\n"
       "  color.rgb = vec3(kodiJoinedPqMax, 0.0, kodiJoinedPqMax);\n"
@@ -1245,7 +1256,9 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
        (!((sdrOutput && composition.destinationTransfer == PL_COLOR_TRC_LINEAR &&
            composition.targetFormat == LibplaceboRenderTargetFormat::FLOAT_RGBA_16) ||
           (pqOutput && composition.destinationTransfer == PL_COLOR_TRC_PQ &&
-           composition.targetFormat == LibplaceboRenderTargetFormat::UNORM_A2B10G10R10)) ||
+           composition.targetFormat == LibplaceboRenderTargetFormat::UNORM_A2B10G10R10) ||
+          (pqOutput && composition.destinationTransfer == PL_COLOR_TRC_LINEAR &&
+           composition.targetFormat == LibplaceboRenderTargetFormat::FLOAT_RGBA_16)) ||
         !IsLibplaceboPartialCanvasRectangleValid(*composition.videoRectangle,
             composition.targetTexture->params.w, composition.targetTexture->params.h))))
     return reject();

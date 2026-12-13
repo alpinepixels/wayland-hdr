@@ -623,6 +623,39 @@ struct WaylandCandidateImageDescriptionSnapshot
       WaylandCandidateImageDescriptionAttachmentState::NOT_REQUESTED};
 };
 
+enum class WaylandCandidateImageDescriptionKind
+{
+  PQ,
+  LINEAR_SDR,
+  LINEAR_HDR,
+};
+
+[[nodiscard]] inline WaylandCandidateImageDescriptionKind CandidateImageDescriptionKind(
+    const KODI::VIDEO::OutputImageDescriptionContract& parameters) noexcept
+{
+  if (parameters.linearHdrBt2020)
+    return WaylandCandidateImageDescriptionKind::LINEAR_HDR;
+  if (parameters.linearSdrReferenceWhiteNits)
+    return WaylandCandidateImageDescriptionKind::LINEAR_SDR;
+  return WaylandCandidateImageDescriptionKind::PQ;
+}
+
+[[nodiscard]] inline bool SupportsCandidateImageDescriptionKind(
+    const WaylandColorCapabilityPublication& publication,
+    WaylandCandidateImageDescriptionKind kind) noexcept
+{
+  switch (kind)
+  {
+    case WaylandCandidateImageDescriptionKind::LINEAR_HDR:
+      return publication.SupportsLinearHdrImageDescription();
+    case WaylandCandidateImageDescriptionKind::LINEAR_SDR:
+      return publication.SupportsLinearSdrImageDescription();
+    case WaylandCandidateImageDescriptionKind::PQ:
+      return publication.SupportsPqImageDescription();
+  }
+  return false;
+}
+
 //! Candidate-lifetime wrapper. Candidate attachment is a separate exact owner-thread operation;
 //! it does not promote the resource into active-output ownership.
 class CWaylandCandidateImageDescriptionOwner final
@@ -633,10 +666,12 @@ public:
       KODI::VIDEO::OutputImageDescriptionContract parameters,
       CWaylandImageDescriptionPreparationFactory& factory);
   [[nodiscard]] static std::shared_ptr<CWaylandCandidateImageDescriptionOwner> NotPrepared(
-      WaylandCandidateImageDescriptionIdentity identity, bool linearSdr = false);
+      WaylandCandidateImageDescriptionIdentity identity,
+      WaylandCandidateImageDescriptionKind kind = WaylandCandidateImageDescriptionKind::PQ);
   [[nodiscard]] static std::shared_ptr<CWaylandCandidateImageDescriptionOwner> Failed(
       WaylandCandidateImageDescriptionIdentity identity,
-      WaylandImageDescriptionPreparationCreateStatus status, bool linearSdr = false);
+      WaylandImageDescriptionPreparationCreateStatus status,
+      WaylandCandidateImageDescriptionKind kind = WaylandCandidateImageDescriptionKind::PQ);
 
   CWaylandCandidateImageDescriptionOwner(const CWaylandCandidateImageDescriptionOwner&) = delete;
   CWaylandCandidateImageDescriptionOwner& operator=(
@@ -661,12 +696,13 @@ private:
   CWaylandCandidateImageDescriptionOwner(
       WaylandCandidateImageDescriptionIdentity identity,
       WaylandImageDescriptionPreparationCreateStatus createStatus,
-      std::shared_ptr<CWaylandImageDescriptionPreparation> preparation, bool linearSdr);
+      std::shared_ptr<CWaylandImageDescriptionPreparation> preparation,
+      WaylandCandidateImageDescriptionKind kind);
 
   const WaylandCandidateImageDescriptionIdentity m_identity;
   const WaylandImageDescriptionPreparationCreateStatus m_createStatus;
   const std::shared_ptr<CWaylandImageDescriptionPreparation> m_preparation;
-  const bool m_linearSdr;
+  const WaylandCandidateImageDescriptionKind m_kind;
   mutable std::mutex m_mutex;
   bool m_stale{false};
 };

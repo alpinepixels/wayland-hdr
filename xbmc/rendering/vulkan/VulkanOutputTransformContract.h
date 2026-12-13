@@ -99,6 +99,39 @@ enum class VulkanSdrPixelTransfer : uint8_t
   LINEAR,
 };
 
+//! Physical storage of the logical BT.2100 PQ output policy. The logical HDR contract (PQ
+//! transfer, BT.2020, metadata, processing and peak adaptation) is identical for both values:
+//! PQ stores ST 2084 code values in packed 10-bit UNORM; LINEAR stores the same absolute signal
+//! as FP16 extended-linear BT.2020, normalised so that 1.0 is 10000 cd/m2 (primary-volume
+//! maximum) and described to the compositor with ext_linear and set_luminances(0, 10000, 203).
+enum class VulkanHdrPixelTransfer : uint8_t
+{
+  PQ,
+  LINEAR,
+};
+
+[[nodiscard]] constexpr VkFormat VulkanHdrOutputFormat(VulkanHdrPixelTransfer transfer) noexcept
+{
+  return transfer == VulkanHdrPixelTransfer::LINEAR ? VK_FORMAT_R16G16B16A16_SFLOAT
+                                                    : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+}
+
+[[nodiscard]] constexpr uint8_t VulkanHdrOutputChannelDepth(VulkanHdrPixelTransfer transfer) noexcept
+{
+  return transfer == VulkanHdrPixelTransfer::LINEAR ? 16 : 10;
+}
+
+//! The only physical storage formats of the Kodi-owned HDR output. Any other format is not HDR.
+[[nodiscard]] constexpr std::optional<VulkanHdrPixelTransfer> VulkanHdrPixelTransferForFormat(
+    VkFormat format) noexcept
+{
+  if (format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+    return VulkanHdrPixelTransfer::PQ;
+  if (format == VK_FORMAT_R16G16B16A16_SFLOAT)
+    return VulkanHdrPixelTransfer::LINEAR;
+  return std::nullopt;
+}
+
 struct VulkanOutputTransformContract
 {
   //! Present only for the legacy sampled-composition output path. Fused execution leaves this
@@ -133,11 +166,19 @@ struct VulkanOutputTransformContract
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
   std::optional<VulkanNativeSdrVideoPreparationIdentity> nativeSdrVideoPreparation;
   VulkanSdrPixelTransfer sdrPixelTransfer{VulkanSdrPixelTransfer::BT1886};
+  //! Physical HDR storage. Meaningful only for the logical PQ route; always PQ otherwise.
+  VulkanHdrPixelTransfer hdrPixelTransfer{VulkanHdrPixelTransfer::PQ};
   // Native PQ output belongs to the runtime output policy, not the per-frame
   // video adapter contract. Its processing luminance is carried by the request.
   std::optional<KODI::VIDEO::OutputPolicyGenerationIdentity> nativePqPolicy;
 
   [[nodiscard]] bool MatchesSdrOutputFormat(VkFormat format) const noexcept;
+  //! Exact physical storage of a valid logical PQ transform (packed PQ or linear FP16).
+  [[nodiscard]] bool MatchesHdrOutputFormat(VkFormat format) const noexcept;
+  [[nodiscard]] bool IsLinearHdr() const noexcept
+  {
+    return hdrPixelTransfer == VulkanHdrPixelTransfer::LINEAR;
+  }
 
   [[nodiscard]] bool IsValid() const noexcept;
   [[nodiscard]] bool HasValidVideoProvenance() const noexcept;

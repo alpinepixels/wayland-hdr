@@ -764,10 +764,20 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     const auto& layout = color.source.layout;
     const bool pq = color.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
     const bool sdr = color.desiredOutput.encoding == OutputEncoding::SDR_BT709;
-    if (output && pq && output->target.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+    if (output && pq && joined->binding.transform.MatchesHdrOutputFormat(output->target.format))
     {
-      joinedFormat = LibplaceboRenderTargetFormat::UNORM_A2B10G10R10;
-      joinedTransfer = PL_COLOR_TRC_PQ;
+      // The runtime's physical storage selects the destination transfer. Native linear FP16
+      // is the absolute PQ signal stored linearly; the composition hook applies its scale.
+      if (joined->binding.transform.IsLinearHdr())
+      {
+        joinedFormat = LibplaceboRenderTargetFormat::FLOAT_RGBA_16;
+        joinedTransfer = PL_COLOR_TRC_LINEAR;
+      }
+      else
+      {
+        joinedFormat = LibplaceboRenderTargetFormat::UNORM_A2B10G10R10;
+        joinedTransfer = PL_COLOR_TRC_PQ;
+      }
     }
     else if (output && sdr && joined->binding.transform.MatchesSdrOutputFormat(output->target.format))
     {
@@ -811,7 +821,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         luminanceMatches &&
         (pq ? transform.surfaceEncoding == OutputSurfaceEncoding::PQ &&
                   transform.primaries == OutputColorPrimaries::BT2020 &&
-                  transform.transfer == OutputColorTransfer::PQ && transform.channelDepth == 10 &&
+                  transform.transfer == OutputColorTransfer::PQ && output &&
+                  transform.MatchesHdrOutputFormat(output->target.format) &&
                   transform.inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
             : sdr && transform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
                   transform.primaries == OutputColorPrimaries::BT709 &&

@@ -1022,6 +1022,7 @@ private:
   std::string m_lastLinearSdrActivationWaitDiagnostic;
   // Process-wide opt-in fallback reasons already reported (one INFO line per distinct reason).
   std::string m_lastLinearSdrSelectionDiagnostic;
+  std::string m_lastLinearHdrSelectionDiagnostic;
   // Diagnostics only; no permission to present and no WSI swapchain authority.
   std::optional<GamescopeHdrOutputObservation> m_lastGamescopeControlObservation;
   uint64_t m_lastGamescopeProbeRuntimeGeneration{};
