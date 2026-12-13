@@ -5,6 +5,7 @@
 #include "VulkanWaylandPresentationTarget.h"
 #include "windowing/PresentationGeometry.h"
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 
 #include <cstdint>
 #include <functional>
@@ -128,6 +129,10 @@ struct VulkanSdrWaylandPresentationRequest
   VulkanWaylandNativeFeedbackOwner feedbackOwner;
   std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> videoPermitOutput;
   KODI::VIDEO::VideoPresentationPermitCallbacks videoPermitCallbacks;
+  // Existing description owner, not a new surface mutation authority. The native
+  // issue callback must independently validate the live surface attachment.
+  std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>
+      linearDescription{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -171,6 +176,17 @@ struct VulkanSdrWaylandPresentationReceipt
     const VulkanWaylandOutputRealization& realization,
     VkFormat completedOutputFormat,
     VkFormat swapchainFormat) noexcept;
+
+//! Storage and exact attached description evidence for the linear SDR route.
+//! This does not grant a surface mutation or native presentation permit.
+[[nodiscard]] bool MatchesVulkanLinearSdrPresentationDescription(
+    const VulkanWaylandOutputRealization& realization,
+    VkFormat outputFormat,
+    VkFormat swapchainFormat,
+    float referenceWhiteNits,
+    const KODI::VIDEO::PresentationTargetIdentity& target,
+    const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& ticket,
+    const KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionSnapshot& description) noexcept;
 
 //! The production boundary between the completed SDR publication and native WSI.
 class VulkanSdrWaylandPresentationCoordinator final
@@ -230,6 +246,25 @@ private:
   VulkanWaylandPresentationNativeApi m_api;
   VulkanCommandOrigin m_commandOrigin;
   std::unique_ptr<VulkanWaylandPresentationExecutor> m_executor;
+  // Only immutable attempt facts and a weak reference to the existing owner.
+  // Never retain the host's per-call native issue callback across owner passes.
+  struct LinearDescriptionAttempt
+  {
+    std::weak_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner> owner;
+    KODI::WINDOWING::WAYLAND::WaylandCandidateImageDescriptionIdentity descriptionIdentity;
+    uint64_t resourceGeneration{};
+    uint64_t presentationGeneration{};
+    VulkanCompletedSdrOutputPublication* publication{};
+    KODI::VIDEO::PresentationTargetIdentity target;
+    VulkanWaylandOutputRealization realization;
+    VkFormat swapchainFormat{VK_FORMAT_UNDEFINED};
+    VulkanOutputTargetHandle handle;
+    uint64_t transformGeneration{};
+    uint64_t realizationGeneration{};
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> ticket;
+  };
+  std::optional<LinearDescriptionAttempt> m_linearDescriptionAttempt;
+  [[nodiscard]] bool LinearDescriptionCurrent() const noexcept;
   VulkanSdrWaylandPresentationReceipt m_lastReceipt;
   uint64_t m_lastDiagnosticOpportunityIdentity{};
 };

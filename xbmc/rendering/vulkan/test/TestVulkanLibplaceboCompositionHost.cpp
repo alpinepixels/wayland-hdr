@@ -16,6 +16,7 @@
 #include "rendering/vulkan/VulkanRuntimeGuiGraph.h"
 #include "rendering/vulkan/VulkanWaylandSwapchain.h"
 #include "rendering/vulkan/VulkanWaylandPresentationExecutor.h"
+#include "rendering/vulkan/VulkanSdrWaylandPresentationCoordinator.h"
 #include "windowing/wayland/ImageDescriptionPreparationWayland.h"
 #include "windowing/wayland/ColorManager.h"
 #include "windowing/wayland/Connection.h"
@@ -555,17 +556,17 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
     display.roundtrip();
   ASSERT_TRUE(configured);
 
-  VulkanWaylandSurfaceOwner nativeSurface;
-  ASSERT_EQ(nativeSurface.Create({foundation.Instance().Get(),
+  auto nativeSurface = std::make_shared<VulkanWaylandSurfaceOwner>();
+  ASSERT_EQ(nativeSurface->Create({foundation.Instance().Get(),
       reinterpret_cast<wl_display*>(display.c_ptr()),
       reinterpret_cast<wl_surface*>(surface.c_ptr()), context,
       ticket.presentationTargetIdentity.surface}), VulkanWaylandSurfaceStatus::SUCCESS);
   VulkanWaylandSwapchainRequest swapchainRequest;
   swapchainRequest.device = foundation.Device().Get();
-  swapchainRequest.surface = nativeSurface.Surface();
+  swapchainRequest.surface = nativeSurface->Surface();
   swapchainRequest.executionContext = context;
-  swapchainRequest.swapchainGeneration = 1;
-  swapchainRequest.surfaceGeneration = nativeSurface.SurfaceGeneration();
+  swapchainRequest.swapchainGeneration = output.realizationGeneration;
+  swapchainRequest.surfaceGeneration = nativeSurface->SurfaceGeneration();
   swapchainRequest.format = graph.Realization().format;
   swapchainRequest.colorSpace = graph.Realization().colorSpace;
   swapchainRequest.extent = output.view.extent;
@@ -574,10 +575,10 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
   swapchainRequest.presentationContract =
       MakeVulkanWaylandPresentationFormatContract(graph.Realization());
   ASSERT_EQ(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(foundation.Device().PhysicalDevice(),
-      nativeSurface.Surface(), &swapchainRequest.capabilities), VK_SUCCESS);
+      nativeSurface->Surface(), &swapchainRequest.capabilities), VK_SUCCESS);
   VkBool32 supported = VK_FALSE;
   ASSERT_EQ(vkGetPhysicalDeviceSurfaceSupportKHR(foundation.Device().PhysicalDevice(),
-      swapchainRequest.presentFamily, nativeSurface.Surface(), &supported), VK_SUCCESS);
+      swapchainRequest.presentFamily, nativeSurface->Surface(), &supported), VK_SUCCESS);
   ASSERT_EQ(supported, VK_TRUE);
   // Require exact release evidence; do not equate compositor presentation with WSI release.
   ASSERT_TRUE(foundation.Device().Capabilities().SwapchainPresentFenceEnabled());
@@ -632,18 +633,63 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
   ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
   const auto resourceGeneration = owner->GetSnapshot().preparedResourceGeneration;
   ASSERT_NE(resourceGeneration, 0U);
+  // A ready but not attached description is still insufficient for linear WSI.
+  EXPECT_FALSE(MatchesVulkanLinearSdrPresentationDescription(
+      graph.Realization(), output.view.format, swapchainRequest.format, white,
+      ticket.presentationTargetIdentity, std::optional{ticket}, owner->GetSnapshot()));
   ASSERT_TRUE(gate.SetCandidateAuthority(identity));
   ASSERT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
   executor->Drain();
   ASSERT_EQ(owner->GetSnapshot().attachmentState,
             WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
   ASSERT_EQ(marshals, 1U);
-  // No surface commit between attachment and the actual WSI issue below.
-  VulkanWaylandPresentationExecutor presenter(publication, swapchain, lifecycle,
+  const auto exactDescription = owner->GetSnapshot();
+  const auto matches = [&](const WaylandCandidateImageDescriptionSnapshot& snapshot)
+  {
+    return MatchesVulkanLinearSdrPresentationDescription(
+        graph.Realization(), output.view.format, swapchainRequest.format, white,
+        ticket.presentationTargetIdentity, std::optional{ticket}, snapshot);
+  };
+  ASSERT_TRUE(matches(exactDescription));
+  auto wrongDescription = exactDescription;
+  ++wrongDescription.identity.runtimeGeneration;
+  EXPECT_FALSE(matches(wrongDescription));
+  wrongDescription = exactDescription;
+  ++wrongDescription.identity.outputPolicy.generation;
+  EXPECT_FALSE(matches(wrongDescription));
+  wrongDescription = exactDescription;
+  ++wrongDescription.identity.drawable.value;
+  EXPECT_FALSE(matches(wrongDescription));
+  wrongDescription = exactDescription;
+  wrongDescription.state = WaylandCandidateImageDescriptionState::STALE;
+  EXPECT_FALSE(matches(wrongDescription));
+  wrongDescription = exactDescription;
+  ++wrongDescription.physicalCompletionCount;
+  EXPECT_FALSE(matches(wrongDescription));
+  // Bind the actual production presentation target and go through the SDR
+  // coordinator instead of bypassing its representation and identity checks.
+  const auto width = static_cast<int>(output.view.extent.width);
+  const auto height = static_cast<int>(output.view.extent.height);
+  const PresentationGeometry geometry{{width, height}, {width, height}, {width, height}, 1.0,
+      PresentationGeneration{1}, ticket.presentationTargetIdentity.drawable};
+  VulkanWaylandPresentationTarget nativeTarget;
+  ASSERT_EQ(nativeTarget.Bind(nativeSurface, std::move(swapchain), std::move(lifecycle), geometry,
+      {identity.surface, identity.drawable, ticket.presentationTargetGeneration,
+       output.realizationGeneration, context}), VulkanWaylandPresentationTargetStatus::READY);
+  VulkanSdrWaylandPresentationCoordinator presenter(nativeTarget,
       foundation.Commands(), foundation.Completion(), foundation.Device().QueueAuthority(),
       {foundation.Device().PresentFamily(), 0}, context);
-  EXPECT_EQ(presenter.Execute(0), VulkanWaylandPresentationStatus::INVALID_INPUT);
-  ASSERT_FALSE(presenter.AcquireAttempted());
+  VulkanSdrWaylandPresentationRequest request;
+  request.publication = &publication;
+  request.targetIdentity = ticket.presentationTargetIdentity;
+  request.targetGeneration = {ticket.presentationTargetGeneration};
+  request.geometry = geometry;
+  request.surfaceIdentity = identity.surface;
+  request.drawableGeneration = identity.drawable;
+  request.realization = graph.Realization();
+  request.executionContext = context;
+  request.realizationGeneration = output.realizationGeneration;
+  // No surface commit between attachment and the actual WSI issue below.
   wayland::presentation_feedback_t feedback;
   unsigned presented = 0;
   unsigned discarded = 0;
@@ -655,7 +701,7 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
     const auto current = capabilities->GetPublication();
     if (issued || !operation.IsValid() || operation.executionContext != context ||
         operation.surfaceGeneration != identity.surface.generation ||
-        operation.swapchainGeneration != swapchain.Generation() ||
+        operation.swapchainGeneration != nativeTarget.Swapchain()->Generation() ||
         !publication.Current() || publication.Current()->view.handle != handle ||
         publication.Current()->workTicket != std::optional{ticket} ||
         state.identity != identity || state.state != WaylandCandidateImageDescriptionState::READY ||
@@ -676,20 +722,38 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
     ++issued;
     return true;
   };
-  std::optional<VulkanWaylandPresentOperation> operation;
+  request.beforeNativePresent = authorize;
+  auto rejected = presenter.Present(request);
+  EXPECT_EQ(rejected.diagnosticBlocker, VulkanSdrPresentationBlocker::SDR_COMPATIBILITY_MISMATCH);
+  EXPECT_FALSE(presenter.IsPending());
+  request.linearDescription = owner;
+  request.beforeNativePresent = {};
+  rejected = presenter.Present(request);
+  EXPECT_EQ(rejected.diagnosticBlocker, VulkanSdrPresentationBlocker::SDR_COMPATIBILITY_MISMATCH);
+  EXPECT_FALSE(presenter.IsPending());
+  request.beforeNativePresent = authorize;
+  request.realization.sdrReferenceWhiteNits += 1.0F;
+  rejected = presenter.Present(request);
+  EXPECT_EQ(rejected.diagnosticBlocker, VulkanSdrPresentationBlocker::SDR_COMPATIBILITY_MISMATCH);
+  EXPECT_FALSE(presenter.IsPending());
+  request.realization = graph.Realization();
+  ASSERT_EQ(issued, 0U);
+  ASSERT_TRUE(publication.Current());
+  ASSERT_EQ(publication.Current()->view.handle, handle);
   const auto issueDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-  auto status = presenter.Execute(0, 0, authorize, &operation);
-  while ((status == VulkanWaylandPresentationStatus::ACQUIRE_NOT_READY ||
-          status == VulkanWaylandPresentationStatus::ACQUIRE_TIMEOUT ||
-          status == VulkanWaylandPresentationStatus::ACQUIRE_PENDING) &&
+  auto receipt = presenter.Present(request);
+  while (!receipt.nativePresentOperation &&
+         receipt.result == VulkanSdrWaylandPresentationResult::PENDING_NO_IMAGE &&
          std::chrono::steady_clock::now() < issueDeadline)
   {
     display.roundtrip();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    status = presenter.IsPending() ? presenter.Reconcile(authorize, &operation)
-                                   : presenter.Execute(0, 0, authorize, &operation);
+    receipt = presenter.IsPending() ? presenter.Reconcile(0, authorize)
+                                    : presenter.Present(request);
   }
-  ASSERT_TRUE(operation) << static_cast<int>(status);
+  const auto operation = receipt.nativePresentOperation;
+  ASSERT_TRUE(operation) << static_cast<int>(receipt.result)
+                         << " blocker=" << static_cast<int>(receipt.diagnosticBlocker);
   EXPECT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
   ASSERT_TRUE(issuedIdentity);
   EXPECT_EQ(operation->identity, *issuedIdentity);
@@ -701,10 +765,14 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
   {
     display.roundtrip();
     if (presenter.IsPending())
-      static_cast<void>(presenter.Reconcile());
+    {
+      const auto completion = presenter.Reconcile();
+      EXPECT_TRUE(completion.result == VulkanSdrWaylandPresentationResult::COMPLETION_PENDING ||
+                  completion.result == VulkanSdrWaylandPresentationResult::PRESENTED);
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
-  EXPECT_EQ(presenter.Status(), VulkanWaylandPresentationStatus::COMPLETE);
+  EXPECT_FALSE(presenter.IsPending());
   EXPECT_FALSE(presenter.HasSourceReadLease());
   EXPECT_EQ(presented, 1U);
   EXPECT_EQ(discarded, 0U);
@@ -715,13 +783,13 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
   surface.commit();
   display.roundtrip();
   const auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  auto release = lifecycle.ProgressPresentedReleases(swapchain);
+  auto release = nativeTarget.Lifecycle()->ProgressPresentedReleases(*nativeTarget.Swapchain());
   while (release == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING &&
          std::chrono::steady_clock::now() < releaseDeadline)
   {
     display.roundtrip();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    release = lifecycle.ProgressPresentedReleases(swapchain);
+    release = nativeTarget.Lifecycle()->ProgressPresentedReleases(*nativeTarget.Swapchain());
   }
   EXPECT_EQ(release, VulkanWaylandFrameStatus::SUCCESS);
   auto completion = owner->GetPhysicalCompletionRecord();
@@ -733,6 +801,9 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
   EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
   if (!::testing::Test::HasFailure())
   {
+    ::testing::Test::RecordProperty("g3_linear_coordinator_presented", 1);
+    ::testing::Test::RecordProperty("g3_linear_coordinator_rejections", 3);
+    ::testing::Test::RecordProperty("g3_linear_coordinator_description_rejections", 6);
     ::testing::Test::RecordProperty("g3_linear_joined_native_presented", 1);
     ::testing::Test::RecordProperty("g3_linear_joined_native_release", 1);
     ::testing::Test::RecordProperty("g3_linear_joined_description_retirement", 1);
