@@ -447,6 +447,7 @@ VulkanLibplaceboProducerBundleResult VulkanLibplaceboProducerBundle::Create(
   bundle->m_targetPool =
       std::make_unique<CLibplaceboIsolatedTargetPool>(request.targetPoolCapacity * maxOutputsPerFrame);
   bundle->m_slots = std::make_unique<CLibplaceboRendererSlots>(request.targetPoolCapacity);
+  bundle->m_retainedJoinedOutputs.resize(request.targetPoolCapacity);
   bundle->m_executor = std::make_unique<CLibplaceboRenderExecutor>();
   result.status = VulkanLibplaceboProducerBundleStatus::SUCCESS;
   result.bundle = std::move(bundle);
@@ -951,6 +952,42 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   // A FRAME pass whose handle already holds a retained execution under a different work ticket
   // is a RenderManager successor-ticket re-execution of the same picture (new processing
   // preferences only). It executes from the same retained slot and import, exactly like FIELD1.
+  const auto* prior = retainedExecutionForField &&
+                              retainedSlot.index < m_retainedJoinedOutputs.size() &&
+                              m_retainedJoinedOutputs[retainedSlot.index] &&
+                              m_retainedJoinedOutputs[retainedSlot.index]->work.slot == retainedSlot
+                          ? &*m_retainedJoinedOutputs[retainedSlot.index] : nullptr;
+  const bool sameJoinedTicket = prior && ticket && prior->ticket == *ticket;
+  bool sameTicketRecovery = false;
+  if (joined && joined->retiredOutput)
+  {
+    // Observe only the original pool under the caller's existing owner boundary. A
+    // different pool, still-live generation or stale receipt cannot permit another issue.
+    const auto* owner = joined->output.Owner();
+    const auto retired = owner ? owner->ObserveSlot(joined->retiredOutput->slot) : std::nullopt;
+    sameTicketRecovery = sameJoinedTicket && prior->receiptTransferred &&
+        prior->output == *joined->retiredOutput && prior->owner == owner && retired &&
+        retired->targetValid && retired->handle.poolGeneration == prior->output.poolGeneration &&
+        retired->handle.executionContext == prior->output.executionContext &&
+        retired->handle.imageGeneration == prior->output.imageGeneration &&
+        retired->handle.slotGeneration > prior->output.slotGeneration &&
+        retired->handle.targetGeneration > prior->output.targetGeneration &&
+        field.pass == RendererFieldPass::FRAME && !layeredResources && !mandatoryFel &&
+        retainedExecutionForField->contributors.presentationWorkTicket == std::optional{*ticket} &&
+        prior->work.resource == resources.primary;
+    if (!sameTicketRecovery)
+    {
+      auto result = invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+      result.rejectionPredicate = "JOINED_RECOVERY_RETIREMENT_NOT_EXACT";
+      return result;
+    }
+  }
+  if (sameJoinedTicket && !sameTicketRecovery)
+  {
+    auto result = invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+    result.rejectionPredicate = "JOINED_RECOVERY_REQUIRES_EXACT_RETIRED_OUTPUT";
+    return result;
+  }
   const bool frameReexecutionFromRetainedSlot =
       field.pass == RendererFieldPass::FRAME && !layeredResources && !mandatoryFel &&
       retainedExecutionForField.has_value() &&
@@ -961,7 +998,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   const bool successorFieldFromRetainedSlot =
       (field.pass == RendererFieldPass::FIELD1 && !layeredResources && !mandatoryFel &&
        retainedExecutionForField.has_value()) ||
-      frameReexecutionFromRetainedSlot;
+      frameReexecutionFromRetainedSlot || sameTicketRecovery;
 
   RendererSlotAcquireResult staged;
   std::optional<LibplaceboImportedResourceLayout> importedLayoutSource;
@@ -1001,7 +1038,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
                                "VULKAN-VIDEO-SUBMIT stage=RETAINED_SLOT status=ACCEPTED pass={} "
                                "frame={}:{}:{} slot={}/{}",
-                               frameReexecutionFromRetainedSlot ? "FRAME_REEXECUTION" : "FIELD1",
+                               sameTicketRecovery ? "JOINED_SAME_TICKET_RECOVERY" :
+                                   frameReexecutionFromRetainedSlot ? "FRAME_REEXECUTION" : "FIELD1",
                                picture.identity.epoch, picture.identity.sequence,
                                picture.identity.timelineGeneration, staged.handle.index,
                                staged.handle.generation);
@@ -1341,6 +1379,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       static_cast<void>(rollbackImportedSet());
       return invalid(LibplaceboOperationStatus::RETRY_LATER);
     }
+    // Consume the old recovery proof before the first external ownership transfer.
+    // Any failure after this point is containment, never another attempt with that proof.
+    const auto* outputOwner = joined->output.Owner();
+    if (sameTicketRecovery)
+      m_retainedJoinedOutputs[staged.handle.index]->receiptTransferred = false;
+    else
+      m_retainedJoinedOutputs[staged.handle.index].reset();
     auto read = joined->guiPool.BeginLibplaceboRead(std::move(joined->gui), *m_backend);
     if (!read)
     {
@@ -1396,6 +1441,9 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       render.ClearProductEvidenceOnFailure();
       render.ClearDolbyVisionEvidenceOnFailure();
     }
+    if (render.status == LibplaceboOperationStatus::SUCCESS)
+      m_retainedJoinedOutputs[staged.handle.index] = RetainedJoinedOutput{
+          *ticket, render.work, joined->outputHandle, outputOwner, false};
     m_joinedTarget = std::move(target);
     m_work = render.work;
     m_source = picture.identity;
@@ -1577,6 +1625,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
 
   KODI::UTILS::FlightVideoSpan executePrimarySpan{
       KODI::UTILS::FlightVideoStage::EXECUTOR_PRIMARY, traceIdentity};
+  m_retainedJoinedOutputs[staged.handle.index].reset();
   const auto render = m_executor->ExecutePrimary(
       *m_backend, *m_core, *m_completionProvider, *m_slots, *targetReservation.target, staged.handle,
       picture.identity, resources.primary, executionWithImportedLayout, field);
@@ -2400,6 +2449,13 @@ std::optional<VulkanJoinedProducerCompletion> VulkanLibplaceboProducerBundle::Ta
   if (!m_joinedReady || m_joinedReady->ticket != ticket || m_joinedReady->outputHandle != output)
     return std::nullopt;
   auto result = m_joinedReady;
+  const auto index = result->work.slot.index;
+  if (index < m_retainedJoinedOutputs.size())
+  {
+    auto& prior = m_retainedJoinedOutputs[index];
+    if (prior && prior->work == result->work && prior->ticket == ticket && prior->output == output)
+      prior->receiptTransferred = true;
+  }
   m_joinedReady.reset();
   return result;
 }
@@ -2427,6 +2483,9 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
 {
   if (m_joinedReady && m_joinedReady->ticket.handle == handle)
     m_joinedReady.reset();
+  for (auto& prior : m_retainedJoinedOutputs)
+    if (prior && prior->ticket.handle == handle)
+      prior.reset();
   if (handle.index < 0 || !handle.HasGeneration())
     return RendererRetirementNotificationStatus::INVALID_HANDLE;
   if (!m_backend || !m_slots)

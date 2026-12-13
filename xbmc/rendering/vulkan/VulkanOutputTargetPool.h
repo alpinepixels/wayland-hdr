@@ -154,6 +154,11 @@ public:
 
   [[nodiscard]] bool IsValid() const noexcept { return m_pool != nullptr && m_active; }
   [[nodiscard]] const VulkanOutputTargetHandle& Handle() const noexcept { return m_handle; }
+  //! Owner identity only; no additional lease or access is acquired.
+  [[nodiscard]] const VulkanOutputTargetPool* Owner() const noexcept
+  {
+    return IsValid() ? m_pool : nullptr;
+  }
   [[nodiscard]] VulkanOutputTargetView View() const noexcept { return m_view; }
 
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(

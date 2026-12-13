@@ -356,6 +356,7 @@ public:
   ~ProducerHostBuffer() override { Release(); }
   void GetPlanes(uint8_t* (&planes)[YuvImage::MAX_PLANES]) override
   {
+    ++m_planeReads;
     std::fill(std::begin(planes), std::end(planes), nullptr);
     planes[0] = m_y.data();
     planes[1] = m_u.data();
@@ -367,7 +368,9 @@ public:
     strides[0] = Width;
     strides[1] = strides[2] = Width / 2;
   }
+  unsigned PlaneReads() const { return m_planeReads; }
 private:
+  unsigned m_planeReads{};
   std::vector<uint8_t> m_y, m_u, m_v;
 };
 
@@ -997,6 +1000,8 @@ TEST(VulkanLibplaceboCompositionHost,
   int producerWrites = 0;
   int publishedProducts = 0;
   int unqualifiedPqProducts = 0;
+  int sameTicketRecoveries = 0;
+  int sameTicketImportReuses = 0;
   g_processedAllocationAttempts = 0;
   for (const auto format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32})
   {
@@ -1035,6 +1040,15 @@ TEST(VulkanLibplaceboCompositionHost,
     std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
     targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
         std::move(native.image), foundation->Commands(), foundation->Completion(), context));
+    if (format == VK_FORMAT_R8G8B8A8_UNORM)
+    {
+      auto spare = CreateVulkanOwnedImage({}, foundation->Device().PhysicalDevice(),
+                                          foundation->Device().Get(),
+                                          {context, format, {Width, Height}, usage});
+      ASSERT_TRUE(spare.image);
+      targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+          std::move(spare.image), foundation->Commands(), foundation->Completion(), context));
+    }
     VulkanOutputTargetPool pool(std::move(targets), foundation->Completion(), context,
                                 {Width, Height}, format, 1);
     VulkanOutputTargetLease output;
@@ -1179,6 +1193,35 @@ TEST(VulkanLibplaceboCompositionHost,
     const bool pqQualified = !pq || QualifyVulkanPqInputEnvelope(transform,
         receipt->signalEnvelope, output.Handle().targetGeneration,
         output.Handle().targetGeneration).IsValid();
+    if (!pq)
+    {
+      static_cast<void>(gui->Targets().Poll());
+      auto nextGui = gui->Frame().AcquireCurrentLease();
+      ASSERT_TRUE(nextGui);
+      const auto nextContent = gui->Targets().CurrentContentIdentity();
+      ASSERT_TRUE(nextContent);
+      VulkanOutputTargetLease spare;
+      ASSERT_EQ(pool.Acquire(spare), VulkanOutputTargetPoolStatus::ACQUIRED);
+      VulkanJoinedProducerDestination premature{gui->Targets(), *nextGui, spare, ticket,
+          *nextContent, spare.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+          {transform, transformGeneration, realizationGeneration}, receipt->outputHandle};
+      const auto before = foundation->Completion().LastAllocatedValue();
+      picture.videoBuffer = &buffer;
+      const auto refused = producer.ExecuteProduction(picture, execution, field, color, importer,
+          Width, Height, 1, nullptr, nullptr, &premature);
+      picture.videoBuffer = nullptr;
+      EXPECT_EQ(refused.status, LibplaceboOperationStatus::STALE_RESOURCE);
+      EXPECT_EQ(refused.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
+      EXPECT_TRUE(nextGui->IsValid());
+      EXPECT_TRUE(spare.IsValid());
+      EXPECT_EQ(foundation->Completion().LastAllocatedValue(), before);
+      ASSERT_EQ(spare.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+      // Rejected before issue: explicitly return the unused GUI read lease.
+      // Abandoning a live lease would contain the entire current GUI slot.
+      ASSERT_EQ(gui->Targets().ReleaseUnconsumed(*nextGui), VulkanGuiTargetPoolStatus::ACQUIRED);
+      EXPECT_FALSE(nextGui->IsValid());
+      EXPECT_EQ(gui->Targets().CurrentContentIdentity(), nextContent);
+    }
     auto completed = MakeCompletedJoinedOutput(*receipt, output, transform,
                                                transformGeneration, realizationGeneration);
     if (pqQualified)
@@ -1236,6 +1279,98 @@ TEST(VulkanLibplaceboCompositionHost,
       ASSERT_EQ(output.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
       ++unqualifiedPqProducts;
     }
+    if (!pq)
+    {
+      static_cast<void>(gui->Targets().Poll());
+      auto recoveryGui = gui->Frame().AcquireCurrentLease();
+      ASSERT_TRUE(recoveryGui);
+      const auto recoveryContent = gui->Targets().CurrentContentIdentity();
+      ASSERT_TRUE(recoveryContent);
+      VulkanOutputTargetLease recovered;
+      ASSERT_EQ(pool.Acquire(recovered), VulkanOutputTargetPoolStatus::ACQUIRED);
+      ASSERT_EQ(recovered.View().image, image);
+      ASSERT_NE(recovered.Handle(), receipt->outputHandle);
+      VulkanJoinedProducerDestination recovery{gui->Targets(), *recoveryGui, recovered, ticket,
+          *recoveryContent, recovered.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+          {transform, transformGeneration, realizationGeneration}};
+      const auto marker = foundation->Completion().LastAllocatedValue();
+      const auto planeReads = buffer.PlaneReads();
+      ASSERT_GT(planeReads, 0U);
+      picture.videoBuffer = &buffer;
+      auto duplicate = producer.ExecuteProduction(picture, execution, field, color, importer,
+          Width, Height, 1, nullptr, nullptr, &recovery);
+      EXPECT_EQ(duplicate.status, LibplaceboOperationStatus::STALE_RESOURCE);
+      EXPECT_EQ(duplicate.rejectionPredicate, "JOINED_RECOVERY_REQUIRES_EXACT_RETIRED_OUTPUT");
+      recovery.retiredOutput = receipt->outputHandle;
+      ++recovery.retiredOutput->targetGeneration;
+      auto wrong = producer.ExecuteProduction(picture, execution, field, color, importer,
+          Width, Height, 1, nullptr, nullptr, &recovery);
+      EXPECT_EQ(wrong.status, LibplaceboOperationStatus::STALE_RESOURCE);
+      EXPECT_EQ(wrong.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
+      EXPECT_EQ(foundation->Completion().LastAllocatedValue(), marker);
+      EXPECT_TRUE(recoveryGui->IsValid());
+      EXPECT_TRUE(recovered.IsValid());
+      recovery.retiredOutput = receipt->outputHandle;
+      const auto rerendered = producer.ExecuteProduction(picture, execution, field, color, importer,
+          Width, Height, 1, nullptr, nullptr, &recovery);
+      picture.videoBuffer = nullptr;
+      ASSERT_EQ(rerendered.status, LibplaceboOperationStatus::SUCCESS) << rerendered.rejectionPredicate;
+      ASSERT_EQ(rerendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
+      EXPECT_EQ(rerendered.work.slot, rendered.work.slot);
+      EXPECT_EQ(rerendered.work.resource, rendered.work.resource);
+      EXPECT_NE(rerendered.work.workGeneration, rendered.work.workGeneration);
+      EXPECT_EQ(buffer.PlaneReads(), planeReads);
+      EXPECT_EQ(foundation->Completion().LastAllocatedValue(), marker + 1);
+      EXPECT_EQ(producer.Target(), nullptr);
+      EXPECT_FALSE(producer.Publication().Current());
+      auto done = producer.Reconcile(picture.identity,
+          VideoSourceLifetimeIdentity::FromPicture(picture.identity), domain);
+      for (uint32_t poll = 0; poll < maxPolls &&
+           done.status == RendererCompletionReconcileStatus::PENDING; ++poll)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        done = producer.Reconcile(picture.identity,
+            VideoSourceLifetimeIdentity::FromPicture(picture.identity), domain);
+      }
+      ASSERT_EQ(done.status, RendererCompletionReconcileStatus::SUCCESS);
+      auto newReceipt = producer.TakeJoinedCompletion(ticket, recovered.Handle());
+      ASSERT_TRUE(newReceipt);
+      EXPECT_EQ(newReceipt->work, rerendered.work);
+      ASSERT_EQ(recovered.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+      EXPECT_TRUE(recovered.HasCompletedLibplaceboWrite(newReceipt->completion));
+      auto product = MakeCompletedJoinedOutput(*newReceipt, recovered, transform,
+                                                transformGeneration, realizationGeneration);
+      ASSERT_TRUE(product);
+      EXPECT_TRUE(product->IsValid());
+      EXPECT_EQ(product->view.image, image);
+      ASSERT_EQ(product->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+      // The earlier retired handle is no longer the latest exact producer receipt.
+      static_cast<void>(gui->Targets().Poll());
+      auto replayGui = gui->Frame().AcquireCurrentLease();
+      ASSERT_TRUE(replayGui);
+      const auto replayContent = gui->Targets().CurrentContentIdentity();
+      ASSERT_TRUE(replayContent);
+      VulkanOutputTargetLease replayOutput;
+      ASSERT_EQ(pool.Acquire(replayOutput), VulkanOutputTargetPoolStatus::ACQUIRED);
+      VulkanJoinedProducerDestination replay{gui->Targets(), *replayGui, replayOutput, ticket,
+          *replayContent, replayOutput.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+          {transform, transformGeneration, realizationGeneration}, receipt->outputHandle};
+      picture.videoBuffer = &buffer;
+      const auto staleRecovery = producer.ExecuteProduction(picture, execution, field, color, importer,
+          Width, Height, 1, nullptr, nullptr, &replay);
+      picture.videoBuffer = nullptr;
+      EXPECT_EQ(staleRecovery.status, LibplaceboOperationStatus::STALE_RESOURCE);
+      EXPECT_EQ(staleRecovery.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
+      EXPECT_EQ(foundation->Completion().LastAllocatedValue(), marker + 1);
+      EXPECT_EQ(buffer.PlaneReads(), planeReads);
+      ASSERT_EQ(replayOutput.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+      ASSERT_EQ(gui->Targets().ReleaseUnconsumed(*replayGui), VulkanGuiTargetPoolStatus::ACQUIRED);
+      EXPECT_FALSE(replayGui->IsValid());
+      EXPECT_EQ(gui->Targets().CurrentContentIdentity(), replayContent);
+      ASSERT_FALSE(HasFailure());
+      ++sameTicketRecoveries;
+      ++sameTicketImportReuses;
+    }
     static_cast<void>(gui->Targets().Poll());
     ASSERT_EQ(producer.RetireRendererFrame(color.handle, RendererRetirementReason::SHUTDOWN),
               RendererRetirementNotificationStatus::ACCEPTED);
@@ -1260,12 +1395,16 @@ TEST(VulkanLibplaceboCompositionHost,
     ++producerWrites;
   }
   EXPECT_EQ(producerWrites, 2);
+  EXPECT_EQ(sameTicketRecoveries, 1);
+  EXPECT_EQ(sameTicketImportReuses, 1);
   EXPECT_EQ(g_processedAllocationAttempts, 0U);
   EXPECT_GE(publishedProducts, 1);
   EXPECT_EQ(publishedProducts + unqualifiedPqProducts, 2);
   RecordProperty("g3_joined_product_publications", publishedProducts);
   RecordProperty("g3_joined_pq_interval_rejections", unqualifiedPqProducts);
   RecordProperty("g3_joined_producer_writes", producerWrites);
+  RecordProperty("g3_joined_same_ticket_recoveries", sameTicketRecoveries);
+  RecordProperty("g3_joined_same_ticket_import_reuses", sameTicketImportReuses);
   RecordProperty("g3_joined_producer_processed_allocations", static_cast<int>(g_processedAllocationAttempts));
   foundation.reset();
 }

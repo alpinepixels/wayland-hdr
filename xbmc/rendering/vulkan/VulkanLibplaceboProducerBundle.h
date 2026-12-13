@@ -27,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 class CRenderManager;
 #include <string>
@@ -104,6 +105,8 @@ struct VulkanJoinedProducerDestination
   VulkanOutputTargetHandle outputHandle;
   KODI::VIDEO::LIBPLACEBO::LibplaceboGuiRowOrder rowOrder;
   VulkanJoinedProducerOutputBinding binding;
+  //! Explicit same-ticket recovery, only after the previous exact output is retired.
+  std::optional<VulkanOutputTargetHandle> retiredOutput{};
 };
 
 //! Producer completion only; does not grant selection/adoption or native presentation.
@@ -418,6 +421,17 @@ private:
   std::unique_ptr<KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource> m_joinedTarget;
   std::optional<VulkanJoinedProducerCompletion> m_joinedEvidence;
   std::optional<VulkanJoinedProducerCompletion> m_joinedReady;
+  // Bounded by the existing renderer slot count. Identity evidence only: neither the
+  // output pool nor the decoder import is retained by this record.
+  struct RetainedJoinedOutput
+  {
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity work;
+    VulkanOutputTargetHandle output;
+    const VulkanOutputTargetPool* owner{};
+    bool receiptTransferred{};
+  };
+  std::vector<std::optional<RetainedJoinedOutput>> m_retainedJoinedOutputs;
   std::optional<KODI::VIDEO::LIBPLACEBO::RendererWorkIdentity> m_revokedCompletedWork;
   KODI::VIDEO::LinearSignalEnvelopePolicyIdentity m_signalEnvelopePolicy;
   KODI::VIDEO::LinearSignalEnvelope m_signalEnvelope;
