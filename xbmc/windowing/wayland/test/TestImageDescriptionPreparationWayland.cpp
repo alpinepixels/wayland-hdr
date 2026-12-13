@@ -4,8 +4,14 @@
  */
 
 #include "windowing/wayland/ImageDescriptionPreparationWayland.h"
+#include "windowing/wayland/ColorManager.h"
+#include "windowing/wayland/Connection.h"
 
+#include <chrono>
+#include <cstdlib>
+#include <thread>
 #include <memory>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -278,6 +284,167 @@ TEST(TestWaylandImageDescriptionPreparationProtocol, MapsSdrPqAndHlgContracts)
   EXPECT_FALSE(BuildWaylandImageDescriptionProtocolParameters(
       Contract(OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT709,
                OutputColorTransfer::PQ)));
+}
+
+TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrRequiresExactDescription)
+{
+  auto linear = Contract(OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                         OutputColorTransfer::SDR);
+  linear.linearSdrReferenceWhiteNits = 100;
+  const auto protocol = BuildWaylandImageDescriptionProtocolParameters(linear);
+  ASSERT_TRUE(protocol);
+  EXPECT_EQ(protocol->transfer, wayland::color_manager_v1_transfer_function::ext_linear);
+  EXPECT_EQ(protocol->primaries, wayland::color_manager_v1_primaries::srgb);
+  EXPECT_EQ(protocol->linearSdrReferenceWhiteNits, 100U);
+  EXPECT_FALSE(protocol->masteringLuminance);
+  auto differentWhite = linear;
+  differentWhite.linearSdrReferenceWhiteNits = 203;
+  EXPECT_FALSE(KODI::VIDEO::HasSameOutputImageDescriptionContract(linear, differentWhite));
+  auto nonlinear = linear;
+  nonlinear.linearSdrReferenceWhiteNits.reset();
+  EXPECT_FALSE(KODI::VIDEO::HasSameOutputImageDescriptionContract(linear, nonlinear));
+  auto request = Request();
+  request.parameters = linear;
+  EXPECT_FALSE(request.IsValid()); // Not an active legacy output command.
+  request = {};
+  request.parameters = linear;
+  request.candidateIdentity = CandidateIdentity();
+  EXPECT_TRUE(request.IsValid());
+  request.parameters.range = OutputColorRange::LIMITED;
+  EXPECT_FALSE(request.IsValid());
+  EXPECT_FALSE(BuildWaylandImageDescriptionProtocolParameters(request.parameters));
+  request.parameters = linear;
+  request.parameters.linearSdrReferenceWhiteNits = 0;
+  EXPECT_FALSE(request.IsValid());
+  EXPECT_FALSE(BuildWaylandImageDescriptionProtocolParameters(request.parameters));
+  request.parameters = linear;
+  request.parameters.encoding = OutputSurfaceEncoding::PQ;
+  request.parameters.primaries = OutputColorPrimaries::BT2020;
+  request.parameters.transfer = OutputColorTransfer::PQ;
+  EXPECT_FALSE(request.IsValid());
+  EXPECT_FALSE(BuildWaylandImageDescriptionProtocolParameters(request.parameters));
+}
+
+TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrPhysicalDescriptionAndAttachment)
+{
+  const auto* enabled = std::getenv("KODI_G3_LINEAR_DESCRIPTION_HOST");
+  if (!enabled || std::string_view{enabled} != "1")
+    GTEST_SKIP() << "Requires explicit Wayland host qualification";
+  CConnection connection;
+  ASSERT_TRUE(connection.HasDisplay());
+  auto& display = connection.GetDisplay();
+  auto registry = display.get_registry();
+  wayland::color_manager_v1_t manager;
+  wayland::compositor_t compositor;
+  auto state = std::make_shared<CWaylandColorCapabilityCallbackState>();
+  registry.on_global() = [&](uint32_t name, const std::string& interface, uint32_t version)
+  {
+    if (interface == "wl_compositor" && version >= 1 && !compositor)
+      registry.bind(name, compositor, 1);
+    if (interface == "wp_color_manager_v1" && version >= 1 && !manager)
+    {
+      const auto binding = state->BeginDiscovery(name).bindingGeneration;
+      registry.bind(name, manager, 1);
+      auto callbacks = CreateColorManagerCallbackBundle(
+          state, binding,
+          static_cast<uint32_t>(wayland::color_manager_v1_render_intent::perceptual));
+      manager.on_supported_intent() = std::move(callbacks.supportedIntent);
+      manager.on_supported_feature() = std::move(callbacks.supportedFeature);
+      manager.on_supported_tf_named() = std::move(callbacks.supportedTransfer);
+      manager.on_supported_primaries_named() = std::move(callbacks.supportedPrimaries);
+      manager.on_done() = std::move(callbacks.done);
+    }
+  };
+  display.roundtrip();
+  display.roundtrip();
+  ASSERT_TRUE(manager);
+  ASSERT_TRUE(compositor);
+  const auto publication = state->GetPublication();
+  ASSERT_TRUE(publication.SupportsLinearSdrImageDescription());
+  auto surface = compositor.create_surface();
+  auto colorSurface = manager.get_surface(surface);
+  auto identity = CandidateIdentity();
+  identity.capabilityGlobalName = publication.activeGlobalName;
+  identity.capabilityBindingGeneration = publication.activeBindingGeneration;
+  identity.capabilityGeneration = publication.snapshot.generation;
+  auto linear = Contract(OutputSurfaceEncoding::SDR, OutputColorPrimaries::BT709,
+                         OutputColorTransfer::SDR);
+  linear.linearSdrReferenceWhiteNits = 100;
+  const auto valid = [state, identity](const WaylandImageDescriptionPreparationRequest& req)
+  {
+    const auto current = state->GetPublication();
+    return req.IsValid() && req.candidateIdentity && *req.candidateIdentity == identity &&
+           SupportsWaylandImageDescriptionContract(current, req.parameters) &&
+           current.activeGlobalName == identity.capabilityGlobalName &&
+           current.activeBindingGeneration == identity.capabilityBindingGeneration &&
+           current.snapshot.generation == identity.capabilityGeneration;
+  };
+  WaylandCandidateImageDescriptionSurfaceGate gate;
+  gate.BindSurface(identity.surface, identity.drawable);
+  unsigned marshals = 0;
+  auto protocol = CreateWaylandImageDescriptionProtocolObjectFactory(
+      manager, state, valid, {}, {},
+      [&](const WaylandImageDescriptionPreparationSnapshot& prep,
+          WaylandImageDescriptionNativeAttachment attach)
+      {
+        using Result = WaylandCandidateImageDescriptionAttachmentExecutionResult;
+        if (!valid(prep.request) || !gate.CanMutateCandidate(identity) || !attach(colorSurface,
+               wayland::color_manager_v1_render_intent::perceptual))
+          return Result::REJECTED_BEFORE_MARSHAL;
+        ++marshals;
+        return Result::MARSHALLED;
+      });
+  ASSERT_TRUE(protocol);
+  CWaylandImageDescriptionPreparationBackend backend(protocol);
+  auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CWaylandImageDescriptionPreparationFactory factory(backend, executor);
+  auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(identity, linear, factory);
+  ASSERT_TRUE(owner);
+  executor->Drain();
+  // The compositor may complete creation asynchronously. This bounded wait is
+  // fixture-only, not a production owner wait or new scheduling mechanism.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (owner->GetSnapshot().state == WaylandCandidateImageDescriptionState::PENDING &&
+         std::chrono::steady_clock::now() < deadline)
+  {
+    display.roundtrip();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+  EXPECT_TRUE(owner->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+                               identity.outputPolicy, identity.surface, identity.drawable,
+                               {publication, identity.colorManagerOwnerIdentity}));
+  auto missing = publication;
+  missing.snapshot.supportsSetLuminances = false;
+  EXPECT_FALSE(owner->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+                                identity.outputPolicy, identity.surface, identity.drawable,
+                                {missing, identity.colorManagerOwnerIdentity}));
+  EXPECT_EQ(marshals, 0U);
+  ASSERT_TRUE(gate.SetCandidateAuthority(identity));
+  EXPECT_FALSE(gate.CanMutateUnscoped());
+  ASSERT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+  executor->Drain();
+  ASSERT_EQ(owner->GetSnapshot().attachmentState,
+            WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
+  EXPECT_EQ(marshals, 1U);
+  // This is an unmapped test surface. Commit only the colour description, no buffer.
+  surface.commit();
+  display.roundtrip();
+  ASSERT_TRUE(gate.ClearCandidateAuthority(identity));
+  ASSERT_TRUE(gate.CanMutateUnscoped());
+  colorSurface.unset_image_description();
+  surface.commit();
+  display.roundtrip();
+  auto completion = owner->GetPhysicalCompletionRecord();
+  ASSERT_TRUE(completion);
+  ASSERT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->Drain();
+  display.roundtrip();
+  EXPECT_TRUE(completion->GetSnapshot().complete);
+  EXPECT_EQ(completion->GetSnapshot().completionCount, 1U);
+  RecordProperty("g3_linear_description_ready", 1);
+  RecordProperty("g3_linear_description_marshals", static_cast<int>(marshals));
+  RecordProperty("g3_linear_description_retirements", 1);
 }
 
 TEST(TestWaylandImageDescriptionPreparationProtocol,

@@ -513,22 +513,26 @@ bool WaylandImageDescriptionPreparationRequest::IsValid() const
     const bool candidatePq = parameters.encoding == OutputSurfaceEncoding::PQ &&
                              parameters.primaries == OutputColorPrimaries::BT2020 &&
                              parameters.transfer == OutputColorTransfer::PQ;
-    return candidateIdentity->IsValid() && noActiveOutputAuthority && candidatePq &&
+    const bool candidateLinear = parameters.IsLinearSdrDescription();
+    return candidateIdentity->IsValid() && noActiveOutputAuthority &&
+           ((candidatePq && !parameters.linearSdrReferenceWhiteNits) || candidateLinear) &&
            IsValidParameters(parameters);
   }
   return bindingGeneration != 0 && surfaceLifetimeToken != 0 &&
          outputCommandMailboxGeneration != 0 && transitionGeneration != 0 &&
          rendererGeneration != 0 && displayGeneration != 0 && settingsGeneration != 0 &&
-         revocationGeneration != 0 && qualification.IsValid() && IsValidParameters(parameters);
+         revocationGeneration != 0 && qualification.IsValid() &&
+         !parameters.linearSdrReferenceWhiteNits && IsValidParameters(parameters);
 }
 
 CWaylandCandidateImageDescriptionOwner::CWaylandCandidateImageDescriptionOwner(
     WaylandCandidateImageDescriptionIdentity identity,
     WaylandImageDescriptionPreparationCreateStatus createStatus,
-    std::shared_ptr<CWaylandImageDescriptionPreparation> preparation)
+    std::shared_ptr<CWaylandImageDescriptionPreparation> preparation, bool linearSdr)
   : m_identity(std::move(identity)),
     m_createStatus(createStatus),
-    m_preparation(std::move(preparation))
+    m_preparation(std::move(preparation)),
+    m_linearSdr(linearSdr)
 {
 }
 
@@ -544,31 +548,32 @@ CWaylandCandidateImageDescriptionOwner::Prepare(
   const auto result = factory.Create(request);
   return std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
       new CWaylandCandidateImageDescriptionOwner(std::move(identity), result.status,
-                                                 std::move(result.preparation)));
+                                                 std::move(result.preparation),
+                                                 request.parameters.linearSdrReferenceWhiteNits.has_value()));
 }
 
 std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
 CWaylandCandidateImageDescriptionOwner::NotPrepared(
-    WaylandCandidateImageDescriptionIdentity identity)
+    WaylandCandidateImageDescriptionIdentity identity, bool linearSdr)
 {
   if (!identity.IsValid())
     return {};
   return std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
       new CWaylandCandidateImageDescriptionOwner(
           std::move(identity), WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED,
-          nullptr));
+          nullptr, linearSdr));
 }
 
 std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
 CWaylandCandidateImageDescriptionOwner::Failed(
     WaylandCandidateImageDescriptionIdentity identity,
-    WaylandImageDescriptionPreparationCreateStatus status)
+    WaylandImageDescriptionPreparationCreateStatus status, bool linearSdr)
 {
   if (!identity.IsValid() || status == WaylandImageDescriptionPreparationCreateStatus::CREATED ||
       status == WaylandImageDescriptionPreparationCreateStatus::NOT_REQUESTED)
     return {};
   return std::shared_ptr<CWaylandCandidateImageDescriptionOwner>(
-      new CWaylandCandidateImageDescriptionOwner(std::move(identity), status, nullptr));
+      new CWaylandCandidateImageDescriptionOwner(std::move(identity), status, nullptr, linearSdr));
 }
 
 CWaylandCandidateImageDescriptionOwner::~CWaylandCandidateImageDescriptionOwner()
@@ -660,7 +665,9 @@ bool CWaylandCandidateImageDescriptionOwner::IsCurrent(
     const WaylandCandidateImageDescriptionAuthoritySnapshot& authority) const
 {
   std::unique_lock lock(m_mutex);
-  return !m_stale && authority.publication.SupportsPqImageDescription() &&
+  const bool supported = m_linearSdr ? authority.publication.SupportsLinearSdrImageDescription()
+                                      : authority.publication.SupportsPqImageDescription();
+  return !m_stale && supported &&
          authority.colorManagerOwnerIdentity == m_identity.colorManagerOwnerIdentity &&
          authority.publication.activeGlobalName == m_identity.capabilityGlobalName &&
          authority.publication.activeBindingGeneration == m_identity.capabilityBindingGeneration &&

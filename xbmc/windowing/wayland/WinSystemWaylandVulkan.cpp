@@ -16984,7 +16984,7 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
                     {outputPolicy->authorityIdentity, outputPolicy->generation},
                     *requestedDescription, snapshot.surfaceIdentity,
                     KODI::WINDOWING::PresentationDrawableGeneration{drawableGeneration})
-              : PrepareCandidatePqImageDescription(
+              : PrepareCandidateImageDescription(
                     runtime.OwnerInstanceIdentity(), runtime.Generation(),
                     {outputPolicy->authorityIdentity, outputPolicy->generation},
                     *requestedDescription, snapshot.surfaceIdentity,

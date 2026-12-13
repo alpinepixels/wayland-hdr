@@ -1994,7 +1994,7 @@ CWinSystemWayland::GetCandidateImageDescriptionAuthoritySnapshot() const
 }
 
 std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
-CWinSystemWayland::PrepareCandidatePqImageDescription(
+CWinSystemWayland::PrepareCandidateImageDescription(
     KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
     uint64_t runtimeGeneration,
     KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
@@ -2003,7 +2003,7 @@ CWinSystemWayland::PrepareCandidatePqImageDescription(
     PresentationDrawableGeneration drawable)
 {
   return m_colorManager
-             ? m_colorManager->PrepareCandidatePqImageDescription(
+             ? m_colorManager->PrepareCandidateImageDescription(
                    runtimeCandidate, runtimeGeneration, outputPolicy, std::move(parameters), surface,
                    drawable)
              : nullptr;

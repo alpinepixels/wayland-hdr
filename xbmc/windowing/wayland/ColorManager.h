@@ -419,7 +419,7 @@ public:
   [[nodiscard]] WaylandCandidateImageDescriptionAuthoritySnapshot
   GetCandidateImageDescriptionAuthoritySnapshot() const;
   [[nodiscard]] std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
-  PrepareCandidatePqImageDescription(
+  PrepareCandidateImageDescription(
       KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
       uint64_t runtimeGeneration,
       KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,

@@ -44,6 +44,9 @@ struct WaylandImageDescriptionProtocolParameters
       wayland::color_manager_v1_transfer_function::bt1886};
   wayland::color_manager_v1_primaries primaries{
       wayland::color_manager_v1_primaries::srgb};
+  // Linear SDR is normalized to [0,1]; reference and primary-volume maximum
+  // are the same. Minimum is zero. All three are explicit protocol parameters.
+  std::optional<uint32_t> linearSdrReferenceWhiteNits{};
   std::optional<WaylandImageDescriptionMasteringPrimaries> masteringPrimaries;
   std::optional<WaylandImageDescriptionMasteringLuminance> masteringLuminance;
   std::optional<uint32_t> maxCll;

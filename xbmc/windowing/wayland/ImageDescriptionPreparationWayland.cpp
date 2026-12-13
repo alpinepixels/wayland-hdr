@@ -134,12 +134,13 @@ public:
     {
       const auto& identity = *m_preparation.request.candidateIdentity;
       candidatePublication = m_callbackState->GetPublication();
-      if (!candidatePublication->SupportsPqImageDescription() ||
+      if (!SupportsWaylandImageDescriptionContract(*candidatePublication,
+                                                   m_preparation.request.parameters) ||
           candidatePublication->activeGlobalName != identity.capabilityGlobalName ||
           candidatePublication->activeBindingGeneration != identity.capabilityBindingGeneration ||
           candidatePublication->snapshot.generation != identity.capabilityGeneration)
       {
-        throw std::runtime_error("Wayland candidate PQ description authority is stale");
+        throw std::runtime_error("Wayland candidate image-description authority is stale");
       }
     }
 
@@ -171,8 +172,11 @@ public:
 
     const bool transferSupported =
         candidateScoped
-            ? parameters->transfer == wayland::color_manager_v1_transfer_function::st2084_pq &&
-                  candidatePublication->snapshot.supportsPqTransfer
+            ? (parameters->linearSdrReferenceWhiteNits
+                   ? parameters->transfer == wayland::color_manager_v1_transfer_function::ext_linear &&
+                         candidatePublication->snapshot.supportsLinearTransfer
+                   : parameters->transfer == wayland::color_manager_v1_transfer_function::st2084_pq &&
+                         candidatePublication->snapshot.supportsPqTransfer)
             : m_callbackState->IsTransferSupported(static_cast<uint32_t>(parameters->transfer));
     if (!transferSupported)
     {
@@ -181,8 +185,11 @@ public:
 
     const bool primariesSupported =
         candidateScoped
-            ? parameters->primaries == wayland::color_manager_v1_primaries::bt2020 &&
-                  candidatePublication->snapshot.supportsBt2020Primaries
+            ? (parameters->linearSdrReferenceWhiteNits
+                   ? parameters->primaries == wayland::color_manager_v1_primaries::srgb &&
+                         candidatePublication->snapshot.supportsBt709Primaries
+                   : parameters->primaries == wayland::color_manager_v1_primaries::bt2020 &&
+                         candidatePublication->snapshot.supportsBt2020Primaries)
             : m_callbackState->IsPrimariesSupported(static_cast<uint32_t>(parameters->primaries));
     if (!primariesSupported)
     {
@@ -205,6 +212,11 @@ public:
     auto creator = m_colorManager.create_parametric_creator();
     creator.set_tf_named(parameters->transfer);
     creator.set_primaries_named(parameters->primaries);
+    if (parameters->linearSdrReferenceWhiteNits)
+    {
+      const auto white = *parameters->linearSdrReferenceWhiteNits;
+      creator.set_luminances(0, white, white);
+    }
 
     if (parameters->masteringPrimaries)
     {
@@ -400,6 +412,15 @@ BuildWaylandImageDescriptionProtocolParameters(
     return std::nullopt;
 
   WaylandImageDescriptionProtocolParameters result;
+  if (contract.linearSdrReferenceWhiteNits)
+  {
+    if (!contract.IsLinearSdrDescription())
+      return std::nullopt;
+    result.transfer = wayland::color_manager_v1_transfer_function::ext_linear;
+    result.primaries = wayland::color_manager_v1_primaries::srgb;
+    result.linearSdrReferenceWhiteNits = contract.linearSdrReferenceWhiteNits;
+    return result;
+  }
   switch (contract.encoding)
   {
     case OutputSurfaceEncoding::SDR:
@@ -479,6 +500,8 @@ bool SupportsWaylandImageDescriptionContract(
     const WaylandColorCapabilityPublication& publication,
     const KODI::VIDEO::OutputImageDescriptionContract& contract)
 {
+  if (contract.linearSdrReferenceWhiteNits)
+    return contract.IsLinearSdrDescription() && publication.SupportsLinearSdrImageDescription();
   if (!publication.SupportsPqImageDescription())
     return false;
 

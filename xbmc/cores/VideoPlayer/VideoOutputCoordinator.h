@@ -81,6 +81,17 @@ struct OutputImageDescriptionContract
   OutputColorTransfer transfer{OutputColorTransfer::SDR};
   OutputColorRange range{OutputColorRange::FULL};
   VideoStaticHdrMetadata staticMetadata;
+  // Candidate-scoped linear SDR description only. Linear pixel value 1.0 is
+  // reference white. Absence preserves the established nonlinear SDR/PQ/HLG contract.
+  std::optional<uint32_t> linearSdrReferenceWhiteNits{};
+
+  [[nodiscard]] bool IsLinearSdrDescription() const noexcept
+  {
+    return linearSdrReferenceWhiteNits && *linearSdrReferenceWhiteNits > 0 &&
+           encoding == OutputSurfaceEncoding::SDR && primaries == OutputColorPrimaries::BT709 &&
+           transfer == OutputColorTransfer::SDR && range == OutputColorRange::FULL &&
+           !staticMetadata.masteringDisplay && !staticMetadata.contentLight;
+  }
 };
 
 enum class VideoRenderTargetFormat

@@ -3265,7 +3265,7 @@ CColorManager::GetCandidateImageDescriptionAuthoritySnapshot() const
 }
 
 std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
-CColorManager::PrepareCandidatePqImageDescription(
+CColorManager::PrepareCandidateImageDescription(
     KODI::VIDEO::OutputOwnerInstanceIdentity runtimeCandidate,
     uint64_t runtimeGeneration,
     KODI::VIDEO::OutputPolicyGenerationIdentity outputPolicy,
@@ -3284,17 +3284,19 @@ CColorManager::PrepareCandidatePqImageDescription(
   if (!identity.IsValid())
     return {};
 
-  if (!authority.publication.SupportsPqImageDescription())
-    return CWaylandCandidateImageDescriptionOwner::NotPrepared(std::move(identity));
+  const bool linear = parameters.linearSdrReferenceWhiteNits.has_value();
+  if (linear ? !authority.publication.SupportsLinearSdrImageDescription()
+             : !authority.publication.SupportsPqImageDescription())
+    return CWaylandCandidateImageDescriptionOwner::NotPrepared(std::move(identity), linear);
 
   if (!SupportsWaylandImageDescriptionContract(authority.publication, parameters))
     return CWaylandCandidateImageDescriptionOwner::Failed(
-        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::INVALID_REQUEST);
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::INVALID_REQUEST, linear);
 
   if (!m_colorManager || !m_preparationOwnerExecutor)
   {
     return CWaylandCandidateImageDescriptionOwner::Failed(
-        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE);
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE, linear);
   }
 
   const auto expectedIdentity = identity;
@@ -3331,7 +3333,7 @@ CColorManager::PrepareCandidatePqImageDescription(
       });
   if (!protocolFactory)
     return CWaylandCandidateImageDescriptionOwner::Failed(
-        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE);
+        std::move(identity), WaylandImageDescriptionPreparationCreateStatus::OWNER_UNAVAILABLE, linear);
 
   CWaylandImageDescriptionPreparationBackend backend{std::move(protocolFactory)};
   CWaylandImageDescriptionPreparationFactory factory{backend, m_preparationOwnerExecutor};
@@ -3511,7 +3513,7 @@ CColorManager::GetCandidateImageDescriptionAuthoritySnapshot() const
 }
 
 std::shared_ptr<CWaylandCandidateImageDescriptionOwner>
-CColorManager::PrepareCandidatePqImageDescription(
+CColorManager::PrepareCandidateImageDescription(
     KODI::VIDEO::OutputOwnerInstanceIdentity /*runtimeCandidate*/,
     uint64_t /*runtimeGeneration*/,
     KODI::VIDEO::OutputPolicyGenerationIdentity /*outputPolicy*/,

@@ -616,10 +616,10 @@ public:
       KODI::VIDEO::OutputImageDescriptionContract parameters,
       CWaylandImageDescriptionPreparationFactory& factory);
   [[nodiscard]] static std::shared_ptr<CWaylandCandidateImageDescriptionOwner> NotPrepared(
-      WaylandCandidateImageDescriptionIdentity identity);
+      WaylandCandidateImageDescriptionIdentity identity, bool linearSdr = false);
   [[nodiscard]] static std::shared_ptr<CWaylandCandidateImageDescriptionOwner> Failed(
       WaylandCandidateImageDescriptionIdentity identity,
-      WaylandImageDescriptionPreparationCreateStatus status);
+      WaylandImageDescriptionPreparationCreateStatus status, bool linearSdr = false);
 
   CWaylandCandidateImageDescriptionOwner(const CWaylandCandidateImageDescriptionOwner&) = delete;
   CWaylandCandidateImageDescriptionOwner& operator=(
@@ -644,11 +644,12 @@ private:
   CWaylandCandidateImageDescriptionOwner(
       WaylandCandidateImageDescriptionIdentity identity,
       WaylandImageDescriptionPreparationCreateStatus createStatus,
-      std::shared_ptr<CWaylandImageDescriptionPreparation> preparation);
+      std::shared_ptr<CWaylandImageDescriptionPreparation> preparation, bool linearSdr);
 
   const WaylandCandidateImageDescriptionIdentity m_identity;
   const WaylandImageDescriptionPreparationCreateStatus m_createStatus;
   const std::shared_ptr<CWaylandImageDescriptionPreparation> m_preparation;
+  const bool m_linearSdr;
   mutable std::mutex m_mutex;
   bool m_stale{false};
 };

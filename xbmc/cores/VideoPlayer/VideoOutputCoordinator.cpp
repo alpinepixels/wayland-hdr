@@ -226,6 +226,7 @@ bool ValidContracts(const VideoOutputContracts& contracts)
       (contracts.videoRenderTargetRequired &&
        (!ValidOptionalNonNegative(contracts.target.minimumLuminanceNits) ||
         !ValidOptionalNonNegative(contracts.target.peakLuminanceNits))) ||
+      contracts.metadata.linearSdrReferenceWhiteNits ||
       !contracts.metadata.staticMetadata.IsStructurallyValid())
     return false;
 
@@ -469,6 +470,7 @@ bool HasSameOutputImageDescriptionContract(const OutputImageDescriptionContract&
 {
   return left.encoding == right.encoding && left.primaries == right.primaries &&
          left.transfer == right.transfer && left.range == right.range &&
+         left.linearSdrReferenceWhiteNits == right.linearSdrReferenceWhiteNits &&
          HasSameStaticHdrMetadata(left.staticMetadata, right.staticMetadata);
 }
 
