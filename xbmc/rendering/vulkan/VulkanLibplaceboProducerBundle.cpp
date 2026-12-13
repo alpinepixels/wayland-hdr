@@ -787,15 +787,28 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     const auto context = m_backend->ExecutionContext();
     const auto& transform = joined->binding.transform;
     const auto& targetColor = color.desiredOutput.renderTarget;
+    const bool nativePq = pq && transform.nativePqPolicy.has_value();
+    // A native PQ transform describes the packed signal, not the luminance
+    // adaptation of an individual video frame. The generation-qualified process
+    // request retains those luminance facts; do not fabricate them on the transform.
+    const bool nativePqRequest = nativePq && execution.ProcessRequest() && ticket &&
+        color.source.classification == VideoSourceClassification::HDR10 &&
+        color.execution == ColorExecutionDisposition::QUALIFIED &&
+        color.disposition == PolicyDisposition::SUPPORTED &&
+        color.safeFallbackExecution == SafeFallbackExecution::NONE &&
+        color.rendererGeneration == ticket->rendererPolicyGeneration &&
+        color.displayGeneration == ticket->displayPolicyGeneration &&
+        color.settingsGeneration == ticket->settingsPolicyGeneration;
+    const bool luminanceMatches = nativePq ? nativePqRequest :
+        (transform.minimumLuminanceNits == targetColor.minimumLuminanceNits &&
+         transform.peakLuminanceNits == targetColor.peakLuminanceNits &&
+         transform.luminanceSource == targetColor.luminanceSource);
     const bool transformMatches = joined->binding.IsValid() &&
         transform.inputExecutionContext == context && transform.range == OutputColorRange::FULL &&
         transform.inputExtent.width == transform.outputWidth &&
         transform.inputExtent.height == transform.outputHeight &&
-        (sdr || (transform.outputWidth == width && transform.outputHeight == height)) &&
         transform.encoding == color.desiredOutput.encoding &&
-        transform.minimumLuminanceNits == targetColor.minimumLuminanceNits &&
-        transform.peakLuminanceNits == targetColor.peakLuminanceNits &&
-        transform.luminanceSource == targetColor.luminanceSource &&
+        luminanceMatches &&
         (pq ? transform.surfaceEncoding == OutputSurfaceEncoding::PQ &&
                   transform.primaries == OutputColorPrimaries::BT2020 &&
                   transform.transfer == OutputColorTransfer::PQ && transform.channelDepth == 10 &&
@@ -806,7 +819,16 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                   transform.MatchesSdrOutputFormat(output->target.format) &&
                   transform.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
     const bool policyMatches = ticket &&
-        (transform.videoProvenance
+        (nativePq ? nativePqRequest &&
+             *transform.nativePqPolicy == OutputPolicyGenerationIdentity{
+                 ticket->outputPolicyAuthorityIdentity, ticket->outputPolicyGeneration} &&
+             joined->activeTarget && joined->activeTarget->IsValid() &&
+             *joined->activeTarget == PresentationTargetUseCorrelation{
+                 {ticket->presentationTargetGeneration}, ticket->presentationTargetIdentity} &&
+             joined->activeTarget->targetIdentity.output == PresentationTargetOutputProjection{
+                 transform.surfaceEncoding, transform.primaries, transform.transfer,
+                 transform.range, transform.encoding}
+         : transform.videoProvenance
              ? transform.videoProvenance->policyRendererGeneration == ticket->rendererPolicyGeneration &&
                    transform.videoProvenance->policyDisplayGeneration == ticket->displayPolicyGeneration &&
                    transform.videoProvenance->policySettingsGeneration == ticket->settingsPolicyGeneration &&
@@ -831,7 +853,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         color.outputEnvironment->range != std::optional{OutputColorRange::FULL} ||
         color.outputEnvironment->guiReferenceWhiteNits != std::optional{transform.sdrReferenceWhiteNits} ||
         (joined->videoRectangle &&
-         (joinedFormat != LibplaceboRenderTargetFormat::FLOAT_RGBA_16 ||
+         ((joinedFormat != LibplaceboRenderTargetFormat::FLOAT_RGBA_16 &&
+           joinedFormat != LibplaceboRenderTargetFormat::UNORM_A2B10G10R10) ||
           !IsLibplaceboPartialCanvasRectangleValid(*joined->videoRectangle,
                                                    transform.outputWidth, transform.outputHeight))) ||
         joinedFormat == LibplaceboRenderTargetFormat::NONE || !output ||
@@ -855,6 +878,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         color.desiredOutput.renderTarget.mode !=
             VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT)
     {
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+          "VULKAN-G3-DESTINATION rejected=true nativePq={} nativeRequest={} transform={} "
+          "policy={} luminance={} activeTarget={} format={} gui={} environment={}",
+          nativePq, nativePqRequest, transformMatches, policyMatches, luminanceMatches,
+          joined->activeTarget.has_value(), static_cast<int>(joinedFormat), gui.IsValid(),
+          color.outputEnvironment.has_value());
       auto rejected = invalid(LibplaceboOperationStatus::UNSUPPORTED);
       rejected.rejectionPredicate = "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED";
       return rejected;
@@ -1511,22 +1540,22 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         pq ? GuiColorPrimaries::BT2020 : GuiColorPrimaries::BT709,
         GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED};
     auto envelope = LinearSignalEnvelope::Unknown(domain, generation);
+    // Only explicit post-blend bounds prove the final PQ interval independently
+    // of reconstruction gain, GUI interval estimation or partial-canvas geometry.
+    if (!m_renderFailed && pq && render.joinedPqDomainBounded &&
+        render.renderedProduct == LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED)
+      envelope = LinearSignalEnvelope::Proven(domain, 0.0F,
+          HdrLinearWorkingScale::NitsToWorkingUnits(10000.0F),
+          HdrLinearWorkingScale::NITS_PER_UNIT,
+          LinearSignalEnvelopeProvenance::EXPLICITLY_BOUNDED, generation);
     // The video-only interval does not bound the black and GUI border strips.
-    if (!m_renderFailed && !joined->videoRectangle)
+    else if (!m_renderFailed && !pq && !joined->videoRectangle)
     {
       const auto video = ResolveVideoSignalEnvelopePolicy(
           picture.sourceColorState, colorWithImportedLayout, render.reconstructionGain,
           descriptor.width, descriptor.height, true, generation, render.hdr10Containment,
           render.work.workGeneration, render.outputDomainContainment);
-      if (pq)
-      {
-        const auto mapped = MapGuiSignalEnvelopeToHdrWorking(
-            joinedGuiEnvelope, joinedGuiWhite, joined->guiContent.target.targetGeneration,
-            generation);
-        joinedGuiEnvelope = mapped ? *mapped : LinearSignalEnvelope::Unknown(domain, generation);
-      }
-      if (joinedGuiEnvelope.IsAssociatedWith(pq ? generation :
-                                               joined->guiContent.target.targetGeneration))
+      if (joinedGuiEnvelope.IsAssociatedWith(joined->guiContent.target.targetGeneration))
       {
         const auto blend = DeriveCompositionSignalEnvelope(video.envelope, joinedGuiEnvelope,
             {domain, GuiBlendOperator::SOURCE_OVER, true, true, 0.0F, 1.0F, generation});

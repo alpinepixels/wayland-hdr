@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <utility>
 
+#include <libplacebo/shaders/colorspace.h>
+
 namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
@@ -23,9 +25,16 @@ namespace
 // Each strip is disjoint from the video rectangle and the other strips. The
 // existing output and GUI texture ownership remains with the render transaction.
 // A transparent GUI pixel over black produces opaque black; premultiplied GUI
-// RGB is already in the native linear SDR domain, so no extra transfer is needed.
-bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompositionRequest& input)
+// RGB is already in the native linear SDR domain. PQ uses the same primaries,
+// diffuse-white mapping and final signal-domain bound as the video rectangle.
+bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompositionRequest& input,
+                               const LibplaceboPreparedRenderParams& composition)
 {
+  const bool pq = input.destinationTransfer == PL_COLOR_TRC_PQ;
+  const auto* encoded = composition.CompositionEncodedColor();
+  const float whiteScale = composition.CompositionGuiWhiteScale();
+  if (pq && (!encoded || encoded->transfer != PL_COLOR_TRC_PQ || whiteScale <= 0.0F))
+    return false;
   const auto& rect = *input.videoRectangle;
   const int w = input.targetTexture->params.w;
   const int h = input.targetTexture->params.h;
@@ -63,8 +72,27 @@ bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompo
     gui.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
     gui.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
     pl_custom_shader shader{};
+    pl_shader_var white{};
+    white.var = pl_var_float("kodiBorderWhiteScale");
+    white.data = &whiteScale;
+    white.dynamic = true;
     shader.description = "Kodi G3 linear GUI over black border";
-    shader.body = "color = vec4(textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb, 1.0);";
+    shader.body = pq ?
+        "vec3 gui = textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb;\n"
+        "vec3 mapped = vec3(dot(vec3(0.6274040,0.3292820,0.0433136),gui),\n"
+        "                   dot(vec3(0.0690970,0.9195400,0.0113620),gui),\n"
+        "                   dot(vec3(0.0163916,0.0880132,0.8955950),gui)) * kodiBorderWhiteScale;\n"
+        "const float kodiJoinedPqMax = 10000.0 / 203.0;\n"
+        "if (any(isnan(mapped)) || any(isinf(mapped)))\n"
+        "  mapped = vec3(kodiJoinedPqMax, 0.0, kodiJoinedPqMax);\n"
+        "else mapped = clamp(mapped, vec3(0.0), vec3(kodiJoinedPqMax));\n"
+        "color = vec4(mapped, 1.0);" :
+        "color = vec4(textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb, 1.0);";
+    if (pq)
+    {
+      shader.variables = &white;
+      shader.num_variables = 1;
+    }
     shader.input = PL_SHADER_SIG_NONE;
     shader.output = PL_SHADER_SIG_COLOR;
     shader.descriptors = &gui;
@@ -81,6 +109,8 @@ bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompo
       pl_dispatch_abort(dispatch, &sh);
       return false;
     }
+    if (pq)
+      pl_shader_delinearize(sh, encoded);
     struct pl_dispatch_params params{};
     params.shader = &sh;
     params.target = input.targetTexture;
@@ -397,7 +427,8 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
     if (!m_borderDispatch)
       m_borderDispatch = pl_dispatch_create(m_log, m_gpu);
     submitted = composition->LinearCompositionHookStatus() == LibplaceboCompositionHookStatus::APPLIED &&
-                m_borderDispatch && RenderLinearCanvasBorders(m_borderDispatch, *compositionInput);
+                m_borderDispatch && RenderLinearCanvasBorders(m_borderDispatch, *compositionInput,
+                                                               *composition);
     KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
         "VULKAN-G3-BORDERS result={} videoRect={},{},{},{} canvas={}x{}",
         submitted ? "COMPLETE" : "FAILED", compositionInput->videoRectangle->left,
@@ -441,6 +472,10 @@ LibplaceboRenderResult CLibplaceboRenderCore::ExecuteRenderRequest(
   {
     result.renderedProduct = composition ? LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED
                                          : LibplaceboRenderedProduct::VIDEO_ONLY;
+    // The PQ composition hook bounds the final blend; all requested border
+    // strips have also completed submission through the same bounded shader.
+    result.joinedPqDomainBounded = compositionInput &&
+        compositionInput->destinationTransfer == PL_COLOR_TRC_PQ;
     result.dolbyVisionInput = doviInputAttached ? LibplaceboDolbyVisionInputEvidence::ATTACHED
                                               : LibplaceboDolbyVisionInputEvidence::ABSENT;
   }

@@ -5193,6 +5193,14 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
       if (submitted && submittedVideoTicket && submitted->workTicket == submittedVideoTicket &&
           submitted->videoSourceIdentity == std::optional{submittedVideoTicket->source})
         result.submittedVideoWorkTicket = submittedVideoTicket;
+      if (submitted && submitted->joinedProducer && submitted->workTicket && m_frameCoordinator)
+      {
+        m_frameCoordinator->NoteJoinedNativeSubmission(*submitted);
+        KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+            "VULKAN-G3-PRESENTATION submitted=true ticket={} target={} feedback={}",
+            submitted->workTicket->identity.value, submitted->view.handle.targetGeneration,
+            presentationFeedbackId);
+      }
       result.submittedSourceLessPqOutput =
           outputBeforePresentation && !outputSourceBeforePresentation;
       if (outputBeforePresentation)

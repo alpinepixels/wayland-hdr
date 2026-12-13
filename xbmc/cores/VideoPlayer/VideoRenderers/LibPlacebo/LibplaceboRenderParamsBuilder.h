@@ -148,6 +148,14 @@ public:
   LibplaceboPreparedRenderParams& operator=(LibplaceboPreparedRenderParams&&) noexcept = default;
 
   [[nodiscard]] const pl_render_params& Params() const { return m_params; }
+  [[nodiscard]] const pl_color_space* CompositionEncodedColor() const noexcept
+  {
+    return m_linearComposition ? &m_linearComposition->encodedOutputColor : nullptr;
+  }
+  [[nodiscard]] float CompositionGuiWhiteScale() const noexcept
+  {
+    return m_linearComposition ? m_linearComposition->guiWhiteScale : 0.0F;
+  }
   // Call-scoped input identity only; this does not grant access to either texture.
   [[nodiscard]] const LibplaceboLinearCompositionRequest* CompositionInput() const noexcept
   {

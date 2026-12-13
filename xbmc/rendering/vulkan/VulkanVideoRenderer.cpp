@@ -1662,14 +1662,25 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
     const char* value = std::getenv("KODI_VULKAN_G3");
     return value && std::string_view{value} == "1";
   }();
+  static const bool joinedPqEnabled = [] {
+    const char* value = std::getenv("KODI_VULKAN_G3_PQ");
+    return value && std::string_view{value} == "1";
+  }();
+  const bool joinedSdr = color.source.classification == KODI::VIDEO::VideoSourceClassification::SDR &&
+                         color.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709;
+  const bool joinedPq = joinedPqEnabled && execution.ProcessRequest() &&
+      color.source.classification == KODI::VIDEO::VideoSourceClassification::HDR10 &&
+      color.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+      color.execution == KODI::VIDEO::ColorExecutionDisposition::QUALIFIED &&
+      color.disposition == KODI::VIDEO::PolicyDisposition::SUPPORTED &&
+      color.safeFallbackExecution == KODI::VIDEO::SafeFallbackExecution::NONE;
   LibplaceboRenderResult render;
   std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs> retainedInputs;
   bool deferredAdmission = false;
   bool ordinary = true;
   if (joinedEnabled && frameRecord->executionLease &&
       frameRecord->executionLease.SelectedRoute() == VulkanRuntimeExecutionAuthority::Route::ACTIVE &&
-      !fieldSequence->successor && color.source.classification == KODI::VIDEO::VideoSourceClassification::SDR &&
-      color.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+      !fieldSequence->successor && (joinedSdr || joinedPq) &&
       execution.contributors.presentationWorkTicket)
   {
     render.status = graph->AdmitDeferredJoinedSourceOwned(operationClaim, picture, execution,

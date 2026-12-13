@@ -450,6 +450,21 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
   if (!pl_shader_custom(params->sh, &shader))
     return FailedHdr10ContainmentHook();
 
+  if (state->request.destinationTransfer == PL_COLOR_TRC_PQ)
+  {
+    pl_custom_shader bound{};
+    bound.description = "Kodi G3 final PQ signal interval";
+    bound.input = PL_SHADER_SIG_COLOR;
+    bound.output = PL_SHADER_SIG_COLOR;
+    bound.body =
+      "const float kodiJoinedPqMax = 10000.0 / 203.0;\n"
+      "if (any(isnan(color.rgb)) || any(isinf(color.rgb)))\n"
+      "  color.rgb = vec3(kodiJoinedPqMax, 0.0, kodiJoinedPqMax);\n"
+      "else color.rgb = clamp(color.rgb, vec3(0.0), vec3(kodiJoinedPqMax));\n";
+    if (!pl_shader_custom(params->sh, &bound))
+      return FailedHdr10ContainmentHook();
+  }
+
   // This is the single output transfer for the fused frame. libplacebo's colorspace helper
   // supplies its canonical BT.1886 or ST.2084 delinearization using the exact output luminance
   // facts sealed in encodedOutputColor.
@@ -1227,8 +1242,10 @@ LibplaceboRenderParamsBuildResult CLibplaceboRenderParamsBuilder::BuildWithLinea
       composition.guiTexture->params.w != composition.targetTexture->params.w ||
       composition.guiTexture->params.h != composition.targetTexture->params.h ||
       (composition.videoRectangle &&
-       (!sdrOutput || composition.destinationTransfer != PL_COLOR_TRC_LINEAR ||
-        composition.targetFormat != LibplaceboRenderTargetFormat::FLOAT_RGBA_16 ||
+       (!((sdrOutput && composition.destinationTransfer == PL_COLOR_TRC_LINEAR &&
+           composition.targetFormat == LibplaceboRenderTargetFormat::FLOAT_RGBA_16) ||
+          (pqOutput && composition.destinationTransfer == PL_COLOR_TRC_PQ &&
+           composition.targetFormat == LibplaceboRenderTargetFormat::UNORM_A2B10G10R10)) ||
         !IsLibplaceboPartialCanvasRectangleValid(*composition.videoRectangle,
             composition.targetTexture->params.w, composition.targetTexture->params.h))))
     return reject();

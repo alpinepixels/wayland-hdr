@@ -116,7 +116,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanJoinedOutputVide
   using namespace KODI::VIDEO;
   if (!output.IsValid() ||
       (!IsVulkanSdrOutputTargetFormat(output.format) &&
-       output.format != VK_FORMAT_R16G16B16A16_SFLOAT) ||
+       output.format != VK_FORMAT_R16G16B16A16_SFLOAT &&
+       output.format != VK_FORMAT_A2B10G10R10_UNORM_PACK32) ||
       output.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || !ticket.IsValid() ||
       output.handle.executionContext.contextGeneration != ticket.executionContextGeneration ||
       publication.frame != ticket.source ||
@@ -125,7 +126,8 @@ std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanJoinedOutputVide
     return std::nullopt;
   const PixelExtent extent{output.extent.width, output.extent.height};
   const auto rectangle = ResolveVulkanJoinedVideoRectangle(
-      publication, extent, output.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+      publication, extent, output.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+                               output.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
   if (!rectangle)
     return std::nullopt;
   const auto sourceExtent = ExpectedCompositionResourceExtent(publication.source);
@@ -246,7 +248,8 @@ VulkanRuntimeFrameCoordinator::ResolveSelectedJoinedVideoFrame(
     uint64_t outputTransformGeneration, uint64_t realizationGeneration) const noexcept
 {
   using namespace KODI::VIDEO;
-  if (!m_output || m_pqOutput || !m_gui || !m_composition || !current.IsCurrent() ||
+  if ((!m_output && !m_pqOutput) || (m_output && m_pqOutput) ||
+      !m_gui || !m_composition || !current.IsCurrent() ||
       !current.workTicket || !current.geometryPublication || current.selectedFieldSample ||
       current.candidateFrameExecutionAuthorization ||
       current.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB ||
@@ -267,15 +270,21 @@ VulkanRuntimeFrameCoordinator::ResolveSelectedJoinedVideoFrame(
 
   // Re-observe an adopted product only while the real encoded publication still owns it.
   // No synthetic raw publication, nor a new claim on a retired output.
-  const auto& published = m_output->Publication().Current();
-  if (!published || !published->IsValid() || !published->joinedProducer ||
-      published->workTicket != current.workTicket || !m_input.videoFrame ||
-      m_input.videoFrame->joinedOutput != std::optional{published->view.handle} ||
-      published->outputTransformGeneration != outputTransformGeneration ||
-      published->realizationGeneration != realizationGeneration)
+  const auto view = [&](const auto& published) -> std::optional<VulkanOutputTargetView> {
+    if (!published || !published->IsValid() || !published->joinedProducer ||
+        published->workTicket != current.workTicket || !m_input.videoFrame ||
+        m_input.videoFrame->joinedOutput != std::optional{published->view.handle} ||
+        published->outputTransformGeneration != outputTransformGeneration ||
+        published->realizationGeneration != realizationGeneration)
+      return std::nullopt;
+    return published->view;
+  };
+  const auto published = m_pqOutput ? view(m_pqOutput->Publication().Current())
+                                    : view(m_output->Publication().Current());
+  if (!published)
     return std::nullopt;
   auto resolved = ResolveVulkanJoinedOutputVideoFrame(*current.geometryPublication,
-                                                      *current.workTicket, published->view);
+                                                      *current.workTicket, *published);
   if (!resolved || resolved->geometry != m_input.videoFrame->geometry ||
       resolved->placement != m_input.videoFrame->placement)
     return std::nullopt;
@@ -708,32 +717,43 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   using namespace KODI::VIDEO;
   using namespace KODI::VIDEO::LIBPLACEBO;
   using Status = VulkanRuntimeFrameCoordinatorStatus;
-  if (!m_video || !m_gui || !m_composition || !m_output || m_pqOutput ||
+  const bool pq = input.outputTransform.surfaceEncoding == OutputSurfaceEncoding::PQ;
+  auto* pool = pq ? (m_pqOutput && !m_output ? &m_pqOutput->Targets() : nullptr)
+                  : (m_output && !m_pqOutput ? &m_output->Targets() : nullptr);
+  if (!m_video || !m_gui || !m_composition || !pool ||
       !snapshot.IsValid() || snapshot.fieldOutputOperation || !input.videoExpected ||
       input.videoFrame || input.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
       !input.outputTransform.IsValid() || !input.outputTransformGeneration ||
       !input.realizationGeneration || !input.guiReferenceWhiteIsSdr ||
-      !input.guiPremultipliedAlpha || input.outputTransform.surfaceEncoding != OutputSurfaceEncoding::SDR ||
-      !input.outputTransform.MatchesSdrOutputFormat(m_output->Targets().Format()) ||
-      input.outputTransform.sdrPixelTransfer != m_output->Realization().sdrPixelTransfer ||
-      (input.outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
-       (!m_output->Realization().IsLinearSdrStorage() ||
-        m_output->Realization().sdrReferenceWhiteNits != input.outputTransform.sdrReferenceWhiteNits)) ||
-      m_output->Targets().Extent().width != input.outputTransform.outputWidth ||
-      m_output->Targets().Extent().height != input.outputTransform.outputHeight ||
+      !input.guiPremultipliedAlpha ||
+      (pq ? (pool->Format() != VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+             input.outputTransform.range != OutputColorRange::FULL ||
+             input.outputTransform.channelDepth != 10 || !activeTarget ||
+             activeTarget->targetGeneration.value != snapshot.workTicket.presentationTargetGeneration ||
+             activeTarget->targetIdentity != snapshot.workTicket.presentationTargetIdentity)
+          : (input.outputTransform.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+             !input.outputTransform.MatchesSdrOutputFormat(pool->Format()) ||
+             input.outputTransform.sdrPixelTransfer != m_output->Realization().sdrPixelTransfer ||
+             (input.outputTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+              (!m_output->Realization().IsLinearSdrStorage() ||
+               m_output->Realization().sdrReferenceWhiteNits != input.outputTransform.sdrReferenceWhiteNits)))) ||
+      pool->Extent().width != input.outputTransform.outputWidth ||
+      pool->Extent().height != input.outputTransform.outputHeight ||
       m_video->ExecutionContext() != m_composition->ExecutionContext() ||
       m_gui->ExecutionContext() != m_composition->ExecutionContext() ||
-      m_output->ExecutionContext() != m_composition->ExecutionContext() ||
+      (pq ? m_pqOutput->ExecutionContext() : m_output->ExecutionContext()) !=
+          m_composition->ExecutionContext() ||
       !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot, false))
     return Status::INVALID_INPUT;
   if (m_preparedVideoGui || m_preparationDescriptor || m_pendingVideo ||
-      FusedExecutionOwnsWork(&m_output->FusedPreparationExecutor()))
+      (pq ? FusedExecutionOwnsWork(m_pqOutput->FusedPreparationExecutor())
+          : FusedExecutionOwnsWork(&m_output->FusedPreparationExecutor())))
     return Status::PENDING;
   const auto producer = m_video->ObserveProducerState();
   if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED || !producer.facts)
     return Status::CPU_BUSY;
   if (retiredOutput ?
-          m_video->ObserveJoinedRecoveryOutput(snapshot.workTicket, m_output->Targets()) != retiredOutput :
+          m_video->ObserveJoinedRecoveryOutput(snapshot.workTicket, *pool) != retiredOutput :
           (producer.facts->deferredJoinedTicket != std::optional{snapshot.workTicket} ||
            producer.facts->deferredJoinedAttempted || producer.facts->deferredJoinedRetiring))
     return Status::VIDEO_UNAVAILABLE;
@@ -762,7 +782,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
     return Status::GUI_UNAVAILABLE;
   }
   VulkanOutputTargetLease output;
-  if (m_output->Targets().Acquire(output) != VulkanOutputTargetPoolStatus::ACQUIRED)
+  if (pool->Acquire(output) != VulkanOutputTargetPoolStatus::ACQUIRED)
   {
     releaseGui();
     return Status::CPU_BUSY;
@@ -776,7 +796,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   {
     // Only the explicitly unissued geometry and producer guards permit fallback. The
     // output pool's exact ACQUIRED state proves that no external write was admitted.
-    const auto slot = m_output->Targets().ObserveSlot(output.Handle().slot);
+    const auto slot = pool->ObserveSlot(output.Handle().slot);
     const bool unissued = output.IsValid() && slot && slot->handle == output.Handle() &&
                           slot->state == VulkanOutputTargetState::ACQUIRED;
     if (render.status != LibplaceboOperationStatus::CPU_BUSY &&
@@ -832,7 +852,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressJoine
   using Status = VulkanRuntimeFrameCoordinatorStatus;
   using Receipt = VulkanRuntimeVideoGraph::JoinedReceiptDisposition;
   using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
-  if (!m_preparedVideoGui || !m_preparedVideoGui->joinedOutput || !m_video || !m_output || !m_gui)
+  if (!m_preparedVideoGui || !m_preparedVideoGui->joinedOutput || !m_video ||
+      (!m_output && !m_pqOutput) || !m_gui)
     return Status::INVALID_INPUT;
   auto& prepared = *m_preparedVideoGui;
   auto& output = *prepared.joinedOutput;
@@ -911,6 +932,15 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
 
 void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(
     const VulkanCompletedSdrOutput& output) noexcept
+{
+  if (output.joinedProducer && output.IsValid() && m_input.videoFrame &&
+      output.workTicket == m_input.videoFrame->workTicket &&
+      m_input.videoFrame->joinedOutput == std::optional{output.view.handle})
+    m_lastSubmittedJoinedOutput = output.view.handle;
+}
+
+void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(
+    const VulkanCompletedPqOutput& output) noexcept
 {
   if (output.joinedProducer && output.IsValid() && m_input.videoFrame &&
       output.workTicket == m_input.videoFrame->workTicket &&
@@ -1526,18 +1556,21 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   {
     const auto& frame = *input.videoFrame;
     const auto* prepared = PreparedVideoGuiOutput();
-    const auto* published = m_output && m_output->Publication().Current()
-                                ? &*m_output->Publication().Current() : nullptr;
+    const auto matchesPublished = [&](const auto& published) {
+      return published && published->IsValid() && published->joinedProducer &&
+          frame.joinedOutput == std::optional{published->view.handle} &&
+          frame.workTicket == published->workTicket &&
+          input.outputTransformGeneration == published->outputTransformGeneration &&
+          input.realizationGeneration == published->realizationGeneration;
+    };
     const bool exactPrepared = prepared && prepared->joinedProducer &&
         frame.joinedOutput == std::optional{prepared->view.handle} &&
         frame.workTicket == prepared->workTicket &&
         input.outputTransformGeneration == prepared->outputTransformGeneration &&
         input.realizationGeneration == prepared->realizationGeneration;
-    const bool exactPublished = published && published->IsValid() && published->joinedProducer &&
-        frame.joinedOutput == std::optional{published->view.handle} &&
-        frame.workTicket == published->workTicket &&
-        input.outputTransformGeneration == published->outputTransformGeneration &&
-        input.realizationGeneration == published->realizationGeneration;
+    const bool exactPublished =
+        (m_output && matchesPublished(m_output->Publication().Current())) ||
+        (m_pqOutput && matchesPublished(m_pqOutput->Publication().Current()));
     const bool exactAlreadySubmitted = m_lastSubmittedJoinedOutput &&
         frame.joinedOutput == m_lastSubmittedJoinedOutput && m_input.videoFrame &&
         frame.workTicket == m_input.videoFrame->workTicket &&

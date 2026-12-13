@@ -522,6 +522,7 @@ public:
           std::nullopt) noexcept;
   //! A native submission is an observation, not a new output or presentation permit.
   void NoteJoinedNativeSubmission(const VulkanCompletedSdrOutput& output) noexcept;
+  void NoteJoinedNativeSubmission(const VulkanCompletedPqOutput& output) noexcept;
   [[nodiscard]] bool JoinedSelectionAlreadySubmitted(
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       const VulkanRuntimeFrameInput& input) const noexcept;

@@ -844,19 +844,19 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
       m_producer->JoinedReadyTicket())
     return reject(LibplaceboOperationStatus::RETRY_LATER, "DEFERRED_SOURCE_PRODUCER_OCCUPIED");
   // Qualify authentic source and raster destination before importing anything.
-  // Partial-canvas output is presently qualified only for native linear FP16 SDR.
+  // Partial-canvas output uses the native linear SDR or bounded packed PQ route.
   if (destination)
   {
     const auto& transform = destination->binding.transform;
     const PixelExtent sourceExtent{source.inputs->width, source.inputs->height};
     const PixelExtent outputExtent{transform.outputWidth, transform.outputHeight};
-    const bool partial = transform.encoding == OutputEncoding::SDR_BT709 &&
-                         transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
+    const bool partial = (transform.encoding == OutputEncoding::SDR_BT709 &&
+                          transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR) ||
+                         transform.encoding == OutputEncoding::PQ_BT2020;
     const auto rectangle = ResolveVulkanJoinedVideoRectangle(snapshot.geometry, outputExtent,
                                                              partial);
     if (ExpectedCompositionResourceExtent(snapshot.geometry.source) != sourceExtent ||
-        !rectangle ||
-        (transform.encoding != OutputEncoding::SDR_BT709 && sourceExtent != outputExtent))
+        !rectangle)
       return reject(LibplaceboOperationStatus::UNSUPPORTED, "DEFERRED_JOINED_GEOMETRY_NOT_QUALIFIED");
     destination->videoRectangle = *rectangle == TargetPixelBounds{0, 0, outputExtent.width,
                                                                   outputExtent.height}

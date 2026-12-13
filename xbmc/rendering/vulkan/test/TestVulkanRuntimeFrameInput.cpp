@@ -185,7 +185,24 @@ TEST(VulkanRuntimeFrameInputTest, JoinedSelectionResolvesOnlyExactFullCanvasOutp
   }
   output.extent = {64, 36};
   output.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-  EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(publication, ticket, output));
+  for (const auto extent : {VkExtent2D{64, 36}, VkExtent2D{128, 72}, VkExtent2D{32, 18}})
+  {
+    output.extent = extent;
+    auto bars = publication;
+    bars.semantic.destination.y1 = 4;
+    bars.semantic.destination.y2 = 32;
+    for (const auto& geometry : {publication, bars})
+    {
+      const auto frame = ResolveVulkanJoinedOutputVideoFrame(geometry, ticket, output);
+      ASSERT_TRUE(frame);
+      EXPECT_TRUE(frame->IsValid());
+      EXPECT_EQ(frame->joinedOutput, std::optional{output.handle});
+      EXPECT_EQ(frame->workTicket, std::optional{ticket});
+      EXPECT_EQ(frame->geometry->coverage, (TargetPixelBounds{0, 0, extent.width, extent.height}));
+      EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(geometry, wrong, output));
+    }
+    EXPECT_FALSE(ResolveVulkanJoinedOutputVideoFrame(cropped, ticket, output));
+  }
 }
 
 TEST(VulkanRuntimeFrameInputTest, MissingExpectedVideoFrameIsNotGuiOnly)

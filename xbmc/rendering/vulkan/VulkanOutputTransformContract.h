@@ -133,6 +133,9 @@ struct VulkanOutputTransformContract
   std::optional<KODI::WINDOWING::RuntimeOutputRequest> runtimeOutputRequest;
   std::optional<VulkanNativeSdrVideoPreparationIdentity> nativeSdrVideoPreparation;
   VulkanSdrPixelTransfer sdrPixelTransfer{VulkanSdrPixelTransfer::BT1886};
+  // Native PQ output belongs to the runtime output policy, not the per-frame
+  // video adapter contract. Its processing luminance is carried by the request.
+  std::optional<KODI::VIDEO::OutputPolicyGenerationIdentity> nativePqPolicy;
 
   [[nodiscard]] bool MatchesSdrOutputFormat(VkFormat format) const noexcept;
 

@@ -13121,12 +13121,15 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
         !producer.facts->deferredJoinedRetiring)
       joinedTicket = producer.facts->deferredJoinedTicket;
     else if (!producer.facts->deferredJoinedTicket && runtime->IsActive() &&
-             runtime->OutputGraph() && !runtime->PqOutputGraph() &&
-             !runtime->OutputGraph()->Publication().Current() && presentation.IsCurrent() &&
-             presentation.workTicket)
+             ((runtime->OutputGraph() && !runtime->PqOutputGraph() &&
+               !runtime->OutputGraph()->Publication().Current()) ||
+              (runtime->PqOutputGraph() && !runtime->OutputGraph() &&
+               !runtime->PqOutputGraph()->Publication().HasCurrent())) &&
+             presentation.IsCurrent() && presentation.workTicket)
     {
-      retiredJoinedOutput = videoGraph->ObserveJoinedRecoveryOutput(
-          *presentation.workTicket, runtime->OutputGraph()->Targets());
+      auto& pool = runtime->PqOutputGraph() ? runtime->PqOutputGraph()->Targets()
+                                            : runtime->OutputGraph()->Targets();
+      retiredJoinedOutput = videoGraph->ObserveJoinedRecoveryOutput(*presentation.workTicket, pool);
       if (retiredJoinedOutput)
         joinedTicket = presentation.workTicket;
     }

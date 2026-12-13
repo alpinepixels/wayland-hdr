@@ -99,7 +99,8 @@ bool SameOutputTransform(const VulkanOutputTransformContract& left,
          SameVideoContractGenerations(left.videoProvenance, right.videoProvenance) &&
          left.runtimeOutputRequest == right.runtimeOutputRequest &&
          left.nativeSdrVideoPreparation == right.nativeSdrVideoPreparation &&
-         left.sdrPixelTransfer == right.sdrPixelTransfer;
+         left.sdrPixelTransfer == right.sdrPixelTransfer &&
+         left.nativePqPolicy == right.nativePqPolicy;
 }
 
 bool VulkanLogicalCompositionContract::IsValid() const noexcept
@@ -170,7 +171,15 @@ bool VulkanOutputTransformContract::IsValid() const noexcept
       (sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR && sdrOutput && fusedComposition &&
        inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
        range == KODI::VIDEO::OutputColorRange::FULL && channelDepth == 16);
-  return pixelTransferValid && (physicalComposition || fusedComposition) && outputRangeValid &&
+  const bool nativePqPolicyValid = !nativePqPolicy ||
+      (nativePqPolicy->IsValid() && !videoProvenance && !runtimeOutputRequest &&
+       !nativeSdrVideoPreparation && !minimumLuminanceNits && !peakLuminanceNits &&
+       luminanceSource == KODI::VIDEO::HdrOutputLuminanceSource::NONE && fusedComposition &&
+       inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 &&
+       surfaceEncoding == OutputSurfaceEncoding::PQ && primaries == OutputColorPrimaries::BT2020 &&
+       transfer == OutputColorTransfer::PQ && encoding == OutputEncoding::PQ_BT2020 &&
+       range == KODI::VIDEO::OutputColorRange::FULL && channelDepth == 10);
+  return nativePqPolicyValid && pixelTransferValid && (physicalComposition || fusedComposition) && outputRangeValid &&
          outputWidth != 0 && outputHeight != 0 &&
          channelDepth != 0 && encoding != KODI::VIDEO::OutputEncoding::INVALID &&
          targetFormat != KODI::VIDEO::VideoRenderTargetFormat::RGBA8 &&
@@ -428,6 +437,11 @@ VulkanOutputTransformResolveResult ResolveVulkanGuiOnlyPqOutputTransformContract
   }
 
   const auto& input = output.input;
+  if (input.workingDomain.policy != output.intent.policy)
+  {
+    result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;
+    return result;
+  }
   VulkanOutputTransformContract contract;
   contract.inputExecutionContext = input.executionContext;
   contract.inputExtent = input.extent;
@@ -451,6 +465,7 @@ VulkanOutputTransformResolveResult ResolveVulkanGuiOnlyPqOutputTransformContract
   contract.sdrReferenceWhiteNits = *environment.guiReferenceWhiteNits;
   // The candidate's packed target generation is carried separately by the
   // runtime output contract; no video-generation tuple is fabricated here.
+  contract.nativePqPolicy = output.intent.policy;
   if (!contract.IsValid())
   {
     result.status = VulkanOutputTransformResolveStatus::INVALID_OUTPUT_CONTRACT;

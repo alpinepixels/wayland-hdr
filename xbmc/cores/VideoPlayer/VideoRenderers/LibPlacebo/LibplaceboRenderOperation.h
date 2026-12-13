@@ -117,10 +117,16 @@ struct LibplaceboRenderResult
   }
 
   LibplaceboRenderedProduct renderedProduct{LibplaceboRenderedProduct::UNQUALIFIED};
+  // True only after the exact joined PQ blend and all required border writes
+  // applied their explicit pre-transfer bounds and execution finalised.
+  bool joinedPqDomainBounded{};
   void ClearProductEvidenceOnFailure() noexcept
   {
     if (status != LibplaceboOperationStatus::SUCCESS)
+    {
       renderedProduct = LibplaceboRenderedProduct::UNQUALIFIED;
+      joinedPqDomainBounded = false;
+    }
   }
 
   KODI::VIDEO::VideoReconstructionGainQualification reconstructionGain;
