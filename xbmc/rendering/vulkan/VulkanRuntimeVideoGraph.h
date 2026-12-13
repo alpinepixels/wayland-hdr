@@ -489,7 +489,8 @@ public:
                                   const KODI::VIDEO::QualifiedVideoExecution& execution,
                                   const KODI::VIDEO::VideoColorRenderRequest& color,
                                   uint32_t width,
-                                  uint32_t height) noexcept;
+                                  uint32_t height,
+                                  bool joinedLayeredSource = false) noexcept;
   // Queue a re-execution of inputs (executed under predecessor) as successor with processing.
   // Latest request wins; the graph's owner pass submits it.
   [[nodiscard]] bool RequestProcessingReexecution(

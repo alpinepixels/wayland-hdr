@@ -1100,3 +1100,100 @@ TEST(TestVideoPresentationInfo, NativePqReportRequiresCommittedExactPhysicalAuth
   fixture.physical.nativePqProof->descriptionResourceGeneration = 0;
   EXPECT_FALSE(fixture.Accepts());
 }
+
+TEST(TestVideoPresentationInfo, NativePqReportFollowsOnlyExactSameLifetimeRebind)
+{
+  // F14: a new playback epoch/timeline presented into the unchanged native lifetime is a
+  // same-contract REBOUND_ACTIVE (no new physical activation, no target use on the request).
+  MediaInfoPhysicalFixture fixture;
+  const VideoNativeOutputStorageObservation storage{
+      fixture.active, 43, VideoNativeOutputStorage::RGBA16_FLOAT};
+  ActiveOutputRecord active;
+  active.ownerIdentity = {9};
+  active.outputGeneration = 5;
+  active.authorization = fixture.command;
+  active.targetUse = fixture.active;
+  active.contracts.surface.encoding = OutputSurfaceEncoding::PQ;
+  active.contracts.surface.channelDepth = 16;
+  active.contracts.participants = OutputParticipantComposition::VIDEO_GUI;
+  active.contracts.videoRenderTargetRequired = true;
+  const auto observation = ObserveNativePqOutputForMediaInfo(active, storage, 7);
+  ASSERT_TRUE(observation);
+
+  const VideoPictureIdentity next{3, 40, 4};
+  const OutputPresentationAuthorization rebound{
+      OutputAuthorizationOwner::PRESENTATION, {3, 1, 4}, {1, 8}, 11, 13, 17, std::nullopt};
+  active.authorization = rebound; // the coordinator retains active.targetUse
+  const auto accepts = [&](const ActiveOutputRecord& record,
+                           const OutputPresentationAuthorization& command,
+                           const PresentationTargetUseCorrelation& target,
+                           const VideoPictureIdentity& picture,
+                           const VideoRealizedOutputObservation& physical) {
+    return IsReboundNativePqOutputForMediaInfo(physical, record, command, target, picture, 11, 13,
+                                               17);
+  };
+  // The activation-time observation alone cannot describe the new playback...
+  EXPECT_FALSE(IsActivePhysicalOutputEncodingForMediaInfo(*observation, rebound, fixture.active,
+                                                          next, 11, 13, 17));
+  // ...the exact coordinator record that owns the same proven lifetime can.
+  EXPECT_TRUE(accepts(active, rebound, fixture.active, next, *observation));
+  {
+    auto named = active; // a rebind that names this target is equally exact
+    named.authorization.targetUse = fixture.active;
+    EXPECT_TRUE(accepts(named, rebound, fixture.active, next, *observation));
+    named.authorization.targetUse = PhysicalOutputTarget(1, 3, 5);
+    EXPECT_FALSE(accepts(named, rebound, fixture.active, next, *observation));
+  }
+  {
+    auto other = active;
+    other.ownerIdentity = {10};
+    EXPECT_FALSE(accepts(other, rebound, fixture.active, next, *observation));
+    other = active;
+    ++other.outputGeneration;
+    EXPECT_FALSE(accepts(other, rebound, fixture.active, next, *observation));
+    other = active;
+    other.targetUse = PhysicalOutputTarget(1, 3, 5);
+    EXPECT_FALSE(accepts(other, rebound, fixture.active, next, *observation));
+    other = active;
+    other.targetUse.reset();
+    EXPECT_FALSE(accepts(other, rebound, fixture.active, next, *observation));
+    other = active;
+    other.contracts.surface.channelDepth = 10; // the FP16 proof is not a packed lifetime
+    EXPECT_FALSE(accepts(other, rebound, fixture.active, next, *observation));
+    other = active;
+    other.physicalAvailability =
+        ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED;
+    EXPECT_FALSE(accepts(other, rebound, fixture.active, next, *observation));
+  }
+  {
+    auto command = rebound; // the stable command must be exactly what the coordinator rebound to
+    ++command.identity.sequence;
+    EXPECT_FALSE(accepts(active, command, fixture.active, next, *observation));
+    command = rebound;
+    command.targetUse = PhysicalOutputTarget(1, 3, 5);
+    EXPECT_FALSE(accepts(active, command, fixture.active, next, *observation));
+    command = rebound;
+    command.targetUse = fixture.active;
+    EXPECT_TRUE(accepts(active, command, fixture.active, next, *observation));
+  }
+  // No other target, picture, playback or policy generation inherits the report.
+  EXPECT_FALSE(accepts(active, rebound, PhysicalOutputTarget(1, 3, 5), next, *observation));
+  EXPECT_FALSE(accepts(active, rebound, fixture.active, fixture.picture, *observation));
+  EXPECT_FALSE(accepts(active, rebound, fixture.active, VideoPictureIdentity{3, 40, 5},
+                       *observation));
+  EXPECT_FALSE(accepts(active, rebound, fixture.active, VideoPictureIdentity{3, 0, 4},
+                       *observation));
+  EXPECT_FALSE(IsReboundNativePqOutputForMediaInfo(*observation, active, rebound, fixture.active,
+                                                   next, 12, 13, 17));
+  EXPECT_FALSE(IsReboundNativePqOutputForMediaInfo(*observation, active, rebound, fixture.active,
+                                                   next, 11, 14, 17));
+  EXPECT_FALSE(IsReboundNativePqOutputForMediaInfo(*observation, active, rebound, fixture.active,
+                                                   next, 11, 13, 18));
+  // Only a native proof is re-correlated; a lifetime-only observation is not.
+  auto lifetimeOnly = *observation;
+  lifetimeOnly.nativePqProof.reset();
+  EXPECT_FALSE(accepts(active, rebound, fixture.active, next, lifetimeOnly));
+  auto uncorrelated = *observation;
+  uncorrelated.status = VideoRealizedOutputStatus::UNCORRELATED;
+  EXPECT_FALSE(accepts(active, rebound, fixture.active, next, uncorrelated));
+}

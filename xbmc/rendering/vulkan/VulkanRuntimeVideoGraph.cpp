@@ -2,6 +2,7 @@
 
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/SecondaryVideoContributor.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/SoftwareFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VaapiDmaBufFrameImporter.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboFrameImporter.h"
@@ -737,7 +738,15 @@ VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
       ticket->settingsPolicyGeneration != color.settingsGeneration)
     return LibplaceboOperationStatus::INVALID_REQUEST;
   const auto& layout = color.source.layout;
-  if (execution.contributors.enhancement ||
+  // A Dolby Vision FEL source is admitted as one exact layered source: the retained picture
+  // reference owns both the base-layer buffer and the enhancement contributor, and the producer
+  // re-validates the complete contributor set (identities, decoder epoch, RPU/NLQ) at issue.
+  const bool layeredFel =
+      execution.contributors.enhancement && process &&
+      execution.resources.auxiliary.requirement == QualifiedVideoResourceRequirement::REQUIRED &&
+      KODI::VIDEO::LIBPLACEBO::IsS084DolbyVisionFelProcessingAdmitted(*process) &&
+      picture.enhancementContributor != nullptr;
+  if ((execution.contributors.enhancement && !layeredFel) ||
       color.scanMode != SourceScanMode::PROGRESSIVE ||
       field.field != RendererFieldSelection::FULL || field.pass != RendererFieldPass::FRAME ||
       field.outputOperation || width == 0 || height == 0 ||
@@ -759,7 +768,8 @@ VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
   // No duplicate renderer-slot ownership: this is an unissued CPU source, not a second render.
   if (m_producer->ObserveRetainedRendererFrame(ticket->handle) != std::optional{false})
     return LibplaceboOperationStatus::STALE_RESOURCE;
-  auto inputs = MakeProcessingReexecutionInputs(picture, execution, color, width, height);
+  auto inputs = MakeProcessingReexecutionInputs(picture, execution, color, width, height,
+                                                layeredFel);
   if (!inputs)
     return LibplaceboOperationStatus::BACKEND_ERROR;
   if (m_retainedJoinedSources.size() >= m_presentationBufferCapacity ||
@@ -773,7 +783,8 @@ VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
   {
     return LibplaceboOperationStatus::BACKEND_ERROR;
   }
-  if (retainedInputs)
+  // Processing re-execution remains single-primary only; a layered source never offers it.
+  if (retainedInputs && !layeredFel)
     *retainedInputs = inputs;
   m_deferredJoinedSource.emplace(DeferredJoinedSource{std::move(inputs), std::move(field), *ticket});
   return LibplaceboOperationStatus::SUCCESS;
@@ -973,12 +984,14 @@ VulkanRuntimeVideoGraph::MakeProcessingReexecutionInputs(
     const KODI::VIDEO::QualifiedVideoExecution& execution,
     const KODI::VIDEO::VideoColorRenderRequest& color,
     uint32_t width,
-    uint32_t height) noexcept
+    uint32_t height,
+    bool joinedLayeredSource) noexcept
 {
-  // Single-primary progressive PROCESS and DIRECT executions (FEL/layered and Bob keep today's
-  // path). DIRECT carries its own processing: scaler reconstruction applies there too.
+  // Single-primary progressive PROCESS and DIRECT executions. A layered (FEL) source is retained
+  // only as an exact deferred joined source; it never becomes a processing re-execution input.
+  // DIRECT carries its own processing: scaler reconstruction applies there too.
   if ((!execution.ProcessRequest() && !execution.DirectAuthorization()) ||
-      execution.contributors.enhancement ||
+      (execution.contributors.enhancement && !joinedLayeredSource) ||
       !execution.contributors.presentationWorkTicket ||
       color.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB)
     return {};

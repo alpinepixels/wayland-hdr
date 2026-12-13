@@ -275,6 +275,37 @@ bool IsS084DolbyVisionFelProcessingAdmitted(
 #endif
 }
 
+bool IsJoinedNativePqProcessingAdmitted(const KODI::VIDEO::VideoColorRenderRequest& request)
+{
+  using namespace KODI::VIDEO;
+  const bool qualifiedPq = request.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+                           request.execution == ColorExecutionDisposition::QUALIFIED &&
+                           request.disposition == PolicyDisposition::SUPPORTED &&
+                           request.safeFallbackExecution == SafeFallbackExecution::NONE;
+  if (!qualifiedPq)
+    return false;
+  switch (request.source.classification)
+  {
+    case VideoSourceClassification::HDR10:
+      // The qualified F13 R3 HDR10 joined admission, unchanged.
+      return true;
+    case VideoSourceClassification::HDR10_PLUS:
+    case VideoSourceClassification::HLG:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
+    case VideoSourceClassification::DOLBY_VISION_PROFILE_8_1:
+      // Dynamic-metadata, HLG and Dolby Vision sources join only through the executor's own
+      // S082/S083 (single layer) or S084 (FEL) processing contracts. A safe-fallback, direct
+      // or otherwise unqualified shape keeps conventional rendering.
+      return request.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+             request.processing.path == ProcessingPath::COLOR_PROCESSOR &&
+             (IsS083DolbyVisionProcessingAdmitted(request) ||
+              IsS084DolbyVisionFelProcessingAdmitted(request));
+    default:
+      return false;
+  }
+}
+
 LibplaceboTargetFrameBuildResult CLibplaceboTargetFrameBuilder::Build(
     LibplaceboRenderTargetBorrow borrow, const KODI::VIDEO::VideoColorRenderRequest& request) const
 {

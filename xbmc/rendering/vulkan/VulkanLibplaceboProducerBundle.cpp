@@ -376,6 +376,45 @@ const char* TargetReservationStatusName(IsolatedTargetReservationStatus status) 
   return "UNKNOWN";
 }
 
+
+// One frame's colour metadata as the executor consumes it: the exact per-frame RPU (and the
+// mapping/luminance parsed from it) and HDR10+ payload. A same-ticket recovery re-renders the
+// same picture; it must not render a different frame's dynamic metadata under its identity.
+bool HasSameFrameColorMetadata(const KODI::VIDEO::VideoColorRenderRequest& left,
+                               const KODI::VIDEO::VideoColorRenderRequest& right)
+{
+  const auto sameDynamic = [](const KODI::VIDEO::OwnedDynamicMetadata& a,
+                              const KODI::VIDEO::OwnedDynamicMetadata& b)
+  {
+    return a.status == b.status && a.role == b.role && a.sideDataPresent == b.sideDataPresent &&
+           a.payload == b.payload;
+  };
+  const auto& a = left.source;
+  const auto& b = right.source;
+  const auto& ra = a.dolbyVisionReshape;
+  const auto& rb = b.dolbyVisionReshape;
+  const auto& la = a.dolbyVisionLuminance;
+  const auto& lb = b.dolbyVisionLuminance;
+  return a.classification == b.classification &&
+         sameDynamic(a.dynamicMetadata.dolbyVisionRpu, b.dynamicMetadata.dolbyVisionRpu) &&
+         sameDynamic(a.dynamicMetadata.hdr10Plus, b.dynamicMetadata.hdr10Plus) &&
+         ra.status == rb.status && ra.baseLayerBitDepth == rb.baseLayerBitDepth &&
+         ra.enhancementLayerBitDepth == rb.enhancementLayerBitDepth &&
+         ra.outputBitDepth == rb.outputBitDepth &&
+         ra.coefficientLog2Denominator == rb.coefficientLog2Denominator &&
+         ra.mappingColorSpace == rb.mappingColorSpace &&
+         ra.mappingChromaFormat == rb.mappingChromaFormat &&
+         ra.horizontalPartitions == rb.horizontalPartitions &&
+         ra.verticalPartitions == rb.verticalPartitions &&
+         ra.residualDisabled == rb.residualDisabled &&
+         ra.nonlinearOffsets == rb.nonlinearOffsets && ra.nonlinearMatrix == rb.nonlinearMatrix &&
+         ra.linearMatrix == rb.linearMatrix && ra.components == rb.components &&
+         ra.hasNlq == rb.hasNlq && ra.nlqPivots == rb.nlqPivots && ra.nlq == rb.nlq &&
+         la.present == lb.present && la.sourceMinimumPq == lb.sourceMinimumPq &&
+         la.sourceMaximumPq == lb.sourceMaximumPq && la.maximumPqY == lb.maximumPqY &&
+         la.averagePqY == lb.averagePqY;
+}
+
 } // namespace
 
 namespace KODI::RENDERING::VULKAN
@@ -802,10 +841,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     // adaptation of an individual video frame. The generation-qualified process
     // request retains those luminance facts; do not fabricate them on the transform.
     const bool nativePqRequest = nativePq && execution.ProcessRequest() && ticket &&
-        color.source.classification == VideoSourceClassification::HDR10 &&
-        color.execution == ColorExecutionDisposition::QUALIFIED &&
-        color.disposition == PolicyDisposition::SUPPORTED &&
-        color.safeFallbackExecution == SafeFallbackExecution::NONE &&
+        IsJoinedNativePqProcessingAdmitted(color) &&
         color.rendererGeneration == ticket->rendererPolicyGeneration &&
         color.displayGeneration == ticket->displayPolicyGeneration &&
         color.settingsGeneration == ticket->settingsPolicyGeneration;
@@ -1020,6 +1056,15 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
                               m_retainedJoinedOutputs[retainedSlot.index]->work.slot == retainedSlot
                           ? &*m_retainedJoinedOutputs[retainedSlot.index] : nullptr;
   const bool sameJoinedTicket = prior && ticket && prior->ticket == *ticket;
+  // A recovery re-renders from the frame's exact retained slot. For a layered (FEL) source that
+  // slot owns the complete imported set: the BL primary and the exact EL lease. The retained set
+  // must equal the freshly bound set; nothing is re-imported or re-staged.
+  const auto retainedSlotSnapshot =
+      retainedExecutionForField ? m_slots->Snapshot(retainedSlot) : std::nullopt;
+  const bool retainedResourceSetExact =
+      retainedSlotSnapshot && layeredResources.has_value() == mandatoryFel &&
+      retainedSlotSnapshot->resources.primary == resources.primary &&
+      retainedSlotSnapshot->resources.auxiliaryResources == resources.auxiliaryResources;
   bool sameTicketRecovery = false;
   if (joined && joined->retiredOutput)
   {
@@ -1034,8 +1079,20 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         retired->handle.imageGeneration == prior->output.imageGeneration &&
         retired->handle.slotGeneration > prior->output.slotGeneration &&
         retired->handle.targetGeneration > prior->output.targetGeneration &&
-        field.pass == RendererFieldPass::FRAME && !layeredResources && !mandatoryFel &&
+        field.pass == RendererFieldPass::FRAME && retainedResourceSetExact &&
         retainedExecutionForField->contributors.presentationWorkTicket == std::optional{*ticket} &&
+        retainedExecutionForField->contributors.enhancement.has_value() ==
+            execution.contributors.enhancement.has_value() &&
+        (!execution.contributors.enhancement ||
+         (retainedExecutionForField->contributors.enhancement->identity ==
+              execution.contributors.enhancement->identity &&
+          retainedExecutionForField->contributors.enhancement->decoderEpoch ==
+              execution.contributors.enhancement->decoderEpoch)) &&
+        (execution.ProcessRequest()
+             ? retainedExecutionForField->ProcessRequest() &&
+                   HasSameFrameColorMetadata(*retainedExecutionForField->ProcessRequest(),
+                                             *execution.ProcessRequest())
+             : !retainedExecutionForField->ProcessRequest()) &&
         prior->work.resource == resources.primary;
     if (!sameTicketRecovery)
     {
@@ -1084,7 +1141,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         retainedSnapshot->presentationIdentity.sequence != picture.identity.sequence ||
         retainedSnapshot->presentationIdentity.timelineGeneration !=
             picture.identity.timelineGeneration ||
-        retainedSnapshot->resources.primary != resources.primary)
+        retainedSnapshot->resources.primary != resources.primary ||
+        retainedSnapshot->resources.auxiliaryResources != resources.auxiliaryResources)
     {
       KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
                                  "VULKAN-VIDEO-SUBMIT stage=RETAINED_SLOT status=STALE_RESOURCE "
@@ -1349,7 +1407,9 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     return success;
   };
 
-  if (mandatoryFel)
+  // A same-ticket recovery executes from the retained slot, which still owns the exact imported
+  // enhancement resource attached at first issue. Never import or attach a second EL instance.
+  if (mandatoryFel && !successorFieldFromRetainedSlot)
   {
     const auto& enhancementLease = resources.auxiliaryResources.front();
     const LibplaceboSecondaryContributorImportRequest enhancementRequest{

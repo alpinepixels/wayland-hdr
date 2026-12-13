@@ -1443,6 +1443,7 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   std::string o3b2Targets;
   bool o3b3ActiveEncodingAccepted{false};
   bool o3b5SdrEncodingAccepted{false};
+  bool o3b3Rebound{false};
 
   {
     std::unique_lock lock(m_presentlock);
@@ -1644,6 +1645,30 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
               current.colorPolicy.rendererGeneration, current.colorPolicy.displayGeneration,
               current.colorPolicy.settingsGeneration);
       }
+      // A same-contract REBOUND_ACTIVE advances the active authorization (new epoch or
+      // timeline) without a new physical activation. Re-correlate the native PQ/linear
+      // lifetime only with the exact coordinator record that owns it. Lock order is
+      // m_presentlock -> m_outputShadowMutex.
+      if (!o3b3ActiveEncodingAccepted && !o3b5SdrEncodingAccepted &&
+          realizedOutput->nativePqProof && command && command->IsTransportValid() &&
+          targetSnapshot.active)
+      {
+        const PresentationTargetUseCorrelation activeTarget{
+            targetSnapshot.active->generation, targetSnapshot.active->identity};
+        std::unique_lock shadowLock(m_outputShadowMutex);
+        const auto& activeOutput = m_outputShadowObserver.Coordinator().GetActive();
+        if (activeOutput &&
+            IsReboundNativePqOutputForMediaInfo(
+                *realizedOutput, *activeOutput, command->authorization, activeTarget,
+                current.identity, current.colorPolicy.rendererGeneration,
+                current.colorPolicy.displayGeneration, current.colorPolicy.settingsGeneration))
+        {
+          realizedOutput->authorization = activeOutput->authorization;
+          realizedOutput->authorization.targetUse = activeOutput->targetUse;
+          o3b3ActiveEncodingAccepted = true;
+          o3b3Rebound = true;
+        }
+      }
       if (!o3b3ActiveEncodingAccepted && !o3b5SdrEncodingAccepted)
         realizedOutput->status = VideoRealizedOutputStatus::UNCORRELATED;
       info.realizedOutput = *realizedOutput;
@@ -1654,9 +1679,9 @@ KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() co
   {
     CLog::Log(LOGINFO, "MEDIAINFO-O3B1 join {}", o3b1Join);
     CLog::Log(LOGINFO, "MEDIAINFO-O3B2 targets {}", o3b2Targets);
-    CLog::Log(LOGINFO, "MEDIAINFO-O3B3 active-output-report={} frameTargetUse={} "
+    CLog::Log(LOGINFO, "MEDIAINFO-O3B3 active-output-report={} rebound={} frameTargetUse={} "
                        "physicalEncoding={}",
-              o3b3ActiveEncodingAccepted, current.targetUse.has_value(),
+              o3b3ActiveEncodingAccepted, o3b3Rebound, current.targetUse.has_value(),
               realizedOutput && realizedOutput->encoding
                   ? static_cast<int>(*realizedOutput->encoding) : -1);
     CLog::Log(LOGINFO, "MEDIAINFO-O3B5 sdr-output-report={} proof={} ticket={} "

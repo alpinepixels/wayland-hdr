@@ -286,6 +286,60 @@ struct VideoRealizedOutputObservation
          observed.authorization.settingsGeneration == settingsGeneration;
 }
 
+// Reporting-only: a same-contract REBOUND_ACTIVE (for example a new playback epoch or timeline
+// presented into the unchanged native PQ/linear lifetime) advances the coordinator's active
+// authorization without a new physical activation, so the platform's activation-time native
+// observation still names the predecessor authorization. Re-correlate it only with the exact
+// coordinator active record that owns the same proven physical lifetime: the same active owner
+// and output generation as the native proof, and the coordinator's retained exact target use
+// equal to the proof's storage target and the current PTA active target. The retained command
+// must be the very authorization the coordinator rebound to. Neither the target use nor the
+// command is synthesized: the target use is the coordinator's own physical correlation of this
+// active record, and the identity rules of IsActivePhysicalOutputEncodingForMediaInfo apply.
+[[nodiscard]] inline bool IsReboundNativePqOutputForMediaInfo(
+    const VideoRealizedOutputObservation& observed,
+    const ActiveOutputRecord& active,
+    const OutputPresentationAuthorization& retainedAuthorization,
+    const PresentationTargetUseCorrelation& activeTarget,
+    const VideoPictureIdentity& currentPicture,
+    uint64_t rendererGeneration,
+    uint64_t displayGeneration,
+    uint64_t settingsGeneration)
+{
+  if (!observed.IsActive() || observed.encoding != OutputSurfaceEncoding::PQ ||
+      !observed.nativePqProof || !observed.nativePqProof->IsValid() || !activeTarget.IsValid())
+    return false;
+  const auto& proof = *observed.nativePqProof;
+  const bool linearStorage = proof.storage.storage == VideoNativeOutputStorage::RGBA16_FLOAT;
+  if (proof.owner != active.ownerIdentity || proof.outputGeneration != active.outputGeneration ||
+      proof.storage.target != activeTarget || !active.IsDrawable() ||
+      active.targetUse != std::optional{activeTarget} ||
+      active.contracts.surface.encoding != OutputSurfaceEncoding::PQ ||
+      active.contracts.surface.channelDepth != (linearStorage ? 16 : 10) ||
+      active.contracts.participants != OutputParticipantComposition::VIDEO_GUI ||
+      !active.contracts.videoRenderTargetRequired ||
+      activeTarget.targetIdentity.output.surfaceEncoding != OutputSurfaceEncoding::PQ)
+    return false;
+  // A rebind that names a target use must name this one; one without a target use is the
+  // documented REQUEST_WITHOUT_TARGET_USE rebind that retains the active correlation.
+  if ((active.authorization.targetUse && *active.authorization.targetUse != activeTarget) ||
+      (retainedAuthorization.targetUse && *retainedAuthorization.targetUse != activeTarget))
+    return false;
+  if (!active.authorization.IsValid() || !retainedAuthorization.IsValid() ||
+      active.authorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      retainedAuthorization.owner != OutputAuthorizationOwner::PRESENTATION ||
+      !HasSameQualifiedPhysicalAuthorization(active.authorization, retainedAuthorization) ||
+      !currentPicture.IsPresentationAdmissible())
+    return false;
+  const auto& activated = active.authorization.identity;
+  return activated.epoch == currentPicture.epoch &&
+         activated.timelineGeneration == currentPicture.timelineGeneration &&
+         activated.sequence <= currentPicture.sequence &&
+         active.authorization.rendererGeneration == rendererGeneration &&
+         active.authorization.displayGeneration == displayGeneration &&
+         active.authorization.settingsGeneration == settingsGeneration;
+}
+
 // Reporting-only: a native SDR unset is not an HDR image description and
 // does not require its original authorization to have a targetUse. Require
 // the physical completion's exact PRESENTED target for a per-video UI claim.

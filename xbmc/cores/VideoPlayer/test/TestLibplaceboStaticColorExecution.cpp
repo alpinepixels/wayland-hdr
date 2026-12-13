@@ -2052,6 +2052,89 @@ TEST_F(LibplaceboStaticColorExecutionTest,
 }
 #endif
 
+TEST_F(LibplaceboStaticColorExecutionTest, JoinedNativePqAdmissionIsTheQualifiedPqProcessingSubset)
+{
+  // Dolby Vision 5, 8.1 and 7 (MEL: neutral NLQ) join exactly through their S08.3 contract.
+  for (const auto [classification, reshapeMode] :
+       {std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+                  DolbyVisionReshapeMode::REQUIRED},
+        std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+                  DolbyVisionReshapeMode::OPTIONAL_APPLY},
+        std::pair{VideoSourceClassification::DOLBY_VISION_PROFILE_7,
+                  DolbyVisionReshapeMode::REQUIRED}})
+  {
+    SCOPED_TRACE(static_cast<int>(classification));
+    auto request = DolbyVisionRequest(classification, reshapeMode);
+    if (classification == VideoSourceClassification::DOLBY_VISION_PROFILE_7)
+      request.source.dolbyVision->baseLayerCompatibility =
+          DolbyVisionBaseLayerCompatibility::HDR10_COMPATIBLE;
+    ASSERT_TRUE(request.source.IsStructurallyValid());
+    ASSERT_TRUE(IsS083DolbyVisionProcessingAdmitted(request));
+    EXPECT_TRUE(IsJoinedNativePqProcessingAdmitted(request));
+
+    auto direct = request; // P8.1 base-layer direct presentation stays conventional
+    direct.disposition = PolicyDisposition::SAFE_FALLBACK;
+    direct.execution = ColorExecutionDisposition::SAFE_FALLBACK;
+    direct.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+    EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(direct));
+
+    auto sdr = request; // the joined native-PQ class never covers an SDR output
+    sdr.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+    sdr.desiredOutput.mode = VideoOutputMode::SDR;
+    EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(sdr));
+
+    auto unqualified = request;
+    unqualified.execution = ColorExecutionDisposition::DIRECT;
+    EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(unqualified));
+
+    auto residual = request; // a mandatory residual without its FEL contract is not admitted
+    residual.source.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::REQUIRED;
+    EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(residual));
+  }
+
+  // Profiles outside the joined coverage keep the conventional route even where S08.3 admits.
+  for (const auto classification : {VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+                                    VideoSourceClassification::DOLBY_VISION_PROFILE_10})
+  {
+    const auto request = DolbyVisionRequest(classification, DolbyVisionReshapeMode::REQUIRED);
+    ASSERT_TRUE(IsS083DolbyVisionProcessingAdmitted(request));
+    EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(request));
+  }
+
+  // HLG converted to PQ joins through S08.2; HLG tone mapped to SDR does not.
+  auto hlg = SourceRequest(VideoSourceClassification::HLG, AVCOL_TRC_ARIB_STD_B67);
+  hlg.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  hlg.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  hlg.desiredOutput.renderTarget.peakLuminanceNits = 1000.0F;
+  hlg.desiredOutput.renderTarget.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  hlg.processing.toneMap = ToneMapMode::HLG_TO_PQ;
+  hlg.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+  hlg.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+  hlg.processing.colorMap.toneMapParameter = 1.0;
+  ASSERT_TRUE(IsS082Hdr10PlusOrHlgProcessingAdmitted(hlg));
+  EXPECT_TRUE(IsJoinedNativePqProcessingAdmitted(hlg));
+  auto hlgSdr = hlg;
+  hlgSdr.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  hlgSdr.desiredOutput.mode = VideoOutputMode::SDR;
+  hlgSdr.processing.toneMap = ToneMapMode::HLG_TO_SDR;
+  hlgSdr.processing.colorMap.mode = VideoColorMapMode::EXPLICIT_TONE_MAP;
+  hlgSdr.processing.colorMap.toneMapMethod = VideoToneMapMethod::REINHARD;
+  hlgSdr.processing.colorMap.toneMapParameter = 0.6;
+  EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(hlgSdr));
+
+  // HDR10 keeps its unchanged F13 R3 admission; SDR sources never join through the PQ class.
+  auto hdr10 = SourceRequest(VideoSourceClassification::HDR10, AVCOL_TRC_SMPTE2084);
+  hdr10.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  hdr10.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  EXPECT_TRUE(IsJoinedNativePqProcessingAdmitted(hdr10));
+  hdr10.safeFallbackExecution = SafeFallbackExecution::DIRECT_PRESENTATION;
+  EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(hdr10));
+  auto sdrSource = Request();
+  sdrSource.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+  sdrSource.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+  EXPECT_FALSE(IsJoinedNativePqProcessingAdmitted(sdrSource));
+}
+
 TEST_F(LibplaceboStaticColorExecutionTest, DolbyVisionNlqOrResidualNeverReachesLibplacebo)
 {
   auto request = DolbyVisionRequest(VideoSourceClassification::DOLBY_VISION_PROFILE_5,

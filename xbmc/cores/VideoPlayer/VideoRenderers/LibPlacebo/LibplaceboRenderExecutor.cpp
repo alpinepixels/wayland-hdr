@@ -10,6 +10,7 @@
 #include "utils/log.h"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <optional>
@@ -150,7 +151,19 @@ LibplaceboOperationStatus ToStatus(RendererCompletionProviderStatus status)
   }
 }
 
-std::string ImportedTextureIds(pl_gpu gpu, const LibplaceboImportedResourceBundle& bundle)
+enum class ImportedTextureApi
+{
+  NONE,
+  OPENGL,
+  VULKAN,
+};
+
+// Resource-identity diagnostics only. Each backend's unwrap entry point accepts only its own
+// textures: libplacebo reports a Vulkan texture handed to pl_opengl_unwrap as an invalid
+// pseudo-texture. Inspect with the executing backend's API, never across backends.
+std::string ImportedTextureIds(pl_gpu gpu,
+                               const LibplaceboImportedResourceBundle& bundle,
+                               ImportedTextureApi api)
 {
   std::ostringstream result;
   result << '[';
@@ -159,15 +172,25 @@ std::string ImportedTextureIds(pl_gpu gpu, const LibplaceboImportedResourceBundl
     if (index != 0)
       result << ',';
 
+    const pl_tex texture = bundle.planes[index].texture;
+    if (!texture || api == ImportedTextureApi::NONE)
+    {
+      result << 0;
+      continue;
+    }
+    if (api == ImportedTextureApi::VULKAN)
+    {
+      VkFormat format{};
+      VkImageUsageFlags usage{};
+      const VkImage image = pl_vulkan_unwrap(gpu, texture, &format, &usage);
+      // VkImage is a pointer on 64-bit and a uint64_t handle on 32-bit targets.
+      result << "0x" << std::hex << (uint64_t)(image) << std::dec;
+      continue;
+    }
     unsigned int target{};
     unsigned int framebuffer{};
     int internalFormat{};
-    const unsigned int texture =
-        bundle.planes[index].texture
-            ? pl_opengl_unwrap(gpu, bundle.planes[index].texture, &target, &internalFormat,
-                               &framebuffer)
-            : 0;
-    result << texture;
+    result << pl_opengl_unwrap(gpu, texture, &target, &internalFormat, &framebuffer);
   }
   result << ']';
   return result.str();
@@ -966,12 +989,19 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
 
     const auto& contributors = execution.contributors;
     const auto enhancementResource = enhancementLease->auxiliaryIdentity;
+    const ImportedTextureApi textureApi =
+        nativeVulkanTextureAccess ? ImportedTextureApi::VULKAN
+        : snapshot.executionContext.backendType ==
+                  KODI::RENDERING::GraphicsBackendType::OPENGL
+            ? ImportedTextureApi::OPENGL
+            : ImportedTextureApi::NONE;
     const std::string primaryTextures = FelResourceIdentityDiagnosticsEnabled()
-                                            ? ImportedTextureIds(snapshot.gpu, sourceFrame.Imported())
+                                            ? ImportedTextureIds(snapshot.gpu, sourceFrame.Imported(), textureApi)
                                             : "<disabled>";
     const std::string enhancementTextures =
         FelResourceIdentityDiagnosticsEnabled()
-            ? ImportedTextureIds(snapshot.gpu, source.prepared->Frames().back().Imported())
+            ? ImportedTextureIds(snapshot.gpu, source.prepared->Frames().back().Imported(),
+                                 textureApi)
             : "<disabled>";
     KODI_VIDEO_DIAGNOSTIC_LOGF(
         LOGDEBUG,

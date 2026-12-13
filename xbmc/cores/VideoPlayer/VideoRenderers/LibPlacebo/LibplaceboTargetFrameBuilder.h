@@ -68,6 +68,15 @@ struct LibplaceboTargetFrameBuildResult
 [[nodiscard]] bool IsS084DolbyVisionFelProcessingAdmitted(
     const KODI::VIDEO::VideoColorRenderRequest& request);
 
+/* The single admission class for the joined producer into the native PQ output (packed ST 2084
+ * or linear FP16). HDR10 keeps its qualified F13 R3 admission unchanged. HDR10+, HLG and Dolby
+ * Vision profile 5, 8.1 and 7 (MEL, or FEL with its mandatory enhancement contributor) join
+ * exactly when the executor's own S08.2/S08.3 or S08.4 processing contract admits the request.
+ * Safe-fallback executions (for example a P8.1 base-layer direct presentation) remain on the
+ * conventional route. */
+[[nodiscard]] bool IsJoinedNativePqProcessingAdmitted(
+    const KODI::VIDEO::VideoColorRenderRequest& request);
+
 class CLibplaceboTargetFrameBuilder
 {
 public:

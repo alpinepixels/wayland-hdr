@@ -4717,6 +4717,22 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_EQ(graph->AdmitDeferredJoinedSourceOwned(
                   claim, picture, KODI::VIDEO::QualifiedVideoExecution::Process(color, wrong),
                   field, 64, 36), LibplaceboOperationStatus::INVALID_REQUEST);
+    // F14: an enhancement contributor is admitted only as the exact layered Dolby Vision FEL
+    // source (S08.4 request, required auxiliary resource and the picture's own contributor). On
+    // any other execution it is a foreign contributor and nothing is retained.
+    auto foreignEnhancement = contributors;
+    foreignEnhancement.enhancement = KODI::VIDEO::EnhancedVideoContributorExecutionFacts{
+        {source.sequence, source.timelineGeneration}, 1, 0.0, 0.0, sourceState};
+    EXPECT_NE(graph->AdmitDeferredJoinedSourceOwned(
+                  claim, picture,
+                  KODI::VIDEO::QualifiedVideoExecution::Process(color, foreignEnhancement), field,
+                  64, 36),
+              LibplaceboOperationStatus::SUCCESS);
+    {
+      const auto rejectedState = graph->ObserveProducerStateOwned(claim);
+      ASSERT_TRUE(rejectedState.facts);
+      EXPECT_FALSE(rejectedState.facts->deferredJoinedTicket);
+    }
     ASSERT_EQ(graph->AdmitDeferredJoinedSourceOwned(claim, picture, execution, field, 64, 36),
               LibplaceboOperationStatus::SUCCESS);
     const auto state = graph->ObserveProducerStateOwned(claim);

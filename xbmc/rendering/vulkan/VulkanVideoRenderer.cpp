@@ -1670,12 +1670,10 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
   }();
   const bool joinedSdr = color.source.classification == KODI::VIDEO::VideoSourceClassification::SDR &&
                          color.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709;
+  // Every qualified native-PQ source class (HDR10, HDR10+, HLG, Dolby Vision 5/8.1/7 MEL+FEL)
+  // uses the one joined producer; the class is the executor's own admission, not a new route.
   const bool joinedPq = joinedPqEnabled && execution.ProcessRequest() &&
-      color.source.classification == KODI::VIDEO::VideoSourceClassification::HDR10 &&
-      color.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
-      color.execution == KODI::VIDEO::ColorExecutionDisposition::QUALIFIED &&
-      color.disposition == KODI::VIDEO::PolicyDisposition::SUPPORTED &&
-      color.safeFallbackExecution == KODI::VIDEO::SafeFallbackExecution::NONE;
+      KODI::VIDEO::LIBPLACEBO::IsJoinedNativePqProcessingAdmitted(color);
   LibplaceboRenderResult render;
   std::shared_ptr<const VulkanRuntimeVideoGraph::ProcessingReexecutionInputs> retainedInputs;
   bool deferredAdmission = false;

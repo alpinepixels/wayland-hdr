@@ -28,6 +28,11 @@
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboCompletionProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/VulkanLibplaceboRenderExecution.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/VideoColorStateFFmpeg.h"
+#include "cores/VideoPlayer/SecondaryVideoContributor.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboHdr10PlusCapability.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
+#include "cores/VideoPlayer/test/VideoColorPolicyTestSources.h"
+#include "rendering/vulkan/VulkanColorOperations.h"
 
 #include <algorithm>
 #include <array>
@@ -50,6 +55,11 @@
 #include <vulkan/vulkan_wayland.h>
 #include <wayland-client-core.h>
 #include <wayland-client-protocol.h>
+
+extern "C"
+{
+#include <libavutil/frame.h>
+}
 
 using namespace KODI::RENDERING;
 using namespace KODI::RENDERING::VULKAN;
@@ -293,6 +303,139 @@ VideoColorRenderRequest SdrRequest(uint32_t sourceWidth = Width, uint32_t source
   request.processing.colorMap.mode = VideoColorMapMode::LIBPLACEBO_DEFAULTS;
   request.outputProcessingIntent.reset();
   return request;
+}
+
+// The HDR source classes the one joined producer serves. HDR10 keeps its F13 R3 fixture; every
+// other class is resolved through the production colour policy and the Vulkan executor's own
+// operation admission, so the producer runs exactly the contract playback would request.
+enum class JoinedHdrClass
+{
+  HDR10,
+  HLG,
+  DV_P5,
+  DV_P81,
+  DV_P7_MEL,
+  DV_P7_FEL,
+};
+
+constexpr bool IsDolbyVisionJoinedClass(JoinedHdrClass value)
+{
+  return value == JoinedHdrClass::DV_P5 || value == JoinedHdrClass::DV_P81 ||
+         value == JoinedHdrClass::DV_P7_MEL || value == JoinedHdrClass::DV_P7_FEL;
+}
+
+const char* JoinedHdrClassName(JoinedHdrClass value)
+{
+  switch (value)
+  {
+    case JoinedHdrClass::HDR10:
+      return "HDR10";
+    case JoinedHdrClass::HLG:
+      return "HLG";
+    case JoinedHdrClass::DV_P5:
+      return "DV_P5";
+    case JoinedHdrClass::DV_P81:
+      return "DV_P8.1";
+    case JoinedHdrClass::DV_P7_MEL:
+      return "DV_P7_MEL";
+    case JoinedHdrClass::DV_P7_FEL:
+      return "DV_P7_FEL";
+  }
+  return "UNKNOWN";
+}
+
+// The structurally valid source facts of each class (the shared policy-test sources), carried on
+// this fixture's software layout, then resolved by ResolveVideoColorPolicy against the actual
+// Vulkan graph capability description. Nothing about the processing request is hand-populated.
+void ResolveJoinedHdrSource(VideoColorRenderRequest& color,
+                            JoinedHdrClass value,
+                            uint32_t sourceWidth,
+                            uint32_t sourceHeight,
+                            float rpuMaximumPqY = 0.75F)
+{
+  using namespace KODI::VIDEO::TEST;
+  VideoSourceColorState facts;
+  switch (value)
+  {
+    case JoinedHdrClass::HDR10:
+      facts = Source(VideoSourceClassification::HDR10);
+      break;
+    case JoinedHdrClass::HLG:
+      facts = Source(VideoSourceClassification::HLG);
+      break;
+    case JoinedHdrClass::DV_P5:
+      facts = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_5);
+      break;
+    case JoinedHdrClass::DV_P81:
+      facts = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_8_1);
+      break;
+    case JoinedHdrClass::DV_P7_MEL:
+      facts = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);
+      facts.dolbyVision->enhancementLayerPresent = true;
+      facts.dolbyVision->residualRequirement = DolbyVisionResidualRequirement::NONE;
+      facts.dolbyVisionReshape.residualDisabled = true;
+      break;
+    case JoinedHdrClass::DV_P7_FEL:
+      facts = WithRequiredProfile7FelNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7));
+      facts.dolbyVision->enhancementLayerPresent = true;
+      break;
+  }
+  if (IsDolbyVisionJoinedClass(value))
+    facts.dolbyVisionLuminance.maximumPqY = rpuMaximumPqY;
+  auto source = BuildUnknownVideoSourceColorState(sourceWidth, sourceHeight, sourceWidth,
+                                                  sourceHeight, AV_PIX_FMT_YUV420P10LE,
+                                                  facts.encoding);
+  source.classification = facts.classification;
+  source.dynamicMetadata = facts.dynamicMetadata;
+  source.dolbyVision = facts.dolbyVision;
+  source.dolbyVisionReshape = facts.dolbyVisionReshape;
+  source.dolbyVisionLuminance = facts.dolbyVisionLuminance;
+  ASSERT_TRUE(source.IsStructurallyValid()) << JoinedHdrClassName(value);
+
+  RendererColorCapabilities renderer;
+  renderer.generation = color.rendererGeneration;
+  renderer.sourceImport = SourceImportCapability::PROGRESSIVE_IMPORTABLE;
+  renderer.renderTargetMode = VideoRenderTargetColorState::TargetMode::LINEAR_COMPOSITION_OUTPUT;
+  renderer.hlg = HlgProcessingCapability::CONVERT_TO_PQ_OR_SDR;
+  renderer.pqToneMapping = true;
+  const VulkanColorOperationFacts operationFacts{
+      true, DolbyVisionProcessingCapability::RESIDUAL_FEL,
+      KODI::VIDEO::LIBPLACEBO::LibplaceboHdr10PlusCapability(), false};
+  ApplyVulkanColorOperationCapabilities(renderer, operationFacts);
+  renderer.hdr10SignalContainment = operationFacts.hdr10SignalContainment;
+  renderer.dolbyVision = operationFacts.dolbyVision;
+  renderer.hdr10Plus = operationFacts.hdr10Plus;
+
+  DisplayColorCapabilities display;
+  display.generation = color.displayGeneration;
+  display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
+  display.hdrEnabled = true;
+  display.pqBt2020 = true;
+  display.minimumLuminanceNits = 1e-6F;
+  display.peakLuminanceNits = 1000.0F;
+  display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;
+  VideoColorPolicySettings settings;
+  settings.generation = color.settingsGeneration;
+
+  const auto policy =
+      ResolveVideoColorPolicy({source, SourceScanMode::PROGRESSIVE}, renderer, display, settings);
+  color.source = source;
+  color.disposition = policy.disposition;
+  color.execution = policy.execution;
+  color.safeFallbackExecution = policy.safeFallbackExecution;
+  color.reason = policy.reason;
+  color.processing = policy.processing;
+  color.desiredOutput = policy.desiredOutput;
+  color.desiredOutput.renderTarget.minimumLuminanceNits = 1e-6F;
+  color.outputEnvironment->guiReferenceWhiteNits = 219.7096F;
+  color.outputProcessingIntent.reset();
+  ASSERT_TRUE(color.IsGenerationQualified()) << JoinedHdrClassName(value);
+  ASSERT_EQ(AdmitVulkanColorOperation(color, operationFacts),
+            VulkanColorOperationAdmission::ADMITTED)
+      << JoinedHdrClassName(value);
+  ASSERT_TRUE(IsJoinedNativePqProcessingAdmitted(color)) << JoinedHdrClassName(value);
+  ASSERT_EQ(IsS084DolbyVisionFelProcessingAdmitted(color), value == JoinedHdrClass::DV_P7_FEL)
+      << JoinedHdrClassName(value);
 }
 
 pl_frame YuvFrame(const std::array<pl_tex, 3>& planes)
@@ -1606,7 +1749,21 @@ TEST(VulkanLibplaceboCompositionHost,
     bool scaled;
     bool partial{};
     bool hdr10{};
+    JoinedHdrClass hdrClass{JoinedHdrClass::HDR10};
   };
+  // F14: every further qualified HDR class through the same joined producer, into both native
+  // HDR storages, at native size and scaled into a letterboxed/pillarboxed partial canvas.
+  int dynamicHdrWrites = 0;
+  int dynamicLinearHdrWrites = 0;
+  int dynamicPackedPqWrites = 0;
+  int dynamicPartialWrites = 0;
+  int dynamicHdrPublications = 0;
+  int dynamicHdrRecoveries = 0;
+  int dynamicMetadataRecoveryRejections = 0;
+  int felJoinedWrites = 0;
+  int felJoinedRecoveries = 0;
+  int felForeignEnhancementRejections = 0;
+  std::set<JoinedHdrClass> dynamicClassesWritten;
   int hdr10Writes = 0;
   int hdr10Publications = 0;
   int pqRecoveries = 0;
@@ -1617,7 +1774,7 @@ TEST(VulkanLibplaceboCompositionHost,
   int scaledRecoveries = 0;
   int partialWrites = 0;
   int partialRecoveries = 0;
-  for (const auto& [format, directRoute, scaled, partial, hdr10] :
+  for (const auto& [format, directRoute, scaled, partial, hdr10, hdrClass] :
        {ProducerCase{VK_FORMAT_R8G8B8A8_UNORM, false, false},
         ProducerCase{VK_FORMAT_B8G8R8A8_UNORM, false, false},
         ProducerCase{VK_FORMAT_B8G8R8A8_UNORM, true, false},
@@ -1630,8 +1787,33 @@ TEST(VulkanLibplaceboCompositionHost,
         ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, true, true, true},
         // Native linear FP16 storage of the same joined HDR10 product, full and letterboxed.
         ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, false, false, true},
-        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, true, true, true}})
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, true, true, true},
+        // HLG converted to PQ, packed and linear, letterboxed.
+        ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, false, false, true,
+                     JoinedHdrClass::HLG},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, true, true, true, JoinedHdrClass::HLG},
+        // Dolby Vision profile 5 (IPT reconstruction), profile 8.1 and profile 7 MEL.
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, false, false, true,
+                     JoinedHdrClass::DV_P5},
+        ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, true, true, true,
+                     JoinedHdrClass::DV_P5},
+        ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, false, false, true,
+                     JoinedHdrClass::DV_P81},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, true, true, true,
+                     JoinedHdrClass::DV_P81},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, false, false, true,
+                     JoinedHdrClass::DV_P7_MEL},
+        // Dolby Vision profile 7 FEL with both contributors: BL primary and mandatory EL.
+        ProducerCase{VK_FORMAT_A2B10G10R10_UNORM_PACK32, false, false, false, true,
+                     JoinedHdrClass::DV_P7_FEL},
+        ProducerCase{VK_FORMAT_R16G16B16A16_SFLOAT, false, true, true, true,
+                     JoinedHdrClass::DV_P7_FEL}})
   {
+    SCOPED_TRACE(testing::Message() << "format=" << format << " hdr=" << hdr10
+                                    << " class=" << JoinedHdrClassName(hdrClass)
+                                    << " scaled=" << scaled << " partial=" << partial);
+    const bool dynamicHdr = hdr10 && hdrClass != JoinedHdrClass::HDR10;
+    const bool fel = hdr10 && hdrClass == JoinedHdrClass::DV_P7_FEL;
     const uint32_t sourceWidth = (scaled || partial) ? Width / 2 : Width;
     const uint32_t sourceHeight = (scaled || partial) ? Height / 2 : Height;
     ProducerHostBuffer buffer(sourceWidth, sourceHeight, hdr10);
@@ -1709,7 +1891,12 @@ TEST(VulkanLibplaceboCompositionHost,
     const auto image = output.View().image;
     auto color = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || linearHdr
                      ? PqRequest(sourceWidth, sourceHeight) : SdrRequest(sourceWidth, sourceHeight);
-    if (hdr10)
+    if (dynamicHdr)
+    {
+      ResolveJoinedHdrSource(color, hdrClass, sourceWidth, sourceHeight);
+      ASSERT_FALSE(HasFailure());
+    }
+    else if (hdr10)
     {
       const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
           AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
@@ -1738,6 +1925,41 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(ticket.IsValid());
     QualifiedVideoExecutionContributors contributors;
     contributors.presentationWorkTicket = ticket;
+    // FEL: the decoded EL is the picture's own exact enhancement contributor, imported by the
+    // same software importer's secondary contributor path playback uses.
+    ILibplaceboFrameImporter* const secondaryImporter = fel ? &importer : nullptr;
+    if (fel)
+    {
+      picture.sourceContributorIdentity = {color.identity.sequence,
+                                           color.identity.timelineGeneration};
+      OwnedSecondaryVideoContributorFrame decodedEnhancement{av_frame_alloc()};
+      ASSERT_NE(decodedEnhancement, nullptr);
+      decodedEnhancement->format = AV_PIX_FMT_YUV420P10LE;
+      decodedEnhancement->width = static_cast<int>(sourceWidth);
+      decodedEnhancement->height = static_cast<int>(sourceHeight);
+      ASSERT_EQ(av_frame_get_buffer(decodedEnhancement.get(), 32), 0);
+      for (int plane = 0; plane < 3; ++plane)
+      {
+        const int rows = plane == 0 ? static_cast<int>(sourceHeight)
+                                    : static_cast<int>(sourceHeight) / 2;
+        for (int row = 0; row < rows; ++row)
+        {
+          auto* const line = reinterpret_cast<uint16_t*>(decodedEnhancement->data[plane] +
+                                                         row * decodedEnhancement->linesize[plane]);
+          std::fill(line, line + decodedEnhancement->linesize[plane] / 2, uint16_t{512});
+        }
+      }
+      auto enhancement = SecondaryVideoContributorFrame::Create(
+          picture.sourceContributorIdentity, std::move(decodedEnhancement), {}, color.source, 3);
+      ASSERT_TRUE(enhancement.IsCreated());
+      picture.enhancementContributor =
+          std::make_shared<SecondaryVideoContributorFrame>(std::move(*enhancement.contributor));
+      contributors.primary = picture.sourceContributorIdentity;
+      contributors.enhancement = EnhancedVideoContributorExecutionFacts{
+          picture.enhancementContributor->GetIdentity(),
+          picture.enhancementContributor->GetFacts().decoderEpoch, 0.0, 0.0,
+          picture.enhancementContributor->GetColorState()};
+    }
     DirectVideoExecutionAuthorization direct;
     if (directRoute)
     {
@@ -1764,6 +1986,8 @@ TEST(VulkanLibplaceboCompositionHost,
                                        : QualifiedVideoExecution::Process(color, contributors);
     ASSERT_TRUE(execution.IsGenerationQualified());
     ASSERT_EQ(execution.DirectAuthorization() != nullptr, directRoute);
+    ASSERT_EQ(execution.resources.auxiliary.requirement == QualifiedVideoResourceRequirement::REQUIRED,
+              fel);
     const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL,
                                                   RendererFieldPass::FRAME};
     const bool pq = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || linearHdr;
@@ -1832,7 +2056,7 @@ TEST(VulkanLibplaceboCompositionHost,
           {ticket.presentationTargetGeneration}, ticket.presentationTargetIdentity};
       const auto rejectBeforeIssue = [&]() {
         const auto rejected = producer.ExecuteProduction(picture, execution, field, color, importer,
-            sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
+            sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &destination);
         EXPECT_EQ(rejected.status, LibplaceboOperationStatus::UNSUPPORTED);
         EXPECT_TRUE(output.IsValid());
         EXPECT_TRUE(guiLease->IsValid());
@@ -1851,7 +2075,7 @@ TEST(VulkanLibplaceboCompositionHost,
     {
       destination.videoRectangle = TargetPixelBounds{16, 30, Width + 1, Height - 30};
       const auto bad = producer.ExecuteProduction(picture, execution, field, color, importer,
-          sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
+          sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &destination);
       EXPECT_EQ(bad.status, LibplaceboOperationStatus::UNSUPPORTED);
       EXPECT_TRUE(guiLease->IsValid());
       EXPECT_TRUE(output.IsValid());
@@ -1860,7 +2084,7 @@ TEST(VulkanLibplaceboCompositionHost,
     }
     ++destination.ticket.identity.value;
     const auto rejected = producer.ExecuteProduction(picture, execution, field, color, importer,
-        sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
+        sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &destination);
     EXPECT_EQ(rejected.status, LibplaceboOperationStatus::UNSUPPORTED);
     EXPECT_TRUE(guiLease->IsValid());
     EXPECT_TRUE(output.IsValid());
@@ -1868,7 +2092,7 @@ TEST(VulkanLibplaceboCompositionHost,
     destination.ticket = ticket;
     ++destination.binding.transform.outputWidth;
     const auto wrongTransform = producer.ExecuteProduction(picture, execution, field, color,
-        importer, sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
+        importer, sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &destination);
     EXPECT_EQ(wrongTransform.status, LibplaceboOperationStatus::UNSUPPORTED);
     EXPECT_TRUE(guiLease->IsValid());
     EXPECT_TRUE(output.IsValid());
@@ -1880,7 +2104,7 @@ TEST(VulkanLibplaceboCompositionHost,
       destination.binding.transform.channelDepth = 8;
       const auto beforeReads = buffer.PlaneReads();
       const auto wrongTransfer = producer.ExecuteProduction(picture, execution, field, color,
-          importer, sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
+          importer, sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &destination);
       EXPECT_EQ(wrongTransfer.status, LibplaceboOperationStatus::UNSUPPORTED);
       EXPECT_EQ(buffer.PlaneReads(), beforeReads);
       EXPECT_TRUE(guiLease->IsValid());
@@ -1889,7 +2113,7 @@ TEST(VulkanLibplaceboCompositionHost,
       destination.binding.transform = transform;
     }
     const auto rendered = producer.ExecuteProduction(picture, execution, field, color, importer,
-        sourceWidth, sourceHeight, 1, nullptr, nullptr, &destination);
+        sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &destination);
     // The importer retains its own source ownership if accepted; remove the fixture's alias.
     picture.videoBuffer = nullptr;
     ASSERT_EQ(rendered.status, LibplaceboOperationStatus::SUCCESS)
@@ -1899,7 +2123,20 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(rendered.completion);
     EXPECT_EQ(g_processedAllocationAttempts, 0U);
     EXPECT_EQ(rendered.joinedPqDomainBounded, pq);
-    if (linearHdr)
+    if (dynamicHdr)
+    {
+      ++dynamicHdrWrites;
+      if (linearHdr)
+        ++dynamicLinearHdrWrites;
+      else
+        ++dynamicPackedPqWrites;
+      if (partial)
+        ++dynamicPartialWrites;
+      if (fel)
+        ++felJoinedWrites;
+      dynamicClassesWritten.insert(hdrClass);
+    }
+    else if (linearHdr)
       ++linearHdrWrites;
     else if (hdr10)
       ++hdr10Writes;
@@ -2000,7 +2237,7 @@ TEST(VulkanLibplaceboCompositionHost,
       const auto before = foundation->Completion().LastAllocatedValue();
       picture.videoBuffer = &buffer;
       const auto refused = producer.ExecuteProduction(picture, execution, field, color, importer,
-          sourceWidth, sourceHeight, 1, nullptr, nullptr, &premature);
+          sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &premature);
       picture.videoBuffer = nullptr;
       EXPECT_EQ(refused.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(refused.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
@@ -2062,10 +2299,11 @@ TEST(VulkanLibplaceboCompositionHost,
         EXPECT_TRUE(published->ExactPresentationOutputIdentity());
         EXPECT_EQ(published->view.image, image);
         if (linearHdr)
-        {
           EXPECT_EQ(published->view.format, VK_FORMAT_R16G16B16A16_SFLOAT);
+        if (dynamicHdr)
+          ++dynamicHdrPublications;
+        else if (linearHdr)
           ++linearHdrPublications;
-        }
         else if (hdr10)
           ++hdr10Publications;
         ASSERT_EQ(published->lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
@@ -2116,26 +2354,71 @@ TEST(VulkanLibplaceboCompositionHost,
       ASSERT_GT(planeReads, 0U);
       picture.videoBuffer = &buffer;
       auto duplicate = producer.ExecuteProduction(picture, execution, field, color, importer,
-          sourceWidth, sourceHeight, 1, nullptr, nullptr, &recovery);
+          sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &recovery);
       EXPECT_EQ(duplicate.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(duplicate.rejectionPredicate, "JOINED_RECOVERY_REQUIRES_EXACT_RETIRED_OUTPUT");
       recovery.retiredOutput = receipt->outputHandle;
       ++recovery.retiredOutput->targetGeneration;
       auto wrong = producer.ExecuteProduction(picture, execution, field, color, importer,
-          sourceWidth, sourceHeight, 1, nullptr, nullptr, &recovery);
+          sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &recovery);
       EXPECT_EQ(wrong.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(wrong.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
       EXPECT_EQ(foundation->Completion().LastAllocatedValue(), marker);
       EXPECT_TRUE(recoveryGui->IsValid());
       EXPECT_TRUE(recovered.IsValid());
       recovery.retiredOutput = receipt->outputHandle;
+      if (dynamicHdr && IsDolbyVisionJoinedClass(hdrClass))
+      {
+        // A different frame's RPU (here a changed per-frame maximum PQ and payload) can never be
+        // rendered under this picture's retained ticket and slot.
+        auto foreignMetadata = color;
+        foreignMetadata.source.dolbyVisionLuminance.maximumPqY = 0.5F;
+        foreignMetadata.source.dynamicMetadata.dolbyVisionRpu.payload.push_back(0x5a);
+        const auto foreignExecution = QualifiedVideoExecution::Process(foreignMetadata, contributors);
+        ASSERT_TRUE(foreignExecution.IsGenerationQualified());
+        const auto metadataRejected = producer.ExecuteProduction(picture, foreignExecution, field,
+            foreignMetadata, importer, sourceWidth, sourceHeight, 1, secondaryImporter, nullptr,
+            &recovery);
+        EXPECT_NE(metadataRejected.status, LibplaceboOperationStatus::SUCCESS)
+            << metadataRejected.rejectionPredicate;
+        EXPECT_EQ(foundation->Completion().LastAllocatedValue(), marker);
+        EXPECT_EQ(buffer.PlaneReads(), planeReads);
+        EXPECT_TRUE(recoveryGui->IsValid());
+        EXPECT_TRUE(recovered.IsValid());
+        ++dynamicMetadataRecoveryRejections;
+      }
+      if (fel)
+      {
+        // A foreign (re-decoded, other-epoch) EL is not the retained enhancement contributor.
+        auto foreign = contributors;
+        ++foreign.enhancement->decoderEpoch;
+        const auto foreignExecution = QualifiedVideoExecution::Process(color, foreign);
+        ASSERT_TRUE(foreignExecution.IsGenerationQualified());
+        {
+          const auto enhancementRejected = producer.ExecuteProduction(picture, foreignExecution,
+              field, color, importer, sourceWidth, sourceHeight, 1, secondaryImporter, nullptr,
+              &recovery);
+          EXPECT_NE(enhancementRejected.status, LibplaceboOperationStatus::SUCCESS)
+              << enhancementRejected.rejectionPredicate;
+          EXPECT_EQ(foundation->Completion().LastAllocatedValue(), marker);
+          EXPECT_TRUE(recoveryGui->IsValid());
+          EXPECT_TRUE(recovered.IsValid());
+        }
+        ++felForeignEnhancementRejections;
+      }
       const auto rerendered = producer.ExecuteProduction(picture, execution, field, color, importer,
-          sourceWidth, sourceHeight, 1, nullptr, nullptr, &recovery);
+          sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &recovery);
       picture.videoBuffer = nullptr;
       ASSERT_EQ(rerendered.status, LibplaceboOperationStatus::SUCCESS) << rerendered.rejectionPredicate;
       ASSERT_EQ(rerendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
       EXPECT_EQ(rerendered.joinedPqDomainBounded, pq);
-      if (linearHdr)
+      if (dynamicHdr)
+      {
+        ++dynamicHdrRecoveries;
+        if (fel)
+          ++felJoinedRecoveries;
+      }
+      else if (linearHdr)
         ++linearHdrRecoveries;
       else if (pq)
         ++pqRecoveries;
@@ -2200,7 +2483,7 @@ TEST(VulkanLibplaceboCompositionHost,
       replay.activeTarget = destination.activeTarget;
       picture.videoBuffer = &buffer;
       const auto staleRecovery = producer.ExecuteProduction(picture, execution, field, color, importer,
-          sourceWidth, sourceHeight, 1, nullptr, nullptr, &replay);
+          sourceWidth, sourceHeight, 1, secondaryImporter, nullptr, &replay);
       picture.videoBuffer = nullptr;
       EXPECT_EQ(staleRecovery.status, LibplaceboOperationStatus::STALE_RESOURCE);
       EXPECT_EQ(staleRecovery.rejectionPredicate, "JOINED_RECOVERY_RETIREMENT_NOT_EXACT");
@@ -2271,7 +2554,30 @@ TEST(VulkanLibplaceboCompositionHost,
   RecordProperty("g3_linear_hdr_joined_writes", linearHdrWrites);
   RecordProperty("g3_linear_hdr_joined_publications", linearHdrPublications);
   RecordProperty("g3_linear_hdr_same_ticket_recoveries", linearHdrRecoveries);
-  EXPECT_EQ(producerWrites, 12);
+  // F14 joined HDR coverage: HLG, DV P5, P8.1, P7 MEL and P7 FEL (both contributors), into
+  // packed PQ and native linear FP16, full canvas and scaled partial canvas.
+  EXPECT_EQ(dynamicHdrWrites, 9);
+  EXPECT_EQ(dynamicLinearHdrWrites, 5);
+  EXPECT_EQ(dynamicPackedPqWrites, 4);
+  EXPECT_EQ(dynamicPartialWrites, 4);
+  EXPECT_EQ(dynamicHdrPublications, 9);
+  EXPECT_EQ(dynamicHdrRecoveries, 9);
+  EXPECT_EQ(dynamicMetadataRecoveryRejections, 7);
+  EXPECT_EQ(felJoinedWrites, 2);
+  EXPECT_EQ(felJoinedRecoveries, 2);
+  EXPECT_EQ(felForeignEnhancementRejections, 2);
+  EXPECT_EQ(dynamicClassesWritten.size(), 5U);
+  RecordProperty("f14_joined_dynamic_hdr_writes", dynamicHdrWrites);
+  RecordProperty("f14_joined_dynamic_linear_fp16_writes", dynamicLinearHdrWrites);
+  RecordProperty("f14_joined_dynamic_packed_pq_writes", dynamicPackedPqWrites);
+  RecordProperty("f14_joined_dynamic_partial_writes", dynamicPartialWrites);
+  RecordProperty("f14_joined_dynamic_publications", dynamicHdrPublications);
+  RecordProperty("f14_joined_dynamic_same_ticket_recoveries", dynamicHdrRecoveries);
+  RecordProperty("f14_joined_metadata_recovery_rejections", dynamicMetadataRecoveryRejections);
+  RecordProperty("f14_joined_fel_writes", felJoinedWrites);
+  RecordProperty("f14_joined_fel_recoveries", felJoinedRecoveries);
+  RecordProperty("f14_joined_fel_foreign_enhancement_rejections", felForeignEnhancementRejections);
+  EXPECT_EQ(producerWrites, 21);
   EXPECT_EQ(directProducerWrites, 4);
   EXPECT_EQ(directRecoveries, 4);
   EXPECT_EQ(linearWrites, 4);
@@ -2288,10 +2594,10 @@ TEST(VulkanLibplaceboCompositionHost,
   RecordProperty("g3_linear_mismatched_realizations_rejected", linearMismatchedRealizationsRejected);
   RecordProperty("g3_joined_direct_producer_writes", directProducerWrites);
   RecordProperty("g3_joined_direct_recoveries", directRecoveries);
-  EXPECT_EQ(sameTicketRecoveries, 12);
-  EXPECT_EQ(sameTicketImportReuses, 12);
+  EXPECT_EQ(sameTicketRecoveries, 21);
+  EXPECT_EQ(sameTicketImportReuses, 21);
   EXPECT_EQ(g_processedAllocationAttempts, 0U);
-  EXPECT_EQ(publishedProducts, 8);
+  EXPECT_EQ(publishedProducts, 17);
   EXPECT_EQ(unqualifiedPqProducts, 0);
   RecordProperty("g3_joined_product_publications", publishedProducts);
   RecordProperty("g3_joined_pq_interval_rejections", unqualifiedPqProducts);
