@@ -491,6 +491,11 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
   request.preferRenderableLinearHdr = !gamescope && m_pqPresentationPrepared &&
       m_realization.IsLinearHdrStorage() && request.acquiredImageReleaseEnabled &&
       renderableRequested && std::string_view{renderableRequested} == "1";
+  request.preferRenderablePackedPq = !gamescope && m_pqPresentationPrepared &&
+      request.presentationContract.signal == VulkanWaylandPresentationSignal::PQ &&
+      request.presentationContract.IsDirectHdrStorage(request.format, request.colorSpace) &&
+      request.acquiredImageReleaseEnabled && renderableRequested &&
+      std::string_view{renderableRequested} == "1";
   request.physicalDevice = m_foundation->Device().PhysicalDevice();
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;

@@ -189,7 +189,7 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ClaimDirectWrite(
   // an unauthorized present. The copy route remains available without this capability.
   if (!swapchain.AcquiredImageReleaseEnabled() ||
       (contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR &&
-       contract.signal != VulkanWaylandPresentationSignal::HDR_LINEAR) ||
+       !contract.IsDirectHdrStorage(swapchain.Format(), swapchain.ColorSpace())) ||
       contract.requiredImageUsage != VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE ||
       !contract.IsValidFor(swapchain.Format(), swapchain.ColorSpace()))
     return VulkanWaylandFrameStatus::INVALID_REQUEST;

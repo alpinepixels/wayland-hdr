@@ -5169,7 +5169,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
       if (!ready || mode != NativeFrameProgressMode::PRESENTATION_OWNER || !IsActive() ||
           !m_videoFrameExpected || permit || !presentationFeedbackId ||
           !feedbackOwner.beginIssue || !permitCallbacks.reserveIssue ||
-          !m_outputTransform.IsLinearHdr() || !m_candidateImageDescription ||
+          !m_outputTransform.nativePqPolicy.has_value() || !m_candidateImageDescription ||
           !m_native.wayland->Target().IsReady() || !graph.CanAcceptDirect())
         return result;
       const auto& native = m_native.wayland->Target().Identity();

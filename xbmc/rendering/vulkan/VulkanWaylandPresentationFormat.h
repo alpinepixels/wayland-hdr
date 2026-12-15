@@ -91,7 +91,9 @@ struct VulkanWaylandPresentationFormatContract
     const auto pairedColorSpace = KodiOwnedVulkanWaylandColorSpace(wsiColorAuthority);
     const bool validUsage = requiredImageUsage == VULKAN_WAYLAND_COPY_IMAGE_USAGE ||
         ((signal == VulkanWaylandPresentationSignal::SDR_LINEAR ||
-          signal == VulkanWaylandPresentationSignal::HDR_LINEAR) &&
+          signal == VulkanWaylandPresentationSignal::HDR_LINEAR ||
+          (signal == VulkanWaylandPresentationSignal::PQ && !gamescopePq &&
+           range == KODI::VIDEO::OutputColorRange::FULL)) &&
          requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
     if ((!gamescopePq && (!pairedColorSpace || colorSpace != *pairedColorSpace)) ||
         (gamescopePq && colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) ||
@@ -139,6 +141,15 @@ struct VulkanWaylandPresentationFormatContract
            (range == KODI::VIDEO::OutputColorRange::FULL ||
             range == KODI::VIDEO::OutputColorRange::LIMITED) &&
            format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && requireOpaqueComposite;
+  }
+
+  //! Native HDR direct writes require a full-range Kodi-owned signal.
+  [[nodiscard]] bool IsDirectHdrStorage(VkFormat format, VkColorSpaceKHR colorSpace) const noexcept
+  {
+    return (signal == VulkanWaylandPresentationSignal::HDR_LINEAR ||
+            signal == VulkanWaylandPresentationSignal::PQ) &&
+           wsiColorAuthority != VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ &&
+           range == KODI::VIDEO::OutputColorRange::FULL && IsValidFor(format, colorSpace);
   }
 
   friend bool operator==(const VulkanWaylandPresentationFormatContract&,

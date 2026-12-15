@@ -242,7 +242,7 @@ VKAPI_ATTR VkResult VKAPI_CALL RenderableFormatProperties(
     VkPhysicalDevice, VkFormat format, VkImageType, VkImageTiling, VkImageUsageFlags usage,
     VkImageCreateFlags, VkImageFormatProperties* properties)
 {
-  EXPECT_EQ(format, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_TRUE(format == VK_FORMAT_R16G16B16A16_SFLOAT || format == PqFormat);
   EXPECT_EQ(usage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
   *properties = {};
   properties->maxExtent = {4096, 4096, 1};
@@ -254,7 +254,8 @@ VKAPI_ATTR VkResult VKAPI_CALL RenderableFormatProperties(
 
 VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false,
                                     bool presentFenceEnabled = false,
-                                    bool linearRenderable = false)
+                                    bool linearRenderable = false,
+                                    bool packedRenderable = false)
 {
   g_fenceCreateCalls = 0;
   VulkanWaylandSwapchain swapchain;
@@ -299,8 +300,12 @@ VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false,
         request.presentationContract, request.format, request.colorSpace, request.extent,
         VULKAN_WAYLAND_COPY_IMAGE_USAGE, ResolveVulkanWaylandSwapchainImageCount(request.capabilities),
         VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
+  }
+  if (linearRenderable || packedRenderable)
+  {
     request.capabilities.supportedUsageFlags = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
-    request.preferRenderableLinearHdr = true;
+    request.preferRenderableLinearHdr = linearRenderable;
+    request.preferRenderablePackedPq = packedRenderable;
     request.physicalDevice = Physical;
     request.acquiredImageReleaseEnabled = true;
     api.releaseSwapchainImages = ReleaseAcquiredImages;
@@ -384,7 +389,7 @@ MakePermitFor(VulkanCompletedPqOutput& output)
 
 namespace
 {
-void QualifyPqCopy(bool linearRenderable)
+void QualifyPqCopy(bool linearRenderable, bool packedRenderable = false)
 {
   const VkFormat storage = linearRenderable ? VK_FORMAT_R16G16B16A16_SFLOAT : PqFormat;
   TEST::DrawFixtureState state;
@@ -460,9 +465,10 @@ void QualifyPqCopy(bool linearRenderable)
     realization.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
     ASSERT_TRUE(realization.IsLinearHdrStorage());
   }
-  auto swapchain = MakeSwapchain(false, false, linearRenderable);
+  auto swapchain = MakeSwapchain(false, false, linearRenderable, packedRenderable);
   ASSERT_EQ(swapchain.PresentationContract().requiredImageUsage,
-            linearRenderable ? VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE : VULKAN_WAYLAND_COPY_IMAGE_USAGE);
+            (linearRenderable || packedRenderable) ? VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE
+                                                   : VULKAN_WAYLAND_COPY_IMAGE_USAGE);
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   VulkanPqWaylandPresentationExecutor executor(
       std::move(completed), realization, swapchain, lifecycle, commands, completion, queues,
@@ -517,6 +523,11 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
 TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedLinearHdrToRenderableSwapchain)
 {
   QualifyPqCopy(true);
+}
+
+TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPackedPqToRenderableSwapchain)
+{
+  QualifyPqCopy(false, true);
 }
 
 TEST(VulkanPqWaylandPresentationExecutorTest,

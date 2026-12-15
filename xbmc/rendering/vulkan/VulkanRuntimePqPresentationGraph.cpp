@@ -933,7 +933,7 @@ bool VulkanRuntimePqPresentationGraph::CanAcceptDirect() const noexcept
       m_firstCandidateVideoCancellationStarted || m_discardedFirstOutputRetirement ||
       m_output->HasOutstandingOwnership() || !m_foundation->HasDevice() ||
       !m_foundation->CompletionIfPresent() || !m_wayland->Target().IsReady() ||
-      m_wayland->PreparedGamescopePqAuthority() || !m_wayland->Realization().IsLinearHdrStorage())
+      m_wayland->PreparedGamescopePqAuthority())
     return false;
   const auto& target = m_wayland->Target();
   const auto* swapchain = target.Swapchain();
@@ -943,7 +943,11 @@ bool VulkanRuntimePqPresentationGraph::CanAcceptDirect() const noexcept
          swapchain->Format() == m_output->Format() &&
          swapchain->Extent().width == m_output->Extent().width &&
          swapchain->Extent().height == m_output->Extent().height &&
-         swapchain->PresentationContract().signal == VulkanWaylandPresentationSignal::HDR_LINEAR &&
+         swapchain->PresentationContract().IsDirectHdrStorage(
+             swapchain->Format(), swapchain->ColorSpace()) &&
+         swapchain->Format() == m_wayland->Realization().format &&
+         (swapchain->PresentationContract().signal == VulkanWaylandPresentationSignal::HDR_LINEAR) ==
+             m_wayland->Realization().IsLinearHdrStorage() &&
          swapchain->PresentationContract().requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE &&
          swapchain->AcquiredImageReleaseEnabled() && swapchain->HostObservableAcquireEnabled();
 }

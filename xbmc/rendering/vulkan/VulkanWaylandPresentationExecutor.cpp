@@ -684,14 +684,15 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
       m_swapchain->ExecutionContext() != m_identity)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::EXECUTION_IDENTITY);
   const auto& contract = m_swapchain->PresentationContract();
-  const bool hdr = contract.signal == VulkanWaylandPresentationSignal::HDR_LINEAR;
-  if (!beforeNativePresent || m_swapchain->Format() != VK_FORMAT_R16G16B16A16_SFLOAT ||
+  const bool linearHdr = contract.signal == VulkanWaylandPresentationSignal::HDR_LINEAR;
+  const bool hdr = contract.IsDirectHdrStorage(m_swapchain->Format(), m_swapchain->ColorSpace());
+  if (!beforeNativePresent ||
       (hdr ? !linearHdrDescription :
              (linearHdrDescription || contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR)) ||
       contract.requiredImageUsage != VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE ||
       !contract.IsValidFor(m_swapchain->Format(), m_swapchain->ColorSpace()))
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
-  // A logical PQ ticket is not sufficient: the actual linear HDR description
+  // A logical PQ ticket is not sufficient: the actual HDR description
   // must belong to this runtime, policy and drawable, and be attached already.
   // The owner hook still authorizes the exact native issue on this call.
   const auto description = linearHdrDescription ?
@@ -708,7 +709,14 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
            live.state == WaylandCandidateImageDescriptionState::READY &&
            live.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
            live.attachmentState == WaylandCandidateImageDescriptionAttachmentState::MARSHALLED &&
-           live.parameters && live.parameters->IsLinearHdrDescription() &&
+           live.parameters &&
+           (linearHdr ? live.parameters->IsLinearHdrDescription() :
+               (!live.parameters->linearHdrBt2020 && !live.parameters->linearSdrReferenceWhiteNits &&
+                live.parameters->encoding == contract.surfaceEncoding &&
+                live.parameters->primaries == contract.primaries &&
+                live.parameters->transfer == contract.transfer &&
+                live.parameters->range == contract.range &&
+                live.parameters->staticMetadata.IsStructurallyValid())) &&
            identity.runtimeCandidate.value == ticket.runtimeOwnerIdentity &&
            identity.runtimeGeneration == ticket.runtimeGeneration &&
            identity.outputPolicy == OutputPolicyGenerationIdentity{

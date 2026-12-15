@@ -823,10 +823,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       wsiQualified = joinedWsiTexture && record && !record->directProducerStarted &&
           wsi->lifecycle.MatchesDirectWriteTarget(wsi->swapchain, native,
               *m_completionProvider->Authority(), wsi->target.ownershipReturn) &&
-          native.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+          (native.format == VK_FORMAT_R16G16B16A16_SFLOAT ||
+           native.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32) &&
           native.usage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE &&
-          IsLibplaceboRenderTargetTextureCompatible(LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
-                                                    joinedWsiTexture) &&
+          IsLibplaceboRenderTargetTextureCompatible(
+              native.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                  ? LibplaceboRenderTargetFormat::UNORM_A2B10G10R10
+                  : LibplaceboRenderTargetFormat::FLOAT_RGBA_16, joinedWsiTexture) &&
           pl_vulkan_unwrap(m_backend->Gpu(), joinedWsiTexture, &format, &usage) == native.image &&
           format == native.format && usage == native.usage &&
           joinedWsiTexture->params.w == static_cast<int>(native.extent.width) &&
@@ -836,7 +839,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         wsiQualified ? wsi->target.format : VK_FORMAT_UNDEFINED;
     const auto destinationExtent = output ? output->target.extent :
         wsiQualified ? wsi->target.extent : VkExtent2D{};
-    // FP16 SDR and HDR share physical storage but not the logical signal. A
+    // SDR, linear HDR and packed PQ require their exact physical signal. A
     // renderable image alone does not authorize a different colour contract.
     const auto& destinationTransform = joined->binding.transform;
     const bool wsiSignalMatches = wsi &&
@@ -845,7 +848,12 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
           destinationTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR) ||
          (wsi->swapchain.PresentationContract().signal == VulkanWaylandPresentationSignal::HDR_LINEAR &&
           destinationTransform.surfaceEncoding == OutputSurfaceEncoding::PQ &&
-          destinationTransform.IsLinearHdr() && destinationTransform.nativePqPolicy.has_value()));
+          destinationTransform.IsLinearHdr() && destinationTransform.nativePqPolicy.has_value()) ||
+         (wsi->swapchain.PresentationContract().signal == VulkanWaylandPresentationSignal::PQ &&
+          wsi->swapchain.PresentationContract().IsDirectHdrStorage(
+              wsi->swapchain.Format(), wsi->swapchain.ColorSpace()) &&
+          destinationTransform.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+          !destinationTransform.IsLinearHdr() && destinationTransform.nativePqPolicy.has_value()));
     const bool destinationQualified = !wsi ? output && output->target.handle == joined->outputHandle &&
         output->target.handle.executionContext == m_backend->ExecutionContext() :
         wsiQualified && wsi->target.executionContext == m_backend->ExecutionContext() &&

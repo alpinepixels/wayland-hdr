@@ -788,7 +788,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   // Direct is an alternative destination of this same preparation transaction.
   // Do not acquire any pool output on the admitted direct path.
   const bool directOutputIdle = pq
-      ? bound->IsLinearHdr() && !m_pqOutput->HasOutstandingOwnership()
+      ? bound->nativePqPolicy.has_value() && !m_pqOutput->HasOutstandingOwnership()
       : bound->sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
             m_output->NormalExecutionIdle() && !m_output->Publication().Current();
   if (!retiredOutput && activeTarget && directTarget && directCompletion &&
@@ -801,7 +801,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   {
     auto& swapchain = *directTarget->Swapchain();
     auto& lifecycle = *directTarget->Lifecycle();
-    if (swapchain.PresentationContract().requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE)
+    if (swapchain.PresentationContract().requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE &&
+        (!pq || (swapchain.PresentationContract().IsDirectHdrStorage(
+                     swapchain.Format(), swapchain.ColorSpace()) &&
+                 bound->MatchesHdrOutputFormat(swapchain.Format()))))
     {
       VulkanWaylandAcquiredImage acquired;
       const auto acquiredStatus = lifecycle.AcquireForDirectPreparation(swapchain, acquired);
@@ -988,7 +991,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressDirec
         transfer.receipt->binding.realizationGeneration == prepared.input.realizationGeneration &&
         transfer.receipt->directDependency && transfer.receipt->directDependency->IsValid() &&
         (prepared.input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-         (prepared.input.outputTransform.IsLinearHdr() &&
+         (prepared.input.outputTransform.nativePqPolicy.has_value() &&
+          prepared.input.outputTransform.MatchesHdrOutputFormat(swapchain.Format()) &&
           transfer.receipt->encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
           transfer.receipt->format == swapchain.Format() &&
           QualifyVulkanPqInputEnvelope(prepared.input.outputTransform, transfer.receipt->signalEnvelope,

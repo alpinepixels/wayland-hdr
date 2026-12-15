@@ -7476,7 +7476,7 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
     const auto direct = runtime.FrameCoordinator()
         ? runtime.FrameCoordinator()->ObserveReadyDirectJoinedOutput() : std::nullopt;
     if (!firstPresentation && !acceptedVideoAcquire && direct && runtime.IsActive() &&
-        runtime.IsVideoFrameExpected() && runtime.OutputTransform().IsLinearHdr() &&
+        runtime.IsVideoFrameExpected() && runtime.OutputTransform().nativePqPolicy.has_value() &&
         presentation && presentation->CanAcceptDirect() && currentTarget &&
         direct->acquired.swapchainGeneration == currentTarget->swapchainGeneration &&
         direct->outputTransformGeneration == runtime.OutputTransformGeneration() &&
@@ -12950,7 +12950,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
     {
       const auto current = m_renderManager->ObserveCurrentPresentationTransport();
       if (due || acceptedAcquireOnly || selectedHoldOnly || !graph || !graph->CanAcceptDirect() ||
-          !runtime->OutputTransform().IsLinearHdr() || !current.IsCurrent() ||
+          !runtime->OutputTransform().nativePqPolicy.has_value() || !current.IsCurrent() ||
           current.workTicket != std::optional{exactDirectOutput->ticket} ||
           current.identity != exactDirectOutput->ticket.source ||
           !m_renderManager->ValidateVideoPresentationWorkTicket(exactDirectOutput->ticket))
@@ -13329,7 +13329,10 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
     const auto description = runtime->CandidateImageDescription();
     const bool directPq = directOptIn && activeTarget && runtime->PqOutputContract() &&
         runtime->PqOutputGraph() && !runtime->OutputGraph() &&
-        runtime->PqPresentationGraph() && runtime->OutputTransform().IsLinearHdr() &&
+        runtime->PqPresentationGraph() && runtime->OutputTransform().nativePqPolicy.has_value() &&
+        swapchain && swapchain->PresentationContract().IsDirectHdrStorage(
+            swapchain->Format(), swapchain->ColorSpace()) &&
+        runtime->OutputTransform().MatchesHdrOutputFormat(swapchain->Format()) &&
         !wayland->PreparedGamescopePqAuthority() &&
         !m_runtimeController->PendingFirstPresentationAuthority() &&
         m_runtimeController->FirstPresentationPromotionConsumed() &&

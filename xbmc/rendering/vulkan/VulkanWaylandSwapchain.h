@@ -42,6 +42,8 @@ struct VulkanWaylandSwapchainRequest
   VkPhysicalDevice physicalDevice{};
   // Native linear HDR only; never changes the logical PQ colour contract.
   bool preferRenderableLinearHdr{};
+  // Native full-range packed PQ only; never the Gamescope WSI route.
+  bool preferRenderablePackedPq{};
 };
 
 [[nodiscard]] uint32_t ResolveVulkanWaylandSwapchainImageCount(

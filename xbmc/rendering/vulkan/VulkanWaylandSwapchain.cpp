@@ -31,7 +31,7 @@ uint64_t HandleValue(Handle handle) noexcept
 // Check the complete intended usage on the actual surface AND physical device.
 // No sampled/storage/attachment flags are added to a noneligible representation.
 // The exact libplacebo wrapper still has to qualify independently before any direct write.
-bool CanCreateRenderableLinear(const VulkanWaylandSwapchainRequest& request,
+bool CanCreateRenderableOutput(const VulkanWaylandSwapchainRequest& request,
                                  const VulkanWaylandSwapchainNativeApi& api) noexcept
 {
   const auto& contract = request.presentationContract;
@@ -41,7 +41,11 @@ bool CanCreateRenderableLinear(const VulkanWaylandSwapchainRequest& request,
   const bool linearHdr = request.preferRenderableLinearHdr &&
       request.presentationRepresentation && request.acquiredImageReleaseEnabled &&
       contract.signal == VulkanWaylandPresentationSignal::HDR_LINEAR;
-  if ((!linearSdr && !linearHdr) ||
+  const bool packedPq = request.preferRenderablePackedPq &&
+      request.presentationRepresentation && request.acquiredImageReleaseEnabled &&
+      contract.signal == VulkanWaylandPresentationSignal::PQ &&
+      contract.IsDirectHdrStorage(request.format, request.colorSpace);
+  if ((!linearSdr && !linearHdr && !packedPq) ||
       request.graphicsFamily != request.presentFamily ||
       request.physicalDevice == VK_NULL_HANDLE || !api.getImageFormatProperties ||
       !HasVulkanSurfaceUsage(request.capabilities, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE) ||
@@ -172,7 +176,7 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   // A preference may fall back only BEFORE native creation: retrying with the same
   // oldSwapchain after vkCreateSwapchainKHR can use an already retired predecessor.
   auto presentationContract = request.presentationContract;
-  const bool renderable = CanCreateRenderableLinear(request, api);
+  const bool renderable = CanCreateRenderableOutput(request, api);
   if (renderable)
     presentationContract.requiredImageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
   else if (presentationContract.requiredImageUsage != VULKAN_WAYLAND_COPY_IMAGE_USAGE)
@@ -375,7 +379,8 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
             m_surfaceGeneration, m_swapchainGeneration, HandleValue(m_swapchain),
             HandleValue(request.oldSwapchain), m_images.size(),
             m_presentationContract.requiredImageUsage,
-            request.preferRenderableLinearSdr || request.preferRenderableLinearHdr,
+            request.preferRenderableLinearSdr || request.preferRenderableLinearHdr ||
+                request.preferRenderablePackedPq,
             renderable);
   return VulkanWaylandSwapchainStatus::SUCCESS;
 }

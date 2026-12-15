@@ -497,6 +497,7 @@ namespace
 const VkPhysicalDevice RenderablePhysicalDevice = reinterpret_cast<VkPhysicalDevice>(0x51);
 unsigned int renderableFormatQueries{};
 VkResult renderableFormatResult{VK_SUCCESS};
+VkFormat expectedRenderableFormat{VK_FORMAT_R16G16B16A16_SFLOAT};
 VkImageFormatProperties renderableFormatProperties{};
 
 VKAPI_ATTR VkResult VKAPI_CALL QueryRenderableFormat(
@@ -505,7 +506,7 @@ VKAPI_ATTR VkResult VKAPI_CALL QueryRenderableFormat(
 {
   ++renderableFormatQueries;
   EXPECT_EQ(device, RenderablePhysicalDevice);
-  EXPECT_EQ(format, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(format, expectedRenderableFormat);
   EXPECT_EQ(type, VK_IMAGE_TYPE_2D);
   EXPECT_EQ(tiling, VK_IMAGE_TILING_OPTIMAL);
   EXPECT_EQ(usage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
@@ -530,6 +531,7 @@ VulkanWaylandSwapchainRequest RenderableRequest()
 VulkanWaylandSwapchainNativeApi RenderableApi()
 {
   renderableFormatQueries = 0;
+  expectedRenderableFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
   renderableFormatResult = VK_SUCCESS;
   renderableFormatProperties = {};
   renderableFormatProperties.maxExtent = {4096, 4096, 1};
@@ -694,5 +696,55 @@ TEST(TestVulkanWaylandSwapchain, F15RenderableLinearHdrKeepsExactLogicalPqRepres
     ASSERT_TRUE(swapchain.PresentationRepresentation());
     EXPECT_EQ(*swapchain.PresentationRepresentation(), exact);
     EXPECT_TRUE(exact.IsValid());
+  }
+}
+
+TEST(TestVulkanWaylandSwapchain, F15RenderablePackedPqRequiresNativeFullRangeAndCapabilities)
+{
+  for (unsigned int scenario = 0; scenario < 7; ++scenario)
+  {
+    SCOPED_TRACE(scenario);
+    auto request = RenderableRequest();
+    request.preferRenderableLinearSdr = false;
+    request.preferRenderablePackedPq = true;
+    request.acquiredImageReleaseEnabled = true;
+    request.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    request.presentationContract = PqContract();
+    auto api = RenderableApi();
+    expectedRenderableFormat = request.format;
+    api.releaseSwapchainImages = ReleaseImages;
+    switch (scenario)
+    {
+      case 1: request.preferRenderablePackedPq = false; break;
+      case 2: request.capabilities.supportedUsageFlags &= ~VK_IMAGE_USAGE_SAMPLED_BIT; break;
+      case 3: renderableFormatResult = VK_ERROR_FORMAT_NOT_SUPPORTED; break;
+      case 4: request.acquiredImageReleaseEnabled = false; break;
+      case 5: request.presentationContract.range = KODI::VIDEO::OutputColorRange::LIMITED; break;
+      case 6:
+        request.presentationContract.wsiColorAuthority = VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ;
+        request.colorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+        break;
+    }
+    request.presentationRepresentation = VulkanWaylandPresentationRepresentation{
+        request.presentationContract, request.format, request.colorSpace, request.extent,
+        VULKAN_WAYLAND_COPY_IMAGE_USAGE, ResolveVulkanWaylandSwapchainImageCount(request.capabilities),
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
+    VulkanWaylandSwapchain swapchain;
+    ASSERT_EQ(swapchain.Create(request, api), VulkanWaylandSwapchainStatus::SUCCESS);
+    auto exact = *request.presentationRepresentation;
+    exact.imageUsage = scenario == 0 ? VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE
+                                    : VULKAN_WAYLAND_COPY_IMAGE_USAGE;
+    exact.signal.requiredImageUsage = exact.imageUsage;
+    EXPECT_EQ(lastUsage, exact.imageUsage);
+    EXPECT_EQ(renderableFormatQueries, scenario == 0 || scenario == 3 ? 1U : 0U);
+    EXPECT_EQ(swapchain.PresentationContract(), exact.signal);
+    ASSERT_TRUE(swapchain.PresentationRepresentation());
+    EXPECT_EQ(*swapchain.PresentationRepresentation(), exact);
+    EXPECT_TRUE(exact.IsValid());
+    if (scenario >= 5)
+    {
+      exact.signal.requiredImageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+      EXPECT_FALSE(exact.signal.IsValidFor(request.format, request.colorSpace));
+    }
   }
 }

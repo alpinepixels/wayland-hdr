@@ -333,9 +333,16 @@ bool CVulkanLibplaceboOutputRenderExecution::MatchesOutputWrite(pl_tex texture) 
   if (m_output)
     return m_output->MatchesLibplaceboWrite(m_backend, m_completion, texture);
   if (!MatchesDirectClaim() || !texture || texture != m_texture || m_directReleased ||
-      m_backend.DirectImageTexture(*m_swapchain, *m_direct) != texture ||
-      !IsLibplaceboRenderTargetTextureCompatible(LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
-                                                texture))
+      m_backend.DirectImageTexture(*m_swapchain, *m_direct) != texture)
+    return false;
+  // Validate the exact claimed WSI storage, not a fixed FP16 assumption.
+  const auto storage = m_direct->format == VK_FORMAT_R16G16B16A16_SFLOAT
+                           ? LibplaceboRenderTargetFormat::FLOAT_RGBA_16
+                       : m_direct->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                           ? LibplaceboRenderTargetFormat::UNORM_A2B10G10R10
+                           : LibplaceboRenderTargetFormat::NONE;
+  if (storage == LibplaceboRenderTargetFormat::NONE ||
+      !IsLibplaceboRenderTargetTextureCompatible(storage, texture))
     return false;
   VkFormat format{};
   VkImageUsageFlags usage{};

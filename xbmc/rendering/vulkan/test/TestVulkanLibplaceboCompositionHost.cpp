@@ -654,10 +654,13 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   ASSERT_TRUE(!videoRectangle || (importPicture && !revokeBeforePresent));
   ASSERT_TRUE(!revokeBeforePresent || importPicture);
   ASSERT_TRUE(!retireBeforeReconcile || revokeBeforePresent);
-  const bool linearHdr = target.Swapchain()->PresentationContract().signal ==
-                         VulkanWaylandPresentationSignal::HDR_LINEAR;
-  ASSERT_TRUE(!linearHdr || (importPicture && (revokeBeforePresent || nativeRequest.linearDescription)));
-  ProducerHostBuffer buffer(Width, Height, linearHdr);
+  const auto signal = target.Swapchain()->PresentationContract().signal;
+  const bool packedHdr = signal == VulkanWaylandPresentationSignal::PQ;
+  const bool hdr = packedHdr || signal == VulkanWaylandPresentationSignal::HDR_LINEAR;
+  const auto hdrTransfer = packedHdr ? VulkanHdrPixelTransfer::PQ : VulkanHdrPixelTransfer::LINEAR;
+  const auto nativeFormat = target.Swapchain()->Format();
+  ASSERT_TRUE(!hdr || (importPicture && (revokeBeforePresent || nativeRequest.linearDescription)));
+  ProducerHostBuffer buffer(Width, Height, hdr);
   CSoftwareFrameImporter importer;
   std::unique_ptr<VulkanLibplaceboProducerBundle> importedProducer;
   if (importPicture)
@@ -773,7 +776,8 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   resources.destination = backend.RegisterDirectImage(swapchain, lifecycle, write, foundation.Completion());
   ASSERT_NE(resources.destination, nullptr);
   ASSERT_TRUE(IsLibplaceboRenderTargetTextureCompatible(
-      LibplaceboRenderTargetFormat::FLOAT_RGBA_16, resources.destination));
+      packedHdr ? LibplaceboRenderTargetFormat::UNORM_A2B10G10R10
+                : LibplaceboRenderTargetFormat::FLOAT_RGBA_16, resources.destination));
   if (cached)
   {
     ASSERT_EQ(resources.destination, cached);
@@ -866,8 +870,8 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   else
   {
     auto& producer = *importedProducer;
-    auto color = linearHdr ? PqRequest() : SdrRequest();
-    if (linearHdr)
+    auto color = hdr ? PqRequest() : SdrRequest();
+    if (hdr)
     {
       // Match the already qualified F13/F14 native HDR10 processing request.
       const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
@@ -892,7 +896,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     VideoPicture picture;
     picture.identity = color.identity;
     picture.sourceColorState = color.source;
-    picture.pixelFormat = linearHdr ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P;
+    picture.pixelFormat = hdr ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P;
     picture.iWidth = Width;
     picture.iHeight = Height;
     picture.videoBuffer = &buffer;
@@ -922,7 +926,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     transform.videoProvenance = VideoOutputContractGenerations{
         ticket.rendererPolicyGeneration, ticket.displayPolicyGeneration,
         ticket.settingsPolicyGeneration, 1, 1, 0, 1, context.contextGeneration, 1, 0};
-    if (linearHdr)
+    if (hdr)
     {
       const OutputPolicyGenerationIdentity policy{ticket.outputPolicyAuthorityIdentity,
                                                    ticket.outputPolicyGeneration};
@@ -930,8 +934,8 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
           {policy, OutputColorTransfer::PQ, OutputColorPrimaries::BT2020, std::nullopt},
           {ticket.runtimeOwnerIdentity},
           {context, {Width, Height}, {VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, policy}, 1},
-          VK_FORMAT_R16G16B16A16_SFLOAT, OutputColorRange::FULL, uint8_t{16},
-          HdrLinearWorkingScale::NITS_PER_UNIT, 19, VulkanHdrPixelTransfer::LINEAR};
+          nativeFormat, OutputColorRange::FULL, VulkanHdrOutputChannelDepth(hdrTransfer),
+          HdrLinearWorkingScale::NITS_PER_UNIT, 19, hdrTransfer};
       const auto resolved = ResolveVulkanGuiOnlyPqOutputTransformContract(
           nativeContract, *color.outputEnvironment);
       ASSERT_TRUE(resolved.IsValid());
@@ -948,7 +952,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
         {transform, 19, target.Identity().swapchainGeneration}};
     destination.direct = &direct;
     destination.videoRectangle = videoRectangle;
-    if (linearHdr)
+    if (hdr)
       destination.activeTarget = PresentationTargetUseCorrelation{
           {ticket.presentationTargetGeneration}, ticket.presentationTargetIdentity};
     const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL, RendererFieldPass::FRAME};
@@ -965,7 +969,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     EXPECT_FALSE(lifecycle.Record(acquired.index)->directProducerStarted);
     EXPECT_EQ(foundation.Completion().LastAllocatedValue(), beforeMarker);
     direct.target = write;
-    if (linearHdr)
+    if (hdr)
     {
       // HDR requires the exact active target/policy in addition to the native
       // acquisition. Rejection must not consume either source or GUI owner.
@@ -1007,7 +1011,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     picture.videoBuffer = nullptr;
     ASSERT_EQ(rendered.status, LibplaceboOperationStatus::SUCCESS) << rendered.rejectionPredicate;
     ASSERT_EQ(rendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
-    EXPECT_EQ(rendered.joinedPqDomainBounded, linearHdr);
+    EXPECT_EQ(rendered.joinedPqDomainBounded, hdr);
     ASSERT_TRUE(rendered.work.IsValid() && rendered.completion);
     EXPECT_GT(buffer.PlaneReads(), readsBefore);
     EXPECT_EQ(g_processedAllocationAttempts, allocationsBefore);
@@ -1056,8 +1060,8 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     EXPECT_EQ(importedReceipt->binding.outputTransformGeneration, 19U);
     EXPECT_EQ(importedReceipt->completion, token);
     EXPECT_EQ(importedReceipt->encoding, color.desiredOutput.encoding);
-    EXPECT_EQ(importedReceipt->format, VK_FORMAT_R16G16B16A16_SFLOAT);
-    if (linearHdr)
+    EXPECT_EQ(importedReceipt->format, nativeFormat);
+    if (hdr)
     {
       ASSERT_TRUE(QualifyVulkanPqInputEnvelope(transform, importedReceipt->signalEnvelope,
           acquired.imageGeneration, acquired.imageGeneration).IsValid());
@@ -1134,7 +1138,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     ::testing::Test::RecordProperty("f15_revoked_direct_owner_marker_only", 1);
     ::testing::Test::RecordProperty("f15_revoked_direct_no_extra_submission", 1);
     ::testing::Test::RecordProperty("f15_revoked_direct_acquire_serial", std::to_string(acquired.acquireSerial));
-    if (linearHdr)
+    if (hdr)
     {
       ::testing::Test::RecordProperty("f15_hdr_joined_wsi_write", 1);
       ::testing::Test::RecordProperty("f15_hdr_joined_wsi_revoked_release", 1);
@@ -1263,7 +1267,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   const auto ownerIssue = nativeRequest.beforeNativePresent;
   nativeRequest.beforeNativePresent = attachmentCurrent;
   VulkanPqPresentationRpuFeedbackJoin rpuFeedback;
-  if (linearHdr)
+  if (hdr)
   {
     ASSERT_TRUE(ownerIssue);
     const auto issue = [&](const VulkanWaylandPresentOperationIdentity& identity) {
@@ -1310,7 +1314,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     ASSERT_TRUE(composition);
     VulkanRuntimePqOutputGraphInput outputInput{foundation.Device(), foundation.Commands(),
         foundation.Completion(), *composition, {nativeTicket.runtimeOwnerIdentity},
-        nativeTicket.runtimeGeneration, {Width, Height}, VK_FORMAT_R16G16B16A16_SFLOAT, 3};
+        nativeTicket.runtimeGeneration, {Width, Height}, nativeFormat, 3};
     outputInput.guiPool = &gui->Targets();
     auto [outputStatus, outputGraph] = VulkanRuntimePqOutputGraph::Create(outputInput);
     ASSERT_EQ(outputStatus, VulkanRuntimePqOutputGraphStatus::SUCCESS);
@@ -1510,7 +1514,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   ASSERT_EQ(issued, 1U);
   ASSERT_EQ(presented, 1U);
   ASSERT_EQ(discarded, 0U);
-  if (linearHdr)
+  if (hdr)
   {
     const auto witness = rpuFeedback.Consume(nativeRequest.presentationFeedbackId,
         swapchain.SurfaceGeneration(), permits.finished == 1U, presented == 1U);
@@ -1686,7 +1690,10 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
   {
     // Same physical FP16/pass-through pair, distinct logical HDR representation.
     // Isolate the HDR role and its attached colour description from the SDR window.
-    ASSERT_TRUE(caps.SupportsLinearHdrImageDescription());
+    const char* packedRequested = std::getenv("KODI_VULKAN_F15_TEST_PACKED_PQ");
+    const bool packedHdr = packedRequested && std::string_view{packedRequested} == "1";
+    const auto hdrTransfer = packedHdr ? VulkanHdrPixelTransfer::PQ : VulkanHdrPixelTransfer::LINEAR;
+    ASSERT_TRUE(packedHdr ? caps.SupportsPqImageDescription() : caps.SupportsLinearHdrImageDescription());
     auto hdrSurface = compositor.create_surface();
     auto hdrXdg = shell.get_xdg_surface(hdrSurface);
     auto hdrToplevel = hdrXdg.get_toplevel();
@@ -1695,7 +1702,8 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
       hdrXdg.ack_configure(serial);
       hdrConfigured = true;
     };
-    hdrToplevel.set_title("Kodi F15 direct linear HDR qualification");
+    hdrToplevel.set_title(packedHdr ? "Kodi F15 direct packed PQ qualification" :
+                                       "Kodi F15 direct linear HDR qualification");
     hdrToplevel.set_app_id("org.xbmc.kodi.f15-hdr-qualification");
     hdrToplevel.set_min_size(Width, Height);
     hdrToplevel.set_max_size(Width, Height);
@@ -1725,13 +1733,15 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
         targetInput, hdrNativeSurface);
     ASSERT_EQ(targetStatus, VulkanRuntimeWaylandTargetStatus::SUCCESS);
     ASSERT_TRUE(hdrRuntimeTarget);
-    ASSERT_EQ(hdrRuntimeTarget->PreparePqPresentation(OutputColorRange::FULL, 16,
-        hdrTicket.presentationTargetGeneration, VulkanHdrPixelTransfer::LINEAR),
+    ASSERT_EQ(hdrRuntimeTarget->PreparePqPresentation(OutputColorRange::FULL, VulkanHdrOutputChannelDepth(hdrTransfer),
+        hdrTicket.presentationTargetGeneration, hdrTransfer),
         VulkanRuntimeWaylandTargetStatus::SUCCESS);
     ASSERT_EQ(hdrRuntimeTarget->CommitPresentation(swapchainRequest.swapchainGeneration + 1),
         VulkanRuntimeWaylandTargetStatus::SUCCESS);
     auto& hdrTarget = hdrRuntimeTarget->Target();
     auto& hdrSwapchain = *hdrTarget.Swapchain();
+    ASSERT_EQ(hdrSwapchain.Format(), VulkanHdrOutputFormat(hdrTransfer));
+    ::testing::Test::RecordProperty("f15_hdr_native_format", static_cast<int>(hdrSwapchain.Format()));
     ASSERT_TRUE(hdrSwapchain.PresentationRepresentation());
     ASSERT_TRUE(hdrSwapchain.PresentationRepresentation()->IsValid());
     ASSERT_EQ(hdrSwapchain.PresentationContract().requiredImageUsage,
@@ -1751,7 +1761,8 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
       pl_tex texture = pl_vulkan_wrap(gpu, &params);
       ASSERT_NE(texture, nullptr);
       const bool compatible = IsLibplaceboRenderTargetTextureCompatible(
-          LibplaceboRenderTargetFormat::FLOAT_RGBA_16, texture);
+          packedHdr ? LibplaceboRenderTargetFormat::UNORM_A2B10G10R10
+                    : LibplaceboRenderTargetFormat::FLOAT_RGBA_16, texture);
       pl_tex_destroy(gpu, &texture);
       ASSERT_TRUE(compatible);
       ++hdrWrapped;
@@ -1778,8 +1789,8 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
     hdrDescription.encoding = OutputSurfaceEncoding::PQ;
     hdrDescription.primaries = OutputColorPrimaries::BT2020;
     hdrDescription.transfer = OutputColorTransfer::PQ;
-    hdrDescription.linearHdrBt2020 = true;
-    ASSERT_TRUE(hdrDescription.IsLinearHdrDescription());
+    hdrDescription.linearHdrBt2020 = !packedHdr;
+    ASSERT_EQ(hdrDescription.IsLinearHdrDescription(), !packedHdr);
     const auto valid = [capabilities, hdrIdentity](const WaylandImageDescriptionPreparationRequest& req) {
       const auto current = capabilities->GetPublication();
       return req.IsValid() && req.candidateIdentity && *req.candidateIdentity == hdrIdentity &&
