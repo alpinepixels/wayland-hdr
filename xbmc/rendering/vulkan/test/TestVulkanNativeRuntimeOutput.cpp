@@ -236,6 +236,85 @@ TEST(VulkanPqPresentationRpuFeedbackJoinTest, E4MismatchedOutputCannotResolve)
                                         evidence.outputPublicationGeneration, true, true));
 }
 
+namespace
+{
+std::optional<VulkanPqPresentationRpuEvidence> F15DirectRpuEvidence(std::optional<bool> witness)
+{
+  using namespace KODI::VIDEO;
+  const auto base = E4ValidRpuEvidence(witness);
+  const auto& ticket = base.workTicket;
+  VideoPresentationOutputIdentity output{};
+  output.workTicketIdentity = ticket.identity;
+  output.source = ticket.source;
+  output.targetGeneration = ticket.presentationTargetGeneration;
+  output.imageGeneration = 8;
+  output.executionContextGeneration = ticket.executionContextGeneration;
+  output.runtimeOwnerIdentity = ticket.runtimeOwnerIdentity;
+  output.runtimeGeneration = ticket.runtimeGeneration;
+  output.completionTimelineValue = 3;
+  output.outputTransformGeneration = 4;
+  output.directOutput = VideoPresentationDirectOutputIdentity{
+      ticket.presentationTargetIdentity.surface.generation, 2, 0, 8, 9};
+  return MakeVulkanPqDirectPresentationRpuEvidence(ticket, output, base.executionContext,
+                                                   base.feedbackId, witness);
+}
+} // namespace
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, F15DirectAcceptedFeedbackPreservesTriState)
+{
+  for (const auto witness : {std::optional<bool>{true}, std::optional<bool>{false},
+                             std::optional<bool>{}})
+  {
+    VulkanPqPresentationRpuFeedbackJoin join;
+    const auto evidence = F15DirectRpuEvidence(witness);
+    ASSERT_TRUE(evidence && evidence->directOutput);
+    const auto surface = evidence->directOutput->directOutput->surfaceGeneration;
+    EXPECT_FALSE(evidence->outputHandle.IsValid());
+    EXPECT_EQ(evidence->outputPublicationGeneration, 0U);
+    ASSERT_TRUE(join.RecordSubmitted(*evidence, surface));
+    EXPECT_FALSE(join.RecordSubmitted(*evidence, surface));
+    const auto presented = join.Consume(evidence->feedbackId, surface, true, true);
+    ASSERT_TRUE(presented);
+    EXPECT_EQ(presented->evidence.directOutput, evidence->directOutput);
+    EXPECT_EQ(presented->evidence.qualifiedRpuRenderInputAttached, witness);
+    EXPECT_FALSE(join.Consume(evidence->feedbackId, surface, true, true));
+  }
+}
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, F15DirectRejectsForeignAcquireAndPoolIdentity)
+{
+  const auto evidence = F15DirectRpuEvidence(true);
+  ASSERT_TRUE(evidence && evidence->directOutput);
+  auto foreign = *evidence->directOutput;
+  ++foreign.directOutput->acquireSerial;
+  EXPECT_FALSE(evidence->ResolveDirectPresented(evidence->feedbackId, foreign, true, true));
+  EXPECT_FALSE(evidence->ResolvePresented(evidence->feedbackId, {}, 0, true, true));
+  auto mixed = *evidence;
+  mixed.outputHandle = E4ValidRpuEvidence().outputHandle;
+  EXPECT_FALSE(mixed.IsValid());
+  auto wrongTicket = evidence->workTicket;
+  ++wrongTicket.runtimeOwnerIdentity;
+  EXPECT_FALSE(MakeVulkanPqDirectPresentationRpuEvidence(wrongTicket, *evidence->directOutput,
+      evidence->executionContext, evidence->feedbackId, true));
+}
+
+TEST(VulkanPqPresentationRpuFeedbackJoinTest, F15DirectRequiresSurfacePermitAndPresentedOutcome)
+{
+  const auto evidence = F15DirectRpuEvidence(true);
+  ASSERT_TRUE(evidence && evidence->directOutput);
+  const auto surface = evidence->directOutput->directOutput->surfaceGeneration;
+  VulkanPqPresentationRpuFeedbackJoin join;
+  EXPECT_FALSE(join.RecordSubmitted(*evidence, surface + 1));
+  ASSERT_TRUE(join.RecordSubmitted(*evidence, surface));
+  EXPECT_FALSE(join.Consume(evidence->feedbackId, surface + 1, true, true));
+  EXPECT_FALSE(join.Consume(evidence->feedbackId, surface, true, true));
+  ASSERT_TRUE(join.RecordSubmitted(*evidence, surface));
+  EXPECT_FALSE(join.Consume(evidence->feedbackId, surface, false, true));
+  ASSERT_TRUE(join.RecordSubmitted(*evidence, surface));
+  EXPECT_FALSE(join.Consume(evidence->feedbackId, surface, true, false));
+  EXPECT_EQ(join.PendingCount(), 0U);
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest, RecipeCorrelationIsPublishedOnTheExactCandidate)
 {
   constexpr KODI::VIDEO::OutputTransitionCorrelation correlation{{73}, 19};

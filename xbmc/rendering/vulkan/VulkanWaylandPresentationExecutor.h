@@ -6,8 +6,14 @@
 
 #include <array>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <utility>
+
+namespace KODI::WINDOWING::WAYLAND
+{
+class CWaylandCandidateImageDescriptionOwner;
+}
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -130,7 +136,9 @@ public:
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       uint64_t outputTransformGeneration,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
-      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
+      const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+          linearHdrDescription = {}) noexcept;
 
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
                                                         uint64_t timeout = 0,
@@ -151,6 +159,14 @@ public:
            (!m_publication && m_state == VulkanWaylandPresentationStatus::CONTAINED);
   }
   [[nodiscard]] bool IsDirect() const noexcept { return m_publication == nullptr; }
+  //! Only an accepted direct native issue has a submitted output identity.
+  [[nodiscard]] const KODI::VIDEO::VideoPresentationOutputIdentity*
+  SubmittedDirectVideoOutput() const noexcept
+  {
+    return IsDirect() && m_state == VulkanWaylandPresentationStatus::PENDING &&
+                   m_videoPermitOutput && m_videoPermitOutput->directOutput
+               ? &*m_videoPermitOutput : nullptr;
+  }
   [[nodiscard]] bool HasSourceReadLease() const noexcept { return m_read.IsValid(); }
   [[nodiscard]] VulkanWaylandPresentationStatus Status() const noexcept { return m_state; }
   [[nodiscard]] uint64_t DiagnosticOpportunityIdentity() const noexcept

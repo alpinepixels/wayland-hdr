@@ -20544,6 +20544,85 @@ TEST(TestRenderManagerSchedulerBoundary, DirectDeferredPreparationRequiresExactH
   EXPECT_EQ(Access::FrameMoveCount(manager), 0U);
 }
 
+TEST(TestRenderManagerSchedulerBoundary, DirectPqDeferredPreparationRequiresExactHeadAndAcceptedPredecessor)
+{
+  using Access = CTestRenderManagerFlushAccess;
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, nullptr);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(Access::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  const auto qualifyHdr = [](auto& frame) {
+    frame.sourceColorState.classification = VideoSourceClassification::HDR10;
+    frame.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+    frame.colorPolicy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+    frame.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+    frame.executionScanState = MakeVideoExecutionScanStateFromSource(frame.sourceScanState);
+    frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+    frame.fieldRequirement = MakeVideoFieldProcessingRequirement(
+        frame.sourceScanState, frame.executionScanState, frame.sourceTemporalState,
+        VideoScanDeinterlaceIntent::NONE, frame.identity, 0.0);
+  };
+  auto current = Access::MakeFrame(1, 217);
+  qualifyHdr(current);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 1, true);
+  ASSERT_TRUE(ticket.IsValid());
+  Access::SetCurrent(manager, current);
+  Access::SetOwnerFrameStep(manager);
+  auto queued = Access::MakeFrame(2, 218);
+  qualifyHdr(queued);
+  const auto head = Access::AttachIssueTicket(manager, queued, 2, true);
+  ASSERT_TRUE(head.IsValid());
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, head, true, true));
+  Access::SetQueued(manager, queued);
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, head, false, true));
+  EXPECT_TRUE(manager.CanDeferQueuedDirectPreparation(ticket, head, true, true));
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, head, true));
+  auto tail = Access::MakeFrame(3, 219);
+  qualifyHdr(tail);
+  const auto tailTicket = Access::AttachIssueTicket(manager, tail, 3, true);
+  Access::SetQueued(manager, tail);
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, tailTicket, true, true));
+  auto stale = head;
+  ++stale.runtimeGeneration;
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, stale, true, true));
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(head, tailTicket, true, true));
+  auto output = Access::ExactIssueOutput(ticket, 1, 0);
+  output.publicationGeneration = output.poolGeneration = output.slotGeneration = 0;
+  output.completionTimelineValue = 7;
+  output.outputTransformGeneration = 1;
+  output.directOutput = VideoPresentationDirectOutputIdentity{1, 2, 0, output.imageGeneration, 4};
+  ASSERT_TRUE(output.IsValid());
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 1001);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                      VideoPresentationNativeAttemptIdentity{1, 1, 2, output.imageGeneration, 5});
+  EXPECT_TRUE(manager.CanDeferQueuedDirectPreparation(ticket, head, false, true));
+  ASSERT_TRUE(manager.ProgressOwnerSubmittedVideoStep(ticket));
+  EXPECT_TRUE(manager.CanDeferQueuedDirectPreparation(ticket, head, false, true));
+  using Step = CRenderManager::OwnerSubmittedVideoStep;
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, head, false, head.handle),
+            Step::SELECTION_READY);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, tailTicket, false, tailTicket.handle),
+            Step::UNQUALIFIED);
+  EXPECT_EQ(manager.ObserveOwnerSubmittedVideoStep(ticket, head, true, head.handle),
+            Step::UNQUALIFIED);
+  EXPECT_EQ(manager.ObserveCurrentPresentationTransport().workTicket, std::optional{ticket});
+  EXPECT_EQ(Access::FrameMoveCount(manager), 0U);
+}
+
 TEST(TestRenderManagerSchedulerBoundary, OwnerProducerWaitRequiresExactSubmittedIdleFrame)
 {
   using Access = CTestRenderManagerFlushAccess;

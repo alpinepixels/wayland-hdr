@@ -26,7 +26,8 @@ bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
                                      const VulkanWaylandOutputRealization& realization,
                                      const VulkanWaylandSwapchain& swapchain) noexcept
 {
-  const auto contract = MakeVulkanWaylandPresentationFormatContract(realization);
+  auto contract = MakeVulkanWaylandPresentationFormatContract(realization);
+  contract.requiredImageUsage = swapchain.PresentationContract().requiredImageUsage;
   const auto kodiOwnedColorSpace = KodiOwnedVulkanWaylandColorSpace(realization.wsiColorAuthority);
   // Gamescope's explicitly qualified PQ route signals HDR10 through WSI, not Kodi's image
   // description. Generic WSI-managed colour remains unqualified.

@@ -722,7 +722,7 @@ VulkanWaylandPqRepresentationCurrentness ValidateVulkanWaylandPqRepresentationCu
                                          : VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                                representation.colorSpace))
     return VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED;
-  if (!HasVulkanSurfaceUsage(currentSurface.capabilities, VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+  if (!HasVulkanSurfaceUsage(currentSurface.capabilities, representation.imageUsage))
     return VulkanWaylandPqRepresentationCurrentness::TRANSFER_DESTINATION_UNSUPPORTED;
   if ((currentSurface.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ==
       0)

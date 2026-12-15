@@ -4436,6 +4436,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest, PqFusedAndPresentationCopySettleExactInde
   const auto handleA = pq.Publication().Current()->view.handle;
   ASSERT_EQ(present.PresentCompletedOutput(), GraphStatus::SUBMITTED);
   ASSERT_TRUE(present.HasSubmittedPresentationWork());
+  EXPECT_FALSE(present.CanAcceptDirect());
+  const auto beforeDirect = state.submissions.size();
+  std::optional<VulkanWaylandPresentOperation> directOperation;
+  EXPECT_EQ(present.PresentDirect({}, {}, {}, 0, {}, {}, 0, {}, {}, &directOperation),
+            GraphStatus::PENDING);
+  EXPECT_FALSE(directOperation);
+  EXPECT_EQ(state.submissions.size(), beforeDirect);
   ASSERT_EQ(pq.Targets().State(handleA.slot), VulkanOutputTargetState::PENDING);
   ASSERT_EQ(state.presents, 1U);
 

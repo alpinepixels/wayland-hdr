@@ -40,6 +40,8 @@ struct VulkanWaylandSwapchainRequest
   // Only the native linear SDR candidate may be upgraded before vkCreateSwapchainKHR.
   bool preferRenderableLinearSdr{};
   VkPhysicalDevice physicalDevice{};
+  // Native linear HDR only; never changes the logical PQ colour contract.
+  bool preferRenderableLinearHdr{};
 };
 
 [[nodiscard]] uint32_t ResolveVulkanWaylandSwapchainImageCount(

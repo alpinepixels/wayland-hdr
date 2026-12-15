@@ -249,7 +249,7 @@ bool VulkanRuntimePqPresentationGraph::CanPresent(bool acceptedVideoAcquire) con
 
 const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() const noexcept
 {
-  if (m_discardedFirstOutputRetirement)
+  if (m_discardedFirstOutputRetirement || m_directExecutor)
     return nullptr;
   const VulkanCompletedPqOutput* output{};
   int reason{};
@@ -347,7 +347,7 @@ bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
     const ::VideoPictureIdentity& source,
     const KODI::VIDEO::VideoPresentationWorkTicket& workTicket) noexcept
 {
-  if (m_discardedFirstOutputRetirement || !m_output || m_executor ||
+  if (m_discardedFirstOutputRetirement || !m_output || m_executor || m_directExecutor ||
       !source.IsPresentationAdmissible() || !workTicket.IsValid() ||
       workTicket.source != source)
     return false;
@@ -387,7 +387,8 @@ bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
 {
   if (m_discardedFirstOutputRetirement || !retentionLease.IsValid() ||
       !source.IsPresentationAdmissible() ||
-      !workTicket.IsValid() || workTicket.source != source || !m_output || m_executor)
+      !workTicket.IsValid() || workTicket.source != source || !m_output || m_executor ||
+      m_directExecutor)
     return false;
 
   if (!m_firstCandidateVideoOutput && !m_firstCandidateVideoOutputIdentity &&
@@ -473,6 +474,8 @@ bool VulkanRuntimePqPresentationGraph::RetireUnsubmittedFirstCandidateVideoOutpu
 
 bool VulkanRuntimePqPresentationGraph::CanRetireUnsubmittedFirstCandidateVideoOutput() const noexcept
 {
+  if (m_directExecutor)
+    return false;
   if (m_firstCandidateVideoOutput)
   {
     const auto outputIdentity = m_firstCandidateVideoOutput->ExactPresentationOutputIdentity();
@@ -661,6 +664,8 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
 {
   if (nativePresentOperation)
     nativePresentOperation->reset();
+  if (m_directExecutor)
+    return VulkanRuntimePqPresentationGraphStatus::PENDING;
   if (m_discardedFirstOutputRetirement)
     return VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT;
   using Invalid = KODI::UTILS::FlightPqPresentInvalidReason;
@@ -919,6 +924,88 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
   return VulkanRuntimePqPresentationGraphStatus::FAILED;
 }
 
+bool VulkanRuntimePqPresentationGraph::CanAcceptDirect() const noexcept
+{
+  if (!m_foundation || !m_wayland || !m_output || m_executor || m_directExecutor ||
+      m_firstCandidateVideoOutput || m_firstCandidateVideoOutputIdentity ||
+      m_firstCandidateVideoWorkTicket || m_firstCandidateVideoRetentionLeaseIdentity ||
+      m_firstCandidateVideoPresentOperation || m_firstCandidateVideoOutputPromoted ||
+      m_firstCandidateVideoCancellationStarted || m_discardedFirstOutputRetirement ||
+      m_output->HasOutstandingOwnership() || !m_foundation->HasDevice() ||
+      !m_foundation->CompletionIfPresent() || !m_wayland->Target().IsReady() ||
+      m_wayland->PreparedGamescopePqAuthority() || !m_wayland->Realization().IsLinearHdrStorage())
+    return false;
+  const auto& target = m_wayland->Target();
+  const auto* swapchain = target.Swapchain();
+  return swapchain && target.Lifecycle() && target.Identity().executionContext == m_identity &&
+         swapchain->ExecutionContext() == m_identity &&
+         swapchain->Generation() == target.Identity().swapchainGeneration &&
+         swapchain->Format() == m_output->Format() &&
+         swapchain->Extent().width == m_output->Extent().width &&
+         swapchain->Extent().height == m_output->Extent().height &&
+         swapchain->PresentationContract().signal == VulkanWaylandPresentationSignal::HDR_LINEAR &&
+         swapchain->PresentationContract().requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE &&
+         swapchain->AcquiredImageReleaseEnabled() && swapchain->HostObservableAcquireEnabled();
+}
+
+VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::PresentDirect(
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanGpuCompletionDependency& writerCompletion,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    uint64_t outputTransformGeneration,
+    const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+        linearDescription,
+    KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
+    uint64_t presentationFeedbackId,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
+    std::optional<bool> qualifiedRpuRenderInputAttached) noexcept
+{
+  using Status = VulkanRuntimePqPresentationGraphStatus;
+  using Native = VulkanWaylandPresentationStatus;
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
+  if (m_executor || m_directExecutor)
+    return Status::PENDING;
+  if (!CanAcceptDirect() || !ticket.IsValid() || !acquired.IsValid() ||
+      !outputTransformGeneration || !writerCompletion.IsValid() || !linearDescription ||
+      !presentationFeedbackId || !beforeNativePresent || !feedbackOwner.beginIssue)
+    return Status::INVALID_INPUT;
+  auto& target = m_wayland->Target();
+  const auto& identity = target.Identity();
+  if (ticket.runtimeOwnerIdentity != m_output->CandidateIdentity().value ||
+      ticket.runtimeGeneration != m_output->RuntimeGeneration() ||
+      ticket.executionContextGeneration != m_identity.contextGeneration ||
+      ticket.presentationTargetGeneration != identity.presentationGeneration ||
+      ticket.presentationTargetIdentity.surface != identity.surface ||
+      ticket.presentationTargetIdentity.drawable != identity.drawable ||
+      acquired.swapchainGeneration != identity.swapchainGeneration)
+    return Status::INVALID_INPUT;
+  m_directExecutor = std::make_unique<VulkanWaylandPresentationExecutor>(
+      *target.Swapchain(), *target.Lifecycle(), m_foundation->Commands(),
+      m_foundation->Completion(), m_foundation->Device().QueueAuthority(),
+      VulkanQueueCoordinate{m_foundation->Device().PresentFamily(), 0}, m_identity);
+  m_directExecutor->SetCommandOrigin(m_commandOrigin);
+  m_directExecutor->SetPresentationFeedbackIdentity(presentationFeedbackId);
+  m_directExecutor->SetNativeFeedbackOwner(feedbackOwner);
+  m_directExecutor->SetVideoPresentationAuthority(std::nullopt, permitCallbacks);
+  const auto status = m_directExecutor->ExecuteDirect(acquired, writerCompletion, ticket,
+      outputTransformGeneration, beforeNativePresent, nativePresentOperation, linearDescription);
+  if (status == Native::SUCCESS || status == Native::ACQUIRE_SUBOPTIMAL)
+  {
+    if (const auto* output = m_directExecutor->SubmittedDirectVideoOutput())
+      m_submittedDirectRpuEvidence = MakeVulkanPqDirectPresentationRpuEvidence(
+          ticket, *output, m_identity, presentationFeedbackId, qualifiedRpuRenderInputAttached);
+    return Status::SUBMITTED;
+  }
+  // On pre-issue rejection the preparation owner keeps the claim. On uncertain issue
+  // the executor remains the reconciliation owner, even when the call reported failure.
+  if (!m_directExecutor->IsPending())
+    m_directExecutor.reset();
+  return status == Native::INVALID_INPUT ? Status::INVALID_INPUT : Status::FAILED;
+}
+
 VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconcile(
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforeNativePresent,
@@ -926,6 +1013,17 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
 {
   if (nativePresentOperation)
     nativePresentOperation->reset();
+  if (m_directExecutor)
+  {
+    const auto status = m_directExecutor->Reconcile();
+    if (m_directExecutor->IsPending())
+      return VulkanRuntimePqPresentationGraphStatus::PENDING;
+    m_directExecutor.reset();
+    m_submittedDirectRpuEvidence.reset();
+    return status == VulkanWaylandPresentationStatus::COMPLETE
+               ? VulkanRuntimePqPresentationGraphStatus::COMPLETE
+               : VulkanRuntimePqPresentationGraphStatus::FAILED;
+  }
   if (!m_executor)
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
   if (ReleaseInertExecutor())
@@ -1013,7 +1111,8 @@ bool VulkanRuntimePqPresentationGraph::ReleaseInertExecutor() noexcept
 
 bool VulkanRuntimePqPresentationGraph::HasOutstandingOwnership() const noexcept
 {
-  return m_executor != nullptr || m_firstCandidateVideoOutput.has_value() ||
+  return m_executor != nullptr || m_directExecutor != nullptr ||
+         m_firstCandidateVideoOutput.has_value() ||
          m_firstCandidateVideoOutputIdentity.has_value();
 }
 
@@ -1023,7 +1122,23 @@ void VulkanRuntimePqPresentationGraph::RecordShutdownOwnership(
   using KODI::UTILS::FlightComponent;
   using KODI::UTILS::FlightEvent;
   using KODI::UTILS::FlightPresentationOwnershipReason;
-  if (!KODI::UTILS::FlightRecorderIsEnabled() || !m_executor || !m_wayland)
+  if (!KODI::UTILS::FlightRecorderIsEnabled() || !m_wayland)
+    return;
+  if (m_directExecutor)
+  {
+    const auto& acquired = m_directExecutor->AcquiredImage();
+    const auto* image = m_directExecutor->DiagnosticImageRecord();
+    KODI::UTILS::RecordFlightEvent(
+        FlightComponent::PRESENTATION_OWNERSHIP, FlightEvent::STATE,
+        static_cast<uint16_t>(m_directExecutor->Status()),
+        static_cast<uint16_t>(FlightPresentationOwnershipReason::EXECUTION_STATE),
+        {runtimeOwner, runtimeGeneration, runtimeOwner, acquired.index, acquired.imageGeneration,
+         static_cast<uint64_t>(m_directExecutor->Status()), image ? static_cast<uint64_t>(image->state) : 0,
+         m_directExecutor->CompletionToken().timelineValue, m_directExecutor->Recording().instance.value,
+         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(acquired.acquireFence)), 0, 0});
+    return;
+  }
+  if (!m_executor)
     return;
 
   const auto* output = m_executor->CompletedSource();
@@ -1076,6 +1191,9 @@ void VulkanRuntimePqPresentationGraph::RecordShutdownOwnership(
 VulkanRuntimePqPresentationGraphStatus
 VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
 {
+  // Direct handoff already crossed native issue; cancellation is not reconciliation.
+  if (m_directExecutor)
+    return VulkanRuntimePqPresentationGraphStatus::FAILED;
   const bool hasFirstCandidateSeal =
       m_firstCandidateVideoOutput || m_firstCandidateVideoOutputIdentity ||
       m_firstCandidateVideoWorkTicket || m_firstCandidateVideoRetentionLeaseIdentity ||
@@ -1141,6 +1259,7 @@ void VulkanRuntimePqPresentationGraph::ProgressAcceptedAcquireCancellation() noe
 
 bool VulkanRuntimePqPresentationGraph::IsPending() const noexcept
 {
-  return m_executor && m_executor->IsPending();
+  return (m_directExecutor && m_directExecutor->IsPending()) ||
+         (m_executor && m_executor->IsPending());
 }
 } // namespace KODI::RENDERING::VULKAN

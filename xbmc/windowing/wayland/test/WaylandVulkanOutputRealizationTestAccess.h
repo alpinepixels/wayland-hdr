@@ -1831,6 +1831,22 @@ public:
     return system.CanContinueQueuedVideoPreparationOnPq(runtime);
   }
 
+  // The live vblank phase varies within one display period even when the test's
+  // media clock is frozen. Use the centre of the real anchored latency range
+  // to place a synthetic media time strictly inside the intended selection interval.
+  static std::optional<double> SelectionLatencyMidpointUsForTesting(
+      CWinSystemWaylandVulkan& system)
+  {
+    const auto timing = system.ReadPresentationTiming();
+    const auto refresh = timing.sample.refreshNs;
+    if (refresh <= 0 || timing.sample.presentedNs <= 0)
+      return std::nullopt;
+    // GetFrameSelectionTiming targets the centre of the first reachable vblank:
+    // lead + margin + refresh/2 <= latency < lead + margin + 3*refresh/2.
+    return static_cast<double>(system.SelectionLatchLeadNs(refresh, timing.learnedLeadNs) +
+                               system.SelectionSubmitMarginNs(refresh) + refresh) / 1000.0;
+  }
+
   // Fault injection at the timing boundary only: leave the real scheduler
   // witness, feedback, queue and retained composition untouched.
   static void InvalidateSelectionVblankTargetForTesting(CWinSystemWaylandVulkan& system)

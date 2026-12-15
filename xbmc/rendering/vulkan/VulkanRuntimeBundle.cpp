@@ -1348,6 +1348,7 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
 
   if (m_native.wayland && m_native.wayland->Target().IsReady() &&
       (!m_native.presentation || !m_native.presentation->Coordinator().IsPending()) &&
+      (!m_native.pqPresentation || !m_native.pqPresentation->IsPending()) &&
       (!m_frameCoordinator || !m_frameCoordinator->HasDirectJoinedPreparation()))
   {
     auto& target = m_native.wayland->Target();
@@ -5157,6 +5158,48 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
     if (mode == NativeFrameProgressMode::DRAIN)
     {
       recordOwnerGate(4);
+      return result;
+    }
+    // A direct preparation has no pool publication. Preserve the exact native
+    // owner boundary and never fall through to a competing copy request.
+    if (m_frameCoordinator && m_frameCoordinator->HasDirectJoinedPreparation())
+    {
+      const auto ready = m_frameCoordinator->ObserveReadyDirectJoinedOutput();
+      auto& graph = *m_native.pqPresentation;
+      if (!ready || mode != NativeFrameProgressMode::PRESENTATION_OWNER || !IsActive() ||
+          !m_videoFrameExpected || permit || !presentationFeedbackId ||
+          !feedbackOwner.beginIssue || !permitCallbacks.reserveIssue ||
+          !m_outputTransform.IsLinearHdr() || !m_candidateImageDescription ||
+          !m_native.wayland->Target().IsReady() || !graph.CanAcceptDirect())
+        return result;
+      const auto& native = m_native.wayland->Target().Identity();
+      if (ready->outputTransformGeneration != m_outputTransformGeneration ||
+          ready->realizationGeneration != m_realizationGeneration ||
+          ready->ticket.runtimeOwnerIdentity != m_ownerInstanceIdentity.value ||
+          ready->ticket.runtimeGeneration != m_generation ||
+          ready->ticket.presentationTargetGeneration != native.presentationGeneration ||
+          ready->ticket.presentationTargetIdentity != m_presentationTargetIdentity)
+      {
+        m_frameCoordinator->FinishDirectJoinedPresentation(false);
+        return result;
+      }
+      const auto& beforeDirect = beforePqNativePresent ? beforePqNativePresent : beforeNativePresent;
+      if (!beforeDirect)
+        return result;
+      const auto status = graph.PresentDirect(ready->acquired, ready->dependency, ready->ticket,
+          ready->outputTransformGeneration, m_candidateImageDescription, permitCallbacks,
+          presentationFeedbackId, feedbackOwner, beforeDirect, &result.nativePresentOperation,
+          ready->qualifiedRpuRenderInputAttached);
+      const bool submitted = status == VulkanRuntimePqPresentationGraphStatus::SUBMITTED;
+      m_frameCoordinator->FinishDirectJoinedPresentation(submitted || graph.IsPending());
+      result.presentation = submitted ? VulkanNativePresentationDisposition::SUBMITTED
+                                      : VulkanNativePresentationDisposition::FAILED;
+      if (submitted)
+        result.submittedVideoWorkTicket = ready->ticket;
+      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+          "VULKAN-F15-DIRECT phase=NATIVE ticket={} swapchain={} index={} serial={} feedback={} result={} domain=PQ",
+          ready->ticket.identity.value, ready->acquired.swapchainGeneration, ready->acquired.index,
+          ready->acquired.acquireSerial, presentationFeedbackId, static_cast<int>(status));
       return result;
     }
     LogVideoGuiCompositionState(5);

@@ -26,6 +26,8 @@ public:
                                       uint64_t surfaceGeneration) noexcept
   {
     if (!evidence.IsValid() || surfaceGeneration == 0 ||
+        (evidence.directOutput &&
+         evidence.directOutput->directOutput->surfaceGeneration != surfaceGeneration) ||
         std::any_of(m_pending.begin(), m_pending.end(), [&](const Entry& entry) {
           return entry.evidence.feedbackId == evidence.feedbackId;
         }))
@@ -53,9 +55,11 @@ public:
     m_pending.erase(it);
     if (surfaceGeneration == 0 || entry.surfaceGeneration != surfaceGeneration)
       return std::nullopt;
-    const auto admitted = entry.evidence.ResolvePresented(
-        feedbackId, entry.evidence.outputHandle,
-        entry.evidence.outputPublicationGeneration, exactPermitMatched, compositorPresented);
+    const auto admitted = entry.evidence.directOutput
+        ? entry.evidence.ResolveDirectPresented(feedbackId, *entry.evidence.directOutput,
+                                               exactPermitMatched, compositorPresented)
+        : entry.evidence.ResolvePresented(feedbackId, entry.evidence.outputHandle,
+              entry.evidence.outputPublicationGeneration, exactPermitMatched, compositorPresented);
     if (!admitted)
       return std::nullopt;
     return Presented{std::move(entry.evidence), surfaceGeneration};

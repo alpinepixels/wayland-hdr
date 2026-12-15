@@ -836,11 +836,20 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         wsiQualified ? wsi->target.format : VK_FORMAT_UNDEFINED;
     const auto destinationExtent = output ? output->target.extent :
         wsiQualified ? wsi->target.extent : VkExtent2D{};
+    // FP16 SDR and HDR share physical storage but not the logical signal. A
+    // renderable image alone does not authorize a different colour contract.
+    const auto& destinationTransform = joined->binding.transform;
+    const bool wsiSignalMatches = wsi &&
+        ((wsi->swapchain.PresentationContract().signal == VulkanWaylandPresentationSignal::SDR_LINEAR &&
+          destinationTransform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+          destinationTransform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR) ||
+         (wsi->swapchain.PresentationContract().signal == VulkanWaylandPresentationSignal::HDR_LINEAR &&
+          destinationTransform.surfaceEncoding == OutputSurfaceEncoding::PQ &&
+          destinationTransform.IsLinearHdr() && destinationTransform.nativePqPolicy.has_value()));
     const bool destinationQualified = !wsi ? output && output->target.handle == joined->outputHandle &&
         output->target.handle.executionContext == m_backend->ExecutionContext() :
         wsiQualified && wsi->target.executionContext == m_backend->ExecutionContext() &&
-        joined->binding.transform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
-        joined->binding.transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
+        wsiSignalMatches;
     const auto gui = joined->gui.View();
     const auto& layout = color.source.layout;
     const bool pq = color.desiredOutput.encoding == OutputEncoding::PQ_BT2020;

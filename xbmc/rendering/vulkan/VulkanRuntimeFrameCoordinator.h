@@ -530,6 +530,7 @@ public:
     VulkanGpuCompletionDependency dependency;
     uint64_t outputTransformGeneration{};
     uint64_t realizationGeneration{};
+    std::optional<bool> qualifiedRpuRenderInputAttached{};
     bool operator==(const ReadyDirectJoinedOutput&) const = default;
   };
   [[nodiscard]] bool HasDirectJoinedPreparation() const noexcept;
@@ -693,6 +694,7 @@ private:
     std::optional<VulkanGpuCompletionDependency> ready{};
     bool producerSettled{};
     bool discard{};
+    std::optional<bool> qualifiedRpuRenderInputAttached{};
   };
 
   struct PreparedVideoGuiTransaction

@@ -569,6 +569,14 @@ public:
     return manager.m_lastRenderPts;
   }
 
+  static double UnadjustedRenderPtsAtAnchoredLatency(CRenderManager& manager,
+                                                    double anchoredLatencyUs)
+  {
+    const auto clock = manager.m_dvdClock.GetTimingSnapshot();
+    return clock.mediaTime + DVD_MSEC_TO_TIME(manager.m_latencyTweak - manager.m_videoDelay.load()) +
+           anchoredLatencyUs;
+  }
+
   static double CurrentUnadjustedRenderPts(CRenderManager& manager)
   {
     auto* const winSystem = CServiceBroker::GetWinSystem();
@@ -1167,6 +1175,15 @@ public:
   void SetAtFrame(uint64_t frameIndex, int64_t hostFrequency)
   {
     m_hostTicks.store(ExpectedCounterAtFrame(frameIndex, hostFrequency));
+  }
+
+  void AdvanceByMediaTime(double deltaUs, int64_t hostFrequency, double playbackSpeed)
+  {
+    ASSERT_TRUE(m_deterministic.load());
+    ASSERT_TRUE(std::isfinite(deltaUs) && deltaUs > 0.0);
+    ASSERT_TRUE(hostFrequency > 0 && std::isfinite(playbackSpeed) && playbackSpeed > 0.0);
+    m_hostTicks.fetch_add(static_cast<int64_t>(std::llround(
+        static_cast<long double>(deltaUs) * hostFrequency / (DVD_TIME_BASE * playbackSpeed))));
   }
 
   int64_t ExpectedCounterAtFrame(uint64_t frameIndex, int64_t hostFrequency) const

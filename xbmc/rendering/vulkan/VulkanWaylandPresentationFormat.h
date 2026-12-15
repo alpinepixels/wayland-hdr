@@ -90,7 +90,8 @@ struct VulkanWaylandPresentationFormatContract
     const bool gamescopePq = wsiColorAuthority == VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ;
     const auto pairedColorSpace = KodiOwnedVulkanWaylandColorSpace(wsiColorAuthority);
     const bool validUsage = requiredImageUsage == VULKAN_WAYLAND_COPY_IMAGE_USAGE ||
-        (signal == VulkanWaylandPresentationSignal::SDR_LINEAR &&
+        ((signal == VulkanWaylandPresentationSignal::SDR_LINEAR ||
+          signal == VulkanWaylandPresentationSignal::HDR_LINEAR) &&
          requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
     if ((!gamescopePq && (!pairedColorSpace || colorSpace != *pairedColorSpace)) ||
         (gamescopePq && colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) ||

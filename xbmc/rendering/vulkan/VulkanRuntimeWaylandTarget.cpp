@@ -488,6 +488,9 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
   const char* renderableRequested = std::getenv("KODI_VULKAN_F15_RENDERABLE");
   request.preferRenderableLinearSdr = linearSdrCommitAuthorized && !gamescope &&
       request.acquiredImageReleaseEnabled && renderableRequested && std::string_view{renderableRequested} == "1";
+  request.preferRenderableLinearHdr = !gamescope && m_pqPresentationPrepared &&
+      m_realization.IsLinearHdrStorage() && request.acquiredImageReleaseEnabled &&
+      renderableRequested && std::string_view{renderableRequested} == "1";
   request.physicalDevice = m_foundation->Device().PhysicalDevice();
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;
@@ -521,11 +524,13 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
       m_presentationGeneration,
       swapchainGeneration, m_foundation->Device().ExecutionContext()};
   const auto realizedContract = swapchain.PresentationContract();
+  const auto realizedRepresentation = swapchain.PresentationRepresentation();
   if (m_target.Bind(m_surface, std::move(swapchain), std::move(lifecycle),
                     m_geometry, identity) != VulkanWaylandPresentationTargetStatus::READY)
     return VulkanRuntimeWaylandTargetStatus::TARGET_FAILED;
   // Publish only the usage actually committed to this exact generation, not a preference.
   m_presentationFormatContract = realizedContract;
+  m_pqPresentationRepresentation = realizedRepresentation;
   return VulkanRuntimeWaylandTargetStatus::SUCCESS;
 }
 

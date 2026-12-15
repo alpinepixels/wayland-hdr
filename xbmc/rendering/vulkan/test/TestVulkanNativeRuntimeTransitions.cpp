@@ -27793,12 +27793,32 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 ASSERT_NE(selectedFusedExecutor, nullptr);
                 const auto selectedFusedSubmissions = selectedFusedExecutor->SubmissionCount();
                 state.autoComplete = true;
-                deterministicClockFrameIndex = 5;
-                deterministicPlaybackTime.SetAtFrame(
-                    deterministicClockFrameIndex, static_cast<int64_t>(clock.GetFrequency()));
+                // The owner deadline advances independently of the frozen media clock.
+                // A fixed five-frame advance is not a deterministic selection input:
+                // GetFrameSelectionTiming still samples the live compositor vblank phase.
+                // Centre the unadjusted render PTS on B over the entire anchored latency
+                // interval. The real scheduler can then select B without crossing the
+                // strict near-due boundary or making independently owned C due.
+                const auto latencyMidpoint = WaylandVulkanOutputRealizationTestAccess::
+                    SelectionLatencyMidpointUsForTesting(system);
+                ASSERT_TRUE(latencyMidpoint);
+                const double midpointRenderPts = CTestVulkanNativeTransportAccess::
+                    UnadjustedRenderPtsAtAnchoredLatency(renderManager, *latencyMidpoint);
+                const double mediaAdvanceUs = frameB.pts - midpointRenderPts;
+                ASSERT_TRUE(std::isfinite(mediaAdvanceUs) && mediaAdvanceUs > 0.0);
+                deterministicPlaybackTime.AdvanceByMediaTime(
+                    mediaAdvanceUs, static_cast<int64_t>(clock.GetFrequency()),
+                    clock.GetTimingSnapshot().playbackSpeed);
+                ASSERT_FALSE(::testing::Test::HasFatalFailure());
                 ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::
                                 ProgressOwnerVideoSelectionAtForTesting(
                                     system, *callbackSelectionDeadlines.videoSelection));
+                const double sampledSelectionPts = CTestVulkanNativeTransportAccess::
+                    LastSampledRenderPts(renderManager);
+                SCOPED_TRACE(::testing::Message() << "PQ callback selection: B=" << frameB.pts
+                    << " C=" << frameC.pts << " sampled=" << sampledSelectionPts
+                    << " midpointLatencyUs=" << *latencyMidpoint
+                    << " mediaAdvanceUs=" << mediaAdvanceUs);
                 playerFrameMove();
                 const auto selectedB = renderManager.GetVideoPresentationInfo();
                 ASSERT_TRUE(selectedB.IsCurrent());

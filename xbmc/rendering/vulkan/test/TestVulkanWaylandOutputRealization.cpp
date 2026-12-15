@@ -176,6 +176,16 @@ TEST(VulkanWaylandOutputRealizationTest, NativeLinearHdrFormatRequiresExactPassT
   EXPECT_EQ(result.realization->channelDepth, 16);
   EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, surface),
             VulkanWaylandPqRepresentationCurrentness::CURRENT);
+  auto renderable = representation;
+  renderable.imageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  renderable.signal.requiredImageUsage = renderable.imageUsage;
+  auto renderableSurface = surface;
+  renderableSurface.capabilities.supportedUsageFlags = renderable.imageUsage;
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(renderable, renderableSurface),
+            VulkanWaylandPqRepresentationCurrentness::CURRENT);
+  renderableSurface.capabilities.supportedUsageFlags &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+  EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(renderable, renderableSurface),
+            VulkanWaylandPqRepresentationCurrentness::TRANSFER_DESTINATION_UNSUPPORTED);
   auto withdrawn = MesaNativeSurface();
   EXPECT_EQ(ValidateVulkanWaylandPqRepresentationCurrentness(representation, withdrawn),
             VulkanWaylandPqRepresentationCurrentness::FORMAT_PAIR_DISAPPEARED);

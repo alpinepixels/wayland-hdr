@@ -3,6 +3,7 @@
 #include "VulkanImageLayout.h"
 #include "VulkanGuiNavigationTrace.h"
 #include "utils/FlightRecorder.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 
 #include <cstdint>
 
@@ -665,9 +666,12 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     uint64_t outputTransformGeneration,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
-    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
+    const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+        linearHdrDescription) noexcept
 {
   using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING::WAYLAND;
   if (nativePresentOperation)
     nativePresentOperation->reset();
   const ExecutorFlightResult flightResult(*this, 304);
@@ -680,10 +684,42 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
       m_swapchain->ExecutionContext() != m_identity)
     return InvalidInput(VulkanWaylandPresentationInvalidInput::EXECUTION_IDENTITY);
   const auto& contract = m_swapchain->PresentationContract();
+  const bool hdr = contract.signal == VulkanWaylandPresentationSignal::HDR_LINEAR;
   if (!beforeNativePresent || m_swapchain->Format() != VK_FORMAT_R16G16B16A16_SFLOAT ||
-      contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR ||
+      (hdr ? !linearHdrDescription :
+             (linearHdrDescription || contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR)) ||
       contract.requiredImageUsage != VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE ||
       !contract.IsValidFor(m_swapchain->Format(), m_swapchain->ColorSpace()))
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
+  // A logical PQ ticket is not sufficient: the actual linear HDR description
+  // must belong to this runtime, policy and drawable, and be attached already.
+  // The owner hook still authorizes the exact native issue on this call.
+  const auto description = linearHdrDescription ?
+      std::optional{linearHdrDescription->GetSnapshot()} : std::nullopt;
+  const auto descriptionCurrent = [&]() {
+    if (!hdr)
+      return true;
+    const auto live = linearHdrDescription->GetSnapshot();
+    const auto& identity = live.identity;
+    const auto& target = ticket.presentationTargetIdentity;
+    return identity.IsValid() && identity == description->identity &&
+           live.preparedResourceGeneration == description->preparedResourceGeneration &&
+           live.preparedResourceGeneration != 0 && live.physicalCompletionCount == 0 &&
+           live.state == WaylandCandidateImageDescriptionState::READY &&
+           live.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
+           live.attachmentState == WaylandCandidateImageDescriptionAttachmentState::MARSHALLED &&
+           live.parameters && live.parameters->IsLinearHdrDescription() &&
+           identity.runtimeCandidate.value == ticket.runtimeOwnerIdentity &&
+           identity.runtimeGeneration == ticket.runtimeGeneration &&
+           identity.outputPolicy == OutputPolicyGenerationIdentity{
+               ticket.outputPolicyAuthorityIdentity, ticket.outputPolicyGeneration} &&
+           identity.surface == target.surface && identity.drawable == target.drawable &&
+           identity.surface.generation == m_swapchain->SurfaceGeneration() &&
+           target.output.surfaceEncoding == contract.surfaceEncoding &&
+           target.output.primaries == contract.primaries && target.output.transfer == contract.transfer &&
+           target.output.range == contract.range && target.output.targetEncoding == OutputEncoding::PQ_BT2020;
+  };
+  if (!descriptionCurrent())
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
   if (!acquired.IsValid() || !acquired.acquireSerial ||
       acquired.swapchainGeneration != m_swapchain->Generation())
@@ -710,7 +746,7 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
         acquired.swapchainGeneration, acquired.index, acquired.imageGeneration, acquired.acquireSerial};
     const auto& callbacks = m_videoPermitCallbacks;
     if (!ticket.IsValid() || ticket.executionContextGeneration != m_identity.contextGeneration ||
-        ticket.presentationTargetIdentity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+        ticket.presentationTargetIdentity.output.surfaceEncoding != contract.surfaceEncoding ||
         !output.IsValid() || (m_videoPermitOutput && *m_videoPermitOutput != output) ||
         !callbacks.reserveIssue || !callbacks.beginIssue || !callbacks.finishIssue ||
         !callbacks.cancelIssue || !m_presentationFeedbackIdentity || !m_feedbackOwner.beginIssue)
@@ -733,7 +769,10 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
   }
   m_token.presentationGeneration = acquired.swapchainGeneration;
   VulkanWaylandPresentOperation operation{};
-  const auto present = PresentSubmitted(&ticket, beforeNativePresent, operation);
+  const auto issue = [&](const VulkanWaylandPresentOperationIdentity& identity) {
+    return descriptionCurrent() && beforeNativePresent(identity);
+  };
+  const auto present = PresentSubmitted(&ticket, issue, operation);
   if (nativePresentOperation && present)
     *nativePresentOperation = operation;
   if (present != VulkanWaylandFrameStatus::SUCCESS && present != VulkanWaylandFrameStatus::SUBOPTIMAL)

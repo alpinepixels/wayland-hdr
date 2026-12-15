@@ -7473,6 +7473,22 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
   };
   if (!hasTransition && m_pqSurfaceActivation.HasFirstPresentation(*currentIdentity))
   {
+    const auto direct = runtime.FrameCoordinator()
+        ? runtime.FrameCoordinator()->ObserveReadyDirectJoinedOutput() : std::nullopt;
+    if (!firstPresentation && !acceptedVideoAcquire && direct && runtime.IsActive() &&
+        runtime.IsVideoFrameExpected() && runtime.OutputTransform().IsLinearHdr() &&
+        presentation && presentation->CanAcceptDirect() && currentTarget &&
+        direct->acquired.swapchainGeneration == currentTarget->swapchainGeneration &&
+        direct->outputTransformGeneration == runtime.OutputTransformGeneration() &&
+        direct->realizationGeneration == runtime.RealizationGeneration() &&
+        direct->ticket.runtimeOwnerIdentity == runtime.OwnerInstanceIdentity().value &&
+        direct->ticket.runtimeGeneration == runtime.Generation() &&
+        direct->ticket.presentationTargetGeneration == currentTarget->presentationGeneration &&
+        direct->ticket.presentationTargetIdentity == runtime.OutputPresentationTargetIdentity() &&
+        m_renderManager && currentTicket == std::optional{direct->ticket} &&
+        currentFrame == std::optional{direct->ticket.source} &&
+        m_renderManager->ValidateVideoPresentationWorkTicket(direct->ticket))
+      return PqFrameReadiness::STEADY_STATE;
     if (destinationReady)
     {
       if (KODI::UTILS::FlightRecorderIsEnabled())
@@ -11392,27 +11408,27 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
              presentationFeedbackId, static_cast<uint64_t>(pqReadiness),
              static_cast<uint64_t>(m_pqSurfaceActivation.Phase())});
       }
-      // SDR video is presented from the completed SDR output publication by the same
-      // target-qualified call below. Hold a newly selected source there exactly as for PQ, so it
-      // lands on the vblank its selection targeted rather than wherever its output completes.
-      const auto sdrVideoSource = [&]() -> std::optional<VideoPictureIdentity> {
-        if (selectedPqOutput.available || pqReadiness != PqFrameReadiness::NOT_PQ ||
-            firstCandidatePresentation)
+      // A direct image in either domain has no pool publication. Use its exact ticket
+      // for the existing latch hold, alongside the conventional SDR publication.
+      const auto directOrSdrVideoSource = [&]() -> std::optional<VideoPictureIdentity> {
+        if (selectedPqOutput.available || firstCandidatePresentation)
           return std::nullopt;
-        if (runtime->FrameCoordinator())
+        if (runtime->FrameCoordinator() &&
+            (pqReadiness == PqFrameReadiness::NOT_PQ || pqReadiness == PqFrameReadiness::STEADY_STATE))
           if (const auto ready = runtime->FrameCoordinator()->ObserveReadyDirectJoinedOutput())
             return ready->ticket.source;
-        if (!runtime->HasCompletedVideoSdrOutputForPresentation())
+        if (pqReadiness != PqFrameReadiness::NOT_PQ ||
+            !runtime->HasCompletedVideoSdrOutputForPresentation())
           return std::nullopt;
         const auto& current = runtime->OutputGraph()->Publication().Current();
         return current ? current->videoSourceIdentity : std::nullopt;
       }();
-      if (!latchWindowHeld && sdrVideoSource)
-        latchWindowHeld = ShouldHoldVideoOutputForLatchWindow(*sdrVideoSource);
+      if (!latchWindowHeld && directOrSdrVideoSource)
+        latchWindowHeld = ShouldHoldVideoOutputForLatchWindow(*directOrSdrVideoSource);
       const auto latchWindowSource =
           selectedPqOutput.available && selectedPq()
               ? selectedPq()->videoSourceIdentity
-              : sdrVideoSource;
+              : directOrSdrVideoSource;
       // Capture the actual held output before later progression can replace its
       // publication. This is a scheduling witness, not a permit.
       if (latchWindowHeld && m_latchWindowTarget && m_renderManager)
@@ -12081,14 +12097,17 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
       }
       // Snapshot the already-submitted PQ output before the presentation executor
       // can retire its lease. Feedback remains the only physical-presentation evidence.
-      if (firstCandidatePresentation &&
-          disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
+      if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
           presentationFeedbackId != 0 && runtime->PqPresentationGraph())
       {
         const auto witness = runtime->PqPresentationGraph()->SubmittedRpuEvidence();
         const auto surface = GetPresentationSurfaceIdentity();
+        // Ordinary copy issue already records its witness in finishIssue. A direct
+        // submission has no pool output; snapshot its exact accepted permit identity here.
         if (witness && surface && surface->IsValid() &&
-            witness->feedbackId == presentationFeedbackId)
+            witness->feedbackId == presentationFeedbackId &&
+            (firstCandidatePresentation || (witness->directOutput &&
+             submittedVideoWorkTicket == std::optional{witness->workTicket})))
           static_cast<void>(m_pqRpuFeedbackJoin.RecordSubmitted(*witness, surface->generation));
       }
       if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::FAILED &&
@@ -12926,33 +12945,48 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
   if (pq)
   {
     auto* const graph = runtime->PqPresentationGraph();
-    const auto* const accepted = graph ? graph->AcceptedVideoAcquireOutput() : nullptr;
-    continueAccepted = accepted != nullptr;
-    if ((acceptedAcquireOnly && !continueAccepted) || (selectedHoldOnly && continueAccepted))
-      return false;
-    const auto* const output = accepted ? accepted : graph ? graph->ReadyOutput() : nullptr;
-    const auto outputIdentity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
-    // Only exact completed output is admitted. CURRENT and retained near-due
-    // output share RenderManager eligibility; a wake is not a presentation permit.
-    if (!runtime->PqOutputGraph() || !graph ||
-        (!continueAccepted && (graph->IsPending() || graph->HasPendingAcquire())) ||
-        (continueAccepted && (due || !graph->ObserveAcceptedVideoAcquireReady())) ||
-        !output || !output->workTicket || !outputIdentity ||
-        !m_renderManager->ValidateVideoPresentationWorkTicket(*output->workTicket) ||
-        m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *outputIdentity)
-                .state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
-      return false;
-    exactPqOutput = ObserveHeldVideoOutput(output);
-    exactPqTicket = output->workTicket;
-    if (!exactPqOutput || (due && *exactPqOutput != due->output))
-      return false;
-    reservedPermit = graph->ActivePermit();
-    if (reservedPermit &&
-        (due || reservedPermit->workTicket != *output->workTicket ||
-         reservedPermit->output != *outputIdentity || reservedPermit->feedbackId == 0 ||
-         m_renderManager->GetVideoPresentationPermitState(*reservedPermit) !=
-             KODI::VIDEO::VideoPresentationPermitState::RESERVED))
-      return false;
+    exactDirectOutput = runtime->FrameCoordinator()->ObserveReadyDirectJoinedOutput();
+    if (exactDirectOutput)
+    {
+      const auto current = m_renderManager->ObserveCurrentPresentationTransport();
+      if (due || acceptedAcquireOnly || selectedHoldOnly || !graph || !graph->CanAcceptDirect() ||
+          !runtime->OutputTransform().IsLinearHdr() || !current.IsCurrent() ||
+          current.workTicket != std::optional{exactDirectOutput->ticket} ||
+          current.identity != exactDirectOutput->ticket.source ||
+          !m_renderManager->ValidateVideoPresentationWorkTicket(exactDirectOutput->ticket))
+        return false;
+      exactPqTicket = exactDirectOutput->ticket;
+    }
+    else
+    {
+      const auto* const accepted = graph ? graph->AcceptedVideoAcquireOutput() : nullptr;
+      continueAccepted = accepted != nullptr;
+      if ((acceptedAcquireOnly && !continueAccepted) || (selectedHoldOnly && continueAccepted))
+        return false;
+      const auto* const output = accepted ? accepted : graph ? graph->ReadyOutput() : nullptr;
+      const auto outputIdentity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
+      // Only exact completed output is admitted. CURRENT and retained near-due
+      // output share RenderManager eligibility; a wake is not a presentation permit.
+      if (!runtime->PqOutputGraph() || !graph ||
+          (!continueAccepted && (graph->IsPending() || graph->HasPendingAcquire())) ||
+          (continueAccepted && (due || !graph->ObserveAcceptedVideoAcquireReady())) ||
+          !output || !output->workTicket || !outputIdentity ||
+          !m_renderManager->ValidateVideoPresentationWorkTicket(*output->workTicket) ||
+          m_renderManager->GetVideoPresentationOutputDisposition(*output->workTicket, *outputIdentity)
+                  .state != KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE)
+        return false;
+      exactPqOutput = ObserveHeldVideoOutput(output);
+      exactPqTicket = output->workTicket;
+      if (!exactPqOutput || (due && *exactPqOutput != due->output))
+        return false;
+      reservedPermit = graph->ActivePermit();
+      if (reservedPermit &&
+          (due || reservedPermit->workTicket != *output->workTicket ||
+           reservedPermit->output != *outputIdentity || reservedPermit->feedbackId == 0 ||
+           m_renderManager->GetVideoPresentationPermitState(*reservedPermit) !=
+               KODI::VIDEO::VideoPresentationPermitState::RESERVED))
+        return false;
+    }
     // Only an already activated native description (or the certified Gamescope
     // transport) may enter the independent steady-state lane. Never arm a new
     // colour attachment or take first-presentation authority here.
@@ -13021,6 +13055,15 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
                                 : runtime->ObserveOwnerSdrVideoOutput(*exactSdrTicket) == exactSdrOutput);
     }
     auto* graph = runtime->PqPresentationGraph();
+    if (exactDirectOutput)
+    {
+      const auto current = m_renderManager->ObserveCurrentPresentationTransport();
+      return graph && graph->CanAcceptDirect() && current.IsCurrent() &&
+             current.workTicket == exactPqTicket && current.identity == exactDirectOutput->ticket.source &&
+             m_renderManager->ValidateVideoPresentationWorkTicket(exactDirectOutput->ticket) &&
+             runtime->FrameCoordinator()->ObserveReadyDirectJoinedOutput() == exactDirectOutput &&
+             !m_pqSurfaceActivation.HasTransition();
+    }
     const auto* output = graph ? (continueAccepted ? graph->AcceptedVideoAcquireOutput()
                                                    : graph->ReadyOutput()) : nullptr;
     const auto identity = output ? MakeVideoOutputIdentity(*output) : std::nullopt;
@@ -13038,7 +13081,8 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
 
   // Register the exact future release before requesting feedback or callback
   // permission. The deadline is a scheduling witness, not a presentation permit.
-  const auto& exactSource = pq ? exactPqOutput->source : exactSdrTicket->source;
+  const auto& exactSource = exactDirectOutput ? exactDirectOutput->ticket.source
+      : pq ? exactPqOutput->source : exactSdrTicket->source;
   if (selectedHoldOnly && reservedPermit)
     return false;
   if (!due && !continueAccepted && ShouldHoldVideoOutputForLatchWindow(exactSource))
@@ -13282,14 +13326,25 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
     const auto currentTransport = directOptIn ? m_renderManager->ObserveCurrentPresentationTransport()
                                              : decltype(m_renderManager->ObserveCurrentPresentationTransport()){};
     const auto* swapchain = activeTarget && wayland ? wayland->Target().Swapchain() : nullptr;
+    const auto description = runtime->CandidateImageDescription();
+    const bool directPq = directOptIn && activeTarget && runtime->PqOutputContract() &&
+        runtime->PqOutputGraph() && !runtime->OutputGraph() &&
+        runtime->PqPresentationGraph() && runtime->OutputTransform().IsLinearHdr() &&
+        !wayland->PreparedGamescopePqAuthority() &&
+        !m_runtimeController->PendingFirstPresentationAuthority() &&
+        m_runtimeController->FirstPresentationPromotionConsumed() &&
+        description && m_pqSurfaceActivation.HasFirstPresentation(
+            VulkanPqSurfaceActivationIdentity{description->GetSnapshot().identity,
+                                               wayland->Target().Identity()});
+    const bool directSdr = directOptIn && RuntimeUsesLinearSdrDescription(*runtime) &&
+        IsLinearSdrDescriptionCommitted(*runtime) && runtime->OutputGraph() &&
+        !runtime->PqOutputGraph() && runtime->PresentationGraph();
     const bool directCandidate = directOptIn &&
         !retiredJoinedOutput && activeTarget && !targets.preparing && !targets.retiring &&
         CheckRuntimeOwnerThread() && CanServiceSteadyStateOwnerRuntime() &&
         GetGfxContext().IsFullScreenVideo() && !m_pendingVideoGraphDetach &&
         !m_runtimeRecipeUpdatePending && !m_pqSurfaceActivation.HasTransition() &&
-        RuntimeUsesLinearSdrDescription(*runtime) && IsLinearSdrDescriptionCommitted(*runtime) &&
-        runtime->IsVideoFrameExpected() && runtime->OutputGraph() &&
-        !runtime->PqOutputGraph() && runtime->PresentationGraph() &&
+        (directPq || directSdr) && runtime->IsVideoFrameExpected() &&
         runtime->Foundation() && runtime->Foundation()->CompletionIfPresent() &&
         swapchain && swapchain->AcquiredImageReleaseEnabled() &&
         swapchain->HostObservableAcquireEnabled() &&
@@ -13306,9 +13361,14 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
       // Preserve only an exact eligible queue head, and only when the predecessor
       // can finish without this deferred CPU source. No WSI image or GUI lease is held.
       const auto& current = *currentTransport.workTicket;
-      const bool predecessorOutputOwned = runtime->ObserveOwnerSdrVideoOutput(current).has_value() ||
-          runtime->ObserveOwnerPendingSdrOutput(current).has_value();
-      if (m_renderManager->CanDeferQueuedDirectPreparation(current, ticket, predecessorOutputOwned))
+      const auto* pqReady = directPq ? runtime->PqPresentationGraph()->ReadyOutput() : nullptr;
+      const bool predecessorOutputOwned = directPq
+          ? ((pqReady && pqReady->workTicket == std::optional{current}) ||
+             runtime->ObserveOwnerPendingPqOutput(current).has_value())
+          : runtime->ObserveOwnerSdrVideoOutput(current).has_value() ||
+             runtime->ObserveOwnerPendingSdrOutput(current).has_value();
+      if (m_renderManager->CanDeferQueuedDirectPreparation(current, ticket, predecessorOutputOwned,
+                                                           directPq))
       {
         RecordQueuedVideoPreparation(runtime, ticket, KODI::UTILS::FlightEvent::DEFER, 0,
             KODI::UTILS::FlightQueuedPreparationReason::CURRENT_SELECTION_UNAVAILABLE);
@@ -13316,14 +13376,15 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
         // Preserve the existing clock/latch policy and any committed early witness.
         // Reobserve CURRENT on the next owner pass; never render a queued picture.
         if (serviceDirectSelection && !IsFrameOpen() &&
-            m_renderManager->ObserveOwnerSubmittedVideoStep(current, ticket, true, ticket.handle) ==
+            m_renderManager->ObserveOwnerSubmittedVideoStep(current, ticket, !directPq, ticket.handle) ==
                 CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY)
           static_cast<void>(m_renderManager->ProgressOwnerReadyVideoSelection(&current, ticket.handle));
         return;
       }
     }
     const bool direct = directCandidate && exactCurrent &&
-        !runtime->PresentationGraph()->Coordinator().IsPending() &&
+        (directPq ? runtime->PqPresentationGraph()->CanAcceptDirect()
+                  : !runtime->PresentationGraph()->Coordinator().IsPending()) &&
         currentTransport.fieldRequirement.sourceScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
         currentTransport.fieldRequirement.executionScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
         currentTransport.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::NONE &&

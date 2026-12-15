@@ -656,3 +656,43 @@ TEST(TestVulkanWaylandSwapchain, F15RenderableNativeFailureDoesNotRetryRetiredPr
   EXPECT_EQ(swapchain.LastCreateResult(), VK_ERROR_OUT_OF_DATE_KHR);
   EXPECT_FALSE(swapchain.IsValid());
 }
+
+TEST(TestVulkanWaylandSwapchain, F15RenderableLinearHdrKeepsExactLogicalPqRepresentation)
+{
+  for (unsigned int scenario = 0; scenario < 5; ++scenario)
+  {
+    SCOPED_TRACE(scenario);
+    auto request = RenderableRequest();
+    request.preferRenderableLinearSdr = false;
+    request.preferRenderableLinearHdr = true;
+    request.acquiredImageReleaseEnabled = true;
+    request.presentationContract = PqContract();
+    request.presentationContract.signal = VulkanWaylandPresentationSignal::HDR_LINEAR;
+    request.presentationContract.channelDepth = 16;
+    request.presentationRepresentation = VulkanWaylandPresentationRepresentation{
+        request.presentationContract, request.format, request.colorSpace, request.extent,
+        VULKAN_WAYLAND_COPY_IMAGE_USAGE, ResolveVulkanWaylandSwapchainImageCount(request.capabilities),
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
+    auto api = RenderableApi();
+    api.releaseSwapchainImages = ReleaseImages;
+    switch (scenario)
+    {
+      case 1: request.preferRenderableLinearHdr = false; break;
+      case 2: request.capabilities.supportedUsageFlags &= ~VK_IMAGE_USAGE_SAMPLED_BIT; break;
+      case 3: renderableFormatResult = VK_ERROR_FORMAT_NOT_SUPPORTED; break;
+      case 4: request.acquiredImageReleaseEnabled = false; break;
+    }
+    VulkanWaylandSwapchain swapchain;
+    ASSERT_EQ(swapchain.Create(request, api), VulkanWaylandSwapchainStatus::SUCCESS);
+    auto exact = *request.presentationRepresentation;
+    exact.imageUsage = scenario == 0 ? VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE
+                                    : VULKAN_WAYLAND_COPY_IMAGE_USAGE;
+    exact.signal.requiredImageUsage = exact.imageUsage;
+    EXPECT_EQ(lastUsage, exact.imageUsage);
+    EXPECT_EQ(renderableFormatQueries, scenario == 0 || scenario == 3 ? 1U : 0U);
+    EXPECT_EQ(swapchain.PresentationContract(), exact.signal);
+    ASSERT_TRUE(swapchain.PresentationRepresentation());
+    EXPECT_EQ(*swapchain.PresentationRepresentation(), exact);
+    EXPECT_TRUE(exact.IsValid());
+  }
+}

@@ -8520,7 +8520,8 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
 bool CRenderManager::CanDeferQueuedDirectPreparation(
     const KODI::VIDEO::VideoPresentationWorkTicket& current,
     const KODI::VIDEO::VideoPresentationWorkTicket& queued,
-    bool currentOutputOwned) const
+    bool currentOutputOwned,
+    bool pq) const
 {
   using namespace KODI::VIDEO;
   std::unique_lock stateLock(m_statelock);
@@ -8547,24 +8548,28 @@ bool CRenderManager::CanDeferQueuedDirectPreparation(
   lineage.handle = current.handle;
   if (lineage != current)
     return false;
-  const auto progressiveSdr = [](const PresentationFrame* frame,
-                                 const VideoPresentationWorkTicket& ticket) {
+  const auto progressiveOutput = [pq](const PresentationFrame* frame,
+                                     const VideoPresentationWorkTicket& ticket) {
     return frame && frame->workTicket == std::optional{ticket} &&
            frame->identity == ticket.source && !frame->workTicketRevoked &&
            !frame->successorWorkTicket && !frame->candidateFrameExecutionAuthorization &&
            frame->request == PresentationRequestType::NORMAL &&
            frame->presentMethod == PRESENT_METHOD_SINGLE && !frame->selectedFieldSample &&
-           frame->sourceColorState.classification == VideoSourceClassification::SDR &&
+           (pq || frame->sourceColorState.classification == VideoSourceClassification::SDR) &&
+           ticket.presentationTargetIdentity.output.surfaceEncoding ==
+               (pq ? OutputSurfaceEncoding::PQ : OutputSurfaceEncoding::SDR) &&
            frame->fieldRequirement.sourceScan.scan == VideoSourceScanType::PROGRESSIVE &&
            frame->fieldRequirement.executionScan.scan == VideoSourceScanType::PROGRESSIVE &&
            frame->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE &&
-           frame->colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
-           frame->colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709;
+           frame->colorPolicy.desiredOutput.mode ==
+               (pq ? VideoOutputMode::HDR_PQ : VideoOutputMode::SDR) &&
+           frame->colorPolicy.desiredOutput.encoding ==
+               (pq ? OutputEncoding::PQ_BT2020 : OutputEncoding::SDR_BT709);
   };
   const auto* selected = FindSlotPresentationLocked(current.handle, RenderSlotState::PRESENT_CURRENT);
-  return progressiveSdr(selected, current) &&
+  return progressiveOutput(selected, current) &&
          selected->presentationEligibility == VideoPresentationEligibilityState::ELIGIBLE &&
-         progressiveSdr(FindSlotPresentationLocked(queued.handle, RenderSlotState::QUEUED), queued);
+         progressiveOutput(FindSlotPresentationLocked(queued.handle, RenderSlotState::QUEUED), queued);
 }
 
 bool CRenderManager::IsConfigured() const

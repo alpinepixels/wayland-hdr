@@ -3,6 +3,7 @@
 #include <type_traits>
 
 #include "VulkanCompositionColor.h"
+#include "VulkanOutputNumericalPolicy.h"
 #include "VulkanWaylandPresentationTarget.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "utils/FlightRecorder.h"
@@ -786,11 +787,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   }
   // Direct is an alternative destination of this same preparation transaction.
   // Do not acquire any pool output on the admitted direct path.
-  if (!pq && !retiredOutput && activeTarget && directTarget && directCompletion &&
-      m_state == Status::COMPLETE && m_output->NormalExecutionIdle() &&
-      !m_output->Publication().Current() && directTarget->IsReady() &&
+  const bool directOutputIdle = pq
+      ? bound->IsLinearHdr() && !m_pqOutput->HasOutstandingOwnership()
+      : bound->sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+            m_output->NormalExecutionIdle() && !m_output->Publication().Current();
+  if (!retiredOutput && activeTarget && directTarget && directCompletion &&
+      m_state == Status::COMPLETE && directOutputIdle && directTarget->IsReady() &&
       directTarget->Identity().swapchainGeneration == input.realizationGeneration &&
-      bound->sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
       renderManager.ObserveCurrentPresentationTransport().workTicket ==
           std::optional{snapshot.workTicket} &&
       ResolveVulkanJoinedVideoRectangle(snapshot.geometry,
@@ -932,7 +935,8 @@ VulkanRuntimeFrameCoordinator::ObserveReadyDirectJoinedOutput() const noexcept
   if (!direct.ready || direct.discard)
     return std::nullopt;
   return ReadyDirectJoinedOutput{prepared.snapshot.workTicket, direct.target.acquired,
-      *direct.ready, prepared.input.outputTransformGeneration, prepared.input.realizationGeneration};
+      *direct.ready, prepared.input.outputTransformGeneration, prepared.input.realizationGeneration,
+      direct.qualifiedRpuRenderInputAttached};
 }
 
 void VulkanRuntimeFrameCoordinator::FinishDirectJoinedPresentation(bool executorOwnsAcquisition) noexcept
@@ -983,8 +987,17 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressDirec
         transfer.receipt->binding.outputTransformGeneration == prepared.input.outputTransformGeneration &&
         transfer.receipt->binding.realizationGeneration == prepared.input.realizationGeneration &&
         transfer.receipt->directDependency && transfer.receipt->directDependency->IsValid() &&
+        (prepared.input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+         (prepared.input.outputTransform.IsLinearHdr() &&
+          transfer.receipt->encoding == KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+          transfer.receipt->format == swapchain.Format() &&
+          QualifyVulkanPqInputEnvelope(prepared.input.outputTransform, transfer.receipt->signalEnvelope,
+              acquired.imageGeneration, acquired.imageGeneration).IsValid())) &&
         record && record->directProducerCompletion == transfer.receipt->directDependency->Token())
+    {
       direct.ready = *transfer.receipt->directDependency;
+      direct.qualifiedRpuRenderInputAttached = transfer.receipt->qualifiedRpuRenderInputAttached;
+    }
     else
       direct.discard = true;
   }

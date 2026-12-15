@@ -5,6 +5,8 @@
 #include "rendering/vulkan/VulkanFusedOutputPipeline.h"
 #include "rendering/vulkan/VulkanRuntimeSdrOutputGraph.h"
 #include "rendering/vulkan/VulkanRuntimePqOutputGraph.h"
+#include "rendering/vulkan/VulkanRuntimePqPresentationGraph.h"
+#include "rendering/vulkan/VulkanPqPresentationRpuFeedbackJoin.h"
 #include "rendering/vulkan/VulkanRuntimePqOutputContract.h"
 #include "rendering/vulkan/VulkanOutputTargetPool.h"
 #include "rendering/vulkan/VulkanLibplaceboBackend.h"
@@ -646,12 +648,16 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
                                bool revokeBeforePresent = false,
                                bool retireBeforeReconcile = false,
                                bool* reusedWrapper = nullptr,
-                               std::optional<TargetPixelBounds> videoRectangle = std::nullopt)
+                               std::optional<TargetPixelBounds> videoRectangle = std::nullopt,
+                               VulkanRuntimeWaylandTarget* hdrRuntimeTarget = nullptr)
 {
   ASSERT_TRUE(!videoRectangle || (importPicture && !revokeBeforePresent));
   ASSERT_TRUE(!revokeBeforePresent || importPicture);
   ASSERT_TRUE(!retireBeforeReconcile || revokeBeforePresent);
-  ProducerHostBuffer buffer;
+  const bool linearHdr = target.Swapchain()->PresentationContract().signal ==
+                         VulkanWaylandPresentationSignal::HDR_LINEAR;
+  ASSERT_TRUE(!linearHdr || (importPicture && (revokeBeforePresent || nativeRequest.linearDescription)));
+  ProducerHostBuffer buffer(Width, Height, linearHdr);
   CSoftwareFrameImporter importer;
   std::unique_ptr<VulkanLibplaceboProducerBundle> importedProducer;
   if (importPicture)
@@ -860,7 +866,22 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   else
   {
     auto& producer = *importedProducer;
-    auto color = SdrRequest();
+    auto color = linearHdr ? PqRequest() : SdrRequest();
+    if (linearHdr)
+    {
+      // Match the already qualified F13/F14 native HDR10 processing request.
+      const VideoSourceColorEncoding encoding{AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+          AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED, AVCHROMA_LOC_LEFT};
+      color.source = BuildUnknownVideoSourceColorState(Width, Height, Width, Height,
+          AV_PIX_FMT_YUV420P10LE, encoding);
+      color.source.classification = VideoSourceClassification::HDR10;
+      color.desiredOutput.renderTarget.minimumLuminanceNits = 1e-6F;
+      color.outputEnvironment->guiReferenceWhiteNits = 219.7096F;
+      color.processing.colorMap.mode = VideoColorMapMode::DISPLAY_PEAK_ADAPTATION;
+      color.processing.colorMap.toneMapMethod = VideoToneMapMethod::OFF;
+      color.processing.colorMap.toneMapParameter = 1.0;
+      color.outputProcessingIntent.reset();
+    }
     const auto ticket = ProducerTicket(color, context);
     ASSERT_TRUE(ticket.IsValid());
     importedTicket = ticket;
@@ -871,11 +892,11 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     VideoPicture picture;
     picture.identity = color.identity;
     picture.sourceColorState = color.source;
-    picture.pixelFormat = AV_PIX_FMT_YUV420P;
+    picture.pixelFormat = linearHdr ? AV_PIX_FMT_YUV420P10LE : AV_PIX_FMT_YUV420P;
     picture.iWidth = Width;
     picture.iHeight = Height;
     picture.videoBuffer = &buffer;
-    // The fixture supplies the same logical SDR transform contract as the joined pool test.
+    // Use the existing logical transform contract, including native PQ policy for HDR.
     VulkanOutputTransformContract transform;
     transform.inputExecutionContext = context;
     transform.inputExtent = {Width, Height};
@@ -901,6 +922,21 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     transform.videoProvenance = VideoOutputContractGenerations{
         ticket.rendererPolicyGeneration, ticket.displayPolicyGeneration,
         ticket.settingsPolicyGeneration, 1, 1, 0, 1, context.contextGeneration, 1, 0};
+    if (linearHdr)
+    {
+      const OutputPolicyGenerationIdentity policy{ticket.outputPolicyAuthorityIdentity,
+                                                   ticket.outputPolicyGeneration};
+      const VulkanRuntimePqOutputContract nativeContract{
+          {policy, OutputColorTransfer::PQ, OutputColorPrimaries::BT2020, std::nullopt},
+          {ticket.runtimeOwnerIdentity},
+          {context, {Width, Height}, {VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, policy}, 1},
+          VK_FORMAT_R16G16B16A16_SFLOAT, OutputColorRange::FULL, uint8_t{16},
+          HdrLinearWorkingScale::NITS_PER_UNIT, 19, VulkanHdrPixelTransfer::LINEAR};
+      const auto resolved = ResolveVulkanGuiOnlyPqOutputTransformContract(
+          nativeContract, *color.outputEnvironment);
+      ASSERT_TRUE(resolved.IsValid());
+      transform = *resolved.contract;
+    }
     ASSERT_TRUE(transform.IsValid());
     const auto content = gui->Targets().CurrentContentIdentity();
     ASSERT_TRUE(content);
@@ -912,6 +948,9 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
         {transform, 19, target.Identity().swapchainGeneration}};
     destination.direct = &direct;
     destination.videoRectangle = videoRectangle;
+    if (linearHdr)
+      destination.activeTarget = PresentationTargetUseCorrelation{
+          {ticket.presentationTargetGeneration}, ticket.presentationTargetIdentity};
     const RendererFieldRealizationIdentity field{RendererFieldSelection::FULL, RendererFieldPass::FRAME};
     const auto allocationsBefore = g_processedAllocationAttempts;
     const auto beforeMarker = foundation.Completion().LastAllocatedValue();
@@ -926,6 +965,30 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     EXPECT_FALSE(lifecycle.Record(acquired.index)->directProducerStarted);
     EXPECT_EQ(foundation.Completion().LastAllocatedValue(), beforeMarker);
     direct.target = write;
+    if (linearHdr)
+    {
+      // HDR requires the exact active target/policy in addition to the native
+      // acquisition. Rejection must not consume either source or GUI owner.
+      const auto exact = destination.activeTarget;
+      destination.activeTarget.reset();
+      const auto missingTarget = producer.ExecuteProduction(picture, qualified, field, color,
+          importer, Width, Height, 1, nullptr, nullptr, &destination);
+      EXPECT_EQ(missingTarget.status, LibplaceboOperationStatus::UNSUPPORTED);
+      EXPECT_EQ(buffer.PlaneReads(), readsBefore);
+      EXPECT_TRUE(guiLease->IsValid());
+      EXPECT_FALSE(lifecycle.Record(acquired.index)->directProducerStarted);
+      EXPECT_EQ(foundation.Completion().LastAllocatedValue(), beforeMarker);
+      destination.activeTarget = exact;
+      ++destination.binding.transform.nativePqPolicy->generation;
+      const auto wrongPolicy = producer.ExecuteProduction(picture, qualified, field, color,
+          importer, Width, Height, 1, nullptr, nullptr, &destination);
+      EXPECT_EQ(wrongPolicy.status, LibplaceboOperationStatus::UNSUPPORTED);
+      EXPECT_EQ(buffer.PlaneReads(), readsBefore);
+      EXPECT_TRUE(guiLease->IsValid());
+      EXPECT_FALSE(lifecycle.Record(acquired.index)->directProducerStarted);
+      EXPECT_EQ(foundation.Completion().LastAllocatedValue(), beforeMarker);
+      destination.binding.transform = transform;
+    }
     if (videoRectangle)
     {
       destination.videoRectangle = TargetPixelBounds{0, 0, Width + 1, Height};
@@ -944,6 +1007,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     picture.videoBuffer = nullptr;
     ASSERT_EQ(rendered.status, LibplaceboOperationStatus::SUCCESS) << rendered.rejectionPredicate;
     ASSERT_EQ(rendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
+    EXPECT_EQ(rendered.joinedPqDomainBounded, linearHdr);
     ASSERT_TRUE(rendered.work.IsValid() && rendered.completion);
     EXPECT_GT(buffer.PlaneReads(), readsBefore);
     EXPECT_EQ(g_processedAllocationAttempts, allocationsBefore);
@@ -991,6 +1055,15 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     EXPECT_EQ(importedReceipt->guiContent, *content);
     EXPECT_EQ(importedReceipt->binding.outputTransformGeneration, 19U);
     EXPECT_EQ(importedReceipt->completion, token);
+    EXPECT_EQ(importedReceipt->encoding, color.desiredOutput.encoding);
+    EXPECT_EQ(importedReceipt->format, VK_FORMAT_R16G16B16A16_SFLOAT);
+    if (linearHdr)
+    {
+      ASSERT_TRUE(QualifyVulkanPqInputEnvelope(transform, importedReceipt->signalEnvelope,
+          acquired.imageGeneration, acquired.imageGeneration).IsValid());
+      EXPECT_EQ(importedReceipt->signalEnvelope.provenance,
+                LinearSignalEnvelopeProvenance::EXPLICITLY_BOUNDED);
+    }
     ASSERT_TRUE(importedReceipt->directDependency);
     writerCompletion = *importedReceipt->directDependency;
     ASSERT_EQ(writerCompletion.Token(), token);
@@ -1061,6 +1134,11 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     ::testing::Test::RecordProperty("f15_revoked_direct_owner_marker_only", 1);
     ::testing::Test::RecordProperty("f15_revoked_direct_no_extra_submission", 1);
     ::testing::Test::RecordProperty("f15_revoked_direct_acquire_serial", std::to_string(acquired.acquireSerial));
+    if (linearHdr)
+    {
+      ::testing::Test::RecordProperty("f15_hdr_joined_wsi_write", 1);
+      ::testing::Test::RecordProperty("f15_hdr_joined_wsi_revoked_release", 1);
+    }
     return;
   }
   ASSERT_FALSE(presenter.IsPending());
@@ -1182,79 +1260,210 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     nativeRequest.videoPermitOutput = output;
     nativeRequest.videoPermitCallbacks = callbacks;
   }
+  const auto ownerIssue = nativeRequest.beforeNativePresent;
   nativeRequest.beforeNativePresent = attachmentCurrent;
-  auto invalidTicket = nativeTicket;
-  invalidTicket.identity = {};
-  auto invalid = presenter.PresentDirect(nativeRequest, acquired, writerCompletion, invalidTicket,
-                                          transformGeneration);
-  EXPECT_EQ(invalid.result, VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
-  EXPECT_FALSE(invalid.nativePresentOperation);
-  auto wrongDescription = nativeRequest;
-  wrongDescription.realization.sdrReferenceWhiteNits += 1.0F;
-  invalid = presenter.PresentDirect(wrongDescription, acquired, writerCompletion, nativeTicket,
-                                    transformGeneration);
-  EXPECT_EQ(invalid.diagnosticBlocker, VulkanSdrPresentationBlocker::SDR_COMPATIBILITY_MISMATCH);
-  EXPECT_FALSE(invalid.nativePresentOperation);
-  EXPECT_FALSE(presenter.IsPending());
-  EXPECT_EQ(permits.reserved, 0U);
-  EXPECT_FALSE(lifecycle.Record(acquired.index)->directHandoffAttempted);
-  const auto receipt = presenter.PresentDirect(nativeRequest, acquired, writerCompletion,
-                                               nativeTicket, transformGeneration);
-  ASSERT_TRUE(receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
-              receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
-      << static_cast<int>(receipt.result) << " blocker=" << static_cast<int>(receipt.diagnosticBlocker);
-  const auto& operation = receipt.nativePresentOperation;
-  ASSERT_TRUE(operation);
-  ASSERT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
-  ASSERT_TRUE(operation->releaseFenceRequired);
-  ASSERT_EQ(finished, 1U);
-  ASSERT_TRUE(presenter.IsPending());
-  ASSERT_FALSE(presenter.HasSourceReadLease());
-  EXPECT_TRUE(swapchain.HasActiveDirectWrappers());
-  EXPECT_FALSE(swapchain.RetireDirectWrappers());
-  EXPECT_FALSE(backend.CanShutdown());
-  auto staleAcquire = acquired;
-  ++staleAcquire.acquireSerial;
-  EXPECT_FALSE(lifecycle.ObserveDirectWrapperCompletion(swapchain, staleAcquire,
-                                                        foundation.Completion()));
-  EXPECT_TRUE(swapchain.HasActiveDirectWrappers());
-  const auto marker = receipt.applicationCompletion;
-  EXPECT_FALSE(presenter.ObserveSubmittedCopyCompletion());
-  EXPECT_EQ(presenter.Present(copyRequest).result,
-            VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
-  ASSERT_TRUE(marker.IsValid());
-  ASSERT_GT(marker.timelineValue, writerCompletion.Token().timelineValue);
-  ASSERT_EQ(marker.semaphore, writerCompletion.Token().semaphore);
-  ASSERT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::PRESENT_QUEUED);
-  ASSERT_EQ(lifecycle.Record(acquired.index)->completion.timelineValue, marker.timelineValue);
-  // Repeating the call while the exact command is pending cannot issue another present.
-  EXPECT_EQ(presenter.PresentDirect(nativeRequest, acquired, writerCompletion, nativeTicket,
-                                     transformGeneration).result,
-            VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
-  EXPECT_EQ(issued, 1U);
-  const auto commandDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  auto settled = presenter.Reconcile();
-  while (settled.result == VulkanSdrWaylandPresentationResult::COMPLETION_PENDING &&
-         std::chrono::steady_clock::now() < commandDeadline)
+  VulkanPqPresentationRpuFeedbackJoin rpuFeedback;
+  if (linearHdr)
   {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    settled = presenter.Reconcile();
+    ASSERT_TRUE(ownerIssue);
+    const auto issue = [&](const VulkanWaylandPresentOperationIdentity& identity) {
+      return attachmentCurrent(identity) && ownerIssue(identity);
+    };
+    const auto createExecutor = [&]() {
+      auto e = std::make_unique<VulkanWaylandPresentationExecutor>(swapchain, lifecycle,
+          foundation.Commands(), foundation.Completion(), foundation.Device().QueueAuthority(),
+          VulkanQueueCoordinate{foundation.Device().PresentFamily(), 0}, context);
+      e->SetPresentationFeedbackIdentity(nativeRequest.presentationFeedbackId);
+      e->SetNativeFeedbackOwner(feedbackOwner);
+      e->SetVideoPresentationAuthority(nativeRequest.videoPermitOutput, nativeRequest.videoPermitCallbacks);
+      return e;
+    };
+    std::optional<VulkanWaylandPresentOperation> operation;
+    const auto before = foundation.Completion().LastAllocatedValue();
+    {
+      auto rejected = createExecutor();
+      EXPECT_EQ(rejected->ExecuteDirect(acquired, writerCompletion, nativeTicket,
+          transformGeneration, issue, &operation), VulkanWaylandPresentationStatus::INVALID_INPUT);
+      EXPECT_FALSE(operation);
+    }
+    {
+      auto foreign = nativeTicket;
+      ++foreign.outputPolicyGeneration;
+      auto rejected = createExecutor();
+      EXPECT_EQ(rejected->ExecuteDirect(acquired, writerCompletion, foreign,
+          transformGeneration, issue, &operation, nativeRequest.linearDescription),
+          VulkanWaylandPresentationStatus::INVALID_INPUT);
+      EXPECT_FALSE(operation);
+    }
+    EXPECT_EQ(permits.reserved, 0U);
+    EXPECT_EQ(foundation.Completion().LastAllocatedValue(), before);
+    EXPECT_FALSE(lifecycle.Record(acquired.index)->directHandoffAttempted);
+    ::testing::Test::RecordProperty("f15_hdr_direct_invalid_authority_rejected", 1);
+    ASSERT_NE(hdrRuntimeTarget, nullptr);
+    ASSERT_EQ(&hdrRuntimeTarget->Target(), &target);
+    const OutputPolicyGenerationIdentity policy{nativeTicket.outputPolicyAuthorityIdentity,
+                                                 nativeTicket.outputPolicyGeneration};
+    VulkanRuntimeCompositionGraphInput compositionInput{foundation, gui.get(), {Width, Height}, 2,
+        {}, {VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, policy}};
+    auto [compositionStatus, composition] = VulkanRuntimeCompositionGraph::Create(compositionInput);
+    ASSERT_EQ(compositionStatus, VulkanRuntimeCompositionGraphStatus::SUCCESS);
+    ASSERT_TRUE(composition);
+    VulkanRuntimePqOutputGraphInput outputInput{foundation.Device(), foundation.Commands(),
+        foundation.Completion(), *composition, {nativeTicket.runtimeOwnerIdentity},
+        nativeTicket.runtimeGeneration, {Width, Height}, VK_FORMAT_R16G16B16A16_SFLOAT, 3};
+    outputInput.guiPool = &gui->Targets();
+    auto [outputStatus, outputGraph] = VulkanRuntimePqOutputGraph::Create(outputInput);
+    ASSERT_EQ(outputStatus, VulkanRuntimePqOutputGraphStatus::SUCCESS);
+    ASSERT_TRUE(outputGraph);
+    using GraphStatus = VulkanRuntimePqPresentationGraphStatus;
+    auto [graphStatus, graph] = VulkanRuntimePqPresentationGraph::Create(
+        {foundation, *hdrRuntimeTarget, *outputGraph});
+    ASSERT_EQ(graphStatus, GraphStatus::SUCCESS);
+    ASSERT_TRUE(graph);
+    ASSERT_TRUE(graph->CanAcceptDirect());
+    ASSERT_FALSE(graph->HasOutstandingOwnership());
+    const auto issueDirect = [&](const VideoPresentationWorkTicket& work,
+        const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>& description) {
+      return graph->PresentDirect(acquired, writerCompletion, work, transformGeneration,
+          description, nativeRequest.videoPermitCallbacks, nativeRequest.presentationFeedbackId,
+          feedbackOwner, issue, &operation, importedReceipt->qualifiedRpuRenderInputAttached);
+    };
+    ASSERT_TRUE(importedReceipt);
+    auto foreignOwner = nativeTicket;
+    ++foreignOwner.runtimeGeneration;
+    EXPECT_EQ(issueDirect(foreignOwner, nativeRequest.linearDescription), GraphStatus::INVALID_INPUT);
+    EXPECT_EQ(issueDirect(nativeTicket, {}), GraphStatus::INVALID_INPUT);
+    EXPECT_FALSE(operation);
+    EXPECT_FALSE(graph->HasOutstandingOwnership());
+    EXPECT_FALSE(graph->SubmittedRpuEvidence());
+    EXPECT_EQ(permits.reserved, 0U);
+    EXPECT_EQ(foundation.Completion().LastAllocatedValue(), before);
+    ASSERT_EQ(issueDirect(nativeTicket, nativeRequest.linearDescription), GraphStatus::SUBMITTED);
+    ASSERT_TRUE(operation && operation->releaseFenceRequired);
+    ASSERT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+    ASSERT_TRUE(graph->IsPending());
+    ASSERT_TRUE(graph->HasSubmittedPresentationWork());
+    ASSERT_TRUE(graph->HasOutstandingOwnership());
+    EXPECT_FALSE(graph->HasPendingAcquire());
+    EXPECT_FALSE(graph->CanAcceptDirect());
+    EXPECT_FALSE(graph->ReadyOutput());
+    EXPECT_FALSE(graph->SubmittedOutput());
+    const auto evidence = graph->SubmittedRpuEvidence();
+    ASSERT_TRUE(evidence);
+    EXPECT_TRUE(evidence->IsValid());
+    EXPECT_EQ(evidence->directOutput, std::optional{permits.permit.output});
+    EXPECT_EQ(evidence->workTicket, importedReceipt->ticket);
+    EXPECT_EQ(evidence->qualifiedRpuRenderInputAttached,
+              importedReceipt->qualifiedRpuRenderInputAttached);
+    EXPECT_FALSE(evidence->outputHandle.IsValid());
+    EXPECT_EQ(evidence->outputPublicationGeneration, 0U);
+    ASSERT_TRUE(rpuFeedback.RecordSubmitted(*evidence, swapchain.SurfaceGeneration()));
+    EXPECT_FALSE(graph->PendingCopyCompletionToken());
+    EXPECT_FALSE(outputGraph->HasOutstandingOwnership());
+    EXPECT_EQ(graph->CancelPendingAcquire(), GraphStatus::FAILED);
+    EXPECT_EQ(graph->PresentCompletedOutput(), GraphStatus::PENDING);
+    EXPECT_EQ(issueDirect(nativeTicket, nativeRequest.linearDescription), GraphStatus::PENDING);
+    EXPECT_FALSE(operation);
+    ASSERT_EQ(finished, 1U);
+    ASSERT_EQ(issued, 1U);
+    EXPECT_EQ(foundation.Completion().LastAllocatedValue(), before + 1);
+    ASSERT_TRUE(lifecycle.Record(acquired.index)->completion.IsValid());
+    EXPECT_GT(lifecycle.Record(acquired.index)->completion.timelineValue,
+              writerCompletion.Token().timelineValue);
+    EXPECT_TRUE(swapchain.HasActiveDirectWrappers());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto settled = graph->Reconcile();
+    while (settled == GraphStatus::PENDING && std::chrono::steady_clock::now() < deadline)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      settled = graph->Reconcile();
+    }
+    ASSERT_EQ(settled, GraphStatus::COMPLETE);
+    EXPECT_FALSE(graph->IsPending());
+    EXPECT_FALSE(graph->HasOutstandingOwnership());
+    EXPECT_TRUE(graph->CanAcceptDirect());
+    EXPECT_FALSE(graph->SubmittedRpuEvidence());
+    EXPECT_FALSE(swapchain.HasActiveDirectWrappers());
+    ASSERT_FALSE(lifecycle.Record(acquired.index)->completion.IsValid());
+    EXPECT_FALSE(outputGraph->HasOutstandingOwnership());
+    ::testing::Test::RecordProperty("f15_hdr_direct_pq_graph_exclusive", 1);
+    ::testing::Test::RecordProperty("f15_hdr_direct_native_handoff", 1);
   }
-  ASSERT_EQ(settled.result, VulkanSdrWaylandPresentationResult::PRESENTED);
-  ASSERT_FALSE(presenter.IsPending());
-  ASSERT_FALSE(swapchain.HasActiveDirectWrappers());
-  // The production executor must settle its own handoff; do not repair the
-  // record from the fixture before exercising a later acquisition/revocation.
-  ASSERT_FALSE(lifecycle.Record(acquired.index)->completion.IsValid());
-  ::testing::Test::RecordProperty("f15_direct_handoff_retired_by_executor", 1);
-  EXPECT_EQ(presenter.PresentDirect(nativeRequest, acquired, writerCompletion, nativeTicket,
-                                     transformGeneration).result,
-            VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
-  EXPECT_EQ(issued, 1U);
-  EXPECT_EQ(finished, 1U);
-  ::testing::Test::RecordProperty("f15_direct_sdr_coordinator", 1);
-  ::testing::Test::RecordProperty("f15_direct_native_executor", 1);
-  ::testing::Test::RecordProperty("f15_direct_required_ticket", 1);
+  else
+  {
+    auto invalidTicket = nativeTicket;
+    invalidTicket.identity = {};
+    auto invalid = presenter.PresentDirect(nativeRequest, acquired, writerCompletion, invalidTicket,
+                                            transformGeneration);
+    EXPECT_EQ(invalid.result, VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
+    EXPECT_FALSE(invalid.nativePresentOperation);
+    auto wrongDescription = nativeRequest;
+    wrongDescription.realization.sdrReferenceWhiteNits += 1.0F;
+    invalid = presenter.PresentDirect(wrongDescription, acquired, writerCompletion, nativeTicket,
+                                      transformGeneration);
+    EXPECT_EQ(invalid.diagnosticBlocker, VulkanSdrPresentationBlocker::SDR_COMPATIBILITY_MISMATCH);
+    EXPECT_FALSE(invalid.nativePresentOperation);
+    EXPECT_FALSE(presenter.IsPending());
+    EXPECT_EQ(permits.reserved, 0U);
+    EXPECT_FALSE(lifecycle.Record(acquired.index)->directHandoffAttempted);
+    const auto receipt = presenter.PresentDirect(nativeRequest, acquired, writerCompletion,
+                                                 nativeTicket, transformGeneration);
+    ASSERT_TRUE(receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
+                receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL)
+        << static_cast<int>(receipt.result) << " blocker=" << static_cast<int>(receipt.diagnosticBlocker);
+    const auto& operation = receipt.nativePresentOperation;
+    ASSERT_TRUE(operation);
+    ASSERT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+    ASSERT_TRUE(operation->releaseFenceRequired);
+    ASSERT_EQ(finished, 1U);
+    ASSERT_TRUE(presenter.IsPending());
+    ASSERT_FALSE(presenter.HasSourceReadLease());
+    EXPECT_TRUE(swapchain.HasActiveDirectWrappers());
+    EXPECT_FALSE(swapchain.RetireDirectWrappers());
+    EXPECT_FALSE(backend.CanShutdown());
+    auto staleAcquire = acquired;
+    ++staleAcquire.acquireSerial;
+    EXPECT_FALSE(lifecycle.ObserveDirectWrapperCompletion(swapchain, staleAcquire,
+                                                          foundation.Completion()));
+    EXPECT_TRUE(swapchain.HasActiveDirectWrappers());
+    const auto marker = receipt.applicationCompletion;
+    EXPECT_FALSE(presenter.ObserveSubmittedCopyCompletion());
+    EXPECT_EQ(presenter.Present(copyRequest).result,
+              VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
+    ASSERT_TRUE(marker.IsValid());
+    ASSERT_GT(marker.timelineValue, writerCompletion.Token().timelineValue);
+    ASSERT_EQ(marker.semaphore, writerCompletion.Token().semaphore);
+    ASSERT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::PRESENT_QUEUED);
+    ASSERT_EQ(lifecycle.Record(acquired.index)->completion.timelineValue, marker.timelineValue);
+    // Repeating the call while the exact command is pending cannot issue another present.
+    EXPECT_EQ(presenter.PresentDirect(nativeRequest, acquired, writerCompletion, nativeTicket,
+                                       transformGeneration).result,
+              VulkanSdrWaylandPresentationResult::COMPLETION_PENDING);
+    EXPECT_EQ(issued, 1U);
+    const auto commandDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto settled = presenter.Reconcile();
+    while (settled.result == VulkanSdrWaylandPresentationResult::COMPLETION_PENDING &&
+           std::chrono::steady_clock::now() < commandDeadline)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      settled = presenter.Reconcile();
+    }
+    ASSERT_EQ(settled.result, VulkanSdrWaylandPresentationResult::PRESENTED);
+    ASSERT_FALSE(presenter.IsPending());
+    ASSERT_FALSE(swapchain.HasActiveDirectWrappers());
+    // The production executor must settle its own handoff; do not repair the
+    // record from the fixture before exercising a later acquisition/revocation.
+    ASSERT_FALSE(lifecycle.Record(acquired.index)->completion.IsValid());
+    ::testing::Test::RecordProperty("f15_direct_handoff_retired_by_executor", 1);
+    EXPECT_EQ(presenter.PresentDirect(nativeRequest, acquired, writerCompletion, nativeTicket,
+                                       transformGeneration).result,
+              VulkanSdrWaylandPresentationResult::INVALID_REQUEST);
+    EXPECT_EQ(issued, 1U);
+    EXPECT_EQ(finished, 1U);
+    ::testing::Test::RecordProperty("f15_direct_sdr_coordinator", 1);
+    ::testing::Test::RecordProperty("f15_direct_native_executor", 1);
+    ::testing::Test::RecordProperty("f15_direct_required_ticket", 1);
+  }
   EXPECT_EQ(permits.reserved, 1U);
   EXPECT_EQ(permits.begun, 1U);
   EXPECT_EQ(permits.finished, 1U);
@@ -1301,6 +1510,18 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   ASSERT_EQ(issued, 1U);
   ASSERT_EQ(presented, 1U);
   ASSERT_EQ(discarded, 0U);
+  if (linearHdr)
+  {
+    const auto witness = rpuFeedback.Consume(nativeRequest.presentationFeedbackId,
+        swapchain.SurfaceGeneration(), permits.finished == 1U, presented == 1U);
+    ASSERT_TRUE(witness);
+    EXPECT_EQ(witness->evidence.directOutput, std::optional{permits.permit.output});
+    EXPECT_EQ(witness->evidence.qualifiedRpuRenderInputAttached,
+              importedReceipt->qualifiedRpuRenderInputAttached);
+    EXPECT_EQ(rpuFeedback.PendingCount(), 0U);
+    ::testing::Test::RecordProperty("f15_hdr_direct_pq_rpu_evidence", 1);
+    ::testing::Test::RecordProperty("f15_hdr_direct_presented", 1);
+  }
   // Drop the GUI graph only after the exact consumer marker has been observed.
   gui.reset();
   const auto retirementDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -1460,6 +1681,179 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
     ASSERT_NE(swapchainApi.releaseSwapchainImages, nullptr);
     swapchainRequest.acquiredImageReleaseEnabled = true;
     swapchainRequest.hostObservableAcquire = true;
+  }
+  if (swapchainRequest.preferRenderableLinearSdr)
+  {
+    // Same physical FP16/pass-through pair, distinct logical HDR representation.
+    // Isolate the HDR role and its attached colour description from the SDR window.
+    ASSERT_TRUE(caps.SupportsLinearHdrImageDescription());
+    auto hdrSurface = compositor.create_surface();
+    auto hdrXdg = shell.get_xdg_surface(hdrSurface);
+    auto hdrToplevel = hdrXdg.get_toplevel();
+    bool hdrConfigured = false;
+    hdrXdg.on_configure() = [&](uint32_t serial) {
+      hdrXdg.ack_configure(serial);
+      hdrConfigured = true;
+    };
+    hdrToplevel.set_title("Kodi F15 direct linear HDR qualification");
+    hdrToplevel.set_app_id("org.xbmc.kodi.f15-hdr-qualification");
+    hdrToplevel.set_min_size(Width, Height);
+    hdrToplevel.set_max_size(Width, Height);
+    auto hdrColorSurface = manager.get_surface(hdrSurface);
+    hdrSurface.commit();
+    const auto configureDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!hdrConfigured && std::chrono::steady_clock::now() < configureDeadline)
+      display.roundtrip();
+    ASSERT_TRUE(hdrConfigured);
+    auto hdrNativeSurface = std::make_shared<VulkanWaylandSurfaceOwner>();
+    ASSERT_EQ(hdrNativeSurface->Create({foundation.Instance().Get(),
+        reinterpret_cast<wl_display*>(display.c_ptr()),
+        reinterpret_cast<wl_surface*>(hdrSurface.c_ptr()), context,
+        ticket.presentationTargetIdentity.surface}), VulkanWaylandSurfaceStatus::SUCCESS);
+    const auto hdrTicket = ProducerTicket(PqRequest(), context);
+    const int hdrWidth = static_cast<int>(Width);
+    const int hdrHeight = static_cast<int>(Height);
+    const PresentationGeometry hdrGeometry{{hdrWidth, hdrHeight}, {hdrWidth, hdrHeight},
+        {hdrWidth, hdrHeight}, 1.0,
+        PresentationGeneration{1}, hdrTicket.presentationTargetIdentity.drawable};
+    VulkanRuntimeWaylandTargetInput targetInput{foundation,
+        reinterpret_cast<wl_display*>(display.c_ptr()),
+        reinterpret_cast<wl_surface*>(hdrSurface.c_ptr()), hdrTicket.presentationTargetIdentity.surface,
+        hdrTicket.presentationTargetIdentity.drawable, hdrGeometry, {},
+        hdrTicket.presentationTargetGeneration, {}, {}, swapchainApi};
+    auto [targetStatus, hdrRuntimeTarget] = VulkanRuntimeWaylandTarget::CreateCore(
+        targetInput, hdrNativeSurface);
+    ASSERT_EQ(targetStatus, VulkanRuntimeWaylandTargetStatus::SUCCESS);
+    ASSERT_TRUE(hdrRuntimeTarget);
+    ASSERT_EQ(hdrRuntimeTarget->PreparePqPresentation(OutputColorRange::FULL, 16,
+        hdrTicket.presentationTargetGeneration, VulkanHdrPixelTransfer::LINEAR),
+        VulkanRuntimeWaylandTargetStatus::SUCCESS);
+    ASSERT_EQ(hdrRuntimeTarget->CommitPresentation(swapchainRequest.swapchainGeneration + 1),
+        VulkanRuntimeWaylandTargetStatus::SUCCESS);
+    auto& hdrTarget = hdrRuntimeTarget->Target();
+    auto& hdrSwapchain = *hdrTarget.Swapchain();
+    ASSERT_TRUE(hdrSwapchain.PresentationRepresentation());
+    ASSERT_TRUE(hdrSwapchain.PresentationRepresentation()->IsValid());
+    ASSERT_EQ(hdrSwapchain.PresentationContract().requiredImageUsage,
+              VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+    ASSERT_EQ(hdrSwapchain.PresentationRepresentation()->signal, hdrSwapchain.PresentationContract());
+    ASSERT_EQ(hdrSwapchain.PresentationRepresentation()->imageUsage,
+              VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+    unsigned int hdrWrapped = 0;
+    for (uint32_t i = 0; i < hdrSwapchain.ImageCount(); ++i)
+    {
+      pl_vulkan_wrap_params params{};
+      params.image = hdrSwapchain.Image(i);
+      params.width = static_cast<int>(hdrSwapchain.Extent().width);
+      params.height = static_cast<int>(hdrSwapchain.Extent().height);
+      params.format = hdrSwapchain.Format();
+      params.usage = hdrSwapchain.PresentationContract().requiredImageUsage;
+      pl_tex texture = pl_vulkan_wrap(gpu, &params);
+      ASSERT_NE(texture, nullptr);
+      const bool compatible = IsLibplaceboRenderTargetTextureCompatible(
+          LibplaceboRenderTargetFormat::FLOAT_RGBA_16, texture);
+      pl_tex_destroy(gpu, &texture);
+      ASSERT_TRUE(compatible);
+      ++hdrWrapped;
+    }
+    ASSERT_GT(hdrWrapped, 0U);
+    ::testing::Test::RecordProperty("f15_hdr_renderable_wrappers", static_cast<int>(hdrWrapped));
+    ::testing::Test::RecordProperty("f15_hdr_renderable_usage", static_cast<int>(hdrSwapchain.PresentationContract().requiredImageUsage));
+    // Preserve the release-only case before creating the actual HDR description.
+    // The SDR coordinator is not used to issue an HDR image.
+    VulkanSdrWaylandPresentationCoordinator unusedPresenter(hdrTarget,
+        foundation.Commands(), foundation.Completion(), foundation.Device().QueueAuthority(),
+        {foundation.Device().PresentFamily(), 0}, context);
+    PresentDirectWriteFixture(foundation, hdrTarget, display, hdrSurface, presentation, backend,
+                              unusedPresenter, {}, true, true);
+    ASSERT_FALSE(::testing::Test::HasFailure());
+    ASSERT_TRUE(hdrTarget.Swapchain()->RetireDirectWrappers());
+    const WaylandCandidateImageDescriptionIdentity hdrIdentity{
+        {hdrTicket.runtimeOwnerIdentity}, hdrTicket.runtimeGeneration,
+        {hdrTicket.outputPolicyAuthorityIdentity, hdrTicket.outputPolicyGeneration},
+        1, caps.activeGlobalName, caps.activeBindingGeneration, caps.snapshot.generation,
+        hdrTicket.presentationTargetIdentity.surface, hdrTicket.presentationTargetIdentity.drawable};
+    ASSERT_TRUE(hdrIdentity.IsValid());
+    OutputImageDescriptionContract hdrDescription;
+    hdrDescription.encoding = OutputSurfaceEncoding::PQ;
+    hdrDescription.primaries = OutputColorPrimaries::BT2020;
+    hdrDescription.transfer = OutputColorTransfer::PQ;
+    hdrDescription.linearHdrBt2020 = true;
+    ASSERT_TRUE(hdrDescription.IsLinearHdrDescription());
+    const auto valid = [capabilities, hdrIdentity](const WaylandImageDescriptionPreparationRequest& req) {
+      const auto current = capabilities->GetPublication();
+      return req.IsValid() && req.candidateIdentity && *req.candidateIdentity == hdrIdentity &&
+          SupportsWaylandImageDescriptionContract(current, req.parameters) &&
+          current.activeGlobalName == hdrIdentity.capabilityGlobalName &&
+          current.activeBindingGeneration == hdrIdentity.capabilityBindingGeneration &&
+          current.snapshot.generation == hdrIdentity.capabilityGeneration;
+    };
+    WaylandCandidateImageDescriptionSurfaceGate gate;
+    gate.BindSurface(hdrIdentity.surface, hdrIdentity.drawable);
+    auto protocol = CreateWaylandImageDescriptionProtocolObjectFactory(manager, capabilities, valid, {}, {},
+        [&](const WaylandImageDescriptionPreparationSnapshot& prep,
+            WaylandImageDescriptionNativeAttachment attach) {
+          using Result = WaylandCandidateImageDescriptionAttachmentExecutionResult;
+          return valid(prep.request) && gate.CanMutateCandidate(hdrIdentity) &&
+                 attach(hdrColorSurface, wayland::color_manager_v1_render_intent::perceptual)
+                     ? Result::MARSHALLED : Result::REJECTED_BEFORE_MARSHAL;
+        });
+    ASSERT_TRUE(protocol);
+    CWaylandImageDescriptionPreparationBackend descriptionBackend(protocol);
+    auto executor = std::make_shared<LinearDescriptionFixtureExecutor>();
+    CWaylandImageDescriptionPreparationFactory factory(descriptionBackend, executor);
+    auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(hdrIdentity, hdrDescription, factory);
+    ASSERT_TRUE(owner);
+    executor->Drain();
+    const auto descriptionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (owner->GetSnapshot().state == WaylandCandidateImageDescriptionState::PENDING &&
+           std::chrono::steady_clock::now() < descriptionDeadline)
+      display.roundtrip();
+    ASSERT_EQ(owner->GetSnapshot().state, WaylandCandidateImageDescriptionState::READY);
+    ASSERT_TRUE(gate.SetCandidateAuthority(hdrIdentity));
+    ASSERT_EQ(owner->RequestAttachment(), WaylandImageDescriptionAttachmentResult::ACCEPTED);
+    executor->Drain();
+    ASSERT_EQ(owner->GetSnapshot().attachmentState,
+              WaylandCandidateImageDescriptionAttachmentState::MARSHALLED);
+    VulkanSdrWaylandPresentationRequest hdrRequest;
+    hdrRequest.linearDescription = owner;
+    hdrRequest.beforeNativePresent = [&](const VulkanWaylandPresentOperationIdentity& operation) {
+      return operation.IsValid() && operation.executionContext == context &&
+          operation.surfaceGeneration == hdrIdentity.surface.generation &&
+          operation.swapchainGeneration == hdrTarget.Swapchain()->Generation() &&
+          gate.CanMutateCandidate(hdrIdentity) && owner->IsCurrent(hdrIdentity.runtimeCandidate,
+              hdrIdentity.runtimeGeneration, hdrIdentity.outputPolicy, hdrIdentity.surface,
+              hdrIdentity.drawable, {capabilities->GetPublication(), hdrIdentity.colorManagerOwnerIdentity});
+    };
+    PresentDirectWriteFixture(foundation, hdrTarget, display, hdrSurface, presentation, backend,
+                              unusedPresenter, hdrRequest, true, false, false, nullptr,
+                              std::nullopt, hdrRuntimeTarget.get());
+    ASSERT_FALSE(::testing::Test::HasFailure());
+    ASSERT_TRUE(gate.ClearCandidateAuthority(hdrIdentity));
+    hdrColorSurface.unset_image_description();
+    hdrSurface.attach(wayland::buffer_t{}, 0, 0);
+    hdrSurface.commit();
+    display.roundtrip();
+    const auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    auto release = hdrTarget.Lifecycle()->ProgressPresentedReleases(*hdrTarget.Swapchain());
+    while (release == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING &&
+           std::chrono::steady_clock::now() < releaseDeadline)
+    {
+      display.roundtrip();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      release = hdrTarget.Lifecycle()->ProgressPresentedReleases(*hdrTarget.Swapchain());
+    }
+    ASSERT_EQ(release, VulkanWaylandFrameStatus::SUCCESS);
+    auto completion = owner->GetPhysicalCompletionRecord();
+    ASSERT_TRUE(completion);
+    ASSERT_EQ(owner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+    executor->Drain();
+    display.roundtrip();
+    ASSERT_TRUE(completion->GetSnapshot().complete);
+    ASSERT_EQ(completion->GetSnapshot().completionCount, 1U);
+    ::testing::Test::RecordProperty("f15_hdr_direct_native_release", 1);
+    ASSERT_TRUE(hdrTarget.CanDestroy());
+    ASSERT_TRUE(hdrTarget.DestroyForDestructiveActivation());
   }
   VulkanWaylandSwapchain swapchain;
   ASSERT_EQ(swapchain.Create(swapchainRequest, swapchainApi), VulkanWaylandSwapchainStatus::SUCCESS);

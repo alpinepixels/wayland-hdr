@@ -238,8 +238,23 @@ VulkanWaylandOutputRealization PqRealization()
   return realization;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL RenderableFormatProperties(
+    VkPhysicalDevice, VkFormat format, VkImageType, VkImageTiling, VkImageUsageFlags usage,
+    VkImageCreateFlags, VkImageFormatProperties* properties)
+{
+  EXPECT_EQ(format, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(usage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+  *properties = {};
+  properties->maxExtent = {4096, 4096, 1};
+  properties->maxMipLevels = 1;
+  properties->maxArrayLayers = 1;
+  properties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+  return VK_SUCCESS;
+}
+
 VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false,
-                                    bool presentFenceEnabled = false)
+                                    bool presentFenceEnabled = false,
+                                    bool linearRenderable = false)
 {
   g_fenceCreateCalls = 0;
   VulkanWaylandSwapchain swapchain;
@@ -274,6 +289,22 @@ VulkanWaylandSwapchain MakeSwapchain(bool hostObservableAcquire = false,
     api.resetFences = ResetFence;
     api.getFenceStatus = GetFenceStatus;
     api.releaseSwapchainImages = ReleaseAcquiredImages;
+  }
+  if (linearRenderable)
+  {
+    request.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    request.presentationContract.signal = VulkanWaylandPresentationSignal::HDR_LINEAR;
+    request.presentationContract.channelDepth = 16;
+    request.presentationRepresentation = VulkanWaylandPresentationRepresentation{
+        request.presentationContract, request.format, request.colorSpace, request.extent,
+        VULKAN_WAYLAND_COPY_IMAGE_USAGE, ResolveVulkanWaylandSwapchainImageCount(request.capabilities),
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
+    request.capabilities.supportedUsageFlags = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+    request.preferRenderableLinearHdr = true;
+    request.physicalDevice = Physical;
+    request.acquiredImageReleaseEnabled = true;
+    api.releaseSwapchainImages = ReleaseAcquiredImages;
+    api.getImageFormatProperties = RenderableFormatProperties;
   }
   EXPECT_EQ(swapchain.Create(request, api),
             VulkanWaylandSwapchainStatus::SUCCESS);
@@ -351,8 +382,11 @@ MakePermitFor(VulkanCompletedPqOutput& output)
 }
 } // namespace
 
-TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedTenBitSwapchain)
+namespace
 {
+void QualifyPqCopy(bool linearRenderable)
+{
+  const VkFormat storage = linearRenderable ? VK_FORMAT_R16G16B16A16_SFLOAT : PqFormat;
   TEST::DrawFixtureState state;
   TEST::g_state = &state;
   struct StateReset
@@ -374,14 +408,14 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
 
   const VkImageUsageFlags outputUsage = VULKAN_OUTPUT_TARGET_REQUIRED_USAGE;
   auto image = CreateVulkanOwnedImage(TEST::ImageApi(), Physical, TEST::Device,
-                                      {TEST::Identity(), PqFormat, {640, 360}, outputUsage});
+                                      {TEST::Identity(), storage, {640, 360}, outputUsage});
   ASSERT_NE(image.image, nullptr);
   std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
   targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
       std::move(image.image), commands, completion, TEST::Identity(),
       VulkanOffscreenNativeApi{CaptureBarriers}));
   VulkanOutputTargetPool outputPool(std::move(targets), completion, TEST::Identity(), {640, 360},
-                                    PqFormat, 12);
+                                    storage, 12);
   ASSERT_TRUE(outputPool.IsValid());
 
   VulkanOutputTargetLease outputLease;
@@ -415,10 +449,23 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
   completed.completion = sourceCompletion;
   ASSERT_TRUE(completed.IsValid());
 
-  auto swapchain = MakeSwapchain();
+  auto realization = PqRealization();
+  if (linearRenderable)
+  {
+    realization.format = storage;
+    realization.channelDepth = 16;
+    realization.storagePrecision = VulkanWaylandStoragePrecision::FLOAT16;
+    realization.quantisationOwner = VulkanWaylandQuantisationOwner::VULKAN_FLOAT_ATTACHMENT;
+    realization.ditherPolicy = VulkanWaylandDitherPolicy::NONE;
+    realization.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
+    ASSERT_TRUE(realization.IsLinearHdrStorage());
+  }
+  auto swapchain = MakeSwapchain(false, false, linearRenderable);
+  ASSERT_EQ(swapchain.PresentationContract().requiredImageUsage,
+            linearRenderable ? VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE : VULKAN_WAYLAND_COPY_IMAGE_USAGE);
   VulkanWaylandFrameLifecycle lifecycle(swapchain);
   VulkanPqWaylandPresentationExecutor executor(
-      std::move(completed), PqRealization(), swapchain, lifecycle, commands, completion, queues,
+      std::move(completed), realization, swapchain, lifecycle, commands, completion, queues,
       {2, 0}, TEST::Identity(), *candidate, 1, {CaptureBarriers, CaptureCopy});
 
   ASSERT_EQ(executor.Execute(0), VulkanWaylandPresentationStatus::SUCCESS);
@@ -434,7 +481,7 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
   EXPECT_EQ(g_copyRegion.dstSubresource.aspectMask, VK_IMAGE_ASPECT_COLOR_BIT);
   EXPECT_EQ(g_copyRegion.extent.width, 640U);
   EXPECT_EQ(g_copyRegion.extent.height, 360U);
-  EXPECT_EQ(swapchain.Format(), PqFormat);
+  EXPECT_EQ(swapchain.Format(), storage);
   EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
   ASSERT_EQ(g_barriers.size(), 3U);
   EXPECT_EQ(g_barriers[0].images[0].image, TEST::Image);
@@ -459,6 +506,17 @@ TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedT
   EXPECT_FALSE(executor.HasCompletedSource());
   EXPECT_EQ(outputPool.State(0), VulkanOutputTargetState::FREE);
   EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_QUEUED);
+}
+} // namespace
+
+TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedPqDirectlyToPackedTenBitSwapchain)
+{
+  QualifyPqCopy(false);
+}
+
+TEST(VulkanPqWaylandPresentationExecutorTest, CopiesCompletedLinearHdrToRenderableSwapchain)
+{
+  QualifyPqCopy(true);
 }
 
 TEST(VulkanPqWaylandPresentationExecutorTest,

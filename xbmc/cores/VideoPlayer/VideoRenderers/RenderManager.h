@@ -484,7 +484,8 @@ public:
   [[nodiscard]] bool CanDeferQueuedDirectPreparation(
       const KODI::VIDEO::VideoPresentationWorkTicket& current,
       const KODI::VIDEO::VideoPresentationWorkTicket& queued,
-      bool currentOutputOwned) const;
+      bool currentOutputOwned,
+      bool pq = false) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>

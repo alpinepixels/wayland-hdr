@@ -64,6 +64,22 @@ public:
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},
       const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {}) noexcept;
+  //! The same presentation owner can consume a qualified direct linear HDR write instead
+  //! of a completed pool publication. No first-candidate or copy transaction may coexist.
+  [[nodiscard]] bool CanAcceptDirect() const noexcept;
+  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus PresentDirect(
+      const VulkanWaylandAcquiredImage& acquired,
+      const VulkanGpuCompletionDependency& writerCompletion,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      uint64_t outputTransformGeneration,
+      const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+          linearDescription,
+      KODI::VIDEO::VideoPresentationPermitCallbacks permitCallbacks,
+      uint64_t presentationFeedbackId,
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
+      std::optional<bool> qualifiedRpuRenderInputAttached = {}) noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile(
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},
@@ -82,9 +98,10 @@ public:
   [[nodiscard]] bool IsPending() const noexcept;
   [[nodiscard]] bool HasSubmittedPresentationWork() const noexcept
   {
-    return m_executor &&
-           (m_executor->State() == VulkanWaylandPresentationStatus::PENDING ||
-            m_executor->State() == VulkanWaylandPresentationStatus::CONTAINED);
+    return (m_directExecutor && m_directExecutor->IsPending()) ||
+           (m_executor &&
+            (m_executor->State() == VulkanWaylandPresentationStatus::PENDING ||
+             m_executor->State() == VulkanWaylandPresentationStatus::CONTAINED));
   }
   [[nodiscard]] bool HasPendingAcquire() const noexcept
   {
@@ -160,6 +177,8 @@ public:
   [[nodiscard]] std::optional<VulkanPqPresentationRpuEvidence>
   SubmittedRpuEvidence() const noexcept
   {
+    if (m_directExecutor)
+      return m_submittedDirectRpuEvidence;
     const auto* output = SubmittedOutput();
     const auto& permit = ActivePermit();
     return output && permit && permit->IsValid()
@@ -181,6 +200,8 @@ public:
     m_commandOrigin = origin;
     if (m_executor)
       m_executor->SetCommandOrigin(origin);
+    if (m_directExecutor)
+      m_directExecutor->SetCommandOrigin(origin);
   }
 
 private:
@@ -215,6 +236,9 @@ private:
   GraphicsExecutionContextIdentity m_identity;
   VulkanCommandOrigin m_commandOrigin;
   std::unique_ptr<VulkanPqWaylandPresentationExecutor> m_executor;
+  // Mutually exclusive alternative of the existing PQ owner, not a second scheduler.
+  std::unique_ptr<VulkanWaylandPresentationExecutor> m_directExecutor;
+  std::optional<VulkanPqPresentationRpuEvidence> m_submittedDirectRpuEvidence;
   std::optional<VulkanCompletedPqOutput> m_firstCandidateVideoOutput;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_firstCandidateVideoWorkTicket;
   std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
