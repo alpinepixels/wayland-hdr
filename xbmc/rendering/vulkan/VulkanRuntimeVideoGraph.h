@@ -461,6 +461,13 @@ public:
       ::CRenderManager* renderManager,
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       const VulkanOutputTargetHandle& output) noexcept;
+  //! Same source/geometry authority, with an additional CURRENT selection check.
+  //! REVOKED may carry the exact terminal direct receipt for release only. Only
+  //! ACCEPTED may enter the native presentation permit path.
+  [[nodiscard]] JoinedReceiptTransfer TransferDirectJoinedPreparationReceipt(
+      ::CRenderManager* renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const KODI::VIDEO::VideoPresentationDirectOutputIdentity& output) noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept override
   {
     return m_identity;
@@ -636,6 +643,11 @@ private:
   struct PendingBobOperation;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
   ProgressPendingBobOperation(OperationClaim& claim) noexcept;
+  [[nodiscard]] JoinedReceiptTransfer TransferJoinedPreparationReceiptImpl(
+      ::CRenderManager* renderManager,
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const VulkanOutputTargetHandle* output,
+      const KODI::VIDEO::VideoPresentationDirectOutputIdentity* direct) noexcept;
   struct PendingProcessingReexecution;
   void ProgressProcessingReexecutionOwned(OperationClaim& claim) noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult SubmitOperation(

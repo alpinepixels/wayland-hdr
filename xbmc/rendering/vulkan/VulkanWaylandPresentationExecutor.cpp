@@ -152,6 +152,24 @@ VulkanWaylandPresentationExecutor::VulkanWaylandPresentationExecutor(
 {
 }
 
+VulkanWaylandPresentationExecutor::VulkanWaylandPresentationExecutor(
+    VulkanWaylandSwapchain& swapchain,
+    VulkanWaylandFrameLifecycle& lifecycle,
+    VulkanCommandPool& commandPool,
+    VulkanCompletionAuthority& completion,
+    VulkanQueueAuthority& queueAuthority,
+    VulkanQueueCoordinate presentQueue,
+    GraphicsExecutionContextIdentity identity) noexcept
+  : m_swapchain(&swapchain),
+    m_lifecycle(&lifecycle),
+    m_commandPool(&commandPool),
+    m_completion(&completion),
+    m_queueAuthority(&queueAuthority),
+    m_presentQueue(presentQueue),
+    m_identity(identity)
+{
+}
+
 VulkanWaylandPresentationExecutor::~VulkanWaylandPresentationExecutor()
 {
   if (m_state == VulkanWaylandPresentationStatus::PENDING ||
@@ -488,61 +506,16 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
     Contain(true);
     return VulkanWaylandPresentationStatus::SUBMIT_FAILED;
   }
-  std::optional<KODI::VIDEO::VideoPresentationPermit> videoPermit;
-  if (m_videoPermitOutput)
-  {
-    const auto& callbacks = m_videoPermitCallbacks;
-    // Reserve and begin outside the native queue lock, just as the PQ executor does.
-    // All acquire and copy failures above this edge have no permit to settle.
-    if (callbacks.reserveIssue && callbacks.beginIssue && callbacks.finishIssue &&
-        callbacks.cancelIssue && exactOutput && exactOutput->workTicket &&
-        m_presentationFeedbackIdentity != 0 && m_feedbackOwner.beginIssue)
-      videoPermit = callbacks.reserveIssue(callbacks.context, *exactOutput->workTicket,
-                                           *m_videoPermitOutput, m_presentationFeedbackIdentity);
-    if (!videoPermit || !videoPermit->IsValid() ||
-        videoPermit->workTicket != *exactOutput->workTicket ||
-        videoPermit->output != *m_videoPermitOutput ||
-        videoPermit->feedbackId != m_presentationFeedbackIdentity ||
-        !callbacks.beginIssue(callbacks.context, *videoPermit))
-    {
-      if (videoPermit && callbacks.cancelIssue)
-        callbacks.cancelIssue(callbacks.context, *videoPermit);
-      // The GPU copy was already accepted. Keep its read and WSI image owned until settlement.
-      Contain(true);
-      return VulkanWaylandPresentationStatus::PRESENT_FAILED;
-    }
-  }
   VulkanWaylandPresentOperation presentOperation{};
-  VulkanWaylandPresentOperationIdentity feedbackAttempt;
-  bool feedbackCreated{};
-  const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& operation)
+  const auto issue = PresentSubmitted(exactOutput && exactOutput->workTicket
+                                         ? &*exactOutput->workTicket : nullptr,
+                                     beforeNativePresent, presentOperation);
+  if (!issue)
   {
-    if (videoPermit || m_feedbackOwner.beginIssue)
-      feedbackAttempt = operation;
-    if (m_feedbackOwner.beginIssue)
-    {
-      if (!m_feedbackOwner.beginIssue(operation, feedbackCreated))
-        return false;
-    }
-    return !beforeNativePresent || beforeNativePresent(operation);
-  };
-  const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
-                                            m_acquired, presentOperation,
-                                            m_diagnosticOpportunityIdentity,
-                                            issueHook);
-  if (videoPermit)
-  {
-    const auto issueResult = ClassifySdrVideoPresentationIssue(feedbackAttempt, presentOperation);
-    const KODI::VIDEO::VideoPresentationNativeAttemptIdentity attempt{
-        feedbackAttempt.executionContext.contextGeneration, feedbackAttempt.surfaceGeneration,
-        feedbackAttempt.swapchainGeneration, feedbackAttempt.imageGeneration, feedbackAttempt.serial};
-    m_videoPermitCallbacks.finishIssue(m_videoPermitCallbacks.context, *videoPermit,
-                                      issueResult, attempt);
+    Contain(true);
+    return VulkanWaylandPresentationStatus::PRESENT_FAILED;
   }
-  if (feedbackCreated && m_feedbackOwner.finishIssue)
-    m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
-  if (feedbackAttempt.IsValid() && m_feedbackOwner.finishAttempt)
-    m_feedbackOwner.finishAttempt(feedbackAttempt, presentOperation);
+  const auto present = *issue;
   if (nativePresentOperation)
     *nativePresentOperation = presentOperation;
   const auto* presentedOutput =
@@ -625,6 +598,155 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Execute(
              : VulkanWaylandPresentationStatus::SUCCESS;
 }
 
+std::optional<VulkanWaylandFrameStatus> VulkanWaylandPresentationExecutor::PresentSubmitted(
+    const KODI::VIDEO::VideoPresentationWorkTicket* ticket,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+    VulkanWaylandPresentOperation& presentOperation) noexcept
+{
+  std::optional<KODI::VIDEO::VideoPresentationPermit> videoPermit;
+  if (m_videoPermitOutput)
+  {
+    const auto& callbacks = m_videoPermitCallbacks;
+    // Reserve and begin outside the native queue lock, just as the PQ executor does.
+    // All acquire and copy failures above this edge have no permit to settle.
+    if (callbacks.reserveIssue && callbacks.beginIssue && callbacks.finishIssue &&
+        callbacks.cancelIssue && ticket &&
+        m_presentationFeedbackIdentity != 0 && m_feedbackOwner.beginIssue)
+      videoPermit = callbacks.reserveIssue(callbacks.context, *ticket,
+                                           *m_videoPermitOutput, m_presentationFeedbackIdentity);
+    if (!ticket || !videoPermit || !videoPermit->IsValid() ||
+        videoPermit->workTicket != *ticket ||
+        videoPermit->output != *m_videoPermitOutput ||
+        videoPermit->feedbackId != m_presentationFeedbackIdentity ||
+        !callbacks.beginIssue(callbacks.context, *videoPermit))
+    {
+      if (videoPermit && callbacks.cancelIssue)
+        callbacks.cancelIssue(callbacks.context, *videoPermit);
+      // GPU work was already accepted. Keep the WSI image owned until settlement.
+      return std::nullopt;
+    }
+  }
+  VulkanWaylandPresentOperationIdentity feedbackAttempt;
+  bool feedbackCreated{};
+  const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& operation)
+  {
+    if (videoPermit || m_feedbackOwner.beginIssue)
+      feedbackAttempt = operation;
+    if (m_feedbackOwner.beginIssue)
+    {
+      if (!m_feedbackOwner.beginIssue(operation, feedbackCreated))
+        return false;
+    }
+    return !beforeNativePresent || beforeNativePresent(operation);
+  };
+  const auto present = m_lifecycle->Present(*m_swapchain, *m_queueAuthority, m_presentQueue,
+                                            m_acquired, presentOperation,
+                                            m_diagnosticOpportunityIdentity,
+                                            issueHook);
+  if (videoPermit)
+  {
+    const auto issueResult = ClassifySdrVideoPresentationIssue(feedbackAttempt, presentOperation);
+    const KODI::VIDEO::VideoPresentationNativeAttemptIdentity attempt{
+        feedbackAttempt.executionContext.contextGeneration, feedbackAttempt.surfaceGeneration,
+        feedbackAttempt.swapchainGeneration, feedbackAttempt.imageGeneration, feedbackAttempt.serial};
+    m_videoPermitCallbacks.finishIssue(m_videoPermitCallbacks.context, *videoPermit,
+                                      issueResult, attempt);
+  }
+  if (feedbackCreated && m_feedbackOwner.finishIssue)
+    m_feedbackOwner.finishIssue(feedbackAttempt, presentOperation);
+  if (feedbackAttempt.IsValid() && m_feedbackOwner.finishAttempt)
+    m_feedbackOwner.finishAttempt(feedbackAttempt, presentOperation);
+  return present;
+}
+
+VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect(
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanGpuCompletionDependency& writerCompletion,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    uint64_t outputTransformGeneration,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
+  const ExecutorFlightResult flightResult(*this, 304);
+  if (m_publication || m_state != VulkanWaylandPresentationStatus::COMPLETE ||
+      m_recording.IsValid() || m_token.IsValid() || m_read.IsValid())
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::STATE);
+  if (!m_swapchain || !m_lifecycle || !m_commandPool || !m_completion || !m_queueAuthority ||
+      !m_identity.IsValid() || m_completion->ExecutionContext() != m_identity ||
+      m_queueAuthority->ExecutionContext() != m_identity ||
+      m_swapchain->ExecutionContext() != m_identity)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::EXECUTION_IDENTITY);
+  const auto& contract = m_swapchain->PresentationContract();
+  if (!beforeNativePresent || m_swapchain->Format() != VK_FORMAT_R16G16B16A16_SFLOAT ||
+      contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR ||
+      contract.requiredImageUsage != VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE ||
+      !contract.IsValidFor(m_swapchain->Format(), m_swapchain->ColorSpace()))
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
+  if (!acquired.IsValid() || !acquired.acquireSerial ||
+      acquired.swapchainGeneration != m_swapchain->Generation())
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::ACQUIRED_IMAGE);
+  const auto* record = m_lifecycle->Record(acquired.index);
+  if (!record || record->state != VulkanWaylandImageState::ACQUIRED ||
+      record->acquireSerial != acquired.acquireSerial ||
+      record->imageGeneration != acquired.imageGeneration || !record->directWriteClaimed ||
+      record->directHandoffAttempted || record->directWriteContained ||
+      record->directProducerCompletion != writerCompletion.Token())
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::ACQUIRED_RECORD);
+  {
+    VideoPresentationOutputIdentity output{};
+    output.workTicketIdentity = ticket.identity;
+    output.source = ticket.source;
+    output.targetGeneration = ticket.presentationTargetGeneration;
+    output.imageGeneration = acquired.imageGeneration;
+    output.executionContextGeneration = m_identity.contextGeneration;
+    output.runtimeOwnerIdentity = ticket.runtimeOwnerIdentity;
+    output.runtimeGeneration = ticket.runtimeGeneration;
+    output.completionTimelineValue = writerCompletion.Token().timelineValue;
+    output.outputTransformGeneration = outputTransformGeneration;
+    output.directOutput = VideoPresentationDirectOutputIdentity{m_swapchain->SurfaceGeneration(),
+        acquired.swapchainGeneration, acquired.index, acquired.imageGeneration, acquired.acquireSerial};
+    const auto& callbacks = m_videoPermitCallbacks;
+    if (!ticket.IsValid() || ticket.executionContextGeneration != m_identity.contextGeneration ||
+        ticket.presentationTargetIdentity.output.surfaceEncoding != OutputSurfaceEncoding::SDR ||
+        !output.IsValid() || (m_videoPermitOutput && *m_videoPermitOutput != output) ||
+        !callbacks.reserveIssue || !callbacks.beginIssue || !callbacks.finishIssue ||
+        !callbacks.cancelIssue || !m_presentationFeedbackIdentity || !m_feedbackOwner.beginIssue)
+      return InvalidInput(VulkanWaylandPresentationInvalidInput::ACQUIRED_RECORD);
+    m_videoPermitOutput = output;
+  }
+  m_acquired = acquired;
+  m_directCommandComplete = false;
+  const auto handoff = m_lifecycle->SubmitDirectWriteHandoff(*m_swapchain, acquired,
+      writerCompletion, *m_commandPool, *m_completion, m_recording, m_token);
+  if (handoff != VulkanWaylandFrameStatus::SUCCESS)
+  {
+    // A capacity miss before command issue leaves the exact claim retryable. After an
+    // attempted submit, no copy or replacement acquire is allowed by the lifecycle.
+    if (record->directHandoffAttempted)
+      Contain(true);
+    return handoff == VulkanWaylandFrameStatus::NOT_READY
+               ? VulkanWaylandPresentationStatus::COMMAND_BEGIN_FAILED
+               : VulkanWaylandPresentationStatus::SUBMIT_FAILED;
+  }
+  m_token.presentationGeneration = acquired.swapchainGeneration;
+  VulkanWaylandPresentOperation operation{};
+  const auto present = PresentSubmitted(&ticket, beforeNativePresent, operation);
+  if (nativePresentOperation && present)
+    *nativePresentOperation = operation;
+  if (present != VulkanWaylandFrameStatus::SUCCESS && present != VulkanWaylandFrameStatus::SUBOPTIMAL)
+  {
+    Contain(true);
+    return VulkanWaylandPresentationStatus::PRESENT_FAILED;
+  }
+  m_state = VulkanWaylandPresentationStatus::PENDING;
+  return present == VulkanWaylandFrameStatus::SUBOPTIMAL
+             ? VulkanWaylandPresentationStatus::ACQUIRE_SUBOPTIMAL
+             : VulkanWaylandPresentationStatus::SUCCESS;
+}
+
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile(
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforeNativePresent,
@@ -662,6 +784,37 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile(
   if (m_state != VulkanWaylandPresentationStatus::PENDING &&
       m_state != VulkanWaylandPresentationStatus::CONTAINED)
     return m_state;
+  if (!m_publication)
+  {
+    if (!m_directCommandComplete)
+    {
+      if (!m_recording.IsValid() || !m_token.IsValid())
+        return m_state; // uncertain issue, never invent completion
+      const auto poll = m_commandPool->Poll(m_recording, m_identity);
+      if (poll == VulkanCommandPollStatus::PENDING)
+        return m_state;
+      if (poll != VulkanCommandPollStatus::COMPLETE)
+      {
+        m_lifecycle->ContainUncertainDirectHandoff(m_acquired, m_token);
+        Contain(true);
+        return m_state;
+      }
+      m_directCommandComplete = true;
+      m_recording = {};
+    }
+    if (!m_lifecycle->ObserveDirectWrapperCompletion(*m_swapchain, m_acquired, *m_completion))
+      return m_state;
+    // Retire the exact completed handoff on both success and containment. Native
+    // presentation release remains independently owned by the WSI lifecycle.
+    if (m_lifecycle->CompleteSubmission(*m_swapchain, m_acquired) !=
+        VulkanWaylandFrameStatus::SUCCESS)
+      return m_state;
+    const bool contained = m_state == VulkanWaylandPresentationStatus::CONTAINED;
+    m_token = {};
+    m_state = contained ? VulkanWaylandPresentationStatus::COMPLETION_FAILED
+                        : VulkanWaylandPresentationStatus::COMPLETE;
+    return m_state;
+  }
   const auto poll = m_commandPool->Poll(m_recording, m_identity);
   if (poll == VulkanCommandPollStatus::PENDING)
     return m_state;

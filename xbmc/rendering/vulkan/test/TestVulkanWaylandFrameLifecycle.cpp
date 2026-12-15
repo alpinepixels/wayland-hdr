@@ -1,4 +1,7 @@
 #include "rendering/vulkan/VulkanWaylandFrameLifecycle.h"
+#include "rendering/vulkan/VulkanCommandPool.h"
+
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -35,6 +38,10 @@ VkResult releaseImagesResult{VK_SUCCESS};
 unsigned int presentFenceStatusCalls{};
 unsigned int presentFenceResetCalls{};
 uintptr_t nextSemaphoreHandle{0x1000};
+bool rejectDirectTimeline{};
+unsigned int directTimelineCreates{};
+VkSemaphore observedDirectTimeline{};
+unsigned int observedDirectTimelineDestroys{};
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR*,
                                                 const VkAllocationCallbacks*, VkSwapchainKHR* out)
@@ -56,9 +63,20 @@ VKAPI_ATTR VkResult VKAPI_CALL GetImages(VkDevice, VkSwapchainKHR, uint32_t* cou
   images[0] = Image0;
   return VK_SUCCESS;
 }
-VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo*,
+VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreateInfo* info,
                                                 const VkAllocationCallbacks*, VkSemaphore* out)
 {
+  if (info->pNext)
+  {
+    const auto* timeline = static_cast<const VkSemaphoreTypeCreateInfo*>(info->pNext);
+    if (timeline->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO &&
+        timeline->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE)
+    {
+      if (rejectDirectTimeline)
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      ++directTimelineCreates;
+    }
+  }
   if (replacementSemaphore != VK_NULL_HANDLE)
   {
     *out = replacementSemaphore;
@@ -68,7 +86,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice, const VkSemaphoreCreate
   *out = reinterpret_cast<VkSemaphore>(nextSemaphoreHandle++);
   return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL DestroySemaphore(VkDevice, VkSemaphore, const VkAllocationCallbacks*) {}
+VKAPI_ATTR void VKAPI_CALL DestroySemaphore(VkDevice, VkSemaphore semaphore,
+                                            const VkAllocationCallbacks*)
+{
+  if (semaphore == observedDirectTimeline && semaphore != VK_NULL_HANDLE)
+    ++observedDirectTimelineDestroys;
+}
 VKAPI_ATTR VkResult VKAPI_CALL Acquire(VkDevice, VkSwapchainKHR, uint64_t timeout, VkSemaphore semaphore,
                                        VkFence fence,
                                        uint32_t* index)
@@ -120,8 +143,39 @@ VKAPI_ATTR VkResult VKAPI_CALL ReleaseImages(VkDevice, const VkReleaseSwapchainI
   return releaseImagesResult;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL QueryDirectFormat(VkPhysicalDevice, VkFormat, VkImageType,
+    VkImageTiling, VkImageUsageFlags, VkImageCreateFlags, VkImageFormatProperties* properties)
+{
+  *properties = {};
+  properties->maxExtent = {4096, 4096, 1};
+  properties->maxMipLevels = 1;
+  properties->maxArrayLayers = 1;
+  properties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+  return VK_SUCCESS;
+}
+
+uint64_t directCompletionCounter{};
+VKAPI_ATTR VkResult VKAPI_CALL DirectCompletionCounter(VkDevice, VkSemaphore, uint64_t* value)
+{
+  *value = directCompletionCounter;
+  return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL DirectCompletionSubmit(VkQueue, uint32_t, const VkSubmitInfo*, VkFence)
+{
+  return VK_SUCCESS;
+}
+VulkanCompletionApi DirectCompletionApi()
+{
+  VulkanCompletionApi api;
+  api.createSemaphore = CreateSemaphore;
+  api.destroySemaphore = DestroySemaphore;
+  api.getSemaphoreCounterValue = DirectCompletionCounter;
+  api.queueSubmit = DirectCompletionSubmit;
+  return api;
+}
+
 VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence = false,
-                                     bool hostAcquire = false)
+                                     bool hostAcquire = false, bool renderable = false)
 {
   VulkanWaylandSwapchain result;
   VulkanWaylandSwapchainRequest request;
@@ -136,6 +190,16 @@ VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence 
   request.capabilities.currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
   request.capabilities.supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
   request.capabilities.supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  if (renderable)
+  {
+    request.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    request.presentationContract.signal = VulkanWaylandPresentationSignal::SDR_LINEAR;
+    request.presentationContract.channelDepth = 16;
+    request.presentationContract.requireOpaqueComposite = true;
+    request.preferRenderableLinearSdr = true;
+    request.physicalDevice = reinterpret_cast<VkPhysicalDevice>(0x51);
+    request.capabilities.supportedUsageFlags = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  }
   request.presentFenceEnabled = presentFence;
   request.acquiredImageReleaseEnabled = hostAcquire;
   request.hostObservableAcquire = hostAcquire;
@@ -151,6 +215,8 @@ VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence 
     api.waitForFences = WaitPresentFence;
     api.releaseSwapchainImages = ReleaseImages;
   }
+  if (renderable)
+    api.getImageFormatProperties = QueryDirectFormat;
   EXPECT_EQ(result.Create(request, api),
             VulkanWaylandSwapchainStatus::SUCCESS);
   return result;
@@ -283,6 +349,10 @@ TEST(TestVulkanWaylandFrameLifecycle,
   EXPECT_EQ(presentFenceWaitCalls, 1U);
   EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_RELEASED);
   EXPECT_FALSE(lifecycle.HasOutstandingPresentationOwnership());
+  ASSERT_TRUE(lifecycle.Record(0)->completion.IsValid());
+  EXPECT_EQ(lifecycle.CompleteSubmission(swapchain, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_FALSE(lifecycle.Record(0)->completion.IsValid());
+  EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_RELEASED);
   EXPECT_EQ(lifecycle.ProgressPresentedReleases(swapchain), VulkanWaylandFrameStatus::SUCCESS);
   EXPECT_EQ(lifecycle.State(0), VulkanWaylandImageState::PRESENT_RELEASED)
       << "duplicate shutdown progression is idempotent and does not fabricate FREE";
@@ -789,4 +859,799 @@ TEST(TestVulkanWaylandFrameLifecycle, ReacquiredCancellationWaitsForExactPriorRe
   ASSERT_EQ(lifecycle.Present(swapchain, authority, {0, 0}, next, operation),
             VulkanWaylandFrameStatus::SUCCESS);
   EXPECT_EQ(lastPresentWaitSemaphore, replacement);
+}
+
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectAcquireSerialRejectsPriorUseOfSameImage)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(601, false, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage first, second;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, first), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_NE(first.acquireSerial, 0U);
+  ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, first), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, second), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_EQ(first.index, second.index);
+  ASSERT_EQ(first.imageGeneration, second.imageGeneration);
+  ASSERT_EQ(first.acquireFence, second.acquireFence);
+  EXPECT_NE(first.acquireSerial, second.acquireSerial);
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(first));
+  EXPECT_TRUE(lifecycle.CanCancelExactUnsubmittedAcquire(second));
+  EXPECT_EQ(swapchain.PollAcquireReady(first), VulkanWaylandAcquireStatus::FAILED);
+  EXPECT_EQ(lifecycle.ResumeAcquiredImage(swapchain, first), VulkanWaylandFrameStatus::STALE_GENERATION);
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, first), VulkanWaylandFrameStatus::STALE_GENERATION);
+  EXPECT_EQ(lifecycle.CompleteSubmission(swapchain, first), VulkanWaylandFrameStatus::STALE_GENERATION);
+  VulkanCompletionToken token{Identity, {0, 0}, reinterpret_cast<VkSemaphore>(0x79), 601, 601};
+  EXPECT_EQ(lifecycle.MarkSubmitted(first, token), VulkanWaylandFrameStatus::STALE_GENERATION);
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, second), VulkanWaylandFrameStatus::SUCCESS);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectClaimRequiresRenderableExactReadyAcquire)
+{
+  acquireFenceStatus = VK_NOT_READY;
+  auto swapchain = MakeSwapchain(602, false, true, true);
+  ASSERT_EQ(swapchain.PresentationContract().requiredImageUsage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  VulkanWaylandDirectWriteTarget target;
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  EXPECT_EQ(target.image, VK_NULL_HANDLE);
+  auto stale = acquired;
+  ++stale.acquireSerial;
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, stale, completion, target),
+            VulkanWaylandFrameStatus::STALE_GENERATION);
+  acquireFenceStatus = VK_SUCCESS;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(target.acquired, acquired);
+  EXPECT_EQ(target.image, swapchain.Image(acquired.index));
+  EXPECT_EQ(target.priorLayout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(target.renderFinishedSemaphore, swapchain.RenderFinishedSemaphore(acquired.index));
+  EXPECT_EQ(target.executionContext, Identity);
+  EXPECT_EQ(target.usage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  EXPECT_FALSE(lifecycle.CanDestroyForDestructiveActivation(swapchain));
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, acquired), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.RetireOnReacquisition(acquired), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.ResumeAcquiredImage(swapchain, acquired), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  const auto acquires = acquireImageCalls;
+  VulkanWaylandAcquiredImage retry;
+  EXPECT_EQ(lifecycle.Acquire(swapchain, 0, 0, retry), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_FALSE(retry.IsValid());
+  EXPECT_EQ(acquireImageCalls, acquires);
+  VulkanCompletionToken token{Identity, {0, 0}, reinterpret_cast<VkSemaphore>(0x79), 602, 602};
+  EXPECT_EQ(lifecycle.MarkSubmitted(acquired, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  VulkanWaylandPresentOperation operation{};
+  EXPECT_EQ(lifecycle.Present(swapchain, authority, {0, 0}, acquired, operation), VulkanWaylandFrameStatus::INVALID_STATE);
+  VulkanCommandPool commands;
+  VulkanCommandRecording recording;
+  VulkanCompletionToken returned;
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, VulkanGpuCompletionDependency{},
+      commands, completion, recording, returned), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteClaimed);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectCopyOnlyAcquireRemainsAvailableToCopy)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(603, false, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::INVALID_REQUEST);
+  EXPECT_FALSE(lifecycle.Record(acquired.index)->directWriteClaimed);
+  VulkanCompletionToken token{Identity, {0, 0}, reinterpret_cast<VkSemaphore>(0x79), 603, 603};
+  EXPECT_EQ(lifecycle.MarkSubmitted(acquired, token), VulkanWaylandFrameStatus::SUCCESS);
+}
+
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectReacquiredImageKeepsPresentLayoutAndPredecessorRelease)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  presentFenceStatus = VK_NOT_READY;
+  queuePresentResult = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(604, true, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage first, next;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, first), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanCompletionToken token{Identity, {0, 0}, reinterpret_cast<VkSemaphore>(0x79), 604, 604};
+  ASSERT_EQ(lifecycle.MarkSubmitted(first, token), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandPresentOperation operation;
+  ASSERT_EQ(lifecycle.Present(swapchain, authority, {0, 0}, first, operation), VulkanWaylandFrameStatus::SUCCESS);
+  // Model a conventional predecessor whose completion marker was not cleared
+  // by its executor. Only exact prior present release may retire it here.
+  ASSERT_TRUE(lifecycle.Record(first.index)->completion.IsValid());
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, next), VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING);
+  ASSERT_EQ(first.index, next.index);
+  ASSERT_NE(first.acquireSerial, next.acquireSerial);
+  VulkanWaylandDirectWriteTarget target;
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, next, completion, target),
+            VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING);
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, first, completion, target),
+            VulkanWaylandFrameStatus::STALE_GENERATION);
+  EXPECT_TRUE(lifecycle.Record(next.index)->completion.IsValid());
+  presentFenceStatus = VK_SUCCESS;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, next, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(target.priorLayout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+  EXPECT_EQ(target.acquired, next);
+  EXPECT_FALSE(lifecycle.Record(next.index)->presentOperation);
+  EXPECT_FALSE(lifecycle.Record(next.index)->completion.IsValid());
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectHandoffRejectsUnrelatedAndPreclaimProducerProof)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(605, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  const VulkanCompletionWait preclaimWait{reinterpret_cast<VkSemaphore>(0x90), 2};
+  const VulkanCompletionWait guiWait{reinterpret_cast<VkSemaphore>(0x91), 3};
+  VulkanGpuCompletionDependency early;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(early, {{preclaimWait, guiWait}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  EXPECT_TRUE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto returnWait = target.ownershipReturn;
+  VulkanCommandPool commands; // No command may be started by a rejected witness.
+  VulkanCommandRecording recording;
+  VulkanCompletionToken token;
+  const auto reject = [&](const VulkanGpuCompletionDependency& proof)
+  {
+    EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, proof,
+        commands, completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+    EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteClaimed);
+    EXPECT_FALSE(lifecycle.Record(acquired.index)->directHandoffAttempted);
+    EXPECT_FALSE(recording.IsValid());
+    EXPECT_FALSE(token.IsValid());
+  };
+  reject(early);
+  VulkanGpuCompletionDependency foreign;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(foreign, {{guiWait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  reject(foreign);
+  VulkanGpuCompletionDependency wrongValue;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(wrongValue, {{{returnWait.semaphore, returnWait.value + 1}, guiWait}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  reject(wrongValue);
+  VulkanCompletionAuthority other(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                  DirectCompletionApi());
+  ASSERT_EQ(other.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanGpuCompletionDependency wrongAuthority;
+  ASSERT_EQ(other.IssueMarkerAfterWaits(wrongAuthority, {{returnWait, guiWait}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  reject(wrongAuthority);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectProducerClaimRejectsForeignIdentityAndContainment)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(606, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  ASSERT_TRUE(lifecycle.MatchesDirectWriteTarget(swapchain, target, completion, wait));
+  auto foreign = target;
+  ++foreign.acquired.acquireSerial;
+  EXPECT_FALSE(lifecycle.MatchesDirectWriteTarget(swapchain, foreign, completion, wait));
+  lifecycle.ContainDirectWrite(swapchain, foreign, completion, wait);
+  EXPECT_TRUE(lifecycle.MatchesDirectWriteTarget(swapchain, target, completion, wait));
+  foreign = target;
+  ++foreign.extent.width;
+  EXPECT_FALSE(lifecycle.MatchesDirectWriteTarget(swapchain, foreign, completion, wait));
+  EXPECT_FALSE(lifecycle.MatchesDirectWriteTarget(swapchain, target, completion,
+                                                 {wait.semaphore, wait.value + 1}));
+  ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  VulkanGpuCompletionDependency marker, substitute;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(marker, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(substitute, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  VulkanCommandPool commands;
+  VulkanCommandRecording recording;
+  VulkanCompletionToken token;
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
+      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  ASSERT_TRUE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                            wait, marker));
+  EXPECT_FALSE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                             wait, substitute));
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, substitute, commands,
+      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  lifecycle.ContainDirectWrite(swapchain, target, completion, wait);
+  EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteContained);
+  EXPECT_FALSE(lifecycle.MatchesDirectWriteTarget(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
+      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_FALSE(recording.IsValid());
+  EXPECT_FALSE(token.IsValid());
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectUnissuedWithdrawalResumesExactAcquire)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(607, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired, resumed;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  const auto acquires = acquireImageCalls;
+  const auto releases = releaseImageCalls;
+  auto foreign = target;
+  ++foreign.acquired.acquireSerial;
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, foreign, completion, wait));
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion,
+                                                    {wait.semaphore, wait.value + 1}));
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  ASSERT_TRUE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.MatchesDirectWriteTarget(swapchain, target, completion, wait));
+  EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteWithdrawn);
+  EXPECT_TRUE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  EXPECT_EQ(lifecycle.Record(acquired.index)->layout, target.priorLayout);
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, resumed), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(resumed, acquired);
+  EXPECT_EQ(acquireImageCalls, acquires);
+  EXPECT_EQ(releaseImageCalls, releases);
+  VulkanWaylandDirectWriteTarget retry;
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, resumed, completion, retry),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, resumed), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, resumed), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_NE(resumed.acquireSerial, acquired.acquireSerial);
+  EXPECT_FALSE(lifecycle.Record(resumed.index)->directWriteWithdrawn);
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, resumed, completion, retry),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  EXPECT_EQ(retry.ownershipReturn.semaphore, wait.semaphore);
+  EXPECT_GT(retry.ownershipReturn.value, wait.value);
+  EXPECT_EQ(retry.ownershipReturn.value, resumed.acquireSerial);
+  EXPECT_TRUE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, retry, completion,
+                                                   retry.ownershipReturn));
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, resumed), VulkanWaylandFrameStatus::SUCCESS);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectWithdrawalAndHandoffRequireExactProducerState)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(608, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  VulkanGpuCompletionDependency marker;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(marker, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  VulkanCommandPool commands;
+  VulkanCommandRecording recording;
+  VulkanCompletionToken token;
+  // A syntactically valid marker alone cannot bypass the joined adapter's receipt.
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
+      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_FALSE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                             wait, marker));
+  ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  lifecycle.ContainDirectWrite(swapchain, target, completion, wait);
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteContained);
+  EXPECT_FALSE(recording.IsValid());
+  EXPECT_FALSE(token.IsValid());
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectCompletedRevocationReleasesOnlyExactSettledWrite)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  struct CounterReset
+  {
+    ~CounterReset() { directCompletionCounter = 0; releaseImagesResult = VK_SUCCESS; }
+  } reset;
+  directCompletionCounter = 0;
+  auto swapchain = MakeSwapchain(609, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  // A rejection before Prepare cannot contain an unused native claim.
+  lifecycle.ContainDirectWrite(swapchain, target, completion, wait);
+  EXPECT_FALSE(lifecycle.Record(acquired.index)->directWriteContained);
+  VulkanGpuCompletionDependency marker, substitute;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(marker, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  const auto releases = releaseImageCalls;
+  const auto presents = nativePresentCalls;
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  ASSERT_TRUE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                              wait, marker));
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(substitute, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  EXPECT_EQ(lifecycle.Record(acquired.index)->directProducerCompletion, marker.Token());
+  VulkanCompletionAuthority foreignCompletion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                              DirectCompletionApi());
+  ASSERT_EQ(foreignCompletion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, foreignCompletion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  auto foreign = target;
+  ++foreign.acquired.acquireSerial;
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, foreign, completion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::NOT_READY);
+  EXPECT_EQ(releaseImageCalls, releases);
+  EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteClaimed);
+  directCompletionCounter = marker.Token().timelineValue;
+  releaseImagesResult = VK_ERROR_UNKNOWN;
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED);
+  EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteClaimed);
+  EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::ACQUIRED);
+  releaseImagesResult = VK_SUCCESS;
+  ASSERT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::FREE);
+  EXPECT_FALSE(lifecycle.Record(acquired.index)->directWriteClaimed);
+  EXPECT_EQ(lifecycle.Record(acquired.index)->layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  EXPECT_EQ(nativePresentCalls, presents);
+  EXPECT_EQ(releaseImageCalls, releases + 2);
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  VulkanWaylandAcquiredImage next;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, next), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_NE(next.acquireSerial, acquired.acquireSerial);
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, next), VulkanWaylandFrameStatus::SUCCESS);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectFailedReturnedWriteSettlesFromOwnerMarker)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  struct CounterReset
+  {
+    ~CounterReset() { directCompletionCounter = 0; }
+  } reset;
+  directCompletionCounter = 0;
+  auto swapchain = MakeSwapchain(611, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  VulkanGpuCompletionDependency marker;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(marker, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_TRUE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                              wait, marker));
+  lifecycle.ContainDirectWrite(swapchain, target, completion, wait);
+  ASSERT_TRUE(lifecycle.Record(acquired.index)->directWriteContained);
+  EXPECT_FALSE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  EXPECT_FALSE(lifecycle.MatchesDirectWriteTarget(swapchain, target, completion, wait));
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  VulkanCommandPool commands;
+  VulkanCommandRecording recording;
+  VulkanCompletionToken token;
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
+      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  const auto releases = releaseImageCalls;
+  const auto presents = nativePresentCalls;
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::NOT_READY);
+  EXPECT_EQ(releaseImageCalls, releases);
+  directCompletionCounter = marker.Token().timelineValue;
+  ASSERT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_FALSE(lifecycle.HasOutstandingPresentationOwnership());
+  EXPECT_FALSE(lifecycle.Record(acquired.index)->directWriteContained);
+  EXPECT_EQ(releaseImageCalls, releases + 1);
+  EXPECT_EQ(nativePresentCalls, presents);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectFailedHandoffEndLeavesExactWriteReleasable)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  struct CounterReset
+  {
+    ~CounterReset() { directCompletionCounter = 0; }
+  } reset;
+  directCompletionCounter = 0;
+  auto swapchain = MakeSwapchain(612, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  VulkanGpuCompletionDependency marker;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(marker, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_TRUE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                              wait, marker));
+  VulkanCommandNativeApi api{};
+  api.createCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*,
+                             const VkAllocationCallbacks*, VkCommandPool* pool) -> VkResult
+  {
+    *pool = reinterpret_cast<VkCommandPool>(0xa0);
+    return VK_SUCCESS;
+  };
+  api.destroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
+  api.allocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*,
+                                  VkCommandBuffer* buffer) -> VkResult
+  {
+    *buffer = reinterpret_cast<VkCommandBuffer>(0xa1);
+    return VK_SUCCESS;
+  };
+  api.beginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) -> VkResult
+  { return VK_SUCCESS; };
+  api.endCommandBuffer = [](VkCommandBuffer) -> VkResult { return VK_ERROR_UNKNOWN; };
+  api.resetCommandBuffer = [](VkCommandBuffer, VkCommandBufferResetFlags) -> VkResult
+  { return VK_SUCCESS; };
+  api.queueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult
+  {
+    ADD_FAILURE() << "An unended direct handoff must not submit";
+    return VK_ERROR_UNKNOWN;
+  };
+  api.createQueryPool = nullptr;
+  VulkanCommandPool commands(Device, authority, Identity, {0, 0}, 1, api);
+  ASSERT_EQ(commands.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  VulkanCompletionToken token;
+  const auto before = completion.LastAllocatedValue();
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
+      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_FALSE(recording.IsValid());
+  EXPECT_FALSE(token.IsValid());
+  EXPECT_TRUE(commands.IsQuiescent());
+  EXPECT_FALSE(lifecycle.Record(acquired.index)->directHandoffAttempted);
+  EXPECT_FALSE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  EXPECT_EQ(completion.LastAllocatedValue(), before);
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  directCompletionCounter = marker.Token().timelineValue;
+  ASSERT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_FALSE(lifecycle.HasOutstandingPresentationOwnership());
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectUnknownHandoffSubmitRequiresTerminalTeardown)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  struct CounterReset
+  {
+    ~CounterReset() { directCompletionCounter = 0; }
+  } reset;
+  directCompletionCounter = 0;
+  auto swapchain = MakeSwapchain(616, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  VulkanGpuCompletionDependency marker;
+  ASSERT_EQ(completion.IssueMarkerAfterWaits(marker, {{wait, {}}}),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_TRUE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                              wait, marker));
+  VulkanCommandNativeApi api{};
+  api.createCommandPool = [](VkDevice, const VkCommandPoolCreateInfo*,
+                             const VkAllocationCallbacks*, VkCommandPool* pool) -> VkResult
+  {
+    *pool = reinterpret_cast<VkCommandPool>(0xa0);
+    return VK_SUCCESS;
+  };
+  api.destroyCommandPool = [](VkDevice, VkCommandPool, const VkAllocationCallbacks*) {};
+  api.allocateCommandBuffers = [](VkDevice, const VkCommandBufferAllocateInfo*,
+                                  VkCommandBuffer* buffer) -> VkResult
+  {
+    *buffer = reinterpret_cast<VkCommandBuffer>(0xa1);
+    return VK_SUCCESS;
+  };
+  api.beginCommandBuffer = [](VkCommandBuffer, const VkCommandBufferBeginInfo*) -> VkResult
+  { return VK_SUCCESS; };
+  api.endCommandBuffer = [](VkCommandBuffer) -> VkResult { return VK_SUCCESS; };
+  api.resetCommandBuffer = [](VkCommandBuffer, VkCommandBufferResetFlags) -> VkResult
+  { return VK_SUCCESS; };
+  api.queueSubmit = [](VkQueue, uint32_t, const VkSubmitInfo*, VkFence) -> VkResult
+  {
+    return VK_ERROR_UNKNOWN;
+  };
+  api.createQueryPool = nullptr;
+  VulkanCommandPool commands(Device, authority, Identity, {0, 0}, 1, api);
+  ASSERT_EQ(commands.Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  VulkanCompletionToken token;
+  EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
+      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_TRUE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  EXPECT_TRUE(lifecycle.Record(acquired.index)->directHandoffAttempted);
+  EXPECT_TRUE(lifecycle.HasOutstandingPresentationOwnership());
+  const auto releases = releaseImageCalls;
+  directCompletionCounter = marker.Token().timelineValue;
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(releaseImageCalls, releases);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectUnknownProducerRequiresTerminalTeardown)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(615, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::SUCCESS);
+  const auto wait = target.ownershipReturn;
+  lifecycle.ContainDirectWrite(swapchain, target, completion, wait);
+  EXPECT_FALSE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+  auto foreign = target;
+  ++foreign.acquired.acquireSerial;
+  lifecycle.ContainDirectWrite(swapchain, foreign, completion, wait);
+  EXPECT_FALSE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  const auto releases = releaseImageCalls;
+  lifecycle.ContainDirectWrite(swapchain, target, completion, wait);
+  EXPECT_TRUE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  EXPECT_TRUE(lifecycle.HasOutstandingPresentationOwnership());
+  EXPECT_FALSE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, completion, wait));
+  EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(releaseImageCalls, releases);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectClaimRequiresUnpresentedImageReleaseCapability)
+{
+  auto swapchain = MakeSwapchain(610, false, false, true);
+  ASSERT_EQ(swapchain.PresentationContract().requiredImageUsage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+  EXPECT_FALSE(swapchain.AcquiredImageReleaseEnabled());
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandDirectWriteTarget target;
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target), VulkanWaylandFrameStatus::INVALID_REQUEST);
+  EXPECT_FALSE(lifecycle.Record(acquired.index)->directWriteClaimed);
+  VulkanCompletionToken token{Identity, {0, 0}, reinterpret_cast<VkSemaphore>(0x79), 610, 610};
+  EXPECT_EQ(lifecycle.MarkSubmitted(acquired, token), VulkanWaylandFrameStatus::SUCCESS);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectOwnerTimelineReusesImageWithoutReusingSignal)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  directCompletionCounter = 0;
+  struct Reset
+  {
+    ~Reset()
+    {
+      directCompletionCounter = 0;
+      observedDirectTimeline = VK_NULL_HANDLE;
+    }
+  } reset;
+  auto swapchain = MakeSwapchain(611, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  const auto createdBefore = directTimelineCreates;
+  const auto destroyedBefore = observedDirectTimelineDestroys;
+  VulkanCompletionWait previous{};
+  VulkanGpuCompletionDependency previousMarker;
+  for (unsigned int i = 0; i < 12; ++i)
+  {
+    VulkanWaylandAcquiredImage acquired;
+    ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+    VulkanWaylandDirectWriteTarget target;
+    ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+              VulkanWaylandFrameStatus::SUCCESS);
+    const auto wait = target.ownershipReturn;
+    ASSERT_NE(wait.semaphore, VK_NULL_HANDLE);
+    EXPECT_EQ(wait.value, acquired.acquireSerial);
+    EXPECT_NE(wait.semaphore, completion.Semaphore());
+    if (i == 0)
+      observedDirectTimeline = wait.semaphore;
+    else
+    {
+      EXPECT_EQ(wait.semaphore, previous.semaphore);
+      EXPECT_GT(wait.value, previous.value);
+    }
+    ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
+    if (i != 0)
+    {
+      EXPECT_FALSE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                                  wait, previousMarker));
+      // Even a newly allocated marker on the already-complete old value is not evidence.
+      VulkanGpuCompletionDependency wrongWait;
+      ASSERT_EQ(completion.IssueMarkerAfterWaits(wrongWait, {{previous, {}}}),
+                VulkanCompletionIssueStatus::SUCCESS);
+      EXPECT_FALSE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                                  wait, wrongWait));
+    }
+    VulkanGpuCompletionDependency marker;
+    ASSERT_EQ(completion.IssueMarkerAfterWaits(marker, {{wait, {}}}),
+              VulkanCompletionIssueStatus::SUCCESS);
+    ASSERT_TRUE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
+                                                               wait, marker));
+    directCompletionCounter = marker.Token().timelineValue;
+    ASSERT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
+              VulkanWaylandFrameStatus::SUCCESS);
+    EXPECT_FALSE(lifecycle.HasOutstandingPresentationOwnership());
+    EXPECT_EQ(observedDirectTimelineDestroys, destroyedBefore);
+    previous = wait;
+    previousMarker = marker;
+  }
+  EXPECT_EQ(directTimelineCreates, createdBefore + 1);
+  // The native image record, including its persistent timeline, moves with the swapchain.
+  VulkanWaylandSwapchain moved(std::move(swapchain));
+  swapchain.Destroy();
+  EXPECT_EQ(observedDirectTimelineDestroys, destroyedBefore);
+  moved.Destroy();
+  EXPECT_EQ(observedDirectTimelineDestroys, destroyedBefore + 1);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectOwnerTimelineAllocationFailureLeavesCopyAcquire)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  struct Reset
+  {
+    ~Reset() { rejectDirectTimeline = false; }
+  } reset;
+  auto swapchain = MakeSwapchain(612, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                       DirectCompletionApi());
+  ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  rejectDirectTimeline = true;
+  VulkanWaylandDirectWriteTarget target;
+  EXPECT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, target),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(target.ownershipReturn.semaphore, VK_NULL_HANDLE);
+  EXPECT_FALSE(lifecycle.Record(acquired.index)->directWriteClaimed);
+  EXPECT_TRUE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  VulkanWaylandAcquiredImage resumed;
+  const auto acquires = acquireImageCalls;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, resumed), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(resumed, acquired);
+  EXPECT_EQ(acquireImageCalls, acquires);
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, resumed), VulkanWaylandFrameStatus::SUCCESS);
+}
+
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectEarlyAcquireDrainsOnlyAfterHostReadiness)
+{
+  acquireFenceStatus = VK_NOT_READY;
+  releaseImagesResult = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(701, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  const auto releases = releaseImageCalls;
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(lifecycle.AcquireForDirectPreparation(swapchain, acquired),
+            VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  ASSERT_TRUE(acquired.IsValid());
+  EXPECT_EQ(lifecycle.RetireUnissuedDirectPreparation(swapchain),
+            VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  EXPECT_EQ(releaseImageCalls, releases);
+  acquireFenceStatus = VK_SUCCESS;
+  EXPECT_EQ(lifecycle.RetireUnissuedDirectPreparation(swapchain), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(releaseImageCalls, releases + 1);
+  EXPECT_EQ(lifecycle.State(acquired.index), VulkanWaylandImageState::FREE);
+  EXPECT_EQ(lifecycle.RetireUnissuedDirectPreparation(swapchain), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(releaseImageCalls, releases + 1);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15DirectEarlyAcquireNeverRetiresReplacementAcquire)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  auto swapchain = MakeSwapchain(702, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage first, replacement;
+  ASSERT_EQ(lifecycle.AcquireForDirectPreparation(swapchain, first), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, first), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, replacement), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_NE(first.acquireSerial, replacement.acquireSerial);
+  const auto releases = releaseImageCalls;
+  EXPECT_EQ(lifecycle.RetireUnissuedDirectPreparation(swapchain), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(releaseImageCalls, releases);
+  EXPECT_EQ(lifecycle.State(replacement.index), VulkanWaylandImageState::ACQUIRED);
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, replacement), VulkanWaylandFrameStatus::SUCCESS);
 }

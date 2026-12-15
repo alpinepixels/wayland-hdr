@@ -1331,6 +1331,7 @@ public:
   }
   //! A terminal withdrawal needs owner progression even without a frame callback.
   [[nodiscard]] bool NeedsTerminalVideoActivationProgress() noexcept;
+  [[nodiscard]] bool RequiresTerminalDirectWriteTeardown() const noexcept;
   [[nodiscard]] bool CanBeginRender(uint64_t currentGeneration) const noexcept
   {
     return m_state.CanBeginRender(currentGeneration);

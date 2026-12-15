@@ -67,6 +67,23 @@ enum class VideoPresentationEligibilityReason
   OUTPUT_FRONTIER_REJECTED,
 };
 
+//! Native acquired-image identity, not a retained output-pool publication.
+//! The acquisition serial distinguishes successive uses of the same swapchain image.
+struct VideoPresentationDirectOutputIdentity
+{
+  uint64_t surfaceGeneration{};
+  uint64_t swapchainGeneration{};
+  uint32_t imageIndex{};
+  uint64_t imageGeneration{};
+  uint64_t acquireSerial{};
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return surfaceGeneration && swapchainGeneration && imageGeneration && acquireSerial;
+  }
+  bool operator==(const VideoPresentationDirectOutputIdentity&) const = default;
+};
+
 struct VideoPresentationOutputIdentity
 {
   VideoPresentationWorkTicketIdentity workTicketIdentity;
@@ -85,11 +102,16 @@ struct VideoPresentationOutputIdentity
   // but a transaction retention lease requires this identity to be present.
   uint64_t completionTimelineValue{};
   uint64_t outputTransformGeneration{};
+  std::optional<VideoPresentationDirectOutputIdentity> directOutput{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
-    return workTicketIdentity.IsValid() && source.IsPresentationAdmissible() &&
-           publicationGeneration != 0 && poolGeneration != 0 && slotGeneration != 0 &&
+    const bool storageValid = directOutput
+        ? directOutput->IsValid() && !publicationGeneration && !poolGeneration && !slot &&
+              !slotGeneration && directOutput->imageGeneration == imageGeneration &&
+              !fieldOutputOperation && completionTimelineValue && outputTransformGeneration
+        : publicationGeneration != 0 && poolGeneration != 0 && slotGeneration != 0;
+    return workTicketIdentity.IsValid() && source.IsPresentationAdmissible() && storageValid &&
            targetGeneration != 0 && imageGeneration != 0 && executionContextGeneration != 0 &&
            runtimeOwnerIdentity != 0 && runtimeGeneration != 0 &&
            (!fieldOutputOperation ||
@@ -384,7 +406,7 @@ struct VideoPresentationPermit
            output.runtimeGeneration == runtimeGeneration &&
            output.executionContextGeneration == executionContextGeneration &&
            (!outputRetentionLeaseIdentity ||
-            (outputRetentionLeaseIdentity->IsValid() &&
+            (!output.directOutput && outputRetentionLeaseIdentity->IsValid() &&
              outputRetentionLeaseIdentity->authorityGeneration ==
                  workTicket.identity.authorityGeneration &&
              output.completionTimelineValue != 0 &&

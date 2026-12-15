@@ -580,6 +580,117 @@ VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::Pre
                 VulkanSdrPresentationBlocker::OTHER_RETURN);
 }
 
+VulkanSdrWaylandPresentationReceipt VulkanSdrWaylandPresentationCoordinator::PresentDirect(
+    const VulkanSdrWaylandPresentationRequest& request,
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanGpuCompletionDependency& writerCompletion,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    uint64_t outputTransformGeneration) noexcept
+{
+  using Result = VulkanSdrWaylandPresentationResult;
+  using Blocker = VulkanSdrPresentationBlocker;
+  using Status = VulkanWaylandPresentationStatus;
+  const auto reject = [&](Result result, Blocker blocker) {
+    VulkanSdrWaylandPresentationReceipt receipt;
+    receipt.result = result;
+    receipt.diagnosticBlocker = blocker;
+    receipt.diagnosticOpportunityIdentity = request.diagnosticOpportunityIdentity;
+    return receipt;
+  };
+  // The conventional and direct routes must never own concurrent executors.
+  if (m_executor)
+    return reject(Result::COMPLETION_PENDING, Blocker::EXECUTOR_PENDING);
+  if (request.publication || !ticket.IsValid() || !outputTransformGeneration ||
+      !writerCompletion.IsValid() || !acquired.IsValid() || !acquired.acquireSerial ||
+      !request.targetIdentity.IsValid() || !request.targetGeneration.IsValid() ||
+      !request.geometry.IsValid() || !request.linearDescription || !request.beforeNativePresent)
+    return reject(Result::INVALID_REQUEST, Blocker::REQUEST_INVALID);
+  if (!m_target || !m_target->IsReady() || !m_commandPool || !m_completion || !m_queueAuthority)
+    return reject(Result::STALE_PRESENTATION_TARGET, Blocker::TARGET_NOT_READY);
+  const auto& native = m_target->Identity();
+  auto& swapchain = *m_target->Swapchain();
+  if (native.executionContext != m_identity || request.executionContext != m_identity ||
+      request.realization.executionContext != m_identity ||
+      writerCompletion.Token().executionContext != m_identity ||
+      ticket.executionContextGeneration != m_identity.contextGeneration ||
+      ticket.presentationTargetIdentity != request.targetIdentity ||
+      ticket.presentationTargetGeneration != request.targetGeneration.value ||
+      native.presentationGeneration != request.targetGeneration.value ||
+      native.surface != request.surfaceIdentity || native.surface != request.targetIdentity.surface ||
+      native.drawable != request.drawableGeneration || native.drawable != request.targetIdentity.drawable ||
+      native.swapchainGeneration != request.realizationGeneration ||
+      native.swapchainGeneration != acquired.swapchainGeneration ||
+      native.swapchainGeneration != swapchain.Generation() || request.geometry != m_target->Geometry() ||
+      request.geometry.drawableExtent.Width() != static_cast<int>(swapchain.Extent().width) ||
+      request.geometry.drawableExtent.Height() != static_cast<int>(swapchain.Extent().height))
+    return reject(Result::STALE_PRESENTATION_TARGET, Blocker::TARGET_OR_RUNTIME_MISMATCH);
+  const auto description = request.linearDescription->GetSnapshot();
+  const auto descriptionCurrent = [&]() {
+    const auto live = request.linearDescription->GetSnapshot();
+    return live.identity == description.identity &&
+           live.preparedResourceGeneration == description.preparedResourceGeneration &&
+           MatchesVulkanLinearSdrPresentationDescription(
+               request.realization, swapchain.Format(), swapchain.Format(),
+               request.realization.sdrReferenceWhiteNits, request.targetIdentity, ticket, live);
+  };
+  if (!descriptionCurrent())
+    return reject(Result::STALE_PRESENTATION_TARGET, Blocker::SDR_COMPATIBILITY_MISMATCH);
+
+  m_lastDiagnosticOpportunityIdentity = request.diagnosticOpportunityIdentity;
+  m_lastReceipt = {};
+  m_lastReceipt.targetGeneration = request.targetGeneration;
+  m_lastReceipt.swapchainGeneration = acquired.swapchainGeneration;
+  m_lastReceipt.diagnosticOpportunityIdentity = request.diagnosticOpportunityIdentity;
+  m_linearDescriptionAttempt.reset();
+  m_executor = std::make_unique<VulkanWaylandPresentationExecutor>(
+      swapchain, *m_target->Lifecycle(), *m_commandPool, *m_completion, *m_queueAuthority,
+      m_presentQueue, m_identity);
+  m_executor->SetCommandOrigin(m_commandOrigin);
+  m_executor->SetDiagnosticOpportunityIdentity(request.diagnosticOpportunityIdentity);
+  m_executor->SetPresentationFeedbackIdentity(request.presentationFeedbackId);
+  m_executor->SetNativeFeedbackOwner(request.feedbackOwner);
+  m_executor->SetVideoPresentationAuthority(request.videoPermitOutput, request.videoPermitCallbacks);
+  // ExecuteDirect does not defer native issue across calls. Keep the live attachment
+  // callback call-scoped, exactly as for the conventional route.
+  const auto issue = [&](const VulkanWaylandPresentOperationIdentity& operation) {
+    return descriptionCurrent() && request.beforeNativePresent(operation);
+  };
+  const auto status = m_executor->ExecuteDirect(acquired, writerCompletion, ticket,
+      outputTransformGeneration, issue, &m_lastReceipt.nativePresentOperation);
+  m_lastReceipt.executorStatus = status;
+  m_lastReceipt.executorInvalidInput = m_executor->InvalidInputReason();
+  m_lastReceipt.executorStatusValid = true;
+  m_lastReceipt.acquiredImage = m_executor->AcquiredImage();
+  m_lastReceipt.commandBuffer = m_executor->Recording().commandBuffer;
+  m_lastReceipt.applicationCompletion = m_executor->CompletionToken();
+  if (m_lastReceipt.acquiredImage.IsValid())
+  {
+    m_lastReceipt.imageIndex = m_lastReceipt.acquiredImage.index;
+    m_lastReceipt.imageGeneration = m_lastReceipt.acquiredImage.imageGeneration;
+    if (const auto* record = m_target->Lifecycle()->Record(m_lastReceipt.imageIndex))
+    {
+      m_lastReceipt.renderFinishedSemaphore = record->renderFinishedSemaphore;
+      m_lastReceipt.nativeSubmitAttempted = record->directHandoffAttempted;
+      if (record->directHandoffAttempted)
+        m_lastReceipt.nativeSubmitResult = m_commandPool->LastSubmitResult();
+    }
+  }
+  if (status == Status::SUCCESS || status == Status::ACQUIRE_SUBOPTIMAL)
+  {
+    m_lastReceipt.result = status == Status::SUCCESS ? Result::PRESENTED : Result::SUBOPTIMAL;
+    return MakeReceipt(m_lastReceipt.result);
+  }
+  // A contained executor is still the reconciliation owner; never discard it on
+  // a reported present failure. An unsubmitted claim stays with the WSI owner.
+  if (!m_executor->IsPending())
+    m_executor.reset();
+  m_lastReceipt.result = status == Status::INVALID_INPUT ? Result::INVALID_REQUEST :
+      status == Status::PRESENT_FAILED ? Result::PRESENT_FAILED : Result::SUBMISSION_FAILED;
+  m_lastReceipt.diagnosticBlocker = status == Status::INVALID_INPUT ? Blocker::INVALID_INPUT :
+      status == Status::PRESENT_FAILED ? Blocker::PRESENT_FAILED : Blocker::SUBMIT_FAILED;
+  return MakeReceipt(m_lastReceipt.result);
+}
+
 VulkanSdrWaylandPresentationReceipt
 VulkanSdrWaylandPresentationCoordinator::Reconcile(
     uint64_t diagnosticOpportunityIdentity,

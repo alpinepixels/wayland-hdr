@@ -3,6 +3,7 @@
 #include <type_traits>
 
 #include "VulkanCompositionColor.h"
+#include "VulkanWaylandPresentationTarget.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "utils/FlightRecorder.h"
 #include "utils/VideoDiagnosticControl.h"
@@ -713,7 +714,9 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
     const VulkanRuntimeFrameInput& input,
     std::optional<VulkanOutputTargetHandle> retiredOutput,
-    std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget) noexcept
+    std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget,
+    VulkanWaylandPresentationTarget* directTarget,
+    VulkanCompletionAuthority* directCompletion) noexcept
 {
   using namespace KODI::VIDEO;
   using namespace KODI::VIDEO::LIBPLACEBO;
@@ -781,13 +784,81 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
     releaseGui();
     return Status::GUI_UNAVAILABLE;
   }
+  // Direct is an alternative destination of this same preparation transaction.
+  // Do not acquire any pool output on the admitted direct path.
+  if (!pq && !retiredOutput && activeTarget && directTarget && directCompletion &&
+      m_state == Status::COMPLETE && m_output->NormalExecutionIdle() &&
+      !m_output->Publication().Current() && directTarget->IsReady() &&
+      directTarget->Identity().swapchainGeneration == input.realizationGeneration &&
+      bound->sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+      renderManager.ObserveCurrentPresentationTransport().workTicket ==
+          std::optional{snapshot.workTicket} &&
+      ResolveVulkanJoinedVideoRectangle(snapshot.geometry,
+          {bound->outputWidth, bound->outputHeight}, true))
+  {
+    auto& swapchain = *directTarget->Swapchain();
+    auto& lifecycle = *directTarget->Lifecycle();
+    if (swapchain.PresentationContract().requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE)
+    {
+      VulkanWaylandAcquiredImage acquired;
+      const auto acquiredStatus = lifecycle.AcquireForDirectPreparation(swapchain, acquired);
+      // A successful native acquire can still be awaiting its fence or predecessor
+      // release. Give the exact acquisition the normal WSI observation opportunity;
+      // a later unqualified selection may still use the conventional copy path.
+      if (acquiredStatus == VulkanWaylandFrameStatus::ACQUIRE_PENDING ||
+          acquiredStatus == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING)
+      {
+        releaseGui();
+        return Status::CPU_BUSY;
+      }
+      VulkanWaylandDirectWriteTarget target;
+      if ((acquiredStatus == VulkanWaylandFrameStatus::SUCCESS ||
+           acquiredStatus == VulkanWaylandFrameStatus::SUBOPTIMAL) &&
+          lifecycle.ClaimDirectWrite(swapchain, acquired, *directCompletion, target) ==
+              VulkanWaylandFrameStatus::SUCCESS)
+      {
+        const VulkanJoinedProducerDirectDestination native{*directTarget, lifecycle, swapchain, target};
+        VulkanJoinedProducerDestination destination{m_gui->Targets(), *gui, nullptr,
+            snapshot.workTicket, *content, {}, LibplaceboGuiRowOrder::MATCH_DESTINATION,
+            {*bound, input.outputTransformGeneration, input.realizationGeneration},
+            std::nullopt, activeTarget, std::nullopt, &native};
+        const auto render = m_video->ExecuteDeferredJoinedSource(renderManager, snapshot, &destination);
+        if (render.status == LibplaceboOperationStatus::SUCCESS ||
+            !lifecycle.WithdrawUnissuedDirectWrite(swapchain, target, *directCompletion,
+                                                    target.ownershipReturn))
+        {
+          auto preparedInput = input;
+          preparedInput.outputTransform = *bound;
+          m_preparedVideoGui.emplace(PreparedVideoGuiTransaction{
+              snapshot, std::move(preparedInput), *content, std::nullopt, std::nullopt,
+              DirectJoinedPreparation{directTarget, directCompletion, target, std::nullopt,
+                  false, render.status != LibplaceboOperationStatus::SUCCESS}});
+          KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+              "VULKAN-F15-DIRECT phase=WRITE ticket={} swapchain={} index={} serial={} status={}",
+              snapshot.workTicket.identity.value, acquired.swapchainGeneration, acquired.index,
+              acquired.acquireSerial, static_cast<int>(render.status));
+          return Status::PENDING;
+        }
+        // Only an explicitly unissued, retryable destination rejection can try
+        // the ordinary pool producer here. Never replay an accepted write.
+        if (!gui->IsValid() || render.status != LibplaceboOperationStatus::UNSUPPORTED ||
+            render.rejectionPredicate != "JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED")
+        {
+          releaseGui();
+          return render.status == LibplaceboOperationStatus::CPU_BUSY ||
+                         render.status == LibplaceboOperationStatus::RETRY_LATER
+                     ? Status::CPU_BUSY : Status::COMPOSITION_FAILED;
+        }
+      }
+    }
+  }
   VulkanOutputTargetLease output;
   if (pool->Acquire(output) != VulkanOutputTargetPoolStatus::ACQUIRED)
   {
     releaseGui();
     return Status::CPU_BUSY;
   }
-  VulkanJoinedProducerDestination destination{m_gui->Targets(), *gui, output,
+  VulkanJoinedProducerDestination destination{m_gui->Targets(), *gui, &output,
       snapshot.workTicket, *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
       {*bound, input.outputTransformGeneration, input.realizationGeneration}, retiredOutput,
       activeTarget};
@@ -844,6 +915,89 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
       snapshot.workTicket.identity.value, snapshot.workTicket.source.epoch,
       snapshot.workTicket.source.sequence, snapshot.workTicket.source.timelineGeneration);
   return Status::PENDING;
+}
+
+bool VulkanRuntimeFrameCoordinator::HasDirectJoinedPreparation() const noexcept
+{
+  return m_preparedVideoGui && m_preparedVideoGui->direct.has_value();
+}
+
+std::optional<VulkanRuntimeFrameCoordinator::ReadyDirectJoinedOutput>
+VulkanRuntimeFrameCoordinator::ObserveReadyDirectJoinedOutput() const noexcept
+{
+  if (!HasDirectJoinedPreparation())
+    return std::nullopt;
+  const auto& prepared = *m_preparedVideoGui;
+  const auto& direct = *prepared.direct;
+  if (!direct.ready || direct.discard)
+    return std::nullopt;
+  return ReadyDirectJoinedOutput{prepared.snapshot.workTicket, direct.target.acquired,
+      *direct.ready, prepared.input.outputTransformGeneration, prepared.input.realizationGeneration};
+}
+
+void VulkanRuntimeFrameCoordinator::FinishDirectJoinedPresentation(bool executorOwnsAcquisition) noexcept
+{
+  if (!HasDirectJoinedPreparation())
+    return;
+  if (executorOwnsAcquisition)
+    m_preparedVideoGui.reset();
+  else
+    m_preparedVideoGui->direct->discard = true;
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressDirectJoinedPreparation(
+    CRenderManager* renderManager, bool videoDetach) noexcept
+{
+  using Status = VulkanRuntimeFrameCoordinatorStatus;
+  using Receipt = VulkanRuntimeVideoGraph::JoinedReceiptDisposition;
+  using KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+  auto& prepared = *m_preparedVideoGui;
+  auto& direct = *prepared.direct;
+  const auto& ticket = prepared.snapshot.workTicket;
+  auto& swapchain = *direct.owner->Swapchain();
+  auto& lifecycle = *direct.owner->Lifecycle();
+  const auto& acquired = direct.target.acquired;
+  direct.discard = direct.discard || videoDetach || !renderManager || !m_gui ||
+      renderManager->ObserveCurrentPresentationTransport().workTicket != std::optional{ticket} ||
+      !renderManager->ValidateVideoPresentationPreparationSnapshot(prepared.snapshot, false) ||
+      m_gui->Targets().PoolGeneration() != prepared.guiContent.target.poolGeneration ||
+      m_gui->Targets().ExecutionContext() != prepared.guiContent.target.executionContext;
+  if (!direct.producerSettled)
+  {
+    const auto producer = m_video->ReconcileJoinedPreparation(ticket);
+    if (producer.status == RendererCompletionReconcileStatus::CPU_BUSY ||
+        producer.status == RendererCompletionReconcileStatus::PENDING)
+      return Status::PENDING;
+    const KODI::VIDEO::VideoPresentationDirectOutputIdentity identity{
+        swapchain.SurfaceGeneration(), acquired.swapchainGeneration, acquired.index,
+        acquired.imageGeneration, acquired.acquireSerial};
+    const auto transfer = m_video->TransferDirectJoinedPreparationReceipt(
+        direct.discard ? nullptr : renderManager, prepared.snapshot, identity);
+    if (transfer.disposition == Receipt::BUSY)
+      return Status::PENDING;
+    direct.producerSettled = true;
+    const auto* record = lifecycle.Record(acquired.index);
+    if (!direct.discard && transfer.disposition == Receipt::ACCEPTED && transfer.receipt &&
+        transfer.receipt->directOutput == std::optional{identity} &&
+        transfer.receipt->guiContent == prepared.guiContent &&
+        transfer.receipt->binding.outputTransformGeneration == prepared.input.outputTransformGeneration &&
+        transfer.receipt->binding.realizationGeneration == prepared.input.realizationGeneration &&
+        transfer.receipt->directDependency && transfer.receipt->directDependency->IsValid() &&
+        record && record->directProducerCompletion == transfer.receipt->directDependency->Token())
+      direct.ready = *transfer.receipt->directDependency;
+    else
+      direct.discard = true;
+  }
+  if (!direct.discard && direct.ready)
+    return Status::COMPOSITION_COMPLETE;
+  const auto release = lifecycle.ReleaseCompletedDirectWrite(swapchain, direct.target, *direct.completion);
+  if (release != VulkanWaylandFrameStatus::SUCCESS)
+    return Status::PENDING;
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+      "VULKAN-F15-DIRECT phase=RELEASE ticket={} swapchain={} index={} serial={}",
+      ticket.identity.value, acquired.swapchainGeneration, acquired.index, acquired.acquireSerial);
+  m_preparedVideoGui.reset();
+  return Status::COMPLETE;
 }
 
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressJoinedPreparation(
@@ -913,9 +1067,9 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
     CRenderManager& renderManager, uint64_t outputTransformGeneration,
     uint64_t realizationGeneration) noexcept
 {
-  const bool joinedInFlight = m_preparedVideoGui && m_preparedVideoGui->joinedOutput;
+  const bool joinedInFlight = m_preparedVideoGui && (m_preparedVideoGui->joinedOutput || m_preparedVideoGui->direct);
   const bool revoked = m_preparedVideoGui &&
-      (m_preparedVideoGui->joinedOutput || (m_preparedVideoGui->completed &&
+      (m_preparedVideoGui->direct || m_preparedVideoGui->joinedOutput || (m_preparedVideoGui->completed &&
                                          m_preparedVideoGui->completed->joinedProducer)) &&
       ((outputTransformGeneration && m_preparedVideoGui->input.outputTransformGeneration !=
                                          outputTransformGeneration) ||
@@ -979,6 +1133,8 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparationImpl(
 {
   if (!m_preparedVideoGui)
     return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+  if (m_preparedVideoGui->direct)
+    return ProgressDirectJoinedPreparation(renderManager, videoDetach);
   if (m_preparedVideoGui->joinedOutput)
     return ProgressJoinedPreparation(renderManager, videoDetach);
   if (m_preparedVideoGui->completed && m_preparedVideoGui->completed->joinedProducer)

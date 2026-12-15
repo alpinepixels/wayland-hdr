@@ -20,6 +20,7 @@
 namespace KODI::VIDEO::LIBPLACEBO
 {
 enum class LibplaceboRenderTargetFormat;
+class CVulkanLibplaceboOutputRenderExecution;
 }
 
 namespace KODI::RENDERING::VULKAN
@@ -41,6 +42,33 @@ class VulkanOutputTargetPool;
 class VulkanGuiLibplaceboReadAccess;
 class VulkanOffscreenTarget;
 class VulkanLibplaceboBackendTestAccess;
+class VulkanWaylandSwapchain;
+class VulkanWaylandFrameLifecycle;
+struct VulkanWaylandDirectWriteTarget;
+
+//! A wrapper of a WSI-owned image, never an owned Vulkan allocation. The swapchain
+//! holds the strong reference; the importing backend can detach an idle wrapper
+//! before destroying its GPU. Owner-serialized, no access outside the direct claim.
+class VulkanLibplaceboWsiImage final
+{
+public:
+  ~VulkanLibplaceboWsiImage();
+  VulkanLibplaceboWsiImage() = default;
+  VulkanLibplaceboWsiImage(const VulkanLibplaceboWsiImage&) = delete;
+  VulkanLibplaceboWsiImage& operator=(const VulkanLibplaceboWsiImage&) = delete;
+
+private:
+  friend class VulkanLibplaceboBackend;
+  friend class VulkanWaylandSwapchain;
+  void Reset() noexcept;
+  pl_gpu m_gpu{};
+  pl_tex m_texture{};
+  void (*m_destroy)(pl_gpu, pl_tex*){};
+  // Pins the wrapper/backend until the WSI owner observes its exact GPU marker.
+  uint64_t m_activeSerial{};
+  bool m_returned{};
+  bool m_used{};
+};
 
 #if PL_API_VER >= 351
 // Only serialized/compiled libplacebo objects, never renderer or device ownership.
@@ -213,6 +241,14 @@ public:
   [[nodiscard]] bool RegisterGuiImage(
       const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
       bool allowNewRegistration = true) noexcept;
+  //! Register/borrow the native-held wrapper of the exact reserved WSI image.
+  //! No GPU ownership transfer; the caller must hold the lifecycle's direct claim.
+  [[nodiscard]] pl_tex RegisterDirectImage(VulkanWaylandSwapchain& swapchain,
+                                           const VulkanWaylandFrameLifecycle& lifecycle,
+                                           const VulkanWaylandDirectWriteTarget& target,
+                                           const VulkanCompletionAuthority& completion) noexcept;
+  [[nodiscard]] pl_tex DirectImageTexture(const VulkanWaylandSwapchain& swapchain,
+                                          const VulkanWaylandDirectWriteTarget& target) const noexcept;
   [[nodiscard]] bool UsesNativeLibplaceboVulkanApi() const noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot Snapshot() const override;
   [[nodiscard]] bool BindExecutionDomain(
@@ -274,6 +310,19 @@ private:
       const VulkanCompletionToken& token) const noexcept;
   void ContainGuiImage(const std::shared_ptr<VulkanLibplaceboGuiImage>& image) noexcept;
   [[nodiscard]] bool HasActiveGuiAccess() const noexcept;
+  friend class KODI::VIDEO::LIBPLACEBO::CVulkanLibplaceboOutputRenderExecution;
+  [[nodiscard]] bool ReleaseDirectImage(VulkanWaylandSwapchain& swapchain,
+                                        const VulkanWaylandDirectWriteTarget& target) noexcept;
+  [[nodiscard]] bool HoldDirectImage(VulkanWaylandSwapchain& swapchain,
+                                     const VulkanWaylandDirectWriteTarget& target) noexcept;
+  void ReleaseNativeTexture(pl_tex texture, VkImageLayout layout,
+                            VulkanCompletionWait wait) noexcept;
+  [[nodiscard]] bool HoldNativeTexture(pl_tex texture, VkImageLayout layout,
+                                       VulkanCompletionWait signal) noexcept;
+  [[nodiscard]] pl_tex RegisterWsiWrapper(std::shared_ptr<VulkanLibplaceboWsiImage>& owner,
+                                           VkImage image, VkExtent2D extent, VkFormat format,
+                                           VkImageUsageFlags usage,
+                                           OutputFormatValidator validate) noexcept;
 
   const VulkanDevice* m_device{};
   GraphicsExecutionContextIdentity m_identity{};
@@ -282,6 +331,7 @@ private:
   pl_vulkan m_vulkan{};
   pl_gpu m_gpu{};
   std::vector<std::shared_ptr<VulkanLibplaceboGuiImage>> m_guiImages;
+  std::vector<std::weak_ptr<VulkanLibplaceboWsiImage>> m_wsiImages;
 #if PL_API_VER >= 351
   std::shared_ptr<VulkanLibplaceboCompiledCache> m_compiledCache;
 #endif

@@ -1,5 +1,12 @@
 #include "VulkanWaylandSwapchain.h"
 
+#include "VulkanWaylandSurfaceFacts.h"
+#include "VulkanWaylandFrameLifecycle.h"
+#include "VulkanLibplaceboBackend.h"
+#include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboRenderTarget.h"
+
+#include <exception>
+
 #include "utils/log.h"
 #include "utils/FlightRecorder.h"
 
@@ -21,6 +28,32 @@ uint64_t HandleValue(Handle handle) noexcept
     return static_cast<uint64_t>(handle);
 }
 
+// Check the complete intended usage on the actual surface AND physical device.
+// No sampled/storage/attachment flags are added to a noneligible representation.
+// The exact libplacebo wrapper still has to qualify independently before any direct write.
+bool CanCreateRenderableLinearSdr(const VulkanWaylandSwapchainRequest& request,
+                                 const VulkanWaylandSwapchainNativeApi& api) noexcept
+{
+  const auto& contract = request.presentationContract;
+  if (!request.preferRenderableLinearSdr || request.presentationRepresentation ||
+      contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR ||
+      request.graphicsFamily != request.presentFamily ||
+      request.physicalDevice == VK_NULL_HANDLE || !api.getImageFormatProperties ||
+      !HasVulkanSurfaceUsage(request.capabilities, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE) ||
+      !(request.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+    return false;
+
+  VkImageFormatProperties properties{};
+  if (api.getImageFormatProperties(request.physicalDevice, request.format, VK_IMAGE_TYPE_2D,
+                                   VK_IMAGE_TILING_OPTIMAL,
+                                   VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE, 0,
+                                   &properties) != VK_SUCCESS)
+    return false;
+  return request.extent.width <= properties.maxExtent.width &&
+         request.extent.height <= properties.maxExtent.height &&
+         properties.maxExtent.depth >= 1 && properties.maxArrayLayers >= 1 &&
+         properties.maxMipLevels >= 1 && (properties.sampleCounts & VK_SAMPLE_COUNT_1_BIT);
+}
 } // namespace
 
 uint32_t ResolveVulkanWaylandSwapchainImageCount(
@@ -53,6 +86,7 @@ VulkanWaylandSwapchain::VulkanWaylandSwapchain(VulkanWaylandSwapchain&& other) n
     m_api(other.m_api),
     m_images(std::move(other.m_images)),
     m_nextPresentSerial(std::exchange(other.m_nextPresentSerial, 1)),
+    m_nextAcquireSerial(std::exchange(other.m_nextAcquireSerial, 1)),
     m_presentFenceEnabled(std::exchange(other.m_presentFenceEnabled, false)),
     m_acquiredImageReleaseEnabled(std::exchange(other.m_acquiredImageReleaseEnabled, false)),
     m_hostObservableAcquire(std::exchange(other.m_hostObservableAcquire, false))
@@ -80,6 +114,7 @@ VulkanWaylandSwapchain& VulkanWaylandSwapchain::operator=(
     m_api = other.m_api;
     m_images = std::move(other.m_images);
     m_nextPresentSerial = std::exchange(other.m_nextPresentSerial, 1);
+    m_nextAcquireSerial = std::exchange(other.m_nextAcquireSerial, 1);
     m_presentFenceEnabled = std::exchange(other.m_presentFenceEnabled, false);
     m_acquiredImageReleaseEnabled =
         std::exchange(other.m_acquiredImageReleaseEnabled, false);
@@ -127,8 +162,19 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
         representation.imageCount != resolvedImageCount)
       return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
   }
-  if ((request.capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0)
+  if (!HasVulkanSurfaceUsage(request.capabilities, VULKAN_WAYLAND_COPY_IMAGE_USAGE))
     return VulkanWaylandSwapchainStatus::TRANSFER_DESTINATION_UNSUPPORTED;
+  // A preference may fall back only BEFORE native creation: retrying with the same
+  // oldSwapchain after vkCreateSwapchainKHR can use an already retired predecessor.
+  auto presentationContract = request.presentationContract;
+  const bool renderable = CanCreateRenderableLinearSdr(request, api);
+  if (renderable)
+    presentationContract.requiredImageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  else if (presentationContract.requiredImageUsage != VULKAN_WAYLAND_COPY_IMAGE_USAGE)
+    return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
+  if (!presentationContract.IsValidFor(request.format, request.colorSpace) ||
+      !HasVulkanSurfaceUsage(request.capabilities, presentationContract.requiredImageUsage))
+    return VulkanWaylandSwapchainStatus::INVALID_REQUEST;
   if (request.presentationContract.requireOpaqueComposite &&
       ((request.capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) == 0 ||
        (request.presentationRepresentation &&
@@ -146,7 +192,7 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   createInfo.imageColorSpace = request.colorSpace;
   createInfo.imageExtent = request.extent;
   createInfo.imageArrayLayers = 1;
-  createInfo.imageUsage = request.presentationContract.requiredImageUsage;
+  createInfo.imageUsage = presentationContract.requiredImageUsage;
   createInfo.imageSharingMode = request.graphicsFamily == request.presentFamily
                                     ? VK_SHARING_MODE_EXCLUSIVE
                                     : VK_SHARING_MODE_CONCURRENT;
@@ -219,9 +265,9 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
 
   std::vector<ImageRecord> records;
   records.reserve(count);
-  // The images are only ever written by transfers (the presentation contract requires exactly
-  // VK_IMAGE_USAGE_TRANSFER_DST_BIT), so they get no image views: a view needs a sampled, storage
-  // or attachment usage (VUID-VkImageViewCreateInfo-image-04441).
+  // The swapchain owns the VkImages, not libplacebo wrappers or image views.
+  // Copy-only images cannot have a view; the renderable variant will be wrapped by
+  // the producer only after an exact acquisition is admitted. No new GPU ownership here.
   for (const auto image : images)
   {
     ImageRecord record;
@@ -303,24 +349,32 @@ VulkanWaylandSwapchainStatus VulkanWaylandSwapchain::Create(
   m_swapchainGeneration = request.swapchainGeneration;
   m_surfaceGeneration = request.surfaceGeneration;
   m_executionContext = request.executionContext;
-  m_presentationContract = request.presentationContract;
+  m_presentationContract = presentationContract;
   m_presentationRepresentation = request.presentationRepresentation;
   m_api = api;
   m_images = std::move(records);
   m_nextPresentSerial = 1;
+  m_nextAcquireSerial = 1;
   m_presentFenceEnabled = request.presentFenceEnabled;
   m_acquiredImageReleaseEnabled = request.acquiredImageReleaseEnabled;
   m_hostObservableAcquire = request.hostObservableAcquire;
   CLog::Log(LOGINFO,
             "VULKAN_SWAPCHAIN state=READY surface_generation={} swapchain_generation={} "
-            "swapchain=0x{:x} old_swapchain=0x{:x} image_count={}",
+            "swapchain=0x{:x} old_swapchain=0x{:x} image_count={} image_usage={} "
+            "renderable_preferred={} renderable={}",
             m_surfaceGeneration, m_swapchainGeneration, HandleValue(m_swapchain),
-            HandleValue(request.oldSwapchain), m_images.size());
+            HandleValue(request.oldSwapchain), m_images.size(),
+            m_presentationContract.requiredImageUsage, request.preferRenderableLinearSdr,
+            renderable);
   return VulkanWaylandSwapchainStatus::SUCCESS;
 }
 
 void VulkanWaylandSwapchain::Destroy() noexcept
 {
+  // Destroy native-held wrappers before their VkImages and return semaphores.
+  // Ordinary retirement must have observed the exact producer marker first.
+  if (!RetireDirectWrappers())
+    std::terminate();
   if (m_device != VK_NULL_HANDLE)
   {
     for (const auto& image : m_images)
@@ -329,6 +383,8 @@ void VulkanWaylandSwapchain::Destroy() noexcept
         m_api.destroySemaphore(m_device, image.acquireSemaphore, nullptr);
       if (image.renderFinishedSemaphore != VK_NULL_HANDLE && m_api.destroySemaphore)
         m_api.destroySemaphore(m_device, image.renderFinishedSemaphore, nullptr);
+      if (image.directReturnSemaphore != VK_NULL_HANDLE && m_api.destroySemaphore)
+        m_api.destroySemaphore(m_device, image.directReturnSemaphore, nullptr);
       if (image.acquireFence != VK_NULL_HANDLE && m_api.destroyFence)
         m_api.destroyFence(m_device, image.acquireFence, nullptr);
       if (image.presentFence != VK_NULL_HANDLE && m_api.destroyFence)
@@ -351,9 +407,140 @@ void VulkanWaylandSwapchain::Destroy() noexcept
   m_executionContext = {};
   m_presentationContract = {};
   m_nextPresentSerial = 1;
+  m_nextAcquireSerial = 1;
   m_presentFenceEnabled = false;
   m_acquiredImageReleaseEnabled = false;
   m_hostObservableAcquire = false;
+}
+
+bool VulkanWaylandSwapchain::HasActiveDirectWrappers() const noexcept
+{
+  return std::any_of(m_images.begin(), m_images.end(), [](const auto& image) {
+    return image.directWrapper && image.directWrapper->m_activeSerial != 0;
+  });
+}
+
+bool VulkanWaylandSwapchain::RetireDirectWrappers() noexcept
+{
+  if (HasActiveDirectWrappers())
+    return false;
+  // pl_tex_destroy drops the caller reference, but libplacebo Vulkan commands
+  // can still have host references to image views and semaphores. Drain only
+  // on permanent wrapper retirement, once per importing backend, never per frame.
+  // When the backend retired first, TryShutdown has already drained it.
+  for (auto& image : m_images)
+  {
+    const auto gpu = image.directWrapper ? image.directWrapper->m_gpu : nullptr;
+    if (!gpu)
+      continue;
+    bool used = false;
+    for (auto& other : m_images)
+    {
+      if (other.directWrapper && other.directWrapper->m_gpu == gpu)
+      {
+        used |= other.directWrapper->m_used;
+        other.directWrapper->Reset();
+      }
+    }
+    if (used)
+      pl_gpu_finish(gpu);
+  }
+  for (auto& image : m_images)
+    image.directWrapper.reset();
+  return true;
+}
+
+bool VulkanWaylandSwapchain::MatchesDirectReservation(
+    const VulkanWaylandDirectWriteTarget& target) const noexcept
+{
+  const auto& acquired = target.acquired;
+  if (!IsValid() || acquired.index >= m_images.size() ||
+      acquired.swapchainGeneration != m_swapchainGeneration ||
+      !acquired.acquireSerial || target.executionContext != m_executionContext ||
+      target.format != m_format || target.extent.width != m_extent.width ||
+      target.extent.height != m_extent.height ||
+      target.usage != m_presentationContract.requiredImageUsage)
+    return false;
+  const auto& image = m_images[acquired.index];
+  return image.image == target.image && image.generation == acquired.imageGeneration &&
+         image.acquireSerial == acquired.acquireSerial &&
+         image.directReturnSerial == acquired.acquireSerial &&
+         image.directReturnSemaphore != VK_NULL_HANDLE &&
+         target.ownershipReturn == VulkanCompletionWait{image.directReturnSemaphore,
+                                                        image.directReturnSerial};
+}
+
+bool VulkanWaylandSwapchain::SettleDirectWrapper(const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  if (acquired.index >= m_images.size() || acquired.swapchainGeneration != m_swapchainGeneration)
+    return false;
+  auto& image = m_images[acquired.index];
+  if (image.generation != acquired.imageGeneration || image.acquireSerial != acquired.acquireSerial)
+    return false;
+  auto& wrapper = image.directWrapper;
+  // Lifecycle-only tests and already-detached idle wrappers have no access pin.
+  if (!wrapper || !wrapper->m_activeSerial)
+    return true;
+  if (wrapper->m_activeSerial != acquired.acquireSerial || !wrapper->m_returned)
+    return false;
+  wrapper->m_activeSerial = 0;
+  wrapper->m_returned = false;
+  return true;
+}
+
+pl_tex VulkanLibplaceboBackend::RegisterDirectImage(
+    VulkanWaylandSwapchain& swapchain, const VulkanWaylandFrameLifecycle& lifecycle,
+    const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion) noexcept
+{
+  if (!m_device || swapchain.Device() != m_device->Get() || m_identity != target.executionContext ||
+      !swapchain.MatchesDirectReservation(target) ||
+      !lifecycle.MatchesDirectWriteTarget(swapchain, target, completion, target.ownershipReturn) ||
+      lifecycle.Record(target.acquired.index)->directProducerStarted)
+    return nullptr;
+  return RegisterWsiWrapper(swapchain.m_images[target.acquired.index].directWrapper,
+                            target.image, target.extent, target.format, target.usage,
+                            KODI::VIDEO::LIBPLACEBO::IsLibplaceboRenderTargetTextureCompatible);
+}
+
+pl_tex VulkanLibplaceboBackend::DirectImageTexture(
+    const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target) const noexcept
+{
+  if (!m_device || !m_gpu || swapchain.Device() != m_device->Get() ||
+      m_identity != target.executionContext || !swapchain.MatchesDirectReservation(target))
+    return nullptr;
+  const auto& wrapper = swapchain.m_images[target.acquired.index].directWrapper;
+  return wrapper && wrapper->m_gpu == m_gpu && !wrapper->m_activeSerial
+             ? wrapper->m_texture : nullptr;
+}
+
+bool VulkanLibplaceboBackend::ReleaseDirectImage(
+    VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target) noexcept
+{
+  if (!DirectImageTexture(swapchain, target) || !m_api.releaseGuiImage)
+    return false;
+  auto& wrapper = *swapchain.m_images[target.acquired.index].directWrapper;
+  wrapper.m_activeSerial = target.acquired.acquireSerial;
+  wrapper.m_used = true;
+  ReleaseNativeTexture(wrapper.m_texture, target.priorLayout,
+                       {target.acquired.acquireSemaphore, 0});
+  return true;
+}
+
+bool VulkanLibplaceboBackend::HoldDirectImage(
+    VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target) noexcept
+{
+  if (!m_device || !m_gpu || !m_api.holdGuiImage || !m_api.flushOutput ||
+      swapchain.Device() != m_device->Get() || m_identity != target.executionContext ||
+      !swapchain.MatchesDirectReservation(target))
+    return false;
+  const auto& wrapper = swapchain.m_images[target.acquired.index].directWrapper;
+  if (!wrapper || wrapper->m_gpu != m_gpu || !wrapper->m_texture || wrapper->m_returned ||
+      wrapper->m_activeSerial != target.acquired.acquireSerial)
+    return false;
+  wrapper->m_returned = HoldNativeTexture(wrapper->m_texture, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                         target.ownershipReturn);
+  return wrapper->m_returned;
 }
 
 VkImage VulkanWaylandSwapchain::Image(uint32_t index) const noexcept
@@ -369,6 +556,34 @@ uint64_t VulkanWaylandSwapchain::ImageGeneration(uint32_t index) const noexcept
 VkSemaphore VulkanWaylandSwapchain::RenderFinishedSemaphore(uint32_t index) const noexcept
 {
   return index < m_images.size() ? m_images[index].renderFinishedSemaphore : VK_NULL_HANDLE;
+}
+
+VkSemaphore VulkanWaylandSwapchain::ReserveDirectReturn(
+    const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  if (!IsValid() || acquired.swapchainGeneration != m_swapchainGeneration ||
+      acquired.index >= m_images.size() || acquired.acquireSerial == 0)
+    return VK_NULL_HANDLE;
+  auto& image = m_images[acquired.index];
+  if (acquired.imageGeneration != image.generation || acquired.acquireSerial != image.acquireSerial ||
+      acquired.acquireSerial <= image.directReturnSerial)
+    return VK_NULL_HANDLE;
+  if (image.directReturnSemaphore == VK_NULL_HANDLE)
+  {
+    VkSemaphoreTypeCreateInfo timeline{};
+    timeline.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    timeline.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    info.pNext = &timeline;
+    VkSemaphore semaphore{};
+    if (m_api.createSemaphore(m_device, &info, nullptr, &semaphore) != VK_SUCCESS ||
+        semaphore == VK_NULL_HANDLE)
+      return VK_NULL_HANDLE;
+    image.directReturnSemaphore = semaphore;
+  }
+  image.directReturnSerial = acquired.acquireSerial;
+  return image.directReturnSemaphore;
 }
 
 VkSemaphore VulkanWaylandSwapchain::AcquireSemaphore(uint32_t index) const noexcept
@@ -390,7 +605,8 @@ VulkanWaylandAcquireStatus VulkanWaylandSwapchain::Acquire(
 {
   static_cast<void>(fence);
   acquired = {};
-  if (!IsValid() || m_api.acquireNextImage == nullptr || semaphoreIndex >= m_images.size())
+  if (!IsValid() || m_api.acquireNextImage == nullptr || semaphoreIndex >= m_images.size() ||
+      m_nextAcquireSerial == std::numeric_limits<uint64_t>::max())
     return VulkanWaylandAcquireStatus::FAILED;
   auto& acquireRecord = m_images[semaphoreIndex];
   VkSemaphore acquireSemaphore = acquireRecord.acquireSemaphore;
@@ -433,7 +649,8 @@ VulkanWaylandAcquireStatus VulkanWaylandSwapchain::Acquire(
       acquired = {imageIndex, acquireSemaphore,
                   m_swapchainGeneration, m_images[imageIndex].generation,
                   m_hostObservableAcquire ? acquireRecord.acquireFence : fence,
-                  semaphoreIndex};
+                  semaphoreIndex, m_nextAcquireSerial++};
+      m_images[imageIndex].acquireSerial = acquired.acquireSerial;
       if (m_hostObservableAcquire)
       {
         acquireRecord.acquireFencePending = true;
@@ -448,7 +665,8 @@ VulkanWaylandAcquireStatus VulkanWaylandSwapchain::Acquire(
       acquired = {imageIndex, acquireSemaphore,
                   m_swapchainGeneration, m_images[imageIndex].generation,
                   m_hostObservableAcquire ? acquireRecord.acquireFence : fence,
-                  semaphoreIndex};
+                  semaphoreIndex, m_nextAcquireSerial++};
+      m_images[imageIndex].acquireSerial = acquired.acquireSerial;
       if (m_hostObservableAcquire)
       {
         acquireRecord.acquireFencePending = true;
@@ -468,6 +686,8 @@ VulkanWaylandAcquireStatus VulkanWaylandSwapchain::PollAcquireReady(
   if (!IsValid() || acquired.swapchainGeneration != m_swapchainGeneration ||
       acquired.index >= m_images.size() || acquired.acquireFenceIndex >= m_images.size() ||
       m_images[acquired.index].generation != acquired.imageGeneration ||
+      acquired.acquireSerial == 0 ||
+      m_images[acquired.index].acquireSerial != acquired.acquireSerial ||
       (m_hostObservableAcquire &&
        (m_images[acquired.acquireFenceIndex].acquireFence != acquired.acquireFence ||
         acquired.acquireFence == VK_NULL_HANDLE)))
@@ -753,7 +973,9 @@ VulkanWaylandAcquiredReleaseStatus VulkanWaylandSwapchain::ReleaseAcquiredImage(
     return VulkanWaylandAcquiredReleaseStatus::FAILED;
   if (!acquired.IsValid() || acquired.swapchainGeneration != m_swapchainGeneration ||
       acquired.index >= m_images.size() ||
-      m_images[acquired.index].generation != acquired.imageGeneration)
+      m_images[acquired.index].generation != acquired.imageGeneration ||
+      acquired.acquireSerial == 0 ||
+      m_images[acquired.index].acquireSerial != acquired.acquireSerial)
     return VulkanWaylandAcquiredReleaseStatus::STALE_IMAGE;
 
   VkReleaseSwapchainImagesInfoKHR release{};
@@ -783,6 +1005,7 @@ VulkanWaylandAcquiredReleaseStatus VulkanWaylandSwapchain::ReleaseAcquiredImage(
       m_api.destroySemaphore(m_device, newRenderFinishedSemaphore, nullptr);
     return VulkanWaylandAcquiredReleaseStatus::FAILED;
   }
+  image.acquireSerial = 0;
   if (acquired.acquireFence != VK_NULL_HANDLE)
   {
     auto& acquire = m_images[acquired.acquireFenceIndex];

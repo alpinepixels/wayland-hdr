@@ -478,6 +478,13 @@ public:
       bool requireProgressiveSdr = false,
       std::optional<RenderFrameHandle> requiredSelectionHead = std::nullopt,
       RenderFrameHandle* qualifiedSelectionHead = nullptr) const;
+  //! A CPU-only deferred joined source may stay queued until normal selection.
+  //! The predecessor must already own an exact output or have submitted natively.
+  //! This observation grants neither selection nor native presentation authority.
+  [[nodiscard]] bool CanDeferQueuedDirectPreparation(
+      const KODI::VIDEO::VideoPresentationWorkTicket& current,
+      const KODI::VIDEO::VideoPresentationWorkTicket& queued,
+      bool currentOutputOwned) const;
   // Read the exact retained PRESENT_PAST frame only while RenderManager still
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>

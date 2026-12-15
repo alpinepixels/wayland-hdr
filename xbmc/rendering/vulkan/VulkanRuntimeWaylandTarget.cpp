@@ -2,6 +2,8 @@
 #include "VulkanGamescopePqActivation.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
 
 namespace KODI::RENDERING::VULKAN
@@ -480,6 +482,13 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
           m_swapchainApi.releaseSwapchainImages != nullptr,
       m_foundation->Device().Capabilities().SwapchainImageReleaseEnabled() &&
           m_swapchainApi.releaseSwapchainImages != nullptr};
+  // F15 transport admission only. The existing linear SDR authority already
+  // qualified this candidate's colour description. The swapchain owner resolves
+  // the optional usage against the exact device and refreshed surface facts.
+  const char* renderableRequested = std::getenv("KODI_VULKAN_F15_RENDERABLE");
+  request.preferRenderableLinearSdr = linearSdrCommitAuthorized && !gamescope &&
+      request.acquiredImageReleaseEnabled && renderableRequested && std::string_view{renderableRequested} == "1";
+  request.physicalDevice = m_foundation->Device().PhysicalDevice();
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;
   if (gamescope)
@@ -511,9 +520,12 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
       m_geometry.drawableGeneration.value_or(KODI::WINDOWING::PresentationDrawableGeneration{}),
       m_presentationGeneration,
       swapchainGeneration, m_foundation->Device().ExecutionContext()};
+  const auto realizedContract = swapchain.PresentationContract();
   if (m_target.Bind(m_surface, std::move(swapchain), std::move(lifecycle),
                     m_geometry, identity) != VulkanWaylandPresentationTargetStatus::READY)
     return VulkanRuntimeWaylandTargetStatus::TARGET_FAILED;
+  // Publish only the usage actually committed to this exact generation, not a preference.
+  m_presentationFormatContract = realizedContract;
   return VulkanRuntimeWaylandTargetStatus::SUCCESS;
 }
 
@@ -574,6 +586,11 @@ VulkanRuntimeWaylandTarget::WaitForPresentedReleasesForFinalShutdown() noexcept
 bool VulkanRuntimeWaylandTarget::HasOutstandingPresentationOwnership() const noexcept
 {
   return m_target.IsReady() && m_target.Lifecycle()->HasOutstandingPresentationOwnership();
+}
+
+bool VulkanRuntimeWaylandTarget::RequiresTerminalDirectWriteTeardown() const noexcept
+{
+  return m_target.IsReady() && m_target.Lifecycle()->RequiresTerminalDirectWriteTeardown();
 }
 
 VulkanWaylandPresentationShutdownStatus VulkanRuntimeWaylandTarget::DestroyForFinalShutdown(

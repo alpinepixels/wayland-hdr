@@ -493,6 +493,10 @@ public:
   {
     return m_native.wayland && m_native.wayland->HasOutstandingPresentationOwnership();
   }
+  [[nodiscard]] bool RequiresTerminalDirectWriteTeardown() const noexcept
+  {
+    return m_native.wayland && m_native.wayland->RequiresTerminalDirectWriteTeardown();
+  }
   // A successful runtime quiesce is a latched proof about this runtime's generation-local work.
   // Later work by a successor sharing the Foundation cannot revoke that proof.
   [[nodiscard]] bool IsLocallyQuiescent() const noexcept { return m_quiescenceReached; }

@@ -37,6 +37,8 @@ bool VulkanWaylandPresentationTarget::CanDestroy() const noexcept
 {
   if (!m_ready)
     return true;
+  if (m_swapchain.HasActiveDirectWrappers())
+    return false;
   for (uint32_t i = 0; i < m_swapchain.ImageCount(); ++i)
   {
     if (m_lifecycle.State(i) != VulkanWaylandImageState::FREE &&
@@ -92,7 +94,7 @@ VulkanWaylandPresentationShutdownStatus VulkanWaylandPresentationTarget::Inspect
 
   // Terminal device authority covers Vulkan queue work, not the presentation engine's use of an
   // enqueued image. Require the exact per-present release fence to be consumed before teardown.
-  if (m_lifecycle.HasOutstandingPresentationOwnership())
+  if (m_lifecycle.HasOutstandingPresentationOwnership() || m_swapchain.HasActiveDirectWrappers())
     return VulkanWaylandPresentationShutdownStatus::PRESENTATION_RELEASE_PENDING;
   return VulkanWaylandPresentationShutdownStatus::TERMINALLY_DESTRUCTIBLE;
 }

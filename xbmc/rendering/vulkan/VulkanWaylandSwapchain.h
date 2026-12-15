@@ -6,11 +6,16 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
+class VulkanLibplaceboBackend;
+class VulkanLibplaceboWsiImage;
+struct VulkanWaylandDirectWriteTarget;
+
 struct VulkanWaylandSwapchainRequest
 {
   VkDevice device{};
@@ -31,6 +36,10 @@ struct VulkanWaylandSwapchainRequest
   bool presentFenceEnabled{};
   bool acquiredImageReleaseEnabled{};
   bool hostObservableAcquire{};
+  // An optional physical capability preference, not direct presentation authority.
+  // Only the native linear SDR candidate may be upgraded before vkCreateSwapchainKHR.
+  bool preferRenderableLinearSdr{};
+  VkPhysicalDevice physicalDevice{};
 };
 
 [[nodiscard]] uint32_t ResolveVulkanWaylandSwapchainImageCount(
@@ -53,6 +62,8 @@ struct VulkanWaylandSwapchainNativeApi
   PFN_vkWaitForFences waitForFences{vkWaitForFences};
   //! Optional: resolved only on a device that enabled VK_EXT_hdr_metadata.
   PFN_vkSetHdrMetadataEXT setHdrMetadata{};
+  PFN_vkGetPhysicalDeviceImageFormatProperties getImageFormatProperties{
+      vkGetPhysicalDeviceImageFormatProperties};
 };
 
 enum class VulkanWaylandSwapchainStatus
@@ -157,6 +168,8 @@ struct VulkanWaylandAcquiredImage
   uint64_t imageGeneration{};
   VkFence acquireFence{};
   uint32_t acquireFenceIndex{};
+  // One native acquire operation, distinct from the reusable image identity.
+  uint64_t acquireSerial{};
 
   [[nodiscard]] bool IsValid() const noexcept
   {
@@ -251,22 +264,43 @@ public:
       const VulkanWaylandAcquiredImage& acquired,
       bool acquireSemaphoreConsumed,
       bool renderFinishedSemaphoreConsumed) noexcept;
+  // Cached wrappers belong to this generation. No GPU drain or polling here.
+  [[nodiscard]] bool HasActiveDirectWrappers() const noexcept;
+  // Permanent generation retirement only, after owner quiescence. Reap backend
+  // host references before WSI destroys native images or return semaphores.
+  [[nodiscard]] bool RetireDirectWrappers() noexcept;
   [[nodiscard]] bool PresentFenceEnabled() const noexcept { return m_presentFenceEnabled; }
+  [[nodiscard]] bool AcquiredImageReleaseEnabled() const noexcept
+  {
+    return m_acquiredImageReleaseEnabled && m_api.releaseSwapchainImages != nullptr;
+  }
   [[nodiscard]] bool HostObservableAcquireEnabled() const noexcept
   {
     return m_hostObservableAcquire;
   }
 
 private:
+  friend class VulkanWaylandFrameLifecycle;
+  friend class VulkanLibplaceboBackend;
+  [[nodiscard]] bool MatchesDirectReservation(const VulkanWaylandDirectWriteTarget& target) const noexcept;
+  [[nodiscard]] bool SettleDirectWrapper(const VulkanWaylandAcquiredImage& acquired) noexcept;
+  // One return timeline per exact native image, allocated only on direct admission.
+  // The acquisition serial is the signal value; a reservation is never reused.
+  [[nodiscard]] VkSemaphore ReserveDirectReturn(
+      const VulkanWaylandAcquiredImage& acquired) noexcept;
   struct ImageRecord
   {
     VkImage image{};
     VkSemaphore acquireSemaphore{};
     VkSemaphore renderFinishedSemaphore{};
+    VkSemaphore directReturnSemaphore{};
+    uint64_t directReturnSerial{};
+    std::shared_ptr<VulkanLibplaceboWsiImage> directWrapper{};
     VkFence acquireFence{};
     VkFence presentFence{};
     uint64_t generation{};
     uint64_t presentSerial{};
+    uint64_t acquireSerial{};
     bool acquireFencePending{};
     bool acquireFenceObserved{};
     bool presentFenceArmed{};
@@ -288,6 +322,7 @@ private:
   VulkanWaylandSwapchainNativeApi m_api;
   std::vector<ImageRecord> m_images;
   uint64_t m_nextPresentSerial{1};
+  uint64_t m_nextAcquireSerial{1};
   bool m_presentFenceEnabled{};
   bool m_acquiredImageReleaseEnabled{};
   bool m_hostObservableAcquire{};

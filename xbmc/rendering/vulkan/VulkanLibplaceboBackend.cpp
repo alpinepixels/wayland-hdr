@@ -175,6 +175,28 @@ std::unique_ptr<VulkanOwnedImage> VulkanLibplaceboGuiImage::TakeNativeImage(
   return image;
 }
 
+VulkanLibplaceboWsiImage::~VulkanLibplaceboWsiImage()
+{
+  Reset();
+}
+
+void VulkanLibplaceboWsiImage::Reset() noexcept
+{
+  // Never destroy a wrapper whose exact producer return is still unresolved.
+  if (m_activeSerial)
+    std::terminate();
+  if (m_texture)
+  {
+    m_destroy(m_gpu, &m_texture);
+    if (m_texture)
+      std::terminate();
+  }
+  m_gpu = nullptr;
+  m_destroy = nullptr;
+  m_returned = false;
+  m_used = false;
+}
+
 VulkanLibplaceboBackend::VulkanLibplaceboBackend(const VulkanDevice& device,
                                                  VulkanLibplaceboApi api)
   : m_device(&device),
@@ -208,6 +230,7 @@ VulkanLibplaceboBackend::VulkanLibplaceboBackend(VulkanLibplaceboBackend&& other
   m_vulkan = std::exchange(other.m_vulkan, nullptr);
   m_gpu = std::exchange(other.m_gpu, nullptr);
   m_guiImages = std::exchange(other.m_guiImages, {});
+  m_wsiImages = std::exchange(other.m_wsiImages, {});
 #if PL_API_VER >= 351
   m_compiledCache = std::move(other.m_compiledCache);
 #endif
@@ -236,6 +259,7 @@ VulkanLibplaceboBackend& VulkanLibplaceboBackend::operator=(
     m_vulkan = std::exchange(other.m_vulkan, nullptr);
     m_gpu = std::exchange(other.m_gpu, nullptr);
     m_guiImages = std::exchange(other.m_guiImages, {});
+    m_wsiImages = std::exchange(other.m_wsiImages, {});
 #if PL_API_VER >= 351
     m_compiledCache = std::move(other.m_compiledCache);
 #endif
@@ -561,21 +585,81 @@ bool VulkanLibplaceboBackend::CanReleaseOutputImage(
          std::find(m_guiImages.begin(), m_guiImages.end(), image) != m_guiImages.end();
 }
 
+pl_tex VulkanLibplaceboBackend::RegisterWsiWrapper(
+    std::shared_ptr<VulkanLibplaceboWsiImage>& owner, VkImage image, VkExtent2D extent,
+    VkFormat format, VkImageUsageFlags usage, OutputFormatValidator validate) noexcept
+{
+  if (!validate || !UsesNativeLibplaceboVulkanApi() || !m_api.wrapGuiImage || !m_api.destroyGuiTexture ||
+      !m_api.releaseGuiImage || !m_api.holdGuiImage || !m_api.flushOutput ||
+      !image || !extent.width || !extent.height ||
+      extent.width > static_cast<uint32_t>(std::numeric_limits<int>::max()) ||
+      extent.height > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+    return nullptr;
+  if (owner && owner->m_texture)
+    return owner->m_gpu == m_gpu && !owner->m_activeSerial ? owner->m_texture : nullptr;
+  // The old backend, if any, must have detached its wrapper before replacement.
+  try
+  {
+    auto wrapper = std::make_shared<VulkanLibplaceboWsiImage>();
+    m_wsiImages.erase(std::remove_if(m_wsiImages.begin(), m_wsiImages.end(),
+                                    [](const auto& weak) { return weak.expired(); }),
+                      m_wsiImages.end());
+    pl_vulkan_wrap_params params{};
+    params.image = image;
+    params.width = static_cast<int>(extent.width);
+    params.height = static_cast<int>(extent.height);
+    params.format = format;
+    params.usage = usage;
+    wrapper->m_gpu = m_gpu;
+    wrapper->m_destroy = m_api.destroyGuiTexture;
+    wrapper->m_texture = m_api.wrapGuiImage(m_gpu, &params);
+    if (!validate(OutputStorageFormat(format), wrapper->m_texture))
+      return nullptr;
+    m_wsiImages.emplace_back(wrapper);
+    owner = std::move(wrapper);
+    return owner->m_texture;
+  }
+  catch (...)
+  {
+    return nullptr;
+  }
+}
+
+void VulkanLibplaceboBackend::ReleaseNativeTexture(pl_tex texture, VkImageLayout layout,
+                                                    VulkanCompletionWait wait) noexcept
+{
+  pl_vulkan_release_params params{};
+  params.tex = texture;
+  params.layout = layout;
+  params.qf = VK_QUEUE_FAMILY_IGNORED;
+  params.semaphore = {wait.semaphore, wait.value};
+  m_api.releaseGuiImage(m_gpu, &params);
+}
+
+bool VulkanLibplaceboBackend::HoldNativeTexture(pl_tex texture, VkImageLayout layout,
+                                                VulkanCompletionWait signal) noexcept
+{
+  m_api.flushOutput(m_gpu);
+  pl_vulkan_hold_params params{};
+  params.tex = texture;
+  params.layout = layout;
+  params.qf = VK_QUEUE_FAMILY_IGNORED;
+  params.semaphore = {signal.semaphore, signal.value};
+  return m_api.holdGuiImage(m_gpu, &params);
+}
+
 bool VulkanLibplaceboBackend::ReleaseOutputImage(
     const std::shared_ptr<VulkanLibplaceboGuiImage>& image,
     const VulkanCompletionAuthority& completion) noexcept
 {
   if (!CanReleaseOutputImage(image, completion))
     return false;
-  pl_vulkan_release_params params{};
-  params.tex = image->m_texture;
-  params.layout = image->m_image->Layout();
-  params.qf = VK_QUEUE_FAMILY_IGNORED;
-  if (image->m_ownershipSignalValue)
-    params.semaphore = {image->m_ownershipSemaphore, image->m_ownershipSignalValue};
+  const VulkanCompletionWait wait = image->m_ownershipSignalValue
+      ? VulkanCompletionWait{image->m_ownershipSemaphore, image->m_ownershipSignalValue}
+      : VulkanCompletionWait{};
   image->m_accessActive = true;
   image->m_libplaceboOwned = true;
-  m_api.releaseGuiImage(m_gpu, &params);
+  ReleaseNativeTexture(image->m_texture, image->m_image->Layout(), wait);
   return true;
 }
 
@@ -587,14 +671,9 @@ bool VulkanLibplaceboBackend::HoldOutputImage(
       !m_gpu || !m_api.flushOutput || !m_api.holdGuiImage ||
       image->m_ownershipSemaphore == VK_NULL_HANDLE || image->m_ownershipSignalValue == UINT64_MAX)
     return false;
-  m_api.flushOutput(m_gpu);
   const uint64_t value = image->m_ownershipSignalValue + 1;
-  pl_vulkan_hold_params params{};
-  params.tex = image->m_texture;
-  params.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-  params.qf = VK_QUEUE_FAMILY_IGNORED;
-  params.semaphore = {image->m_ownershipSemaphore, value};
-  if (!m_api.holdGuiImage(m_gpu, &params))
+  if (!HoldNativeTexture(image->m_texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         {image->m_ownershipSemaphore, value}))
   {
     ContainGuiImage(image);
     return false;
@@ -756,6 +835,11 @@ bool VulkanLibplaceboBackend::HasGuiImageCompletion(
 
 bool VulkanLibplaceboBackend::HasActiveGuiAccess() const noexcept
 {
+  if (std::any_of(m_wsiImages.begin(), m_wsiImages.end(), [](const auto& weak) {
+        const auto image = weak.lock();
+        return image && image->m_activeSerial != 0;
+      }))
+    return true;
   return std::any_of(m_guiImages.begin(), m_guiImages.end(), [](const auto& image) {
     return image && (image->m_accessActive || image->m_libplaceboOwned || image->m_contained ||
                      image->m_outputCompletion.IsValid() || image->m_openReadAccesses != 0 ||
@@ -981,6 +1065,10 @@ bool VulkanLibplaceboBackend::TryShutdown() noexcept
     // image remains pinned by m_guiImages until after the backend is drained.
     m_api.destroyGuiTexture(m_gpu, &image->m_texture);
   }
+  for (const auto& weak : m_wsiImages)
+    if (const auto image = weak.lock())
+      image->Reset();
+  m_wsiImages.clear();
   m_gpu = nullptr;
   pl_vulkan vulkan = std::exchange(m_vulkan, nullptr);
   pl_log log = std::exchange(m_log, nullptr);

@@ -146,6 +146,7 @@ public:
       const VulkanWaylandPresentOperationIdentity& operation) noexcept;
   [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleasesForFinalShutdown() noexcept;
   [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
+  [[nodiscard]] bool RequiresTerminalDirectWriteTeardown() const noexcept;
 
   [[nodiscard]] VulkanRuntimeWaylandTargetStatus RealizeOutput(
       const VulkanOutputTransformContract& contract,

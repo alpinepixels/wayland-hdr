@@ -832,9 +832,9 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
     return reject(LibplaceboOperationStatus::STALE_CONTEXT, "DEFERRED_SOURCE_UNAVAILABLE");
   const auto retained = m_retainedJoinedSources.find(snapshot.workTicket.handle.index);
   if (recovery && (retained == m_retainedJoinedSources.end() ||
-                   !destination->output.Owner() ||
+                   !destination->output || !destination->output->Owner() ||
                    m_producer->ObserveRetiredJoinedOutput(snapshot.workTicket,
-                       *destination->output.Owner()) != destination->retiredOutput))
+                       *destination->output->Owner()) != destination->retiredOutput))
     return reject(LibplaceboOperationStatus::STALE_RESOURCE, "JOINED_RECOVERY_NOT_RETIRED");
   auto& source = recovery ? retained->second : *m_deferredJoinedSource;
   if (source.attempted || source.retiring || source.ticket != snapshot.workTicket ||
@@ -844,6 +844,9 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
           VideoPresentationWorkTicketState::VALID ||
       !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot, false))
     return reject(LibplaceboOperationStatus::PRESENTATION_REVOKED, "DEFERRED_SOURCE_SNAPSHOT_MISMATCH");
+  if (destination && destination->direct &&
+      renderManager.ObserveCurrentPresentationTransport().workTicket != std::optional{source.ticket})
+    return reject(LibplaceboOperationStatus::PRESENTATION_REVOKED, "DIRECT_SOURCE_NOT_CURRENT");
   {
     std::lock_guard lock(m_sourceLifetimeMutex);
     if (!m_canonicalSourceLifetimeAuthority ||
@@ -897,7 +900,7 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   {
     // Exact renderer-slot/transaction ownership has replaced the CPU source reservation.
     // A failed issued operation remains under the ordinary producer containment owner.
-    if (!destination || result.status != LibplaceboOperationStatus::SUCCESS)
+    if (!destination || destination->direct || result.status != LibplaceboOperationStatus::SUCCESS)
       m_retainedJoinedSources.erase(handle.index);
     m_deferredJoinedSource.reset();
   }
@@ -939,13 +942,34 @@ VulkanRuntimeVideoGraph::TransferJoinedPreparationReceipt(
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
     const VulkanOutputTargetHandle& output) noexcept
 {
+  return TransferJoinedPreparationReceiptImpl(renderManager, snapshot, &output, nullptr);
+}
+
+VulkanRuntimeVideoGraph::JoinedReceiptTransfer
+VulkanRuntimeVideoGraph::TransferDirectJoinedPreparationReceipt(
+    CRenderManager* renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    const KODI::VIDEO::VideoPresentationDirectOutputIdentity& output) noexcept
+{
+  return TransferJoinedPreparationReceiptImpl(renderManager, snapshot, nullptr, &output);
+}
+
+VulkanRuntimeVideoGraph::JoinedReceiptTransfer
+VulkanRuntimeVideoGraph::TransferJoinedPreparationReceiptImpl(
+    CRenderManager* renderManager,
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    const VulkanOutputTargetHandle* output,
+    const KODI::VIDEO::VideoPresentationDirectOutputIdentity* direct) noexcept
+{
   using namespace KODI::VIDEO;
   OperationClaim claim;
   if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
     return {JoinedReceiptDisposition::BUSY};
   const auto& ticket = snapshot.workTicket;
   if (!m_producer || !ticket.IsValid() || ticket.runtimeGeneration != m_runtimeGeneration ||
-      !output.IsValid() || output.executionContext != m_identity ||
+      ticket.executionContextGeneration != m_identity.contextGeneration ||
+      (output ? (direct || !output->IsValid() || output->executionContext != m_identity) :
+                (!direct || !direct->IsValid())) ||
       m_producer->JoinedReadyTicket() != std::optional{ticket})
     return {JoinedReceiptDisposition::NOT_READY};
   bool authoritative = renderManager && m_runtimeValid &&
@@ -957,16 +981,25 @@ VulkanRuntimeVideoGraph::TransferJoinedPreparationReceipt(
       renderManager->GetVideoPresentationWorkTicketState(ticket) ==
           VideoPresentationWorkTicketState::VALID &&
       renderManager->ValidateVideoPresentationPreparationSnapshot(snapshot, false);
+  if (authoritative && direct)
+    authoritative =
+        renderManager->ObserveCurrentPresentationTransport().workTicket == std::optional{ticket};
   std::lock_guard lock(m_sourceLifetimeMutex);
   authoritative = authoritative && m_canonicalSourceLifetimeAuthority &&
       m_canonicalSourceLifetimeAuthority->epoch == ticket.source.epoch &&
       m_canonicalSourceLifetimeAuthority->timelineGeneration == ticket.timelineGeneration;
-  auto receipt = m_producer->TakeJoinedCompletion(ticket, output);
+  auto receipt = output ? m_producer->TakeJoinedCompletion(ticket, *output) :
+                          m_producer->TakeDirectJoinedCompletion(ticket, *direct);
   if (!receipt)
     return {JoinedReceiptDisposition::NOT_READY};
   m_joinedIssuedGeometry.reset();
-  return authoritative ? JoinedReceiptTransfer{JoinedReceiptDisposition::ACCEPTED, std::move(receipt)}
-                       : JoinedReceiptTransfer{JoinedReceiptDisposition::REVOKED};
+  if (authoritative && !receipt->directReleaseOnly)
+    return {JoinedReceiptDisposition::ACCEPTED, std::move(receipt)};
+  // A revoked direct product still owns an acquired native image. Transfer its exact
+  // terminal completion to the existing owner for release only; unlike a retained
+  // pool product it cannot be retired by simply discarding the receipt.
+  return direct ? JoinedReceiptTransfer{JoinedReceiptDisposition::REVOKED, std::move(receipt)}
+                : JoinedReceiptTransfer{JoinedReceiptDisposition::REVOKED};
 }
 
 struct VulkanRuntimeVideoGraph::PendingProcessingReexecution

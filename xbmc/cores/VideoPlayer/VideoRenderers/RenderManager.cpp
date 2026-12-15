@@ -2445,7 +2445,7 @@ CRenderManager::RetainVideoPresentationOutput(
             ticket.outputPolicyGeneration &&
         HasCurrentCandidateInputRetentionLeaseLocked(*slot.presentation);
   }
-  if (!output.IsValid() || output.completionTimelineValue == 0 ||
+  if (!output.IsValid() || output.directOutput || output.completionTimelineValue == 0 ||
       output.outputTransformGeneration == 0 ||
       (disposition.state != VideoPresentationEligibilityState::ELIGIBLE &&
        !exactCandidateInputRetention) ||
@@ -2558,7 +2558,8 @@ CRenderManager::GetVideoPresentationOutputDispositionLocked(
   if (!ticket.IsValid() || !output.IsValid() || output.workTicketIdentity != ticket.identity ||
       output.source != ticket.source || output.runtimeOwnerIdentity != ticket.runtimeOwnerIdentity ||
       output.runtimeGeneration != ticket.runtimeGeneration ||
-      output.executionContextGeneration != ticket.executionContextGeneration)
+      output.executionContextGeneration != ticket.executionContextGeneration ||
+      (output.directOutput && output.targetGeneration != ticket.presentationTargetGeneration))
     return reject(VideoPresentationEligibilityReason::OUTPUT_MISMATCH);
 
   if (ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
@@ -2583,6 +2584,12 @@ CRenderManager::GetVideoPresentationOutputDispositionLocked(
   if (frame.colorPolicy.rendererGeneration != ticket.rendererPolicyGeneration ||
       frame.colorPolicy.displayGeneration != ticket.displayPolicyGeneration ||
       frame.colorPolicy.settingsGeneration != ticket.settingsPolicyGeneration)
+    return reject(VideoPresentationEligibilityReason::OUTPUT_MISMATCH);
+
+  // A direct image is acquired for the current selection only, never retained for a past frame.
+  if (output.directOutput && (slot.state == RenderSlotState::PRESENT_PAST ||
+                             (slot.state == RenderSlotState::PRESENT_CURRENT &&
+                              m_current != ticket.handle)))
     return reject(VideoPresentationEligibilityReason::OUTPUT_MISMATCH);
 
   if (slot.state == RenderSlotState::QUEUED)
@@ -3234,6 +3241,15 @@ void CRenderManager::FinishVideoPresentationIssue(
   if (record == m_videoPresentationPermits.end() || record->second.permit != permit ||
       record->second.state != State::ISSUING)
     return;
+  const auto& direct = permit.output.directOutput;
+  const bool exactDirectAttempt = !direct || (attempt.IsValid() &&
+      attempt.executionContextGeneration == permit.executionContextGeneration &&
+      attempt.surfaceGeneration == direct->surfaceGeneration &&
+      attempt.swapchainGeneration == direct->swapchainGeneration &&
+      attempt.imageGeneration == direct->imageGeneration);
+  if (direct && !exactDirectAttempt &&
+      result != KODI::VIDEO::VideoPresentationIssueResult::DEFINITIVELY_NOT_SUBMITTED)
+    result = KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN;
   if (result == KODI::VIDEO::VideoPresentationIssueResult::ACCEPTED &&
       (!attempt.IsValid() ||
        !IsNotOlderThanNativeSubmissionFrontier(permit.workTicket,
@@ -3250,7 +3266,8 @@ void CRenderManager::FinishVideoPresentationIssue(
           : result == KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN
                 ? State::UNCERTAIN_SUBMISSION
                 : State::DEFINITIVELY_NOT_SUBMITTED;
-  record->second.nativeAttempt = attempt;
+  record->second.nativeAttempt = exactDirectAttempt ? attempt
+      : KODI::VIDEO::VideoPresentationNativeAttemptIdentity{};
   if (record->second.retentionLease &&
       record->second.retentionLease->boundPermit == permit.identity)
   {
@@ -8498,6 +8515,56 @@ CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVid
   if (m_presentstep == PRESENT_READY && !m_queued.empty())
     return Step::SELECTION_READY;
   return Step::UNQUALIFIED;
+}
+
+bool CRenderManager::CanDeferQueuedDirectPreparation(
+    const KODI::VIDEO::VideoPresentationWorkTicket& current,
+    const KODI::VIDEO::VideoPresentationWorkTicket& queued,
+    bool currentOutputOwned) const
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (m_renderState != STATE_CONFIGURED || !m_pRenderer || !m_showVideo ||
+      m_bTriggerUpdateResolution || m_processingReexecutionRequested.load() ||
+      !m_acceptingPresentations || m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
+      GetPlaybackModeLocked(m_dvdClock.GetTimingSnapshot()) != PresentationPlaybackMode::NORMAL_FORWARD ||
+      !IsVideoPresentationWorkAuthorityCurrentLocked(current) ||
+      !IsVideoPresentationWorkAuthorityCurrentLocked(queued) ||
+      queued.identity.value > m_nextVideoWorkTicketIdentity ||
+      queued.identity.value <= current.identity.value ||
+      queued.source.epoch != current.source.epoch || queued.source.sequence <= current.source.sequence ||
+      m_current != current.handle || m_queued.empty() || m_queued.front() != queued.handle ||
+      (m_presentstep != PRESENT_FRAME && m_presentstep != PRESENT_READY) ||
+      (!currentOutputOwned && m_videoNativeSubmissionFrontier != std::optional{current}))
+    return false;
+
+  // Match every execution/policy generation, not merely the source sequence.
+  auto lineage = queued;
+  lineage.identity.value = current.identity.value;
+  lineage.source = current.source;
+  lineage.handle = current.handle;
+  if (lineage != current)
+    return false;
+  const auto progressiveSdr = [](const PresentationFrame* frame,
+                                 const VideoPresentationWorkTicket& ticket) {
+    return frame && frame->workTicket == std::optional{ticket} &&
+           frame->identity == ticket.source && !frame->workTicketRevoked &&
+           !frame->successorWorkTicket && !frame->candidateFrameExecutionAuthorization &&
+           frame->request == PresentationRequestType::NORMAL &&
+           frame->presentMethod == PRESENT_METHOD_SINGLE && !frame->selectedFieldSample &&
+           frame->sourceColorState.classification == VideoSourceClassification::SDR &&
+           frame->fieldRequirement.sourceScan.scan == VideoSourceScanType::PROGRESSIVE &&
+           frame->fieldRequirement.executionScan.scan == VideoSourceScanType::PROGRESSIVE &&
+           frame->fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE &&
+           frame->colorPolicy.desiredOutput.mode == VideoOutputMode::SDR &&
+           frame->colorPolicy.desiredOutput.encoding == OutputEncoding::SDR_BT709;
+  };
+  const auto* selected = FindSlotPresentationLocked(current.handle, RenderSlotState::PRESENT_CURRENT);
+  return progressiveSdr(selected, current) &&
+         selected->presentationEligibility == VideoPresentationEligibilityState::ELIGIBLE &&
+         progressiveSdr(FindSlotPresentationLocked(queued.handle, RenderSlotState::QUEUED), queued);
 }
 
 bool CRenderManager::IsConfigured() const

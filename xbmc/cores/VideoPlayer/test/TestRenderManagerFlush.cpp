@@ -404,7 +404,10 @@ protected:
   void SetContextSize(CSizeInt) override {}
 };
 
-class CTestPlayerCallback final : public IPlayerCallback
+// Keep this fixture distinct from the different CTestPlayerCallback in TestVideoPlayer.cpp.
+namespace
+{
+class CTestRenderManagerIdlePlayerCallback final : public IPlayerCallback
 {
 public:
   void OnPlayBackEnded() override {}
@@ -413,6 +416,7 @@ public:
   void OnPlayBackError() override {}
   void OnQueueNextItem() override {}
 };
+} // namespace
 
 class CTestVideoPlayerForIdleCompletion final : public CVideoPlayer
 {
@@ -6546,6 +6550,72 @@ TEST(TestRenderManagerNativePresentationIssue,
   Access::SetPast(manager, replacement);
   EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
   EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(replacementTicket));
+}
+
+TEST(TestRenderManagerNativePresentationIssue, F15DirectOutputIsCurrentOnlyAndNotRetainable)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  auto frame = Access::MakeFrame(1, 60);
+  const auto ticket = Access::AttachIssueTicket(manager, frame, 1);
+  ASSERT_TRUE(ticket.IsValid());
+  Access::SetCurrent(manager, frame);
+  auto output = Access::ExactIssueOutput(ticket, 1, 0);
+  output.publicationGeneration = output.poolGeneration = output.slotGeneration = 0;
+  output.completionTimelineValue = 7;
+  output.outputTransformGeneration = 1;
+  output.directOutput = VideoPresentationDirectOutputIdentity{2, 3, 0, output.imageGeneration, 4};
+  ASSERT_TRUE(output.IsValid());
+  auto mixed = output;
+  mixed.poolGeneration = 1;
+  EXPECT_FALSE(mixed.IsValid());
+  auto stale = output;
+  stale.directOutput->acquireSerial = 0;
+  EXPECT_FALSE(stale.IsValid());
+  EXPECT_FALSE(manager.RetainVideoPresentationOutput(ticket, output));
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 5101);
+  ASSERT_TRUE(permit);
+  EXPECT_EQ(permit->output, output);
+  EXPECT_FALSE(permit->outputRetentionLeaseIdentity);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 2, 3, output.imageGeneration, 5});
+  ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+      permit->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+  EXPECT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticket));
+  Access::SetPast(manager, frame);
+  EXPECT_FALSE(manager.ReserveVideoPresentationPermit(ticket, output, 5102));
+}
+
+TEST(TestRenderManagerNativePresentationIssue, F15DirectOutputRejectsForeignNativeReceipt)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  auto frame = Access::MakeFrame(1, 60);
+  const auto ticket = Access::AttachIssueTicket(manager, frame, 1);
+  ASSERT_TRUE(ticket.IsValid());
+  Access::SetCurrent(manager, frame);
+  auto output = Access::ExactIssueOutput(ticket, 1, 0);
+  output.publicationGeneration = output.poolGeneration = output.slotGeneration = 0;
+  output.completionTimelineValue = 7;
+  output.outputTransformGeneration = 1;
+  output.directOutput = VideoPresentationDirectOutputIdentity{2, 3, 0, output.imageGeneration, 4};
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 5103);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 2, 99, output.imageGeneration, 5});
+  EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+      permit->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticket));
 }
 
 TEST(TestRenderManagerNativePresentationIssue,
@@ -17037,7 +17107,7 @@ TEST(TestRenderManagerOutputShadow,
   auto completionLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
   winSystem.SetSystemNeutralOutputCompletionLedger(completionLedger);
 
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   CTestVideoPlayerForIdleCompletion player(playerCallback);
   auto& manager = player.RenderManagerForTest();
   VideoColorPolicySnapshots snapshots;
@@ -17111,7 +17181,7 @@ TEST(TestRenderManagerOutputShadow,
           ++deliveredInvalidations;
       });
 
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   CTestVideoPlayerForIdleCompletion player(playerCallback);
   auto& manager = player.RenderManagerForTest();
   VideoColorPolicySnapshots snapshots;
@@ -17153,7 +17223,7 @@ TEST(TestRenderManagerOutputShadow,
         if (event.type == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
           ++delivered;
       });
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   CTestVideoPlayerForIdleCompletion player(playerCallback);
   auto& manager = player.RenderManagerForTest();
   VideoColorPolicySnapshots snapshots;
@@ -17210,7 +17280,7 @@ TEST(TestRenderManagerOutputShadow,
         if (event.type == CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT)
           ++delivered;
       });
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   CTestVideoPlayerForIdleCompletion player(playerCallback);
   auto& manager = player.RenderManagerForTest();
   VideoColorPolicySnapshots snapshots;
@@ -17254,7 +17324,7 @@ TEST(TestRenderManagerOutputShadow,
           ++deliveredInvalidations;
       });
 
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   auto player = std::make_unique<CTestVideoPlayerForIdleCompletion>(playerCallback);
   auto& manager = player->RenderManagerForTest();
   VideoColorPolicySnapshots snapshots;
@@ -17339,7 +17409,7 @@ TEST(TestRenderManagerOutputShadow,
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
   auto ledger = std::make_shared<SystemNeutralOutputCompletionLedger>();
   winSystem.SetSystemNeutralOutputCompletionLedger(ledger);
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   CTestVideoPlayerForIdleCompletion player(playerCallback);
   auto& manager = player.RenderManagerForTest();
   VideoColorPolicySnapshots snapshots;
@@ -17387,7 +17457,7 @@ TEST(TestRenderManagerOutputShadow,
   auto completionLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
   winSystem.SetSystemNeutralOutputCompletionLedger(completionLedger);
 
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   auto player = std::make_unique<CTestVideoPlayerForIdleCompletion>(playerCallback);
   ASSERT_TRUE(winSystem.idleSdrCompletionHandler);
 
@@ -17450,7 +17520,7 @@ TEST(TestRenderManagerShutdown, DeferredTerminalInvalidationRetainsParticipantUn
   winSystem.platformPresentationActivation = true;
   winSystem.preservePresentationTargetOnVideoDetach = true;
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
-  CTestPlayerCallback callback;
+  CTestRenderManagerIdlePlayerCallback callback;
   CApplicationPlayer application;
   auto player = std::make_shared<CTestVideoPlayerForIdleCompletion>(callback);
   std::weak_ptr<CTestVideoPlayerForIdleCompletion> lifetime = player;
@@ -17502,7 +17572,7 @@ TEST(TestRenderManagerOutputShadow,
   auto applicationCompletionLedger = std::make_shared<SystemNeutralOutputCompletionLedger>();
   winSystem.SetSystemNeutralOutputCompletionLedger(applicationCompletionLedger);
 
-  CTestPlayerCallback playerCallback;
+  CTestRenderManagerIdlePlayerCallback playerCallback;
   auto player = std::make_unique<CTestVideoPlayerForIdleCompletion>(playerCallback);
   auto& manager = player->RenderManagerForTest();
 
@@ -20406,6 +20476,72 @@ TEST(TestRenderManagerSchedulerBoundary, OwnerSubmissionRequiresAcceptedNativeFr
     EXPECT_TRUE(Access::IsQueued(manager, next.handle));
     EXPECT_EQ(Access::FrameMoveCount(manager), 0U);
   }
+}
+
+TEST(TestRenderManagerSchedulerBoundary, DirectDeferredPreparationRequiresExactHeadAndOwnedPredecessor)
+{
+  using Access = CTestRenderManagerFlushAccess;
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, nullptr);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(Access::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  const auto qualifySdr = [](auto& frame) {
+    frame.sourceColorState.classification = VideoSourceClassification::SDR;
+    frame.colorPolicy.desiredOutput.mode = VideoOutputMode::SDR;
+    frame.colorPolicy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+    frame.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+    frame.executionScanState = MakeVideoExecutionScanStateFromSource(frame.sourceScanState);
+    frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+    frame.fieldRequirement = MakeVideoFieldProcessingRequirement(
+        frame.sourceScanState, frame.executionScanState, frame.sourceTemporalState,
+        VideoScanDeinterlaceIntent::NONE, frame.identity, 0.0);
+  };
+  auto current = Access::MakeFrame(1, 217);
+  qualifySdr(current);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 1);
+  ASSERT_TRUE(ticket.IsValid());
+  Access::SetCurrent(manager, current);
+  Access::SetOwnerFrameStep(manager);
+  auto queued = Access::MakeFrame(2, 218);
+  qualifySdr(queued);
+  const auto head = Access::AttachIssueTicket(manager, queued, 2);
+  ASSERT_TRUE(head.IsValid());
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, head, true));
+  Access::SetQueued(manager, queued);
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, head, false));
+  EXPECT_TRUE(manager.CanDeferQueuedDirectPreparation(ticket, head, true));
+  auto tail = Access::MakeFrame(3, 219);
+  qualifySdr(tail);
+  const auto tailTicket = Access::AttachIssueTicket(manager, tail, 3);
+  Access::SetQueued(manager, tail);
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, tailTicket, true));
+  auto stale = head;
+  ++stale.runtimeGeneration;
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(ticket, stale, true));
+  EXPECT_FALSE(manager.CanDeferQueuedDirectPreparation(head, tailTicket, true));
+  const auto output = Access::ExactIssueOutput(ticket, 1, 0);
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 1001);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                      VideoPresentationNativeAttemptIdentity{1, 1, 1, 2, 2});
+  EXPECT_TRUE(manager.CanDeferQueuedDirectPreparation(ticket, head, false));
+  ASSERT_TRUE(manager.ProgressOwnerSubmittedVideoStep(ticket));
+  EXPECT_TRUE(manager.CanDeferQueuedDirectPreparation(ticket, head, false));
+  EXPECT_EQ(manager.ObserveCurrentPresentationTransport().workTicket, std::optional{ticket});
+  EXPECT_EQ(Access::FrameMoveCount(manager), 0U);
 }
 
 TEST(TestRenderManagerSchedulerBoundary, OwnerProducerWaitRequiresExactSubmittedIdleFrame)

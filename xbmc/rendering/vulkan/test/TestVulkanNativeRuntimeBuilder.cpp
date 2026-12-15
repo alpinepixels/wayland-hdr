@@ -4523,7 +4523,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest, PqReplacementDrainsMailboxAndAcquireIndep
   ASSERT_NE(record, nullptr);
   const VulkanWaylandAcquiredImage acquireB{
       record->index, record->acquireSemaphore, record->swapchainGeneration,
-      record->imageGeneration, record->acquireFence, record->acquireFenceIndex};
+      record->imageGeneration, record->acquireFence, record->acquireFenceIndex,
+      record->acquireSerial};
   ASSERT_TRUE(acquireB.IsValid());
   auto stale = acquireB;
   ++stale.imageGeneration;

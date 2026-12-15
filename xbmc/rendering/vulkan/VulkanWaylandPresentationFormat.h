@@ -48,6 +48,14 @@ enum class VulkanWaylandWsiColorAuthority
   return std::nullopt;
 }
 
+// Copy remains a valid operation on every swapchain. The joined renderer's current
+// libplacebo target validation also requires a renderable and sampleable texture.
+inline constexpr VkImageUsageFlags VULKAN_WAYLAND_COPY_IMAGE_USAGE =
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+inline constexpr VkImageUsageFlags VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE =
+    VULKAN_WAYLAND_COPY_IMAGE_USAGE | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_SAMPLED_BIT;
+
 enum class VulkanWaylandPresentationSignal
 {
   SDR,
@@ -67,7 +75,7 @@ struct VulkanWaylandPresentationFormatContract
   KODI::VIDEO::OutputColorTransfer transfer{KODI::VIDEO::OutputColorTransfer::SDR};
   KODI::VIDEO::OutputColorRange range{KODI::VIDEO::OutputColorRange::FULL};
   uint8_t channelDepth{8};
-  VkImageUsageFlags requiredImageUsage{VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+  VkImageUsageFlags requiredImageUsage{VULKAN_WAYLAND_COPY_IMAGE_USAGE};
   bool alphaOpaque{true};
   bool requireOpaqueComposite{};
   VulkanWaylandWsiColorAuthority wsiColorAuthority{
@@ -81,9 +89,12 @@ struct VulkanWaylandPresentationFormatContract
     // revalidate its exact output/connection/runtime candidate at commit time.
     const bool gamescopePq = wsiColorAuthority == VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ;
     const auto pairedColorSpace = KodiOwnedVulkanWaylandColorSpace(wsiColorAuthority);
+    const bool validUsage = requiredImageUsage == VULKAN_WAYLAND_COPY_IMAGE_USAGE ||
+        (signal == VulkanWaylandPresentationSignal::SDR_LINEAR &&
+         requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
     if ((!gamescopePq && (!pairedColorSpace || colorSpace != *pairedColorSpace)) ||
         (gamescopePq && colorSpace != VK_COLOR_SPACE_HDR10_ST2084_EXT) ||
-        !alphaOpaque || requiredImageUsage != VK_IMAGE_USAGE_TRANSFER_DST_BIT ||
+        !alphaOpaque || !validUsage ||
         (gamescopePq && signal != VulkanWaylandPresentationSignal::PQ))
       return false;
 

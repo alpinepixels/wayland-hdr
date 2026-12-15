@@ -5,6 +5,7 @@
 #include "VulkanRuntimePqOutputGraph.h"
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanRuntimeVideoGraph.h"
+#include "VulkanWaylandFrameLifecycle.h"
 #include "cores/VideoPlayer/VideoRenderers/VideoPresentationWorkTicket.h"
 #include "cores/VideoPlayer/VideoPresentationInfo.h"
 
@@ -519,7 +520,23 @@ public:
       const VulkanRuntimeFrameInput& input,
       std::optional<VulkanOutputTargetHandle> retiredOutput = std::nullopt,
       std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget =
-          std::nullopt) noexcept;
+          std::nullopt,
+      VulkanWaylandPresentationTarget* directTarget = nullptr,
+      VulkanCompletionAuthority* directCompletion = nullptr) noexcept;
+  struct ReadyDirectJoinedOutput
+  {
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    VulkanWaylandAcquiredImage acquired;
+    VulkanGpuCompletionDependency dependency;
+    uint64_t outputTransformGeneration{};
+    uint64_t realizationGeneration{};
+    bool operator==(const ReadyDirectJoinedOutput&) const = default;
+  };
+  [[nodiscard]] bool HasDirectJoinedPreparation() const noexcept;
+  [[nodiscard]] std::optional<ReadyDirectJoinedOutput> ObserveReadyDirectJoinedOutput() const noexcept;
+  //! Only the shared native executor can take over settlement. Otherwise the
+  //! preparation owner retains the claim for release-only reconciliation.
+  void FinishDirectJoinedPresentation(bool executorOwnsAcquisition) noexcept;
   //! A native submission is an observation, not a new output or presentation permit.
   void NoteJoinedNativeSubmission(const VulkanCompletedSdrOutput& output) noexcept;
   void NoteJoinedNativeSubmission(const VulkanCompletedPqOutput& output) noexcept;
@@ -668,6 +685,16 @@ private:
     uint64_t realizationGeneration{};
   };
 
+  struct DirectJoinedPreparation
+  {
+    VulkanWaylandPresentationTarget* owner{};
+    VulkanCompletionAuthority* completion{};
+    VulkanWaylandDirectWriteTarget target;
+    std::optional<VulkanGpuCompletionDependency> ready{};
+    bool producerSettled{};
+    bool discard{};
+  };
+
   struct PreparedVideoGuiTransaction
   {
     KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
@@ -677,8 +704,11 @@ private:
     // The same preparation owner holds the original output allocation until the joined
     // producer's exact receipt is transferred. Never publish a raw video target for it.
     std::optional<VulkanOutputTargetLease> joinedOutput{};
+    std::optional<DirectJoinedPreparation> direct{};
   };
 
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressDirectJoinedPreparation(
+      CRenderManager* renderManager, bool videoDetach) noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressJoinedPreparation(
       CRenderManager* renderManager, bool videoDetach) noexcept;
 

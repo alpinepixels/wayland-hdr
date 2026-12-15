@@ -202,6 +202,16 @@ public:
 
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Present(
       const VulkanSdrWaylandPresentationRequest& request) noexcept;
+  //! Issue an already accepted direct write using this same presentation owner. The
+  //! request must have no pool publication. Until native handoff is accepted, the
+  //! acquisition owner retains the exact release/retry obligation. This entry never
+  //! acquires a replacement image or converts a written image into a copy destination.
+  [[nodiscard]] VulkanSdrWaylandPresentationReceipt PresentDirect(
+      const VulkanSdrWaylandPresentationRequest& request,
+      const VulkanWaylandAcquiredImage& acquired,
+      const VulkanGpuCompletionDependency& writerCompletion,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      uint64_t outputTransformGeneration) noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Reconcile(
       uint64_t diagnosticOpportunityIdentity = 0,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
@@ -219,7 +229,8 @@ public:
   //! An accepted WSI copy is distinct from an acquired image awaiting native issue.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedCopyCompletion() const noexcept
   {
-    if (!m_executor || m_executor->Status() != VulkanWaylandPresentationStatus::PENDING ||
+    if (!m_executor || m_executor->IsDirect() ||
+        m_executor->Status() != VulkanWaylandPresentationStatus::PENDING ||
         m_executor->IsWaitingForPresentRelease() || !m_executor->CompletionToken().IsValid())
       return std::nullopt;
     return m_executor->CompletionToken();

@@ -796,14 +796,56 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   VkFormat joinedNativeFormat{VK_FORMAT_UNDEFINED};
   float joinedGuiWhite{};
   VulkanJoinedProducerOutputBinding joinedBinding;
+  uint64_t joinedTargetGeneration{};
+  std::optional<VideoPresentationDirectOutputIdentity> joinedDirectIdentity;
+  pl_tex joinedWsiTexture{};
   if (joined)
   {
-    const auto output = joined->output.ObserveExternalWriteTarget();
+    const auto output = joined->output ? joined->output->ObserveExternalWriteTarget() : std::nullopt;
+    const auto* wsi = joined->direct;
+    bool wsiQualified = false;
+    if (wsi && ticket && !joined->output && !joined->outputHandle.IsValid() && !joined->retiredOutput &&
+        wsi->owner.IsReady() && wsi->owner.Swapchain() == &wsi->swapchain &&
+        wsi->owner.Lifecycle() == &wsi->lifecycle &&
+        wsi->owner.Identity().surface == ticket->presentationTargetIdentity.surface &&
+        wsi->owner.Identity().drawable == ticket->presentationTargetIdentity.drawable &&
+        wsi->owner.Identity().presentationGeneration == ticket->presentationTargetGeneration &&
+        wsi->owner.Identity().swapchainGeneration == joined->binding.realizationGeneration &&
+        wsi->owner.Identity().executionContext == m_backend->ExecutionContext() &&
+        m_completionProvider->Authority())
+    {
+      const auto& native = wsi->target;
+      const auto* record = wsi->lifecycle.Record(native.acquired.index);
+      VkFormat format{};
+      VkImageUsageFlags usage{};
+      joinedWsiTexture = m_backend->RegisterDirectImage(wsi->swapchain, wsi->lifecycle, native,
+                                                       *m_completionProvider->Authority());
+      wsiQualified = joinedWsiTexture && record && !record->directProducerStarted &&
+          wsi->lifecycle.MatchesDirectWriteTarget(wsi->swapchain, native,
+              *m_completionProvider->Authority(), wsi->target.ownershipReturn) &&
+          native.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+          native.usage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE &&
+          IsLibplaceboRenderTargetTextureCompatible(LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
+                                                    joinedWsiTexture) &&
+          pl_vulkan_unwrap(m_backend->Gpu(), joinedWsiTexture, &format, &usage) == native.image &&
+          format == native.format && usage == native.usage &&
+          joinedWsiTexture->params.w == static_cast<int>(native.extent.width) &&
+          joinedWsiTexture->params.h == static_cast<int>(native.extent.height);
+    }
+    const VkFormat destinationFormat = output ? output->target.format :
+        wsiQualified ? wsi->target.format : VK_FORMAT_UNDEFINED;
+    const auto destinationExtent = output ? output->target.extent :
+        wsiQualified ? wsi->target.extent : VkExtent2D{};
+    const bool destinationQualified = !wsi ? output && output->target.handle == joined->outputHandle &&
+        output->target.handle.executionContext == m_backend->ExecutionContext() :
+        wsiQualified && wsi->target.executionContext == m_backend->ExecutionContext() &&
+        joined->binding.transform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
+        joined->binding.transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR;
     const auto gui = joined->gui.View();
     const auto& layout = color.source.layout;
     const bool pq = color.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
     const bool sdr = color.desiredOutput.encoding == OutputEncoding::SDR_BT709;
-    if (output && pq && joined->binding.transform.MatchesHdrOutputFormat(output->target.format))
+    if (destinationQualified && pq && joined->binding.transform.MatchesHdrOutputFormat(destinationFormat))
     {
       // The runtime's physical storage selects the destination transfer. Native linear FP16
       // is the absolute PQ signal stored linearly; the composition hook applies its scale.
@@ -818,7 +860,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         joinedTransfer = PL_COLOR_TRC_PQ;
       }
     }
-    else if (output && sdr && joined->binding.transform.MatchesSdrOutputFormat(output->target.format))
+    else if (destinationQualified && sdr && joined->binding.transform.MatchesSdrOutputFormat(destinationFormat))
     {
       if (joined->binding.transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR)
       {
@@ -827,7 +869,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       }
       else
       {
-        joinedFormat = output->target.format == VK_FORMAT_B8G8R8A8_UNORM
+        joinedFormat = destinationFormat == VK_FORMAT_B8G8R8A8_UNORM
                            ? LibplaceboRenderTargetFormat::UNORM_BGRA_8
                            : LibplaceboRenderTargetFormat::UNORM_RGBA_8;
         joinedTransfer = PL_COLOR_TRC_BT_1886;
@@ -857,13 +899,13 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         luminanceMatches &&
         (pq ? transform.surfaceEncoding == OutputSurfaceEncoding::PQ &&
                   transform.primaries == OutputColorPrimaries::BT2020 &&
-                  transform.transfer == OutputColorTransfer::PQ && output &&
-                  transform.MatchesHdrOutputFormat(output->target.format) &&
+                  transform.transfer == OutputColorTransfer::PQ && destinationQualified &&
+                  transform.MatchesHdrOutputFormat(destinationFormat) &&
                   transform.inputMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020
             : sdr && transform.surfaceEncoding == OutputSurfaceEncoding::SDR &&
                   transform.primaries == OutputColorPrimaries::BT709 &&
-                  transform.transfer == OutputColorTransfer::SDR && output &&
-                  transform.MatchesSdrOutputFormat(output->target.format) &&
+                  transform.transfer == OutputColorTransfer::SDR && destinationQualified &&
+                  transform.MatchesSdrOutputFormat(destinationFormat) &&
                   transform.inputMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709);
     const bool policyMatches = ticket &&
         (nativePq ? nativePqRequest &&
@@ -904,11 +946,9 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
            joinedFormat != LibplaceboRenderTargetFormat::UNORM_A2B10G10R10) ||
           !IsLibplaceboPartialCanvasRectangleValid(*joined->videoRectangle,
                                                    transform.outputWidth, transform.outputHeight))) ||
-        joinedFormat == LibplaceboRenderTargetFormat::NONE || !output ||
-        output->target.handle != joined->outputHandle ||
-        output->target.handle.executionContext != context ||
-        output->target.extent.width != transform.outputWidth ||
-        output->target.extent.height != transform.outputHeight ||
+        joinedFormat == LibplaceboRenderTargetFormat::NONE || !destinationQualified ||
+        destinationExtent.width != transform.outputWidth ||
+        destinationExtent.height != transform.outputHeight ||
         !gui.IsValid() || !gui.PremultipliedAlpha() ||
         !joined->guiContent.IsValid() || gui.Identity() != joined->guiContent.target ||
         gui.Identity().executionContext != context ||
@@ -936,7 +976,14 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       return rejected;
     }
     joinedGuiEnvelope = gui.SignalEnvelope();
-    joinedNativeFormat = output->target.format;
+    joinedNativeFormat = destinationFormat;
+    joinedTargetGeneration = wsi ? wsi->target.acquired.imageGeneration : joined->outputHandle.targetGeneration;
+    if (wsi)
+    {
+      const auto& a = wsi->target.acquired;
+      joinedDirectIdentity = VideoPresentationDirectOutputIdentity{wsi->swapchain.SurfaceGeneration(),
+          a.swapchainGeneration, a.index, a.imageGeneration, a.acquireSerial};
+    }
     joinedGuiWhite = *color.outputEnvironment->guiReferenceWhiteNits;
     joinedBinding = joined->binding;
   }
@@ -1070,7 +1117,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   {
     // Observe only the original pool under the caller's existing owner boundary. A
     // different pool, still-live generation or stale receipt cannot permit another issue.
-    const auto* owner = joined->output.Owner();
+    const auto* owner = joined->output ? joined->output->Owner() : nullptr;
     const auto retired = owner ? owner->ObserveSlot(joined->retiredOutput->slot) : std::nullopt;
     sameTicketRecovery = sameJoinedTicket && prior->receiptTransferred &&
         prior->output == *joined->retiredOutput && prior->owner == owner && retired &&
@@ -1491,7 +1538,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     }
     const auto context = snapshot.executionContext;
     const LibplaceboRenderTargetDescriptor descriptor{
-        {context, joined->outputHandle.targetGeneration}, joinedBinding.transform.outputWidth,
+        {context, joinedTargetGeneration}, joinedBinding.transform.outputWidth,
         joinedBinding.transform.outputHeight, joinedFormat};
     // Reserve CPU work-accounting storage before either native ownership transfer.
     // This resource never owns the pl_tex; the original output pool retains it.
@@ -1516,7 +1563,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     m_core->SetFlightVideoIdentity(traceIdentity);
     // Consume the old recovery proof before the first external ownership transfer.
     // Any failure after this point is containment, never another attempt with that proof.
-    const auto* outputOwner = joined->output.Owner();
+    const auto* outputOwner = joined->output ? joined->output->Owner() : nullptr;
+    const auto* wsi = joined->direct;
     if (sameTicketRecovery)
       m_retainedJoinedOutputs[staged.handle.index]->receiptTransferred = false;
     else
@@ -1527,7 +1575,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       static_cast<void>(rollbackImportedSet());
       return rejectJoined(LibplaceboOperationStatus::BACKEND_ERROR, "JOINED_GUI_READ_TRANSFER_FAILED");
     }
-    const auto texture = joined->output.BeginLibplaceboWrite(*m_backend);
+    const auto texture = wsi ? joinedWsiTexture : joined->output->BeginLibplaceboWrite(*m_backend);
     if (!texture)
     {
       read->ContainWithoutCompletion();
@@ -1537,21 +1585,34 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     target->m_texture = texture;
     LibplaceboRenderResult render;
     {
-      CVulkanLibplaceboOutputRenderExecution adapter(*m_backend, *authority, joined->output,
-                                                     *read, texture);
-      const LibplaceboLinearCompositionRequest composition{
-          snapshot.gpu, read->Texture(), texture, joinedFormat,
-          {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
-           GuiColorDomainQualification::QUALIFIED}, GuiCompositeAlphaSemantics::Canonical(),
-          joined->rowOrder, joinedTransfer, joined->videoRectangle};
-      m_core->SetExecutionApi(adapter.Api());
-      render = m_executor->ExecutePrimary(*m_backend, *m_core, *m_completionProvider, *m_slots,
-                                          *target, staged.handle, picture.identity,
-                                          resources.primary, executionWithImportedLayout, field,
-                                          nullptr, nullptr, &composition);
-      m_core->SetExecutionApi({});
-      // AttachAfterIssue is synchronous. Never let its call-scoped receipt escape.
-      render.postRenderReceipt.reset();
+      const auto executeJoined = [&](CVulkanLibplaceboOutputRenderExecution& adapter)
+      {
+        const LibplaceboLinearCompositionRequest composition{
+            snapshot.gpu, read->Texture(), texture, joinedFormat,
+            {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+             GuiColorDomainQualification::QUALIFIED}, GuiCompositeAlphaSemantics::Canonical(),
+            joined->rowOrder, joinedTransfer, joined->videoRectangle};
+        m_core->SetExecutionApi(adapter.Api());
+        render = m_executor->ExecutePrimary(*m_backend, *m_core, *m_completionProvider, *m_slots,
+                                            *target, staged.handle, picture.identity,
+                                            resources.primary, executionWithImportedLayout, field,
+                                            nullptr, nullptr, &composition);
+        m_core->SetExecutionApi({});
+        // AttachAfterIssue is synchronous. Never let its call-scoped receipt escape.
+        render.postRenderReceipt.reset();
+      };
+      if (wsi)
+      {
+        CVulkanLibplaceboOutputRenderExecution adapter(*m_backend, *authority, wsi->lifecycle,
+            wsi->swapchain, wsi->target, *read, texture);
+        executeJoined(adapter);
+      }
+      else
+      {
+        CVulkanLibplaceboOutputRenderExecution adapter(*m_backend, *authority, *joined->output,
+                                                       *read, texture);
+        executeJoined(adapter);
+      }
     }
     if (!successorFieldFromRetainedSlot)
       m_slots->ClearStagedSubmission(staged.handle, context);
@@ -1573,12 +1634,18 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       render.ClearDolbyVisionEvidenceOnFailure();
       return render;
     }
+    const auto* directRecord = wsi ? wsi->lifecycle.Record(wsi->target.acquired.index) : nullptr;
+    const bool destinationAccepted = wsi ? directRecord && directRecord->directProducerStarted &&
+        !directRecord->directWriteContained && directRecord->directProducerCompletion.IsValid() :
+        joined->output->IsValid();
     if (render.status != LibplaceboOperationStatus::SUCCESS ||
         render.renderedProduct != LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED ||
-        !joined->output.IsValid())
+        !destinationAccepted)
     {
-      if (joined->output.IsValid())
-        static_cast<void>(joined->output.ContainAfterIssue());
+      if (wsi)
+        wsi->lifecycle.ContainDirectWrite(wsi->swapchain, wsi->target, *authority, wsi->target.ownershipReturn);
+      else if (joined->output->IsValid())
+        static_cast<void>(joined->output->ContainAfterIssue());
       render.status = LibplaceboOperationStatus::BACKEND_ERROR;
       render.ClearProductEvidenceOnFailure();
       render.ClearDolbyVisionEvidenceOnFailure();
@@ -1588,9 +1655,9 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       m_retainedJoinedOutputs[staged.handle.index] = RetainedJoinedOutput{
           *ticket, render.work, joined->outputHandle, outputOwner, false};
       KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
-          "VULKAN-G3-PRODUCER route=JOINED ticket={} target={} format={} recovery={} "
+          "VULKAN-G3-PRODUCER route={} ticket={} target={} format={} recovery={} "
           "processedAllocationAttempted=false execution={}",
-          ticket->identity.value, joined->outputHandle.targetGeneration,
+          wsi ? "JOINED_WSI" : "JOINED", ticket->identity.value, joinedTargetGeneration,
           static_cast<int>(joinedNativeFormat), sameTicketRecovery,
           execution.DirectAuthorization() ? "DIRECT" : "PROCESS");
     }
@@ -1605,7 +1672,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
           render.dolbyVisionInput == LibplaceboDolbyVisionInputEvidence::ATTACHED;
     // The envelope describes the linear blend BEFORE the destination transfer. Never infer
     // a known interval from normalized storage, successful submission or the output bit depth.
-    const auto generation = joined->outputHandle.targetGeneration;
+    const auto generation = joinedTargetGeneration;
     const bool pq = color.desiredOutput.encoding == OutputEncoding::PQ_BT2020;
     const GuiCompositionColorDomain domain{GuiColorModel::RGB,
         pq ? GuiColorPrimaries::BT2020 : GuiColorPrimaries::BT709,
@@ -1636,7 +1703,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     }
     m_joinedEvidence = VulkanJoinedProducerCompletion{*ticket, joined->guiContent,
         joined->outputHandle, render.work, {}, envelope, color.desiredOutput.encoding,
-        joinedNativeFormat, joinedGuiWhite, m_qualifiedRpuRenderInputAttached, std::move(joinedBinding)};
+        joinedNativeFormat, joinedGuiWhite, m_qualifiedRpuRenderInputAttached, std::move(joinedBinding),
+        joinedDirectIdentity};
     return render;
   }
 
@@ -2623,7 +2691,8 @@ VulkanLibplaceboProducerBundle::ObserveRetiredJoinedOutput(
 std::optional<VulkanJoinedProducerCompletion> VulkanLibplaceboProducerBundle::TakeJoinedCompletion(
     const VideoPresentationWorkTicket& ticket, const VulkanOutputTargetHandle& output) noexcept
 {
-  if (!m_joinedReady || m_joinedReady->ticket != ticket || m_joinedReady->outputHandle != output)
+  if (!m_joinedReady || m_joinedReady->directOutput || m_joinedReady->ticket != ticket ||
+      m_joinedReady->outputHandle != output)
     return std::nullopt;
   auto result = m_joinedReady;
   const auto index = result->work.slot.index;
@@ -2633,6 +2702,19 @@ std::optional<VulkanJoinedProducerCompletion> VulkanLibplaceboProducerBundle::Ta
     if (prior && prior->work == result->work && prior->ticket == ticket && prior->output == output)
       prior->receiptTransferred = true;
   }
+  m_joinedReady.reset();
+  return result;
+}
+
+std::optional<VulkanJoinedProducerCompletion> VulkanLibplaceboProducerBundle::TakeDirectJoinedCompletion(
+    const VideoPresentationWorkTicket& ticket, const VideoPresentationDirectOutputIdentity& output) noexcept
+{
+  if (!m_joinedReady || !output.IsValid() || m_joinedReady->ticket != ticket ||
+      m_joinedReady->directOutput != std::optional{output} || m_joinedReady->outputHandle.IsValid() ||
+      !m_joinedReady->directDependency || !m_joinedReady->directDependency->IsValid() ||
+      m_joinedReady->directDependency->Token() != m_joinedReady->completion)
+    return std::nullopt;
+  auto result = m_joinedReady;
   m_joinedReady.reset();
   return result;
 }
@@ -2659,7 +2741,12 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
     const RenderFrameHandle& handle, RendererRetirementReason reason)
 {
   if (m_joinedReady && m_joinedReady->ticket.handle == handle)
-    m_joinedReady.reset();
+  {
+    if (m_joinedReady->directOutput)
+      m_joinedReady->directReleaseOnly = true;
+    else
+      m_joinedReady.reset();
+  }
   for (auto& prior : m_retainedJoinedOutputs)
     if (prior && prior->ticket.handle == handle)
       prior.reset();
@@ -2708,7 +2795,12 @@ RendererRetirementNotificationStatus VulkanLibplaceboProducerBundle::RetireRende
   if (newlyRetired)
   {
     if (m_joinedTarget && m_workTicket && m_workTicket->handle == handle)
-      m_renderFailed = true;
+    {
+      if (m_joinedEvidence && m_joinedEvidence->directOutput)
+        m_joinedEvidence->directReleaseOnly = true;
+      else
+        m_renderFailed = true;
+    }
     if (source)
       static_cast<void>(m_publication.RetireSource(*source));
     ReclaimTargets();
@@ -2950,7 +3042,11 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
               reservation.key.renderWork != m_joinedEvidence->work)
             return;
           if (const auto token = m_completionProvider->CompletionToken(reservation))
+          {
             m_joinedEvidence->completion = *token;
+            if (m_joinedEvidence->directOutput)
+              m_joinedEvidence->directDependency = m_completionProvider->AcceptedCompletionDependency(reservation);
+          }
         });
     // The observer may have run before provider acknowledgement. Preserve its exact witness
     // across retry; never publish on a pending or failed acknowledgement.
@@ -2968,7 +3064,17 @@ RendererCompletionReconcileResult VulkanLibplaceboProducerBundle::ReconcileInter
          preparationAuthority->ValidateVideoPresentationPreparationSnapshot(*preparationSnapshot) &&
          preparationAuthority->GetVideoPresentationWorkTicketState(m_joinedEvidence->ticket) ==
              VideoPresentationWorkTicketState::VALID);
-    const bool ready = !m_renderFailed && sourceCurrent && preparationCurrent;
+    // A completed direct write must retain its exact release evidence even when
+    // source or preparation authority has been revoked. Actual render failures
+    // still cannot manufacture completion evidence.
+    const bool direct = m_joinedEvidence->directOutput.has_value();
+    if (direct && (!sourceCurrent || !preparationCurrent))
+      m_joinedEvidence->directReleaseOnly = true;
+    const bool ready = !m_renderFailed &&
+        (direct ? (m_joinedEvidence->directDependency &&
+                   m_joinedEvidence->directDependency->IsValid() &&
+                   m_joinedEvidence->directDependency->Token() == m_joinedEvidence->completion)
+                : sourceCurrent && preparationCurrent);
     if (ready)
       m_joinedReady = m_joinedEvidence;
     ClearCompletedTransaction();

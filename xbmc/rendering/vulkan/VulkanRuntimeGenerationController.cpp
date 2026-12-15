@@ -2222,6 +2222,14 @@ VulkanRuntimeGenerationController::HandoffArmedRuntimeOutputCandidate(
   return VulkanRuntimeExecutionHandoffResult::HANDED_OFF;
 }
 
+bool VulkanRuntimeGenerationController::RequiresTerminalDirectWriteTeardown() const noexcept
+{
+  return (m_currentRuntime && m_currentRuntime->RequiresTerminalDirectWriteTeardown()) ||
+         (m_retainedPredecessor && m_retainedPredecessor->RequiresTerminalDirectWriteTeardown()) ||
+         (m_stagedSuccessor && m_stagedSuccessor->candidate &&
+          m_stagedSuccessor->candidate->RequiresTerminalDirectWriteTeardown());
+}
+
 void VulkanRuntimeGenerationController::RequestShutdown() noexcept
 {
   m_executionAuthority->ClearProspectiveColorCapabilities();

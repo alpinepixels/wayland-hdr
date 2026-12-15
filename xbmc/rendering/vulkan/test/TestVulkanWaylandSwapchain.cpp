@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace KODI::RENDERING;
@@ -23,6 +24,7 @@ const VkFence Fence1 = reinterpret_cast<VkFence>(0x3c);
 GraphicsExecutionContextIdentity Identity{GraphicsBackendType::VULKAN,
                                          GraphicsPhysicalDeviceIdentity{4}, 8};
 int destroySwapchainCalls{};
+unsigned int createSwapchainCalls{};
 VkSwapchainKHR lastOldSwapchain{};
 VkResult createSwapchainResult{VK_SUCCESS};
 VkFormat lastFormat{VK_FORMAT_UNDEFINED};
@@ -49,6 +51,7 @@ std::vector<std::string> presentOrder;
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR* info,
                                                 const VkAllocationCallbacks*, VkSwapchainKHR* out)
 {
+  ++createSwapchainCalls;
   lastOldSwapchain = info->oldSwapchain;
   lastFormat = info->imageFormat;
   lastColorSpace = info->imageColorSpace;
@@ -487,4 +490,169 @@ TEST(TestVulkanWaylandSwapchain, LinearFp16PreservesExactNativeStorageContract)
   nonlinear.presentationContract.signal = VulkanWaylandPresentationSignal::SDR;
   VulkanWaylandSwapchain rejected;
   EXPECT_EQ(rejected.Create(nonlinear, NativeApi()), VulkanWaylandSwapchainStatus::INVALID_REQUEST);
+}
+
+namespace
+{
+const VkPhysicalDevice RenderablePhysicalDevice = reinterpret_cast<VkPhysicalDevice>(0x51);
+unsigned int renderableFormatQueries{};
+VkResult renderableFormatResult{VK_SUCCESS};
+VkImageFormatProperties renderableFormatProperties{};
+
+VKAPI_ATTR VkResult VKAPI_CALL QueryRenderableFormat(
+    VkPhysicalDevice device, VkFormat format, VkImageType type, VkImageTiling tiling,
+    VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties)
+{
+  ++renderableFormatQueries;
+  EXPECT_EQ(device, RenderablePhysicalDevice);
+  EXPECT_EQ(format, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(type, VK_IMAGE_TYPE_2D);
+  EXPECT_EQ(tiling, VK_IMAGE_TILING_OPTIMAL);
+  EXPECT_EQ(usage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+  EXPECT_EQ(flags, 0U);
+  *properties = renderableFormatProperties;
+  return renderableFormatResult;
+}
+
+VulkanWaylandSwapchainRequest RenderableRequest()
+{
+  auto request = Request();
+  request.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+  request.presentationContract.signal = VulkanWaylandPresentationSignal::SDR_LINEAR;
+  request.presentationContract.channelDepth = 16;
+  request.presentationContract.requireOpaqueComposite = true;
+  request.capabilities.supportedUsageFlags = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  request.physicalDevice = RenderablePhysicalDevice;
+  request.preferRenderableLinearSdr = true;
+  return request;
+}
+
+VulkanWaylandSwapchainNativeApi RenderableApi()
+{
+  renderableFormatQueries = 0;
+  renderableFormatResult = VK_SUCCESS;
+  renderableFormatProperties = {};
+  renderableFormatProperties.maxExtent = {4096, 4096, 1};
+  renderableFormatProperties.maxMipLevels = 1;
+  renderableFormatProperties.maxArrayLayers = 1;
+  renderableFormatProperties.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+  auto api = NativeApi();
+  api.getImageFormatProperties = QueryRenderableFormat;
+  return api;
+}
+} // namespace
+
+TEST(TestVulkanWaylandSwapchain, F15RenderableLinearSdrCreatesExactUsageAndRetainsCopy)
+{
+  auto request = RenderableRequest();
+  const auto api = RenderableApi();
+  VulkanWaylandSwapchain swapchain;
+  ASSERT_EQ(swapchain.Create(request, api), VulkanWaylandSwapchainStatus::SUCCESS);
+  EXPECT_EQ(renderableFormatQueries, 1U);
+  EXPECT_EQ(lastUsage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+  EXPECT_EQ(lastFormat, request.format);
+  EXPECT_EQ(lastColorSpace, request.colorSpace);
+  EXPECT_EQ(lastSharingMode, VK_SHARING_MODE_EXCLUSIVE);
+  EXPECT_EQ(lastCompositeAlpha, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+  auto exact = request.presentationContract;
+  exact.requiredImageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  EXPECT_EQ(swapchain.PresentationContract(), exact);
+  EXPECT_TRUE(exact.IsValidFor(request.format, request.colorSpace));
+  EXPECT_FALSE(swapchain.PresentationRepresentation());
+  VulkanWaylandSwapchain moved(std::move(swapchain));
+  EXPECT_EQ(moved.PresentationContract(), exact);
+  EXPECT_FALSE(swapchain.IsValid());
+  VulkanWaylandAcquiredImage acquired;
+  ASSERT_EQ(moved.Acquire(0, VK_NULL_HANDLE, 0, acquired), VulkanWaylandAcquireStatus::ACQUIRED);
+  EXPECT_EQ(acquired.swapchainGeneration, request.swapchainGeneration);
+  EXPECT_EQ(acquired.imageGeneration, moved.ImageGeneration(acquired.index));
+  EXPECT_EQ(moved.Image(acquired.index), Image1);
+}
+
+TEST(TestVulkanWaylandSwapchain, F15RenderablePreferenceFallsBackBeforeNativeCreate)
+{
+  for (unsigned int reason = 0; reason < 10; ++reason)
+  {
+    SCOPED_TRACE(reason);
+    auto request = RenderableRequest();
+    auto api = RenderableApi();
+    switch (reason)
+    {
+      case 0: request.preferRenderableLinearSdr = false; break;
+      case 1: request.capabilities.supportedUsageFlags &= ~VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; break;
+      case 2: request.capabilities.supportedUsageFlags &= ~VK_IMAGE_USAGE_SAMPLED_BIT; break;
+      case 3: ++request.presentFamily; break;
+      case 4: request.physicalDevice = VK_NULL_HANDLE; break;
+      case 5: api.getImageFormatProperties = nullptr; break;
+      case 6: renderableFormatResult = VK_ERROR_FORMAT_NOT_SUPPORTED; break;
+      case 7: renderableFormatProperties.maxExtent.width = request.extent.width - 1; break;
+      case 8: renderableFormatProperties.sampleCounts = VK_SAMPLE_COUNT_4_BIT; break;
+      case 9: renderableFormatProperties.maxArrayLayers = 0; break;
+    }
+    const auto before = createSwapchainCalls;
+    VulkanWaylandSwapchain swapchain;
+    ASSERT_EQ(swapchain.Create(request, api), VulkanWaylandSwapchainStatus::SUCCESS);
+    EXPECT_EQ(createSwapchainCalls, before + 1);
+    EXPECT_EQ(renderableFormatQueries, reason >= 6 ? 1U : 0U);
+    EXPECT_EQ(lastUsage, VULKAN_WAYLAND_COPY_IMAGE_USAGE);
+    EXPECT_EQ(swapchain.PresentationContract(), request.presentationContract);
+  }
+}
+
+TEST(TestVulkanWaylandSwapchain, F15RenderablePreferenceDoesNotChangePackedPqOrNonlinearSdr)
+{
+  auto request = Request();
+  request.preferRenderableLinearSdr = true;
+  request.physicalDevice = RenderablePhysicalDevice;
+  request.capabilities.supportedUsageFlags = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  auto api = RenderableApi();
+  {
+    VulkanWaylandSwapchain sdr;
+    ASSERT_EQ(sdr.Create(request, api), VulkanWaylandSwapchainStatus::SUCCESS);
+    EXPECT_EQ(lastUsage, VULKAN_WAYLAND_COPY_IMAGE_USAGE);
+    EXPECT_EQ(renderableFormatQueries, 0U);
+  }
+  request.format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  request.presentationContract = PqContract();
+  request.presentationRepresentation = PqRepresentation(request.extent);
+  VulkanWaylandSwapchain pq;
+  ASSERT_EQ(pq.Create(request, api), VulkanWaylandSwapchainStatus::SUCCESS);
+  EXPECT_EQ(lastUsage, VULKAN_WAYLAND_COPY_IMAGE_USAGE);
+  EXPECT_EQ(renderableFormatQueries, 0U);
+  EXPECT_EQ(pq.PresentationContract(), request.presentationContract);
+}
+
+TEST(TestVulkanWaylandSwapchain, F15RenderableContractCannotBypassCapabilityProof)
+{
+  auto request = RenderableRequest();
+  auto api = RenderableApi();
+  request.presentationContract.requiredImageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  request.capabilities.supportedUsageFlags &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+  const auto before = createSwapchainCalls;
+  VulkanWaylandSwapchain swapchain;
+  EXPECT_EQ(swapchain.Create(request, api), VulkanWaylandSwapchainStatus::INVALID_REQUEST);
+  EXPECT_EQ(createSwapchainCalls, before);
+  EXPECT_FALSE(swapchain.IsValid());
+  EXPECT_EQ(renderableFormatQueries, 0U);
+  auto invalid = RenderableRequest();
+  invalid.presentationContract.requiredImageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE |
+      VK_IMAGE_USAGE_STORAGE_BIT;
+  EXPECT_EQ(swapchain.Create(invalid, api), VulkanWaylandSwapchainStatus::INVALID_REQUEST);
+  EXPECT_EQ(createSwapchainCalls, before);
+}
+
+TEST(TestVulkanWaylandSwapchain, F15RenderableNativeFailureDoesNotRetryRetiredPredecessor)
+{
+  const auto request = RenderableRequest();
+  const auto api = RenderableApi();
+  const auto before = createSwapchainCalls;
+  createSwapchainResult = VK_ERROR_OUT_OF_DATE_KHR;
+  VulkanWaylandSwapchain swapchain;
+  EXPECT_EQ(swapchain.Create(request, api), VulkanWaylandSwapchainStatus::CREATE_FAILED);
+  createSwapchainResult = VK_SUCCESS;
+  EXPECT_EQ(createSwapchainCalls, before + 1);
+  EXPECT_EQ(lastOldSwapchain, OldSwapchain);
+  EXPECT_EQ(lastUsage, VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE);
+  EXPECT_EQ(swapchain.LastCreateResult(), VK_ERROR_OUT_OF_DATE_KHR);
+  EXPECT_FALSE(swapchain.IsValid());
 }

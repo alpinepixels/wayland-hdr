@@ -31,6 +31,7 @@ struct State
 {
   VkShaderModuleCreateInfo shaderInfo[2]{};
   VkPipelineLayoutCreateInfo layoutInfo{};
+  std::vector<VkPushConstantRange> pushConstantRanges;
   VkDescriptorSetLayoutCreateInfo descriptorLayoutInfo{};
   std::vector<VkDescriptorSetLayoutBinding> descriptorBindings;
   VkGraphicsPipelineCreateInfo pipelineInfo{};
@@ -79,6 +80,12 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateLayout(VkDevice, const VkPipelineLayoutCrea
 {
   ++g_state->layoutCreateCalls;
   g_state->layoutInfo = *info;
+  // Native create-info pointer members are borrowed only during this call.
+  g_state->pushConstantRanges.clear();
+  if (info->pushConstantRangeCount != 0)
+    g_state->pushConstantRanges.assign(info->pPushConstantRanges,
+                                      info->pPushConstantRanges + info->pushConstantRangeCount);
+  g_state->layoutInfo.pPushConstantRanges = nullptr;
   *layout = Layout;
   return g_state->layoutResult;
 }
@@ -327,8 +334,9 @@ TEST_F(VulkanGraphicsPipelineTest, FusedPipelineVariantsUseExactInputsAndStayWit
       ASSERT_NE(result.pipeline, nullptr);
       EXPECT_EQ(result.pipeline->ColorFormat(), outputFormat);
       ASSERT_EQ(state.layoutInfo.pushConstantRangeCount, 1U);
-      EXPECT_EQ(state.layoutInfo.pPushConstantRanges[0].size, 128U);
-      EXPECT_LE(state.layoutInfo.pPushConstantRanges[0].size, 128U);
+      ASSERT_EQ(state.pushConstantRanges.size(), 1U);
+      EXPECT_EQ(state.pushConstantRanges[0].size, 128U);
+      EXPECT_LE(state.pushConstantRanges[0].size, 128U);
       ASSERT_EQ(state.descriptorBindings.size(), mode == VulkanCompositionMode::VIDEO_GUI ? 2U
                                                                                           : 1U);
       if (mode == VulkanCompositionMode::GUI_ONLY)

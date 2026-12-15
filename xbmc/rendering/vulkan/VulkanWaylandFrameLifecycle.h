@@ -59,7 +59,35 @@ struct VulkanWaylandFrameRecord
   VulkanWaylandPresentEnqueueDisposition presentEnqueue{
       VulkanWaylandPresentEnqueueDisposition::UNKNOWN};
   std::optional<VulkanWaylandPresentOperation> presentOperation;
+  uint64_t acquireSerial{};
+  bool directWriteClaimed{};
+  bool directWriteWithdrawn{};
+  bool directHandoffAttempted{};
+  bool directWriteContained{};
+  bool directProducerStarted{};
+  VulkanCompletionToken directProducerCompletion{};
+  VulkanCompletionWait directOwnershipReturn{};
+  VkSemaphore directCompletionSemaphore{};
+  uint64_t directCompletionFloor{};
 };
+
+//! Call-scoped native destination facts, borrowed from the existing WSI owner.
+//! Not an output-pool handle or a presentation permit.
+struct VulkanWaylandDirectWriteTarget
+{
+  VulkanWaylandAcquiredImage acquired;
+  GraphicsExecutionContextIdentity executionContext;
+  VkImage image{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VkExtent2D extent{};
+  VkImageUsageFlags usage{};
+  VkImageLayout priorLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+  VkSemaphore renderFinishedSemaphore{};
+  VulkanCompletionWait ownershipReturn{};
+};
+
+class VulkanCommandPool;
+struct VulkanCommandRecording;
 
 //! Owns the nonblocking application/presentation state of one swapchain generation.
 class VulkanWaylandFrameLifecycle final
@@ -74,9 +102,67 @@ public:
       uint64_t timeout,
       VulkanWaylandAcquiredImage& acquired,
       uint64_t diagnosticOpportunityIdentity = 0) noexcept;
+  //! Early direct preparation may fall back to copy before issue. Track the exact
+  //! host-observable acquire so a revoked fallback cannot strand WSI ownership.
+  [[nodiscard]] VulkanWaylandFrameStatus AcquireForDirectPreparation(
+      VulkanWaylandSwapchain& swapchain, VulkanWaylandAcquiredImage& acquired) noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus RetireUnissuedDirectPreparation(
+      VulkanWaylandSwapchain& swapchain) noexcept;
   //! Observe and settle only the named already-acquired image; never acquire another.
   [[nodiscard]] VulkanWaylandFrameStatus ResumeAcquiredImage(
       VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept;
+  //! Once claimed, ordinary acquire/resume, copy submission and cancellation are blocked.
+  //! Call only after producer readiness and target identity have been established.
+  //! The swapchain owner reserves its own timeline and strictly increasing acquisition value.
+  //! The producer borrows that wait; callers cannot supply a return semaphore or value.
+  [[nodiscard]] VulkanWaylandFrameStatus ClaimDirectWrite(
+      VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired,
+      VulkanCompletionAuthority& completion, VulkanWaylandDirectWriteTarget& target) noexcept;
+  //! Return an exact, never-started claim to ordinary acquire ownership. This does
+  //! not release the native image or consume its acquire semaphore. The caller must
+  //! keep any wrapper native-held and must not have issued external work. A withdrawn
+  //! acquisition is copy/ordinary-retirement only; it cannot be claimed again.
+  [[nodiscard]] bool WithdrawUnissuedDirectWrite(
+      const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+      const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) noexcept;
+  //! Validate the exact claimed destination, including the current acquisition and return wait.
+  [[nodiscard]] bool MatchesDirectWriteTarget(
+      const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+      const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) const noexcept;
+  //! Consume the producer's exclusive write opportunity before releasing the wrapper.
+  [[nodiscard]] bool BeginDirectWriteProducer(
+      const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+      const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) noexcept;
+  //! Bind the exact accepted joined producer receipt; no substitute marker may present it.
+  [[nodiscard]] bool AcceptDirectWriteProducerCompletion(
+      const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+      const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn,
+      const VulkanGpuCompletionDependency& dependency) noexcept;
+  //! An unsuccessful producer must never be presented or returned to the copy path.
+  //! A recorded exact ownership-return marker can still authorize release-only settlement;
+  //! without one, keep the native ownership contained.
+  void ContainDirectWrite(const VulkanWaylandSwapchain& swapchain,
+      const VulkanWaylandDirectWriteTarget& target,
+      const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) noexcept;
+  //! Retire a direct write without presenting, including failed-but-returned content.
+  //! No additional GPU submission is made. The owner must first retire the exact
+  //! native-held libplacebo wrapper (including host-side readiness). The swapchain owns
+  //! the return timeline. Release uses only the marker already accepted by this owner;
+  //! the producer's transferable presentation receipt is not required.
+  [[nodiscard]] VulkanWaylandFrameStatus ReleaseCompletedDirectWrite(
+      VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+      const VulkanCompletionAuthority& completion) noexcept;
+  //! Submit an empty native command waiting on the existing producer completion marker
+  //! (which covers the exact destination hold and may also cover a GUI read hold).
+  //! The writer must have issued its hold in PRESENT_SRC_KHR. Signal render-finished
+  //! without consuming a second ownership-return semaphore. Retain the wrapper until
+  //! exact completion and wrapper readiness are observed; WSI retains the timeline.
+  //! Failure after submission attempt stays contained, never falls back to copying.
+  [[nodiscard]] VulkanWaylandFrameStatus SubmitDirectWriteHandoff(
+      VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired,
+      const VulkanGpuCompletionDependency& writerCompletion, VulkanCommandPool& commands,
+      VulkanCompletionAuthority& completion, VulkanCommandRecording& recording,
+      VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus MarkSubmitted(
       const VulkanWaylandAcquiredImage& acquired,
       const VulkanCompletionToken& token) noexcept;
@@ -104,6 +190,10 @@ public:
   [[nodiscard]] VulkanWaylandFrameStatus AbandonAcquired(
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
+  //! Detach the wrapper access pin only after the exact owner-recorded GPU marker.
+  [[nodiscard]] bool ObserveDirectWrapperCompletion(
+      VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired,
+      const VulkanCompletionAuthority& completion) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus CompleteSubmission(
       VulkanWaylandSwapchain& swapchain,
       const VulkanWaylandAcquiredImage& acquired) noexcept;
@@ -128,6 +218,14 @@ public:
   [[nodiscard]] VulkanWaylandPresentReleaseStatus WaitForPresentedReleases(
       VulkanWaylandSwapchain& swapchain) noexcept;
   [[nodiscard]] bool HasOutstandingPresentationOwnership() const noexcept;
+  //! A direct operation has lost its lawful non-terminal settlement proof. This is
+  //! a request for the existing final-shutdown path, never a release authorization.
+  [[nodiscard]] bool RequiresTerminalDirectWriteTeardown() const noexcept
+  {
+    return m_directTerminalTeardownRequired;
+  }
+  void ContainUncertainDirectHandoff(const VulkanWaylandAcquiredImage& acquired,
+                                    const VulkanCompletionToken& token) noexcept;
   //! Qualify the exact unsubmitted acquire (or a request with no acquired image).
   //! Independent, known queued presents retain their own release obligations and do not
   //! prevent cancellation. Submitted or uncertain work and unrelated acquired images do.
@@ -146,6 +244,9 @@ public:
 
 private:
   [[nodiscard]] bool MatchesSwapchain(const VulkanWaylandSwapchain& swapchain) const noexcept;
+  [[nodiscard]] bool MatchesDirectWriteIdentity(
+      const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+      const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) const noexcept;
   [[nodiscard]] VulkanWaylandFrameRecord* Find(uint32_t index) noexcept;
   [[nodiscard]] const VulkanWaylandFrameRecord* Find(uint32_t index) const noexcept;
   void TrackOwnerWsiObservation(uint32_t index) noexcept;
@@ -155,6 +256,8 @@ private:
   // remains the exact authority; this list only identifies work to observe.
   std::vector<uint32_t> m_ownerWsiObservations;
   std::size_t m_ownerWsiObservationCount{};
+  bool m_directTerminalTeardownRequired{};
+  std::optional<VulkanWaylandAcquiredImage> m_earlyDirectAcquire{};
   uint64_t m_generation{};
   VkSwapchainKHR m_swapchainIdentity{};
   uint64_t m_surfaceGeneration{};

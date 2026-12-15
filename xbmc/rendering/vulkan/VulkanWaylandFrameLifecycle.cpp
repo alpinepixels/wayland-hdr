@@ -1,4 +1,5 @@
 #include "VulkanWaylandFrameLifecycle.h"
+#include "VulkanCommandPool.h"
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
@@ -43,10 +44,13 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ResumeAcquiredImage(
       record->state != VulkanWaylandImageState::ACQUIRED ||
       acquired.swapchainGeneration != record->swapchainGeneration ||
       acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial ||
       acquired.acquireSemaphore != record->acquireSemaphore ||
       acquired.acquireFence != record->acquireFence ||
       acquired.acquireFenceIndex != record->acquireFenceIndex)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->directWriteClaimed)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
   const auto ready = swapchain.PollAcquireReady(acquired);
   if (ready == VulkanWaylandAcquireStatus::NOT_READY)
     return VulkanWaylandFrameStatus::ACQUIRE_PENDING;
@@ -73,10 +77,15 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
   {
     if (record.state != VulkanWaylandImageState::ACQUIRED)
       continue;
+    if (record.directWriteClaimed)
+      return VulkanWaylandFrameStatus::INVALID_STATE;
     acquired = {record.index, record.acquireSemaphore, record.swapchainGeneration,
-                record.imageGeneration, record.acquireFence, record.acquireFenceIndex};
+                record.imageGeneration, record.acquireFence, record.acquireFenceIndex,
+                record.acquireSerial};
     return ResumeAcquiredImage(swapchain, acquired);
   }
+  if (swapchain.HasActiveDirectWrappers())
+    return VulkanWaylandFrameStatus::NOT_READY;
   const auto status = swapchain.Acquire(semaphoreIndex, VK_NULL_HANDLE, timeout, acquired,
                                         diagnosticOpportunityIdentity);
   switch (status)
@@ -97,6 +106,15 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
        record->state != VulkanWaylandImageState::PRESENT_QUEUED &&
        record->state != VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN))
     return VulkanWaylandFrameStatus::STALE_GENERATION;
+  record->acquireSerial = acquired.acquireSerial;
+  record->directWriteWithdrawn = false;
+  record->directHandoffAttempted = false;
+  record->directWriteContained = false;
+  record->directProducerStarted = false;
+  record->directProducerCompletion = {};
+  record->directOwnershipReturn = {};
+  record->directCompletionSemaphore = VK_NULL_HANDLE;
+  record->directCompletionFloor = 0;
   record->acquireSemaphore = acquired.acquireSemaphore;
   record->acquireFence = acquired.acquireFence;
   record->acquireFenceIndex = acquired.acquireFenceIndex;
@@ -115,6 +133,334 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
                                                             : VulkanWaylandFrameStatus::SUCCESS;
 }
 
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::AcquireForDirectPreparation(
+    VulkanWaylandSwapchain& swapchain, VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  acquired = {};
+  // A non-issued acquisition must be releasable without a dummy queue submission.
+  if (!swapchain.HostObservableAcquireEnabled() || !swapchain.AcquiredImageReleaseEnabled())
+    return VulkanWaylandFrameStatus::INVALID_REQUEST;
+  const auto status = Acquire(swapchain, 0, 0, acquired);
+  if (acquired.IsValid() && acquired.acquireSerial)
+    m_earlyDirectAcquire = acquired;
+  return status;
+}
+
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::RetireUnissuedDirectPreparation(
+    VulkanWaylandSwapchain& swapchain) noexcept
+{
+  if (!m_earlyDirectAcquire)
+    return VulkanWaylandFrameStatus::SUCCESS;
+  const auto acquired = *m_earlyDirectAcquire;
+  auto* record = Find(acquired.index);
+  // A copy or direct submission may already have consumed this acquisition. Its
+  // existing command/presentation owner, not this early-acquire note, settles it.
+  if (!record || record->acquireSerial != acquired.acquireSerial ||
+      record->swapchainGeneration != acquired.swapchainGeneration ||
+      record->state != VulkanWaylandImageState::ACQUIRED)
+  {
+    m_earlyDirectAcquire.reset();
+    return VulkanWaylandFrameStatus::SUCCESS;
+  }
+  if (record->directWriteClaimed)
+    return VulkanWaylandFrameStatus::NOT_READY;
+  const auto ready = ResumeAcquiredImage(swapchain, acquired);
+  if (ready != VulkanWaylandFrameStatus::SUCCESS)
+    return ready;
+  const auto released = AbandonAcquired(swapchain, acquired);
+  if (released == VulkanWaylandFrameStatus::SUCCESS)
+  {
+    record->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    m_earlyDirectAcquire.reset();
+  }
+  else if (released == VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED)
+    m_directTerminalTeardownRequired = true;
+  return released;
+}
+
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ClaimDirectWrite(
+    VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandAcquiredImage& acquired,
+    VulkanCompletionAuthority& completion, VulkanWaylandDirectWriteTarget& target) noexcept
+{
+  target = {};
+  const auto& contract = swapchain.PresentationContract();
+  // A successfully written but no-longer-selected picture must be releasable without
+  // an unauthorized present. The copy route remains available without this capability.
+  if (!swapchain.AcquiredImageReleaseEnabled() ||
+      contract.signal != VulkanWaylandPresentationSignal::SDR_LINEAR ||
+      contract.requiredImageUsage != VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE ||
+      !contract.IsValidFor(swapchain.Format(), swapchain.ColorSpace()))
+    return VulkanWaylandFrameStatus::INVALID_REQUEST;
+  const auto ready = ResumeAcquiredImage(swapchain, acquired);
+  if (ready != VulkanWaylandFrameStatus::SUCCESS)
+    return ready;
+  auto* record = Find(acquired.index);
+  const auto image = swapchain.Image(acquired.index);
+  if (!record || record->directWriteClaimed || record->directWriteWithdrawn ||
+      image == VK_NULL_HANDLE ||
+      record->renderFinishedSemaphore == VK_NULL_HANDLE ||
+      (record->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+       record->layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  if (completion.ExecutionContext() != m_executionContext ||
+      completion.Device() != swapchain.Device() || completion.Semaphore() == VK_NULL_HANDLE ||
+      acquired.acquireSerial > completion.MaxTimelineSemaphoreValueDifference())
+    return VulkanWaylandFrameStatus::INVALID_REQUEST;
+  // A new timeline starts at zero. Subsequent claims of this exact image use its
+  // strictly increasing acquisition serial. Allocation failure leaves the acquisition
+  // unclaimed and available to the conventional copy path.
+  const auto semaphore = swapchain.ReserveDirectReturn(acquired);
+  if (semaphore == VK_NULL_HANDLE)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  const VulkanCompletionWait ownershipReturn{semaphore, acquired.acquireSerial};
+  record->directOwnershipReturn = ownershipReturn;
+  record->directCompletionSemaphore = completion.Semaphore();
+  record->directCompletionFloor = completion.LastAllocatedValue();
+  target = {acquired, m_executionContext, image, swapchain.Format(), swapchain.Extent(),
+            contract.requiredImageUsage, record->layout, record->renderFinishedSemaphore,
+            ownershipReturn};
+  record->directWriteClaimed = true;
+  return VulkanWaylandFrameStatus::SUCCESS;
+}
+
+bool VulkanWaylandFrameLifecycle::MatchesDirectWriteTarget(
+    const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) const noexcept
+{
+  return MatchesDirectWriteIdentity(swapchain, target, completion, ownershipReturn) &&
+         !Find(target.acquired.index)->directWriteContained;
+}
+
+bool VulkanWaylandFrameLifecycle::MatchesDirectWriteIdentity(
+    const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) const noexcept
+{
+  const auto& acquired = target.acquired;
+  const auto* record = Find(acquired.index);
+  return MatchesSwapchain(swapchain) && record &&
+         record->state == VulkanWaylandImageState::ACQUIRED && record->directWriteClaimed &&
+         !record->directHandoffAttempted &&
+         acquired.swapchainGeneration == m_generation &&
+         acquired.imageGeneration == record->imageGeneration && acquired.acquireSerial != 0 &&
+         acquired.acquireSerial == record->acquireSerial &&
+         acquired.acquireSemaphore == record->acquireSemaphore &&
+         acquired.acquireFence == record->acquireFence &&
+         acquired.acquireFenceIndex == record->acquireFenceIndex &&
+         target.executionContext == m_executionContext &&
+         target.image == swapchain.Image(acquired.index) && target.image != VK_NULL_HANDLE &&
+         target.format == swapchain.Format() && target.extent.width == swapchain.Extent().width &&
+         target.extent.height == swapchain.Extent().height &&
+         target.usage == swapchain.PresentationContract().requiredImageUsage &&
+         target.priorLayout == record->layout &&
+         target.renderFinishedSemaphore == record->renderFinishedSemaphore &&
+         target.ownershipReturn == record->directOwnershipReturn &&
+         ownershipReturn == record->directOwnershipReturn &&
+         completion.ExecutionContext() == m_executionContext &&
+         completion.Device() == swapchain.Device() &&
+         completion.Semaphore() == record->directCompletionSemaphore;
+}
+
+bool VulkanWaylandFrameLifecycle::WithdrawUnissuedDirectWrite(
+    const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) noexcept
+{
+  if (!MatchesDirectWriteTarget(swapchain, target, completion, ownershipReturn))
+    return false;
+  auto* record = Find(target.acquired.index);
+  if (record->directProducerStarted || record->directProducerCompletion.IsValid())
+    return false;
+  // Keep the original acquire, semaphore, layout and predecessor release facts.
+  // No GPU work was admitted; the ordinary executor can resume this acquisition.
+  record->directWriteClaimed = false;
+  record->directWriteWithdrawn = true;
+  record->directOwnershipReturn = {};
+  record->directCompletionSemaphore = VK_NULL_HANDLE;
+  record->directCompletionFloor = 0;
+  return true;
+}
+
+bool VulkanWaylandFrameLifecycle::BeginDirectWriteProducer(
+    const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) noexcept
+{
+  if (!MatchesDirectWriteTarget(swapchain, target, completion, ownershipReturn))
+    return false;
+  auto* record = Find(target.acquired.index);
+  if (record->directProducerStarted)
+    return false;
+  record->directProducerStarted = true;
+  return true;
+}
+
+bool VulkanWaylandFrameLifecycle::AcceptDirectWriteProducerCompletion(
+    const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn,
+    const VulkanGpuCompletionDependency& dependency) noexcept
+{
+  if (!MatchesDirectWriteTarget(swapchain, target, completion, ownershipReturn))
+    return false;
+  auto* record = Find(target.acquired.index);
+  const auto& token = dependency.Token();
+  if (!record->directProducerStarted || record->directProducerCompletion.IsValid() ||
+      !dependency.WaitsFor(ownershipReturn) || token.executionContext != m_executionContext ||
+      token.semaphore != completion.Semaphore() || token.queue != completion.QueueCoordinate() ||
+      token.timelineValue <= record->directCompletionFloor ||
+      token.timelineValue > completion.LastAllocatedValue())
+    return false;
+  record->directProducerCompletion = token;
+  return true;
+}
+
+void VulkanWaylandFrameLifecycle::ContainDirectWrite(
+    const VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion, VulkanCompletionWait ownershipReturn) noexcept
+{
+  if (MatchesDirectWriteTarget(swapchain, target, completion, ownershipReturn) &&
+      Find(target.acquired.index)->directProducerStarted)
+  {
+    auto* record = Find(target.acquired.index);
+    record->directWriteContained = true;
+    // A failed render with an accepted return marker is still releasable. A
+    // started write without that proof must not silently wedge retirement.
+    if (!record->directProducerCompletion.IsValid())
+      m_directTerminalTeardownRequired = true;
+  }
+}
+
+void VulkanWaylandFrameLifecycle::ContainUncertainDirectHandoff(
+    const VulkanWaylandAcquiredImage& acquired, const VulkanCompletionToken& token) noexcept
+{
+  const auto* record = Find(acquired.index);
+  if (record && acquired.swapchainGeneration == m_generation &&
+      acquired.imageGeneration == record->imageGeneration && acquired.acquireSerial != 0 &&
+      acquired.acquireSerial == record->acquireSerial && record->directHandoffAttempted &&
+      record->directProducerStarted && token.IsValid() && token == record->completion)
+    m_directTerminalTeardownRequired = true;
+}
+
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ReleaseCompletedDirectWrite(
+    VulkanWaylandSwapchain& swapchain, const VulkanWaylandDirectWriteTarget& target,
+    const VulkanCompletionAuthority& completion) noexcept
+{
+  const auto& acquired = target.acquired;
+  auto* record = Find(acquired.index);
+  if (!record || !MatchesDirectWriteIdentity(swapchain, target, completion,
+                                              record->directOwnershipReturn))
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  if (!record->directProducerStarted || !record->directProducerCompletion.IsValid() ||
+      record->presentOperation || record->completion.IsValid())
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  // Acceptance already established the exact return wait, execution identity and
+  // marker generation. No caller-supplied receipt can replace that owner fact.
+  const auto observed = completion.Poll(record->directProducerCompletion);
+  if (observed == VulkanCompletionPollStatus::PENDING)
+    return VulkanWaylandFrameStatus::NOT_READY;
+  if (observed != VulkanCompletionPollStatus::COMPLETE)
+  {
+    m_directTerminalTeardownRequired = true;
+    return observed == VulkanCompletionPollStatus::DEVICE_LOST
+               ? VulkanWaylandFrameStatus::DEVICE_LOST
+               : VulkanWaylandFrameStatus::INVALID_STATE;
+  }
+  if (!swapchain.SettleDirectWrapper(acquired))
+  {
+    m_directTerminalTeardownRequired = true;
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  }
+  // The exact completed ownership-return dependency covers consumption of the acquire
+  // wait. No native handoff was issued, hence no render-finished wait was submitted.
+  // Use the existing exact release operation; it also replaces the unused semaphore.
+  if (swapchain.ReleaseAcquiredImage(acquired, true, false) !=
+      VulkanWaylandAcquiredReleaseStatus::RELEASED)
+  {
+    m_directTerminalTeardownRequired = true;
+    return VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED;
+  }
+  record->renderFinishedSemaphore = swapchain.RenderFinishedSemaphore(acquired.index);
+  record->acquireSemaphore = VK_NULL_HANDLE;
+  record->acquireFence = VK_NULL_HANDLE;
+  record->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  record->state = VulkanWaylandImageState::FREE;
+  record->presentEnqueue = VulkanWaylandPresentEnqueueDisposition::UNKNOWN;
+  record->directWriteClaimed = false;
+  record->directWriteContained = false;
+  record->directProducerStarted = false;
+  record->directProducerCompletion = {};
+  record->directOwnershipReturn = {};
+  record->directCompletionSemaphore = VK_NULL_HANDLE;
+  record->directCompletionFloor = 0;
+  return VulkanWaylandFrameStatus::SUCCESS;
+}
+
+VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::SubmitDirectWriteHandoff(
+    VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanGpuCompletionDependency& writerCompletion,
+    VulkanCommandPool& commands,
+    VulkanCompletionAuthority& completion,
+    VulkanCommandRecording& recording,
+    VulkanCompletionToken& token) noexcept
+{
+  auto* record = Find(acquired.index);
+  if (!MatchesSwapchain(swapchain) || !record || acquired.swapchainGeneration != m_generation ||
+      acquired.imageGeneration != record->imageGeneration || acquired.acquireSerial == 0 ||
+      acquired.acquireSerial != record->acquireSerial ||
+      acquired.acquireSemaphore != record->acquireSemaphore ||
+      acquired.acquireFence != record->acquireFence ||
+      acquired.acquireFenceIndex != record->acquireFenceIndex)
+    return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->state != VulkanWaylandImageState::ACQUIRED || !record->directWriteClaimed ||
+      record->directHandoffAttempted || record->directWriteContained ||
+      !record->directProducerStarted || !record->directProducerCompletion.IsValid() ||
+      record->directProducerCompletion != writerCompletion.Token() ||
+      recording.IsValid() || token.IsValid() ||
+      !writerCompletion.WaitsFor(record->directOwnershipReturn) ||
+      writerCompletion.Token().executionContext != m_executionContext ||
+      writerCompletion.Token().semaphore != record->directCompletionSemaphore ||
+      writerCompletion.Token().semaphore != completion.Semaphore() ||
+      writerCompletion.Token().queue != completion.QueueCoordinate() ||
+      writerCompletion.Token().timelineValue <= record->directCompletionFloor ||
+      writerCompletion.Token().timelineValue > completion.LastAllocatedValue() ||
+      completion.ExecutionContext() != m_executionContext ||
+      completion.Device() != swapchain.Device() ||
+      commands.QueueCoordinate() != completion.QueueCoordinate())
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  if (commands.Begin(recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
+    return VulkanWaylandFrameStatus::NOT_READY;
+  if (commands.End(recording, m_executionContext) != VulkanCommandEndStatus::SUCCESS)
+  {
+    // End did not submit anything. If the recording can be reset, leave the
+    // exact returned image releasable rather than manufacturing an issued handoff.
+    if (commands.Abort(recording, m_executionContext) == VulkanCommandAbortStatus::SUCCESS)
+      recording = {};
+    else
+    {
+      record->directHandoffAttempted = true; // unretired command remains contained
+      m_directTerminalTeardownRequired = true;
+    }
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  }
+  const VulkanTimelineSemaphoreWait wait{&writerCompletion, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
+  const VulkanBinarySemaphoreSignal signal{record->renderFinishedSemaphore};
+  const VulkanCommandSubmitSynchronization sync{nullptr, 0, &signal, 1, &wait, 1};
+  record->directHandoffAttempted = true;
+  if (commands.Submit(recording, m_executionContext, completion, sync, token) !=
+      VulkanCommandSubmitStatus::SUCCESS)
+  {
+    // The command pool retains the failed submission/marker obligation. Do not
+    // manufacture a completion or release a potentially signalled binary semaphore.
+    m_directTerminalTeardownRequired = true;
+    return VulkanWaylandFrameStatus::INVALID_STATE;
+  }
+  record->completion = token;
+  record->completion.presentationGeneration = m_generation;
+  record->directWriteClaimed = false;
+  record->state = VulkanWaylandImageState::SUBMITTED;
+  // Actual presentation, release and completion observation remain with this owner.
+  return VulkanWaylandFrameStatus::SUCCESS;
+}
+
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::MarkSubmitted(
     const VulkanWaylandAcquiredImage& acquired,
     const VulkanCompletionToken& token) noexcept
@@ -122,9 +468,11 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::MarkSubmitted(
   auto* record = Find(acquired.index);
   if (!record || acquired.swapchainGeneration != m_generation ||
       acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial ||
       token.presentationGeneration != m_generation)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
-  if (record->state != VulkanWaylandImageState::ACQUIRED || !token.IsValid())
+  if (record->state != VulkanWaylandImageState::ACQUIRED || record->directWriteClaimed ||
+      !token.IsValid())
     return VulkanWaylandFrameStatus::INVALID_STATE;
   record->completion = token;
   record->state = VulkanWaylandImageState::SUBMITTED;
@@ -160,8 +508,9 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
   };
   operation = {};
   auto* record = Find(acquired.index);
-  if (!record || acquired.swapchainGeneration != m_generation ||
-      acquired.imageGeneration != record->imageGeneration)
+  if (!MatchesSwapchain(swapchain) || !record || acquired.swapchainGeneration != m_generation ||
+      acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial)
     return finish(VulkanWaylandFrameStatus::STALE_GENERATION, operation);
   if (record->state != VulkanWaylandImageState::SUBMITTED)
     return finish(VulkanWaylandFrameStatus::INVALID_STATE, operation);
@@ -368,7 +717,8 @@ bool VulkanWaylandFrameLifecycle::CanCancelExactUnsubmittedAcquire(
     {
       if (!acquired.IsValid() || foundExactAcquire || record.index != acquired.index ||
           record.swapchainGeneration != acquired.swapchainGeneration ||
-          record.imageGeneration != acquired.imageGeneration ||
+          record.imageGeneration != acquired.imageGeneration || record.directWriteClaimed ||
+          acquired.acquireSerial == 0 || acquired.acquireSerial != record.acquireSerial ||
           acquired.swapchainGeneration != m_generation ||
           acquired.acquireSemaphore != record.acquireSemaphore ||
           acquired.acquireFence != record.acquireFence ||
@@ -423,10 +773,13 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::PollAcquiredPresentRelease
       record->state != VulkanWaylandImageState::ACQUIRED ||
       acquired.swapchainGeneration != record->swapchainGeneration ||
       acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial ||
       acquired.acquireSemaphore != record->acquireSemaphore ||
       acquired.acquireFence != record->acquireFence ||
       acquired.acquireFenceIndex != record->acquireFenceIndex)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->directWriteClaimed)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
   if (!record->presentOperation)
     return VulkanWaylandFrameStatus::SUCCESS;
   if (!record->presentOperation->releaseFenceRequired)
@@ -450,6 +803,10 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::PollAcquiredPresentRelease
   if (swapchain.ResetPresentFenceForReuse(identity) !=
       VulkanWaylandPresentReleaseStatus::RELEASED)
     return VulkanWaylandFrameStatus::PRESENT_RELEASE_FAILED;
+  // Exact predecessor present release (and fence reset) ends the previous image
+  // use. Its submission marker cannot be an obligation of this new acquisition.
+  // In particular, a prior conventional copy may have left its marker here.
+  record->completion = {};
   record->presentOperation.reset();
   return VulkanWaylandFrameStatus::SUCCESS;
 }
@@ -459,9 +816,10 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::RetireOnReacquisition(
 {
   auto* record = Find(acquired.index);
   if (!record || acquired.swapchainGeneration != m_generation ||
-      acquired.imageGeneration != record->imageGeneration)
+      acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
-  if (record->state != VulkanWaylandImageState::ACQUIRED)
+  if (record->state != VulkanWaylandImageState::ACQUIRED || record->directWriteClaimed)
     return VulkanWaylandFrameStatus::INVALID_STATE;
   record->completion = {};
   record->acquireFence = VK_NULL_HANDLE;
@@ -474,9 +832,10 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::AbandonAcquired(
 {
   auto* record = Find(acquired.index);
   if (!record || acquired.swapchainGeneration != m_generation ||
-      acquired.imageGeneration != record->imageGeneration)
+      acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
-  if (record->state != VulkanWaylandImageState::ACQUIRED)
+  if (record->state != VulkanWaylandImageState::ACQUIRED || record->directWriteClaimed)
     return VulkanWaylandFrameStatus::INVALID_STATE;
   // An unsubmitted acquire has no queue wait that could consume a binary semaphore.
   // Host acquire readiness alone also cannot release a preceding native present.
@@ -502,15 +861,33 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::AbandonAcquired(
   return VulkanWaylandFrameStatus::SUCCESS;
 }
 
+bool VulkanWaylandFrameLifecycle::ObserveDirectWrapperCompletion(
+    VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired,
+    const VulkanCompletionAuthority& completion) noexcept
+{
+  const auto* record = Find(acquired.index);
+  return MatchesSwapchain(swapchain) && record &&
+         acquired.swapchainGeneration == m_generation &&
+         acquired.imageGeneration == record->imageGeneration && acquired.acquireSerial != 0 &&
+         acquired.acquireSerial == record->acquireSerial &&
+         record->directProducerStarted && record->directProducerCompletion.IsValid() &&
+         completion.ExecutionContext() == m_executionContext &&
+         completion.Device() == swapchain.Device() &&
+         completion.Poll(record->directProducerCompletion) == VulkanCompletionPollStatus::COMPLETE &&
+         swapchain.SettleDirectWrapper(acquired);
+}
+
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
     VulkanWaylandSwapchain& swapchain,
     const VulkanWaylandAcquiredImage& acquired) noexcept
 {
   auto* record = Find(acquired.index);
   if (!record || acquired.swapchainGeneration != m_generation ||
-      acquired.imageGeneration != record->imageGeneration)
+      acquired.imageGeneration != record->imageGeneration ||
+      acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
-  if (record->state == VulkanWaylandImageState::PRESENT_QUEUED)
+  if (record->state == VulkanWaylandImageState::PRESENT_QUEUED ||
+      record->state == VulkanWaylandImageState::PRESENT_RELEASED)
   {
     record->completion = {};
     return VulkanWaylandFrameStatus::SUCCESS;
@@ -568,6 +945,8 @@ void VulkanWaylandFrameLifecycle::ProgressAcceptedWsi(
         if (record.swapchainGeneration != m_generation ||
             swapchain.ImageGeneration(record.index) != record.imageGeneration)
           return false; // preserve unresolved identity; never authorize release
+        if (record.directWriteClaimed)
+          return true; // claim required exact acquire and predecessor readiness
         const bool acquired = record.state == VulkanWaylandImageState::ACQUIRED;
         const bool knownPresent =
             (acquired || record.state == VulkanWaylandImageState::PRESENT_QUEUED) &&
@@ -584,7 +963,8 @@ void VulkanWaylandFrameLifecycle::ProgressAcceptedWsi(
         {
           const VulkanWaylandAcquiredImage image{
               record.index, record.acquireSemaphore, record.swapchainGeneration,
-              record.imageGeneration, record.acquireFence, record.acquireFenceIndex};
+              record.imageGeneration, record.acquireFence, record.acquireFenceIndex,
+              record.acquireSerial};
           if (!record.completion.IsValid() && (!record.presentOperation || knownPresent))
           {
             const auto status = ResumeAcquiredImage(swapchain, image);
@@ -616,7 +996,8 @@ void VulkanWaylandFrameLifecycle::ProgressAcceptedWsi(
 bool VulkanWaylandFrameLifecycle::CanDestroyForDestructiveActivation(
     VulkanWaylandSwapchain& swapchain) noexcept
 {
-  if (!swapchain.IsValid() || swapchain.Generation() != m_generation)
+  if (!swapchain.IsValid() || swapchain.Generation() != m_generation ||
+      swapchain.HasActiveDirectWrappers())
     return false;
   for (const auto& record : m_records)
   {

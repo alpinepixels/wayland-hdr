@@ -1346,6 +1346,14 @@ bool VulkanRuntimeBundle::ProgressQuiesce() noexcept
   if (m_frameCoordinator)
     static_cast<void>(m_frameCoordinator->ProgressQueuedVideoGuiPreparationForDetach());
 
+  if (m_native.wayland && m_native.wayland->Target().IsReady() &&
+      (!m_native.presentation || !m_native.presentation->Coordinator().IsPending()) &&
+      (!m_frameCoordinator || !m_frameCoordinator->HasDirectJoinedPreparation()))
+  {
+    auto& target = m_native.wayland->Target();
+    static_cast<void>(target.Lifecycle()->RetireUnissuedDirectPreparation(*target.Swapchain()));
+  }
+
   // A pending SDR presentation keeps its own publication read lease. Keep the transaction pin
   // until that consumer has completed or been cancelled; afterward the candidate is terminal
   // and the pin must not hold output-pool retirement open.
@@ -4057,6 +4065,11 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
   if (presentation && presentation->IsPending())
     ReconcilePendingSdrPresentation(*presentation, diagnosticOpportunityIdentity);
 
+  // Direct preparation owns its native image until the shared executor accepts it
+  // or the preparation lane releases it. Do not start a competing copy/GUI output.
+  if (m_frameCoordinator->HasDirectJoinedPreparation())
+    return false;
+
   // A completed SDR publication that has no accepted presentation request is still a runtime
   // output-pool obligation. In DRAIN, retire only its existing publication/lease; do not turn it
   // into a new Wayland submission. The publication's retirement contract preserves outstanding
@@ -5253,6 +5266,57 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
   auto* const sdrPublication = candidateSdrPublication
                                    ? candidateSdrPublication
                                    : m_native.output ? &m_native.output->Publication() : nullptr;
+
+  if (m_frameCoordinator && m_frameCoordinator->HasDirectJoinedPreparation())
+  {
+    const auto ready = m_frameCoordinator->ObserveReadyDirectJoinedOutput();
+    if (!ready || mode != NativeFrameProgressMode::PRESENTATION_OWNER || !IsActive() ||
+        !m_videoFrameExpected || candidateSdrPublication || !presentationFeedbackId ||
+        !beforeNativePresent || !feedbackOwner.beginIssue || !permitCallbacks.reserveIssue ||
+        !presentation || presentation->IsPending() || !m_native.wayland || !Foundation())
+      return result;
+    const auto& native = m_native.wayland->Target().Identity();
+    if (ready->outputTransformGeneration != m_outputTransformGeneration ||
+        ready->realizationGeneration != m_realizationGeneration ||
+        ready->ticket.runtimeOwnerIdentity != m_ownerInstanceIdentity.value ||
+        ready->ticket.runtimeGeneration != m_generation ||
+        ready->ticket.presentationTargetGeneration != native.presentationGeneration ||
+        ready->ticket.presentationTargetIdentity != m_presentationTargetIdentity)
+    {
+      m_frameCoordinator->FinishDirectJoinedPresentation(false);
+      return result;
+    }
+    VulkanSdrWaylandPresentationRequest request;
+    request.targetIdentity = m_presentationTargetIdentity;
+    request.targetGeneration = {native.presentationGeneration};
+    request.geometry = m_native.wayland->Geometry();
+    request.surfaceIdentity = native.surface;
+    request.drawableGeneration = native.drawable;
+    request.realization = m_native.wayland->Realization();
+    request.executionContext = Foundation()->Device().ExecutionContext();
+    request.realizationGeneration = m_realizationGeneration;
+    request.diagnosticOpportunityIdentity = diagnosticOpportunityIdentity;
+    request.presentationFeedbackId = presentationFeedbackId;
+    request.beforeNativePresent = beforeNativePresent;
+    request.feedbackOwner = feedbackOwner;
+    request.videoPermitCallbacks = permitCallbacks;
+    request.linearDescription = m_candidateImageDescription;
+    const auto receipt = presentation->PresentDirect(request, ready->acquired, ready->dependency,
+        ready->ticket, ready->outputTransformGeneration);
+    const bool submitted = receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
+                           receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL;
+    m_frameCoordinator->FinishDirectJoinedPresentation(submitted || presentation->IsPending());
+    result.nativePresentOperation = receipt.nativePresentOperation;
+    result.presentation = submitted ? VulkanNativePresentationDisposition::SUBMITTED
+                                    : VulkanNativePresentationDisposition::FAILED;
+    if (submitted)
+      result.submittedVideoWorkTicket = ready->ticket;
+    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+        "VULKAN-F15-DIRECT phase=NATIVE ticket={} swapchain={} index={} serial={} feedback={} result={}",
+        ready->ticket.identity.value, ready->acquired.swapchainGeneration, ready->acquired.index,
+        ready->acquired.acquireSerial, presentationFeedbackId, static_cast<int>(receipt.result));
+    return result;
+  }
 
   const auto recordSdrDecision = [this, diagnosticOpportunityIdentity, presentationFeedbackId,
                                   mode, presentation](uint16_t reason,

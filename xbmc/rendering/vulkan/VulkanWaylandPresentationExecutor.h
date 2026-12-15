@@ -110,7 +110,27 @@ public:
                                     VulkanQueueCoordinate presentQueue,
                                     GraphicsExecutionContextIdentity identity,
                                     VulkanWaylandPresentationNativeApi api = {}) noexcept;
+  //! Direct transport has no completed SDR output-pool publication or read lease.
+  VulkanWaylandPresentationExecutor(VulkanWaylandSwapchain& swapchain,
+                                    VulkanWaylandFrameLifecycle& lifecycle,
+                                    VulkanCommandPool& commandPool,
+                                    VulkanCompletionAuthority& completion,
+                                    VulkanQueueAuthority& queueAuthority,
+                                    VulkanQueueCoordinate presentQueue,
+                                    GraphicsExecutionContextIdentity identity) noexcept;
   ~VulkanWaylandPresentationExecutor();
+
+  //! Issue the exact accepted producer write. The caller retains wrapper/return semaphore
+  //! until completion and wrapper readiness. For video, supply the selected work ticket and
+  //! transform generation plus the existing video permit callbacks and feedback owner.
+  //! Direct video always requires a selected ticket; there is no permit-free entry.
+  [[nodiscard]] VulkanWaylandPresentationStatus ExecuteDirect(
+      const VulkanWaylandAcquiredImage& acquired,
+      const VulkanGpuCompletionDependency& writerCompletion,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      uint64_t outputTransformGeneration,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
 
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
                                                         uint64_t timeout = 0,
@@ -127,8 +147,10 @@ public:
     return m_state == VulkanWaylandPresentationStatus::PENDING ||
            m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
            m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
-           m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED;
+           m_state == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_BLOCKED ||
+           (!m_publication && m_state == VulkanWaylandPresentationStatus::CONTAINED);
   }
+  [[nodiscard]] bool IsDirect() const noexcept { return m_publication == nullptr; }
   [[nodiscard]] bool HasSourceReadLease() const noexcept { return m_read.IsValid(); }
   [[nodiscard]] VulkanWaylandPresentationStatus Status() const noexcept { return m_state; }
   [[nodiscard]] uint64_t DiagnosticOpportunityIdentity() const noexcept
@@ -183,6 +205,10 @@ private:
     return VulkanWaylandPresentationStatus::INVALID_INPUT;
   }
   void Contain(bool submitted) noexcept;
+  [[nodiscard]] std::optional<VulkanWaylandFrameStatus> PresentSubmitted(
+      const KODI::VIDEO::VideoPresentationWorkTicket* ticket,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+      VulkanWaylandPresentOperation& presentOperation) noexcept;
   VulkanCompletedSdrOutputPublication* m_publication{};
   VulkanWaylandSwapchain* m_swapchain{};
   VulkanWaylandFrameLifecycle* m_lifecycle{};
@@ -203,6 +229,7 @@ private:
   std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> m_videoPermitOutput;
   KODI::VIDEO::VideoPresentationPermitCallbacks m_videoPermitCallbacks;
   bool m_acquireAttempted{};
+  bool m_directCommandComplete{};
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};

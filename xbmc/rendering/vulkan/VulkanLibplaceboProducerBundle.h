@@ -6,6 +6,7 @@
 #include "VulkanGuiTargetPool.h"
 #include "VulkanOutputTargetPool.h"
 #include "VulkanOutputTransformContract.h"
+#include "VulkanWaylandPresentationTarget.h"
 #include "VulkanLibplaceboRenderTargetProvider.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboCompletion.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboFrameImporter.h"
@@ -93,14 +94,23 @@ struct VulkanJoinedProducerOutputBinding
   }
 };
 
-//! The existing runtime owner supplies the already selected, full-canvas GUI and output
-//! leases. This is a call-scoped borrow of its ownership, not an output selection authority.
-//! The output lease remains with that owner through completion and selection.
+//! Exact native borrow. WSI owns the cached wrapper and return wait. The producer
+//! resolves the wrapper through its existing backend; no caller-supplied texture.
+struct VulkanJoinedProducerDirectDestination
+{
+  const VulkanWaylandPresentationTarget& owner;
+  VulkanWaylandFrameLifecycle& lifecycle;
+  VulkanWaylandSwapchain& swapchain;
+  VulkanWaylandDirectWriteTarget target;
+};
+
+//! Call-scoped borrow of the selected GUI and exactly one destination. Neither
+//! form grants presentation selection authority. Direct WSI has no pool lease.
 struct VulkanJoinedProducerDestination
 {
   VulkanGuiTargetPool& guiPool;
   VulkanGuiCompletedTargetLease& gui;
-  VulkanOutputTargetLease& output;
+  VulkanOutputTargetLease* output{};
   KODI::VIDEO::VideoPresentationWorkTicket ticket;
   VulkanGuiCurrentContentIdentity guiContent;
   VulkanOutputTargetHandle outputHandle;
@@ -113,6 +123,7 @@ struct VulkanJoinedProducerDestination
   std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget{};
   // Set only by the exact geometry preparation owner. Absent means full canvas.
   std::optional<KODI::VIDEO::TargetPixelBounds> videoRectangle{};
+  const VulkanJoinedProducerDirectDestination* direct{};
 };
 
 //! Producer completion only; does not grant selection/adoption or native presentation.
@@ -129,6 +140,10 @@ struct VulkanJoinedProducerCompletion
   float guiReferenceWhiteNits{};
   std::optional<bool> qualifiedRpuRenderInputAttached;
   VulkanJoinedProducerOutputBinding binding;
+  std::optional<KODI::VIDEO::VideoPresentationDirectOutputIdentity> directOutput{};
+  std::optional<VulkanGpuCompletionDependency> directDependency{};
+  //! Revocation removes presentation authority, not the acquired-image release obligation.
+  bool directReleaseOnly{};
 
   //! Product identity only, never a scheduler permit or a new completion authority.
   [[nodiscard]] bool Matches(const VulkanOutputTargetView& view,
@@ -139,7 +154,7 @@ struct VulkanJoinedProducerCompletion
                              uint64_t transformGeneration,
                              uint64_t realizationGeneration) const noexcept
   {
-    return binding.IsValid() && view.IsValid() && ticket.IsValid() && work.IsValid() &&
+    return !directOutput && !directDependency && binding.IsValid() && view.IsValid() && ticket.IsValid() && work.IsValid() &&
            work.resource.primaryHandle == std::optional{ticket.handle} &&
            work.fieldRealization.field == KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL &&
            work.fieldRealization.pass == KODI::VIDEO::LIBPLACEBO::RendererFieldPass::FRAME &&
@@ -305,6 +320,10 @@ public:
   [[nodiscard]] std::optional<VulkanJoinedProducerCompletion> TakeJoinedCompletion(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const VulkanOutputTargetHandle& output) noexcept;
+  //! Transfer terminal direct-write evidence once, never as an offscreen publication.
+  [[nodiscard]] std::optional<VulkanJoinedProducerCompletion> TakeDirectJoinedCompletion(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const KODI::VIDEO::VideoPresentationDirectOutputIdentity& output) noexcept;
 
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetResource* Target() const noexcept;
 

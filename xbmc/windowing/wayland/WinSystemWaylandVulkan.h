@@ -732,6 +732,8 @@ private:
   };
   [[nodiscard]] PresentationTimingObservation ReadPresentationTiming() const noexcept;
   [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs, int64_t learnedLeadNs) const noexcept;
+  void UpdateSelectedVideoLatch(std::optional<VideoPictureIdentity> selectedSource,
+                                bool retainedNearDueSelected) noexcept;
   [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
       const VideoPictureIdentity& source, bool samplePreparation = true) noexcept;
   [[nodiscard]] bool CanServiceSteadyStateOwnerRuntime() noexcept;
@@ -760,7 +762,8 @@ private:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
       const KODI::VIDEO::VideoPresentationInfo& presentation,
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& requiredPendingProducer =
-          std::nullopt) noexcept;
+          std::nullopt,
+      bool serviceDirectSelection = false) noexcept;
   void PublishCurrentVideoFrame(
       bool* reconciledCurrentT = nullptr,
       bool recordCurrentTReconciliation = false,
@@ -1080,6 +1083,8 @@ private:
     bool consumed{};
   };
   std::vector<FinalShutdownFoundationAuthority> m_finalShutdownAuthorities;
+  bool RequestTerminalDirectWriteShutdown() noexcept;
+  bool m_directTerminalShutdownPosted{};
   bool m_finalShutdownRequested{};
   bool m_finalWindowDestructionPrepared{};
   CRenderManager* m_renderManager{};

@@ -300,8 +300,76 @@ using namespace KODI::RENDERING::VULKAN;
 CVulkanLibplaceboOutputRenderExecution::CVulkanLibplaceboOutputRenderExecution(
     VulkanLibplaceboBackend& backend, VulkanCompletionAuthority& completion,
     VulkanOutputTargetLease& output, VulkanGuiLibplaceboReadAccess& gui, pl_tex texture) noexcept
-  : m_backend(backend), m_completion(completion), m_output(output), m_gui(gui), m_texture(texture)
+  : m_backend(backend), m_completion(completion), m_output(&output), m_gui(gui), m_texture(texture)
 {
+}
+
+CVulkanLibplaceboOutputRenderExecution::CVulkanLibplaceboOutputRenderExecution(
+    VulkanLibplaceboBackend& backend, VulkanCompletionAuthority& completion,
+    VulkanWaylandFrameLifecycle& lifecycle, VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandDirectWriteTarget& direct,
+    VulkanGuiLibplaceboReadAccess& gui, pl_tex texture) noexcept
+  : m_backend(backend), m_completion(completion), m_lifecycle(&lifecycle), m_swapchain(&swapchain),
+    m_direct(direct), m_gui(gui), m_texture(texture)
+{
+}
+
+uint64_t CVulkanLibplaceboOutputRenderExecution::TargetGeneration() const noexcept
+{
+  // WSI image identity is only the render-core target identity. Exact acquisition
+  // identity is separately checked against the lifecycle at every handoff boundary.
+  return m_direct ? m_direct->acquired.imageGeneration : m_output->Handle().targetGeneration;
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::MatchesDirectClaim() const noexcept
+{
+  return m_direct && m_lifecycle && m_swapchain &&
+      m_backend.ExecutionContext() == m_completion.ExecutionContext() &&
+      m_lifecycle->MatchesDirectWriteTarget(*m_swapchain, *m_direct, m_completion, m_direct->ownershipReturn);
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::MatchesOutputWrite(pl_tex texture) const noexcept
+{
+  if (m_output)
+    return m_output->MatchesLibplaceboWrite(m_backend, m_completion, texture);
+  if (!MatchesDirectClaim() || !texture || texture != m_texture || m_directReleased ||
+      m_backend.DirectImageTexture(*m_swapchain, *m_direct) != texture ||
+      !IsLibplaceboRenderTargetTextureCompatible(LibplaceboRenderTargetFormat::FLOAT_RGBA_16,
+                                                texture))
+    return false;
+  VkFormat format{};
+  VkImageUsageFlags usage{};
+  return pl_vulkan_unwrap(m_backend.Gpu(), texture, &format, &usage) == m_direct->image &&
+      format == m_direct->format && usage == m_direct->usage &&
+      texture->params.w == static_cast<int>(m_direct->extent.width) &&
+      texture->params.h == static_cast<int>(m_direct->extent.height);
+}
+
+bool CVulkanLibplaceboOutputRenderExecution::ReturnOutputWrite() noexcept
+{
+  if (m_output)
+    return m_output->ReturnLibplaceboWrite();
+  if (!MatchesDirectClaim() || !m_directReleased || m_directReturned)
+    return false;
+  m_directReturned = m_backend.HoldDirectImage(*m_swapchain, *m_direct);
+  return m_directReturned;
+}
+
+std::optional<VulkanCompletionWait> CVulkanLibplaceboOutputRenderExecution::ReturnedOutputWait() const noexcept
+{
+  if (m_output)
+    return m_output->ReturnedLibplaceboWriteWait(m_completion);
+  if (m_directReturned && MatchesDirectClaim())
+    return m_direct->ownershipReturn;
+  return std::nullopt;
+}
+
+void CVulkanLibplaceboOutputRenderExecution::ContainOutput() noexcept
+{
+  if (m_output && m_output->IsValid())
+    static_cast<void>(m_output->ContainAfterIssue());
+  else if (m_direct && m_lifecycle && m_swapchain)
+    m_lifecycle->ContainDirectWrite(*m_swapchain, *m_direct, m_completion, m_direct->ownershipReturn);
 }
 
 CVulkanLibplaceboOutputRenderExecution::~CVulkanLibplaceboOutputRenderExecution()
@@ -315,9 +383,9 @@ bool CVulkanLibplaceboOutputRenderExecution::ValidateTarget(
   if (!context)
     return false;
   const auto& self = *static_cast<CVulkanLibplaceboOutputRenderExecution*>(context);
-  return !self.m_done && self.m_output.IsValid() &&
+  return !self.m_done && (self.m_output ? self.m_output->IsValid() : self.MatchesDirectClaim()) &&
          target.executionContext == self.m_completion.ExecutionContext() &&
-         target.targetGeneration == self.m_output.Handle().targetGeneration;
+         target.targetGeneration == self.TargetGeneration();
 }
 
 bool CVulkanLibplaceboOutputRenderExecution::ValidateComposition(void* context, pl_tex gui,
@@ -329,7 +397,7 @@ bool CVulkanLibplaceboOutputRenderExecution::ValidateComposition(void* context, 
   self.m_admitted = !self.m_done && !self.m_prepared && !self.m_work &&
       target == self.m_texture && gui && gui == self.m_gui.Texture() && gui != target &&
       self.m_gui.MatchesExecution(self.m_backend.Gpu(), self.m_completion) &&
-      self.m_output.MatchesLibplaceboWrite(self.m_backend, self.m_completion, target);
+      self.MatchesOutputWrite(target);
   return self.m_admitted;
 }
 
@@ -341,15 +409,28 @@ bool CVulkanLibplaceboOutputRenderExecution::Prepare(void* context, void** trans
   *transaction = nullptr;
   if (!self.m_admitted || self.m_done || self.m_prepared ||
       !self.m_gui.MatchesExecution(self.m_backend.Gpu(), self.m_completion) ||
-      !self.m_output.MatchesLibplaceboWrite(self.m_backend, self.m_completion, self.m_texture))
+      !self.MatchesOutputWrite(self.m_texture))
     return false;
+  if (self.m_direct)
+  {
+    if (!self.m_lifecycle->BeginDirectWriteProducer(*self.m_swapchain, *self.m_direct,
+                                                     self.m_completion, self.m_direct->ownershipReturn))
+      return false;
+    // The wrapper is native-held until the shared core admits this exact render.
+    if (!self.m_backend.ReleaseDirectImage(*self.m_swapchain, *self.m_direct))
+    {
+      Contain(context, nullptr);
+      return false;
+    }
+    self.m_directReleased = true;
+  }
   self.m_prepared = true;
   *transaction = context;
   return true;
 }
 
 bool CVulkanLibplaceboOutputRenderExecution::Finalize(
-    void* context, void* transaction, bool, const LibplaceboRenderExecutionRequest& request) noexcept
+    void* context, void* transaction, bool submitted, const LibplaceboRenderExecutionRequest& request) noexcept
 {
   if (!context || transaction != context)
     return false;
@@ -357,15 +438,16 @@ bool CVulkanLibplaceboOutputRenderExecution::Finalize(
   if (!self.m_prepared || self.m_done || self.m_work || !request.postRenderReceipt ||
       !request.authority.work.IsValid() ||
       request.authority.target.executionContext != self.m_completion.ExecutionContext() ||
-      request.authority.target.targetGeneration != self.m_output.Handle().targetGeneration)
+      request.authority.target.targetGeneration != self.TargetGeneration())
   {
     Contain(context, nullptr);
     return false;
   }
   // Even when render returns false, both access owners must be returned or contained.
-  const bool outputReturned = self.m_output.ReturnLibplaceboWrite();
+  self.m_directRenderSucceeded = submitted;
+  const bool outputReturned = self.ReturnOutputWrite();
   const bool guiReturned = self.m_gui.ReturnToNative();
-  const auto outputWait = self.m_output.ReturnedLibplaceboWriteWait(self.m_completion);
+  const auto outputWait = self.ReturnedOutputWait();
   const auto guiWait = self.m_gui.ReturnedOwnershipWait(self.m_completion);
   if (!outputReturned || !guiReturned || !outputWait || !guiWait ||
       outputWait->semaphore == guiWait->semaphore)
@@ -373,6 +455,8 @@ bool CVulkanLibplaceboOutputRenderExecution::Finalize(
     Contain(context, nullptr);
     return false;
   }
+  if (self.m_direct)
+    pl_gpu_flush(self.m_backend.Gpu());
   self.m_waits = {*outputWait, *guiWait};
   self.m_work = request.authority.work;
   *request.postRenderReceipt = {context, ValidateReceipt, nullptr, Accept, Contain, NativeWaits};
@@ -389,8 +473,7 @@ bool CVulkanLibplaceboOutputRenderExecution::ValidateReceipt(
       reservation.key.kind != RendererCompletionWorkKind::RENDER ||
       reservation.key.renderWork != *self.m_work ||
       reservation.executionContext != self.m_completion.ExecutionContext() ||
-      self.m_output.ReturnedLibplaceboWriteWait(self.m_completion) !=
-          std::optional{self.m_waits[0]} ||
+      self.ReturnedOutputWait() != std::optional{self.m_waits[0]} ||
       self.m_gui.ReturnedOwnershipWait(self.m_completion) != std::optional{self.m_waits[1]})
     return false;
   self.m_receiptValidated = true;
@@ -422,11 +505,18 @@ bool CVulkanLibplaceboOutputRenderExecution::Accept(
   if (!dependency.WaitsFor(self.m_waits[0]) || !dependency.WaitsFor(self.m_waits[1]))
     return false;
   const auto guiStatus = self.m_gui.BindAcceptedCompletion(dependency.Token(), dependency);
-  const auto outputStatus = self.m_output.BindLibplaceboWriteCompletion(dependency);
-  const bool success = guiStatus == VulkanGuiTargetPoolStatus::ACQUIRED &&
-                       outputStatus == VulkanOutputTargetPoolStatus::PENDING;
-  if (!success && self.m_output.IsValid())
-    static_cast<void>(self.m_output.ContainAfterIssue());
+  const bool outputAccepted = self.m_output
+      ? self.m_output->BindLibplaceboWriteCompletion(dependency) == VulkanOutputTargetPoolStatus::PENDING
+      : self.ReturnedOutputWait() == std::optional{self.m_waits[0]} &&
+        self.m_lifecycle->AcceptDirectWriteProducerCompletion(*self.m_swapchain, *self.m_direct,
+            self.m_completion, self.m_direct->ownershipReturn, dependency);
+  // Binding a returned image proves resource completion, not content validity.
+  // A failed render must stay non-presentable, but the WSI owner can settle it
+  // from the accepted marker even if the producer never exports a receipt.
+  const bool success = guiStatus == VulkanGuiTargetPoolStatus::ACQUIRED && outputAccepted &&
+                       (!self.m_direct || self.m_directRenderSucceeded);
+  if (!success)
+    self.ContainOutput();
   self.m_done = true;
   return success;
 }
@@ -447,8 +537,7 @@ void CVulkanLibplaceboOutputRenderExecution::Contain(void* context, const void* 
     self.m_gui.ContainWithCompletion(*dependency);
   else
     self.m_gui.ContainWithoutCompletion();
-  if (self.m_output.IsValid())
-    static_cast<void>(self.m_output.ContainAfterIssue());
+  self.ContainOutput();
   self.m_done = true;
 }
 } // namespace KODI::VIDEO::LIBPLACEBO

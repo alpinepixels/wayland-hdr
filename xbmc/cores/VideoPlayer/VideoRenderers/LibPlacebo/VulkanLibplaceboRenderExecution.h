@@ -8,6 +8,7 @@
 #include "LibplaceboRenderCore.h"
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 #include "rendering/vulkan/VulkanLibplaceboRenderTargetProvider.h"
+#include "rendering/vulkan/VulkanWaylandFrameLifecycle.h"
 
 #include <libplacebo/vulkan.h>
 
@@ -107,9 +108,10 @@ private:
   bool m_receiptValid{};
   bool m_compositionAdmitted{};
 };
-//! One joined render call into an existing output-pool allocation. This adapter
-//! borrows the exact GUI and output owners; neither resource is allocated here.
-//! Keep it and the two leases alive through synchronous receipt attachment.
+//! One joined render call into an existing output-pool allocation or a claimed WSI image.
+//! The caller owns the GUI and destination wrapper; WSI owns the return semaphore. Keep them alive
+//! through synchronous receipt attachment and exact native completion. A WSI destination
+//! has no output-pool handle and cannot be published as a retained offscreen product.
 class CVulkanLibplaceboOutputRenderExecution final
 {
 public:
@@ -117,6 +119,14 @@ public:
       KODI::RENDERING::VULKAN::VulkanLibplaceboBackend& backend,
       KODI::RENDERING::VULKAN::VulkanCompletionAuthority& completion,
       KODI::RENDERING::VULKAN::VulkanOutputTargetLease& output,
+      KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess& gui,
+      pl_tex texture) noexcept;
+  CVulkanLibplaceboOutputRenderExecution(
+      KODI::RENDERING::VULKAN::VulkanLibplaceboBackend& backend,
+      KODI::RENDERING::VULKAN::VulkanCompletionAuthority& completion,
+      KODI::RENDERING::VULKAN::VulkanWaylandFrameLifecycle& lifecycle,
+      KODI::RENDERING::VULKAN::VulkanWaylandSwapchain& swapchain,
+      const KODI::RENDERING::VULKAN::VulkanWaylandDirectWriteTarget& direct,
       KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess& gui,
       pl_tex texture) noexcept;
   ~CVulkanLibplaceboOutputRenderExecution();
@@ -137,7 +147,20 @@ private:
   static void Contain(void*, const void*) noexcept;
   KODI::RENDERING::VULKAN::VulkanLibplaceboBackend& m_backend;
   KODI::RENDERING::VULKAN::VulkanCompletionAuthority& m_completion;
-  KODI::RENDERING::VULKAN::VulkanOutputTargetLease& m_output;
+  [[nodiscard]] uint64_t TargetGeneration() const noexcept;
+  [[nodiscard]] bool MatchesOutputWrite(pl_tex texture) const noexcept;
+  [[nodiscard]] bool MatchesDirectClaim() const noexcept;
+  [[nodiscard]] bool ReturnOutputWrite() noexcept;
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanCompletionWait>
+  ReturnedOutputWait() const noexcept;
+  void ContainOutput() noexcept;
+  KODI::RENDERING::VULKAN::VulkanOutputTargetLease* m_output{};
+  KODI::RENDERING::VULKAN::VulkanWaylandFrameLifecycle* m_lifecycle{};
+  KODI::RENDERING::VULKAN::VulkanWaylandSwapchain* m_swapchain{};
+  std::optional<KODI::RENDERING::VULKAN::VulkanWaylandDirectWriteTarget> m_direct;
+  bool m_directReleased{};
+  bool m_directReturned{};
+  bool m_directRenderSucceeded{};
   KODI::RENDERING::VULKAN::VulkanGuiLibplaceboReadAccess& m_gui;
   pl_tex m_texture{};
   KODI::RENDERING::VULKAN::VulkanCompletionWaits m_waits{};

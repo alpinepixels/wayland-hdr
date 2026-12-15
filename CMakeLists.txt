@@ -700,6 +700,21 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
   target_link_libraries(${APP_NAME_LC}-test PRIVATE ${SYSTEM_LDFLAGS} ${_TEST_LIBRARIES} lib${APP_NAME_LC} ${DEPLIBS} ${CMAKE_DL_LIBS})
   unset(_TEST_LIBRARIES)
 
+  # Keep the production libraries optimized while making fixture compilation
+  # cheaper for iterative development. PRIVATE prevents flag propagation.
+  option(KODI_FAST_TEST_COMPILE "Compile test-only C/C++ targets without optimization" OFF)
+  if(KODI_FAST_TEST_COMPILE)
+    foreach(_fast_test_target IN ITEMS ${APP_NAME_LC}-test ${test_archives}
+                kodi-test-nvml-mock kodi-test-nvml-mock-partial kodi-test-nvml-mock-no-handle)
+      if(TARGET ${_fast_test_target})
+        target_compile_options(${_fast_test_target} PRIVATE
+          "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang>:-O0>"
+          "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-O0>")
+      endif()
+    endforeach()
+    unset(_fast_test_target)
+  endif()
+
   # Enable unit-test related targets
   enable_testing()
   if(TARGET ${APP_NAME_LC}::Python)
