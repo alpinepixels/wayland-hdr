@@ -661,7 +661,7 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Execute(
                   m_request.composition.guiPremultipliedAlpha, m_executionContext,
                   m_request.composition.guiSignalEnvelope};
   }
-  record.output = output;
+  record.output = VulkanFusedOutputAttachment::FromPool(output);
   record.descriptors = m_request.composition.descriptors;
   record.videoPlacement = m_request.composition.videoPlacement;
   record.workingMode = m_request.composition.mode;

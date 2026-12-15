@@ -4365,6 +4365,11 @@ OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation
           runtime->IsCurrentOrdinaryGuiDemandSettled() || !runtime->OutputGraph() ||
           !runtime->PresentationGraph() || runtime->PresentationGraph()->Coordinator().IsPending())
         return nullptr;
+      if (IsLinearSdrDescriptionCommitted(*runtime) && runtime->HasReadyNativeGuiDemand())
+      {
+        admission = "native_gui_demand";
+        return runtime;
+      }
       admission = "sdr_output";
       const auto& output = runtime->OutputGraph()->Publication().Current();
       if (!exactGuiOutput(output ? &*output : nullptr) ||
@@ -11910,7 +11915,11 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                               firstCandidatePresentation && firstCandidateSdrBinding
                                   ? &*firstCandidateSdrBinding
                                   : nullptr,
-                              beforeNativePresent, {}, feedbackOwner, !firstCandidatePresentation);
+                              beforeNativePresent, {}, feedbackOwner, !firstCandidatePresentation,
+                              !firstCandidatePresentation && !m_renderManager &&
+                                  !m_runtimeRecipeUpdatePending && !m_pendingVideoGraphDetach &&
+                                  CanUseSteadyStateGuiRuntime() &&
+                                  IsLinearSdrDescriptionCommitted(*runtime));
                             submittedVideoWorkTicket = outcome.submittedVideoWorkTicket;
                             callbackIndependentNativeAttemptResolved =
                                 callbackIndependentFirstPresentation &&
@@ -25835,7 +25844,16 @@ bool CWinSystemWaylandVulkan::BeginBaseRender() noexcept
 {
   if (m_beginBaseRenderForTesting)
     return true;
-  return CRenderSystemVulkan::BeginRender();
+  auto* const runtime = CRenderSystemVulkan::RuntimeBundle();
+  const bool directGuiScope = runtime && !m_renderManager && !m_runtimeRecipeUpdatePending &&
+      !m_pendingVideoGraphDetach && CanUseSteadyStateGuiRuntime() &&
+      IsLinearSdrDescriptionCommitted(*runtime);
+  if (runtime)
+    runtime->SetNativeGuiAdmissionScope(directGuiScope);
+  const bool began = CRenderSystemVulkan::BeginRender();
+  if (runtime)
+    runtime->SetNativeGuiAdmissionScope(false);
+  return began;
 }
 
 VulkanRuntimeOutputRealizationResult CWinSystemWaylandVulkan::RealizeNativeOutput(

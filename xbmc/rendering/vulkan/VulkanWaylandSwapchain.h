@@ -68,6 +68,8 @@ struct VulkanWaylandSwapchainNativeApi
   PFN_vkSetHdrMetadataEXT setHdrMetadata{};
   PFN_vkGetPhysicalDeviceImageFormatProperties getImageFormatProperties{
       vkGetPhysicalDeviceImageFormatProperties};
+  PFN_vkCreateImageView createImageView{vkCreateImageView};
+  PFN_vkDestroyImageView destroyImageView{vkDestroyImageView};
 };
 
 enum class VulkanWaylandSwapchainStatus
@@ -292,9 +294,12 @@ private:
   // The acquisition serial is the signal value; a reservation is never reused.
   [[nodiscard]] VkSemaphore ReserveDirectReturn(
       const VulkanWaylandAcquiredImage& acquired) noexcept;
+  //! Called only after the frame lifecycle proves the exact acquired image is ready.
+  [[nodiscard]] VkImageView ResolveNativeColorAttachment(uint32_t index) noexcept;
   struct ImageRecord
   {
     VkImage image{};
+    VkImageView nativeColorAttachment{};
     VkSemaphore acquireSemaphore{};
     VkSemaphore renderFinishedSemaphore{};
     VkSemaphore directReturnSemaphore{};

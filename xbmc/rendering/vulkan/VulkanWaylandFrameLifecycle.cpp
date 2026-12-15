@@ -1,5 +1,6 @@
 #include "VulkanWaylandFrameLifecycle.h"
 #include "VulkanCommandPool.h"
+#include "VulkanFusedOutputPrimitive.h"
 #include "utils/FlightRecorder.h"
 
 #include <algorithm>
@@ -71,6 +72,10 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
   acquired = {};
   if (!MatchesSwapchain(swapchain) || semaphoreIndex >= m_records.size())
     return VulkanWaylandFrameStatus::INVALID_REQUEST;
+  if (std::any_of(m_records.begin(), m_records.end(), [](const auto& record) {
+        return record.nativeGuiSubmissionUncertain;
+      }))
+    return VulkanWaylandFrameStatus::INVALID_STATE;
   // A prior call may have acquired an image and then found its exact prior present fence
   // unsignaled. Resume that acquisition; a second vkAcquireNextImageKHR would leak ownership.
   for (auto& record : m_records)
@@ -107,6 +112,7 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Acquire(
        record->state != VulkanWaylandImageState::PRESENT_ENQUEUE_UNKNOWN))
     return VulkanWaylandFrameStatus::STALE_GENERATION;
   record->acquireSerial = acquired.acquireSerial;
+  record->nativeGuiSubmissionUncertain = false;
   record->directWriteWithdrawn = false;
   record->directHandoffAttempted = false;
   record->directWriteContained = false;
@@ -176,6 +182,23 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::RetireUnissuedDirectPrepar
   else if (released == VulkanWaylandFrameStatus::IMAGE_RELEASE_FAILED)
     m_directTerminalTeardownRequired = true;
   return released;
+}
+
+VkImageView VulkanWaylandFrameLifecycle::ResolveNativeColorAttachment(
+    VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  if (!swapchain.HostObservableAcquireEnabled() || !swapchain.AcquiredImageReleaseEnabled() ||
+      swapchain.PresentationContract().requiredImageUsage != VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE ||
+      swapchain.HasActiveDirectWrappers() ||
+      ResumeAcquiredImage(swapchain, acquired) != VulkanWaylandFrameStatus::SUCCESS)
+    return VK_NULL_HANDLE;
+  const auto* record = Find(acquired.index);
+  if (!record || record->directWriteWithdrawn || record->directHandoffAttempted ||
+      record->directWriteContained || record->directProducerStarted ||
+      (record->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+       record->layout != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR))
+    return VK_NULL_HANDLE;
+  return swapchain.ResolveNativeColorAttachment(acquired.index);
 }
 
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::ClaimDirectWrite(
@@ -462,6 +485,21 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::SubmitDirectWriteHandoff(
   return VulkanWaylandFrameStatus::SUCCESS;
 }
 
+void VulkanWaylandFrameLifecycle::ContainUncertainNativeGuiSubmission(
+    const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  auto* record = Find(acquired.index);
+  if (!record || acquired.swapchainGeneration != m_generation ||
+      acquired.imageGeneration != record->imageGeneration || !acquired.acquireSerial ||
+      acquired.acquireSerial != record->acquireSerial || record->directWriteClaimed ||
+      record->state == VulkanWaylandImageState::FREE)
+    return;
+  record->nativeGuiSubmissionUncertain = true;
+  if (record->state == VulkanWaylandImageState::ACQUIRED)
+    record->state = VulkanWaylandImageState::SUBMITTED;
+  m_directTerminalTeardownRequired = true;
+}
+
 VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::MarkSubmitted(
     const VulkanWaylandAcquiredImage& acquired,
     const VulkanCompletionToken& token) noexcept
@@ -513,7 +551,7 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::Present(
       acquired.imageGeneration != record->imageGeneration ||
       acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial)
     return finish(VulkanWaylandFrameStatus::STALE_GENERATION, operation);
-  if (record->state != VulkanWaylandImageState::SUBMITTED)
+  if (record->state != VulkanWaylandImageState::SUBMITTED || record->nativeGuiSubmissionUncertain)
     return finish(VulkanWaylandFrameStatus::INVALID_STATE, operation);
   auto queue = queueAuthority.Queue(presentQueue);
   auto lock = queueAuthority.Acquire(presentQueue);
@@ -887,6 +925,8 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
       acquired.imageGeneration != record->imageGeneration ||
       acquired.acquireSerial == 0 || acquired.acquireSerial != record->acquireSerial)
     return VulkanWaylandFrameStatus::STALE_GENERATION;
+  if (record->nativeGuiSubmissionUncertain)
+    return VulkanWaylandFrameStatus::INVALID_STATE;
   if (record->state == VulkanWaylandImageState::PRESENT_QUEUED ||
       record->state == VulkanWaylandImageState::PRESENT_RELEASED)
   {
@@ -1002,6 +1042,8 @@ bool VulkanWaylandFrameLifecycle::CanDestroyForDestructiveActivation(
     return false;
   for (const auto& record : m_records)
   {
+    if (record.nativeGuiSubmissionUncertain)
+      return false;
     switch (record.state)
     {
       case VulkanWaylandImageState::FREE:
@@ -1041,4 +1083,53 @@ const VulkanWaylandFrameRecord* VulkanWaylandFrameLifecycle::Find(uint32_t index
   return index < m_records.size() ? &m_records[index] : nullptr;
 }
 
+VulkanFusedOutputRecordStatus RecordVulkanNativeGuiOutput(
+    VkCommandBuffer commandBuffer,
+    VulkanWaylandFrameLifecycle& lifecycle,
+    VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanFusedOutputPipelineResult& pipeline,
+    VulkanFusedOutputRecordRequest request) noexcept
+{
+  using Status = VulkanFusedOutputRecordStatus;
+  if (commandBuffer == VK_NULL_HANDLE ||
+      request.compositionMode != VulkanCompositionMode::GUI_ONLY ||
+      request.workingMode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+      swapchain.PresentationContract().signal != VulkanWaylandPresentationSignal::SDR_LINEAR ||
+      request.transform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      request.transform.sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR ||
+      request.transform.range != swapchain.PresentationContract().range ||
+      acquired.acquireFence == VK_NULL_HANDLE)
+    return Status::INVALID_REQUEST;
+  const auto attachment = lifecycle.ResolveNativeColorAttachment(swapchain, acquired);
+  const auto* record = lifecycle.Record(acquired.index);
+  if (attachment == VK_NULL_HANDLE || !record)
+    return Status::INVALID_OUTPUT_CONTRACT;
+  request.output = {attachment, swapchain.Format(), swapchain.Extent(),
+                    swapchain.ExecutionContext()};
+  // ResolveNativeColorAttachment has observed the exact acquire fence and
+  // preceding present release. No WSI semaphore wait is needed in this mode.
+  VkImageMemoryBarrier barrier{};
+  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  barrier.oldLayout = record->layout;
+  barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = swapchain.Image(acquired.index);
+  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  const auto result = RecordVulkanFusedOutput(commandBuffer, pipeline,
+      VulkanFusedOutputEncoding::SDR_LINEAR, request);
+  if (result != Status::SUCCESS)
+    return result; // caller must abort, never submit a partial recording
+  barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+  barrier.dstAccessMask = 0;
+  barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+  vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  return Status::SUCCESS;
+}
 } // namespace KODI::RENDERING::VULKAN

@@ -2,6 +2,8 @@
 
 #include "VulkanCompletedSdrOutput.h"
 #include "VulkanCommandPool.h"
+#include "VulkanCompositionPipeline.h"
+#include "VulkanGuiTargetPool.h"
 #include "VulkanWaylandFrameLifecycle.h"
 
 #include <array>
@@ -140,6 +142,22 @@ public:
       const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
           linearHdrDescription = {}) noexcept;
 
+  //! Draw an exact current retained GUI reader into an already-ready native SDR image.
+  //! Before issue, the caller retains its acquisition and lease. After accepted issue,
+  //! this executor and the GUI pool own their completion obligations. The caller must
+  //! retain the pipeline until Reconcile settles this command. The descriptor transfers
+  //! only after accepted or uncertain issue, and retires with exact GPU completion.
+  [[nodiscard]] VulkanWaylandPresentationStatus ExecuteNativeGui(
+      const VulkanWaylandAcquiredImage& acquired,
+      VulkanGuiTargetPool& guiPool,
+      VulkanGuiCompletedTargetLease& lease,
+      const VulkanGuiCurrentContentIdentity& content,
+      const VulkanFusedOutputPipelineResult& pipeline,
+      std::unique_ptr<VulkanCompositionDescriptorSet>& descriptor,
+      VulkanFusedOutputRecordRequest draw,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
+
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
                                                         uint64_t timeout = 0,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
@@ -159,6 +177,7 @@ public:
            (!m_publication && m_state == VulkanWaylandPresentationStatus::CONTAINED);
   }
   [[nodiscard]] bool IsDirect() const noexcept { return m_publication == nullptr; }
+  [[nodiscard]] bool OwnsNativeGuiSubmission() const noexcept { return m_nativeGuiPool != nullptr; }
   //! Only an accepted direct native issue has a submitted output identity.
   [[nodiscard]] const KODI::VIDEO::VideoPresentationOutputIdentity*
   SubmittedDirectVideoOutput() const noexcept
@@ -246,6 +265,8 @@ private:
   KODI::VIDEO::VideoPresentationPermitCallbacks m_videoPermitCallbacks;
   bool m_acquireAttempted{};
   bool m_directCommandComplete{};
+  VulkanGuiTargetPool* m_nativeGuiPool{};
+  std::unique_ptr<VulkanCompositionDescriptorSet> m_nativeGuiDescriptor;
   VulkanWaylandPresentationInvalidInput m_invalidInput{
       VulkanWaylandPresentationInvalidInput::NONE};
   VulkanWaylandPresentationStatus m_state{VulkanWaylandPresentationStatus::COMPLETE};

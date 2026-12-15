@@ -39,6 +39,10 @@ public:
   {
     return *m_fusedExecutor;
   }
+  [[nodiscard]] const VulkanFusedOutputPipelineResult& GuiOnlyFusedPipeline() const noexcept
+  {
+    return m_fusedPipelines[static_cast<std::size_t>(VulkanCompositionMode::GUI_ONLY)];
+  }
   //! Normal admission is independent of the preparation lane and published image ownership.
   [[nodiscard]] bool NormalExecutionIdle() const noexcept
   {

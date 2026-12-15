@@ -2,6 +2,8 @@
 
 #include "ServiceBroker.h"
 #include "VulkanGamescopePqActivation.h"
+#include "VulkanFusedOutputPrimitive.h"
+#include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanVideoDiagnosticMode.h"
 #include "VulkanVideoRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
@@ -15,10 +17,12 @@
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
@@ -4252,6 +4256,13 @@ bool VulkanRuntimeBundle::ProgressNativeFrameWork(
           "unconsumedVideoInput=0",
           static_cast<int>(m_frameCoordinator->State()));
     }
+    else if (mode == NativeFrameProgressMode::NORMAL && !input.videoExpected &&
+             ((presentation && presentation->OwnsNativeGuiSubmission()) ||
+              (m_nativeGuiAdmissionScope && HasReadyNativeGuiDemand())))
+    {
+      // The target-qualified native owner consumes the retained content directly.
+      // No output-pool image or speculative WSI acquisition from renderer-begin.
+    }
     else if (m_frameCoordinator->State() == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
     {
       KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -4904,7 +4915,8 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforePqNativePresent,
     const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
-    bool ordinaryGuiPresentation) noexcept
+    bool ordinaryGuiPresentation,
+    bool nativeGuiPresentation) noexcept
 {
   const auto recordTargetGate = [this, generation, identity, presentationFeedbackId,
                                  diagnosticOpportunityIdentity](
@@ -5002,6 +5014,11 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
     }
   }
 
+  if (ordinaryGuiPresentation && nativeGuiPresentation && !permit &&
+      !firstCandidateSdrBinding && HasReadyNativeGuiDemand())
+    return PresentOrdinaryNativeGui(presentationFeedbackId, diagnosticOpportunityIdentity,
+                                    beforeNativePresent, feedbackOwner);
+
   // Bind only the publication that this exact target-qualified presenter is about to hand
   // to its executor. Never look up a mutable "latest GUI" at deferred native issue time.
   VulkanWaylandNativeFeedbackOwner ordinaryOwner;
@@ -5067,6 +5084,190 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
                                      presentationFeedbackId, std::move(permit), permitCallbacks,
                                      diagnosticOpportunityIdentity, candidateSdrPublication,
                                      beforeNativePresent, beforePqNativePresent, *owner);
+}
+
+bool VulkanRuntimeBundle::CanRouteNativeGui() const noexcept
+{
+  const char* requested = std::getenv("KODI_VULKAN_F15_DIRECT_GUI");
+  if (!requested || std::string_view{requested} != "1" || m_nativeGuiRouteDisabled ||
+      !IsActive() || !m_nativeReady || m_videoFrameExpected || m_videoGraphDetachPending ||
+      m_unsubmittedPresentationRevoked || m_pqOutputContract || !m_native.gui ||
+      !m_native.output || !m_native.composition || !m_native.presentation ||
+      !m_native.wayland || !m_native.wayland->Target().IsReady() || !m_frameCoordinator ||
+      !m_candidateImageDescription || !m_outputTransform.runtimeOutputRequest ||
+      m_outputTransform.runtimeOutputRequest->participants !=
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      m_frameCoordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      m_frameCoordinator->LastAcceptedCompositionMode() != VulkanCompositionMode::GUI_ONLY ||
+      m_frameCoordinator->HasQueuedVideoGuiTransaction() ||
+      m_frameCoordinator->HasPendingVideoGraphAttachment() ||
+      !m_native.output->NormalExecutionIdle() || m_native.output->HasOutstandingOwnership() ||
+      !m_native.gui->Frame().MaterializationComplete() ||
+      !m_native.gui->Targets().HasQualifiedGuiOnlyContent())
+    return false;
+
+  const auto& target = m_native.wayland->Target();
+  const auto& swapchain = *target.Swapchain();
+  const auto& realization = m_native.wayland->Realization();
+  const auto& pipeline = m_native.output->GuiOnlyFusedPipeline();
+  const auto content = m_native.gui->Frame().ObserveCurrentContent();
+  const auto description = m_candidateImageDescription->GetSnapshot();
+  return content && target.Identity().IsValid() && m_outputTransformGeneration != 0 &&
+         target.Identity().executionContext == m_native.composition->ExecutionContext() &&
+         target.Identity().swapchainGeneration == m_realizationGeneration &&
+         target.Identity().presentationGeneration == OutputPresentationTargetGeneration() &&
+         target.Identity().surface == m_presentationTargetIdentity.surface &&
+         target.Identity().drawable == m_presentationTargetIdentity.drawable &&
+         swapchain.HostObservableAcquireEnabled() && swapchain.AcquiredImageReleaseEnabled() &&
+         !swapchain.HasActiveDirectWrappers() &&
+         swapchain.PresentationContract().requiredImageUsage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE &&
+         pipeline.pipeline && pipeline.pipeline->IsValid() &&
+         pipeline.encoding == VulkanFusedOutputEncoding::SDR_LINEAR &&
+         m_native.output->Realization().format == swapchain.Format() &&
+         CandidateImageDescriptionIdentityMatches(*this, description) &&
+         MatchesVulkanLinearSdrPresentationDescription(realization, swapchain.Format(),
+             swapchain.Format(), m_outputTransform.sdrReferenceWhiteNits,
+             m_presentationTargetIdentity, std::nullopt, description);
+}
+
+bool VulkanRuntimeBundle::HasReadyNativeGuiDemand() const noexcept
+{
+  if (!CanRouteNativeGui() || m_native.presentation->Coordinator().IsPending())
+    return false;
+  const auto content = m_native.gui->Frame().ObserveCurrentContent();
+  return content && !m_frameCoordinator->GuiPresentationDemand().Covers(
+      {*content, m_native.wayland->Target().Identity(), m_outputTransformGeneration,
+       m_realizationGeneration});
+}
+
+VulkanRuntimeBundle::VulkanNativeFrameProgressResult VulkanRuntimeBundle::PresentOrdinaryNativeGui(
+    uint64_t feedbackId, uint64_t diagnosticOpportunityIdentity,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner) noexcept
+{
+  VulkanNativeFrameProgressResult result;
+  if (!HasReadyNativeGuiDemand() || !beforeNativePresent ||
+      (feedbackId != 0 && !feedbackOwner.beginIssue))
+    return result;
+  auto& target = m_native.wayland->Target();
+  auto& swapchain = *target.Swapchain();
+  auto& lifecycle = *target.Lifecycle();
+  auto& presenter = m_native.presentation->Coordinator();
+  auto& pool = m_native.gui->Targets();
+  auto& tracker = m_frameCoordinator->GuiPresentationDemand();
+  const auto input = MakeRuntimeFrameInput();
+  const auto working = m_native.composition->WorkingDomain();
+  const VulkanLogicalCompositionContract logical{m_native.composition->ExecutionContext(),
+      {input.outputTransform.outputWidth, input.outputTransform.outputHeight},
+      VulkanGuiWorkingTargetContract::FORMAT, working.mode,
+      input.guiReferenceWhiteIsSdr, input.guiPremultipliedAlpha};
+  const auto transform = input.outputTransform.logicalComposition
+      ? (input.outputTransform.logicalComposition == std::optional{logical}
+             ? std::optional{input.outputTransform} : std::nullopt)
+      : BindOutputTransformToLogicalComposition(input.outputTransform, logical);
+  const auto fallback = [&](const char* reason) {
+    m_nativeGuiRouteDisabled = true;
+    CLog::Log(LOGWARNING, "VULKAN-F15-GUI-DIRECT phase=FALLBACK reason={}", reason);
+    return result;
+  };
+  if (!working.IsValid() || working.mode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
+      !transform || !transform->MatchesSdrOutputFormat(swapchain.Format()))
+    return fallback("TRANSFORM");
+
+  VulkanWaylandAcquiredImage acquired;
+  const auto acquire = lifecycle.AcquireForDirectPreparation(swapchain, acquired);
+  using Acquire = VulkanWaylandFrameStatus;
+  if (acquire == Acquire::NOT_READY || acquire == Acquire::TIMEOUT ||
+      acquire == Acquire::ACQUIRE_PENDING || acquire == Acquire::PRESENT_RELEASE_PENDING)
+  {
+    result.presentation = VulkanNativePresentationDisposition::WAITING_FOR_FRAME_CALLBACK;
+    return result;
+  }
+  if (acquire != Acquire::SUCCESS && acquire != Acquire::SUBOPTIMAL)
+    return fallback("ACQUIRE");
+  if (lifecycle.ResolveNativeColorAttachment(swapchain, acquired) == VK_NULL_HANDLE)
+    return fallback("ATTACHMENT");
+
+  auto lease = m_native.gui->Frame().AcquireCurrentLease();
+  if (!lease || !lease->IsValid())
+    return fallback("GUI_LEASE");
+  const auto releaseLease = [&]() {
+    if (lease->IsValid())
+      static_cast<void>(pool.ReleaseUnconsumed(*lease));
+  };
+  const auto content = pool.CurrentContentIdentity();
+  const auto view = lease->View();
+  if (!content || !view.IsValid() || lease->Identity() != content->target ||
+      view.ContentGeneration() != content->contentGeneration ||
+      view.ImageGeneration() != content->imageGeneration)
+  {
+    releaseLease();
+    return fallback("GUI_CONTENT");
+  }
+  auto descriptor = m_native.composition->CreateDescriptorSet({VK_NULL_HANDLE,
+      view.ImageView(), VK_IMAGE_LAYOUT_UNDEFINED, view.Layout(), VulkanCompositionMode::GUI_ONLY});
+  if (!descriptor)
+  {
+    releaseLease();
+    return fallback("DESCRIPTOR");
+  }
+  const VulkanGuiPresentationDemandIdentity demand{*content, target.Identity(),
+      input.outputTransformGeneration, input.realizationGeneration};
+  if (!tracker.Accept(demand, logical))
+  {
+    releaseLease();
+    return fallback("GUI_DEMAND");
+  }
+  VulkanFusedOutputRecordRequest draw;
+  draw.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  draw.workingMode = working.mode;
+  draw.gui = {view.Image(), view.ImageView(), view.Format(), view.Extent(), view.Layout(),
+      view.Usage(), view.Identity().targetGeneration, view.ImageGeneration(), input.guiColor,
+      input.guiReferenceWhiteIsSdr, input.guiPremultipliedAlpha, logical.executionContext,
+      view.SignalEnvelope()};
+  draw.descriptors = descriptor->Binding();
+  draw.guiReferenceWhiteNits = input.guiReferenceWhiteNits;
+  draw.transform = *transform;
+  const auto& native = target.Identity();
+  VulkanSdrWaylandPresentationRequest request;
+  request.targetIdentity = m_presentationTargetIdentity;
+  request.targetGeneration = {native.presentationGeneration};
+  request.geometry = m_native.wayland->Geometry();
+  request.surfaceIdentity = native.surface;
+  request.drawableGeneration = native.drawable;
+  request.realization = m_native.wayland->Realization();
+  request.executionContext = logical.executionContext;
+  request.realizationGeneration = input.realizationGeneration;
+  request.diagnosticOpportunityIdentity = diagnosticOpportunityIdentity;
+  request.presentationFeedbackId = feedbackId;
+  request.beforeNativePresent = beforeNativePresent;
+  request.linearDescription = m_candidateImageDescription;
+  request.feedbackOwner = tracker.BindNativeFeedbackOwner(feedbackOwner, demand, logical,
+                                                          acquired, feedbackId);
+  const auto receipt = presenter.PresentNativeGui(request, acquired, pool, *lease, *content,
+      m_native.output->GuiOnlyFusedPipeline(), descriptor, draw);
+  const bool submitted = receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
+                         receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL;
+  result.nativePresentOperation = receipt.nativePresentOperation;
+  if (submitted)
+    result.presentation = VulkanNativePresentationDisposition::SUBMITTED;
+  else if (presenter.IsPending())
+    result.presentation = VulkanNativePresentationDisposition::FAILED;
+  else
+  {
+    releaseLease();
+    tracker.ReleaseUnissued();
+    return fallback("PRE_ISSUE");
+  }
+  // The native owner retains GPU resources through exact completion. Never release
+  // or retry through the copy route when the disposition is uncertain.
+  tracker.ReleaseUnissued();
+  KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+      "VULKAN-F15-GUI-DIRECT phase=NATIVE content={} swapchain={} index={} serial={} feedback={} result={}",
+      content->contentGeneration, acquired.swapchainGeneration, acquired.index,
+      acquired.acquireSerial, feedbackId, static_cast<int>(receipt.result));
+  return result;
 }
 
 bool VulkanRuntimeBundle::IsCurrentOrdinaryGuiDemandSettled() const noexcept

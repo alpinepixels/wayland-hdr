@@ -1,5 +1,6 @@
 #include "VulkanWaylandPresentationExecutor.h"
 
+#include "VulkanFusedOutputPrimitive.h"
 #include "VulkanImageLayout.h"
 #include "VulkanGuiNavigationTrace.h"
 #include "utils/FlightRecorder.h"
@@ -176,6 +177,9 @@ VulkanWaylandPresentationExecutor::~VulkanWaylandPresentationExecutor()
   if (m_state == VulkanWaylandPresentationStatus::PENDING ||
       m_state == VulkanWaylandPresentationStatus::ACQUIRE_PENDING)
     Contain(true);
+  // Never recycle a descriptor whose command has not been proved complete.
+  if (m_nativeGuiDescriptor)
+    m_nativeGuiDescriptor->AbandonForDeviceTeardown();
 }
 
 void VulkanWaylandPresentationExecutor::Contain(bool submitted) noexcept
@@ -794,6 +798,119 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
              : VulkanWaylandPresentationStatus::SUCCESS;
 }
 
+VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteNativeGui(
+    const VulkanWaylandAcquiredImage& acquired,
+    VulkanGuiTargetPool& guiPool,
+    VulkanGuiCompletedTargetLease& lease,
+    const VulkanGuiCurrentContentIdentity& content,
+    const VulkanFusedOutputPipelineResult& pipeline,
+    std::unique_ptr<VulkanCompositionDescriptorSet>& descriptor,
+    VulkanFusedOutputRecordRequest draw,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
+{
+  using Status = VulkanWaylandPresentationStatus;
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
+  if (m_publication || m_state != Status::COMPLETE || m_recording.IsValid() ||
+      m_token.IsValid() || m_read.IsValid() || m_nativeGuiPool || m_nativeGuiDescriptor ||
+      m_videoPermitOutput ||
+      !beforeNativePresent)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::STATE);
+  if (!m_swapchain || !m_lifecycle || !m_commandPool || !m_completion || !m_queueAuthority ||
+      !m_identity.IsValid() || m_completion->ExecutionContext() != m_identity ||
+      m_queueAuthority->ExecutionContext() != m_identity ||
+      m_swapchain->ExecutionContext() != m_identity || guiPool.ExecutionContext() != m_identity)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::EXECUTION_IDENTITY);
+  if (!acquired.IsValid() || !lease.IsValid() || !content.IsValid() ||
+      content.target.poolGeneration != guiPool.PoolGeneration() ||
+      lease.Identity() != content.target || !guiPool.HasQualifiedGuiOnlyContent() ||
+      guiPool.CurrentContentIdentity() != std::optional{content})
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_READ);
+  if (!draw.transform.runtimeOutputRequest ||
+      draw.transform.runtimeOutputRequest->participants !=
+          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_READ);
+  const auto view = lease.View();
+  const VulkanGuiCurrentContentIdentity actual{lease.Identity(), view.ContentGeneration(),
+      view.ImageGeneration(), view.NavigationMutationIdentity(), view.InputIdentity(),
+      view.ApplicationIteration(), view.NavigationEventWatermark(), view.WatermarkInputIdentity(),
+      view.WatermarkApplicationIteration()};
+  if (!view.IsValid() || actual != content || draw.gui.image != view.Image() ||
+      draw.gui.imageView != view.ImageView() || draw.gui.format != view.Format() ||
+      draw.gui.extent.width != view.Extent().width || draw.gui.extent.height != view.Extent().height ||
+      draw.gui.layout != view.Layout() || draw.gui.usage != view.Usage() ||
+      draw.gui.targetGeneration != view.Identity().targetGeneration ||
+      draw.gui.imageGeneration != view.ImageGeneration() ||
+      draw.gui.premultipliedAlpha != view.PremultipliedAlpha() ||
+      m_lifecycle->ResolveNativeColorAttachment(*m_swapchain, acquired) == VK_NULL_HANDLE)
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::ACQUIRED_RECORD);
+  if (!descriptor || !descriptor->Binding().IsValid(VulkanCompositionMode::GUI_ONLY))
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_READ);
+  draw.descriptors = descriptor->Binding();
+  // The exact lease, not a caller-provided numerical envelope, supplies the GUI input.
+  draw.gui.signalEnvelope = view.SignalEnvelope();
+  m_acquired = acquired;
+  m_directCommandComplete = false;
+  m_invalidInput = VulkanWaylandPresentationInvalidInput::NONE;
+  if (m_commandPool->Begin(m_recording, m_identity, m_commandOrigin,
+                          KODI::UTILS::FlightVulkanCommandStage::FUSED_COMPOSITION_OUTPUT) !=
+      VulkanCommandBeginStatus::SUCCESS)
+    return Status::COMMAND_BEGIN_FAILED;
+  const auto contain = [&]() noexcept {
+    if (descriptor)
+      m_nativeGuiDescriptor = std::move(descriptor);
+    m_nativeGuiPool = &guiPool;
+    if (lease.IsValid())
+      static_cast<void>(guiPool.ContainConsumerAfterIssue(lease));
+    m_lifecycle->ContainUncertainNativeGuiSubmission(acquired);
+    Contain(true);
+  };
+  if (RecordVulkanNativeGuiOutput(m_recording.commandBuffer, *m_lifecycle, *m_swapchain,
+                                 acquired, pipeline, draw) != VulkanFusedOutputRecordStatus::SUCCESS ||
+      m_commandPool->End(m_recording, m_identity) != VulkanCommandEndStatus::SUCCESS)
+  {
+    if (m_commandPool->Abort(m_recording, m_identity) == VulkanCommandAbortStatus::SUCCESS)
+      m_recording = {};
+    else
+      contain();
+    return Status::COMMAND_END_FAILED;
+  }
+  const VulkanBinarySemaphoreSignal signal{m_swapchain->RenderFinishedSemaphore(acquired.index)};
+  const VulkanCommandSubmitSynchronization sync{nullptr, 0, &signal, 1};
+  if (m_commandPool->Submit(m_recording, m_identity, *m_completion, sync, m_token) !=
+      VulkanCommandSubmitStatus::SUCCESS)
+  {
+    // Do not let a failed issue attempt fall back to a copy or release the GUI reader.
+    contain();
+    return Status::SUBMIT_FAILED;
+  }
+  m_nativeGuiDescriptor = std::move(descriptor);
+  m_nativeGuiPool = &guiPool;
+  m_token.presentationGeneration = acquired.swapchainGeneration;
+  const auto native = m_lifecycle->MarkSubmitted(acquired, m_token);
+  const auto gui = guiPool.MarkConsumerPending(lease, m_token);
+  if (native != VulkanWaylandFrameStatus::SUCCESS || gui != VulkanGuiTargetPoolStatus::ACQUIRED)
+  {
+    contain();
+    return Status::SUBMIT_FAILED;
+  }
+  VulkanWaylandPresentOperation operation{};
+  const auto authorize = [&](const VulkanWaylandPresentOperationIdentity& identity) {
+    return guiPool.CurrentContentIdentity() == std::optional{content} && beforeNativePresent(identity);
+  };
+  const auto present = PresentSubmitted(nullptr, authorize, operation);
+  if (nativePresentOperation && present)
+    *nativePresentOperation = operation;
+  if (present != VulkanWaylandFrameStatus::SUCCESS && present != VulkanWaylandFrameStatus::SUBOPTIMAL)
+  {
+    Contain(true); // a known submitted command can still settle without presenting
+    return Status::PRESENT_FAILED;
+  }
+  m_state = Status::PENDING;
+  return present == VulkanWaylandFrameStatus::SUBOPTIMAL ? Status::ACQUIRE_SUBOPTIMAL : Status::SUCCESS;
+}
+
 VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile(
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforeNativePresent,
@@ -831,6 +948,45 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::Reconcile(
   if (m_state != VulkanWaylandPresentationStatus::PENDING &&
       m_state != VulkanWaylandPresentationStatus::CONTAINED)
     return m_state;
+  if (m_nativeGuiPool)
+  {
+    const auto* record = m_lifecycle->Record(m_acquired.index);
+    if (!record || record->nativeGuiSubmissionUncertain ||
+        record->acquireSerial != m_acquired.acquireSerial ||
+        record->imageGeneration != m_acquired.imageGeneration ||
+        record->completion != m_token)
+    {
+      Contain(true);
+      return m_state;
+    }
+    if (!m_directCommandComplete)
+    {
+      const auto poll = m_commandPool->Poll(m_recording, m_identity);
+      if (poll == VulkanCommandPollStatus::PENDING)
+        return m_state;
+      if (poll != VulkanCommandPollStatus::COMPLETE)
+      {
+        m_lifecycle->ContainUncertainNativeGuiSubmission(m_acquired);
+        Contain(true);
+        return m_state;
+      }
+      m_directCommandComplete = true;
+      m_recording = {};
+    }
+    if (m_nativeGuiPool->Poll() == VulkanGuiTargetPoolStatus::CONTAINED ||
+        m_lifecycle->CompleteSubmission(*m_swapchain, m_acquired) != VulkanWaylandFrameStatus::SUCCESS)
+    {
+      Contain(true);
+      return m_state;
+    }
+    const bool contained = m_state == VulkanWaylandPresentationStatus::CONTAINED;
+    m_nativeGuiPool = nullptr;
+    m_nativeGuiDescriptor.reset();
+    m_token = {};
+    m_state = contained ? VulkanWaylandPresentationStatus::COMPLETION_FAILED
+                        : VulkanWaylandPresentationStatus::COMPLETE;
+    return m_state;
+  }
   if (!m_publication)
   {
     if (!m_directCommandComplete)

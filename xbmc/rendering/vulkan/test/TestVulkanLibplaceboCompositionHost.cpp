@@ -1,8 +1,10 @@
 /* Copyright (C) 2026 Team Kodi. SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "rendering/vulkan/VulkanGuiWorkingTargetContract.h"
+#include "rendering/vulkan/VulkanGuiPresentationDemand.h"
 #include "rendering/vulkan/VulkanFusedOutputExecutor.h"
 #include "rendering/vulkan/VulkanFusedOutputPipeline.h"
+#include "rendering/vulkan/VulkanCompositionPipeline.h"
 #include "rendering/vulkan/VulkanRuntimeSdrOutputGraph.h"
 #include "rendering/vulkan/VulkanRuntimePqOutputGraph.h"
 #include "rendering/vulkan/VulkanRuntimePqPresentationGraph.h"
@@ -768,10 +770,20 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   ASSERT_TRUE(status == VulkanWaylandFrameStatus::SUCCESS || status == VulkanWaylandFrameStatus::SUBOPTIMAL)
       << static_cast<int>(status);
   ASSERT_NE(acquired.acquireSerial, 0U);
+  // Native graphics and libplacebo can borrow the same generation-owned image,
+  // but not concurrently. The view alone does not claim or issue GPU work.
+  const auto nativeAttachment = lifecycle.ResolveNativeColorAttachment(swapchain, acquired);
+  ASSERT_NE(nativeAttachment, VK_NULL_HANDLE);
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, acquired), nativeAttachment);
+  auto staleAttachmentAcquire = acquired;
+  ++staleAttachmentAcquire.acquireSerial;
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, staleAttachmentAcquire), VK_NULL_HANDLE);
+  ::testing::Test::RecordProperty("f15_gui_native_attachment", 1);
   // Registration is part of the actual WSI owner, not fixture-owned wrapping.
   VulkanWaylandDirectWriteTarget write;
   ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, foundation.Completion(), write),
             VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, acquired), VK_NULL_HANDLE);
   const auto cached = backend.DirectImageTexture(swapchain, write);
   resources.destination = backend.RegisterDirectImage(swapchain, lifecycle, write, foundation.Completion());
   ASSERT_NE(resources.destination, nullptr);
@@ -2142,6 +2154,207 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
     ASSERT_EQ(presented, 1U);
     ASSERT_EQ(discarded, 0U);
     ::testing::Test::RecordProperty("f15_withdrawn_copy_presented", 1);
+  }
+  // Qualify the native GUI shader using the same WSI owner and a real retained
+  // GUI reader. This is not a video publication and requires no video ticket.
+  if (usage == VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE)
+  {
+    auto& nativeSwapchain = *nativeTarget.Swapchain();
+    auto& nativeLifecycle = *nativeTarget.Lifecycle();
+    ASSERT_TRUE(nativeSwapchain.RetireDirectWrappers());
+    VulkanRuntimeGuiGraphInput guiInput{foundation, nativeSwapchain.Extent(), 1, 1};
+    auto [guiStatus, gui] = VulkanRuntimeGuiGraph::Create(guiInput);
+    ASSERT_EQ(guiStatus, VulkanRuntimeGuiGraphStatus::SUCCESS);
+    ASSERT_TRUE(gui);
+    ASSERT_EQ(gui->Frame().BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+    ASSERT_EQ(gui->Frame().RecordClear(0xff4a769c, true), VulkanGuiFrameStatus::SUCCESS);
+    ASSERT_EQ(gui->Frame().EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+    const auto guiDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!gui->Frame().HasCurrentContent() && std::chrono::steady_clock::now() < guiDeadline)
+    {
+      static_cast<void>(gui->Frame().Poll());
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(gui->Frame().HasCurrentContent());
+    auto lease = gui->Frame().AcquireCurrentLease();
+    if (!lease)
+      lease = gui->Frame().TakeCompletedLease();
+    ASSERT_TRUE(lease);
+    const auto content = gui->Targets().CurrentContentIdentity();
+    ASSERT_TRUE(content);
+    const auto view = lease->View();
+    ASSERT_EQ(lease->Identity(), content->target);
+    ASSERT_EQ(view.ContentGeneration(), content->contentGeneration);
+    ASSERT_EQ(view.ImageGeneration(), content->imageGeneration);
+    ASSERT_TRUE(gui->Targets().HasQualifiedGuiOnlyContent());
+    VulkanFusedOutputPipelineSet pipelines;
+    ASSERT_TRUE(CreateVulkanFusedOutputPipelineSet(foundation.Device(), nativeSwapchain.Format(),
+        VulkanFusedOutputEncoding::SDR_LINEAR, pipelines));
+    struct PipelineCleanup
+    {
+      const VulkanDevice& device;
+      VulkanFusedOutputPipelineSet& pipelines;
+      ~PipelineCleanup() { DestroyVulkanFusedOutputPipelineSet(device, pipelines, {}); }
+    } pipelineCleanup{foundation.Device(), pipelines};
+    const auto& pipeline = pipelines[static_cast<size_t>(VulkanCompositionMode::GUI_ONLY)];
+    VulkanCompositionDescriptorImages images;
+    images.mode = VulkanCompositionMode::GUI_ONLY;
+    images.guiImageView = view.ImageView();
+    images.guiLayout = view.Layout();
+    auto descriptor = CreateVulkanCompositionDescriptorSet(foundation.Device(),
+        pipeline.descriptorLayout, images);
+    ASSERT_TRUE(descriptor.descriptorSet);
+    VulkanFusedOutputRecordRequest draw;
+    draw.compositionMode = VulkanCompositionMode::GUI_ONLY;
+    draw.workingMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+    draw.gui = {view.Image(), view.ImageView(), view.Format(), view.Extent(), view.Layout(),
+        view.Usage(), view.Identity().targetGeneration, view.ImageGeneration(),
+        {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+         GuiColorDomainQualification::QUALIFIED}, true, view.PremultipliedAlpha(), context,
+        view.SignalEnvelope()};
+    draw.descriptors = descriptor.descriptorSet->Binding();
+    auto& transform = draw.transform;
+    transform.inputExecutionContext = context;
+    transform.inputExtent = nativeSwapchain.Extent();
+    transform.inputFormat = VulkanGuiWorkingTargetContract::FORMAT;
+    transform.inputMode = draw.workingMode;
+    transform.inputReferenceWhiteIsSdr = true;
+    transform.inputPremultipliedAlpha = true;
+    transform.logicalComposition = VulkanLogicalCompositionContract{
+        context, transform.inputExtent, transform.inputFormat, transform.inputMode, true, true};
+    transform.encoding = OutputEncoding::SDR_BT709;
+    transform.channelDepth = 16;
+    transform.sdrPixelTransfer = VulkanSdrPixelTransfer::LINEAR;
+    transform.outputWidth = transform.inputExtent.width;
+    transform.outputHeight = transform.inputExtent.height;
+    transform.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+    transform.sdrReferenceWhiteNits = white;
+    transform.runtimeOutputRequest = KODI::WINDOWING::RuntimeOutputRequest{
+        1, KODI::WINDOWING::RuntimeOutputDomain::SDR,
+        KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY};
+    ASSERT_TRUE(transform.IsValid());
+    VulkanWaylandAcquiredImage acquired;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    auto status = nativeLifecycle.Acquire(nativeSwapchain, 1, 0, acquired);
+    while ((status == VulkanWaylandFrameStatus::NOT_READY ||
+            status == VulkanWaylandFrameStatus::TIMEOUT ||
+            status == VulkanWaylandFrameStatus::ACQUIRE_PENDING ||
+            status == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING) &&
+           std::chrono::steady_clock::now() < deadline)
+    {
+      display.roundtrip();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      status = nativeLifecycle.Acquire(nativeSwapchain, 1, 0, acquired);
+    }
+    ASSERT_TRUE(status == VulkanWaylandFrameStatus::SUCCESS ||
+                status == VulkanWaylandFrameStatus::SUBOPTIMAL);
+    auto guiRequest = request;
+    guiRequest.publication = nullptr;
+    // A failed assertion after issue must not destroy the fixture's descriptor/pipeline early.
+    struct GuiIssueCleanup
+    {
+      VkDevice device;
+      bool complete{};
+      ~GuiIssueCleanup() { if (!complete) static_cast<void>(vkDeviceWaitIdle(device)); }
+    } cleanup{foundation.Device().Get()};
+    wayland::presentation_feedback_t guiFeedback;
+    unsigned guiPresented = 0;
+    unsigned guiDiscarded = 0;
+    const auto authorizeGui = [&](const VulkanWaylandPresentOperationIdentity& op)
+    {
+      const auto state = owner->GetSnapshot();
+      const auto current = capabilities->GetPublication();
+      if (!op.IsValid() || op.executionContext != context ||
+          op.swapchainGeneration != acquired.swapchainGeneration ||
+          op.imageGeneration != acquired.imageGeneration ||
+          gui->Targets().CurrentContentIdentity() != content ||
+          state.identity != identity || state.preparedResourceGeneration != resourceGeneration ||
+          state.attachmentState != WaylandCandidateImageDescriptionAttachmentState::MARSHALLED ||
+          !state.parameters || state.parameters->linearSdrReferenceWhiteNits !=
+              description.linearSdrReferenceWhiteNits || !gate.CanMutateCandidate(identity) ||
+          !owner->IsCurrent(identity.runtimeCandidate, identity.runtimeGeneration,
+              identity.outputPolicy, identity.surface, identity.drawable,
+              {current, identity.colorManagerOwnerIdentity}))
+        return false;
+      return true;
+    };
+    guiRequest.beforeNativePresent = authorizeGui;
+    VulkanGuiPresentationDemand nativeDemand;
+    const VulkanGuiPresentationDemandIdentity demand{*content, nativeTarget.Identity(),
+        1, guiRequest.realizationGeneration};
+    ASSERT_TRUE(nativeDemand.Accept(demand, *transform.logicalComposition));
+    VulkanWaylandNativeFeedbackOwner prior;
+    prior.beginIssue = [&](const VulkanWaylandPresentOperationIdentity& op, bool& created) {
+      if (!authorizeGui(op))
+        return false;
+      guiFeedback = presentation.feedback(surface);
+      guiFeedback.on_presented() = [&](uint32_t, uint32_t, uint32_t, uint32_t,
+          uint32_t, uint32_t, const wayland::presentation_feedback_kind&) { ++guiPresented; };
+      guiFeedback.on_discarded() = [&]() { ++guiDiscarded; };
+      created = true;
+      return true;
+    };
+    guiRequest.presentationFeedbackId = 773;
+    guiRequest.feedbackOwner = nativeDemand.BindNativeFeedbackOwner(prior, demand,
+        *transform.logicalComposition, acquired, guiRequest.presentationFeedbackId);
+    auto wrongRequest = guiRequest;
+    wrongRequest.realization.sdrReferenceWhiteNits += 1.0F;
+    EXPECT_EQ(presenter.PresentNativeGui(wrongRequest, acquired, gui->Targets(), *lease,
+        *content, pipeline, descriptor.descriptorSet, draw).diagnosticBlocker,
+        VulkanSdrPresentationBlocker::SDR_COMPATIBILITY_MISMATCH);
+    auto stale = acquired;
+    ++stale.acquireSerial;
+    EXPECT_EQ(presenter.PresentNativeGui(guiRequest, stale, gui->Targets(), *lease, *content,
+        pipeline, descriptor.descriptorSet, draw).executorStatus,
+        VulkanWaylandPresentationStatus::INVALID_INPUT);
+    auto staleContent = *content;
+    ++staleContent.contentGeneration;
+    EXPECT_EQ(presenter.PresentNativeGui(guiRequest, acquired, gui->Targets(), *lease, staleContent,
+        pipeline, descriptor.descriptorSet, draw).executorStatus,
+        VulkanWaylandPresentationStatus::INVALID_INPUT);
+    ASSERT_TRUE(lease->IsValid());
+    ASSERT_TRUE(descriptor.descriptorSet);
+    ASSERT_FALSE(presenter.IsPending());
+    const auto execution = presenter.PresentNativeGui(guiRequest, acquired, gui->Targets(), *lease,
+        *content, pipeline, descriptor.descriptorSet, draw);
+    ASSERT_TRUE(execution.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
+                execution.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL);
+    ASSERT_TRUE(execution.nativePresentOperation);
+    ASSERT_EQ(execution.nativePresentOperation->enqueue,
+              VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+    ASSERT_FALSE(lease->IsValid());
+    ASSERT_FALSE(descriptor.descriptorSet);
+    ASSERT_TRUE(presenter.IsPending());
+    EXPECT_EQ(presenter.PresentNativeGui(guiRequest, acquired, gui->Targets(), *lease, *content,
+        pipeline, descriptor.descriptorSet, draw).diagnosticBlocker,
+        VulkanSdrPresentationBlocker::EXECUTOR_PENDING);
+    const auto guiCompleteDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while ((presenter.IsPending() || (!guiPresented && !guiDiscarded)) &&
+           std::chrono::steady_clock::now() < guiCompleteDeadline)
+    {
+      display.roundtrip();
+      if (presenter.IsPending())
+      {
+        const auto completion = presenter.Reconcile();
+        EXPECT_TRUE(completion.result == VulkanSdrWaylandPresentationResult::COMPLETION_PENDING ||
+                    completion.result == VulkanSdrWaylandPresentationResult::PRESENTED);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_FALSE(presenter.IsPending());
+    cleanup.complete = true;
+    ASSERT_FALSE(nativeLifecycle.Record(acquired.index)->completion.IsValid());
+    ASSERT_EQ(guiPresented, 1U);
+    ASSERT_EQ(guiDiscarded, 0U);
+    ASSERT_EQ(nativeDemand.CurrentState(), VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK);
+    EXPECT_FALSE(nativeDemand.ObserveFeedback(774, nativeTarget.Identity().surface, true));
+    ASSERT_TRUE(nativeDemand.ObserveFeedback(773, nativeTarget.Identity().surface, true));
+    EXPECT_TRUE(nativeDemand.IsSettled(demand));
+    EXPECT_FALSE(nativeDemand.Accept(demand, *transform.logicalComposition));
+    ::testing::Test::RecordProperty("f15_gui_native_demand_settled", 1);
+    ::testing::Test::RecordProperty("f15_gui_native_executor_settled", 1);
+    ::testing::Test::RecordProperty("f15_gui_native_coordinator_settled", 1);
+    ::testing::Test::RecordProperty("f15_gui_native_sdr_presented", 1);
   }
   // Exercise the joined core directly into a new acquired WSI image; the prior
   // copied fixture and its feedback remain independently tested.

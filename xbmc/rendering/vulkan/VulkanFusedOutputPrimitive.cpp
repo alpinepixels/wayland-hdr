@@ -32,14 +32,14 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
 {
   if (commandBuffer == VK_NULL_HANDLE || !request.output.IsValid())
     return VulkanFusedOutputRecordStatus::INVALID_REQUEST;
-  if (!request.output.handle.executionContext.IsValid())
+  if (!request.output.executionContext.IsValid())
     return VulkanFusedOutputRecordStatus::INVALID_EXECUTION_DOMAIN;
   if (!pipeline.pipeline || !pipeline.pipeline->IsValid() ||
       pipeline.pipeline->ColorFormat() != request.output.format ||
       pipeline.descriptorLayout == VK_NULL_HANDLE ||
       pipeline.compositionMode != request.compositionMode || pipeline.encoding != encoding)
     return VulkanFusedOutputRecordStatus::INVALID_PIPELINE;
-  if (pipeline.pipeline->ExecutionContext() != request.output.handle.executionContext)
+  if (pipeline.pipeline->ExecutionContext() != request.output.executionContext)
     return VulkanFusedOutputRecordStatus::INVALID_EXECUTION_DOMAIN;
   if (request.compositionMode != VulkanCompositionMode::GUI_ONLY &&
       request.compositionMode != VulkanCompositionMode::VIDEO_ONLY &&
@@ -49,7 +49,7 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
     return VulkanFusedOutputRecordStatus::INVALID_DESCRIPTOR_BINDING;
   const auto& transform = request.transform;
   if (!transform.IsValid() || !transform.logicalComposition ||
-      transform.logicalComposition->executionContext != request.output.handle.executionContext ||
+      transform.logicalComposition->executionContext != request.output.executionContext ||
       transform.logicalComposition->extent.width != request.output.extent.width ||
       transform.logicalComposition->extent.height != request.output.extent.height ||
       transform.logicalComposition->workingMode != request.workingMode ||
@@ -76,14 +76,14 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
   const bool hasVideo = IsVideoCompositionMode(request.compositionMode);
   const bool hasGui = HasGuiCompositionInput(request.compositionMode);
   if (hasVideo && (!request.video.IsStructurallyValid() ||
-                   request.video.executionContext != request.output.handle.executionContext ||
+                   request.video.executionContext != request.output.executionContext ||
                    request.video.layout != VK_IMAGE_LAYOUT_GENERAL ||
                    !request.video.referenceWhiteIsSdr || !request.video.alphaOpaque ||
                    request.descriptors.videoImageView != request.video.imageView ||
                    request.descriptors.videoLayout != request.video.layout))
     return VulkanFusedOutputRecordStatus::INVALID_VIDEO_CONTRACT;
   if (hasGui && (!request.gui.IsValid() ||
-                 request.gui.executionContext != request.output.handle.executionContext ||
+                 request.gui.executionContext != request.output.executionContext ||
                  request.gui.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                  !request.gui.referenceWhiteIsSdr || !request.gui.premultipliedAlpha ||
                  request.descriptors.guiImageView != request.gui.imageView ||

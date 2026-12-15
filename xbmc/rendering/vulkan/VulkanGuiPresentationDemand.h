@@ -116,7 +116,7 @@ public:
         operation.surfaceGeneration != demand.target.surface.generation ||
         operation.swapchainGeneration != demand.target.swapchainGeneration)
       return false;
-    m_claim->attempt = Attempt{output, publicationGeneration, feedbackId, operation};
+    m_claim->attempt = Attempt{output, publicationGeneration, feedbackId, operation, {}};
     m_claim->state = State::ISSUING;
     return true;
   }
@@ -130,23 +130,82 @@ public:
   {
     if (!m_claim || m_claim->state != State::ISSUING || !m_claim->attempt ||
         !Covers(demand) || m_claim->demand.content != demand.content ||
-        m_claim->composition != composition || m_claim->attempt->output != output ||
+        m_claim->composition != composition || m_claim->attempt->nativeImage ||
+        m_claim->attempt->output != output ||
         m_claim->attempt->publicationGeneration != publicationGeneration ||
         m_claim->attempt->operation != attempted ||
         (receipt.identity.IsValid() && receipt.identity != attempted))
       return false;
 
-    using Enqueue = VulkanWaylandPresentEnqueueDisposition;
-    if (receipt.enqueue == Enqueue::NOT_ENQUEUED)
-      m_claim.reset();
-    else if (m_claim->attempt->feedbackId != 0)
-      m_claim->state = State::AWAITING_FEEDBACK;
-    else if (receipt.enqueue == Enqueue::ENQUEUED && receipt.identity == attempted &&
-             (receipt.result == VK_SUCCESS || receipt.result == VK_SUBOPTIMAL_KHR))
-      m_claim->state = State::NATIVE_ACCEPTED;
-    else
-      m_claim.reset(); // no protocol result can settle an uncertain/failed feedback-less issue
+    SettleAttempt(attempted, receipt);
     return true;
+  }
+
+  //! Direct GUI work has an exact WSI acquisition, not an output-pool publication.
+  //! Keep the same logical claim and feedback settlement; never synthesize an output handle.
+  [[nodiscard]] bool BeginNativeIssue(const VulkanGuiPresentationDemandIdentity& demand,
+                                      const VulkanLogicalCompositionContract& composition,
+                                      const VulkanWaylandAcquiredImage& acquired,
+                                      uint64_t feedbackId,
+                                      const VulkanWaylandPresentOperationIdentity& operation) noexcept
+  {
+    if (!MatchesClaim(demand, composition) || !acquired.IsValid() || !acquired.acquireSerial ||
+        !operation.IsValid() || operation.executionContext != demand.target.executionContext ||
+        operation.surfaceGeneration != demand.target.surface.generation ||
+        operation.swapchainGeneration != demand.target.swapchainGeneration ||
+        acquired.swapchainGeneration != operation.swapchainGeneration ||
+        acquired.imageGeneration != operation.imageGeneration)
+      return false;
+    m_claim->attempt = Attempt{{}, 0, feedbackId, operation, NativeImage{acquired.index,
+        acquired.swapchainGeneration, acquired.imageGeneration, acquired.acquireSerial}};
+    m_claim->state = State::ISSUING;
+    return true;
+  }
+
+  [[nodiscard]] bool FinishNativeIssue(const VulkanGuiPresentationDemandIdentity& demand,
+                                       const VulkanLogicalCompositionContract& composition,
+                                       const VulkanWaylandAcquiredImage& acquired,
+                                       const VulkanWaylandPresentOperationIdentity& attempted,
+                                       const VulkanWaylandPresentOperation& receipt) noexcept
+  {
+    const NativeImage image{acquired.index, acquired.swapchainGeneration,
+                            acquired.imageGeneration, acquired.acquireSerial};
+    if (!m_claim || m_claim->state != State::ISSUING || !m_claim->attempt ||
+        !Covers(demand) || m_claim->demand.content != demand.content ||
+        m_claim->composition != composition || m_claim->attempt->nativeImage != std::optional{image} ||
+        m_claim->attempt->operation != attempted ||
+        (receipt.identity.IsValid() && receipt.identity != attempted))
+      return false;
+    SettleAttempt(attempted, receipt);
+    return true;
+  }
+
+  //! Bind the exact native acquisition to the existing feedback owner. The callbacks
+  //! run synchronously at native issue; they never grant WSI or video authority.
+  [[nodiscard]] VulkanWaylandNativeFeedbackOwner BindNativeFeedbackOwner(
+      const VulkanWaylandNativeFeedbackOwner& prior,
+      const VulkanGuiPresentationDemandIdentity& demand,
+      const VulkanLogicalCompositionContract& composition,
+      const VulkanWaylandAcquiredImage& acquired, uint64_t feedbackId)
+  {
+    auto owner = prior;
+    owner.beginIssue = [this, prior, demand, composition, acquired, feedbackId](
+                           const VulkanWaylandPresentOperationIdentity& operation,
+                           bool& feedbackCreated) {
+      if (!MatchesClaim(demand, composition) ||
+          (prior.beginIssue && !prior.beginIssue(operation, feedbackCreated)))
+        return false;
+      return (feedbackId == 0 || feedbackCreated) &&
+             BeginNativeIssue(demand, composition, acquired, feedbackId, operation);
+    };
+    owner.finishAttempt = [this, prior, demand, composition, acquired](
+                              const VulkanWaylandPresentOperationIdentity& attempted,
+                              const VulkanWaylandPresentOperation& receipt) {
+      static_cast<void>(FinishNativeIssue(demand, composition, acquired, attempted, receipt));
+      if (prior.finishAttempt)
+        prior.finishAttempt(attempted, receipt);
+    };
+    return owner;
   }
 
   [[nodiscard]] bool ObserveFeedback(
@@ -177,12 +236,37 @@ public:
   void Reset() noexcept { m_claim.reset(); }
 
 private:
+  struct NativeImage
+  {
+    uint32_t index{};
+    uint64_t swapchainGeneration{};
+    uint64_t imageGeneration{};
+    uint64_t acquireSerial{};
+    friend bool operator==(const NativeImage&, const NativeImage&) = default;
+  };
+
+  void SettleAttempt(const VulkanWaylandPresentOperationIdentity& attempted,
+                     const VulkanWaylandPresentOperation& receipt) noexcept
+  {
+    using Enqueue = VulkanWaylandPresentEnqueueDisposition;
+    if (receipt.enqueue == Enqueue::NOT_ENQUEUED)
+      m_claim.reset();
+    else if (m_claim->attempt->feedbackId != 0)
+      m_claim->state = State::AWAITING_FEEDBACK;
+    else if (receipt.enqueue == Enqueue::ENQUEUED && receipt.identity == attempted &&
+             (receipt.result == VK_SUCCESS || receipt.result == VK_SUBOPTIMAL_KHR))
+      m_claim->state = State::NATIVE_ACCEPTED;
+    else
+      m_claim.reset(); // no protocol result can settle an uncertain/failed feedback-less issue
+  }
+
   struct Attempt
   {
     VulkanOutputTargetHandle output;
     uint64_t publicationGeneration{};
     uint64_t feedbackId{};
     VulkanWaylandPresentOperationIdentity operation;
+    std::optional<NativeImage> nativeImage;
   };
   struct Claim
   {

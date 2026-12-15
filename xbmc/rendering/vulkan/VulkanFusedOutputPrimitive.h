@@ -7,11 +7,35 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+//! Call-scoped rendering attachment. Storage ownership and layout transitions belong
+//! to the caller; this is not an output publication or a native presentation permit.
+struct VulkanFusedOutputAttachment
+{
+  VkImageView imageView{};
+  VkFormat format{VK_FORMAT_UNDEFINED};
+  VkExtent2D extent{};
+  GraphicsExecutionContextIdentity executionContext;
+
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return imageView != VK_NULL_HANDLE && IsVulkanOutputTargetFormat(format) &&
+           extent.width != 0 && extent.height != 0 && executionContext.IsValid();
+  }
+
+  [[nodiscard]] static VulkanFusedOutputAttachment FromPool(
+      const VulkanOutputTargetView& view) noexcept
+  {
+    if (!view.IsValid())
+      return {};
+    return {view.imageView, view.format, view.extent, view.handle.executionContext};
+  }
+};
+
 struct VulkanFusedOutputRecordRequest
 {
   VulkanCompletedVideoTargetView video;
   VulkanCompositionGuiInput gui;
-  VulkanOutputTargetView output;
+  VulkanFusedOutputAttachment output;
   VulkanCompositionDescriptorBinding descriptors;
   VulkanCompositionVideoPlacement videoPlacement;
   VulkanCompositionWorkingMode workingMode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};

@@ -60,6 +60,7 @@ struct VulkanWaylandFrameRecord
       VulkanWaylandPresentEnqueueDisposition::UNKNOWN};
   std::optional<VulkanWaylandPresentOperation> presentOperation;
   uint64_t acquireSerial{};
+  bool nativeGuiSubmissionUncertain{};
   bool directWriteClaimed{};
   bool directWriteWithdrawn{};
   bool directHandoffAttempted{};
@@ -110,6 +111,11 @@ public:
       VulkanWaylandSwapchain& swapchain) noexcept;
   //! Observe and settle only the named already-acquired image; never acquire another.
   [[nodiscard]] VulkanWaylandFrameStatus ResumeAcquiredImage(
+      VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept;
+  //! Borrow a generation-owned native color view for a ready, unclaimed acquisition.
+  //! Does not claim, transition, submit, or authorize presentation. The caller must
+  //! retain the exact acquisition through recording and use the existing native submit owner.
+  [[nodiscard]] VkImageView ResolveNativeColorAttachment(
       VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired) noexcept;
   //! Once claimed, ordinary acquire/resume, copy submission and cancellation are blocked.
   //! Call only after producer readiness and target identity have been established.
@@ -163,6 +169,9 @@ public:
       const VulkanGpuCompletionDependency& writerCompletion, VulkanCommandPool& commands,
       VulkanCompletionAuthority& completion, VulkanCommandRecording& recording,
       VulkanCompletionToken& token) noexcept;
+  //! A native GUI command may have issued without a usable ownership marker.
+  //! Preserve the exact acquisition for terminal teardown, never release or present it.
+  void ContainUncertainNativeGuiSubmission(const VulkanWaylandAcquiredImage& acquired) noexcept;
   [[nodiscard]] VulkanWaylandFrameStatus MarkSubmitted(
       const VulkanWaylandAcquiredImage& acquired,
       const VulkanCompletionToken& token) noexcept;
@@ -264,4 +273,19 @@ private:
   GraphicsExecutionContextIdentity m_executionContext;
 };
 
+enum class VulkanFusedOutputRecordStatus;
+struct VulkanFusedOutputPipelineResult;
+struct VulkanFusedOutputRecordRequest;
+
+//! Record a complete native SDR GUI image into the exact ready acquisition.
+//! The owner must hold the GUI read lease and descriptor, abort the command on
+//! any failure, and submit only after host-observed readiness, with render-finished signal.
+//! No submission, publication, or presentation permission is granted here.
+[[nodiscard]] VulkanFusedOutputRecordStatus RecordVulkanNativeGuiOutput(
+    VkCommandBuffer commandBuffer,
+    VulkanWaylandFrameLifecycle& lifecycle,
+    VulkanWaylandSwapchain& swapchain,
+    const VulkanWaylandAcquiredImage& acquired,
+    const VulkanFusedOutputPipelineResult& pipeline,
+    VulkanFusedOutputRecordRequest request) noexcept;
 } // namespace KODI::RENDERING::VULKAN

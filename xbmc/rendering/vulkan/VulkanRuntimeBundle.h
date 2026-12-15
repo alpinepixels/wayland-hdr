@@ -1300,7 +1300,11 @@ public:
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforePqNativePresent = {},
       const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {},
-      bool ordinaryGuiPresentation = false) noexcept;
+      bool ordinaryGuiPresentation = false,
+      bool nativeGuiPresentation = false) noexcept;
+  //! The Wayland owner grants this scope only around normal base-render progression.
+  void SetNativeGuiAdmissionScope(bool allowed) noexcept { m_nativeGuiAdmissionScope = allowed; }
+  [[nodiscard]] bool HasReadyNativeGuiDemand() const noexcept;
   [[nodiscard]] bool IsCurrentOrdinaryGuiDemandSettled() const noexcept;
   [[nodiscard]] bool ObserveOrdinaryGuiPresentationFeedback(
       uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
@@ -1402,6 +1406,11 @@ private:
     PRESENTATION_OWNER,
   };
   [[nodiscard]] VulkanRuntimeFrameInput MakeRuntimeFrameInput() const;
+  [[nodiscard]] bool CanRouteNativeGui() const noexcept;
+  [[nodiscard]] VulkanNativeFrameProgressResult PresentOrdinaryNativeGui(
+      uint64_t feedbackId, uint64_t diagnosticOpportunityIdentity,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner) noexcept;
 
   struct VideoGuiCompositionDiagnosticState
   {
@@ -1473,6 +1482,8 @@ private:
   bool m_guiInitialContentRequiredLogged{};
   int m_guiInitialContentLastWait{-1};
   bool m_guiOnlyCompositionSubmittedLogged{};
+  bool m_nativeGuiAdmissionScope{};
+  bool m_nativeGuiRouteDisabled{};
   bool m_nativePresentationSubmittedLogged{};
   bool m_obsoleteCompletionDrainedLogged{};
   bool m_obsoleteCompositionSuppressedLogged{};

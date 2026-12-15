@@ -212,10 +212,24 @@ public:
       const VulkanGpuCompletionDependency& writerCompletion,
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       uint64_t outputTransformGeneration) noexcept;
+  //! The existing SDR owner issues exact GUI work without an output publication.
+  //! The caller owns an unsubmitted acquisition; accepted/contained work is reconciled here.
+  [[nodiscard]] VulkanSdrWaylandPresentationReceipt PresentNativeGui(
+      const VulkanSdrWaylandPresentationRequest& request,
+      const VulkanWaylandAcquiredImage& acquired,
+      VulkanGuiTargetPool& guiPool, VulkanGuiCompletedTargetLease& lease,
+      const VulkanGuiCurrentContentIdentity& content,
+      const VulkanFusedOutputPipelineResult& pipeline,
+      std::unique_ptr<VulkanCompositionDescriptorSet>& descriptor,
+      VulkanFusedOutputRecordRequest draw) noexcept;
   [[nodiscard]] VulkanSdrWaylandPresentationReceipt Reconcile(
       uint64_t diagnosticOpportunityIdentity = 0,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {}) noexcept;
+  [[nodiscard]] bool OwnsNativeGuiSubmission() const noexcept
+  {
+    return m_executor && m_executor->OwnsNativeGuiSubmission();
+  }
   [[nodiscard]] bool IsPending() const noexcept
   {
     return m_executor != nullptr;

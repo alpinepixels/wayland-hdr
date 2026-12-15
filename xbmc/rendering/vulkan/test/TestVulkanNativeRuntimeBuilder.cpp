@@ -3329,6 +3329,77 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndS
   EXPECT_TRUE(fused.HasOutputLease());
 }
 
+TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactNativeAcquisition)
+{
+  TEST::NativeGraphState state;
+  auto result = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(result.Succeeded());
+  auto& bundle = *result.bundle;
+  ASSERT_TRUE(bundle.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(bundle.Activate());
+  ASSERT_TRUE(SubmitAndPollEmptyGuiFrame(bundle, state));
+  static_cast<void>(bundle.ProgressNativeFrameWork(VulkanNativeProgressOrigin::RENDERER_BEGIN, 0));
+  CompleteTimeline(state);
+  auto* coordinator = bundle.FrameCoordinator();
+  ASSERT_NE(coordinator, nullptr);
+  ASSERT_EQ(coordinator->Reconcile(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
+  const auto& output = bundle.OutputGraph()->Publication().Current();
+  ASSERT_TRUE(output);
+  ASSERT_TRUE(output->guiContentIdentity);
+  ASSERT_TRUE(output->logicalComposition);
+  const auto& target = bundle.WaylandTarget()->Target().Identity();
+  const VulkanGuiPresentationDemandIdentity demand{*output->guiContentIdentity, target,
+      output->outputTransformGeneration, output->realizationGeneration};
+  const auto& composition = *output->logicalComposition;
+  VulkanGuiPresentationDemand tracker;
+  using State = VulkanGuiPresentationDemand::State;
+  ASSERT_TRUE(tracker.Accept(demand, composition));
+  VulkanWaylandAcquiredImage acquired{};
+  acquired.index = 1;
+  acquired.swapchainGeneration = target.swapchainGeneration;
+  acquired.imageGeneration = 23;
+  acquired.acquireSerial = 37;
+  const VulkanWaylandPresentOperationIdentity operation{target.executionContext,
+      target.surface.generation, target.swapchainGeneration, acquired.imageGeneration, 41};
+  VulkanWaylandPresentOperation receipt{};
+  receipt.identity = operation;
+  receipt.enqueue = VulkanWaylandPresentEnqueueDisposition::ENQUEUED;
+  receipt.result = VK_SUCCESS;
+  auto stale = acquired;
+  ++stale.imageGeneration;
+  EXPECT_FALSE(tracker.BeginNativeIssue(demand, composition, stale, 701, operation));
+  EXPECT_EQ(tracker.CurrentState(), State::CLAIMED);
+  ASSERT_TRUE(tracker.BeginNativeIssue(demand, composition, acquired, 701, operation));
+  EXPECT_FALSE(tracker.BeginNativeIssue(demand, composition, acquired, 701, operation));
+  stale = acquired;
+  ++stale.acquireSerial;
+  EXPECT_FALSE(tracker.FinishNativeIssue(demand, composition, stale, operation, receipt));
+  EXPECT_FALSE(tracker.FinishIssue(demand, composition, output->view.handle, 0, operation, receipt));
+  ASSERT_TRUE(tracker.FinishNativeIssue(demand, composition, acquired, operation, receipt));
+  EXPECT_EQ(tracker.CurrentState(), State::AWAITING_FEEDBACK);
+  tracker.ReleaseUnissued();
+  EXPECT_FALSE(tracker.ObserveFeedback(702, target.surface, true));
+  EXPECT_FALSE(tracker.IsSettled(demand));
+  ASSERT_TRUE(tracker.ObserveFeedback(701, target.surface, true));
+  EXPECT_TRUE(tracker.IsSettled(demand));
+  EXPECT_FALSE(tracker.Accept(demand, composition));
+
+  auto successor = demand;
+  ++successor.realizationGeneration;
+  ASSERT_TRUE(tracker.Accept(successor, composition));
+  ASSERT_TRUE(tracker.BeginNativeIssue(successor, composition, acquired, 0, operation));
+  EXPECT_FALSE(tracker.FinishNativeIssue(demand, composition, acquired, operation, receipt));
+  receipt.enqueue = VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED;
+  ASSERT_TRUE(tracker.FinishNativeIssue(successor, composition, acquired, operation, receipt));
+  EXPECT_EQ(tracker.CurrentState(), State::NONE);
+  ASSERT_TRUE(tracker.Accept(successor, composition));
+  ASSERT_TRUE(tracker.BeginNativeIssue(successor, composition, acquired, 0, operation));
+  receipt.enqueue = VulkanWaylandPresentEnqueueDisposition::ENQUEUED;
+  ASSERT_TRUE(tracker.FinishNativeIssue(successor, composition, acquired, operation, receipt));
+  EXPECT_EQ(tracker.CurrentState(), State::NATIVE_ACCEPTED);
+  EXPECT_TRUE(tracker.IsSettled(successor));
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
      GuiOnlySdrPendingSubmissionRetainsCompositionAcrossTargetPressure)
 {

@@ -42,6 +42,35 @@ bool rejectDirectTimeline{};
 unsigned int directTimelineCreates{};
 VkSemaphore observedDirectTimeline{};
 unsigned int observedDirectTimelineDestroys{};
+const VkImageView NativeColorView = reinterpret_cast<VkImageView>(0x7c);
+unsigned int nativeColorViewCreates{};
+unsigned int nativeColorViewDestroys{};
+VkResult nativeColorViewResult{VK_SUCCESS};
+
+VKAPI_ATTR VkResult VKAPI_CALL CreateNativeColorView(
+    VkDevice device, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*,
+    VkImageView* view)
+{
+  ++nativeColorViewCreates;
+  EXPECT_EQ(device, Device);
+  EXPECT_EQ(info->image, Image0);
+  EXPECT_EQ(info->format, VK_FORMAT_R16G16B16A16_SFLOAT);
+  EXPECT_EQ(info->viewType, VK_IMAGE_VIEW_TYPE_2D);
+  EXPECT_EQ(info->subresourceRange.aspectMask, VK_IMAGE_ASPECT_COLOR_BIT);
+  EXPECT_EQ(info->subresourceRange.levelCount, 1U);
+  EXPECT_EQ(info->subresourceRange.layerCount, 1U);
+  if (nativeColorViewResult == VK_SUCCESS)
+    *view = NativeColorView;
+  return nativeColorViewResult;
+}
+VKAPI_ATTR void VKAPI_CALL DestroyNativeColorView(
+    VkDevice device, VkImageView view, const VkAllocationCallbacks*)
+{
+  EXPECT_EQ(device, Device);
+  EXPECT_EQ(view, NativeColorView);
+  ++nativeColorViewDestroys;
+}
+
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSwapchain(VkDevice, const VkSwapchainCreateInfoKHR*,
                                                 const VkAllocationCallbacks*, VkSwapchainKHR* out)
@@ -217,6 +246,8 @@ VulkanWaylandSwapchain MakeSwapchain(uint64_t generation = 3, bool presentFence 
   }
   if (renderable)
     api.getImageFormatProperties = QueryDirectFormat;
+  api.createImageView = CreateNativeColorView;
+  api.destroyImageView = DestroyNativeColorView;
   EXPECT_EQ(result.Create(request, api),
             VulkanWaylandSwapchainStatus::SUCCESS);
   return result;
@@ -1654,4 +1685,108 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectEarlyAcquireNeverRetiresReplaceme
   EXPECT_EQ(releaseImageCalls, releases);
   EXPECT_EQ(lifecycle.State(replacement.index), VulkanWaylandImageState::ACQUIRED);
   EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, replacement), VulkanWaylandFrameStatus::SUCCESS);
+}
+
+
+TEST(TestVulkanWaylandFrameLifecycle, F15GuiNativeAttachmentRequiresReadyExactAcquisition)
+{
+  acquireFenceStatus = VK_NOT_READY;
+  releaseImagesResult = VK_SUCCESS;
+  nativeColorViewResult = VK_SUCCESS;
+  const auto created = nativeColorViewCreates;
+  const auto destroyed = nativeColorViewDestroys;
+  auto swapchain = MakeSwapchain(703, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage first, second;
+  EXPECT_EQ(nativeColorViewCreates, created); // Lazy, never created on copy-only activity.
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, first), VulkanWaylandFrameStatus::ACQUIRE_PENDING);
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, first), VK_NULL_HANDLE);
+  EXPECT_EQ(nativeColorViewCreates, created);
+  acquireFenceStatus = VK_SUCCESS;
+  auto stale = first;
+  ++stale.acquireSerial;
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, stale), VK_NULL_HANDLE);
+  nativeColorViewResult = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, first), VK_NULL_HANDLE);
+  EXPECT_TRUE(lifecycle.CanCancelExactUnsubmittedAcquire(first));
+  nativeColorViewResult = VK_SUCCESS;
+  ASSERT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, first), NativeColorView);
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, first), NativeColorView);
+  EXPECT_EQ(nativeColorViewCreates, created + 2); // One failed creation and one cached view.
+  ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, first), VulkanWaylandFrameStatus::SUCCESS);
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, first), VK_NULL_HANDLE);
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, second), VulkanWaylandFrameStatus::SUCCESS);
+  ASSERT_NE(first.acquireSerial, second.acquireSerial);
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, first), VK_NULL_HANDLE);
+  EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, second), NativeColorView);
+  EXPECT_EQ(nativeColorViewCreates, created + 2);
+  ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, second), VulkanWaylandFrameStatus::SUCCESS);
+  VulkanWaylandSwapchain moved(std::move(swapchain));
+  EXPECT_EQ(nativeColorViewDestroys, destroyed);
+  moved.Destroy();
+  EXPECT_EQ(nativeColorViewDestroys, destroyed + 1);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15GuiNativeAttachmentRejectsCopyOnlyAndVideoClaim)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  const auto created = nativeColorViewCreates;
+  {
+    auto swapchain = MakeSwapchain(704, false, true, false);
+    VulkanWaylandFrameLifecycle lifecycle(swapchain);
+    VulkanWaylandAcquiredImage acquired;
+    ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+    EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, acquired), VK_NULL_HANDLE);
+    ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  }
+  {
+    auto swapchain = MakeSwapchain(705, false, true, true);
+    VulkanWaylandFrameLifecycle lifecycle(swapchain);
+    VulkanWaylandAcquiredImage acquired;
+    ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+    VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+    VulkanCompletionAuthority completion(Device, authority, Identity, {0, 0}, UINT64_MAX,
+                                         DirectCompletionApi());
+    ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+    VulkanWaylandDirectWriteTarget write;
+    ASSERT_EQ(lifecycle.ClaimDirectWrite(swapchain, acquired, completion, write),
+              VulkanWaylandFrameStatus::SUCCESS);
+    EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, acquired), VK_NULL_HANDLE);
+    ASSERT_TRUE(lifecycle.WithdrawUnissuedDirectWrite(swapchain, write, completion,
+                                                     write.ownershipReturn));
+    EXPECT_EQ(lifecycle.ResolveNativeColorAttachment(swapchain, acquired), VK_NULL_HANDLE);
+    ASSERT_EQ(lifecycle.AbandonAcquired(swapchain, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  }
+  EXPECT_EQ(nativeColorViewCreates, created);
+}
+
+TEST(TestVulkanWaylandFrameLifecycle, F15GuiUncertainSubmissionCannotPresentOrRelease)
+{
+  acquireFenceStatus = VK_SUCCESS;
+  releaseImagesResult = VK_SUCCESS;
+  const auto releases = releaseImageCalls;
+  const auto presents = nativePresentCalls;
+  auto swapchain = MakeSwapchain(706, false, true, true);
+  VulkanWaylandFrameLifecycle lifecycle(swapchain);
+  VulkanWaylandAcquiredImage acquired, other;
+  ASSERT_EQ(lifecycle.Acquire(swapchain, 0, 0, acquired), VulkanWaylandFrameStatus::SUCCESS);
+  auto stale = acquired;
+  ++stale.acquireSerial;
+  lifecycle.ContainUncertainNativeGuiSubmission(stale);
+  EXPECT_FALSE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  EXPECT_TRUE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  lifecycle.ContainUncertainNativeGuiSubmission(acquired);
+  EXPECT_TRUE(lifecycle.RequiresTerminalDirectWriteTeardown());
+  EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
+  EXPECT_EQ(lifecycle.AbandonAcquired(swapchain, acquired), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.CompleteSubmission(swapchain, acquired), VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_EQ(lifecycle.Acquire(swapchain, 0, 0, other), VulkanWaylandFrameStatus::INVALID_STATE);
+  VulkanQueueAuthority authority(Identity, {{{0, 0}, Queue}});
+  VulkanWaylandPresentOperation operation;
+  EXPECT_EQ(lifecycle.Present(swapchain, authority, {0, 0}, acquired, operation),
+            VulkanWaylandFrameStatus::INVALID_STATE);
+  EXPECT_FALSE(lifecycle.CanDestroyForDestructiveActivation(swapchain));
+  EXPECT_EQ(releaseImageCalls, releases);
+  EXPECT_EQ(nativePresentCalls, presents);
 }

@@ -395,6 +395,8 @@ void VulkanWaylandSwapchain::Destroy() noexcept
   {
     for (const auto& image : m_images)
     {
+      if (image.nativeColorAttachment != VK_NULL_HANDLE && m_api.destroyImageView)
+        m_api.destroyImageView(m_device, image.nativeColorAttachment, nullptr);
       if (image.acquireSemaphore != VK_NULL_HANDLE && m_api.destroySemaphore)
         m_api.destroySemaphore(m_device, image.acquireSemaphore, nullptr);
       if (image.renderFinishedSemaphore != VK_NULL_HANDLE && m_api.destroySemaphore)
@@ -557,6 +559,28 @@ bool VulkanLibplaceboBackend::HoldDirectImage(
   wrapper->m_returned = HoldNativeTexture(wrapper->m_texture, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                                          target.ownershipReturn);
   return wrapper->m_returned;
+}
+
+VkImageView VulkanWaylandSwapchain::ResolveNativeColorAttachment(uint32_t index) noexcept
+{
+  if (!IsValid() || index >= m_images.size() || !m_api.createImageView ||
+      !m_api.destroyImageView ||
+      !(m_presentationContract.requiredImageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+    return VK_NULL_HANDLE;
+  auto& image = m_images[index];
+  if (image.nativeColorAttachment != VK_NULL_HANDLE)
+    return image.nativeColorAttachment;
+  VkImageViewCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  info.image = image.image;
+  info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  info.format = m_format;
+  info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  VkImageView view{};
+  if (m_api.createImageView(m_device, &info, nullptr, &view) != VK_SUCCESS)
+    return VK_NULL_HANDLE;
+  image.nativeColorAttachment = view;
+  return view;
 }
 
 VkImage VulkanWaylandSwapchain::Image(uint32_t index) const noexcept
