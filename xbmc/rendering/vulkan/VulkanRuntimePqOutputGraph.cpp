@@ -35,8 +35,11 @@ VulkanRuntimePqOutputGraph::VulkanRuntimePqOutputGraph(
     VulkanFusedOutputNativeApi fusedOutputApi,
     GraphicsExecutionContextIdentity identity,
     KODI::VIDEO::OutputOwnerInstanceIdentity candidate,
-    uint64_t runtimeGeneration) noexcept
+    uint64_t runtimeGeneration,
+    KODI::VIDEO::OutputPolicyGenerationIdentity policy) noexcept
   : m_device(&device),
+    m_guiPool(&guiPool),
+    m_policy(policy),
     m_targets(std::move(targets)),
     m_fusedPipelines(std::move(fusedPipelines)),
     m_descriptorApi(descriptorApi),
@@ -130,7 +133,7 @@ VulkanRuntimePqOutputGraph::Create(const VulkanRuntimePqOutputGraphInput& input)
               input.device, input.commands, input.completion, std::move(targetPool), *input.guiPool,
               std::move(fusedPipelines),
               input.descriptorApi, input.fusedOutputApi, identity, input.candidate,
-              input.runtimeGeneration))};
+              input.runtimeGeneration, source->workingDomain.policy))};
 }
 
 std::optional<VulkanCompletedPqOutput> VulkanRuntimePqOutputGraph::WrapFusedOutput(

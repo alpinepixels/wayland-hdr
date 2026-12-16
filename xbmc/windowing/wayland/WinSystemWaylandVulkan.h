@@ -616,6 +616,8 @@ private:
   //! linear SDR description. Steady-state presenters may not arm a description.
   [[nodiscard]] bool IsLinearSdrDescriptionCommitted(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
+  [[nodiscard]] bool IsNativeGuiDescriptionCommitted(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
   //! Description readiness for a linear SDR runtime, reported separately from PQ readiness.
   //! NOT_PQ for every other runtime. destinationReady is the caller's exact SDR output proof.
   [[nodiscard]] PqFrameReadiness PrepareLinearSdrSurfaceActivation(

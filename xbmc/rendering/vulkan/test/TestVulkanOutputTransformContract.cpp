@@ -1,4 +1,6 @@
 #include "rendering/vulkan/VulkanOutputTransformContract.h"
+#include "rendering/vulkan/VulkanFusedOutputPrimitive.h"
+#include "rendering/vulkan/VulkanWaylandFrameLifecycle.h"
 
 #include <gtest/gtest.h>
 
@@ -404,6 +406,73 @@ TEST(VulkanOutputTransformContractTest, NativeLinearHdrIsPhysicalStorageOfLogica
   perVideo.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
   perVideo.channelDepth = 16;
   EXPECT_FALSE(perVideo.IsValid());
+}
+
+TEST(VulkanOutputTransformContractTest, NativeGuiSelectsExactHdrStorageEncoding)
+{
+  const auto physical = ResolveVulkanOutputTransformContract(
+      Input(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020), Output(OutputSurfaceEncoding::PQ));
+  ASSERT_TRUE(physical.IsValid());
+  const VulkanLogicalCompositionContract logical{
+      Context(), {1920, 1080}, VK_FORMAT_R16G16B16A16_SFLOAT,
+      VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, true, true};
+  const auto fused = BindOutputTransformToLogicalComposition(*physical.contract, logical);
+  ASSERT_TRUE(fused);
+  VulkanFusedOutputRecordRequest draw;
+  draw.compositionMode = VulkanCompositionMode::GUI_ONLY;
+  draw.workingMode = logical.workingMode;
+  auto& transform = draw.transform;
+  transform = *fused;
+  transform.videoProvenance.reset();
+  transform.minimumLuminanceNits.reset();
+  transform.peakLuminanceNits.reset();
+  transform.luminanceSource = HdrOutputLuminanceSource::NONE;
+  transform.range = OutputColorRange::FULL;
+  transform.nativePqPolicy = OutputPolicyGenerationIdentity{11, 12};
+  ASSERT_TRUE(transform.IsValid());
+
+  VulkanWaylandPresentationFormatContract contract;
+  contract.signal = VulkanWaylandPresentationSignal::PQ;
+  contract.surfaceEncoding = OutputSurfaceEncoding::PQ;
+  contract.primaries = OutputColorPrimaries::BT2020;
+  contract.transfer = OutputColorTransfer::PQ;
+  contract.range = OutputColorRange::FULL;
+  contract.channelDepth = 10;
+  contract.requiredImageUsage = VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE;
+  contract.requireOpaqueComposite = true;
+  const auto packed = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+  const auto linear = VK_FORMAT_R16G16B16A16_SFLOAT;
+  const auto colorSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+  EXPECT_EQ(ResolveVulkanNativeGuiOutputEncoding(contract, packed, colorSpace, draw),
+            std::optional{VulkanFusedOutputEncoding::PQ_ST2084});
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(contract, linear, colorSpace, draw));
+  auto wrong = draw;
+  wrong.compositionMode = VulkanCompositionMode::VIDEO_GUI;
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(contract, packed, colorSpace, wrong));
+  wrong = draw;
+  wrong.workingMode = VulkanCompositionWorkingMode::SDR_LINEAR_BT709;
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(contract, packed, colorSpace, wrong));
+  wrong = draw;
+  wrong.transform.nativePqPolicy.reset();
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(contract, packed, colorSpace, wrong));
+  auto copyOnly = contract;
+  copyOnly.requiredImageUsage = VULKAN_WAYLAND_COPY_IMAGE_USAGE;
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(copyOnly, packed, colorSpace, draw));
+  auto limited = contract;
+  limited.range = OutputColorRange::LIMITED;
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(limited, packed, colorSpace, draw));
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(contract, packed,
+                                                   VK_COLOR_SPACE_HDR10_ST2084_EXT, draw));
+
+  transform.hdrPixelTransfer = VulkanHdrPixelTransfer::LINEAR;
+  transform.channelDepth = 16;
+  ASSERT_TRUE(transform.IsValid());
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(contract, packed, colorSpace, draw));
+  contract.signal = VulkanWaylandPresentationSignal::HDR_LINEAR;
+  contract.channelDepth = 16;
+  EXPECT_EQ(ResolveVulkanNativeGuiOutputEncoding(contract, linear, colorSpace, draw),
+            std::optional{VulkanFusedOutputEncoding::HDR_LINEAR});
+  EXPECT_FALSE(ResolveVulkanNativeGuiOutputEncoding(contract, packed, colorSpace, draw));
 }
 
 TEST(VulkanOutputTransformContractTest, RejectsInvalidInputAndOutputFacts)

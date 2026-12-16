@@ -80,6 +80,20 @@ public:
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
       std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
       std::optional<bool> qualifiedRpuRenderInputAttached = {}) noexcept;
+  //! Ordinary GUI-only HDR work shares the same exclusive native presentation owner.
+  //! The pipeline must remain alive until reconciliation; descriptor ownership transfers on issue.
+  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus PresentNativeGui(
+      const VulkanWaylandAcquiredImage& acquired,
+      VulkanGuiTargetPool& guiPool, VulkanGuiCompletedTargetLease& lease,
+      const VulkanGuiCurrentContentIdentity& content,
+      const VulkanFusedOutputPipelineResult& pipeline,
+      std::unique_ptr<VulkanCompositionDescriptorSet>& descriptor,
+      VulkanFusedOutputRecordRequest draw,
+      const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>& description,
+      uint64_t presentationFeedbackId,
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile(
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},
@@ -96,6 +110,10 @@ public:
     return m_executor ? m_executor->Permit() : empty;
   }
   [[nodiscard]] bool IsPending() const noexcept;
+  [[nodiscard]] bool OwnsNativeGuiSubmission() const noexcept
+  {
+    return m_directExecutor && m_directExecutor->OwnsNativeGuiSubmission();
+  }
   [[nodiscard]] bool HasSubmittedPresentationWork() const noexcept
   {
     return (m_directExecutor && m_directExecutor->IsPending()) ||

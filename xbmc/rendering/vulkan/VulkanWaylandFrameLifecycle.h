@@ -274,10 +274,19 @@ private:
 };
 
 enum class VulkanFusedOutputRecordStatus;
+enum class VulkanFusedOutputEncoding : uint8_t;
 struct VulkanFusedOutputPipelineResult;
 struct VulkanFusedOutputRecordRequest;
 
-//! Record a complete native SDR GUI image into the exact ready acquisition.
+//! Select the exact fused shader encoding for a native GUI-only attachment.
+//! This is storage qualification only; no presentation authority is granted.
+[[nodiscard]] std::optional<VulkanFusedOutputEncoding> ResolveVulkanNativeGuiOutputEncoding(
+    const VulkanWaylandPresentationFormatContract& contract,
+    VkFormat format,
+    VkColorSpaceKHR colorSpace,
+    const VulkanFusedOutputRecordRequest& request) noexcept;
+
+//! Record a complete native GUI image into the exact ready acquisition.
 //! The owner must hold the GUI read lease and descriptor, abort the command on
 //! any failure, and submit only after host-observed readiness, with render-finished signal.
 //! No submission, publication, or presentation permission is granted here.

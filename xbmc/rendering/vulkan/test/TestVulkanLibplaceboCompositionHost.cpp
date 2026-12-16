@@ -1852,6 +1852,212 @@ void PresentLinearJoinedFixture(VulkanRuntimeFoundation& foundation,
                               unusedPresenter, hdrRequest, true, false, false, nullptr,
                               std::nullopt, hdrRuntimeTarget.get());
     ASSERT_FALSE(::testing::Test::HasFailure());
+    {
+      auto& nativeSwapchain = *hdrTarget.Swapchain();
+      auto& nativeLifecycle = *hdrTarget.Lifecycle();
+      ASSERT_TRUE(nativeSwapchain.RetireDirectWrappers());
+      VulkanRuntimeGuiGraphInput guiInput{foundation, nativeSwapchain.Extent(), 1, 1};
+      auto [guiStatus, gui] = VulkanRuntimeGuiGraph::Create(guiInput);
+      ASSERT_EQ(guiStatus, VulkanRuntimeGuiGraphStatus::SUCCESS);
+      ASSERT_TRUE(gui);
+      ASSERT_EQ(gui->Frame().BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
+      ASSERT_EQ(gui->Frame().RecordClear(0xff4a769c, true), VulkanGuiFrameStatus::SUCCESS);
+      ASSERT_EQ(gui->Frame().EndFrame(), VulkanGuiFrameStatus::SUCCESS);
+      const auto guiDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!gui->Frame().HasCurrentContent() && std::chrono::steady_clock::now() < guiDeadline)
+      {
+        static_cast<void>(gui->Frame().Poll());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      ASSERT_TRUE(gui->Frame().HasCurrentContent());
+      auto lease = gui->Frame().AcquireCurrentLease();
+      if (!lease)
+        lease = gui->Frame().TakeCompletedLease();
+      ASSERT_TRUE(lease);
+      const auto content = gui->Targets().CurrentContentIdentity();
+      ASSERT_TRUE(content);
+      const auto view = lease->View();
+      ASSERT_EQ(lease->Identity(), content->target);
+      ASSERT_EQ(view.ContentGeneration(), content->contentGeneration);
+      ASSERT_EQ(view.ImageGeneration(), content->imageGeneration);
+      ASSERT_TRUE(gui->Targets().HasQualifiedGuiOnlyContent());
+      VulkanRuntimeCompositionGraphInput compositionInput{foundation, gui.get(), {Width, Height}, 2,
+          {}, {VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, hdrIdentity.outputPolicy}};
+      auto [compositionStatus, composition] = VulkanRuntimeCompositionGraph::Create(compositionInput);
+      ASSERT_EQ(compositionStatus, VulkanRuntimeCompositionGraphStatus::SUCCESS);
+      ASSERT_TRUE(composition);
+      VulkanRuntimePqOutputGraphInput outputInput{foundation.Device(), foundation.Commands(),
+          foundation.Completion(), *composition, hdrIdentity.runtimeCandidate,
+          hdrIdentity.runtimeGeneration, {Width, Height}, nativeSwapchain.Format(), 3};
+      outputInput.guiPool = &gui->Targets();
+      auto [outputStatus, hdrGuiOutput] = VulkanRuntimePqOutputGraph::Create(outputInput);
+      ASSERT_EQ(outputStatus, VulkanRuntimePqOutputGraphStatus::SUCCESS);
+      ASSERT_TRUE(hdrGuiOutput);
+      using GraphStatus = VulkanRuntimePqPresentationGraphStatus;
+      auto [graphStatus, hdrGuiGraph] = VulkanRuntimePqPresentationGraph::Create(
+          {foundation, *hdrRuntimeTarget, *hdrGuiOutput});
+      ASSERT_EQ(graphStatus, GraphStatus::SUCCESS);
+      ASSERT_TRUE(hdrGuiGraph);
+      ASSERT_TRUE(hdrGuiGraph->CanAcceptDirect());
+      const auto& pipeline = hdrGuiOutput->GuiOnlyFusedPipeline();
+      VulkanCompositionDescriptorImages images;
+      images.mode = VulkanCompositionMode::GUI_ONLY;
+      images.guiImageView = view.ImageView();
+      images.guiLayout = view.Layout();
+      auto descriptor = CreateVulkanCompositionDescriptorSet(foundation.Device(),
+          pipeline.descriptorLayout, images);
+      ASSERT_TRUE(descriptor.descriptorSet);
+      VulkanFusedOutputRecordRequest draw;
+      draw.compositionMode = VulkanCompositionMode::GUI_ONLY;
+      draw.workingMode = VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
+      draw.gui = {view.Image(), view.ImageView(), view.Format(), view.Extent(), view.Layout(),
+          view.Usage(), view.Identity().targetGeneration, view.ImageGeneration(),
+          {GuiColorModel::RGB, GuiColorPrimaries::BT709, GuiColorTransfer::LINEAR,
+           GuiColorDomainQualification::QUALIFIED}, true, view.PremultipliedAlpha(), context,
+          view.SignalEnvelope()};
+      draw.descriptors = descriptor.descriptorSet->Binding();
+      auto& transform = draw.transform;
+      transform.inputExecutionContext = context;
+      transform.inputExtent = nativeSwapchain.Extent();
+      transform.inputFormat = VulkanGuiWorkingTargetContract::FORMAT;
+      transform.inputMode = draw.workingMode;
+      transform.inputReferenceWhiteIsSdr = true;
+      transform.inputPremultipliedAlpha = true;
+      transform.logicalComposition = VulkanLogicalCompositionContract{
+          context, transform.inputExtent, transform.inputFormat, transform.inputMode, true, true};
+      transform.encoding = OutputEncoding::PQ_BT2020;
+      transform.surfaceEncoding = OutputSurfaceEncoding::PQ;
+      transform.primaries = OutputColorPrimaries::BT2020;
+      transform.transfer = OutputColorTransfer::PQ;
+      transform.channelDepth = VulkanHdrOutputChannelDepth(hdrTransfer);
+      transform.hdrPixelTransfer = hdrTransfer;
+      transform.outputWidth = transform.inputExtent.width;
+      transform.outputHeight = transform.inputExtent.height;
+      transform.targetFormat = VideoRenderTargetFormat::RGBA16_FLOAT_OR_BETTER;
+      transform.sdrReferenceWhiteNits = 203.0F;
+      draw.guiReferenceWhiteNits = transform.sdrReferenceWhiteNits;
+      transform.nativePqPolicy = hdrIdentity.outputPolicy;
+      ASSERT_TRUE(transform.IsValid());
+      VulkanWaylandAcquiredImage acquired;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+      auto status = nativeLifecycle.AcquireForDirectPreparation(nativeSwapchain, acquired);
+      while ((status == VulkanWaylandFrameStatus::NOT_READY ||
+              status == VulkanWaylandFrameStatus::TIMEOUT ||
+              status == VulkanWaylandFrameStatus::ACQUIRE_PENDING ||
+              status == VulkanWaylandFrameStatus::PRESENT_RELEASE_PENDING) &&
+             std::chrono::steady_clock::now() < deadline)
+      {
+        display.roundtrip();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        status = nativeLifecycle.AcquireForDirectPreparation(nativeSwapchain, acquired);
+      }
+      ASSERT_TRUE(status == VulkanWaylandFrameStatus::SUCCESS ||
+                  status == VulkanWaylandFrameStatus::SUBOPTIMAL);
+      // The existing test description covers the logical PQ signal. This fixture tests
+      // GUI transport and ownership, not the separately qualified content-peak metadata.
+      struct GuiIssueCleanup
+      {
+        VkDevice device;
+        bool complete{};
+        ~GuiIssueCleanup() { if (!complete) static_cast<void>(vkDeviceWaitIdle(device)); }
+      } cleanup{foundation.Device().Get()};
+      wayland::presentation_feedback_t guiFeedback;
+      unsigned guiPresented = 0;
+      unsigned guiDiscarded = 0;
+      const auto authorizeGui = [&](const VulkanWaylandPresentOperationIdentity& op) {
+        return hdrRequest.beforeNativePresent(op) && op.imageGeneration == acquired.imageGeneration &&
+               gui->Targets().CurrentContentIdentity() == content;
+      };
+      VulkanGuiPresentationDemand nativeDemand;
+      const VulkanGuiPresentationDemandIdentity demand{*content, hdrTarget.Identity(), 1,
+          hdrTarget.Identity().swapchainGeneration};
+      ASSERT_TRUE(nativeDemand.Accept(demand, *transform.logicalComposition));
+      VulkanWaylandNativeFeedbackOwner prior;
+      prior.beginIssue = [&](const VulkanWaylandPresentOperationIdentity& op, bool& created) {
+        if (!authorizeGui(op))
+          return false;
+        guiFeedback = presentation.feedback(hdrSurface);
+        guiFeedback.on_presented() = [&](uint32_t, uint32_t, uint32_t, uint32_t,
+            uint32_t, uint32_t, const wayland::presentation_feedback_kind&) { ++guiPresented; };
+        guiFeedback.on_discarded() = [&]() { ++guiDiscarded; };
+        created = true;
+        return true;
+      };
+      constexpr uint64_t feedbackId = 774;
+      const auto feedbackOwner = nativeDemand.BindNativeFeedbackOwner(prior, demand,
+          *transform.logicalComposition, acquired, feedbackId);
+      std::optional<VulkanWaylandPresentOperation> operation;
+      const auto present = [&](const VulkanWaylandAcquiredImage& image,
+          const VulkanGuiCurrentContentIdentity& current, VulkanFusedOutputRecordRequest record,
+          const std::shared_ptr<CWaylandCandidateImageDescriptionOwner>& description) {
+        return hdrGuiGraph->PresentNativeGui(image, gui->Targets(), *lease, current, pipeline,
+            descriptor.descriptorSet, record, description, feedbackId, feedbackOwner,
+            authorizeGui, &operation);
+      };
+      const auto before = foundation.Completion().LastAllocatedValue();
+      EXPECT_EQ(present(acquired, *content, draw, {}), GraphStatus::INVALID_INPUT);
+      auto wrong = draw;
+      ++wrong.transform.nativePqPolicy->generation;
+      EXPECT_EQ(present(acquired, *content, wrong, owner), GraphStatus::INVALID_INPUT);
+      wrong = draw;
+      wrong.guiReferenceWhiteNits = 204.0F;
+      EXPECT_EQ(present(acquired, *content, wrong, owner), GraphStatus::INVALID_INPUT);
+      auto stale = acquired;
+      ++stale.acquireSerial;
+      EXPECT_EQ(present(stale, *content, draw, owner), GraphStatus::INVALID_INPUT);
+      auto staleContent = *content;
+      ++staleContent.contentGeneration;
+      EXPECT_EQ(present(acquired, staleContent, draw, owner), GraphStatus::INVALID_INPUT);
+      EXPECT_EQ(foundation.Completion().LastAllocatedValue(), before);
+      EXPECT_FALSE(operation);
+      EXPECT_FALSE(hdrGuiGraph->HasOutstandingOwnership());
+      EXPECT_FALSE(hdrGuiGraph->OwnsNativeGuiSubmission());
+      ASSERT_TRUE(lease->IsValid());
+      ASSERT_TRUE(descriptor.descriptorSet);
+      ASSERT_EQ(present(acquired, *content, draw, owner), GraphStatus::SUBMITTED);
+      ASSERT_TRUE(operation);
+      ASSERT_EQ(operation->enqueue, VulkanWaylandPresentEnqueueDisposition::ENQUEUED);
+      ASSERT_FALSE(lease->IsValid());
+      ASSERT_FALSE(descriptor.descriptorSet);
+      ASSERT_TRUE(hdrGuiGraph->IsPending());
+      ASSERT_TRUE(hdrGuiGraph->OwnsNativeGuiSubmission());
+      EXPECT_TRUE(hdrGuiGraph->HasOutstandingOwnership());
+      EXPECT_FALSE(hdrGuiGraph->CanAcceptDirect());
+      EXPECT_FALSE(hdrGuiGraph->ActivePermit());
+      EXPECT_FALSE(hdrGuiGraph->SubmittedRpuEvidence());
+      EXPECT_FALSE(hdrGuiOutput->Publication().HasCurrent());
+      EXPECT_EQ(hdrGuiGraph->PresentCompletedOutput(), GraphStatus::PENDING);
+      EXPECT_EQ(present(acquired, *content, draw, owner), GraphStatus::PENDING);
+      EXPECT_FALSE(operation);
+      const auto guiCompleteDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while ((hdrGuiGraph->IsPending() || (!guiPresented && !guiDiscarded)) &&
+             std::chrono::steady_clock::now() < guiCompleteDeadline)
+      {
+        display.roundtrip();
+        if (hdrGuiGraph->IsPending())
+        {
+          const auto completion = hdrGuiGraph->Reconcile();
+          EXPECT_TRUE(completion == GraphStatus::PENDING || completion == GraphStatus::COMPLETE);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+      ASSERT_FALSE(hdrGuiGraph->IsPending());
+      ASSERT_FALSE(hdrGuiGraph->HasOutstandingOwnership());
+      EXPECT_FALSE(hdrGuiGraph->OwnsNativeGuiSubmission());
+      EXPECT_TRUE(hdrGuiGraph->CanAcceptDirect());
+      cleanup.complete = true;
+      ASSERT_FALSE(nativeLifecycle.Record(acquired.index)->completion.IsValid());
+      ASSERT_EQ(guiPresented, 1U);
+      ASSERT_EQ(guiDiscarded, 0U);
+      ASSERT_EQ(nativeDemand.CurrentState(), VulkanGuiPresentationDemand::State::AWAITING_FEEDBACK);
+      EXPECT_FALSE(nativeDemand.ObserveFeedback(feedbackId + 1, hdrTarget.Identity().surface, true));
+      ASSERT_TRUE(nativeDemand.ObserveFeedback(feedbackId, hdrTarget.Identity().surface, true));
+      EXPECT_TRUE(nativeDemand.IsSettled(demand));
+      EXPECT_FALSE(nativeDemand.Accept(demand, *transform.logicalComposition));
+      ::testing::Test::RecordProperty("f15_gui_native_hdr_pq_graph_settled", 1);
+      ::testing::Test::RecordProperty("f15_gui_native_hdr_exclusive_owner", 1);
+      ::testing::Test::RecordProperty("f15_gui_native_hdr_presented", 1);
+    }
     ASSERT_TRUE(gate.ClearCandidateAuthority(hdrIdentity));
     hdrColorSurface.unset_image_description();
     hdrSurface.attach(wayland::buffer_t{}, 0, 0);

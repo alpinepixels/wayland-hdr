@@ -1,8 +1,11 @@
 #include "VulkanRuntimePqPresentationGraph.h"
 
+#include "VulkanFusedOutputPrimitive.h"
+
 #include "utils/FlightRecorder.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
+#include "windowing/wayland/ImageDescriptionPreparation.h"
 
 #include <atomic>
 
@@ -1005,6 +1008,58 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Present
   }
   // On pre-issue rejection the preparation owner keeps the claim. On uncertain issue
   // the executor remains the reconciliation owner, even when the call reported failure.
+  if (!m_directExecutor->IsPending())
+    m_directExecutor.reset();
+  return status == Native::INVALID_INPUT ? Status::INVALID_INPUT : Status::FAILED;
+}
+
+VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::PresentNativeGui(
+    const VulkanWaylandAcquiredImage& acquired,
+    VulkanGuiTargetPool& guiPool, VulkanGuiCompletedTargetLease& lease,
+    const VulkanGuiCurrentContentIdentity& content,
+    const VulkanFusedOutputPipelineResult& pipeline,
+    std::unique_ptr<VulkanCompositionDescriptorSet>& descriptor,
+    VulkanFusedOutputRecordRequest draw,
+    const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>& description,
+    uint64_t presentationFeedbackId,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
+{
+  using Status = VulkanRuntimePqPresentationGraphStatus;
+  using Native = VulkanWaylandPresentationStatus;
+  if (nativePresentOperation)
+    nativePresentOperation->reset();
+  if (m_executor || m_directExecutor)
+    return Status::PENDING;
+  if (!CanAcceptDirect() || !acquired.IsValid() || !acquired.acquireSerial || !description ||
+      !presentationFeedbackId || !beforeNativePresent || !feedbackOwner.beginIssue ||
+      draw.compositionMode != VulkanCompositionMode::GUI_ONLY || !draw.transform.IsValid() ||
+      !draw.transform.nativePqPolicy ||
+      !m_output->MatchesNativeGuiSource(guiPool, *draw.transform.nativePqPolicy) ||
+      &pipeline != &m_output->GuiOnlyFusedPipeline())
+    return Status::INVALID_INPUT;
+  auto& target = m_wayland->Target();
+  const auto& identity = target.Identity();
+  const auto snapshot = description->GetSnapshot();
+  if (snapshot.identity.runtimeCandidate != m_output->CandidateIdentity() ||
+      snapshot.identity.runtimeGeneration != m_output->RuntimeGeneration() ||
+      snapshot.identity.outputPolicy != *draw.transform.nativePqPolicy ||
+      snapshot.identity.surface != identity.surface || snapshot.identity.drawable != identity.drawable ||
+      acquired.swapchainGeneration != identity.swapchainGeneration ||
+      target.Swapchain()->HasActiveDirectWrappers())
+    return Status::INVALID_INPUT;
+  m_directExecutor = std::make_unique<VulkanWaylandPresentationExecutor>(
+      *target.Swapchain(), *target.Lifecycle(), m_foundation->Commands(),
+      m_foundation->Completion(), m_foundation->Device().QueueAuthority(),
+      VulkanQueueCoordinate{m_foundation->Device().PresentFamily(), 0}, m_identity);
+  m_directExecutor->SetCommandOrigin(m_commandOrigin);
+  m_directExecutor->SetPresentationFeedbackIdentity(presentationFeedbackId);
+  m_directExecutor->SetNativeFeedbackOwner(feedbackOwner);
+  const auto status = m_directExecutor->ExecuteNativeGui(acquired, guiPool, lease, content,
+      pipeline, descriptor, draw, beforeNativePresent, nativePresentOperation, description);
+  if (status == Native::SUCCESS || status == Native::ACQUIRE_SUBOPTIMAL)
+    return Status::SUBMITTED;
   if (!m_directExecutor->IsPending())
     m_directExecutor.reset();
   return status == Native::INVALID_INPUT ? Status::INVALID_INPUT : Status::FAILED;

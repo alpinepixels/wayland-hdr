@@ -1083,6 +1083,35 @@ const VulkanWaylandFrameRecord* VulkanWaylandFrameLifecycle::Find(uint32_t index
   return index < m_records.size() ? &m_records[index] : nullptr;
 }
 
+std::optional<VulkanFusedOutputEncoding> ResolveVulkanNativeGuiOutputEncoding(
+    const VulkanWaylandPresentationFormatContract& contract,
+    VkFormat format,
+    VkColorSpaceKHR colorSpace,
+    const VulkanFusedOutputRecordRequest& request) noexcept
+{
+  if (request.compositionMode != VulkanCompositionMode::GUI_ONLY ||
+      contract.requiredImageUsage != VULKAN_WAYLAND_RENDERABLE_IMAGE_USAGE ||
+      !contract.IsValidFor(format, colorSpace) || request.transform.range != contract.range)
+    return std::nullopt;
+
+  const auto& transform = request.transform;
+  if (contract.signal == VulkanWaylandPresentationSignal::SDR_LINEAR &&
+      request.workingMode == VulkanCompositionWorkingMode::SDR_LINEAR_BT709 &&
+      transform.sdrPixelTransfer == VulkanSdrPixelTransfer::LINEAR &&
+      transform.MatchesSdrOutputFormat(format))
+    return VulkanFusedOutputEncoding::SDR_LINEAR;
+
+  if (request.workingMode != VulkanCompositionWorkingMode::HDR_LINEAR_BT2020 ||
+      !transform.nativePqPolicy || !transform.MatchesHdrOutputFormat(format) ||
+      contract.wsiColorAuthority != VulkanWaylandWsiColorAuthority::PASS_THROUGH_NONE ||
+      !contract.IsDirectHdrStorage(format, colorSpace) ||
+      (contract.signal == VulkanWaylandPresentationSignal::HDR_LINEAR) != transform.IsLinearHdr())
+    return std::nullopt;
+
+  return transform.IsLinearHdr() ? VulkanFusedOutputEncoding::HDR_LINEAR
+                                 : VulkanFusedOutputEncoding::PQ_ST2084;
+}
+
 VulkanFusedOutputRecordStatus RecordVulkanNativeGuiOutput(
     VkCommandBuffer commandBuffer,
     VulkanWaylandFrameLifecycle& lifecycle,
@@ -1092,14 +1121,9 @@ VulkanFusedOutputRecordStatus RecordVulkanNativeGuiOutput(
     VulkanFusedOutputRecordRequest request) noexcept
 {
   using Status = VulkanFusedOutputRecordStatus;
-  if (commandBuffer == VK_NULL_HANDLE ||
-      request.compositionMode != VulkanCompositionMode::GUI_ONLY ||
-      request.workingMode != VulkanCompositionWorkingMode::SDR_LINEAR_BT709 ||
-      swapchain.PresentationContract().signal != VulkanWaylandPresentationSignal::SDR_LINEAR ||
-      request.transform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
-      request.transform.sdrPixelTransfer != VulkanSdrPixelTransfer::LINEAR ||
-      request.transform.range != swapchain.PresentationContract().range ||
-      acquired.acquireFence == VK_NULL_HANDLE)
+  const auto encoding = ResolveVulkanNativeGuiOutputEncoding(
+      swapchain.PresentationContract(), swapchain.Format(), swapchain.ColorSpace(), request);
+  if (commandBuffer == VK_NULL_HANDLE || !encoding || acquired.acquireFence == VK_NULL_HANDLE)
     return Status::INVALID_REQUEST;
   const auto attachment = lifecycle.ResolveNativeColorAttachment(swapchain, acquired);
   const auto* record = lifecycle.Record(acquired.index);
@@ -1120,8 +1144,7 @@ VulkanFusedOutputRecordStatus RecordVulkanNativeGuiOutput(
   barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-  const auto result = RecordVulkanFusedOutput(commandBuffer, pipeline,
-      VulkanFusedOutputEncoding::SDR_LINEAR, request);
+  const auto result = RecordVulkanFusedOutput(commandBuffer, pipeline, *encoding, request);
   if (result != Status::SUCCESS)
     return result; // caller must abort, never submit a partial recording
   barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;

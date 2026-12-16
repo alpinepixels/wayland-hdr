@@ -142,7 +142,7 @@ public:
       const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
           linearHdrDescription = {}) noexcept;
 
-  //! Draw an exact current retained GUI reader into an already-ready native SDR image.
+  //! Draw an exact current retained GUI reader into an already-ready native SDR or HDR image.
   //! Before issue, the caller retains its acquisition and lease. After accepted issue,
   //! this executor and the GUI pool own their completion obligations. The caller must
   //! retain the pipeline until Reconcile settles this command. The descriptor transfers
@@ -156,7 +156,9 @@ public:
       std::unique_ptr<VulkanCompositionDescriptorSet>& descriptor,
       VulkanFusedOutputRecordRequest draw,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
-      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
+      std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr,
+      const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+          hdrDescription = {}) noexcept;
 
   [[nodiscard]] VulkanWaylandPresentationStatus Execute(uint32_t semaphoreIndex,
                                                         uint64_t timeout = 0,

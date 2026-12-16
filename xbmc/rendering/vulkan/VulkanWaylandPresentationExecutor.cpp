@@ -1,6 +1,8 @@
 #include "VulkanWaylandPresentationExecutor.h"
 
 #include "VulkanFusedOutputPrimitive.h"
+#include "VulkanCompositionColor.h"
+#include "VulkanOutputNumericalPolicy.h"
 #include "VulkanImageLayout.h"
 #include "VulkanGuiNavigationTrace.h"
 #include "utils/FlightRecorder.h"
@@ -807,9 +809,12 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteNative
     std::unique_ptr<VulkanCompositionDescriptorSet>& descriptor,
     VulkanFusedOutputRecordRequest draw,
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
-    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation) noexcept
+    std::optional<VulkanWaylandPresentOperation>* nativePresentOperation,
+    const std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner>&
+        hdrDescription) noexcept
 {
   using Status = VulkanWaylandPresentationStatus;
+  using namespace KODI::WINDOWING::WAYLAND;
   if (nativePresentOperation)
     nativePresentOperation->reset();
   if (m_publication || m_state != Status::COMPLETE || m_recording.IsValid() ||
@@ -827,10 +832,46 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteNative
       lease.Identity() != content.target || !guiPool.HasQualifiedGuiOnlyContent() ||
       guiPool.CurrentContentIdentity() != std::optional{content})
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_READ);
-  if (!draw.transform.runtimeOutputRequest ||
-      draw.transform.runtimeOutputRequest->participants !=
-          KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY)
+  const auto& contract = m_swapchain->PresentationContract();
+  const auto encoding = ResolveVulkanNativeGuiOutputEncoding(
+      contract, m_swapchain->Format(), m_swapchain->ColorSpace(), draw);
+  if (!encoding || !draw.transform.IsValid())
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
+  const bool hdr = *encoding != VulkanFusedOutputEncoding::SDR_LINEAR;
+  if (hdr ? (!hdrDescription || !draw.transform.nativePqPolicy ||
+             draw.transform.runtimeOutputRequest || draw.transform.videoProvenance ||
+             draw.guiReferenceWhiteNits != std::optional{draw.transform.sdrReferenceWhiteNits} ||
+             !m_presentationFeedbackIdentity || !m_feedbackOwner.beginIssue)
+          : (hdrDescription || !draw.transform.runtimeOutputRequest ||
+             draw.transform.runtimeOutputRequest->participants !=
+                 KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY))
     return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_READ);
+  const auto description = hdrDescription ? std::optional{hdrDescription->GetSnapshot()}
+                                          : std::nullopt;
+  const auto descriptionCurrent = [&]() {
+    if (!hdr)
+      return true;
+    const auto live = hdrDescription->GetSnapshot();
+    return live.identity.IsValid() && live.identity == description->identity &&
+           live.identity.outputPolicy == *draw.transform.nativePqPolicy &&
+           live.identity.surface.generation == m_swapchain->SurfaceGeneration() &&
+           live.preparedResourceGeneration != 0 &&
+           live.preparedResourceGeneration == description->preparedResourceGeneration &&
+           live.physicalCompletionCount == 0 &&
+           live.state == WaylandCandidateImageDescriptionState::READY &&
+           live.createStatus == WaylandImageDescriptionPreparationCreateStatus::CREATED &&
+           live.attachmentState == WaylandCandidateImageDescriptionAttachmentState::MARSHALLED &&
+           live.parameters && live.parameters->encoding == contract.surfaceEncoding &&
+           live.parameters->primaries == contract.primaries &&
+           live.parameters->transfer == contract.transfer && live.parameters->range == contract.range &&
+           !live.parameters->linearSdrReferenceWhiteNits &&
+           (contract.signal == VulkanWaylandPresentationSignal::HDR_LINEAR
+                ? live.parameters->IsLinearHdrDescription()
+                : !live.parameters->linearHdrBt2020 &&
+                      live.parameters->staticMetadata.IsStructurallyValid());
+  };
+  if (!descriptionCurrent())
+    return InvalidInput(VulkanWaylandPresentationInvalidInput::SWAPCHAIN_FORMAT);
   const auto view = lease.View();
   const VulkanGuiCurrentContentIdentity actual{lease.Identity(), view.ContentGeneration(),
       view.ImageGeneration(), view.NavigationMutationIdentity(), view.InputIdentity(),
@@ -850,6 +891,16 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteNative
   draw.descriptors = descriptor->Binding();
   // The exact lease, not a caller-provided numerical envelope, supplies the GUI input.
   draw.gui.signalEnvelope = view.SignalEnvelope();
+  if (hdr)
+  {
+    // Use the same numerical qualification as the conventional fused PQ producer.
+    // Associate the mapped envelope with this exact native destination, not a pool image.
+    const auto mapped = MapGuiSignalEnvelopeToHdrWorking(draw.gui.signalEnvelope,
+        *draw.guiReferenceWhiteNits, content.target.targetGeneration, acquired.imageGeneration);
+    if (!mapped || !QualifyVulkanPqInputEnvelope(draw.transform, *mapped,
+                      acquired.imageGeneration, acquired.imageGeneration).IsValid())
+      return InvalidInput(VulkanWaylandPresentationInvalidInput::SOURCE_READ);
+  }
   m_acquired = acquired;
   m_directCommandComplete = false;
   m_invalidInput = VulkanWaylandPresentationInvalidInput::NONE;
@@ -897,7 +948,8 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteNative
   }
   VulkanWaylandPresentOperation operation{};
   const auto authorize = [&](const VulkanWaylandPresentOperationIdentity& identity) {
-    return guiPool.CurrentContentIdentity() == std::optional{content} && beforeNativePresent(identity);
+    return guiPool.CurrentContentIdentity() == std::optional{content} &&
+           descriptionCurrent() && beforeNativePresent(identity);
   };
   const auto present = PresentSubmitted(nullptr, authorize, operation);
   if (nativePresentOperation && present)

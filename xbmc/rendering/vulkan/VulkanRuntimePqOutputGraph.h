@@ -138,6 +138,15 @@ public:
     return m_candidate;
   }
   [[nodiscard]] uint64_t RuntimeGeneration() const noexcept { return m_runtimeGeneration; }
+  [[nodiscard]] const VulkanFusedOutputPipelineResult& GuiOnlyFusedPipeline() const noexcept
+  {
+    return m_fusedPipelines[static_cast<std::size_t>(VulkanCompositionMode::GUI_ONLY)];
+  }
+  [[nodiscard]] bool MatchesNativeGuiSource(
+      const VulkanGuiTargetPool& pool, KODI::VIDEO::OutputPolicyGenerationIdentity policy) const noexcept
+  {
+    return m_guiPool == &pool && m_policy == policy;
+  }
   [[nodiscard]] VkFormat Format() const noexcept { return m_targets ? m_targets->Format()
                                                                     : VK_FORMAT_UNDEFINED; }
   [[nodiscard]] VkExtent2D Extent() const noexcept
@@ -187,9 +196,12 @@ private:
                              VulkanFusedOutputNativeApi fusedOutputApi,
                              GraphicsExecutionContextIdentity identity,
                              KODI::VIDEO::OutputOwnerInstanceIdentity candidate,
-                             uint64_t runtimeGeneration) noexcept;
+                             uint64_t runtimeGeneration,
+                             KODI::VIDEO::OutputPolicyGenerationIdentity policy) noexcept;
 
   VulkanDevice* m_device{};
+  VulkanGuiTargetPool* m_guiPool{};
+  KODI::VIDEO::OutputPolicyGenerationIdentity m_policy;
   std::unique_ptr<VulkanOutputTargetPool> m_targets;
   VulkanFusedOutputPipelineSet m_fusedPipelines;
   std::unique_ptr<VulkanFusedOutputExecutor> m_fusedExecutor;

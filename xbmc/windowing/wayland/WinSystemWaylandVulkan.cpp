@@ -4359,6 +4359,11 @@ OwnerGuiPresentationResult CWinSystemWaylandVulkan::ProgressOwnerGuiPresentation
       admission = "pq_output";
       auto* const graph = runtime->PqPresentationGraph();
       const auto* const output = graph ? graph->ReadyOutput() : nullptr;
+      if (IsNativeGuiDescriptionCommitted(*runtime) && runtime->HasReadyNativeGuiDemand())
+      {
+        admission = "native_hdr_gui_demand";
+        return runtime;
+      }
       if (!graph || graph->IsPending() || graph->HasPendingAcquire() || graph->ActivePermit() ||
           !exactGuiOutput(output) || output->candidate != runtime->OwnerInstanceIdentity() ||
           output->runtimeGeneration != runtime->Generation())
@@ -7495,6 +7500,10 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
   };
   if (!hasTransition && m_pqSurfaceActivation.HasFirstPresentation(*currentIdentity))
   {
+    if (!firstPresentation && !acceptedVideoAcquire && !m_renderManager &&
+        !m_runtimeRecipeUpdatePending && !m_pendingVideoGraphDetach &&
+        CanUseSteadyStateGuiRuntime() && runtime.HasReadyNativeGuiDemand())
+      return PqFrameReadiness::STEADY_STATE;
     const auto direct = runtime.FrameCoordinator()
         ? runtime.FrameCoordinator()->ObserveReadyDirectJoinedOutput() : std::nullopt;
     if (!firstPresentation && !acceptedVideoAcquire && direct && runtime.IsActive() &&
@@ -7942,6 +7951,17 @@ bool CWinSystemWaylandVulkan::IsLinearSdrDescriptionCommitted(
   const auto snapshot = runtime.CandidateImageDescription()->GetSnapshot();
   return snapshot.attachmentState == WaylandCandidateImageDescriptionAttachmentState::MARSHALLED &&
          m_pqSurfaceActivation.CanReuseCommittedLinearSdrDescription(*identity, *white);
+}
+
+bool CWinSystemWaylandVulkan::IsNativeGuiDescriptionCommitted(
+    VulkanRuntimeBundle& runtime) noexcept
+{
+  if (m_pqSurfaceActivation.HasTransition())
+    return false;
+  if (!runtime.PqOutputContract())
+    return IsLinearSdrDescriptionCommitted(runtime);
+  const auto identity = MakeSurfaceDescriptionActivationIdentity(runtime);
+  return identity && m_pqSurfaceActivation.HasFirstPresentation(*identity);
 }
 
 CWinSystemWaylandVulkan::PqFrameReadiness
@@ -11834,8 +11854,13 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                             prior.has_value());
                                   return true;
                                 };
+                            const bool nativeGuiScope = !firstCandidatePresentation && !m_renderManager &&
+                                !m_runtimeRecipeUpdatePending && !m_pendingVideoGraphDetach &&
+                                CanUseSteadyStateGuiRuntime() && IsNativeGuiDescriptionCommitted(*runtime);
+                            const bool directHdrGui = nativeGuiScope && runtime->PqOutputContract() &&
+                                runtime->HasReadyNativeGuiDemand();
                             const auto beforeNativePresent =
-                                [this, firstCandidatePresentation, prepareSdrForIssue,
+                                [this, firstCandidatePresentation, prepareSdrForIssue, directHdrGui,
                                  isExactFirstCandidateSdrOutputReady,
                                  &sdrPresentationBinding, &descriptionTransitionForPresent,
                                  &attachedDescriptionForPresent,
@@ -11847,6 +11872,8 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                 {
                                   const auto descriptionTransition =
                                       m_pqSurfaceActivation.Transition();
+                                  if (directHdrGui && !IsNativeGuiDescriptionCommitted(*runtime))
+                                    return false;
                                   // Revalidate this exact commit's surface-description owner at
                                   // issue. A linear first present must carry its own marshalled
                                   // description; any other linear present needs its (or an
@@ -12015,10 +12042,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                   ? &*firstCandidateSdrBinding
                                   : nullptr,
                               beforeNativePresent, {}, feedbackOwner, !firstCandidatePresentation,
-                              !firstCandidatePresentation && !m_renderManager &&
-                                  !m_runtimeRecipeUpdatePending && !m_pendingVideoGraphDetach &&
-                                  CanUseSteadyStateGuiRuntime() &&
-                                  IsLinearSdrDescriptionCommitted(*runtime));
+                              nativeGuiScope);
                             submittedVideoWorkTicket = outcome.submittedVideoWorkTicket;
                             callbackIndependentNativeAttemptResolved =
                                 callbackIndependentFirstPresentation &&
@@ -26011,7 +26035,7 @@ bool CWinSystemWaylandVulkan::BeginBaseRender() noexcept
   auto* const runtime = CRenderSystemVulkan::RuntimeBundle();
   const bool directGuiScope = runtime && !m_renderManager && !m_runtimeRecipeUpdatePending &&
       !m_pendingVideoGraphDetach && CanUseSteadyStateGuiRuntime() &&
-      IsLinearSdrDescriptionCommitted(*runtime);
+      IsNativeGuiDescriptionCommitted(*runtime);
   if (runtime)
     runtime->SetNativeGuiAdmissionScope(directGuiScope);
   const bool began = CRenderSystemVulkan::BeginRender();
