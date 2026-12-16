@@ -325,6 +325,38 @@ TEST(TestWaylandImageDescriptionPreparationProtocol, LinearSdrRequiresExactDescr
   EXPECT_FALSE(BuildWaylandImageDescriptionProtocolParameters(request.parameters));
 }
 
+TEST(TestWaylandImageDescriptionPreparationProtocol, GuiOnlyHdrPeakPreservesEncodingScale)
+{
+  for (bool linear : {false, true})
+  {
+    auto gui = Contract(OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                        OutputColorTransfer::PQ);
+    gui.linearHdrBt2020 = linear;
+    ASSERT_TRUE(ApplyGuiOnlyHdrContentPeak(gui, 219.7096F));
+    ASSERT_TRUE(gui.staticMetadata.contentLight);
+    EXPECT_EQ(gui.staticMetadata.contentLight->maxCll, 223U);
+    EXPECT_EQ(gui.staticMetadata.contentLight->maxFall, 0U);
+    EXPECT_FALSE(gui.staticMetadata.masteringDisplay);
+    const auto protocol = BuildWaylandImageDescriptionProtocolParameters(gui);
+    ASSERT_TRUE(protocol);
+    EXPECT_EQ(protocol->maxCll, 223U);
+    EXPECT_EQ(protocol->linearHdrBt2020, linear);
+    EXPECT_EQ(protocol->transfer, linear ? wayland::color_manager_v1_transfer_function::ext_linear
+                                        : wayland::color_manager_v1_transfer_function::st2084_pq);
+    EXPECT_FALSE(protocol->linearSdrReferenceWhiteNits);
+    EXPECT_FALSE(ApplyGuiOnlyHdrContentPeak(gui, 300.0F));
+    EXPECT_EQ(gui.staticMetadata.contentLight->maxCll, 223U);
+  }
+  auto gui = Contract(OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
+                      OutputColorTransfer::PQ);
+  EXPECT_FALSE(ApplyGuiOnlyHdrContentPeak(gui, 0.0F));
+  EXPECT_FALSE(ApplyGuiOnlyHdrContentPeak(gui, 10001.0F));
+  EXPECT_FALSE(gui.staticMetadata.contentLight);
+  gui.range = OutputColorRange::LIMITED;
+  EXPECT_FALSE(ApplyGuiOnlyHdrContentPeak(gui, 220.0F));
+  EXPECT_FALSE(gui.staticMetadata.contentLight);
+}
+
 TEST(TestWaylandImageDescriptionPreparationProtocol, LinearHdrContractKeepsLogicalPqSeparate)
 {
   using KODI::VIDEO::HdrLinearOutputScale;

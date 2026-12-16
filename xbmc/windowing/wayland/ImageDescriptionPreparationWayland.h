@@ -58,6 +58,12 @@ struct WaylandImageDescriptionProtocolParameters
 BuildWaylandImageDescriptionProtocolParameters(
     const KODI::VIDEO::OutputImageDescriptionContract& contract);
 
+//! Declare the conservative peak of a source-less SDR GUI encoded into a PQ container.
+//! The GUI producer contract bounds each linear component to [0, 1] before white mapping.
+//! Never replace source HDR metadata, change the physical encoding scale or infer MaxFALL.
+[[nodiscard]] bool ApplyGuiOnlyHdrContentPeak(
+    KODI::VIDEO::OutputImageDescriptionContract& contract, float guiReferenceWhiteNits) noexcept;
+
 //! True only when the immutable publication can represent every requested field exactly.
 [[nodiscard]] bool SupportsWaylandImageDescriptionContract(
     const WaylandColorCapabilityPublication& publication,

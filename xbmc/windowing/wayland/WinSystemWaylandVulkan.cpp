@@ -2,6 +2,7 @@
 #include "WinSystemWaylandVulkan.h"
 
 #include "GamescopeHdrPolicyBridge.h"
+#include "ImageDescriptionPreparationWayland.h"
 #include "ServiceBroker.h"
 #include "WaylandGraphicsDeviceFeedback.h"
 #include "WinEventsWayland.h"
@@ -18295,6 +18296,28 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
     }
     else if (drawableGeneration != 0)
     {
+      // The source-less GUI has a bounded SDR luminance envelope even when its
+      // storage is HDR. Describe that peak, not the 10000-nit encoding container.
+      // Do not modify video metadata or the Gamescope route. Keep an explicit
+      // diagnostic opt-out for same-binary colour comparisons.
+      const char* guiPeak = std::getenv("KODI_VULKAN_HDR_GUI_CONTENT_PEAK");
+      if (!preparationIntent && runtimeOutputRequest && runtimeOutputRequest->IsValid() &&
+          runtimeOutputRequest->domain == RuntimeOutputDomain::HDR &&
+          runtimeOutputRequest->participants == RuntimeOutputParticipants::GUI_ONLY &&
+          !runtime.VideoGraph() && (!guiPeak || std::string_view{guiPeak} != "0") &&
+          snapshots->outputEnvironment.guiReferenceWhiteNits)
+      {
+        const auto authority = m_candidateImageDescriptionAuthorityForTesting.value_or(
+            GetCandidateImageDescriptionAuthoritySnapshot());
+        if (authority.IsValid() && authority.publication.snapshot.supportsMaxCll &&
+            authority.publication.snapshot.supportsMaxFall &&
+            ApplyGuiOnlyHdrContentPeak(guiOnlyDescription,
+                *snapshots->outputEnvironment.guiReferenceWhiteNits))
+          CLog::Log(LOGINFO,
+                    "VULKAN-HDR-GUI-PEAK maxCll={} referenceWhite={} drawable={}",
+                    guiOnlyDescription.staticMetadata.contentLight->maxCll,
+                    *snapshots->outputEnvironment.guiReferenceWhiteNits, drawableGeneration);
+      }
       // Opt-in native linear FP16 storage of the same logical PQ output. Selection never changes
       // the policy, recipe, metadata or processing decisions: it prepares this runtime's single
       // PQ image description with an ext_linear BT.2020 physical representation, or leaves the

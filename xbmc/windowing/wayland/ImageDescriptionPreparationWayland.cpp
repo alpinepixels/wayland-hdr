@@ -8,6 +8,7 @@
 #include "ColorManagementCapabilities.h"
 #include "utils/log.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -505,6 +506,28 @@ BuildWaylandImageDescriptionProtocolParameters(
   }
 
   return result;
+}
+
+bool ApplyGuiOnlyHdrContentPeak(KODI::VIDEO::OutputImageDescriptionContract& contract,
+                                float guiReferenceWhiteNits) noexcept
+{
+  using namespace KODI::VIDEO;
+  if (contract.encoding != OutputSurfaceEncoding::PQ ||
+      contract.primaries != OutputColorPrimaries::BT2020 ||
+      contract.transfer != OutputColorTransfer::PQ ||
+      contract.range != OutputColorRange::FULL || contract.linearSdrReferenceWhiteNits ||
+      contract.staticMetadata.masteringDisplay || contract.staticMetadata.contentLight ||
+      !std::isfinite(guiReferenceWhiteNits) || guiReferenceWhiteNits <= 0.0F ||
+      guiReferenceWhiteNits > HdrLinearOutputScale::MAXIMUM_NITS)
+    return false;
+
+  // Allow a small conservative margin for intermediate FP16 and final packed PQ rounding.
+  // Zero MaxFALL represents unknown; no mastering display characteristics are fabricated.
+  const double peak = std::min<double>(HdrLinearOutputScale::MAXIMUM_NITS,
+                                     std::ceil(static_cast<double>(guiReferenceWhiteNits) * 1.01 + 1.0));
+  contract.staticMetadata.contentLight = VideoContentLightMetadata{
+      static_cast<uint32_t>(peak), 0};
+  return true;
 }
 
 bool SupportsWaylandImageDescriptionContract(
