@@ -5804,13 +5804,29 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
       activeEnvironment->Identity() != m_recipe.outputEnvironment.Identity() &&
       snapshot.outputEnvironmentIdentity == m_recipe.outputEnvironment.Identity();
   const auto environmentRecoveryTargets = m_host.ObservePresentationTargets();
+  // During persistent HDR GUI startup the graph is attached before VIDEO_GUI participation
+  // has been qualified. The desired recipe still names GUI_ONLY until the fresh source intent
+  // owns a target. Preserve that exact physical predecessor just as for VIDEO_GUI recovery;
+  // do not let an environment refresh enter irreversible retirement before source preparation.
+  const auto& bootstrapRequest = m_recipe.runtimeOutputRequest;
+  const auto activeOutputPolicy = m_currentRuntime->OutputPolicy();
+  const bool hdrGuiVideoBootstrap =
+      bootstrapRequest && bootstrapRequest->IsValid() &&
+      bootstrapRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR &&
+      bootstrapRequest->participants == KODI::WINDOWING::RuntimeOutputParticipants::GUI_ONLY &&
+      m_currentRuntime->RuntimeOutputRequestProvenance() == bootstrapRequest &&
+      m_currentRuntime->VideoGraph() && m_currentRuntime->PqOutputContract() &&
+      activeOutputPolicy && *activeOutputPolicy == m_recipe.outputPolicy &&
+      activeOutputPolicy->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      activeOutputPolicy->outputPrimaries == KODI::VIDEO::OutputColorPrimaries::BT2020 &&
+      !environmentRecoveryTargets.preparing;
   const bool awaitingFreshEnvironmentVideoPreparation =
       publishedEnvironmentSuccessor &&
       m_recipe.videoRequest &&
       m_recipe.runtimeOutputRequest &&
       m_recipe.runtimeOutputRequest->IsValid() &&
-      m_recipe.runtimeOutputRequest->participants ==
-          KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+      (m_recipe.runtimeOutputRequest->participants ==
+           KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI || hdrGuiVideoBootstrap) &&
       !m_recipe.videoOutputPreparationIntent &&
       !m_recipe.outputTransitionCorrelation &&
       !m_stagedSuccessor &&

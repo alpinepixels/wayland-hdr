@@ -611,6 +611,12 @@ public:
   //! This operation grants no frame, execution or presentation authority.
   [[nodiscard]] std::optional<KODI::WINDOWING::RuntimeContentRequirementPublication>
   RequalifySdrContentRequirementForDisplay();
+  //! Build the native HDR preparation from the exact qualified source publication, before
+  //! buffer admission. The owner can recover a PQ GUI predecessor after environment revocation.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
+  CreateNativeHdrVideoOutputPreparationRequest(
+      const KODI::WINDOWING::RuntimeContentRequirementPublication& publication,
+      const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest);
   [[nodiscard]] bool IsVideoOutputPreparationRequestCurrent(
       const KODI::VIDEO::VideoOutputPreparationRequest& request) const;
   //! Stream-scoped variant: the request's preparation intent (VideoOutputPreparationRequest::
@@ -1232,6 +1238,9 @@ protected:
     KODI::VIDEO::SourceScanMode scanMode{KODI::VIDEO::SourceScanMode::PROGRESSIVE};
   };
   std::optional<SdrContentRecoveryEvidence> m_sdrContentRecoveryEvidence; // m_rendererLifecycleMutex
+  // Bound to m_lastRuntimeContentRequirementPublication by the same lifecycle lock.
+  // This is output preparation evidence, not a decoded resource or execution authority.
+  std::optional<KODI::VIDEO::VideoOutputColorState> m_nativeHdrContentOutputState;
   std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
       m_lastVideoOutputPreparationRequest; // m_rendererLifecycleMutex
   CEvent m_stateEvent;

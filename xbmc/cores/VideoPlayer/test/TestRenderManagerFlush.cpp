@@ -10221,9 +10221,30 @@ TEST(TestRenderManagerColorTransport,
   pqOutputState.renderTarget.luminanceSource =
       KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
   pqOutputState.outputSignal.decision = KODI::VIDEO::OutputStaticMetadataDecision::OMIT;
-  const KODI::WINDOWING::RuntimeOutputRequest applicationRequest{
-      17, KODI::WINDOWING::RuntimeOutputDomain::HDR,
-      KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI};
+  auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
+      CApplicationPresentationPolicy>();
+  ASSERT_TRUE(applicationPolicy);
+  struct RestoreApplicationPresentationPolicy
+  {
+    std::shared_ptr<CApplicationPresentationPolicy> policy;
+    GuiOutputMode guiMode;
+    KODI::WINDOWING::RuntimeContentRequirement content;
+    ~RestoreApplicationPresentationPolicy()
+    {
+      (void)policy->SetGuiOutputMode(guiMode,
+                                     KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED);
+      (void)policy->SetContentRequirement(content);
+    }
+  } restore{applicationPolicy, applicationPolicy->GetGuiOutputMode(),
+            applicationPolicy->GetContentRequirement()};
+  (void)applicationPolicy->SetGuiOutputMode(
+      GuiOutputMode::HDR, KODI::WINDOWING::HDRGuiOutputCapability::SUPPORTED);
+  (void)applicationPolicy->SetContentRequirement(KODI::WINDOWING::RuntimeContentRequirement::SDR);
+  const auto currentApplicationRequest = applicationPolicy->CurrentRequest();
+  ASSERT_TRUE(currentApplicationRequest);
+  const auto applicationRequest = *currentApplicationRequest;
+  ASSERT_EQ(applicationRequest.domain, KODI::WINDOWING::RuntimeOutputDomain::HDR);
+  ASSERT_EQ(applicationRequest.participants, KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI);
   const auto preparation = manager.CreateVideoOutputPreparationRequestForOutput(
       publication, applicationRequest, outputEnvironment, pqOutputState, pqOutput);
   ASSERT_TRUE(preparation);
@@ -10283,9 +10304,16 @@ TEST(TestRenderManagerColorTransport,
 
   ++picture.identity.sequence;
   manager.PublishQualifiedRuntimeContentRequirement(picture, processedPolicy);
+  ASSERT_EQ(winSystem.contentRequirementPublications.size(), 1U)
+      << "a later compatible SDR picture must not invalidate its own qualified PQ intent";
+  EXPECT_TRUE(manager.IsRuntimeContentRequirementPublicationCurrent(publication));
+  EXPECT_TRUE(manager.IsVideoOutputPreparationRequestCurrent(*preparation));
+
+  // A newly resolved source-only policy (without the processing intent) still requests
+  // fresh preparation. Preserve the exact-publication invalidation checks below.
+  manager.PublishQualifiedRuntimeContentRequirement(picture, sourcePolicy);
   ASSERT_EQ(winSystem.contentRequirementPublications.size(), 2U)
-      << "the semantic requirement stays SDR, but its source-qualified publication must advance "
-         "so a later exact picture can receive its own preparation intent";
+      << "an unqualified source publication must still advance to the exact new picture";
   const auto successorPublication = winSystem.contentRequirementPublications.back();
   EXPECT_EQ(successorPublication.requirement, KODI::WINDOWING::RuntimeContentRequirement::SDR);
   EXPECT_EQ(successorPublication.sourceEpoch, picture.identity.epoch);

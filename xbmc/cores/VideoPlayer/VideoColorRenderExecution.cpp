@@ -221,14 +221,25 @@ bool IsSdrToPqReferenceWhiteProcessingQualified(const VideoColorRenderRequest& r
     return false;
 
   const auto organization = source.layout.pixelStructure.organization;
+  // The RenderManager transport request has no imported textures yet. Admit only
+  // the canonical P010 source here, and require exact packing/topology whenever
+  // an import is supplied. The numerical execution gate independently requires
+  // the actual imported layout before publishing a qualified envelope.
+  const bool importNotYetSupplied = request.importedLayout.importedTextureCount == 0 &&
+                                    request.importedLayout.libplaceboPlaneCount == 0;
+  const bool exactHardwareP010 =
+      IsExactHardwareTenInSixteenP010Source(source) &&
+      (importNotYetSupplied ||
+       IsExactHardwareTenInSixteenP010Representation(source, request.importedLayout));
   const bool commonPackingValid =
       source.layout.sampleDepth >= 8 && source.layout.sampleDepth <= 16 &&
       source.layout.storageDepth == (source.layout.sampleDepth == 8 ? 8 : 16) &&
       source.layout.packing.IsStructurallyValid() &&
       source.layout.packing.sampleDepth == source.layout.sampleDepth &&
       source.layout.packing.storageDepth == source.layout.storageDepth &&
-      source.layout.packing.bitShift == 0 &&
-      source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED &&
+      ((source.layout.packing.bitShift == 0 &&
+        source.layout.packing.alignment == VideoSamplePacking::LSB_ALIGNED) ||
+       exactHardwareP010) &&
       source.layout.pixelStructure.alpha.presence == VideoSourceAlphaPresence::ABSENT;
   // HasLinearSdrRouteColorimetry above already admitted the matrix for this organization.
   const bool sourceMatrixValid =

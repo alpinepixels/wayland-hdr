@@ -1007,6 +1007,45 @@ TEST(TestVulkanSignalEnvelopePolicy, QualifiedSdrToPqUsesDistinctReferenceWhiteE
             VideoSignalEnvelopeQualificationFailure::ROUTE_UNSUPPORTED);
 }
 
+TEST(TestVulkanSignalEnvelopePolicy, HardwareP010SdrToPqQualifiesBeforeAndAfterImport)
+{
+  for (const auto range : {VideoColorRange::LIMITED, VideoColorRange::FULL})
+  {
+    const auto source = HardwareP010SdrSource(range);
+    const auto request = QualifiedSdrToPqRequest(source);
+    ASSERT_TRUE(IsExactHardwareTenInSixteenP010Source(source));
+    ASSERT_TRUE(IsExactHardwareTenInSixteenP010Representation(source, request.importedLayout));
+    auto preImport = request;
+    preImport.importedLayout = {};
+    EXPECT_TRUE(IsSdrToPqReferenceWhiteProcessingQualified(preImport));
+    EXPECT_TRUE(ValidateVideoColorRenderRequestTransportFieldAware(
+        preImport, preImport.handle, preImport.identity));
+    EXPECT_FALSE(ResolveVideoSignalEnvelopePolicy(source, preImport, GainEvidence, 1920,
+                                                   1080, true, 23).IsQualified());
+    ASSERT_TRUE(IsSdrToPqReferenceWhiteProcessingQualified(request));
+    const auto decision = ResolveVideoSignalEnvelopePolicy(source, request, GainEvidence, 1920,
+                                                           1080, true, 23);
+    ASSERT_TRUE(decision.IsQualified())
+        << VideoSignalEnvelopeQualificationFailureName(decision.diagnostics.failure);
+    EXPECT_EQ(decision.identity.kind, LinearSignalEnvelopePolicyKind::SDR_TO_PQ_REFERENCE_WHITE);
+    EXPECT_TRUE(decision.diagnostics.sourceHardwareImportLayoutValid);
+    EXPECT_TRUE(decision.diagnostics.referenceWhiteScaleEvaluated);
+
+    auto wrongPacking = request;
+    wrongPacking.importedLayout.packing.bitShift = 0;
+    EXPECT_FALSE(IsSdrToPqReferenceWhiteProcessingQualified(wrongPacking));
+    auto wrongTopology = request;
+    wrongTopology.importedLayout.planes[1].componentCount = 1;
+    EXPECT_FALSE(IsSdrToPqReferenceWhiteProcessingQualified(wrongTopology));
+    auto wrongSource = preImport;
+    wrongSource.source.layout.kind = VideoSourceLayoutKind::SOFTWARE_PLANES;
+    EXPECT_FALSE(IsSdrToPqReferenceWhiteProcessingQualified(wrongSource));
+    auto staleIntent = preImport;
+    ++staleIntent.rendererExecutionGeneration;
+    EXPECT_FALSE(IsSdrToPqReferenceWhiteProcessingQualified(staleIntent));
+  }
+}
+
 TEST(TestVulkanSignalEnvelopePolicy, SdrToPqEnvelopeFoldsThePictureAdjustment)
 {
   const auto source = YuvSdrSource();

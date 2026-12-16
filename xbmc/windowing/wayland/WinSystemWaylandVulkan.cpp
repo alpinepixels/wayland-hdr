@@ -1277,12 +1277,17 @@ CWinSystemWaylandVulkan::PublishGuiPresentationTarget(
         before.preparing->generation.value, before.preparing->identity.drawable.value,
         identity->drawable.value);
     // PTA has revoked an exact initial target which never submitted a native frame. If its
-    // linear description was already marshalled, Wayland still owns that pending state even
+    // runtime-owned description was already marshalled, Wayland still owns that pending state even
     // after the runtime is retired. Keep the barrier and the exact write authority; a freshly
     // qualified initial successor must replace it before any surface commit.
     const auto descriptionTransition = m_pqSurfaceActivation.Transition();
     if (descriptionTransition && m_pqSurfaceActivationOwner &&
-        RuntimeUsesLinearSdrDescription(*runtime) &&
+        (RuntimeUsesLinearSdrDescription(*runtime) ||
+         (runtime->OutputPolicy() &&
+          runtime->OutputPolicy()->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+          !runtime->IsVideoFrameExpected() &&
+          before.preparing->identity.output == identity->output &&
+          before.preparing->identity.formatAlpha == identity->formatAlpha)) &&
         runtime->CandidateImageDescription() == m_pqSurfaceActivationOwner &&
         descriptionTransition->description == m_pqSurfaceActivationOwner->GetSnapshot().identity &&
         descriptionTransition->target.surface == before.preparing->identity.surface &&
@@ -1301,7 +1306,7 @@ CWinSystemWaylandVulkan::PublishGuiPresentationTarget(
         if (m_pqSurfaceActivation.Phase() == Phase::ATTACHMENT_QUEUED)
           static_cast<void>(m_pqSurfaceActivation.MarkDescriptionMarshalled(*descriptionTransition));
         if (m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
-          m_initialLinearDescriptionSuccessor = authority.Snapshot().preparing;
+          m_initialDescriptionSuccessor = authority.Snapshot().preparing;
       }
       else if (oldDescription.attachmentState == AttachmentState::MUTATION_UNCERTAIN ||
                m_pqSurfaceActivation.ReplacingUncommittedDescription())
@@ -6912,13 +6917,24 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
       }
       else if (m_pqSurfaceActivation.Phase() == Phase::DESCRIPTION_MARSHALLED)
       {
-        if (!pqSelected && RuntimeUsesLinearSdrDescription(runtime) &&
-            IsInitialLinearDescriptionSuccessor(runtime))
+        const bool exactInitialSuccessor = IsInitialDescriptionSuccessor(runtime);
+        if (!pqSelected && RuntimeUsesLinearSdrDescription(runtime) && exactInitialSuccessor)
           return PqFrameReadiness::NOT_PQ;
-        static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
-        FailPqSurfaceActivation(transition->target.surface,
-                                "IDENTITY_CHANGED_AFTER_DESCRIPTION_MARSHAL");
-        return PqFrameReadiness::FAILED_CLOSED;
+        // Only the exact GUI-only initial PQ successor may replace a pending description.
+        // Keep the old barrier while the new target/output/description becomes ready.
+        const bool replacingInitialPq = pqSelected && exactInitialSuccessor &&
+            !runtime.IsVideoFrameExpected() && firstPresentation &&
+            firstPresentation->provenance == VulkanRuntimeGenerationController::
+                FirstPresentationProvenance::INITIAL_NO_PREDECESSOR &&
+            !firstPresentation->videoOutputActivationAuthority &&
+            transition->target.surface == firstPresentation->candidateTarget.identity.surface;
+        if (!replacingInitialPq)
+        {
+          static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
+          FailPqSurfaceActivation(transition->target.surface,
+                                  "IDENTITY_CHANGED_AFTER_DESCRIPTION_MARSHAL");
+          return PqFrameReadiness::FAILED_CLOSED;
+        }
       }
     }
   }
@@ -7644,7 +7660,48 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
   }
 
   std::function<void()> attachmentCompletionWake;
-  if (!hasTransition)
+  const bool replacingInitial = transition && *transition != *currentIdentity &&
+      IsInitialDescriptionSuccessor(runtime) && firstPresentation &&
+      firstPresentation->provenance == VulkanRuntimeGenerationController::
+          FirstPresentationProvenance::INITIAL_NO_PREDECESSOR &&
+      !firstPresentation->videoOutputActivationAuthority && !runtime.IsVideoFrameExpected();
+  if (replacingInitial)
+  {
+    if (!destinationReady || snapshot.state != WaylandCandidateImageDescriptionState::READY ||
+        snapshot.attachmentState != AttachmentState::NOT_REQUESTED)
+      return PqFrameReadiness::WAITING;
+    const auto oldSnapshot = m_pqSurfaceActivationOwner
+                                 ? m_pqSurfaceActivationOwner->GetSnapshot()
+                                 : WaylandCandidateImageDescriptionSnapshot{};
+    // Both descriptions must be qualified for the same GUI colour representation. The
+    // successor's current authority and exact output were checked above; neither the old
+    // runtime nor a video-correlated candidate can authorize this replacement.
+    const bool matchingPqDescription = oldSnapshot.parameters && snapshot.parameters &&
+        oldSnapshot.parameters->encoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+        snapshot.parameters->encoding == oldSnapshot.parameters->encoding &&
+        snapshot.parameters->primaries == oldSnapshot.parameters->primaries &&
+        snapshot.parameters->transfer == oldSnapshot.parameters->transfer &&
+        snapshot.parameters->range == oldSnapshot.parameters->range &&
+        snapshot.parameters->linearHdrBt2020 == oldSnapshot.parameters->linearHdrBt2020 &&
+        KODI::VIDEO::HasSameStaticHdrMetadata(snapshot.parameters->staticMetadata,
+                                             oldSnapshot.parameters->staticMetadata);
+    if (oldSnapshot.identity != transition->description ||
+        oldSnapshot.attachmentState != AttachmentState::MARSHALLED ||
+        !matchingPqDescription || m_pqSurfaceActivation.SdrDescriptionSettlement() ||
+        HasPendingVulkanOwnedSdrPresentation(currentIdentity->target.surface) ||
+        !m_pqSurfaceActivation.CanReplaceUncommittedDescription(*transition, *currentIdentity) ||
+        !ReplaceRuntimeCandidatePqAttachmentAuthority(transition->description,
+                                                      currentIdentity->description) ||
+        !m_pqSurfaceActivation.ReplaceUncommittedDescription(*transition, *currentIdentity))
+    {
+      FailPqSurfaceActivation(currentIdentity->target.surface,
+                              "INITIAL_PQ_DESCRIPTION_REPLACEMENT_REJECTED");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+    m_pqSurfaceActivationOwner = descriptionOwner;
+    m_initialDescriptionSuccessor.reset();
+  }
+  if (!hasTransition || replacingInitial)
   {
     if (firstPresentation && firstPresentation->IsValid() &&
         firstPresentation->videoOutputActivationAuthority)
@@ -7740,6 +7797,47 @@ CWinSystemWaylandVulkan::PreparePqSurfaceActivation(
                   publicationGeneration);
       };
     }
+    else if (firstPresentation && !runtime.IsVideoFrameExpected())
+    {
+      // A still GUI needs owner progress after the protocol task, just like linear SDR.
+      const std::weak_ptr<CWaylandCandidateImageDescriptionOwner> weakOwner{descriptionOwner};
+      const std::weak_ptr<CAppInboundProtocol> weakAppPort{CServiceBroker::GetAppPort()};
+      const auto wakeForTesting = m_applicationCandidateWakeForTesting;
+      const auto descriptionIdentity = currentIdentity->description;
+      const auto resourceGeneration = snapshot.preparedResourceGeneration;
+      const auto ownerIdentity = runtime.OwnerInstanceIdentity().value;
+      const auto delivered = std::make_shared<std::atomic_bool>(false);
+      attachmentCompletionWake = [weakOwner, weakAppPort, wakeForTesting, descriptionIdentity,
+                                  resourceGeneration, ownerIdentity, delivered]
+      {
+        if (delivered->exchange(true, std::memory_order_acq_rel))
+          return;
+        const auto owner = weakOwner.lock();
+        const auto live = owner ? owner->GetSnapshot() : WaylandCandidateImageDescriptionSnapshot{};
+        if (!owner || live.identity != descriptionIdentity ||
+            live.preparedResourceGeneration != resourceGeneration ||
+            live.state != WaylandCandidateImageDescriptionState::READY)
+          return;
+        if (wakeForTesting)
+          wakeForTesting(ownerIdentity);
+        else if (const auto port = weakAppPort.lock())
+          port->NotifyWorkAvailable(ApplicationWakeReason::PRESENTATION_CANDIDATE, ownerIdentity);
+      };
+    }
+  }
+  if (replacingInitial)
+  {
+    const auto queued = descriptionOwner->RequestAttachment(std::move(attachmentCompletionWake));
+    if (queued != WaylandImageDescriptionAttachmentResult::ACCEPTED)
+    {
+      FailPqSurfaceActivation(currentIdentity->target.surface,
+                              "INITIAL_PQ_DESCRIPTION_REPLACEMENT_NOT_QUEUED");
+      return PqFrameReadiness::FAILED_CLOSED;
+    }
+    CLog::Log(LOGINFO,
+              "VULKAN-PQ-ACTIVATION phase=INITIAL_DESCRIPTION_REPLACEMENT oldDrawable={} newDrawable={}",
+              transition->target.drawable.value, currentIdentity->target.drawable.value);
+    return PqFrameReadiness::WAITING;
   }
   return AdvanceSurfaceDescriptionActivation(
       descriptionOwner, *currentIdentity, snapshot, destinationReady, readyOutput != nullptr,
@@ -7805,15 +7903,15 @@ CWinSystemWaylandVulkan::MakeSurfaceDescriptionActivationIdentity(
   return identity;
 }
 
-bool CWinSystemWaylandVulkan::IsInitialLinearDescriptionSuccessor(
+bool CWinSystemWaylandVulkan::IsInitialDescriptionSuccessor(
     const VulkanRuntimeBundle& runtime) const noexcept
 {
-  if (!m_initialLinearDescriptionSuccessor || !m_runtimeController ||
+  if (!m_initialDescriptionSuccessor || !m_runtimeController ||
       !m_unpresentedInitialActivationTicket || !runtime.IsActive() ||
       m_runtimeController->CurrentExecutionRuntime() != &runtime ||
       m_finalShutdownRequested)
     return false;
-  const auto& target = *m_initialLinearDescriptionSuccessor;
+  const auto& target = *m_initialDescriptionSuccessor;
   const auto pending = m_runtimeController->PendingFirstPresentationAuthority();
   const auto targets = GetPresentationTargetAuthority().Snapshot();
   return pending && pending->provenance == VulkanRuntimeGenerationController::
@@ -7912,7 +8010,7 @@ CWinSystemWaylandVulkan::PrepareLinearSdrSurfaceActivation(VulkanRuntimeBundle& 
     return PqFrameReadiness::STEADY_STATE;
 
   const bool replacingInitial = transition && !ownsTransition &&
-      IsInitialLinearDescriptionSuccessor(runtime) &&
+      IsInitialDescriptionSuccessor(runtime) &&
       m_pqSurfaceActivation.CanReplaceUncommittedDescription(*transition, *identity);
   if (transition && !ownsTransition && !replacingInitial)
   {
@@ -8023,7 +8121,7 @@ CWinSystemWaylandVulkan::PrepareLinearSdrSurfaceActivation(VulkanRuntimeBundle& 
       return PqFrameReadiness::FAILED_CLOSED;
     }
     m_pqSurfaceActivationOwner = descriptionOwner;
-    m_initialLinearDescriptionSuccessor.reset();
+    m_initialDescriptionSuccessor.reset();
     const auto queued = descriptionOwner->RequestAttachment(std::move(attachmentCompletionWake));
     if (queued != WaylandImageDescriptionAttachmentResult::ACCEPTED)
     {
@@ -10112,10 +10210,10 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
   else if (const auto transition = m_pqSurfaceActivation.Transition())
   {
-    if (m_initialLinearDescriptionSuccessor && presentation.preparing &&
+    if (m_initialDescriptionSuccessor && presentation.preparing &&
         !presentation.active && !presentation.retiring &&
-        presentation.preparing->identity == m_initialLinearDescriptionSuccessor->identity &&
-        presentation.preparing->generation == m_initialLinearDescriptionSuccessor->generation &&
+        presentation.preparing->identity == m_initialDescriptionSuccessor->identity &&
+        presentation.preparing->generation == m_initialDescriptionSuccessor->generation &&
         transition->target.surface == presentation.preparing->identity.surface &&
         m_pqSurfaceActivation.Phase() == VulkanPqSurfaceActivationPhase::DESCRIPTION_MARSHALLED)
     {
@@ -10174,7 +10272,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       presentation.preparing->generation == presentationTarget->generation &&
       presentation.preparing->identity == presentationTarget->identity &&
       presentation.preparing->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::PREPARING &&
-      (!m_pqSurfaceActivation.HasTransition() || IsInitialLinearDescriptionSuccessor(*runtime));
+      (!m_pqSurfaceActivation.HasTransition() || IsInitialDescriptionSuccessor(*runtime));
   // This is a bounded, exact retry edge for the initial SDR GUI candidate only. It does not
   // create presentation feedback or call the native presenter until the held output exists.
   // What it waits for is GPU completion of that output, so the application owner waits on the
@@ -16070,6 +16168,49 @@ void CWinSystemWaylandVulkan::ConsumeRuntimeContentRequirement(bool steadyStateO
     return;
   }
 
+  // An already-PQ GUI can acquire a video graph before the first decoded picture establishes
+  // VIDEO_GUI participation. A policy/environment refresh in that interval revokes the old
+  // preparation and may close buffer admission. Build the native HDR preparation from the
+  // newly qualified source publication, not from a picture that must first acquire a buffer.
+  if (!steadyStateOnly && publication.requirement == RuntimeContentRequirement::HDR &&
+      m_renderManager && m_runtimeController && m_runtimeRecipe.videoRequest &&
+      !m_runtimeRecipe.videoOutputPreparationIntent && !m_runtimeRecipe.outputTransitionCorrelation &&
+      m_runtimeRecipe.runtimeOutputRequest &&
+      m_runtimeRecipe.runtimeOutputRequest->domain == RuntimeOutputDomain::HDR &&
+      m_runtimeRecipe.runtimeOutputRequest->participants == RuntimeOutputParticipants::GUI_ONLY)
+  {
+    const auto request = policy->CurrentRequest();
+    const auto presentation = GetPresentationTargetAuthority().Snapshot();
+    const auto* active = presentation.active
+        ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+              presentation.active->generation, presentation.active->identity)
+        : nullptr;
+    const auto environment = active ? active->OutputEnvironment() : std::nullopt;
+    const auto nativeSnapshot = GetNativeSurfaceSnapshotForRuntime();
+    if (request && request->IsValid() && request->domain == RuntimeOutputDomain::HDR &&
+        request->participants == RuntimeOutputParticipants::VIDEO_GUI &&
+        request->generation > m_runtimeRecipe.runtimeOutputRequest->generation && active &&
+        active->IsActive() && active->VideoGraph() && active->PqOutputContract() &&
+        active->RuntimeOutputRequestProvenance() == m_runtimeRecipe.runtimeOutputRequest &&
+        presentation.active->AdmitsNewUse() && !presentation.preparing && !presentation.retiring &&
+        nativeSnapshot && nativeSnapshot->geometry.drawableGeneration &&
+        presentation.active->identity.surface == nativeSnapshot->surfaceIdentity &&
+        presentation.active->identity.drawable == *nativeSnapshot->geometry.drawableGeneration &&
+        environment && environment->Identity() != m_runtimeRecipe.outputEnvironment.Identity())
+    {
+      if (const auto preparation = m_renderManager->CreateNativeHdrVideoOutputPreparationRequest(
+              publication, *request))
+      {
+        if (OnVideoOutputPreparationRequested(*preparation))
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
+              "VULKAN-VIDEO-PREPARE-INTENT result=QUEUED reason=HDR_GUI_ENVIRONMENT_BOOTSTRAP "
+              "intent={} source={}:{}:{}",
+              preparation->intentGeneration, publication.sourceEpoch, publication.sourceSequence,
+              publication.timelineGeneration);
+      }
+    }
+  }
+
   // An SDR source can participate in a PQ composite when the persistent GUI preference is HDR.
   // Its source ColorPolicy correctly remains SDR, so it will not emit the HDR-source preparation
   // request from AddVideoPicture(). Build the candidate's PQ output description from the exact
@@ -18763,7 +18904,7 @@ bool CWinSystemWaylandVulkan::DestroyWindow()
   if (destroyed && destroyedSurface)
   {
     m_pqSurfaceActivation.ForgetDestroyedSurface(*destroyedSurface);
-    m_initialLinearDescriptionSuccessor.reset();
+    m_initialDescriptionSuccessor.reset();
     m_pqSurfaceActivationOwner.reset();
   }
   return destroyed;
@@ -23081,7 +23222,7 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
           pending->candidateRuntime, pending->candidateTarget};
       static_cast<void>(candidate.CancelFirstCandidateGuiOnlySdr(binding));
       m_unpresentedInitialActivationTicket.reset();
-      m_initialLinearDescriptionSuccessor.reset();
+      m_initialDescriptionSuccessor.reset();
       m_claimedFirstPresentationAuthority.reset();
       // Do not clear a pending description or a poisoned surface here. Its barrier survives
       // terminal runtime retirement and is released only on actual wl_surface destruction.

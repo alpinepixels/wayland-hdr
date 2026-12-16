@@ -14348,6 +14348,15 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
       return;
   }
 
+  // A qualified SDR-to-PQ policy already names the exact content publication used to
+  // prepare its HDR route. Sample the application request before taking renderer locks.
+  const auto applicationPolicy = colorPolicy.outputProcessingIntent
+                                     ? CServiceBroker::GetAppComponents().GetComponent<
+                                           CApplicationPresentationPolicy>()
+                                     : nullptr;
+  const auto applicationRequest = applicationPolicy ? applicationPolicy->CurrentRequest()
+                                                     : std::nullopt;
+
   RuntimeContentRequirementPublication publication;
   {
     std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
@@ -14365,11 +14374,36 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
         colorPolicy.settingsGeneration != snapshots->settings.generation)
       return;
 
+    // ResolveColorPolicy precedes this publication and AddVideoPicture follows it. Do not
+    // invalidate the very processing intent the next submission will consume merely because
+    // another compatible picture arrived. The content publication is an anchor for the
+    // preparation contract; the actual picture still needs its own exact execution ticket.
+    const auto& processing = colorPolicy.outputProcessingIntent;
+    const auto& preparation = m_lastVideoOutputPreparationRequest;
+    const bool reuseSdrToPqPublication =
+        requirement == RuntimeContentRequirement::SDR &&
+        transport == ColorPolicyTransportStatus::VALID_QUALIFIED && processing &&
+        applicationRequest && *applicationRequest == processing->applicationRequest &&
+        m_lastRuntimeContentRequirementPublication &&
+        processing->sourceRequirement == *m_lastRuntimeContentRequirementPublication &&
+        preparation && preparation->IsValid() &&
+        preparation->outputProcessingIntent == processing &&
+        preparation->intentGeneration == processing->preparationIntentGeneration &&
+        preparation->sourceIdentity.epoch == picture.identity.epoch &&
+        preparation->sourceIdentity.timelineGeneration == picture.identity.timelineGeneration &&
+        preparation->sourceIdentity.sequence <= picture.identity.sequence &&
+        snapshots->hasOutputEnvironment &&
+        snapshots->outputEnvironment.Identity() == processing->outputEnvironment &&
+        colorPolicy.outputEnvironment &&
+        HasSameOutputEnvironmentSnapshot(*colorPolicy.outputEnvironment,
+                                         snapshots->outputEnvironment);
+
     if (m_lastRuntimeContentRequirementPublication &&
         m_lastRuntimeContentRequirementPublication->requirement == requirement &&
         m_lastRuntimeContentRequirementPublication->sourceEpoch == picture.identity.epoch &&
-        m_lastRuntimeContentRequirementPublication->sourceSequence ==
-            picture.identity.sequence &&
+        (m_lastRuntimeContentRequirementPublication->sourceSequence == picture.identity.sequence ||
+         (reuseSdrToPqPublication &&
+          m_lastRuntimeContentRequirementPublication->sourceSequence < picture.identity.sequence)) &&
         m_lastRuntimeContentRequirementPublication->timelineGeneration ==
             picture.identity.timelineGeneration &&
         m_lastRuntimeContentRequirementPublication->rendererLifecycleGeneration ==
@@ -14400,6 +14434,17 @@ void CRenderManager::PublishQualifiedRuntimeContentRequirement(
       return;
     m_lastRuntimeContentRequirementPublication = publication;
     m_sdrContentRecoveryEvidence.reset();
+    m_nativeHdrContentOutputState.reset();
+    if (requirement == RuntimeContentRequirement::HDR &&
+        colorPolicy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+        colorPolicy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+        !colorPolicy.outputProcessingIntent &&
+        IsVideoColorOutputStateValid(colorPolicy.desiredOutput) &&
+        snapshots->hasOutputEnvironment && colorPolicy.outputEnvironment &&
+        colorPolicy.outputEnvironment->Identity() == snapshots->outputEnvironment.Identity() &&
+        HasSameOutputEnvironmentSnapshot(*colorPolicy.outputEnvironment,
+                                         snapshots->outputEnvironment))
+      m_nativeHdrContentOutputState = colorPolicy.desiredOutput;
     if (requirement == RuntimeContentRequirement::SDR)
     {
       if (picture.sourceColorState.classification == VideoSourceClassification::SDR)
@@ -14562,6 +14607,41 @@ bool CRenderManager::IsVideoOutputPreparationRequestCurrent(
 }
 
 std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
+CRenderManager::CreateNativeHdrVideoOutputPreparationRequest(
+    const KODI::WINDOWING::RuntimeContentRequirementPublication& publication,
+    const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest)
+{
+  using namespace KODI::VIDEO;
+  if (publication.requirement != KODI::WINDOWING::RuntimeContentRequirement::HDR ||
+      applicationRequest.domain != KODI::WINDOWING::RuntimeOutputDomain::HDR)
+    return std::nullopt;
+
+  const auto policy =
+      CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
+  if (!publication.IsValid() || !policy || policy->CurrentRequest() != applicationRequest)
+    return std::nullopt;
+
+  std::optional<VideoOutputColorState> output;
+  {
+    std::lock_guard lock(m_rendererLifecycleMutex);
+    if (m_lastRuntimeContentRequirementPublication != publication)
+      return std::nullopt;
+    output = m_nativeHdrContentOutputState;
+  }
+  const auto snapshots = m_colorPolicySnapshotOwner.GetPublished();
+  if (!output || !snapshots || !snapshots->hasOutputEnvironment ||
+      !snapshots->outputEnvironment.range)
+    return std::nullopt;
+  const auto description = BuildOutputImageDescriptionPreparationContract(
+      *output, *snapshots->outputEnvironment.range);
+  if (!description)
+    return std::nullopt;
+  // The common builder rechecks the publication and all environment generations under lock.
+  return CreateVideoOutputPreparationRequestForOutput(
+      publication, applicationRequest, snapshots->outputEnvironment, *output, *description);
+}
+
+std::optional<KODI::VIDEO::VideoOutputPreparationRequest>
 CRenderManager::CreateVideoOutputPreparationRequestForOutput(
     const KODI::WINDOWING::RuntimeContentRequirementPublication& publication,
     const KODI::WINDOWING::RuntimeOutputRequest& applicationRequest,
@@ -14575,7 +14655,10 @@ CRenderManager::CreateVideoOutputPreparationRequestForOutput(
   // An SDR source may either request native SDR VIDEO_GUI output, or participate in the
   // existing application-requested HDR composite. The source qualification remains SDR; the
   // output description comes from the exact application/output policy contract.
-  if (!publication.IsValid() || publication.requirement != RuntimeContentRequirement::SDR ||
+  const bool nativeHdr = publication.requirement == RuntimeContentRequirement::HDR;
+  if (!publication.IsValid() ||
+      (publication.requirement != RuntimeContentRequirement::SDR && !nativeHdr) ||
+      (nativeHdr && applicationRequest.domain != KODI::WINDOWING::RuntimeOutputDomain::HDR) ||
       !applicationRequest.IsValid() ||
       applicationRequest.participants !=
           KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI ||
@@ -14642,6 +14725,19 @@ CRenderManager::CreateVideoOutputPreparationRequestForOutput(
            desiredOutputState.renderTarget.peakLuminanceNits))
     return std::nullopt;
 
+  if (nativeHdr)
+  {
+    if (!m_nativeHdrContentOutputState)
+      return std::nullopt;
+    const auto exactDescription = BuildOutputImageDescriptionPreparationContract(
+        *m_nativeHdrContentOutputState, *outputEnvironment.range);
+    if (!exactDescription ||
+        !HasSameOutputImageDescriptionContract(outputImageDescription, *exactDescription))
+      return std::nullopt;
+    // Do not allow a caller to substitute another source's output signal or luminance facts.
+    desiredOutputState = *m_nativeHdrContentOutputState;
+  }
+
   VideoOutputPreparationRequest request;
   request.sourceIdentity = {publication.sourceEpoch, publication.sourceSequence,
                             publication.timelineGeneration};
@@ -14654,13 +14750,17 @@ CRenderManager::CreateVideoOutputPreparationRequestForOutput(
   request.desiredEncoding = request.desiredOutputState.encoding;
   request.desiredMode = request.desiredOutputState.mode;
   request.outputImageDescription = std::move(outputImageDescription);
-  if (domain->imageDescriptionResourceRequired)
+  if (domain->imageDescriptionResourceRequired && !nativeHdr)
     request.outputProcessingIntent = VideoOutputProcessingIntent{
         applicationRequest, publication, outputEnvironment.Identity(), *outputEnvironment.range,
         *outputEnvironment.guiReferenceWhiteNits, outputEnvironment.guiReferenceWhiteProvenance, 0};
   else
     request.applicationOutputRequest = applicationRequest;
 
+  if (nativeHdr && m_lastVideoOutputPreparationRequest &&
+      request.SameIntent(*m_lastVideoOutputPreparationRequest) &&
+      m_lastVideoOutputPreparationRequest->sourceIdentity.sequence > request.sourceIdentity.sequence)
+    return std::nullopt;
   if (m_lastVideoOutputPreparationRequest &&
       request.SamePreparationContract(*m_lastVideoOutputPreparationRequest))
     request.intentGeneration = m_lastVideoOutputPreparationRequest->intentGeneration;

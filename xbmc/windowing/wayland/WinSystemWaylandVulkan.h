@@ -651,7 +651,7 @@ private:
   [[nodiscard]] bool ReplaceRuntimeCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& previous,
       const WaylandCandidateImageDescriptionIdentity& successor);
-  [[nodiscard]] bool IsInitialLinearDescriptionSuccessor(
+  [[nodiscard]] bool IsInitialDescriptionSuccessor(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
   [[nodiscard]] bool ClearRuntimeCandidatePqAttachmentAuthority(
       const WaylandCandidateImageDescriptionIdentity& identity);
@@ -1099,7 +1099,7 @@ private:
       m_unpresentedInitialActivationTicket;
   // Exact PREPARING target authorized by successful unsubmitted initial geometry supersession.
   // The previous marshalled description remains behind the shared commit barrier until replaced.
-  std::optional<KODI::VIDEO::PresentationTargetInstance> m_initialLinearDescriptionSuccessor;
+  std::optional<KODI::VIDEO::PresentationTargetInstance> m_initialDescriptionSuccessor;
   KODI::RENDERING::VULKAN::VulkanRuntimeBundle* m_stagedHostBundle{};
   uint64_t m_hostActivationTicketGeneration{};
   std::thread::id m_runtimeOwnerThread;

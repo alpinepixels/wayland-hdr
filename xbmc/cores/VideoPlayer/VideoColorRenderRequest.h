@@ -131,11 +131,10 @@ struct VideoColorImportedLayout
   return luma && chromaBlue && chromaRed;
 }
 
-// This is execution-realization evidence for the one currently qualified
-// hardware P010 representation. Keep qualification expressed in canonical
-// source/import facts, never in an AVPixelFormat or DRM-format table.
-[[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Representation(
-    const VideoSourceColorState& source, const VideoColorImportedLayout& imported) noexcept
+// Source-only evidence for the canonical hardware P010 representation. Transport
+// admission can precede import; execution still requires the exact imported layout.
+[[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Source(
+    const VideoSourceColorState& source) noexcept
 {
   const auto& layout = source.layout;
   const auto& structure = layout.pixelStructure;
@@ -149,11 +148,7 @@ struct VideoColorImportedLayout
       structure.componentCount != 3 || structure.planes[0].componentCount != 1 ||
       structure.planes[0].widthShift != 0 || structure.planes[0].heightShift != 0 ||
       structure.planes[1].componentCount != 2 || structure.planes[1].widthShift != 1 ||
-      structure.planes[1].heightShift != 1 || !HasExactImportedPacking(source, imported) ||
-      imported.importedTextureCount != 2 || imported.libplaceboPlaneCount != 2 ||
-      imported.planes[0].componentCount != 1 || imported.planes[0].widthShift != 0 ||
-      imported.planes[0].heightShift != 0 || imported.planes[1].componentCount != 2 ||
-      imported.planes[1].widthShift != 1 || imported.planes[1].heightShift != 1)
+      structure.planes[1].heightShift != 1)
     return false;
 
   bool luma{};
@@ -171,6 +166,18 @@ struct VideoColorImportedLayout
         component.semantic == VideoSourceComponentSemantic::CHROMA_RED && component.planeIndex == 1;
   }
   return luma && chromaBlue && chromaRed;
+}
+
+// Require the original import evidence in addition to the canonical source facts.
+[[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Representation(
+    const VideoSourceColorState& source, const VideoColorImportedLayout& imported) noexcept
+{
+  return IsExactHardwareTenInSixteenP010Source(source) &&
+         HasExactImportedPacking(source, imported) && imported.importedTextureCount == 2 &&
+         imported.libplaceboPlaneCount == 2 && imported.planes[0].componentCount == 1 &&
+         imported.planes[0].widthShift == 0 && imported.planes[0].heightShift == 0 &&
+         imported.planes[1].componentCount == 2 && imported.planes[1].widthShift == 1 &&
+         imported.planes[1].heightShift == 1;
 }
 
 [[nodiscard]] inline bool IsExactHardwareTenInSixteenP010Import(
