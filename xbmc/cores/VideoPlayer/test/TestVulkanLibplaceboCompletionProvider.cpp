@@ -231,6 +231,111 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, WrongGenerationNeverCompletes)
             RendererCompletionProviderStatus::STALE_CONTEXT);
 }
 
+TEST_F(VulkanLibplaceboCompletionProviderTest, PendingDependencyIsExactAndNotTerminalEvidence)
+{
+  auto provider = MakeProvider();
+  const auto first = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
+  const auto second = provider.Reserve(RendererCompletionKey::Render(Work(2)), Context(), Domain());
+  ASSERT_TRUE(first.IsAccepted());
+  ASSERT_TRUE(second.IsAccepted());
+  EXPECT_FALSE(provider.ObservePendingCompletion(first.reservation));
+  ASSERT_EQ(provider.AttachAfterIssue(first.reservation, Receipt()),
+            RendererCompletionProviderStatus::SUCCESS);
+  const auto pending = provider.ObservePendingCompletion(first.reservation);
+  ASSERT_TRUE(pending);
+  EXPECT_TRUE(pending->IsValid());
+  EXPECT_EQ(pending->Token().timelineValue, 1U);
+  EXPECT_EQ(pending->Token().semaphore, authority->Semaphore());
+  EXPECT_FALSE(provider.CompletionToken(first.reservation));
+  EXPECT_FALSE(provider.ObservePendingCompletion(second.reservation));
+  auto stale = first.reservation;
+  ++stale.reservationGeneration;
+  EXPECT_FALSE(provider.ObservePendingCompletion(stale));
+  observation.counter = 1;
+  // A GPU signal does not itself reconcile the provider record.
+  EXPECT_EQ(provider.ObservePendingCompletion(first.reservation), pending);
+  EXPECT_FALSE(provider.CompletionToken(first.reservation));
+  ASSERT_EQ(provider.Poll(Context(), Domain()).results.front().disposition,
+            RendererCompletionPollDisposition::COMPLETE);
+  EXPECT_FALSE(provider.ObservePendingCompletion(first.reservation));
+  EXPECT_EQ(provider.CompletionToken(first.reservation), std::optional{pending->Token()});
+  ASSERT_EQ(provider.RemoveTerminal(first.reservation), RendererCompletionProviderStatus::SUCCESS);
+  EXPECT_FALSE(provider.ObservePendingCompletion(first.reservation));
+}
+
+TEST_F(VulkanLibplaceboCompletionProviderTest, ObservePendingRenderWorkUsesExactAcceptedRecord)
+{
+  auto provider = MakeProvider();
+  const auto first = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
+  const auto second = provider.Reserve(RendererCompletionKey::Render(Work(2)), Context(), Domain());
+  ASSERT_TRUE(first.IsAccepted());
+  ASSERT_TRUE(second.IsAccepted());
+  EXPECT_FALSE(provider.ObservePendingRenderCompletion(Work(1)));
+  ASSERT_EQ(provider.AttachAfterIssue(first.reservation, Receipt()),
+            RendererCompletionProviderStatus::SUCCESS);
+  const auto pending = provider.ObservePendingCompletion(first.reservation);
+  ASSERT_TRUE(pending);
+  EXPECT_EQ(provider.ObservePendingRenderCompletion(Work(1)), pending);
+  EXPECT_FALSE(provider.ObservePendingRenderCompletion(Work(2)));
+  EXPECT_FALSE(provider.ObservePendingRenderCompletion(Work(3)));
+  observation.counter = pending->Token().timelineValue;
+  EXPECT_EQ(provider.ObservePendingRenderCompletion(Work(1)), pending);
+  EXPECT_FALSE(provider.CompletionToken(first.reservation));
+  ASSERT_EQ(provider.Poll(Context(), Domain()).results.front().disposition,
+            RendererCompletionPollDisposition::COMPLETE);
+  EXPECT_FALSE(provider.ObservePendingRenderCompletion(Work(1)));
+  ASSERT_EQ(provider.RemoveTerminal(first.reservation), RendererCompletionProviderStatus::SUCCESS);
+  EXPECT_FALSE(provider.ObservePendingRenderCompletion(Work(1)));
+}
+
+TEST_F(VulkanLibplaceboCompletionProviderTest, SolePendingRenderProbePreservesCompletionAuthority)
+{
+  auto provider = MakeProvider();
+  const auto first = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
+  ASSERT_TRUE(first.IsAccepted());
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  ASSERT_EQ(provider.AttachAfterIssue(first.reservation, Receipt()),
+            RendererCompletionProviderStatus::SUCCESS);
+  const auto pending = provider.ObservePendingCompletion(first.reservation);
+  ASSERT_TRUE(pending);
+  EXPECT_TRUE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(2), Context(), Domain()));
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(8), Domain()));
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain(6)));
+  const auto other = provider.Reserve(RendererCompletionKey::Render(Work(2)), Context(), Domain());
+  ASSERT_TRUE(other.IsAccepted());
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  ASSERT_EQ(provider.CancelPreIssue(other.reservation), RendererCompletionProviderStatus::SUCCESS);
+  EXPECT_TRUE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  observation.queryResult = VK_ERROR_UNKNOWN;
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  observation.queryResult = VK_SUCCESS;
+  EXPECT_EQ(provider.ObservePendingCompletion(first.reservation), pending);
+  EXPECT_FALSE(provider.CompletionToken(first.reservation));
+  observation.counter = pending->Token().timelineValue;
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  EXPECT_FALSE(provider.CompletionToken(first.reservation));
+  ASSERT_EQ(provider.Poll(Context(), Domain()).results.front().disposition,
+            RendererCompletionPollDisposition::COMPLETE);
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  EXPECT_EQ(provider.CompletionToken(first.reservation), std::optional{pending->Token()});
+  ASSERT_EQ(provider.RemoveTerminal(first.reservation), RendererCompletionProviderStatus::SUCCESS);
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+}
+
+TEST_F(VulkanLibplaceboCompletionProviderTest, PendingDependencyNotExposedForContainedIssue)
+{
+  auto provider = MakeProvider();
+  const auto result = provider.Reserve(RendererCompletionKey::Render(Work(1)), Context(), Domain());
+  ASSERT_TRUE(result.IsAccepted());
+  observation.submitResult = VK_ERROR_DEVICE_LOST;
+  ASSERT_EQ(provider.AttachAfterIssue(result.reservation, Receipt()),
+            RendererCompletionProviderStatus::BACKEND_LOST);
+  EXPECT_FALSE(provider.ObservePendingCompletion(result.reservation));
+  EXPECT_FALSE(provider.IsSoleRenderCompletionPending(Work(1), Context(), Domain()));
+  EXPECT_FALSE(provider.CompletionToken(result.reservation));
+}
+
 TEST_F(VulkanLibplaceboCompletionProviderTest, NoWaitOrIdleApi)
 {
   auto provider = MakeProvider();

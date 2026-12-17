@@ -27,6 +27,7 @@
 #include "utils/GpuTelemetryStore.h"
 #include "utils/GpuTelemetryFormatting.h"
 #include "utils/StringUtils.h"
+#include "utils/log.h"
 
 #include <cstdint>
 #include <algorithm>
@@ -666,6 +667,20 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
             FormatGpuMemoryMiB(*snapshot->vramUsedBytes.value) + " / " +
                 FormatGpuMemoryMiB(*snapshot->vramTotalBytes.value));
     }
+  }
+
+  // Sparse diagnostic observations; do not change GUI demand or binding.
+  static thread_local uint64_t observationCount{};
+  const auto observation = ++observationCount;
+  if ((observation & (observation - 1)) == 0)
+  {
+    const auto gpuAuthority = KODI::UTILS::GpuTelemetryStore::GetInstance().GetDeviceAuthority(false);
+    const auto gpuSnapshot = KODI::UTILS::GpuTelemetryStore::GetInstance().GetSnapshot();
+    CLog::Log(LOGDEBUG, "G2-GPU-DIALOG focus={} rows={} authority={} snapshot={} boundAuthority={}",
+              focusedControl, m_gpuTelemetryRows.size(),
+              gpuAuthority ? gpuAuthority->publicationGeneration : 0,
+              gpuSnapshot ? gpuSnapshot->deviceAuthorityGeneration : 0,
+              m_gpuTelemetryAuthorityGeneration);
   }
 
   // Opening already invalidates the dialog. Subsequent passes

@@ -463,6 +463,11 @@ public:
   [[nodiscard]] bool CanRevokeUnsubmittedPresentationForSupersededTarget(
       const KODI::VIDEO::PresentationTargetGeneration& generation,
       const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept;
+  //! Reconcile only accepted work on the exact discarded GUI-only SDR successor.
+  //! The caller owns the consumed compositor-discard authority. This does not revoke it.
+  [[nodiscard]] bool ProgressDiscardedGuiGeometryPresentationRetirement(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity) noexcept;
   [[nodiscard]] bool ProgressTerminalSdrVideoPresentationRetirement(
       const KODI::VIDEO::PresentationTargetGeneration& generation,
       const KODI::VIDEO::PresentationTargetIdentity& identity,
@@ -553,6 +558,11 @@ public:
   //! Observe an isolated, accepted source-bearing fused PQ output for its selected release.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveOwnerPendingPqOutput(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
+  //! Reserve the ordinary pending PQ identity through the same active-runtime gate used
+  //! by owner scheduling. No completed publication or native permit is returned.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+  ReserveOwnerPendingPqPresentationIdentity(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
   //! Settle only an accepted native presentation copy after exact GPU completion.
   //! Does not acquire an image, issue a present, or prove compositor release/presentation.
   //! True means the existing transaction was serviced, not that every dependency is settled.
@@ -585,7 +595,8 @@ public:
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       std::optional<::VideoPictureIdentity> requiredSource = std::nullopt,
       bool selectedProgressiveSdrDependencyQualified = false,
-      bool selectedContinuationOnly = false) noexcept;
+      bool selectedContinuationOnly = false,
+      bool exactFreshPqOnly = false) noexcept;
   //! Read-only exact baseline for ordinary owner wait admission, not native issue authority.
   [[nodiscard]] bool HasCurrentOwnerVideoComposition(
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& retainedQueued =

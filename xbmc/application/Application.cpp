@@ -1984,7 +1984,7 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     auto current = currentWinSystem->GetOwnerPresentationDeadlines();
     const bool exactExecution = pass.ownerExecutionBlocked ||
         (pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
-         currentWinSystem->ObserveOwnerFrameExecutionBlocked());
+         currentWinSystem->ObserveOwnerFrameExecutionBlocked(true));
     const auto hasQuietNativeMediaGui = [&] {
       // Unknown information providers still require their already armed GUI
       // maintenance deadline. They do not, by themselves, require an independent
@@ -6977,7 +6977,12 @@ bool CApplication::DispatchOwnerNativeWork(KODI::APPLICATION::OwnerNativeWork op
           [&] {
             if (!m_bStop && !work.IsClosed())
             {
-              downstream = winSystem->ProgressOwnerExecutionCompletion();
+              bool selectedPublished = false;
+              downstream = winSystem->ProgressOwnerExecutionCompletion(&selectedPublished);
+              // Publication is distinct from the downstream-wait result. Preserve the
+              // local progress witness even if the fallback publication is now a no-op.
+              if (selectedPublished && nativeProgressed)
+                *nativeProgressed = true;
               // Do not replace a distinct downstream dependency with unrelated
               // preparation. The owner arms execution completion after dispatch.
               if (!downstream && !m_bStop && !work.IsClosed() &&
@@ -7150,16 +7155,31 @@ bool CApplication::DispatchOwnerPresentationWork(bool allowReadyRelease,
   if (operation == OwnerNativeWork::NONE)
     return false;
 
-  // Fresh composition has its own admission. It cannot displace an absolute
-  // held-release or selection obligation. Already completed output retains the
-  // existing presenter; the composition admission checks its own capacity.
+  // Give an already completed output first refusal before admitting fresh GPU
+  // composition. The ordinary presenter still owns all permit, callback, target
+  // and acquire checks. No producer is blocked while fused execution is pending.
   if (allowReadyRelease && operation == OwnerNativeWork::PRESENTATION_RELEASE &&
-      !deadlines.presentationRelease && winSystem->ProgressOwnerVideoComposition())
+      !deadlines.presentationRelease)
   {
-    // The coordinator accepted a new exact composition transaction. Do not
-    // enter the compatibility collector merely because it is not complete yet.
-    if (nativeProgressed)
+    const auto progress = KODI::APPLICATION::DispatchReadyOwnerPresentationFirst(
+        [&] { return DispatchOwnerNativeWork(operation, nativeProgressed); },
+        [&] {
+          if (m_bStop || work.IsClosed())
+            return false;
+          const auto current = winSystem->GetOwnerPresentationDeadlines();
+          // A false presenter result may nevertheless have armed a release.
+          // Recheck deadlines and wake authority before granting fresh work.
+          return !current.presentationRelease &&
+                 KODI::APPLICATION::SelectCurrentOwnerPresentationWork(
+                     current, GetApplicationMaintenanceDeadline(),
+                     std::chrono::steady_clock::now(), allowReadyRelease,
+                     observedWork == work.Snapshot(), independentPresentationAllowed) ==
+                     OwnerNativeWork::PRESENTATION_RELEASE;
+        },
+        [&] { return winSystem->ProgressOwnerVideoComposition(); });
+    if (progress == KODI::APPLICATION::OwnerReadyReleaseProgress::COMPOSITION && nativeProgressed)
       *nativeProgressed = true;
+    // Do not issue twice in the same opportunity, even if the presenter refused.
     return true;
   }
 

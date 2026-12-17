@@ -1832,7 +1832,8 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                         float referenceWhiteNits = 203.0F,
                         std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket =
                             std::nullopt,
-                        bool knownSignalEnvelope = true)
+                        bool knownSignalEnvelope = true,
+                        std::optional<bool> qualifiedRpuRenderInputAttached = std::nullopt)
 {
   auto& producer = KODI::RENDERING::VULKAN::TEST::VulkanRuntimeVideoGraphTestAccess::Producer(graph);
   const auto context = graph.ExecutionContext();
@@ -1910,7 +1911,7 @@ bool PublishVideoTarget(VulkanRuntimeVideoGraph& graph,
                 KODI::VIDEO::LinearSignalEnvelopePolicyKind::SDR_DIRECT_RGB_ONE_TO_ONE,
                 workGeneration, workGeneration}
           : KODI::VIDEO::LinearSignalEnvelopePolicyIdentity{},
-      std::move(workTicket)};
+      std::move(workTicket), qualifiedRpuRenderInputAttached};
   return producer.Publication().Publish(
              producer.TargetPool(), target, candidate,
              VideoSourceLifetimeIdentity::FromPicture(source)) ==

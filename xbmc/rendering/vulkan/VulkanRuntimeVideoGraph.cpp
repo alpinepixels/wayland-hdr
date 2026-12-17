@@ -1,5 +1,8 @@
 #include "VulkanRuntimeVideoGraph.h"
 
+#include "ServiceBroker.h"
+#include "application/AppInboundProtocol.h"
+
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/SecondaryVideoContributor.h"
 #include "cores/VideoPlayer/VideoRenderers/LibPlacebo/LibplaceboTargetFrameBuilder.h"
@@ -200,6 +203,28 @@ VulkanRuntimeVideoGraph::TryAcquireOperationClaim(OperationClaim& claim) noexcep
   return OperationClaimStatus::ACQUIRED;
 }
 
+void VulkanRuntimeVideoGraph::NotifyProducerProgress() const noexcept
+{
+  // GPU_COMPLETION dispatch is a wake-only entry to the existing producer
+  // consumer. It must revalidate the exact token, route and graph lifetime.
+  // Do not call RenderManager here: the releasing caller may still own an
+  // outer lock. No new completion or presentation authority is established.
+  if (const auto port = CServiceBroker::GetAppPort())
+    port->NotifyWorkAvailable(ApplicationWakeReason::GPU_COMPLETION);
+}
+
+void VulkanRuntimeVideoGraph::ReleaseOperationOrder() noexcept
+{
+  if (m_operationOrder.Release())
+    NotifyProducerProgress();
+}
+
+void VulkanRuntimeVideoGraph::RequestProducerProgressOnOperationRelease() const noexcept
+{
+  if (!m_operationOrder.RequestReleaseWake())
+    NotifyProducerProgress(); // Release won the race before registration.
+}
+
 KODI::VIDEO::LIBPLACEBO::LibplaceboResourcePreparationEvidence
 VulkanRuntimeVideoGraph::PrepareResourceForQualification(
     OperationClaim& claim,
@@ -341,6 +366,96 @@ bool VulkanRuntimeVideoGraph::JoinedSubmissionBlocksCapacity() const noexcept
     return false;
   return m_deferredJoinedSource.has_value() ||
          (m_producer && (m_producer->HasJoinedTransaction() || m_producer->JoinedReadyTicket()));
+}
+
+VulkanRuntimeVideoGraph::ProducerAdmissionDependencyStatus
+VulkanRuntimeVideoGraph::ObserveProducerAdmissionDependency() const noexcept
+{
+  using Status = ProducerAdmissionDependencyStatus;
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+    return Status::CLAIM_BUSY;
+
+  // A submission can be incapable of accepting another picture while a
+  // retained read, queued preparation or field continuation makes it unsuitable
+  // for selection-timing deferral. Neither inspect nor mutate those owners here.
+  if (!m_producer || !m_pendingSubmission || !m_pendingSubmission->acceptedForSelectionTiming ||
+      !m_producer->HasActiveTransaction() || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork() ||
+      !m_foundation)
+    return Status::NO_EXACT_ACCEPTED_WORK;
+  const auto ticket = m_producer->PendingWorkTicket();
+  const auto dependency = m_producer->ObservePendingRenderCompletion();
+  const auto* const completion = m_foundation->CompletionIfPresent();
+  if (!ticket || !ticket->IsValid() || ticket->source != m_pendingSubmission->identity ||
+      ticket->handle != m_pendingSubmission->handle || !dependency || !dependency->IsValid() ||
+      !completion)
+    return Status::NO_EXACT_ACCEPTED_WORK;
+
+  // Do not keep the admission path asleep on an already signalled marker:
+  // normal submission can still reconcile if no owner has consumed it yet.
+  // A query error is not evidence of either capacity or a waitable dependency.
+  switch (completion->Poll(dependency->Token()))
+  {
+    case VulkanCompletionPollStatus::PENDING:
+      return Status::GPU_PENDING;
+    case VulkanCompletionPollStatus::COMPLETE:
+      return Status::GPU_COMPLETE;
+    default:
+      return Status::GPU_QUERY_UNQUALIFIED;
+  }
+}
+
+std::optional<VulkanGpuCompletionDependency>
+VulkanRuntimeVideoGraph::ObservePendingProducerCompletion() const noexcept
+{
+  OperationClaim claim;
+  if (const_cast<VulkanRuntimeVideoGraph*>(this)->TryAcquireOperationClaim(claim) !=
+      OperationClaimStatus::ACQUIRED)
+  {
+    RequestProducerProgressOnOperationRelease();
+    return std::nullopt;
+  }
+  if (!m_producer || !m_pendingSubmission || !m_pendingSubmission->acceptedForSelectionTiming ||
+      !m_producer->PendingWorkTicket() || !m_runtimeValid ||
+      !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork())
+    return std::nullopt;
+  return m_producer->ObservePendingRenderCompletion();
+}
+
+bool VulkanRuntimeVideoGraph::ReconcileCompletedCurrentProducer(
+    const VulkanCompletionToken& token, ::CRenderManager& renderManager) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+  {
+    RequestProducerProgressOnOperationRelease();
+    return false;
+  }
+  if (!m_producer || !m_pendingSubmission || !m_pendingSubmission->acceptedForSelectionTiming ||
+      !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE || !IsAcceptingNewWork() ||
+      !m_foundation)
+    return false;
+  const auto dependency = m_producer->ObservePendingRenderCompletion();
+  const auto* const completion = m_foundation->CompletionIfPresent();
+  const auto ticket = m_producer->PendingWorkTicket();
+  if (!dependency || dependency->Token() != token || !completion ||
+      completion->Poll(token) != VulkanCompletionPollStatus::COMPLETE || !ticket ||
+      ticket->source != m_pendingSubmission->identity || ticket->handle != m_pendingSubmission->handle)
+    return false;
+  const auto current = renderManager.GetVideoPresentationInfo();
+  if (!current.IsCurrent() || current.workTicket != ticket ||
+      !renderManager.ValidateVideoPresentationWorkTicket(*ticket))
+    return false;
+  // The existing graph reconciler retains lifetime, publication, BOB and read
+  // ownership checks. No authority is inferred from the notification itself.
+  using Status = KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+  const auto result = ReconcilePendingSubmissionOwned(claim);
+  return result.status == Status::SUCCESS || result.status == Status::CONTAINED;
 }
 
 bool VulkanRuntimeVideoGraph::ProducerTransactionMayBeActive() const noexcept
@@ -1585,11 +1700,12 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmission() noexcept
   OperationClaim claim;
   if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
     return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
-  return ReconcilePendingSubmissionOwned(claim);
+  return ReconcilePendingSubmissionOwned(claim, true);
 }
 
 KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
-VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) noexcept
+VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(
+    OperationClaim& claim, bool allowPendingRenderDeferral) noexcept
 {
   if (!claim.IsFor(*this))
     return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
@@ -1611,6 +1727,29 @@ VulkanRuntimeVideoGraph::ReconcilePendingSubmissionOwned(OperationClaim& claim) 
   }
 
   const auto pending = *m_pendingSubmission;
+  // Ordinary owner passes can revisit the same pending render from several
+  // compatibility entry points. Keep read completion and processing retirement
+  // above this gate. With exactly one accepted, unsignalled render reservation,
+  // the full completion coordinator cannot publish or terminalize anything.
+  // Do not defer explicit completion consumers, submission-owned reconciliation,
+  // BOB continuation, preparation reconciliation or inactive/draining graphs.
+  if (allowPendingRenderDeferral && pending.acceptedForSelectionTiming &&
+      !m_pendingBobOperation && m_runtimeValid &&
+      m_runtimeValid->load(std::memory_order_acquire) && IsAcceptingNewWork() &&
+      AttachmentState() == VulkanVideoGraphAttachmentState::ACTIVE)
+  {
+    const auto ticket = m_producer->PendingWorkTicket();
+    if (ticket && ticket->IsValid() && ticket->source == pending.identity &&
+        ticket->handle == pending.handle && m_producer->CanDeferPendingRenderReconciliation())
+    {
+      KODI::UTILS::FlightVideoSpan deferred{
+          KODI::UTILS::FlightVideoStage::GRAPH_PENDING_RENDER_DEFER,
+          m_producer->CurrentFlightIdentity()};
+      using Status = KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus;
+      deferred.SetResult(static_cast<uint16_t>(Status::PENDING));
+      return {Status::PENDING, 0, 1, 0};
+    }
+  }
   // Keep the authority snapshot serialized with the actual completion and
   // publication decision. A setter racing after a copied snapshot must not
   // leave this reconciliation authorized by an obsolete lifetime.
@@ -1783,7 +1922,10 @@ KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult VulkanRuntimeVideoGra
 {
   OperationClaim claim;
   if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+  {
+    RequestProducerProgressOnOperationRelease();
     return {KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::CPU_BUSY, 0, 0, 0};
+  }
   return ReconcilePendingSubmissionForPreparationOwned(claim, renderManager, snapshot);
 }
 

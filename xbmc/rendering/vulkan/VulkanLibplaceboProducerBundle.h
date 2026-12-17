@@ -43,8 +43,9 @@ struct VulkanLibplaceboProducerBundleRequest
   uint32_t completionCapacity{8};
   // Three targets give RenderManager past + current + queued slots, so an output that completes
   // up to one frame late is still presentable through the bounded PRESENT_PAST retention
-  // (SCHEDULER_RETAINED_NEAR_DUE). With two, a GPU whose per-frame render time exceeds the
-  // frame period never produces an eligible output and first presentation stalls.
+  // (SCHEDULER_RETAINED_NEAR_DUE or SCHEDULER_RETAINED_OUTPUT_PENDING). With two, a GPU whose
+  // per-frame render time exceeds the frame period never produces an eligible output and first
+  // presentation stalls.
   uint32_t targetPoolCapacity{3};
   KODI::VIDEO::LIBPLACEBO::LibplaceboRendererApi rendererApi{};
   VulkanLibplaceboApi backendApi{};
@@ -241,6 +242,10 @@ public:
   //! Nullopt means the physical slot owner could not be inspected; it is not absence.
   [[nodiscard]] std::optional<bool> ObserveRetainedRendererFrame(
       const RenderFrameHandle& handle) const noexcept;
+  // Caller holds the graph operation claim. Observation grants no publication authority.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency>
+  ObservePendingRenderCompletion() const noexcept;
+  [[nodiscard]] bool CanDeferPendingRenderReconciliation() const noexcept;
   [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>&
   PendingWorkTicket() const noexcept
   {

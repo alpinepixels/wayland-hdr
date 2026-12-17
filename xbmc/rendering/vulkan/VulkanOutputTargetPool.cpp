@@ -141,6 +141,39 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkExternalWriteSubmitted
                 : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
 }
 
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkSubmitted(
+    const VulkanGpuCompletionDependency& acceptedProducer, VkImageLayout finalLayout) noexcept
+{
+  return m_pool ? m_pool->MarkSubmitted(*this, acceptedProducer, finalLayout)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
+bool VulkanOutputTargetLease::ReserveDependentRead(
+    const VulkanGpuCompletionDependency& producer) noexcept
+{
+  return m_pool && m_pool->ReserveDependentRead(*this, producer);
+}
+
+bool VulkanOutputTargetLease::RecordDependentReadLayoutBarrier(
+    const VulkanCommandRecording& recording, VkImageLayout oldLayout,
+    VkImageLayout newLayout) noexcept
+{
+  return m_pool && m_pool->RecordDependentReadLayoutBarrier(*this, recording, oldLayout,
+                                                           newLayout);
+}
+
+bool VulkanOutputTargetLease::CancelUnsubmittedDependentRead() noexcept
+{
+  return m_pool && m_pool->CancelUnsubmittedDependentRead(*this);
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetLease::MarkDependentReadSubmitted(
+    const VulkanAcceptedTransferContinuation& accepted) noexcept
+{
+  return m_pool ? m_pool->MarkDependentReadSubmitted(*this, accepted)
+                : VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetLease::ContainAfterIssue() noexcept
 {
   return m_pool ? m_pool->ContainAfterIssue(*this)
@@ -316,6 +349,7 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::Acquire(
     const auto before = target.state;
     target.state = VulkanOutputTargetState::ACQUIRED;
     target.view.layout = target.target->Resource()->Image()->Layout();
+    target.queuedProducerLayout = target.view.layout;
     lease = VulkanOutputTargetLease{this, target.handle, target.view};
     RecordSlotTransition(target, before, target.state,
                          VulkanOutputTargetPoolStatus::ACQUIRED, 1);
@@ -499,6 +533,122 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkExternalWriteSubmitted(
   return VulkanOutputTargetPoolStatus::PENDING;
 }
 
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkSubmitted(
+    VulkanOutputTargetLease& lease,
+    const VulkanGpuCompletionDependency& acceptedProducer,
+    VkImageLayout finalLayout) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || lease.m_pool != this || !lease.m_active ||
+      target->state != VulkanOutputTargetState::ACQUIRED)
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  if (!acceptedProducer.IsValid() || finalLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+      target->queuedProducerLayout != finalLayout)
+    return VulkanOutputTargetPoolStatus::INVALID_MARKER;
+  const auto result = MarkSubmitted(lease, acceptedProducer.Token());
+  if (result == VulkanOutputTargetPoolStatus::PENDING)
+    target->acceptedProducer = acceptedProducer;
+  return result;
+}
+
+bool VulkanOutputTargetPool::ReserveDependentRead(
+    VulkanOutputTargetLease& lease, const VulkanGpuCompletionDependency& producer) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || lease.m_pool != this || !lease.m_active ||
+      target->state != VulkanOutputTargetState::PENDING || !producer.IsValid() ||
+      target->acceptedProducer != producer || target->token != producer.Token() ||
+      target->queuedProducerLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+      target->externalWriteLayoutPending || target->libplaceboWrite ||
+      target->dependentReadReserved || target->dependentReadSubmitted)
+    return false;
+  target->dependentReadReserved = true;
+  target->dependentReadEntered = false;
+  target->dependentReadRecording = {};
+  target->dependentReadLayout = *target->queuedProducerLayout;
+  return true;
+}
+
+bool VulkanOutputTargetPool::RecordDependentReadLayoutBarrier(
+    VulkanOutputTargetLease& lease, const VulkanCommandRecording& recording,
+    VkImageLayout oldLayout, VkImageLayout newLayout) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || lease.m_pool != this || !lease.m_active ||
+      target->state != VulkanOutputTargetState::PENDING || !target->dependentReadReserved ||
+      target->dependentReadSubmitted || oldLayout != target->dependentReadLayout ||
+      !recording.IsValid() || recording.executionContext != m_executionContext ||
+      (target->dependentReadEntered &&
+       (recording.instance != target->dependentReadRecording.instance ||
+        recording.commandBuffer != target->dependentReadRecording.commandBuffer ||
+        recording.slot != target->dependentReadRecording.slot)) ||
+      !target->target || !target->target->Resource())
+    return false;
+  // This initial continuation contract is a transfer read restoring the producer's
+  // final layout. Keep that planned state distinct from the CPU-completed layout.
+  if ((!target->dependentReadEntered &&
+       (oldLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+        newLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)) ||
+      (target->dependentReadEntered &&
+       (oldLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+        newLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)))
+    return false;
+  if (!target->target->Resource()->RecordQueuedLayoutBarrier(recording.commandBuffer,
+                                                              oldLayout, newLayout))
+    return false;
+  target->dependentReadRecording = recording;
+  target->dependentReadEntered = true;
+  target->dependentReadLayout = newLayout;
+  return true;
+}
+
+bool VulkanOutputTargetPool::CancelUnsubmittedDependentRead(VulkanOutputTargetLease& lease) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || lease.m_pool != this || !lease.m_active ||
+      target->state != VulkanOutputTargetState::PENDING || !target->dependentReadReserved ||
+      target->dependentReadSubmitted)
+    return false;
+  target->dependentReadReserved = false;
+  target->dependentReadEntered = false;
+  target->dependentReadRecording = {};
+  target->dependentReadLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  return true;
+}
+
+VulkanOutputTargetPoolStatus VulkanOutputTargetPool::MarkDependentReadSubmitted(
+    VulkanOutputTargetLease& lease, const VulkanAcceptedTransferContinuation& accepted) noexcept
+{
+  auto* target = Find(lease.m_handle);
+  if (!target || lease.m_pool != this || !lease.m_active ||
+      target->state != VulkanOutputTargetState::PENDING || !target->dependentReadReserved ||
+      target->dependentReadSubmitted)
+    return VulkanOutputTargetPoolStatus::INVALID_HANDLE;
+  const auto& consumer = accepted.Consumer();
+  const auto& recording = accepted.Recording();
+  if (!accepted.IsValid() || accepted.Producer() != target->acceptedProducer ||
+      !ValidToken(consumer.Token(), *m_completion, m_executionContext) ||
+      consumer.Token().timelineValue <= target->token.timelineValue ||
+      !target->dependentReadEntered || target->dependentReadLayout != target->queuedProducerLayout ||
+      recording.instance != target->dependentReadRecording.instance ||
+      recording.commandBuffer != target->dependentReadRecording.commandBuffer ||
+      recording.slot != target->dependentReadRecording.slot ||
+      recording.executionContext != m_executionContext)
+  {
+    Contain(*target);
+    InvalidateLease(lease);
+    return VulkanOutputTargetPoolStatus::CONTAINED;
+  }
+  // The single lease now owns the later accepted read. Producer completion alone
+  // cannot recycle the image. The producer command/input owners settle independently.
+  target->token = consumer.Token();
+  target->dependentReadReserved = false;
+  target->dependentReadSubmitted = true;
+  RecordSlotTransition(*target, target->state, target->state,
+                       VulkanOutputTargetPoolStatus::PENDING, 10);
+  return VulkanOutputTargetPoolStatus::PENDING;
+}
+
 VulkanOutputTargetPoolStatus VulkanOutputTargetPool::ContainAfterIssue(
     VulkanOutputTargetLease& lease) noexcept
 {
@@ -596,6 +746,10 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::PollTarget(Target& target) 
     return VulkanOutputTargetPoolStatus::PENDING;
   if (status == VulkanCompletionPollStatus::COMPLETE)
   {
+    // A reserved read may still be recorded/submitted. Do not expose COMPLETE or
+    // permit retirement until that reservation is cancelled or the consumer settles.
+    if (target.dependentReadReserved)
+      return VulkanOutputTargetPoolStatus::PENDING;
     if (target.externalWriteLayoutPending)
     {
       auto* resource = target.target ? target.target->Resource() : nullptr;
@@ -629,6 +783,22 @@ VulkanOutputTargetPoolStatus VulkanOutputTargetPool::PollTarget(Target& target) 
       target.externalWriteCompleted = true;
       target.externalWriteMarkerFloor = 0;
     }
+    if (target.dependentReadSubmitted)
+    {
+      if (!target.queuedProducerLayout || !target.target || !target.target->Resource() ||
+          !target.target->Resource()->CommitRecordedLayout(target.view.layout,
+                                                            *target.queuedProducerLayout))
+      {
+        Contain(target);
+        return VulkanOutputTargetPoolStatus::CONTAINED;
+      }
+      target.view.layout = *target.queuedProducerLayout;
+      target.dependentReadSubmitted = false;
+      target.dependentReadEntered = false;
+      target.dependentReadRecording = {};
+      target.dependentReadLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    target.acceptedProducer = {};
     const auto before = target.state;
     const auto completion = target.token;
     target.token = {};
@@ -690,9 +860,17 @@ bool VulkanOutputTargetPool::RecordLayoutBarrier(const VulkanOutputTargetLease& 
                                                 VkImageLayout newLayout) noexcept
 {
   auto* target = Find(lease.m_handle);
-  return target != nullptr && lease.m_active && target->state == VulkanOutputTargetState::ACQUIRED &&
-         target->target && target->target->Resource() &&
-         target->target->Resource()->RecordLayoutBarrier(commandBuffer, oldLayout, newLayout);
+  if (!target || !lease.m_active || target->state != VulkanOutputTargetState::ACQUIRED ||
+      !target->target || !target->target->Resource() ||
+      !target->target->Resource()->RecordLayoutBarrier(commandBuffer, oldLayout, newLayout))
+    return false;
+  // Track only a continuous sequence. Legacy callers retain their existing recording
+  // behaviour, but an unqualified chain cannot authorize a pending dependent read.
+  if (target->queuedProducerLayout == oldLayout)
+    target->queuedProducerLayout = newLayout;
+  else
+    target->queuedProducerLayout.reset();
+  return true;
 }
 
 bool VulkanOutputTargetPool::CommitLayout(const VulkanOutputTargetLease& lease,
@@ -701,7 +879,8 @@ bool VulkanOutputTargetPool::CommitLayout(const VulkanOutputTargetLease& lease,
 {
   auto* target = Find(lease.m_handle);
   if (!target || !lease.m_active || target->state == VulkanOutputTargetState::EXTERNAL_WRITE ||
-      target->externalWriteLayoutPending || !target->target || !target->target->Resource() ||
+      target->externalWriteLayoutPending || target->dependentReadReserved ||
+      target->dependentReadSubmitted || !target->target || !target->target->Resource() ||
       !target->target->Resource()->CommitRecordedLayout(expectedOld, newLayout))
     return false;
   target->view.layout = newLayout;
@@ -755,7 +934,7 @@ std::optional<VulkanOutputTargetSlotObservation> VulkanOutputTargetPool::Observe
       target.target && target.target->IsValid() && image && image->IsValid() &&
           target.handle.poolGeneration == m_poolGeneration &&
           target.handle.executionContext == m_executionContext &&
-          target.view.handle == target.handle};
+          target.view.handle == target.handle, target.view.layout};
 }
 
 bool VulkanOutputTargetPool::IsExactHandleCurrent(
@@ -868,6 +1047,13 @@ void VulkanOutputTargetPool::AdvanceGeneration(Target& target) noexcept
   target.handle.targetGeneration = NextGeneration();
   target.view.handle = target.handle;
   target.view.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  target.queuedProducerLayout.reset();
+  target.acceptedProducer = {};
+  target.dependentReadLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  target.dependentReadRecording = {};
+  target.dependentReadReserved = false;
+  target.dependentReadEntered = false;
+  target.dependentReadSubmitted = false;
 }
 
 void VulkanOutputTargetPool::AbandonLease(VulkanOutputTargetLease& lease) noexcept

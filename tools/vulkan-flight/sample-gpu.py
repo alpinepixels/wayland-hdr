@@ -39,14 +39,23 @@ def device_sample(sys_root):
 
         dev = pathlib.Path(card) / "device"
 
-        if not (dev / "gpu_busy_percent").exists():
+        vendor = read(dev / "vendor")
+        device = read(dev / "device")
+        if vendor is None or device is None:
             continue
 
         data = {
             "pci_device": os.path.basename(os.path.realpath(dev)),
-            "vendor": read(dev / "vendor"),
-            "device": read(dev / "device"),
+            "vendor": vendor,
+            "device": device,
         }
+        if (dev / "driver").exists():
+            data["driver"] = os.path.basename(os.path.realpath(dev / "driver"))
+        # i915 exposes legacy GT frequency attributes on the DRM card node.
+        for metric in ("gt_act_freq_mhz", "gt_cur_freq_mhz", "gt_min_freq_mhz", "gt_max_freq_mhz"):
+            value = read(pathlib.Path(card) / metric)
+            if value is not None:
+                data[metric] = value
 
         for metric in metrics:
             value = read(dev / metric)

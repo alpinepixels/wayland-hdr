@@ -493,7 +493,12 @@ public:
 
   //! True only for a current accepted frame execution with a registered completion
   //! notification and an independently callable owner continuation.
-  [[nodiscard]] virtual bool ObserveOwnerFrameExecutionBlocked() { return false; }
+  // The post-dispatch wait may observe an earlier dependency without skipping
+  // this pass's ordinary rendering/producer admission opportunities.
+  [[nodiscard]] virtual bool ObserveOwnerFrameExecutionBlocked(bool /*afterDispatch*/ = false)
+  {
+    return false;
+  }
 
   //! Progress one exact queued preparation while ordinary physical feedback is live.
   //! True certifies the existing output wait, not selection or presentation permission.
@@ -526,7 +531,15 @@ public:
   //! false does not mean no work occurred. The compatibility wait may use true to
   //! continue its existing bounded wait. Ordinary selection, publication, presentation
   //! and lifecycle remain independently authoritative.
-  [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion() noexcept { return false; }
+  //! selectedPublished reports an independent exact selected-source publication, never a
+  //! downstream wait or native presentation permission.
+  [[nodiscard]] virtual bool ProgressOwnerExecutionCompletion(
+      bool* selectedPublished = nullptr) noexcept
+  {
+    if (selectedPublished)
+      *selectedPublished = false;
+    return false;
+  }
 
   //! Reconcile queued compositor feedback on the owner, outside rendering.
   //! No callback permit, native issue or physical promotion is granted here.
@@ -889,6 +902,7 @@ public:
     int64_t refreshNs{0};
     bool anchored{false};
     int64_t targetVblankNs{0}; // Exact backend target used for this adjustment.
+    int64_t preparedHeadMarginNs{0}; // Nonzero only for a qualified sole queued head.
   };
   [[nodiscard]] virtual FrameSelectionTiming GetFrameSelectionTiming()
   {
@@ -896,6 +910,23 @@ public:
     const bool anchored = IsFrameLatencyAdjustmentRefreshAnchored();
     const auto phase = anchored ? GetPresentationRefreshPhase() : std::nullopt;
     return {adjustment, phase ? phase->refreshNs : 0, anchored};
+  }
+
+  // Called with the scheduler presentation lock held. Implementations must not reenter
+  // the render manager or acquire its state lock. This is a timing prediction only.
+  [[nodiscard]] virtual FrameSelectionTiming GetFrameSelectionTimingForHead(
+      const CRenderManager*, const KODI::VIDEO::VideoPresentationWorkTicket&)
+  {
+    return GetFrameSelectionTiming();
+  }
+
+  // Scheduler-lock-safe, nonblocking observation only. No RenderManager reentry,
+  // producer progression, resource borrowing, or presentation authority is permitted.
+  [[nodiscard]] virtual std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+  ObserveExactPresentableVideoOutputForRetentionHandoff(
+      const CRenderManager*, const KODI::VIDEO::VideoPresentationWorkTicket&) const noexcept
+  {
+    return std::nullopt;
   }
 
   virtual bool Minimize() { return false; }

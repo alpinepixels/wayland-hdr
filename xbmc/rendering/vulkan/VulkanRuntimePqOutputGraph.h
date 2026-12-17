@@ -4,6 +4,7 @@
 #include "VulkanFusedOutputExecutor.h"
 #include "VulkanCompositionFrameExecutor.h"
 
+#include <array>
 #include <cstddef>
 
 namespace KODI::RENDERING::VULKAN
@@ -56,6 +57,7 @@ struct VulkanRuntimePqOutputGraphInput
 class VulkanRuntimePqOutputGraph final
 {
 public:
+  static constexpr std::size_t MAX_NORMAL_FUSED_EXECUTIONS = 2;
   VulkanRuntimePqOutputGraph(const VulkanRuntimePqOutputGraph&) = delete;
   VulkanRuntimePqOutputGraph& operator=(const VulkanRuntimePqOutputGraph&) = delete;
   ~VulkanRuntimePqOutputGraph();
@@ -64,10 +66,43 @@ public:
                                  std::unique_ptr<VulkanRuntimePqOutputGraph>>
   Create(const VulkanRuntimePqOutputGraphInput& input);
 
-  [[nodiscard]] VulkanFusedOutputExecutor* FusedExecutor() noexcept { return m_fusedExecutor.get(); }
+  //! The zero-argument accessors preserve the original single-lane API for existing observers.
+  //! Transaction owners must use the exact lane returned by ExecuteFused.
+  [[nodiscard]] VulkanFusedOutputExecutor* FusedExecutor() noexcept
+  {
+    return FusedExecutor(0);
+  }
   [[nodiscard]] const VulkanFusedOutputExecutor* FusedExecutor() const noexcept
   {
-    return m_fusedExecutor.get();
+    return FusedExecutor(0);
+  }
+  [[nodiscard]] VulkanFusedOutputExecutor* FusedExecutor(std::size_t lane) noexcept
+  {
+    return lane < m_fusedExecutors.size() ? m_fusedExecutors[lane].get() : nullptr;
+  }
+  [[nodiscard]] const VulkanFusedOutputExecutor* FusedExecutor(std::size_t lane) const noexcept
+  {
+    return lane < m_fusedExecutors.size() ? m_fusedExecutors[lane].get() : nullptr;
+  }
+  [[nodiscard]] const VulkanFusedOutputExecutor* ActiveNormalExecutorForDiagnostics() const noexcept
+  {
+    for (const auto& executor : m_fusedExecutors)
+      if (executor && (executor->State() != VulkanFusedOutputExecutorStatus::IDLE ||
+                       executor->HasPendingCompletionToken() || executor->HasOutputLease() ||
+                       executor->HasCompletedResult() || executor->HasGuiLease() ||
+                       executor->HasVideoLease() || executor->HasRecording()))
+        return executor.get();
+    return FusedExecutor(0);
+  }
+  [[nodiscard]] std::optional<std::size_t> AvailableNormalLane() const noexcept;
+  [[nodiscard]] bool HasNormalOutputLease() const noexcept;
+  [[nodiscard]] bool HasNormalCompletedResult() const noexcept;
+  [[nodiscard]] VulkanFusedOutputExecutorStatus NormalExecutorState() const noexcept;
+  [[nodiscard]] bool OwnsPendingFrameCompletion(
+      const VulkanCompletionToken& token) const noexcept;
+  [[nodiscard]] std::size_t NormalLaneCount() const noexcept
+  {
+    return m_fusedExecutors.size();
   }
   [[nodiscard]] VulkanFusedOutputExecutor* FusedPreparationExecutor() noexcept
   {
@@ -79,28 +114,40 @@ public:
   }
   [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
   {
-    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
-        !m_fusedExecutor->BindVideoProvider(provider))
+    if (!m_fusedPreparationExecutor ||
+        !m_fusedExecutors[0]->BindVideoProvider(provider))
       return false;
+    if (!m_fusedExecutors[1]->BindVideoProvider(provider))
+    {
+      static_cast<void>(m_fusedExecutors[0]->UnbindVideoProvider(provider));
+      return false;
+    }
     if (m_fusedPreparationExecutor->BindVideoProvider(provider))
       return true;
-    static_cast<void>(m_fusedExecutor->UnbindVideoProvider(provider));
+    static_cast<void>(m_fusedExecutors[1]->UnbindVideoProvider(provider));
+    static_cast<void>(m_fusedExecutors[0]->UnbindVideoProvider(provider));
     return false;
   }
   [[nodiscard]] bool UnbindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
   {
-    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
+    if (!m_fusedPreparationExecutor ||
         !m_fusedPreparationExecutor->UnbindVideoProvider(provider))
       return false;
-    if (m_fusedExecutor->UnbindVideoProvider(provider))
+    if (m_fusedExecutors[1]->UnbindVideoProvider(provider) &&
+        m_fusedExecutors[0]->UnbindVideoProvider(provider))
       return true;
+    if (!m_fusedExecutors[1]->VideoProviderMatches(&provider))
+      static_cast<void>(m_fusedExecutors[1]->BindVideoProvider(provider));
+    if (!m_fusedExecutors[0]->VideoProviderMatches(&provider))
+      static_cast<void>(m_fusedExecutors[0]->BindVideoProvider(provider));
     static_cast<void>(m_fusedPreparationExecutor->BindVideoProvider(provider));
     return false;
   }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
-    if (m_fusedExecutor)
-      m_fusedExecutor->SetCommandOrigin(origin);
+    for (const auto& executor : m_fusedExecutors)
+      if (executor)
+        executor->SetCommandOrigin(origin);
     if (m_fusedPreparationExecutor)
       m_fusedPreparationExecutor->SetCommandOrigin(origin);
     if (m_targets)
@@ -121,9 +168,17 @@ public:
   [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
       VulkanFusedOutputRequest request) noexcept
   {
-    return m_fusedExecutor ? m_fusedExecutor->Execute(std::move(request))
-                           : VulkanFusedOutputExecutorStatus::INVALID_INPUT;
+    std::size_t lane{};
+    return ExecuteFused(std::move(request), lane);
   }
+  [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
+      VulkanFusedOutputRequest request, std::size_t& lane) noexcept;
+  [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFusedExecution(
+      std::size_t lane) noexcept;
+  [[nodiscard]] VulkanFusedOutputProgressStatus PublishCompletedFused(
+      std::size_t lane,
+      const std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>& reservation = {}) noexcept;
+  [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFused(std::size_t lane) noexcept;
   [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFused() noexcept;
   [[nodiscard]] VulkanCompletedPqOutputPublication& Publication() noexcept
   {
@@ -157,7 +212,7 @@ public:
   //! Execution capacity and mailbox publication are independent gates. The
   //! normal lane may execute source-bearing video while an earlier exact output
   //! remains published, provided a distinct encoded target is available.
-  [[nodiscard]] bool HasExecutionCapacity() const noexcept;
+  [[nodiscard]] bool HasExecutionCapacity(bool sourceBearingVideo) const noexcept;
   //! Read-only explanation of HasExecutionCapacity(); diagnostic only.
   [[nodiscard]] VulkanPqExecutionCapacityBlocker
   AdmissionBlockerForDiagnostics(bool sourceBearingVideo) const noexcept;
@@ -204,7 +259,8 @@ private:
   KODI::VIDEO::OutputPolicyGenerationIdentity m_policy;
   std::unique_ptr<VulkanOutputTargetPool> m_targets;
   VulkanFusedOutputPipelineSet m_fusedPipelines;
-  std::unique_ptr<VulkanFusedOutputExecutor> m_fusedExecutor;
+  std::array<std::unique_ptr<VulkanFusedOutputExecutor>, MAX_NORMAL_FUSED_EXECUTIONS>
+      m_fusedExecutors;
   std::unique_ptr<VulkanFusedOutputExecutor> m_fusedPreparationExecutor;
   VulkanDescriptorNativeApi m_descriptorApi;
   VulkanCompletedPqOutputPublication m_publication;

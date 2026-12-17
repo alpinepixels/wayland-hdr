@@ -39,6 +39,8 @@
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/VideoReferenceClock.h"
 #include "guilib/DispResource.h"
+#include "guilib/GUIComponent.h"
+#include "guilib/GUIWindowManager.h"
 #include "input/InputManager.h"
 #include "input/touch/generic/GenericTouchActionHandler.h"
 #include "input/touch/generic/GenericTouchInputHandler.h"
@@ -2422,9 +2424,19 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
   m_next.scale = scale;
   m_next.shellSurfaceState = state;
 
-  if (action == DisplayTransitionAction::MODE_CHANGE)
+  // A windowed drawable change also changes Kodi's GUI coordinate system. Keep
+  // the physical mode classification separate, but use the established resize
+  // handshake so the application updates its resolution before ApplyNextState.
+  const auto gui = CServiceBroker::GetGUI();
+  const bool windowedResize =
+      gui && gui->GetWindowManager().Initialized() &&
+      WinSystemWaylandProtocol::NeedsWindowedResize(
+          m_bFullScreen, fullScreen, m_surfaceSize, sizes.surfaceSize, m_bufferSize,
+          sizes.bufferSize);
+  if (action == DisplayTransitionAction::MODE_CHANGE || windowedResize)
   {
-    m_nextPhysicalDisplayMode = currentPhysicalMode;
+    if (action == DisplayTransitionAction::MODE_CHANGE)
+      m_nextPhysicalDisplayMode = currentPhysicalMode;
     RESOLUTION res{RES_INVALID};
     if (fullScreen && currentPhysicalMode)
     {

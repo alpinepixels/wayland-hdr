@@ -1021,33 +1021,51 @@ RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
     // not-yet-admissible staged candidate must not hide the still-usable presentation-active
     // predecessor (notably for ordinary SDR). Exact output routing and currentness remain the
     // responsibility of SubmitColorOutputSignal()/AdmitQualifiedExecution().
-    auto executable = m_executionAuthority->AcquireExecutable();
-    if (executable)
-      return RendererSubmissionCapacity::UNKNOWN;
-
     const auto observation = m_executionAuthority->ObserveExecution();
     const auto& active = observation.active;
     const auto& candidate = observation.candidate;
 
-    KODI_VIDEO_DIAGNOSTIC_LOGF(
-        LOGINFO,
-        "VULKAN-VIDEO CAPACITY result=BLOCKED "
-        "activePublished={} activeExecutable={} activeReason={} "
-        "activeOwner={} activeRuntimeGeneration={} activeAuthorityGeneration={} "
-        "activeGraph={} activeRuntimeValid={} activeAttachmentActive={} activeAccepting={} "
-        "candidatePublished={} candidateExecutable={} candidateReason={} "
-        "candidateOwner={} candidateRuntimeGeneration={} candidateAuthorityGeneration={} "
-        "candidateGraph={} candidateRuntimeValid={} candidateAttachmentActive={} "
-        "candidateAccepting={}",
-        active.published, active.executable, static_cast<int>(active.blockReason),
-        active.owner.value, active.runtimeGeneration, active.authorityGeneration,
-        active.graphIdentity, active.runtimeValid, active.attachmentActive, active.accepting,
-        candidate.published, candidate.executable, static_cast<int>(candidate.blockReason),
-        candidate.owner.value, candidate.runtimeGeneration, candidate.authorityGeneration,
-        candidate.graphIdentity, candidate.runtimeValid, candidate.attachmentActive,
-        candidate.accepting);
+    const auto executable = m_executionAuthority->AcquireExecutable();
+    if (!executable)
+    {
+      // A missing executable route can reflect a staged output/runtime
+      // transition. It does not establish producer capacity exhaustion or an
+      // independently wakeable release condition.
+      KODI_VIDEO_DIAGNOSTIC_LOGF(
+          LOGINFO,
+          "VULKAN-VIDEO CAPACITY result=UNKNOWN activePublished={} activeExecutable={} "
+          "activeReason={} candidatePublished={} candidateExecutable={} candidateReason={}",
+          active.published, active.executable, static_cast<int>(active.blockReason),
+          candidate.published, candidate.executable, static_cast<int>(candidate.blockReason));
+      return RendererSubmissionCapacity::UNKNOWN;
+    }
 
-    return RendererSubmissionCapacity::BLOCKED;
+    // Capacity is renderer-wide. If another published route can execute, an
+    // occupied producer on the selected route does not prove that all
+    // legitimate execution capacity is unavailable.
+    if (active.executable && candidate.executable)
+      return RendererSubmissionCapacity::UNKNOWN;
+
+    if (executable.SelectedRoute() != VulkanRuntimeExecutionAuthority::Route::ACTIVE ||
+        !active.executable || active.owner != executable.Identity()->OwnerIdentity() ||
+        active.runtimeGeneration != executable.RuntimeGeneration() ||
+        active.authorityGeneration != executable.AuthorityGeneration())
+      return RendererSubmissionCapacity::UNKNOWN;
+
+    auto* const runtime = executable.Runtime();
+    auto* const graph = runtime ? runtime->VideoGraphForExecution() : nullptr;
+    if (!graph || active.graphIdentity != reinterpret_cast<uintptr_t>(graph))
+      return RendererSubmissionCapacity::UNKNOWN;
+    const auto dependency = graph->ObserveProducerAdmissionDependency();
+    using Status = VulkanRuntimeVideoGraph::ProducerAdmissionDependencyStatus;
+    const bool blocked = dependency == Status::GPU_PENDING;
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
+        "VULKAN-VIDEO CAPACITY result={} producerAdmissionDependency={}",
+        blocked ? "BLOCKED" : "UNKNOWN", static_cast<int>(dependency));
+    // Only a bounded wait is qualified. In particular, a completed marker
+    // does not prove the producer's other ownership obligations have retired.
+    return blocked ? RendererSubmissionCapacity::BLOCKED : RendererSubmissionCapacity::UNKNOWN;
   }
 
   auto* graph = m_graph;
@@ -1055,7 +1073,7 @@ RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacity() const
   if (!graph || !runtimeValid || !runtimeValid->load(std::memory_order_acquire) ||
       !graph->IsAcceptingNewWork() ||
       graph->AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
-    return RendererSubmissionCapacity::BLOCKED;
+    return RendererSubmissionCapacity::UNKNOWN;
   return RendererSubmissionCapacity::UNKNOWN;
 }
 

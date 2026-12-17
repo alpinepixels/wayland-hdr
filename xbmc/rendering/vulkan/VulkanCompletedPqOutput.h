@@ -82,12 +82,18 @@ struct VulkanCompletedPqOutput
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
   ExactPresentationOutputIdentity() const noexcept
   {
-    if (!workTicket || !videoSourceIdentity || publicationGeneration == 0 ||
+    return ExactPresentationOutputIdentityForGeneration(publicationGeneration);
+  }
+
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+  ExactPresentationOutputIdentityForGeneration(uint64_t generation) const noexcept
+  {
+    if (!workTicket || !videoSourceIdentity || generation == 0 ||
         !view.handle.IsValid())
       return std::nullopt;
     const auto& handle = view.handle;
     KODI::VIDEO::VideoPresentationOutputIdentity identity{
-        workTicket->identity, *videoSourceIdentity, publicationGeneration,
+        workTicket->identity, *videoSourceIdentity, generation,
         handle.poolGeneration, static_cast<uint64_t>(handle.slot), handle.slotGeneration,
         handle.targetGeneration, handle.imageGeneration,
         handle.executionContext.contextGeneration, candidate.value, runtimeGeneration,
@@ -183,16 +189,65 @@ public:
     return TryPublish(output) == PublishResult::PUBLISHED;
   }
 
-  //! A rejected attempt leaves the exact completed output and its lease with the caller.
-  [[nodiscard]] PublishResult TryPublish(VulkanCompletedPqOutput& output) noexcept
+  // A reservation names future pixels; it is not a completed publication or a permit.
+  // It occupies the single publication frontier, not the completed-output mailbox.
+  using Identity = KODI::VIDEO::VideoPresentationOutputIdentity;
+
+  [[nodiscard]] std::optional<Identity> ReservePendingIdentity(Identity identity) noexcept
   {
-    if (m_current)
+    if (m_current || m_reserved || identity.publicationGeneration != 0 ||
+        identity.completionTimelineValue == 0 || identity.outputTransformGeneration == 0 ||
+        m_nextPublicationGeneration == std::numeric_limits<uint64_t>::max())
+      return std::nullopt;
+    identity.publicationGeneration = m_nextPublicationGeneration + 1;
+    if (!identity.IsValid())
+      return std::nullopt;
+    ++m_nextPublicationGeneration;
+    m_reserved = identity;
+    return m_reserved;
+  }
+
+  [[nodiscard]] bool CancelReservedIdentity(const Identity& identity) noexcept
+  {
+    if (m_reserved != std::optional{identity})
+      return false;
+    m_reserved.reset(); // A cancelled generation is never reused.
+    return true;
+  }
+
+  [[nodiscard]] const std::optional<Identity>& ReservedIdentity() const noexcept
+  {
+    return m_reserved;
+  }
+
+  [[nodiscard]] bool CanPublish(const std::optional<Identity>& reservation = {}) const noexcept
+  {
+    return !m_current && m_reserved == reservation;
+  }
+
+  //! A rejected attempt leaves the exact completed output and its lease with the caller.
+  [[nodiscard]] PublishResult TryPublish(
+      VulkanCompletedPqOutput& output, const std::optional<Identity>& reservation = {}) noexcept
+  {
+    if (!CanPublish(reservation))
       return PublishResult::OCCUPIED;
     if (!output.IsValid())
       return PublishResult::INVALID_OUTPUT;
-    if (m_nextPublicationGeneration == std::numeric_limits<uint64_t>::max())
-      return PublishResult::GENERATION_EXHAUSTED;
-    output.publicationGeneration = ++m_nextPublicationGeneration;
+    if (reservation)
+    {
+      if (output.publicationGeneration != 0 ||
+          output.ExactPresentationOutputIdentityForGeneration(reservation->publicationGeneration) !=
+              reservation)
+        return PublishResult::INVALID_OUTPUT;
+      output.publicationGeneration = reservation->publicationGeneration;
+      m_reserved.reset();
+    }
+    else
+    {
+      if (m_nextPublicationGeneration == std::numeric_limits<uint64_t>::max())
+        return PublishResult::GENERATION_EXHAUSTED;
+      output.publicationGeneration = ++m_nextPublicationGeneration;
+    }
     m_current.emplace(std::move(output));
     return PublishResult::PUBLISHED;
   }
@@ -220,6 +275,7 @@ public:
 
 private:
   std::optional<VulkanCompletedPqOutput> m_current;
+  std::optional<Identity> m_reserved;
   uint64_t m_nextPublicationGeneration{};
 };
 

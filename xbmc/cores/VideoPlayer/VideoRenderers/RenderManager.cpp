@@ -39,6 +39,7 @@
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 #include "cores/VideoPlayer/VideoOutputContractBuilder.h"
+#include "cores/VideoPlayer/VideoOutputWaitPolicy.h"
 #include "messaging/ApplicationMessenger.h"
 #include "rendering/capture/CaptureBlit.h"
 #include "rendering/capture/CaptureMetadata.h"
@@ -72,6 +73,33 @@
 
 namespace
 {
+// A predecessor must be older in both ticket and source order, within the same
+// execution and output lineage. Callers retain their own live authority, policy,
+// permit and retirement checks; this comparison grants no ownership.
+bool IsOrderedPresentationWorkLineage(const KODI::VIDEO::VideoPresentationWorkTicket& a,
+                                      const KODI::VIDEO::VideoPresentationWorkTicket& b)
+{
+  return a.identity.value < b.identity.value && a.source.epoch == b.source.epoch &&
+         a.source.sequence < b.source.sequence && a.timelineGeneration == b.timelineGeneration &&
+         a.rendererLifecycleGeneration == b.rendererLifecycleGeneration &&
+         a.rendererExecutionGeneration == b.rendererExecutionGeneration &&
+         a.runtimeOwnerIdentity == b.runtimeOwnerIdentity &&
+         a.runtimeGeneration == b.runtimeGeneration &&
+         a.executionContextGeneration == b.executionContextGeneration &&
+         a.presentationTargetGeneration == b.presentationTargetGeneration &&
+         a.presentationTargetIdentity == b.presentationTargetIdentity &&
+         a.outputPolicyAuthorityIdentity == b.outputPolicyAuthorityIdentity &&
+         a.outputPolicyGeneration == b.outputPolicyGeneration;
+}
+
+bool HasSamePresentationWorkPolicy(const KODI::VIDEO::VideoPresentationWorkTicket& a,
+                                   const KODI::VIDEO::VideoPresentationWorkTicket& b)
+{
+  return a.rendererPolicyGeneration == b.rendererPolicyGeneration &&
+         a.displayPolicyGeneration == b.displayPolicyGeneration &&
+         a.settingsPolicyGeneration == b.settingsPolicyGeneration;
+}
+
 // Compare the real decoded timing and semantic input, not the source sequence
 // alone: QUEUED insertion is ordered by PTS. Both the pre-admission picture
 // and the materialized SUBMITTING frame must satisfy this same predicate.
@@ -1306,6 +1334,54 @@ CRenderManager::CurrentPresentationTransport CRenderManager::ObserveCurrentPrese
           frame->selectedFieldSample, frame->presentationPermit};
 }
 
+std::optional<CRenderManager::UnissuedVideoTimingObservation>
+CRenderManager::ObserveUnissuedVideoTiming(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket, int64_t refreshNs)
+{
+  using namespace KODI::VIDEO;
+  std::unique_lock stateLock(m_statelock);
+  std::unique_lock presentationLock(m_presentlock);
+  if (refreshNs <= 0 || !m_pRenderer || m_renderState != STATE_CONFIGURED ||
+      !m_acceptingPresentations || m_ownershipInvariantFailed ||
+      m_admissionClosurePendingRevocation || m_forceNext || !m_showVideo ||
+      m_bTriggerUpdateResolution || m_processingReexecutionRequested.load() ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
+      m_clockSync.m_policyDisplayPeriod != static_cast<double>(refreshNs) / 1000.0)
+    return std::nullopt;
+  const auto* frame = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  if (!IsOrdinaryHdr10CadenceFrame(frame) || !frame->workTicket || *frame->workTicket != ticket ||
+      frame->candidateFrameExecutionAuthorization || frame->successorWorkTicket ||
+      !IsExactUnpresentedOutputPredecessorLocked(*frame, RenderSlotState::PRESENT_CURRENT) ||
+      frame->presentationPermit || !std::isfinite(frame->pts) || frame->pts == DVD_NOPTS_VALUE ||
+      !m_videoNativeSubmissionFrontier ||
+      m_videoNativeSubmissionFrontier->source.epoch != ticket.source.epoch ||
+      m_videoNativeSubmissionFrontier->source.timelineGeneration != ticket.source.timelineGeneration ||
+      m_videoNativeSubmissionFrontier->source.sequence >= ticket.source.sequence ||
+      m_videoNativeSubmissionFrontier->identity.value >= ticket.identity.value)
+    return std::nullopt;
+  for (const auto& entry : m_videoPresentationPermits)
+  {
+    if (entry.second.permit.workTicket == ticket)
+      return std::nullopt;
+  }
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (clock.timelineGeneration != ticket.timelineGeneration || clock.paused ||
+      clock.playbackSpeed != 1.0 ||
+      GetPlaybackModeLocked(clock) != PresentationPlaybackMode::NORMAL_FORWARD)
+    return std::nullopt;
+  // The refresh-anchored selection equation cancels display latency. Retiming
+  // is stricter than the normal midpoint/near-due policy: the picture must
+  // already be due at the earlier refresh START (with an extra clock guard).
+  // Never credit the extra half-period allowed by exact clock sync. If its
+  // correction delays media eligibility, preserve that stricter bound too.
+  const double syncDelayUs = m_clockSync.m_enabled ? std::max(0.0, m_clockSync.m_syncOffset) : 0.0;
+  const double dueUs = frame->pts - clock.mediaTime -
+      DVD_MSEC_TO_TIME(m_latencyTweak - static_cast<double>(m_videoDelay.load())) + syncDelayUs;
+  if (!std::isfinite(dueUs))
+    return std::nullopt;
+  return UnissuedVideoTimingObservation{clock.playbackStateGeneration, dueUs, m_clockSync.m_enabled};
+}
+
 KODI::VIDEO::VideoPresentationInfo CRenderManager::GetVideoPresentationInfo() const
 {
   using namespace KODI::VIDEO;
@@ -1880,11 +1956,12 @@ CRenderManager::GetRetainedVideoPresentationInfo() const
       !past.workTicket || !past.workTicket->IsValid() || past.workTicket->source != past.identity ||
       past.workTicket->handle != past.handle || past.workTicketRevoked ||
       past.presentationEligibility != VideoPresentationEligibilityState::ELIGIBLE ||
-      past.presentationEligibilityReason !=
-          VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE ||
+      !IsSchedulerRetainedPresentationReason(past.presentationEligibilityReason) ||
       past.workTicket->identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
       past.workTicket->schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
-      past.workTicket->timelineGeneration != m_dvdClock.GetTimelineGeneration())
+      past.workTicket->timelineGeneration != m_dvdClock.GetTimelineGeneration() ||
+      !IsNotOlderThanNativeSubmissionFrontier(*past.workTicket,
+                                               m_videoNativeSubmissionFrontier))
     return std::nullopt;
 
   const auto& slot = m_slots[past.handle.index];
@@ -1964,6 +2041,75 @@ bool CRenderManager::IsVideoPresentationWorkAuthorityCurrentLocked(
          ticket.identity.authorityGeneration == m_videoWorkTicketAuthorityGeneration &&
          ticket.schedulerLifecycleGeneration == m_schedulerLifecycleGeneration &&
          ticket.timelineGeneration == m_dvdClock.GetTimelineGeneration();
+}
+
+bool CRenderManager::IsExactUnpresentedOutputPredecessorLocked(
+    const PresentationFrame& frame, RenderSlotState expected) const
+{
+  using namespace KODI::VIDEO;
+  if (!frame.handle.QueueIndexValid(m_QueueSize) || !frame.handle.HasGeneration() ||
+      !frame.identity.IsPresentationAdmissible() || !frame.workTicket ||
+      !IsVideoPresentationWorkAuthorityCurrentLocked(*frame.workTicket) ||
+      frame.workTicket->source != frame.identity || frame.workTicket->handle != frame.handle ||
+      frame.workTicketRevoked ||
+      frame.presentationEligibility != VideoPresentationEligibilityState::ELIGIBLE ||
+      frame.workTicket->rendererPolicyGeneration != frame.colorPolicy.rendererGeneration ||
+      frame.workTicket->displayPolicyGeneration != frame.colorPolicy.displayGeneration ||
+      frame.workTicket->settingsPolicyGeneration != frame.colorPolicy.settingsGeneration ||
+      !IsNotOlderThanNativeSubmissionFrontier(*frame.workTicket,
+                                               m_videoNativeSubmissionFrontier))
+    return false;
+
+  if (expected == RenderSlotState::PRESENT_CURRENT)
+  {
+    if (frame.presentationEligibilityReason != VideoPresentationEligibilityReason::SCHEDULER_CURRENT)
+      return false;
+  }
+  else if (expected == RenderSlotState::PRESENT_PAST)
+  {
+    if (!IsSchedulerRetainedPresentationReason(frame.presentationEligibilityReason))
+      return false;
+  }
+  else
+    return false;
+
+  const auto& slot = m_slots[frame.handle.index];
+  // A candidate-authorized frame owns preparation independently of ordinary
+  // presentation eligibility. A retention token alone does not revoke an
+  // otherwise eligible predecessor; the handoff boundary protects that token.
+  return !frame.candidateFrameExecutionAuthorization && slot.state == expected &&
+         slot.presentation &&
+         slot.presentation->handle == frame.handle && slot.presentation->identity == frame.identity &&
+         slot.presentation->workTicket == frame.workTicket && !slot.presentation->workTicketRevoked &&
+         slot.physicallyPresentedTicket != frame.workTicket;
+}
+
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+CRenderManager::ObserveUnsubmittedRetainedVideoPredecessor(const VideoPictureIdentity& source) const
+{
+  std::unique_lock lock(m_presentlock);
+  return ObserveUnsubmittedRetainedVideoPredecessorLocked(source);
+}
+
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+CRenderManager::ObserveUnsubmittedRetainedVideoPredecessorLocked(
+    const VideoPictureIdentity& source) const
+{
+  using namespace KODI::VIDEO;
+  if (!m_acceptingPresentations || m_admissionClosurePendingRevocation ||
+      m_ownershipInvariantFailed || m_schedulerLifecycle != PresentationLifecycleState::RUNNING)
+    return std::nullopt;
+  const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST);
+  const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  if (!past || !current || past->identity != source || !past->workTicket ||
+      !current->identity.IsPresentationAdmissible() ||
+      current->identity.epoch != source.epoch ||
+      current->identity.timelineGeneration != source.timelineGeneration ||
+      current->identity.sequence <= source.sequence ||
+      !IsExactUnpresentedOutputPredecessorLocked(*past, RenderSlotState::PRESENT_PAST) ||
+      m_videoNativeSubmissionFrontier == past->workTicket)
+    return std::nullopt;
+  return past->workTicket;
 }
 
 bool CRenderManager::IsVideoPresentationWorkAuthorityCurrent(
@@ -2263,6 +2409,14 @@ std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
 CRenderManager::GetVideoPresentationPreparationSnapshot(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket, bool requireQueued) const
 {
+  return GetVideoPresentationPreparationSnapshotImpl(ticket, requireQueued, false);
+}
+
+std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
+CRenderManager::GetVideoPresentationPreparationSnapshotImpl(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket, bool requireQueued,
+    bool retainedOnly) const
+{
   using namespace KODI::VIDEO;
   if (!ticket.IsValid())
     return std::nullopt;
@@ -2298,11 +2452,18 @@ CRenderManager::GetVideoPresentationPreparationSnapshot(
                       std::find(m_queued.begin(), m_queued.end(), ticket.handle) != m_queued.end();
   const bool selectedCurrent = slot.state == RenderSlotState::PRESENT_CURRENT &&
                                m_current == ticket.handle;
-  if ((!queued && (requireQueued || !selectedCurrent)) || !slot.presentation ||
+  // Retained continuation is deliberately separate from new preparation admission.
+  // Reuse the existing unsubmitted-predecessor authority while holding the same
+  // scheduler lock as the snapshot reconstruction, including the native frontier.
+  const bool retained = retainedOnly && !requireQueued &&
+      ObserveUnsubmittedRetainedVideoPredecessorLocked(ticket.source) == std::optional{ticket};
+  const bool sourceRoleAllowed = retainedOnly ? retained :
+      (queued || (!requireQueued && selectedCurrent));
+  if (!sourceRoleAllowed || !slot.presentation ||
       slot.presentation->handle != ticket.handle || slot.presentation->identity != ticket.source ||
       !slot.presentation->workTicket || *slot.presentation->workTicket != ticket ||
       slot.presentation->workTicketRevoked ||
-      (requireQueued && slot.presentation->successorWorkTicket) ||
+      ((requireQueued || retainedOnly) && slot.presentation->successorWorkTicket) ||
       slot.presentation->colorPolicy.rendererGeneration != ticket.rendererPolicyGeneration ||
       slot.presentation->colorPolicy.displayGeneration != ticket.displayPolicyGeneration ||
       slot.presentation->colorPolicy.settingsGeneration != ticket.settingsPolicyGeneration ||
@@ -2311,6 +2472,17 @@ CRenderManager::GetVideoPresentationPreparationSnapshot(
     return std::nullopt;
 
   const auto& frame = *slot.presentation;
+  // The retained bridge currently qualifies single-picture progressive work only.
+  // Do not extend field-output, forced selection, or non-normal playback authority.
+  if (retainedOnly && (m_bTriggerUpdateResolution ||
+                       m_processingReexecutionRequested.load() ||
+                       GetPlaybackModeLocked(m_dvdClock.GetTimingSnapshot()) !=
+                           PresentationPlaybackMode::NORMAL_FORWARD ||
+                       frame.presentMethod != PRESENT_METHOD_SINGLE || frame.selectedFieldSample ||
+                       frame.selectedFieldOutputOperation ||
+                       frame.request != PresentationRequestType::NORMAL ||
+                       frame.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::RENDER_BOB))
+    return std::nullopt;
   const auto source = MakeQualifiedVideoSource(
       frame.identity, frame.sourceColorState, frame.sourceCodedFormat, frame.sourceScanState,
       frame.sourceTemporalState, frame.sourceDisplayGeometry);
@@ -2340,9 +2512,23 @@ bool CRenderManager::ValidateVideoPresentationPreparationSnapshot(
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
     bool requireQueued) const
 {
+  return ValidateVideoPresentationPreparationSnapshotImpl(snapshot, requireQueued, false);
+}
+
+bool CRenderManager::ValidateRetainedVideoPresentationPreparationSnapshot(
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) const
+{
+  return ValidateVideoPresentationPreparationSnapshotImpl(snapshot, false, true);
+}
+
+bool CRenderManager::ValidateVideoPresentationPreparationSnapshotImpl(
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    bool requireQueued, bool retainedOnly) const
+{
   if (!snapshot.IsValid())
     return false;
-  const auto current = GetVideoPresentationPreparationSnapshot(snapshot.workTicket, requireQueued);
+  const auto current = GetVideoPresentationPreparationSnapshotImpl(
+      snapshot.workTicket, requireQueued, retainedOnly);
   // The exact ticket/slot generation makes source facts immutable for this
   // slot lifetime. Semantic identity is separately monotonic and revokes the
   // snapshot whenever the renderer's transform facts change.
@@ -2614,6 +2800,10 @@ CRenderManager::GetVideoPresentationOutputDispositionLocked(
     return result;
   }
 
+  if (slot.state == RenderSlotState::PRESENT_PAST &&
+      !IsSchedulerRetainedPresentationReason(frame.presentationEligibilityReason))
+    return reject(VideoPresentationEligibilityReason::WORK_TERMINAL);
+
   if (frame.presentMethod == PRESENT_METHOD_BOB)
   {
     const auto& selectedOperation = frame.selectedFieldOutputOperation;
@@ -2635,7 +2825,7 @@ CRenderManager::GetVideoPresentationOutputDispositionLocked(
   result.state = VideoPresentationEligibilityState::ELIGIBLE;
   result.reason = slot.state == RenderSlotState::PRESENT_CURRENT
                       ? VideoPresentationEligibilityReason::SCHEDULER_CURRENT
-                      : VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE;
+                      : frame.presentationEligibilityReason;
   return result;
 }
 
@@ -3315,6 +3505,115 @@ void CRenderManager::FinishVideoPresentationIssue(
        attempt.surfaceGeneration, attempt.swapchainGeneration, attempt.imageGeneration,
        attempt.serial, attempt.executionContextGeneration,
        static_cast<uint64_t>(attempt.IsValid())});
+  if (result == KODI::VIDEO::VideoPresentationIssueResult::ACCEPTED)
+    RetireStarvedSupersededPastAfterNativeIssueLocked(permit.workTicket);
+}
+
+void CRenderManager::RetireStarvedSupersededPastAfterNativeIssueLocked(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+{
+  using namespace KODI::VIDEO;
+  using State = VideoPresentationPermitState;
+  // Native issue proves ordering, not physical presentation. Only recover
+  // capacity when the scheduler has no other means of admitting another input.
+  if (!m_acceptingPresentations || m_ownershipInvariantFailed ||
+      m_admissionClosurePendingRevocation || !m_showVideo ||
+      m_schedulerLifecycle != PresentationLifecycleState::RUNNING ||
+      m_presentstep != PRESENT_IDLE || !m_queued.empty() ||
+      !m_ownerRetirementHandles.empty() || FindFreeSlotIndex() ||
+      CountSlots(RenderSlotState::SUBMITTING) != 0 ||
+      m_processingReexecutionRequested.load() ||
+      GetPlaybackModeLocked(m_dvdClock.GetTimingSnapshot()) !=
+          PresentationPlaybackMode::NORMAL_FORWARD ||
+      m_videoNativeSubmissionFrontier != std::optional{ticket})
+    return;
+
+  const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST);
+  const auto exactSingle = [this](const PresentationFrame* frame)
+  {
+    return frame && frame->workTicket && !frame->workTicketRevoked &&
+           !frame->successorWorkTicket && frame->presentMethod == PRESENT_METHOD_SINGLE &&
+           !frame->selectedFieldSample && !frame->selectedFieldOutputOperation &&
+           frame->fieldRequirement.deinterlace != VideoScanDeinterlaceIntent::RENDER_BOB &&
+           frame->workTicket->handle == frame->handle &&
+           frame->workTicket->source == frame->identity &&
+           IsVideoPresentationWorkAuthorityCurrentLocked(*frame->workTicket) &&
+           frame->workTicket->rendererPolicyGeneration == frame->colorPolicy.rendererGeneration &&
+           frame->workTicket->displayPolicyGeneration == frame->colorPolicy.displayGeneration &&
+           frame->workTicket->settingsPolicyGeneration == frame->colorPolicy.settingsGeneration;
+  };
+  if (!exactSingle(current) || !exactSingle(past) || current->workTicket != ticket ||
+      current->request != PresentationRequestType::NORMAL ||
+      past->request != PresentationRequestType::NORMAL ||
+      current->presentationEligibility != VideoPresentationEligibilityState::ELIGIBLE ||
+      past->presentationEligibility != VideoPresentationEligibilityState::ELIGIBLE ||
+      !IsSchedulerRetainedPresentationReason(past->presentationEligibilityReason) ||
+      past->presentationPermit || !current->presentationPermit ||
+      !m_slots[past->handle.index].candidateInputRetentionLease.expired())
+    return;
+
+  const auto a = *past->workTicket;
+  const auto b = *current->workTicket;
+  if (IsNotOlderThanNativeSubmissionFrontier(a, m_videoNativeSubmissionFrontier) ||
+      !IsOrderedPresentationWorkLineage(a, b) || !HasSamePresentationWorkPolicy(a, b))
+    return;
+
+  // The exact accepted CURRENT permit must still exist. Neither an uncertain
+  // return nor a previously observed frontier alone grants this early route.
+  const auto accepted = m_videoPresentationPermits.find(current->presentationPermit->identity.value);
+  if (accepted == m_videoPresentationPermits.end() ||
+      accepted->second.permit != *current->presentationPermit ||
+      accepted->second.permit.workTicket != b || accepted->second.state != State::SUBMITTED ||
+      !accepted->second.nativeAttempt.IsValid() ||
+      accepted->second.permit.output.fieldOutputOperation ||
+      accepted->second.permit.outputRetentionLeaseIdentity)
+    return;
+
+  // Do not retire a predecessor with live or ambiguous issue authority, or a
+  // separately retained output. The normal feedback route remains available.
+  if (std::any_of(m_videoPresentationPermits.begin(), m_videoPresentationPermits.end(),
+                  [&a](const auto& entry)
+                  {
+                    const auto& record = entry.second;
+                    return record.permit.workTicket == a &&
+                           (record.state == State::UNISSUED || record.state == State::RESERVED ||
+                            record.state == State::ISSUING || record.state == State::SUBMITTED ||
+                            record.state == State::UNCERTAIN_SUBMISSION);
+                  }) ||
+      std::any_of(m_videoPresentationOutputRetentionLeases.begin(),
+                  m_videoPresentationOutputRetentionLeases.end(),
+                  [&a](const auto& entry)
+                  {
+                    const auto token = entry.second.lock();
+                    return token && token->workTicket == a &&
+                           token->state != VideoPresentationOutputRetentionLeaseState::CONSUMED;
+                  }))
+    return;
+
+  const auto feedbackId = accepted->second.permit.feedbackId;
+  const bool previouslyPresented =
+      m_slots[past->handle.index].physicallyPresentedTicket == past->workTicket;
+  const auto predecessor = *past;
+  // The frontier also exhausts an already-presented predecessor's eligibility.
+  // Ordinary scheduler progression can retire such a PAST without a successor
+  // feedback event. The native image has its own release authority; do not
+  // equate input retirement with native image release or successor presentation.
+  // All exact issue, lease and backend retirement checks above still apply.
+  const bool retired = RetirePresentationFrame(predecessor,
+                                                RendererRetirementReason::PRESENTATION_SUPERSEDED);
+  if (previouslyPresented)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "G2-SW04 PRESENTED_PAST_NATIVE_RETIRE feedback={} pastTicket={} currentTicket={} retired={}",
+        feedbackId, a.identity.value, b.identity.value, retired);
+  }
+  else
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "G2-SW03 NATIVE_FRONTIER_PAST_RETIRE feedback={} pastTicket={} currentTicket={} retired={}",
+        feedbackId, a.identity.value, b.identity.value, retired);
+  }
 }
 
 bool CRenderManager::ObserveVideoPresentationFeedback(
@@ -3402,6 +3701,104 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
     KODI::VIDEO::FelVideoCapture::GetInstance().ObservePresentationFeedback(
         record->second.permit, record->second.nativeAttempt, outcome);
     m_videoPresentationPermits.erase(record);
+
+    // Accepted CURRENT may have been unable to retire PAST because this
+    // exact predecessor still owned a live issue permit. Its terminal
+    // feedback removes that barrier; reconsider the same native-frontier
+    // qualification without waiting for CURRENT feedback. Keep all existing
+    // lineage, lease, playback and slot-pressure checks in the shared helper.
+    if (const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST);
+        past && past->workTicket == permit.workTicket && m_videoNativeSubmissionFrontier)
+    {
+      const auto frontier = *m_videoNativeSubmissionFrontier;
+      RetireStarvedSupersededPastAfterNativeIssueLocked(frontier);
+      if (m_slots[permit.handle.index].state == RenderSlotState::RETIRING)
+      {
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+            "G2-SW05 PAST_FEEDBACK_NATIVE_RETIRE feedback={} pastTicket={} currentTicket={}",
+            feedbackId, permit.workTicket.identity.value, frontier.identity.value);
+      }
+    }
+
+    // A two-picture pool can be left with only CURRENT and PAST after the
+    // first candidate presentation. No next queued picture can arrive to
+    // trigger scheduler retirement. A physically presented CURRENT can also
+    // supersede an unpresented PAST once its native issue authority is gone.
+    // The existing retirement protocol retains backend release ownership.
+    if (m_acceptingPresentations && !m_ownershipInvariantFailed &&
+        !m_admissionClosurePendingRevocation && m_showVideo &&
+        m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+        m_presentstep == PRESENT_IDLE && m_queued.empty() &&
+        m_ownerRetirementHandles.empty() && !FindFreeSlotIndex() &&
+        GetPlaybackModeLocked(m_dvdClock.GetTimingSnapshot()) ==
+            KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD)
+    {
+      const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+      const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST);
+      const auto exactSingle = [this](const PresentationFrame* frame)
+      {
+        return frame && frame->workTicket && !frame->workTicketRevoked &&
+               frame->presentMethod == PRESENT_METHOD_SINGLE && !frame->selectedFieldSample &&
+               !frame->selectedFieldOutputOperation &&
+               frame->workTicket->handle == frame->handle &&
+               frame->workTicket->source == frame->identity &&
+               IsVideoPresentationWorkAuthorityCurrentLocked(*frame->workTicket);
+      };
+      const auto exactPresented = [this, &exactSingle](const PresentationFrame* frame)
+      {
+        return exactSingle(frame) &&
+               m_slots[frame->handle.index].physicallyPresentedTicket == frame->workTicket;
+      };
+      // The original recovery intent governs selection, not the lifetime of an
+      // exactly presented predecessor after normal playback has resumed.
+      // Keep frame-advance and recovery CURRENT outside this retirement route.
+      if (exactPresented(current) && exactSingle(past) &&
+          current->request == PresentationRequestType::NORMAL &&
+          (past->request == PresentationRequestType::NORMAL ||
+           past->request == PresentationRequestType::RECOVERY) &&
+          m_videoNativeSubmissionFrontier == current->workTicket &&
+          (permit.workTicket == *current->workTicket || permit.workTicket == *past->workTicket))
+      {
+        const auto a = *past->workTicket;
+        const auto b = *current->workTicket;
+        const bool presentedPair =
+            outcome == KODI::VIDEO::VideoPresentationFeedbackOutcome::PRESENTED &&
+            exactPresented(past);
+        // An older ticket cannot cross the native issue frontier again. Do
+        // not infer that it was presented, or cancel a live attempt/lease.
+        // A later terminal PAST feedback can reopen this opportunity if the
+        // CURRENT feedback arrived first.
+        const bool supersededPast =
+            !exactPresented(past) && !past->presentationPermit &&
+            !IsNotOlderThanNativeSubmissionFrontier(a, m_videoNativeSubmissionFrontier) &&
+            ((permit.workTicket == b &&
+              outcome == KODI::VIDEO::VideoPresentationFeedbackOutcome::PRESENTED) ||
+             permit.workTicket == a) &&
+            std::none_of(m_videoPresentationPermits.begin(), m_videoPresentationPermits.end(),
+                         [&a](const auto& entry)
+                         {
+                           const auto& record = entry.second;
+                           return record.permit.workTicket == a &&
+                                  (record.state == State::UNISSUED ||
+                                   record.state == State::RESERVED ||
+                                   record.state == State::ISSUING ||
+                                   record.state == State::SUBMITTED ||
+                                   record.state == State::UNCERTAIN_SUBMISSION);
+                         });
+        if ((presentedPair || supersededPast) &&
+            IsOrderedPresentationWorkLineage(a, b))
+        {
+          const auto predecessor = *past;
+          const bool retired = RetirePresentationFrame(
+              predecessor, RendererRetirementReason::PRESENTATION_SUPERSEDED);
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "G2-SW01 PRESENTED_PAST_RETIRE feedback={} pastTicket={} currentTicket={} "
+              "retired={} proof={}",
+              feedbackId, a.identity.value, b.identity.value, retired,
+              presentedPair ? "presented_pair" : "native_frontier_superseded");
+        }
+      }
+    }
     return true;
   }
   KODI::UTILS::RecordFlightEvent(
@@ -8051,6 +8448,10 @@ bool CRenderManager::IsEarlyVideoSelectionWindowCurrentLocked(
       m_queued.front() != observed.next || m_current != observed.current ||
       m_past.HasGeneration() || !m_ownerRetirementHandles.empty())
     return reject("scheduler_frontier");
+  if (observed.preparedHeadMarginNs > 0 &&
+      (m_queued.size() != 1 || !IsOrdinaryHdr10CadenceFrame(
+          FindSlotPresentationLocked(observed.next, RenderSlotState::QUEUED))))
+    return reject("prepared_timing_frontier");
   if (CountSlots(RenderSlotState::SUBMITTING) != 0 &&
       !HasIndependentSelectionReservationLocked(observed, blocker))
     return false;
@@ -8274,20 +8675,33 @@ bool CRenderManager::ProgressOwnerVideoSelectionAt(
 bool CRenderManager::ProgressOwnerReadyVideoSelection(
     const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted,
     std::optional<RenderFrameHandle> expectedHead,
-    const EarlyVideoSelectionWindow* expectedTiming)
+    const EarlyVideoSelectionWindow* expectedTiming,
+    bool requireSubmittedSlotPressure)
 {
   const auto* const backend = CServiceBroker::GetWinSystem();
   const auto hold = backend ? backend->GetOwnerVideoSelectionHold(this) : std::nullopt;
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
-  const auto ready = [this, expectedSubmitted, expectedHead, expectedTiming, &hold] {
+  const auto reject = [&](const char* reason) {
+    if (requireSubmittedSlotPressure)
+      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+          "G2-04H SLOT_MANAGER reason={} ticket={} step={} queued={} free={} retiring={} past={} current={} head={}",
+          reason, expectedSubmitted ? expectedSubmitted->identity.value : 0,
+          static_cast<int>(m_presentstep), m_queued.size(), CountSlots(RenderSlotState::FREE),
+          m_ownerRetirementHandles.size(), m_past.ToString(), m_current.ToString(),
+          m_queued.empty() ? std::string{"none"} : m_queued.front().ToString());
+    return false;
+  };
+  std::optional<RenderFrameHandle> pressureHead;
+  const auto ready = [this, expectedSubmitted, expectedHead, expectedTiming,
+                      requireSubmittedSlotPressure, &pressureHead, &hold, &reject] {
     if (expectedTiming &&
         (!m_earlyVideoSelection || *m_earlyVideoSelection != *expectedTiming ||
          !IsEarlyVideoSelectionWindowCurrentLocked(*expectedTiming)))
-      return false;
+      return reject("timing_witness");
     if (expectedHead && (!expectedSubmitted || !expectedHead->HasGeneration() ||
                          m_queued.empty() || m_queued.front() != *expectedHead))
-      return false;
+      return reject("expected_head");
     if (expectedSubmitted &&
         (!expectedSubmitted->IsValid() ||
          m_videoNativeSubmissionFrontier != std::optional{*expectedSubmitted} ||
@@ -8298,15 +8712,69 @@ bool CRenderManager::ProgressOwnerReadyVideoSelection(
          m_schedulerLifecycleGeneration != expectedSubmitted->schedulerLifecycleGeneration ||
          m_videoWorkTicketAuthorityGeneration != expectedSubmitted->identity.authorityGeneration ||
          m_dvdClock.GetTimelineGeneration() != expectedSubmitted->timelineGeneration))
-      return false;
-    return m_renderState == STATE_CONFIGURED && m_pRenderer && m_playerPort &&
-           !HasActionableResolutionUpdate() && m_presentstep == PRESENT_READY && !m_queued.empty() &&
-           !ProtectsCurrentPresentationReleaseLocked(hold);
+      return reject("submitted_frontier_or_lifecycle");
+    if (requireSubmittedSlotPressure)
+    {
+      // One fresh evaluation after an independently accepted native attempt, only
+      // under the measured PAST/CURRENT/QUEUED pressure. Never force selection,
+      // retire a slot here, or replace the scheduler's committed deadline.
+      if (!expectedSubmitted || m_presentstep != PRESENT_READY)
+        return reject("not_submitted_ready");
+      if (m_queued.size() != 1)
+        return reject("queue_count");
+      if (CountSlots(RenderSlotState::FREE) != 0)
+        return reject("free_slot");
+      if (!m_ownerRetirementHandles.empty())
+        return reject("retirement_pending");
+      if (!FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST))
+        return reject("past_missing");
+      if (pressureHead && *pressureHead != m_queued.front())
+        return reject("head_changed");
+      const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+      const auto* head = FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED);
+      const auto progressive = [](const PresentationFrame& frame) {
+        using namespace KODI::VIDEO;
+        return frame.request == PresentationRequestType::NORMAL &&
+               frame.fieldRequirement.sourceScan.scan == VideoSourceScanType::PROGRESSIVE &&
+               frame.fieldRequirement.executionScan.scan == VideoSourceScanType::PROGRESSIVE &&
+               frame.fieldRequirement.deinterlace == VideoScanDeinterlaceIntent::NONE &&
+               !frame.candidateFrameExecutionAuthorization && !frame.selectedFieldOutputOperation;
+      };
+      if (!current || !head)
+        return reject("slot_identity_missing");
+      if (!head->workTicket)
+        return reject("queued_ticket_missing");
+      if (!current->presentationPermit)
+        return reject("current_permit_missing");
+      if (!progressive(*current) || !progressive(*head))
+        return reject("progressive_scope");
+      if (ObserveOwnerSubmittedVideoStepLocked(*expectedSubmitted, head->workTicket, false,
+                                               head->handle, nullptr) !=
+              OwnerSubmittedVideoStep::SELECTION_READY)
+        return reject("submitted_step_unqualified");
+      const auto& permit = *current->presentationPermit;
+      const auto record = m_videoPresentationPermits.find(permit.identity.value);
+      if (permit.identity.authorityGeneration != m_videoPresentationPermitAuthorityGeneration ||
+          permit.workTicket != *expectedSubmitted || record == m_videoPresentationPermits.end() ||
+          record->second.permit != permit ||
+          record->second.state != KODI::VIDEO::VideoPresentationPermitState::SUBMITTED ||
+          !record->second.nativeAttempt.IsValid())
+        return reject("permit_not_accepted_exact");
+      pressureHead = head->handle;
+    }
+    if (m_renderState != STATE_CONFIGURED || !m_pRenderer || !m_playerPort ||
+        HasActionableResolutionUpdate() || m_presentstep != PRESENT_READY || m_queued.empty())
+      return reject("scheduler_not_ready");
+    if (ProtectsCurrentPresentationReleaseLocked(hold))
+      return reject("protected_release");
+    return true;
   };
-  if (!ready() || (m_ownerVideoSelectionGeneration != 0 && m_earlyVideoSelection &&
-                   m_earlyVideoSelection->observationGeneration == m_ownerVideoSelectionGeneration &&
-                   IsEarlyVideoSelectionWindowCurrentLocked(*m_earlyVideoSelection)))
+  if (!ready())
     return false;
+  if (m_ownerVideoSelectionGeneration != 0 && m_earlyVideoSelection &&
+      m_earlyVideoSelection->observationGeneration == m_ownerVideoSelectionGeneration &&
+      IsEarlyVideoSelectionWindowCurrentLocked(*m_earlyVideoSelection))
+    return reject("existing_selection_witness");
 
   // Preserve the legacy clock-policy/selection lock order. A new frontier needs
   // its first scheduler decision even when no absolute deadline exists yet.
@@ -8318,7 +8786,7 @@ bool CRenderManager::ProgressOwnerReadyVideoSelection(
   if (m_ownerVideoSelectionGeneration != 0 && m_earlyVideoSelection &&
       m_earlyVideoSelection->observationGeneration == m_ownerVideoSelectionGeneration &&
       IsEarlyVideoSelectionWindowCurrentLocked(*m_earlyVideoSelection))
-    return false;
+    return reject("existing_selection_witness_after_clock_sync");
 
   ++m_earlyVideoSelectionGeneration;
   m_earlyVideoSelection.reset();
@@ -8369,10 +8837,15 @@ bool CRenderManager::ProgressOwnerPresentationFlip()
 }
 
 bool CRenderManager::ProgressOwnerSubmittedVideoStep(
-    const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    bool* submittedSlotPressureReady)
 {
+  if (submittedSlotPressureReady)
+    *submittedSlotPressureReady = false;
   std::unique_lock lock(m_presentlock);
-  if (!ticket.IsValid() || m_presentstep != PRESENT_FRAME || m_current != ticket.handle ||
+  const bool alreadyReady = submittedSlotPressureReady && m_presentstep == PRESENT_READY;
+  if (!ticket.IsValid() || (m_presentstep != PRESENT_FRAME && !alreadyReady) ||
+      m_current != ticket.handle ||
       !m_acceptingPresentations || m_ownershipInvariantFailed || m_admissionClosurePendingRevocation ||
       m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
       ticket.identity.authorityGeneration != m_videoWorkTicketAuthorityGeneration ||
@@ -8392,11 +8865,25 @@ bool CRenderManager::ProgressOwnerSubmittedVideoStep(
 
   // The accepted output owns its own GPU/WSI dependencies. This is logical scheduler
   // progression only: do not manufacture physical feedback or release a renderer slot.
-  // Keep any retained predecessor with its existing retirement contract; the scheduler
-  // reconciles PRESENT_PAST on its next decision.
-  m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
-  m_presentevent.notifyAll();
-  return true;
+  // Keep any retained predecessor with its existing retirement contract, except
+  // the exact native-frontier capacity recovery qualified below.
+  if (!alreadyReady)
+  {
+    m_presentstep = m_queued.empty() ? PRESENT_IDLE : PRESENT_READY;
+    m_presentevent.notifyAll();
+    RetireStarvedSupersededPastAfterNativeIssueLocked(ticket);
+  }
+  // Compatibility rendering can have consumed PRESENT_FRAME before native issue.
+  // Preserve the return value for all existing callers; an already-ready exact
+  // accepted frontier can still need the same bounded slot-pressure evaluation.
+  // This is only a cheap pressure hint under the existing presentation lock.
+  // The selection owner revalidates the exact permit, head, timing and lifecycle.
+  if (submittedSlotPressureReady && m_presentstep == PRESENT_READY &&
+      m_queued.size() == 1 && m_ownerRetirementHandles.empty() &&
+      CountSlots(RenderSlotState::FREE) == 0 &&
+      FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST))
+    *submittedSlotPressureReady = true;
+  return !alreadyReady;
 }
 
 CRenderManager::OwnerSubmittedVideoStep CRenderManager::ObserveOwnerSubmittedVideoStep(
@@ -8867,9 +9354,7 @@ void CRenderManager::FrameMove()
     if (m_presentstep == PRESENT_IDLE && m_past.index >= 0 &&
         !UsesQualifiedPresentationDrawContract(m_pRenderer))
     {
-      const PresentationFrame past = GetPastPresentation();
-      if (past.handle.HasGeneration())
-        RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED);
+      RetirePastAfterCompatibilityPassLocked();
     }
 
     // Keep Player Process Info's buffer counts current on every compatibility/media pass.
@@ -13044,9 +13529,7 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
           if (m_past.QueueIndexValid(m_QueueSize) && m_past.HasGeneration() &&
               !UsesQualifiedPresentationDrawContract(m_pRenderer))
           {
-            const PresentationFrame past = GetPastPresentation();
-            if (past.handle.HasGeneration())
-              RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED);
+            RetirePastAfterCompatibilityPassLocked();
           }
         }
       }
@@ -13351,6 +13834,29 @@ void CRenderManager::StageQualifiedVideoDraw(const RendererFrameRealizationResul
                token->identity.epoch, token->identity.sequence,
                token->identity.timelineGeneration, token->handle.ToString());
   }
+}
+
+void CRenderManager::RetirePastAfterCompatibilityPassLocked()
+{
+  const PresentationFrame past = GetPastPresentation();
+  if (!past.handle.HasGeneration())
+    return;
+
+  // Compatibility rendering can finish a logical PRESENT_FRAME step without
+  // producing or submitting a native output. A ticketed predecessor retained
+  // for asynchronous presentation must not lose authority at that boundary.
+  // Ordinary synchronous draws and all obsolete predecessors keep their
+  // existing retirement path.
+  if (m_acceptingPresentations && !m_ownershipInvariantFailed &&
+      !m_admissionClosurePendingRevocation &&
+      m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
+      past.presentMethod == PRESENT_METHOD_SINGLE &&
+      GetPlaybackModeLocked(m_dvdClock.GetTimingSnapshot()) ==
+          KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD &&
+      IsExactUnpresentedOutputPredecessorLocked(past, RenderSlotState::PRESENT_PAST))
+    return;
+
+  RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED);
 }
 
 void CRenderManager::RetirePastAfterExactCurrentPresentationDrawLocked(
@@ -16570,6 +17076,13 @@ void CRenderManager::SetActiveRenderMethod(int method)
 
 void CRenderManager::NotifyWaitForBuffer()
 {
+  // Synchronize the external capacity transition with WaitForBuffer's
+  // predicate check. The waiter evaluates backend capacity while holding
+  // m_presentlock, then atomically releases it as it enters the condition
+  // wait. A notifier must acquire the same lock after publishing the external
+  // transition so it cannot notify in the gap between that predicate check
+  // and wait registration.
+  std::unique_lock lock(m_presentlock);
   m_presentevent.notifyAll();
 }
 
@@ -16887,9 +17400,13 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     const VideoPictureIdentity& identity,
     PresentationRequestType request,
     const VideoPicture* selectionInput,
-    const KODI::VIDEO::VideoColorPolicyResult* selectionPolicy)
+    const KODI::VIDEO::VideoColorPolicyResult* selectionPolicy,
+    bool allowBackendPictureDeadline)
 {
   std::unique_lock lock(m_presentlock);
+  const auto deadlineClock = allowBackendPictureDeadline
+                                 ? std::optional{m_dvdClock.GetTimingSnapshot(false)}
+                                 : std::nullopt;
 
   const bool diagnostics = KODI::UTILS::FlightRecorderIsEnabled();
   const uint64_t attemptIdentity = diagnostics ? KODI::UTILS::NextFlightDiagnosticIdentity() : 0;
@@ -16913,7 +17430,8 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
   // A single exit helper ensures every authoritative result, including immediate admission,
   // pause satisfaction, interruption, stop and closure, has one exact terminal span record.
   // Branch values: 1 immediate reservation, 2 reservation after capacity wait, 3 timeout,
-  // 4 interrupted, 5 stopped, 6 admission closed, 7 already satisfied, 8 reservation failed.
+  // 4 interrupted, 5 stopped, 6 admission closed, 7 already satisfied, 8 reservation failed,
+  // 9 decoded source interval expired while the bounded backend remained blocked.
   const auto finish = [&](BufferWaitResult result,
                           std::optional<PresentationReservation> reservation,
                           uint64_t branch) -> BufferWaitOutcome
@@ -16968,21 +17486,22 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
                         });
   }
 
-  const auto backendCapacityBlocked = [this, selectionPolicy]
+  const auto backendCapacity = [this, selectionPolicy]
   {
-    return m_pRenderer &&
-           (selectionPolicy ? m_pRenderer->GetSubmissionCapacityForOutput(
-                                  selectionPolicy->desiredOutput)
-                            : m_pRenderer->GetSubmissionCapacity()) ==
-               RendererSubmissionCapacity::BLOCKED;
+    return !m_pRenderer ? RendererSubmissionCapacity::UNKNOWN
+                       : selectionPolicy ? m_pRenderer->GetSubmissionCapacityForOutput(
+                                               selectionPolicy->desiredOutput)
+                                         : m_pRenderer->GetSubmissionCapacity();
   };
+  const auto backendCapacityBlocked = [&]
+  { return IsRendererSubmissionCapacityBlocked(backendCapacity()); };
   const auto admissionCapacity = [&]
   {
     const bool hasFreeSlot = FindFreeSlotIndex().has_value();
-    const bool backendChecked = hasFreeSlot;
-    const bool backendBlocked = backendChecked && backendCapacityBlocked();
-    return std::array<bool, 3>{hasFreeSlot, backendBlocked,
-                               hasFreeSlot && !backendBlocked};
+    const auto observed = hasFreeSlot ? backendCapacity() : RendererSubmissionCapacity::UNKNOWN;
+    const bool backendBlocked = IsRendererSubmissionCapacityBlocked(observed);
+    return std::array<bool, 4>{hasFreeSlot, backendBlocked, hasFreeSlot && !backendBlocked,
+                              observed == RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN};
   };
   auto capacity = admissionCapacity();
   if (diagnostics)
@@ -16996,6 +17515,28 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
          static_cast<uint64_t>(capacity[1]), static_cast<uint64_t>(capacity[2]),
          static_cast<uint64_t>(m_acceptingPresentations),
          KODI::UTILS::CurrentFlightApplicationIteration(), 1});
+  // The same decoded-picture deadline remains authoritative when bounded output
+  // pressure clears. It does not authorise retirement of any accepted GPU work.
+  const auto qualifiedPictureRemaining = [&](double& mediaTime) -> std::optional<double>
+  {
+    if (!deadlineClock || !selectionInput || !(selectionInput->identity == identity) ||
+        request != PresentationRequestType::NORMAL || !m_showVideo ||
+        m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING ||
+        !m_videoNativeSubmissionFrontier || !m_videoNativeSubmissionFrontier->IsValid() ||
+        m_videoNativeSubmissionFrontier->schedulerLifecycleGeneration != m_schedulerLifecycleGeneration ||
+        m_videoNativeSubmissionFrontier->source.epoch != identity.epoch ||
+        m_videoNativeSubmissionFrontier->source.timelineGeneration != identity.timelineGeneration ||
+        m_videoNativeSubmissionFrontier->source.sequence >= identity.sequence)
+      return std::nullopt;
+    const auto clock = m_dvdClock.GetTimingSnapshot(false);
+    if (GetPlaybackModeLocked(clock) != KODI::VIDEO::PresentationPlaybackMode::NORMAL_FORWARD)
+      return std::nullopt;
+    mediaTime = clock.mediaTime;
+    return BackendPictureDeadlineRemainingUs(
+        clock, deadlineClock->playbackStateGeneration, identity, selectionInput->pts,
+        selectionInput->iDuration, m_displayLatency);
+  };
+  bool deadlineQualifiedBoundedWait = false;
   const bool waitedForCapacity = !capacity[2];
   while (!capacity[2])
   {
@@ -17007,7 +17548,30 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
     if (bStop)
       return finish(BufferWaitResult::STOPPED, {}, 5);
 
-    if (endtime.IsTimePast())
+    // Ordinary BLOCKED has always described capacity, not a release-event guarantee.
+    // Only the stronger contract permits an unbounded wait, and only if a free
+    // logical slot exists: slot retirement remains a separate obligation.
+    capacity = admissionCapacity();
+    if (capacity[2])
+      break;
+    const bool eventWait = capacity[3];
+    std::optional<double> pictureRemaining;
+    // The caller still owns this decoded picture even when all logical slots
+    // are occupied. Expiry does not release any slot or accepted GPU work.
+    // Preserve the stronger event-qualified wait contract.
+    double deadlineMediaTime{};
+    if (!eventWait && (!capacity[0] || capacity[1]))
+      pictureRemaining = qualifiedPictureRemaining(deadlineMediaTime);
+    deadlineQualifiedBoundedWait = pictureRemaining.has_value();
+    if (pictureRemaining && *pictureRemaining <= 0.0)
+    {
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGDEBUG, "PRODUCER-DEADLINE expired frame={}:{}:{} pts={} clock={} remainingUs={}",
+          identity.epoch, identity.sequence, identity.timelineGeneration, selectionInput->pts,
+          deadlineMediaTime, *pictureRemaining);
+      return finish(BufferWaitResult::BACKEND_PICTURE_EXPIRED, {}, 9);
+    }
+    if (!eventWait && endtime.IsTimePast())
     {
       CLog::LogF(LOGWARNING,
                  "timed out after {} ms waiting for a render buffer/backend capacity: {} "
@@ -17034,14 +17598,57 @@ CRenderManager::BufferWaitOutcome CRenderManager::WaitForBuffer(
       return finish(BufferWaitResult::TIMEOUT, {}, 3);
     }
 
-    m_presentevent.wait(lock, endtime.GetTimeLeft(),
-                        [&]()
-                        {
-                          return !m_acceptingPresentations ||
-                                 (FindFreeSlotIndex().has_value() && !backendCapacityBlocked()) ||
-                                 bStop || (interrupt && interrupt());
-                        });
+    const auto capacityOrCancellationChanged = [&]()
+    {
+      if (!m_acceptingPresentations || bStop || (interrupt && interrupt()))
+        return true;
+      const auto observed = admissionCapacity();
+      return observed[2] || observed[3]; // Reclassify an explicitly event-qualified backend.
+    };
+    if (eventWait)
+    {
+      // A transition back to ordinary BLOCKED (or loss of a free slot) must
+      // return to the outer loop and restore its bounded waiting contract.
+      m_presentevent.wait(lock, [&]
+      {
+        return !m_acceptingPresentations || bStop || (interrupt && interrupt()) ||
+               !FindFreeSlotIndex().has_value() ||
+               backendCapacity() != RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN;
+      });
+    }
+    else
+    {
+      auto waitTime = endtime.GetTimeLeft();
+      if (pictureRemaining && *pictureRemaining <
+                                  std::chrono::duration<double, std::micro>(waitTime).count())
+        waitTime = std::chrono::ceil<std::chrono::milliseconds>(
+            std::chrono::duration<double, std::micro>(*pictureRemaining));
+      m_presentevent.wait(lock, waitTime, capacityOrCancellationChanged);
+    }
     capacity = admissionCapacity();
+  }
+
+  // Capacity and deadline can become ready in the same wake. Revalidate the
+  // existing deadline before reserving a slot, but only after a qualified
+  // bounded wait. Immediate available admission retains its existing policy.
+  if (deadlineQualifiedBoundedWait)
+  {
+    if (!m_acceptingPresentations)
+      return finish(BufferWaitResult::ADMISSION_CLOSED, {}, 6);
+    if (interrupt && interrupt())
+      return finish(BufferWaitResult::INTERRUPTED, {}, 4);
+    if (bStop)
+      return finish(BufferWaitResult::STOPPED, {}, 5);
+    double deadlineMediaTime{};
+    const auto remaining = qualifiedPictureRemaining(deadlineMediaTime);
+    if (remaining && *remaining <= 0.0)
+    {
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGDEBUG, "PRODUCER-DEADLINE expired frame={}:{}:{} pts={} clock={} remainingUs={} stage=capacity_reopened",
+          identity.epoch, identity.sequence, identity.timelineGeneration, selectionInput->pts,
+          deadlineMediaTime, *remaining);
+      return finish(BufferWaitResult::BACKEND_PICTURE_EXPIRED, {}, 9);
+    }
   }
 
   const std::optional<PresentationReservation> reservation = ReservePresentationLocked(identity);
@@ -17164,6 +17771,7 @@ std::optional<KODI::VIDEO::PresentationSchedulerSnapshot> CRenderManager::
       snapshot.resources.backendCapacity = PresentationResourceFacts::BackendCapacity::AVAILABLE;
       break;
     case RendererSubmissionCapacity::BLOCKED:
+    case RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN:
       snapshot.resources.backendCapacity = PresentationResourceFacts::BackendCapacity::BLOCKED;
       break;
     case RendererSubmissionCapacity::UNKNOWN:
@@ -17663,14 +18271,173 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
       m_dvdClock.Discontinuity(decision.clockCorrection.targetMediaTime);
   };
 
+  const bool ordinaryDueSelection =
+      decision.type == PresentationDecisionType::PRESENT &&
+      decision.reason == PresentationDecisionReason::DUE && decision.selected.has_value() &&
+      decision.skipped.empty();
+  // An ordinary early/empty scheduler observation does not supersede a
+  // retained native output. The same exact predecessor can also survive an
+  // ordinary near-due selection without creating a second PAST slot.
+  const bool ordinaryNonRevokingDecision =
+      snapshot.lifecycle == PresentationLifecycleState::RUNNING &&
+      snapshot.playback.mode == PresentationPlaybackMode::NORMAL_FORWARD &&
+      !snapshot.timing.HasDiscontinuity() && !snapshot.timing.IsRecovering() &&
+      ((decision.type == PresentationDecisionType::WAIT &&
+        decision.reason == PresentationDecisionReason::EARLY) ||
+       (decision.type == PresentationDecisionType::REQUEST_BUFFER &&
+        decision.reason == PresentationDecisionReason::STARVATION) ||
+       (decision.type == PresentationDecisionType::PRESENT &&
+        decision.reason == PresentationDecisionReason::NEAR_DUE &&
+        decision.selected.has_value() && decision.skipped.empty()));
   bool hadPast = false;
+  bool preservedPastForOutput = false;
   if (m_past.HasGeneration())
   {
     const PresentationFrame past = GetPastPresentation();
-    if (!past.handle.HasGeneration() ||
-        !RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED))
-      return SchedulerApplicationResult::TRANSITION_REJECTED;
     hadPast = true;
+    preservedPastForOutput =
+        (ordinaryDueSelection ||
+         (ordinaryNonRevokingDecision && past.presentMethod == PRESENT_METHOD_SINGLE)) &&
+        IsExactUnpresentedOutputPredecessorLocked(past, RenderSlotState::PRESENT_PAST);
+    // A native-accepted predecessor already has independent attempt/feedback ownership.
+    // On an ordinary due selection, let its scheduler retention slot pass to the exact
+    // unpresented CURRENT instead of retiring that source just because feedback for PAST
+    // has not arrived yet. This neither completes nor cancels the native attempt.
+    if (preservedPastForOutput && ordinaryDueSelection &&
+        snapshot.lifecycle == PresentationLifecycleState::RUNNING &&
+        snapshot.playback.mode == PresentationPlaybackMode::NORMAL_FORWARD &&
+        !snapshot.timing.HasDiscontinuity() && !snapshot.timing.IsRecovering() &&
+        past.presentMethod == PRESENT_METHOD_SINGLE &&
+        past.request == PresentationRequestType::NORMAL && !past.selectedFieldSample &&
+        !past.selectedFieldOutputOperation && !past.candidateFrameExecutionAuthorization &&
+        past.presentationPermit && past.workTicket &&
+        m_videoNativeSubmissionFrontier == past.workTicket)
+    {
+      const auto previous = GetCurrentPresentation();
+      const auto& permit = *past.presentationPermit;
+      const auto record = m_videoPresentationPermits.find(permit.identity.value);
+      if (previous.presentMethod == PRESENT_METHOD_SINGLE &&
+          previous.request == PresentationRequestType::NORMAL && !previous.selectedFieldSample &&
+          !previous.selectedFieldOutputOperation && !previous.candidateFrameExecutionAuthorization &&
+          IsExactUnpresentedOutputPredecessorLocked(previous, RenderSlotState::PRESENT_CURRENT) &&
+          previous.workTicket &&
+          permit.identity.authorityGeneration == m_videoPresentationPermitAuthorityGeneration &&
+          permit.workTicket == *past.workTicket && !permit.output.fieldOutputOperation &&
+          !permit.outputRetentionLeaseIdentity && record != m_videoPresentationPermits.end() &&
+          record->second.permit == permit &&
+          record->second.state == KODI::VIDEO::VideoPresentationPermitState::SUBMITTED &&
+          record->second.nativeAttempt.IsValid())
+      {
+        const auto& a = *past.workTicket;
+        const auto& b = *previous.workTicket;
+        if (IsOrderedPresentationWorkLineage(a, b) && HasSamePresentationWorkPolicy(a, b))
+        {
+          preservedPastForOutput = false;
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "FRAMEOWNER native-submitted past handoff old={}:{}:{} ticket={} feedback={} "
+              "next={}:{}:{} ticket={}",
+              a.source.epoch, a.source.sequence, a.source.timelineGeneration, a.identity.value,
+              permit.feedbackId, b.source.epoch, b.source.sequence, b.source.timelineGeneration,
+              b.identity.value);
+        }
+      }
+    }
+    // G2-SW07b: age is necessary, not sufficient. Transfer the existing PAST
+    // slot only to the exact CURRENT with a completed, presentable publication.
+    // Producer completion alone permits repeated handoffs before native issue.
+    // Do not revoke live issue authority or bypass final output checks.
+    if (preservedPastForOutput && ordinaryDueSelection &&
+        snapshot.lifecycle == PresentationLifecycleState::RUNNING &&
+        snapshot.playback.mode == PresentationPlaybackMode::NORMAL_FORWARD &&
+        !snapshot.timing.HasDiscontinuity() && !snapshot.timing.IsRecovering() &&
+        decision.clockCorrection.type != ClockCorrectionType::DISCONTINUITY &&
+        m_acceptingPresentations && !m_admissionClosurePendingRevocation &&
+        !m_ownershipInvariantFailed && !m_bTriggerUpdateResolution &&
+        !m_processingReexecutionRequested.load() && IsOrdinaryHdr10CadenceFrame(&past) &&
+        past.workTicket && m_videoNativeSubmissionFrontier != past.workTicket)
+    {
+      const auto previous = GetCurrentPresentation();
+      const auto* next = FindSlotPresentationLocked(decision.selected->handle, RenderSlotState::QUEUED);
+      const auto ordinaryUnissued = [this](const PresentationFrame& frame) {
+        if (!IsOrdinaryHdr10CadenceFrame(&frame) || !frame.workTicket || frame.presentationPermit ||
+            frame.candidateFrameExecutionAuthorization || frame.successorWorkTicket ||
+            frame.selectedFieldSample || frame.selectedFieldOutputOperation ||
+            !m_slots[frame.handle.index].candidateInputRetentionLease.expired())
+          return false;
+        const auto& ticket = *frame.workTicket;
+        return std::none_of(m_videoPresentationPermits.begin(), m_videoPresentationPermits.end(),
+                            [&ticket](const auto& entry) { return entry.second.permit.workTicket == ticket; }) &&
+               std::none_of(m_videoPresentationOutputRetentionLeases.begin(),
+                            m_videoPresentationOutputRetentionLeases.end(),
+                            [&ticket](const auto& entry) {
+                              const auto token = entry.second.lock();
+                              return token && token->workTicket == ticket &&
+                                     token->state != VideoPresentationOutputRetentionLeaseState::CONSUMED;
+                            });
+      };
+      const auto sameLineage = [](const VideoPresentationWorkTicket& a,
+                                  const VideoPresentationWorkTicket& b) {
+        return a.identity.authorityGeneration == b.identity.authorityGeneration &&
+               a.schedulerLifecycleGeneration == b.schedulerLifecycleGeneration &&
+               IsOrderedPresentationWorkLineage(a, b) && HasSamePresentationWorkPolicy(a, b);
+      };
+      // Use the fresh media clock, not the speculative display/selection lead.
+      // Keep the scheduler's normal due bound for the successor. Two periods of
+      // the slower display cadence or incoming PTS cadence are a conservative initial
+      // media-age policy, not a GPU wait timeout or a new completion authority.
+      const double period = snapshot.timing.FrameDuration();
+      const double mediaNow = clock.mediaTime +
+          DVD_MSEC_TO_TIME(m_latencyTweak - static_cast<double>(m_videoDelay.load()));
+      const double selectionTime = snapshot.timing.MediaTime() + snapshot.timing.DisplayLatency();
+      if (IsExactUnpresentedOutputPredecessorLocked(previous, RenderSlotState::PRESENT_CURRENT) &&
+          ordinaryUnissued(past) && ordinaryUnissued(previous) &&
+          IsOrdinaryHdr10CadenceFrame(next) && next->workTicket && !next->workTicketRevoked &&
+          !next->candidateFrameExecutionAuthorization && !next->successorWorkTicket &&
+          IsVideoPresentationWorkAuthorityCurrentLocked(*next->workTicket) &&
+          next->workTicket->source == next->identity && next->workTicket->handle == next->handle &&
+          next->workTicket->rendererPolicyGeneration == next->colorPolicy.rendererGeneration &&
+          next->workTicket->displayPolicyGeneration == next->colorPolicy.displayGeneration &&
+          next->workTicket->settingsPolicyGeneration == next->colorPolicy.settingsGeneration &&
+          sameLineage(*past.workTicket, *previous.workTicket) &&
+          sameLineage(*previous.workTicket, *next->workTicket) &&
+          std::isfinite(period) && period > 0.0 && std::isfinite(mediaNow) &&
+          std::isfinite(selectionTime) && std::isfinite(past.pts) && std::isfinite(previous.pts) &&
+          std::isfinite(next->pts) && past.pts != DVD_NOPTS_VALUE && previous.pts != DVD_NOPTS_VALUE &&
+          next->pts != DVD_NOPTS_VALUE && past.pts < previous.pts && previous.pts < next->pts &&
+          std::isfinite(next->pts - previous.pts) &&
+          mediaNow - past.pts >= 2.0 * std::max(period, next->pts - previous.pts) &&
+          previous.pts <= selectionTime)
+      {
+        const auto* winSystem = CServiceBroker::GetWinSystem();
+        const auto output = winSystem
+                                ? winSystem->ObserveExactPresentableVideoOutputForRetentionHandoff(
+                                      this, *previous.workTicket)
+                                : std::nullopt;
+        // Validate the backend observation under the existing scheduler lock;
+        // a completed output is still not a native presentation permit.
+        const bool presentable = output &&
+            GetVideoPresentationOutputDispositionLocked(*previous.workTicket, *output).state ==
+                VideoPresentationEligibilityState::ELIGIBLE;
+        if (presentable)
+          preservedPastForOutput = false;
+        if (KODI::UTILS::CAUSAL::Enabled())
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "G2-SW07B RETAINED_PAST_HANDOFF result={} past={}:{}:{} pastTicket={} "
+              "successor={}:{}:{} successorTicket={} ageMs={:.3f} periodMs={:.3f} "
+              "expiryMs={:.3f} outputPublication={}",
+              presentable ? "presentable_handoff" : "successor_not_presentable",
+              past.identity.epoch, past.identity.sequence, past.identity.timelineGeneration,
+              past.workTicket->identity.value, previous.identity.epoch, previous.identity.sequence,
+              previous.identity.timelineGeneration, previous.workTicket->identity.value,
+              (mediaNow - past.pts) / 1000.0, period / 1000.0,
+              2.0 * std::max(period, next->pts - previous.pts) / 1000.0,
+              output ? output->publicationGeneration : 0);
+      }
+    }
+    if (!preservedPastForOutput &&
+        (!past.handle.HasGeneration() ||
+         !RetirePresentationFrame(past, RendererRetirementReason::PRESENTATION_SUPERSEDED)))
+      return SchedulerApplicationResult::TRANSITION_REJECTED;
   }
 
   if (decision.type == PresentationDecisionType::WAIT ||
@@ -17721,6 +18488,12 @@ CRenderManager::SchedulerApplicationResult CRenderManager::ApplyValidatedSchedul
                          previous, *selected, RenderSlotTransitionReason::RETAIN_CURRENT_NEAR_DUE)
                    : ReplaceCurrentWithQueued(previous, *selected,
                                               RenderSlotTransitionReason::SELECT_FIRST_NEAR_DUE);
+  }
+  else if (ordinaryDueSelection && hasCurrent && !preservedPastForOutput &&
+           IsExactUnpresentedOutputPredecessorLocked(previous, RenderSlotState::PRESENT_CURRENT))
+  {
+    transitioned = RetainCurrentAndPresentQueued(
+        previous, *selected, RenderSlotTransitionReason::RETAIN_CURRENT_OUTPUT_PENDING);
   }
   else
   {
@@ -18266,7 +19039,8 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
     const CClockSync* proposedClockSync,
     std::optional<double> unadjustedRenderPts,
     int64_t targetVblankNs,
-    std::optional<std::chrono::steady_clock::time_point> compatibilitySampleTime)
+    std::optional<std::chrono::steady_clock::time_point> compatibilitySampleTime,
+    int64_t preparedHeadMarginNs)
 {
   const KODI::VIDEO::PresentationDecision decision = KODI::VIDEO::EvaluatePresentation(snapshot);
   if (!snapshot.queue.empty())
@@ -18388,7 +19162,7 @@ CRenderManager::SchedulerApplicationResult CRenderManager::EvaluateAndApplySched
           decision.selected->handle, snapshot.observedLifecycleGeneration,
           snapshot.timing.TimelineGeneration(), snapshot.timing.PlaybackStateGeneration(),
           ++m_earlyVideoSelectionGeneration, lateCadenceSide, lateHdr10CadenceSide,
-          targetVblankNs};
+          targetVblankNs, preparedHeadMarginNs};
     }
   }
   // Keep the normal frame path free of diagnostic formatting. Failures retain
@@ -18515,7 +19289,74 @@ void CRenderManager::PrepareNextRender()
   const DVDClockTimingSnapshot clock = m_dvdClock.GetTimingSnapshot();
   auto* const winSystem = CServiceBroker::GetWinSystem();
   const double displayLatency = winSystem->GetGfxContext().GetDisplayLatency();
-  const auto selectionTiming = winSystem->GetFrameSelectionTiming();
+  // Only a sole, ordinary queued HDR10 head can receive a shorter preparation
+  // budget. A different scheduler winner must never inherit the prediction.
+  // Attribute the first rejecting gate in exactly the same short-circuit order.
+  // The diagnostic does not relax eligibility or make a second authority query.
+  const char* headBlocker = nullptr;
+  if (m_queued.size() != 1)
+    headBlocker = "queue_not_sole";
+  else if (m_forceNext)
+    headBlocker = "force_next";
+  else if (clock.paused)
+    headBlocker = "paused";
+  else if (clock.playbackSpeed != 1.0)
+    headBlocker = "playback_speed";
+  else if (!m_acceptingPresentations)
+    headBlocker = "admission_closed";
+  else if (m_ownershipInvariantFailed)
+    headBlocker = "ownership_invariant";
+  else if (m_admissionClosurePendingRevocation)
+    headBlocker = "admission_revocation";
+  else if (m_bTriggerUpdateResolution)
+    headBlocker = "resolution_update";
+  else if (m_processingReexecutionRequested.load())
+    headBlocker = "reexecution";
+  else if (m_schedulerLifecycle != KODI::VIDEO::PresentationLifecycleState::RUNNING)
+    headBlocker = "scheduler_not_running";
+  const auto* preparedHead = !headBlocker
+                                 ? FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED)
+                                 : nullptr;
+  if (!headBlocker)
+  {
+    if (!preparedHead)
+      headBlocker = "queued_slot_missing";
+    else if (!IsOrdinaryHdr10CadenceFrame(preparedHead))
+      headBlocker = "not_ordinary_hdr10";
+    else if (!preparedHead->workTicket)
+      headBlocker = "ticket_missing";
+    else if (preparedHead->workTicketRevoked)
+      headBlocker = "ticket_revoked";
+    else if (preparedHead->candidateFrameExecutionAuthorization)
+      headBlocker = "candidate_authorization";
+    else if (preparedHead->workTicket->source != preparedHead->identity)
+      headBlocker = "ticket_source_mismatch";
+    else if (preparedHead->workTicket->handle != preparedHead->handle)
+      headBlocker = "ticket_handle_mismatch";
+    else if (!IsVideoPresentationWorkAuthorityCurrentLocked(*preparedHead->workTicket))
+      headBlocker = "ticket_authority_not_current";
+  }
+  const bool exactHead = !headBlocker;
+  if (KODI::UTILS::CAUSAL::Enabled())
+  {
+    // Observe the queued head under the existing presentation lock, even when
+    // the queue has multiple pictures. This is not a new admission decision.
+    const auto* observedHead = preparedHead ? preparedHead :
+        FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED);
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "G2-SW06B-R3 SCHEDULER_HEAD result={} source={}:{}:{} ticket={} queue={} "
+        "head={} iteration={}",
+        headBlocker ? headBlocker : "backend_requested",
+        observedHead ? observedHead->identity.epoch : 0,
+        observedHead ? observedHead->identity.sequence : 0,
+        observedHead ? observedHead->identity.timelineGeneration : 0,
+        observedHead && observedHead->workTicket ? observedHead->workTicket->identity.value : 0,
+        m_queued.size(), m_queued.front().ToString(),
+        KODI::UTILS::CurrentFlightApplicationIteration());
+  }
+  const auto selectionTiming = exactHead
+      ? winSystem->GetFrameSelectionTimingForHead(this, *preparedHead->workTicket)
+      : winSystem->GetFrameSelectionTiming();
   const double frameDuration = selectionTiming.refreshNs > 0
                                    ? static_cast<double>(selectionTiming.refreshNs) / 1000.0
                                    : DVD_TIME_BASE / static_cast<double>(winSystem->GetGfxContext().GetFPS());
@@ -18672,7 +19513,8 @@ void CRenderManager::PrepareNextRender()
       *snapshot, &proposedClockSync,
       captureEarlySelection ? std::optional<double>{unadjustedRenderPts} : std::nullopt,
       selectionTiming.targetVblankNs,
-      captureCompatibilitySelection ? std::optional{selectionSampleTime} : std::nullopt);
+      captureCompatibilitySelection ? std::optional{selectionSampleTime} : std::nullopt,
+      selectionTiming.preparedHeadMarginNs);
 }
 void CRenderManager::DiscardBuffer(RenderDiscardReason reason)
 {
@@ -19607,7 +20449,7 @@ CRenderManager::ProducerBlockReason CRenderManager::ClassifyProducerBlock(
     return ProducerBlockReason::ADMISSION_CLOSED;
   if (reservationSlots == 0)
     return ProducerBlockReason::LOGICAL_OWNERSHIP;
-  if (backendCapacity == RendererSubmissionCapacity::BLOCKED)
+  if (IsRendererSubmissionCapacityBlocked(backendCapacity))
     return ProducerBlockReason::BACKEND_CAPACITY;
   return ProducerBlockReason::NONE;
 }
@@ -19696,6 +20538,8 @@ const char* CRenderManager::SlotTransitionReasonName(RenderSlotTransitionReason 
       return "retire current presentation";
     case RenderSlotTransitionReason::RETIRE_PAST_PRESENTATION:
       return "retire past presentation";
+    case RenderSlotTransitionReason::RETAIN_CURRENT_OUTPUT_PENDING:
+      return "retain current while selected output is pending";
   }
 
   return "unknown";
@@ -20326,6 +21170,16 @@ bool CRenderManager::RetainCurrentAndPresentQueued(const PresentationFrame& curr
     return false;
   }
 
+  if (reason == RenderSlotTransitionReason::RETAIN_CURRENT_OUTPUT_PENDING &&
+      !IsExactUnpresentedOutputPredecessorLocked(current, RenderSlotState::PRESENT_CURRENT))
+  {
+    CLog::LogF(LOGDEBUG,
+               "SLOTREGISTRY retain current rejected ineligible output predecessor frame={} "
+               "reason={}",
+               current.ToString(), SlotTransitionReasonName(reason));
+    return false;
+  }
+
   if (queuedSlot.state != RenderSlotState::QUEUED || !queuedSlot.presentation.has_value() ||
       queuedSlot.presentation->handle != queuedHandle)
   {
@@ -20359,7 +21213,9 @@ bool CRenderManager::RetainCurrentAndPresentQueued(const PresentationFrame& curr
   retainedCurrent.presentationEligibility =
       KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE;
   retainedCurrent.presentationEligibilityReason =
-      KODI::VIDEO::VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE;
+      reason == RenderSlotTransitionReason::RETAIN_CURRENT_OUTPUT_PENDING
+          ? KODI::VIDEO::VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING
+          : KODI::VIDEO::VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE;
   CommitSlotTransition(retainedCurrent, RenderSlotState::PRESENT_PAST);
   CommitSlotTransition(queued, RenderSlotState::PRESENT_CURRENT);
 

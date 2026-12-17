@@ -138,6 +138,7 @@ struct EarlyVideoSelectionWindow
   bool lateCadenceSide{false}; // Existing SDR certificate.
   bool lateHdr10CadenceSide{false}; // Exact ordinary progressive HDR10 certificate.
   int64_t targetVblankNs{0}; // Target from the same scheduler timing sample.
+  int64_t preparedHeadMarginNs{0}; // Exact fast-path margin used by that sample.
 
   bool operator==(const EarlyVideoSelectionWindow&) const = default;
 };

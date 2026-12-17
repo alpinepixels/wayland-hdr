@@ -283,10 +283,7 @@ bool VulkanFusedOutputExecutor::HasAcceptedVideoRead(
       m_request.composition.source != ticket.source ||
       m_request.composition.workTicket != std::optional{ticket})
     return false;
-  const auto slot = m_outputPool->ObserveSlot(m_outputLease.Handle().slot);
-  if (!slot || !slot->targetValid || slot->handle != m_outputLease.Handle() ||
-      !((slot->state == VulkanOutputTargetState::PENDING && slot->completion == m_token) ||
-        (slot->state == VulkanOutputTargetState::COMPLETE && !slot->completion.IsValid())))
+  if (!HasExactOutputOwnership())
     return false;
   if (preparation)
     return m_request.composition.compositionMode == VulkanCompositionMode::VIDEO_GUI &&
@@ -295,6 +292,40 @@ bool VulkanFusedOutputExecutor::HasAcceptedVideoRead(
   return m_videoLease && !m_videoLease->IsValid() && !m_preparationVideoLease &&
          m_videoLease->View().workTicket == std::optional{ticket} &&
          m_videoLease->View().source == ticket.source;
+}
+
+std::optional<VulkanPqPresentationRpuEvidence>
+VulkanFusedOutputExecutor::ObservePendingPqRpuEvidence(
+    const KODI::VIDEO::VideoPresentationPermit& permit) const noexcept
+{
+  if (!permit.IsValid() || permit.outputRetentionLeaseIdentity ||
+      permit.output.fieldOutputOperation ||
+      (!HasAcceptedVideoRead(permit.workTicket, false) &&
+       !HasAcceptedVideoRead(permit.workTicket, true)))
+    return std::nullopt;
+  const auto& handle = m_outputLease.Handle();
+  const auto& input = m_request.composition;
+  const auto& output = permit.output;
+  if (output.poolGeneration != handle.poolGeneration || output.slot != handle.slot ||
+      output.slotGeneration != handle.slotGeneration ||
+      output.targetGeneration != handle.targetGeneration ||
+      output.imageGeneration != handle.imageGeneration ||
+      output.executionContextGeneration != handle.executionContext.contextGeneration ||
+      output.completionTimelineValue != m_token.timelineValue ||
+      output.outputTransformGeneration != m_request.outputTransformGeneration ||
+      input.fieldOutputOperation)
+    return std::nullopt;
+  const auto acceptedRpu = m_preparationVideoLease
+      ? m_preparationVideoLease->View().qualifiedRpuRenderInputAttached
+      : (m_videoLease ? m_videoLease->View().qualifiedRpuRenderInputAttached : std::nullopt);
+  VulkanPqPresentationRpuEvidence evidence{
+      permit.feedbackId, handle, output.publicationGeneration,
+      KODI::VIDEO::OutputOwnerInstanceIdentity{output.runtimeOwnerIdentity},
+      output.runtimeGeneration, handle.executionContext, permit.source, permit.workTicket,
+      input.fieldOutputOperation,
+      input.videoTargetSnapshot ? std::optional{input.videoTargetSnapshot->key} : std::nullopt,
+      acceptedRpu};
+  return evidence.IsValid() ? std::optional{std::move(evidence)} : std::nullopt;
 }
 
 bool VulkanFusedOutputExecutor::HasAcceptedGuiReadFor(
@@ -307,15 +338,81 @@ bool VulkanFusedOutputExecutor::HasAcceptedGuiReadFor(
       !m_completionDependency.IsValid() || m_completionDependency.Token() != m_token ||
       !m_recording.IsValid() || !m_outputLease.IsValid() || !m_outputPool)
     return false;
-  const auto slot = m_outputPool->ObserveSlot(m_outputLease.Handle().slot);
-  if (!slot || !slot->targetValid || slot->handle != m_outputLease.Handle() ||
-      !((slot->state == VulkanOutputTargetState::PENDING && slot->completion == m_token) ||
-        (slot->state == VulkanOutputTargetState::COMPLETE && !slot->completion.IsValid())))
+  if (!HasExactOutputOwnership())
     return false;
   // A missing pending reader is not itself proof of completion. The exact accepted
   // submission must be complete according to its original completion authority.
   return OwnsPendingGuiReadFor(identity) ||
          m_completion->Poll(m_token) == VulkanCompletionPollStatus::COMPLETE;
+}
+
+bool VulkanFusedOutputExecutor::HasExactOutputOwnership() const noexcept
+{
+  if (!m_outputPool || !m_outputLease.IsValid())
+    return false;
+  const auto slot = m_outputPool->ObserveSlot(m_outputLease.Handle().slot);
+  const auto& expected = m_pendingOutputReadCompletion.IsValid()
+                             ? m_pendingOutputReadCompletion : m_token;
+  return slot && slot->targetValid && slot->handle == m_outputLease.Handle() &&
+         ((slot->state == VulkanOutputTargetState::PENDING && slot->completion == expected) ||
+          (slot->state == VulkanOutputTargetState::COMPLETE && !slot->completion.IsValid()));
+}
+
+bool VulkanFusedOutputExecutor::ReservePendingOutputRead(
+    const VulkanOutputTargetHandle& handle, const VulkanGpuCompletionDependency& producer,
+    VulkanOutputTargetView& view) noexcept
+{
+  view = {};
+  if (m_state != VulkanFusedOutputExecutorStatus::PENDING || m_producerSettled ||
+      m_pendingOutputReadReserved || m_pendingOutputReadCompletion.IsValid() ||
+      !producer.IsValid() || producer != m_completionDependency || producer.Token() != m_token ||
+      !HasExactOutputOwnership() || m_outputLease.Handle() != handle ||
+      !m_outputLease.ReserveDependentRead(producer))
+    return false;
+  m_pendingOutputReadReserved = true;
+  view = m_outputLease.View();
+  // This is the planned source layout for a GPU-dependent transfer, not a completed view.
+  view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+  return true;
+}
+
+bool VulkanFusedOutputExecutor::RecordPendingOutputReadBarrier(
+    const VulkanCommandRecording& recording, VkImageLayout oldLayout,
+    VkImageLayout newLayout) noexcept
+{
+  return m_state == VulkanFusedOutputExecutorStatus::PENDING && m_pendingOutputReadReserved &&
+         m_outputLease.RecordDependentReadLayoutBarrier(recording, oldLayout, newLayout);
+}
+
+bool VulkanFusedOutputExecutor::CancelUnsubmittedPendingOutputRead() noexcept
+{
+  if (m_state != VulkanFusedOutputExecutorStatus::PENDING || !m_pendingOutputReadReserved ||
+      !m_outputLease.CancelUnsubmittedDependentRead())
+    return false;
+  m_pendingOutputReadReserved = false;
+  return true;
+}
+
+bool VulkanFusedOutputExecutor::MarkPendingOutputReadSubmitted(
+    const VulkanAcceptedTransferContinuation& accepted) noexcept
+{
+  if (m_state != VulkanFusedOutputExecutorStatus::PENDING || !m_pendingOutputReadReserved)
+    return false;
+  if (m_outputLease.MarkDependentReadSubmitted(accepted) != VulkanOutputTargetPoolStatus::PENDING)
+  {
+    ContainIssued();
+    return false;
+  }
+  m_pendingOutputReadReserved = false;
+  m_pendingOutputReadCompletion = accepted.Consumer().Token();
+  return true;
+}
+
+void VulkanFusedOutputExecutor::ContainPendingOutputReadAfterIssue() noexcept
+{
+  if (m_state == VulkanFusedOutputExecutorStatus::PENDING &&
+      (m_pendingOutputReadReserved || m_pendingOutputReadCompletion.IsValid()))
+    ContainIssued();
 }
 
 VulkanCompletedVideoTargetView VulkanFusedOutputExecutor::VideoView() const noexcept
@@ -463,6 +560,9 @@ bool VulkanFusedOutputExecutor::ValidateRequest(
 
 void VulkanFusedOutputExecutor::ReleasePreIssue() noexcept
 {
+  if (m_recording.IsValid() && m_commands &&
+      m_commands->DiscardUnsubmitted(m_recording, m_executionContext))
+    m_recording = {};
   if (m_outputLease.IsValid())
     static_cast<void>(m_outputLease.ReleaseAcquired());
   if (m_guiLease && m_guiLease->IsValid() && m_guiPool)
@@ -633,11 +733,13 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Execute(
   }
   const auto abortAndRelease = [this]() noexcept
   {
-    const auto status = m_commands->Abort(m_recording, m_executionContext);
-    if (status != VulkanCommandAbortStatus::SUCCESS)
-      ContainIssued();
-    else
+    if (m_commands->DiscardUnsubmitted(m_recording, m_executionContext))
+    {
+      m_recording = {};
       ReleasePreIssue();
+    }
+    else
+      ContainIssued();
   };
   const auto initialLayout = m_outputLease.View().layout;
   m_outputInitialLayout = initialLayout;
@@ -684,6 +786,12 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Execute(
   {
     if (submit == VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED)
     {
+      if (m_commands->DiscardUnsubmitted(m_recording, m_executionContext))
+      {
+        m_recording = {};
+        ReleasePreIssue();
+        return VulkanFusedOutputExecutorStatus::SUBMIT_FAILED;
+      }
       ++m_submissionCount;
       ContainIssued();
       return VulkanFusedOutputExecutorStatus::OWNERSHIP_MARKER_FAILED;
@@ -702,7 +810,9 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Execute(
   ++m_submissionCount;
   // Bind the output owner first. If any later marker fails, the output pool already owns the
   // exact completion token and ContainIssued() can prevent reuse without guessing GPU idleness.
-  if (m_outputLease.MarkSubmitted(m_token) != VulkanOutputTargetPoolStatus::PENDING ||
+  if (m_outputLease.MarkSubmitted(m_completionDependency,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) !=
+          VulkanOutputTargetPoolStatus::PENDING ||
       (HasVideoLease() && MarkVideoReadPending() !=
                               VulkanCompletedVideoTargetReadStatus::ACQUIRED) ||
       (m_guiLease && m_guiPool->MarkConsumerPending(*m_guiLease, m_token) !=
@@ -736,42 +846,59 @@ VulkanFusedOutputExecutorStatus VulkanFusedOutputExecutor::Reconcile() noexcept
   if (m_state != VulkanFusedOutputExecutorStatus::PENDING || !m_token.IsValid() ||
       !m_recording.IsValid() || !m_outputLease.IsValid())
     return VulkanFusedOutputExecutorStatus::INVALID_INPUT;
-  // Reconcile only our exact output lease, not other accepted consumers sharing the pool.
-  // Do not consume the command recording while its target completion is still pending.
+  // The image can now be owned by a later accepted transfer. Its completion is
+  // not the producer's command/input settlement boundary.
   const auto output = m_outputLease.Poll();
+  const bool dependent = m_pendingOutputReadReserved || m_pendingOutputReadCompletion.IsValid();
+  if (output == VulkanOutputTargetPoolStatus::PENDING && !dependent)
+    return m_state;
+  if (!m_producerSettled)
+  {
+    const auto command = m_commands->Poll(m_recording, m_executionContext);
+    if (command == VulkanCommandPollStatus::PENDING)
+      return m_state;
+    if (command != VulkanCommandPollStatus::COMPLETE)
+    {
+      ContainIssued();
+      return m_state;
+    }
+    // Keep the immutable accepted read snapshots until the output result is assembled.
+    const bool hasAcceptedVideo = m_videoLease.has_value() || m_preparationVideoLease.has_value();
+    const bool videoContained = hasAcceptedVideo &&
+        (!m_videoProvider ||
+         m_videoProvider->PollReadCompletions() == VulkanCompletedVideoTargetReadStatus::CONTAINED);
+    const auto gui = m_guiLease ? m_guiPool->Poll() : VulkanGuiTargetPoolStatus::ACQUIRED;
+    if (videoContained || gui == VulkanGuiTargetPoolStatus::CONTAINED)
+    {
+      ContainIssued();
+      return m_state;
+    }
+    m_producerSettled = true;
+  }
   if (output == VulkanOutputTargetPoolStatus::PENDING)
     return m_state;
-  const auto command = m_commands->Poll(m_recording, m_executionContext);
-  if (command == VulkanCommandPollStatus::PENDING)
-    return m_state;
-  if (command != VulkanCommandPollStatus::COMPLETE)
+  if (output != VulkanOutputTargetPoolStatus::COMPLETE)
   {
     ContainIssued();
     return m_state;
   }
-  // Submission transferred the provisional video read into the publication owner.
-  // IsValid() on the original lease is now false, but the accepted read still needs settlement.
-  const bool hasAcceptedVideo = m_videoLease.has_value() || m_preparationVideoLease.has_value();
-  const bool videoContained = hasAcceptedVideo &&
-      (!m_videoProvider ||
-       m_videoProvider->PollReadCompletions() == VulkanCompletedVideoTargetReadStatus::CONTAINED);
-  // The view is retained immutable provenance, not permission to read the GPU image again.
+  // A dependent transfer restores and commits the producer-final layout in the pool.
+  // Do not replay the original producer layout commit after that later command.
+  const auto slot = m_outputPool->ObserveSlot(m_outputLease.Handle().slot);
+  const bool layoutCommitted = m_pendingOutputReadCompletion.IsValid()
+      ? slot && slot->targetValid && slot->handle == m_outputLease.Handle() &&
+            slot->state == VulkanOutputTargetState::COMPLETE &&
+            slot->committedLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+      : m_outputPool->CommitLayout(m_outputLease, m_outputInitialLayout,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  if (!layoutCommitted)
+  {
+    ContainIssued();
+    return m_state;
+  }
   const auto acceptedRpu = m_preparationVideoLease
       ? m_preparationVideoLease->View().qualifiedRpuRenderInputAttached
       : (m_videoLease ? m_videoLease->View().qualifiedRpuRenderInputAttached : std::nullopt);
-  const auto gui = m_guiLease ? m_guiPool->Poll() : VulkanGuiTargetPoolStatus::ACQUIRED;
-  if (videoContained || output != VulkanOutputTargetPoolStatus::COMPLETE ||
-      gui == VulkanGuiTargetPoolStatus::CONTAINED)
-  {
-    ContainIssued();
-    return m_state;
-  }
-  if (!m_outputPool->CommitLayout(m_outputLease, m_outputInitialLayout,
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
-  {
-    ContainIssued();
-    return m_state;
-  }
   auto outputView = m_outputLease.View();
   // The lease view is a cached acquisition snapshot. CommitLayout updates the pool's
   // authoritative target record, not the lease copy, so publish the known post-barrier layout
@@ -823,6 +950,9 @@ std::optional<VulkanCompletedFusedOutput> VulkanFusedOutputExecutor::TakeComplet
   m_recording = {};
   m_token = {};
   m_completionDependency = {};
+  m_pendingOutputReadReserved = false;
+  m_pendingOutputReadCompletion = {};
+  m_producerSettled = false;
   m_request = {};
   m_guiContentIdentity.reset();
   m_signalEnvelope = {};
@@ -836,7 +966,7 @@ bool VulkanFusedOutputExecutor::BindVideoProvider(
   if (m_videoProvider && m_videoProvider != &provider)
     return false;
   if (provider.ExecutionContext() != m_executionContext || provider.RuntimeGeneration() == 0 ||
-      HasVideoLease() || m_outputLease.IsValid() || m_completed ||
+      HasVideoLease() || m_outputLease.IsValid() || m_completed || m_recording.IsValid() ||
       m_state == VulkanFusedOutputExecutorStatus::PENDING)
     return false;
   m_videoProvider = &provider;
@@ -847,6 +977,7 @@ bool VulkanFusedOutputExecutor::UnbindVideoProvider(
     VulkanRuntimeVideoGraphProvider& provider) noexcept
 {
   if (m_videoProvider != &provider || HasVideoLease() || m_outputLease.IsValid() || m_completed ||
+      m_recording.IsValid() ||
       m_state == VulkanFusedOutputExecutorStatus::PENDING)
     return false;
   m_videoProvider = nullptr;

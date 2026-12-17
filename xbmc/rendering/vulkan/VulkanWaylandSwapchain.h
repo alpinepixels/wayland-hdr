@@ -275,6 +275,7 @@ public:
   // Permanent generation retirement only, after owner quiescence. Reap backend
   // host references before WSI destroys native images or return semaphores.
   [[nodiscard]] bool RetireDirectWrappers() noexcept;
+
   [[nodiscard]] bool PresentFenceEnabled() const noexcept { return m_presentFenceEnabled; }
   [[nodiscard]] bool AcquiredImageReleaseEnabled() const noexcept
   {

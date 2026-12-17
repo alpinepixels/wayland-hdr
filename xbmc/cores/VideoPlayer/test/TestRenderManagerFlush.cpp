@@ -98,6 +98,15 @@ public:
   }
 
   bool nativeOwnerMediaExecution{false};
+  std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> readyRetentionOutput;
+  std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+  ObserveExactPresentableVideoOutputForRetentionHandoff(
+      const CRenderManager*, const KODI::VIDEO::VideoPresentationWorkTicket&) const noexcept override
+  {
+    // Deliberately return the observed output even if it is foreign so the
+    // RenderManager's own exact eligibility check is exercised.
+    return readyRetentionOutput;
+  }
   bool CanRetainGuiForVideo() const override { return retainedGuiComposite; }
   bool retainedGuiComposite{false};
   bool IsFrameLatencyAdjustmentRefreshAnchored() const override { return selectionAnchored; }
@@ -901,7 +910,7 @@ public:
 
 private:
   RendererSubmissionStatus m_status;
-  RendererSubmissionCapacity m_capacity;
+  std::atomic<RendererSubmissionCapacity> m_capacity;
   const RendererSubmissionDisposition m_disposition;
 };
 
@@ -2409,6 +2418,28 @@ public:
     manager.m_presentstep = CRenderManager::PRESENT_FRAME;
   }
 
+  static void SetOwnerIdleVideoStep(CRenderManager& manager)
+  {
+    manager.m_presentstep = CRenderManager::PRESENT_IDLE;
+    manager.m_showVideo = true;
+  }
+
+  static void SetOwnerReadyStep(CRenderManager& manager)
+  {
+    manager.m_presentstep = CRenderManager::PRESENT_READY;
+  }
+
+  static std::shared_ptr<KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseToken>
+  HoldCandidateInputToken(CRenderManager& manager,
+                          const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
+  {
+    auto token = std::make_shared<KODI::VIDEO::VideoPresentationCandidateInputRetentionLeaseToken>();
+    token->identity = {ticket.identity.authorityGeneration, 1};
+    token->workTicket = ticket;
+    manager.m_slots[ticket.handle.index].candidateInputRetentionLease = token;
+    return token;
+  }
+
   static void SetBobFieldPresentStep(CRenderManager& manager, uint8_t ordinal)
   {
     manager.m_presentstep = ordinal == 0 ? CRenderManager::PRESENT_FRAME
@@ -2429,6 +2460,12 @@ public:
             current->fieldRequirement, current->identity,
             current->workTicket->rendererExecutionGeneration,
             current->workTicket->runtimeGeneration, ordinal);
+  }
+
+  static void RetirePastAfterCompatibilityPass(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    manager.RetirePastAfterCompatibilityPassLocked();
   }
 
   static void SetPast(CRenderManager& manager, const CRenderManager::PresentationFrame& frame)
@@ -3093,6 +3130,22 @@ public:
   static CRenderManager::PresentationFrame Past(const CRenderManager& manager)
   {
     return manager.GetPastPresentation();
+  }
+
+  static int PastSlotCount(const CRenderManager& manager)
+  {
+    return manager.CountSlots(CRenderManager::RenderSlotState::PRESENT_PAST);
+  }
+
+  static int CurrentSlotCount(const CRenderManager& manager)
+  {
+    return manager.CountSlots(CRenderManager::RenderSlotState::PRESENT_CURRENT);
+  }
+
+  static double PresentPts(CRenderManager& manager)
+  {
+    std::unique_lock lock(manager.m_presentlock);
+    return manager.m_presentpts;
   }
 
   static void PrepareEmptySubtitleObservation(CRenderManager& manager, int index)
@@ -6619,6 +6672,543 @@ TEST(TestRenderManagerNativePresentationIssue, F15DirectOutputRejectsForeignNati
 }
 
 TEST(TestRenderManagerNativePresentationIssue,
+     ExactPresentedPairReopensStarvedTwoPicturePool)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  using Request = CRenderManager::PresentationRequestType;
+  for (const auto predecessorRequest : {Request::NORMAL, Request::RECOVERY, Request::FRAME_ADVANCE})
+  {
+    for (const bool reverseFeedback : {false, true})
+    {
+      for (const bool discardCurrent : {false, true})
+      {
+        for (const int poolSize : {3, 4})
+        {
+          SCOPED_TRACE(::testing::Message() << static_cast<int>(predecessorRequest)
+                                           << reverseFeedback << discardCurrent << poolSize);
+          CDVDClock clock;
+          clock.SetTimelineGeneration(1);
+          CRenderManager manager(clock, nullptr);
+          Access::ConfigurePool(manager, poolSize);
+          auto frameA = Access::MakeFrame(1, 50, 0.0, FS_NONE,
+                                          Access::SingleMethod(), predecessorRequest);
+          const auto ticketA = Access::AttachIssueTicket(manager, frameA, 1, true);
+          Access::SetCurrent(manager, frameA);
+          const auto permitA = manager.ReserveVideoPresentationPermit(
+              ticketA, Access::ExactIssueOutput(ticketA, 1, 0), 4001);
+          ASSERT_TRUE(permitA);
+          ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitA));
+          manager.FinishVideoPresentationIssue(*permitA, VideoPresentationIssueResult::ACCEPTED,
+                                               {1, 1, 1, 1, 1});
+          auto frameB = Access::MakeFrame(2, 51);
+          const auto ticketB = Access::AttachIssueTicket(manager, frameB, 2, true);
+          Access::SetQueued(manager, frameB);
+          ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), frameB));
+          const auto permitB = manager.ReserveVideoPresentationPermit(
+              ticketB, Access::ExactIssueOutput(ticketB, 2, 1), 4002);
+          ASSERT_TRUE(permitB);
+          ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitB));
+          manager.FinishVideoPresentationIssue(*permitB, VideoPresentationIssueResult::ACCEPTED,
+                                               {1, 1, 1, 2, 2});
+          Access::SetOwnerIdleVideoStep(manager);
+          const auto outcomeB = discardCurrent ? VideoPresentationFeedbackOutcome::DISCARDED
+                                               : VideoPresentationFeedbackOutcome::PRESENTED;
+          EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+              4003, VideoPresentationFeedbackOutcome::PRESENTED));
+          ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+              reverseFeedback ? 4002 : 4001,
+              reverseFeedback ? outcomeB : VideoPresentationFeedbackOutcome::PRESENTED));
+          const bool earlyRetire = poolSize == 3 && !reverseFeedback &&
+                                   predecessorRequest == Request::NORMAL;
+          EXPECT_EQ(Access::IsRetiring(manager, frameA.handle), earlyRetire);
+          EXPECT_EQ(Access::Past(manager).handle.HasGeneration(), !earlyRetire);
+          ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+              reverseFeedback ? 4001 : 4002,
+              reverseFeedback ? VideoPresentationFeedbackOutcome::PRESENTED : outcomeB));
+          const bool shouldRetire = earlyRetire || (poolSize == 3 && !discardCurrent &&
+                                    predecessorRequest != Request::FRAME_ADVANCE);
+          EXPECT_EQ(Access::IsRetiring(manager, frameA.handle), shouldRetire);
+          EXPECT_EQ(Access::Past(manager).handle.HasGeneration(), !shouldRetire);
+          EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+          EXPECT_EQ(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB), !discardCurrent);
+          EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+              4001, VideoPresentationFeedbackOutcome::PRESENTED));
+        }
+      }
+    }
+  }
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
+     PhysicallyPresentedCurrentRetiresSupersededUnpresentedPast)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  using Request = CRenderManager::PresentationRequestType;
+  for (const auto request : {Request::NORMAL, Request::RECOVERY, Request::FRAME_ADVANCE})
+  {
+    for (const bool submitPast : {false, true})
+    {
+      for (const bool discardCurrent : {false, true})
+      {
+        for (const int poolSize : {3, 4})
+        {
+          SCOPED_TRACE(::testing::Message() << static_cast<int>(request) << submitPast
+                                           << discardCurrent << poolSize);
+          CDVDClock clock;
+          clock.SetTimelineGeneration(1);
+          CRenderManager manager(clock, nullptr);
+          Access::ConfigurePool(manager, poolSize);
+          auto a = Access::MakeFrame(1, 50, 0.0, FS_NONE, Access::SingleMethod(), request);
+          const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+          Access::SetCurrent(manager, a);
+          if (submitPast)
+          {
+            const auto permitA = manager.ReserveVideoPresentationPermit(
+                ticketA, Access::ExactIssueOutput(ticketA, 1, 0), 4101);
+            ASSERT_TRUE(permitA);
+            ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitA));
+            manager.FinishVideoPresentationIssue(*permitA, VideoPresentationIssueResult::ACCEPTED,
+                                                 {1, 1, 1, 1, 1});
+          }
+          auto b = Access::MakeFrame(2, 51);
+          const auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+          Access::SetQueued(manager, b);
+          ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), b));
+          const auto permitB = manager.ReserveVideoPresentationPermit(
+              ticketB, Access::ExactIssueOutput(ticketB, 2, 1), 4102);
+          ASSERT_TRUE(permitB);
+          ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitB));
+          manager.FinishVideoPresentationIssue(*permitB, VideoPresentationIssueResult::ACCEPTED,
+                                               {1, 1, 1, 2, 2});
+          Access::SetOwnerIdleVideoStep(manager);
+          EXPECT_FALSE(manager.ObserveUnsubmittedRetainedVideoPredecessor(a.identity));
+          EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+          ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+              4102, discardCurrent ? VideoPresentationFeedbackOutcome::DISCARDED
+                                   : VideoPresentationFeedbackOutcome::PRESENTED));
+          const bool shouldRetire = poolSize == 3 && !discardCurrent &&
+                                    request != Request::FRAME_ADVANCE;
+          EXPECT_EQ(Access::IsRetiring(manager, a.handle), shouldRetire && !submitPast);
+          if (submitPast)
+          {
+            // A submitted PAST remains owned until its exact feedback resolves.
+            EXPECT_EQ(Access::Past(manager).handle, a.handle);
+            ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+                4101, VideoPresentationFeedbackOutcome::DISCARDED));
+          }
+          EXPECT_EQ(Access::IsRetiring(manager, a.handle), shouldRetire);
+          EXPECT_EQ(Access::Past(manager).handle.HasGeneration(), !shouldRetire);
+          EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+          EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+          EXPECT_EQ(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB), !discardCurrent);
+        }
+      }
+    }
+  }
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
+     AcceptedCurrentRetiresStarvedSupersededPastBeforeFeedback)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  using Request = CRenderManager::PresentationRequestType;
+  for (const bool advanceOwnerStep : {false, true})
+  {
+    for (const bool discardCurrent : {false, true})
+    {
+      CDVDClock clock;
+      clock.SetTimelineGeneration(1);
+      CRenderManager manager(clock, nullptr);
+      Access::ConfigurePool(manager, 3);
+      auto a = Access::MakeFrame(1, 50, 0.0, FS_NONE, Access::SingleMethod(), Request::NORMAL);
+      const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+      Access::SetCurrent(manager, a);
+      auto b = Access::MakeFrame(2, 51);
+      const auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+      Access::SetQueued(manager, b);
+      ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), b));
+      const auto permit = manager.ReserveVideoPresentationPermit(
+          ticketB, Access::ExactIssueOutput(ticketB, 2, 1), 4201);
+      ASSERT_TRUE(permit);
+      ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+      Access::SetOwnerIdleVideoStep(manager);
+      if (advanceOwnerStep)
+        Access::SetOwnerFrameStep(manager);
+      manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                           {1, 1, 1, 2, 2});
+      if (advanceOwnerStep)
+      {
+        EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+        ASSERT_TRUE(manager.ProgressOwnerSubmittedVideoStep(ticketB));
+      }
+      EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+      EXPECT_FALSE(Access::Past(manager).handle.HasGeneration());
+      EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+      EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+      EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+      EXPECT_EQ(manager.GetVideoPresentationPermitState(*permit),
+                VideoPresentationPermitState::SUBMITTED);
+      // Feedback still belongs to CURRENT even though PAST is retiring.
+      ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+          permit->feedbackId, discardCurrent ? VideoPresentationFeedbackOutcome::DISCARDED
+                                             : VideoPresentationFeedbackOutcome::PRESENTED));
+      EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+      EXPECT_EQ(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB), !discardCurrent);
+      EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+          permit->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+    }
+  }
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
+     EarlyPastRetirementRequiresExactAcceptedIssueAndNoLivePredecessor)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  using Request = CRenderManager::PresentationRequestType;
+  enum class Blocker
+  {
+    FREE_SLOT, PAST_RESERVED, PAST_SUBMITTED, OUTPUT_LEASE, INPUT_TOKEN,
+    PAST_PRESENTED_REPAINT_RESERVED, RECOVERY, FRAME_ADVANCE, DIFFERENT_LINEAGE,
+    UNCERTAIN_CURRENT, REJECTED_CURRENT, INVALID_ATTEMPT, NON_IDLE, FORCED, REEXECUTION
+  };
+  for (const auto blocker : {Blocker::FREE_SLOT, Blocker::PAST_RESERVED, Blocker::PAST_SUBMITTED,
+                             Blocker::OUTPUT_LEASE, Blocker::INPUT_TOKEN, Blocker::PAST_PRESENTED_REPAINT_RESERVED,
+                             Blocker::RECOVERY, Blocker::FRAME_ADVANCE, Blocker::DIFFERENT_LINEAGE,
+                             Blocker::UNCERTAIN_CURRENT, Blocker::REJECTED_CURRENT,
+                             Blocker::INVALID_ATTEMPT, Blocker::NON_IDLE, Blocker::FORCED,
+                             Blocker::REEXECUTION})
+  {
+    SCOPED_TRACE(static_cast<int>(blocker));
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CRenderManager manager(clock, nullptr);
+    Access::ConfigurePool(manager, blocker == Blocker::FREE_SLOT ? 4 : 3);
+    auto a = Access::MakeFrame(1, 50, 0.0, FS_NONE, Access::SingleMethod(),
+        blocker == Blocker::RECOVERY ? Request::RECOVERY :
+        blocker == Blocker::FRAME_ADVANCE ? Request::FRAME_ADVANCE : Request::NORMAL);
+    const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+    Access::SetCurrent(manager, a);
+    std::optional<VideoPresentationPermit> permitA;
+    std::optional<VideoPresentationOutputRetentionLease> retainedOutput;
+    std::shared_ptr<VideoPresentationCandidateInputRetentionLeaseToken> retainedInput;
+    if (blocker == Blocker::PAST_RESERVED || blocker == Blocker::PAST_SUBMITTED ||
+        blocker == Blocker::PAST_PRESENTED_REPAINT_RESERVED)
+    {
+      permitA = manager.ReserveVideoPresentationPermit(
+          ticketA, Access::ExactIssueOutput(ticketA, 1, 0), 4301);
+      ASSERT_TRUE(permitA);
+      if (blocker != Blocker::PAST_RESERVED)
+      {
+        ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitA));
+        manager.FinishVideoPresentationIssue(*permitA, VideoPresentationIssueResult::ACCEPTED,
+                                             {1, 1, 1, 1, 1});
+      }
+      if (blocker == Blocker::PAST_PRESENTED_REPAINT_RESERVED)
+      {
+        ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+            permitA->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+        ASSERT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+        permitA = manager.ReserveVideoPresentationPermit(
+            ticketA, Access::ExactIssueOutput(ticketA, 2, 1), 4303);
+        ASSERT_TRUE(permitA);
+      }
+    }
+    if (blocker == Blocker::OUTPUT_LEASE)
+    {
+      auto output = Access::ExactIssueOutput(ticketA, 1, 0);
+      output.completionTimelineValue = 1;
+      output.outputTransformGeneration = 1;
+      retainedOutput = manager.RetainVideoPresentationOutput(ticketA, output);
+      ASSERT_TRUE(retainedOutput);
+    }
+    if (blocker == Blocker::INPUT_TOKEN)
+      retainedInput = Access::HoldCandidateInputToken(manager, ticketA);
+    auto b = Access::MakeFrame(2, 51);
+    auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+    if (blocker == Blocker::DIFFERENT_LINEAGE)
+    {
+      ++ticketB.runtimeGeneration;
+      b.workTicket = ticketB;
+    }
+    Access::SetQueued(manager, b);
+    ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), b));
+    const auto permit = manager.ReserveVideoPresentationPermit(
+        ticketB, Access::ExactIssueOutput(ticketB, 2, 1), 4302);
+    ASSERT_TRUE(permit);
+    ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+    Access::SetOwnerIdleVideoStep(manager);
+    if (blocker == Blocker::NON_IDLE)
+      Access::SetOwnerFrameStep(manager);
+    if (blocker == Blocker::FORCED)
+      Access::SetForceNext(manager, true);
+    if (blocker == Blocker::REEXECUTION)
+      Access::RequestProcessingReexecution(manager);
+    const auto result = blocker == Blocker::UNCERTAIN_CURRENT
+        ? VideoPresentationIssueResult::UNCERTAIN
+        : blocker == Blocker::REJECTED_CURRENT
+            ? VideoPresentationIssueResult::DEFINITIVELY_NOT_SUBMITTED
+            : VideoPresentationIssueResult::ACCEPTED;
+    manager.FinishVideoPresentationIssue(*permit, result,
+        blocker == Blocker::INVALID_ATTEMPT || blocker == Blocker::REJECTED_CURRENT
+            ? VideoPresentationNativeAttemptIdentity{}
+            : VideoPresentationNativeAttemptIdentity{1, 1, 1, 2, 2});
+    EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+    EXPECT_EQ(Access::Past(manager).workTicket, std::optional{ticketA});
+    EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+    EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+    if (blocker == Blocker::PAST_SUBMITTED)
+    {
+      EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitA),
+                VideoPresentationPermitState::SUBMITTED);
+    }
+    if (blocker == Blocker::PAST_RESERVED ||
+        blocker == Blocker::PAST_PRESENTED_REPAINT_RESERVED)
+    {
+      EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitA),
+                VideoPresentationPermitState::RESERVED);
+    }
+  }
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
+     AcceptedCurrentRetiresPreviouslyPresentedPastBeforeFeedback)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  using Request = CRenderManager::PresentationRequestType;
+  for (const bool advanceOwnerStep : {false, true})
+  {
+    for (const bool discardCurrent : {false, true})
+    {
+      CDVDClock clock;
+      clock.SetTimelineGeneration(1);
+      CRenderManager manager(clock, nullptr);
+      Access::ConfigurePool(manager, 3);
+      auto a = Access::MakeFrame(1, 50, 0.0, FS_NONE, Access::SingleMethod(), Request::NORMAL);
+      const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+      Access::SetCurrent(manager, a);
+      const auto permitA = manager.ReserveVideoPresentationPermit(
+          ticketA, Access::ExactIssueOutput(ticketA, 1, 0), 4401);
+      ASSERT_TRUE(permitA);
+      ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitA));
+      manager.FinishVideoPresentationIssue(*permitA, VideoPresentationIssueResult::ACCEPTED,
+                                           {1, 1, 1, 1, 1});
+      ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+          permitA->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+      ASSERT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+      auto b = Access::MakeFrame(2, 51);
+      const auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+      Access::SetQueued(manager, b);
+      ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), b));
+      ASSERT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+      const auto permitB = manager.ReserveVideoPresentationPermit(
+          ticketB, Access::ExactIssueOutput(ticketB, 2, 1), 4402);
+      ASSERT_TRUE(permitB);
+      ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitB));
+      Access::SetOwnerIdleVideoStep(manager);
+      if (advanceOwnerStep)
+        Access::SetOwnerFrameStep(manager);
+      manager.FinishVideoPresentationIssue(*permitB, VideoPresentationIssueResult::ACCEPTED,
+                                           {1, 1, 1, 2, 2});
+      if (advanceOwnerStep)
+      {
+        EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+        ASSERT_TRUE(manager.ProgressOwnerSubmittedVideoStep(ticketB));
+      }
+      EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+      EXPECT_FALSE(Access::Past(manager).handle.HasGeneration());
+      EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+      EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+      EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitB),
+                VideoPresentationPermitState::SUBMITTED);
+      EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+          permitA->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+      ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+          permitB->feedbackId, discardCurrent ? VideoPresentationFeedbackOutcome::DISCARDED
+                                              : VideoPresentationFeedbackOutcome::PRESENTED));
+      EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+      EXPECT_EQ(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB), !discardCurrent);
+      if (discardCurrent)
+      {
+        // Repaint the still-current successor, never resurrect the retired input.
+        const auto retry = manager.ReserveVideoPresentationPermit(
+            ticketB, Access::ExactIssueOutput(ticketB, 3, 2), 4403);
+        ASSERT_TRUE(retry);
+        ASSERT_TRUE(manager.BeginVideoPresentationIssue(*retry));
+        manager.FinishVideoPresentationIssue(*retry, VideoPresentationIssueResult::ACCEPTED,
+                                             {1, 1, 1, 3, 3});
+        ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+            retry->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+        EXPECT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+        EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+      }
+    }
+  }
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
+     TerminalPastFeedbackReconsidersAcceptedCurrentBeforeItsFeedback)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  using Request = CRenderManager::PresentationRequestType;
+  for (const bool discardPast : {false, true})
+  {
+    for (const bool discardCurrent : {false, true})
+    {
+      for (const bool feedbackBeforeOwnerIdle : {false, true})
+      {
+        SCOPED_TRACE(::testing::Message() << discardPast << discardCurrent
+                                         << feedbackBeforeOwnerIdle);
+        CDVDClock clock;
+        clock.SetTimelineGeneration(1);
+        CRenderManager manager(clock, nullptr);
+        Access::ConfigurePool(manager, 3);
+        auto a = Access::MakeFrame(1, 50, 0.0, FS_NONE, Access::SingleMethod(), Request::NORMAL);
+        const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+        Access::SetCurrent(manager, a);
+        const auto permitA = manager.ReserveVideoPresentationPermit(
+            ticketA, Access::ExactIssueOutput(ticketA, 1, 0), 4501);
+        ASSERT_TRUE(permitA);
+        ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitA));
+        manager.FinishVideoPresentationIssue(*permitA, VideoPresentationIssueResult::ACCEPTED,
+                                             {1, 1, 1, 1, 1});
+        auto b = Access::MakeFrame(2, 51);
+        const auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+        Access::SetQueued(manager, b);
+        ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), b));
+        const auto permitB = manager.ReserveVideoPresentationPermit(
+            ticketB, Access::ExactIssueOutput(ticketB, 2, 1), 4502);
+        ASSERT_TRUE(permitB);
+        ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitB));
+        Access::SetOwnerIdleVideoStep(manager);
+        if (feedbackBeforeOwnerIdle)
+          Access::SetOwnerFrameStep(manager);
+        manager.FinishVideoPresentationIssue(*permitB, VideoPresentationIssueResult::ACCEPTED,
+                                             {1, 1, 1, 2, 2});
+        EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+        EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitA),
+                  VideoPresentationPermitState::SUBMITTED);
+        EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+            4599, VideoPresentationFeedbackOutcome::PRESENTED));
+        EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+        ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+            permitA->feedbackId, discardPast ? VideoPresentationFeedbackOutcome::DISCARDED
+                                              : VideoPresentationFeedbackOutcome::PRESENTED));
+        if (feedbackBeforeOwnerIdle)
+        {
+          EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+          ASSERT_TRUE(manager.ProgressOwnerSubmittedVideoStep(ticketB));
+        }
+        EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+        EXPECT_FALSE(Access::Past(manager).handle.HasGeneration());
+        EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+        EXPECT_EQ(Access::NativeSubmissionFrontier(manager), std::optional{ticketB});
+        EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitB),
+                  VideoPresentationPermitState::SUBMITTED);
+        EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+        EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+            permitA->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+        ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+            permitB->feedbackId, discardCurrent ? VideoPresentationFeedbackOutcome::DISCARDED
+                                                : VideoPresentationFeedbackOutcome::PRESENTED));
+        EXPECT_EQ(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB), !discardCurrent);
+        EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+        if (discardCurrent)
+        {
+          const auto retry = manager.ReserveVideoPresentationPermit(
+              ticketB, Access::ExactIssueOutput(ticketB, 3, 2), 4503);
+          ASSERT_TRUE(retry);
+          ASSERT_TRUE(manager.BeginVideoPresentationIssue(*retry));
+          manager.FinishVideoPresentationIssue(*retry, VideoPresentationIssueResult::ACCEPTED,
+                                               {1, 1, 1, 3, 3});
+          ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+              retry->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+          EXPECT_TRUE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+          EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+        }
+      }
+    }
+  }
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
+     TerminalPastFeedbackPreservesNativeFrontierRetirementBlockers)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  using Request = CRenderManager::PresentationRequestType;
+  enum class Blocker { FREE_SLOT, INPUT_TOKEN, UNCERTAIN_CURRENT, RECOVERY, FRAME_ADVANCE,
+                       REEXECUTION, UNCERTAIN_PAST_WITHOUT_ATTEMPT };
+  for (const auto blocker : {Blocker::FREE_SLOT, Blocker::INPUT_TOKEN, Blocker::UNCERTAIN_CURRENT,
+                             Blocker::RECOVERY, Blocker::FRAME_ADVANCE, Blocker::REEXECUTION,
+                             Blocker::UNCERTAIN_PAST_WITHOUT_ATTEMPT})
+  {
+    SCOPED_TRACE(static_cast<int>(blocker));
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CRenderManager manager(clock, nullptr);
+    Access::ConfigurePool(manager, blocker == Blocker::FREE_SLOT ? 4 : 3);
+    auto a = Access::MakeFrame(1, 50, 0.0, FS_NONE, Access::SingleMethod(),
+        blocker == Blocker::RECOVERY ? Request::RECOVERY :
+        blocker == Blocker::FRAME_ADVANCE ? Request::FRAME_ADVANCE : Request::NORMAL);
+    const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+    Access::SetCurrent(manager, a);
+    const auto permitA = manager.ReserveVideoPresentationPermit(
+        ticketA, Access::ExactIssueOutput(ticketA, 1, 0), 4601);
+    ASSERT_TRUE(permitA);
+    ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitA));
+    const bool uncertainPast = blocker == Blocker::UNCERTAIN_PAST_WITHOUT_ATTEMPT;
+    manager.FinishVideoPresentationIssue(*permitA,
+        uncertainPast ? VideoPresentationIssueResult::UNCERTAIN : VideoPresentationIssueResult::ACCEPTED,
+        uncertainPast ? VideoPresentationNativeAttemptIdentity{} :
+                        VideoPresentationNativeAttemptIdentity{1, 1, 1, 1, 1});
+    // An unresolved ambiguous predecessor may prevent newer issue entirely.
+    // In that case prove it cannot be terminalised by an ID-only feedback.
+    if (uncertainPast)
+    {
+      EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(
+          permitA->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+      EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitA),
+                VideoPresentationPermitState::UNCERTAIN_SUBMISSION);
+      EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+      continue;
+    }
+    std::shared_ptr<VideoPresentationCandidateInputRetentionLeaseToken> retainedInput;
+    if (blocker == Blocker::INPUT_TOKEN)
+      retainedInput = Access::HoldCandidateInputToken(manager, ticketA);
+    auto b = Access::MakeFrame(2, 51);
+    const auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+    Access::SetQueued(manager, b);
+    ASSERT_TRUE(Access::RetainModelCurrent(manager, Access::Current(manager), b));
+    const auto permitB = manager.ReserveVideoPresentationPermit(
+        ticketB, Access::ExactIssueOutput(ticketB, 2, 1), 4602);
+    ASSERT_TRUE(permitB);
+    ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitB));
+    Access::SetOwnerIdleVideoStep(manager);
+    if (blocker == Blocker::REEXECUTION)
+      Access::RequestProcessingReexecution(manager);
+    manager.FinishVideoPresentationIssue(*permitB,
+        blocker == Blocker::UNCERTAIN_CURRENT ? VideoPresentationIssueResult::UNCERTAIN
+                                             : VideoPresentationIssueResult::ACCEPTED,
+        {1, 1, 1, 2, 2});
+    ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+        permitA->feedbackId, VideoPresentationFeedbackOutcome::PRESENTED));
+    EXPECT_FALSE(Access::IsRetiring(manager, a.handle));
+    EXPECT_EQ(Access::Past(manager).workTicket, std::optional{ticketA});
+    EXPECT_EQ(Access::Current(manager).workTicket, std::optional{ticketB});
+    EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketB));
+    EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitB),
+              blocker == Blocker::UNCERTAIN_CURRENT ? VideoPresentationPermitState::UNCERTAIN_SUBMISSION
+                                                   : VideoPresentationPermitState::SUBMITTED);
+  }
+}
+
+TEST(TestRenderManagerNativePresentationIssue,
      DiscardedAndInvalidatedFeedbackDoNotProveRetainedPresentation)
 {
   using namespace KODI::VIDEO;
@@ -6979,6 +7569,88 @@ TEST(TestRenderManagerPreparationSnapshot, QueuedTicketGetsExactSourceGeometryWi
       << "authentic selection preserves matching preparation facts for adoption";
 
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+}
+
+TEST(TestRenderManagerPreparationSnapshot, RetainedContinuationRequiresExactUnsubmittedAuthority)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  for (const bool submitNewer : {false, true})
+  {
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                     RendererSubmissionCapacity::AVAILABLE);
+    CRenderManager manager(clock, nullptr);
+    struct RendererReset
+    {
+      CRenderManager& manager;
+      ~RendererReset() { static_cast<void>(Access::SetRenderer(manager, nullptr)); }
+    } rendererReset{manager};
+    Access::ConfigurePool(manager, 5);
+    renderer.SetPresentationGeometry({0, 0, 1920, 1080}, {0, 0, 1920, 1080},
+                                     {0, 0, 1920, 1080}, 0);
+    ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+    Access::ObserveInitialSemanticGeometry(manager, renderer);
+    Access::SetConfigured(manager, true);
+    RendererPresentationCapabilities capabilities;
+    capabilities.rendererExecutionGeneration = Access::RendererExecutionGeneration(manager);
+    Access::PublishRendererCapabilities(manager, capabilities);
+
+    auto a = Access::MakeFrame(1, 186, 0.0);
+    a.sourceDisplayGeometry.sampleAspectRatio = {1, 1, VideoSourceFactOrigin::STREAM};
+    a.sourceDisplayGeometry.streamDisplayAspect = 16.0 / 9.0;
+    a.sourceDisplayGeometry.streamDisplayAspectOrigin = VideoSourceFactOrigin::STREAM;
+    a.sourceDisplayGeometry.orientationOrigin = VideoSourceFactOrigin::STREAM;
+    auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+    ticketA.rendererExecutionGeneration = capabilities.rendererExecutionGeneration;
+    a.workTicket = ticketA;
+    Access::SetCurrent(manager, a);
+    const auto prepared = manager.GetVideoPresentationPreparationSnapshot(ticketA);
+    ASSERT_TRUE(prepared);
+    EXPECT_TRUE(manager.ValidateVideoPresentationPreparationSnapshot(*prepared));
+    EXPECT_FALSE(manager.ValidateRetainedVideoPresentationPreparationSnapshot(*prepared));
+
+    auto b = Access::MakeFrame(2, 187, 40000.0);
+    auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+    ticketB.rendererExecutionGeneration = capabilities.rendererExecutionGeneration;
+    b.workTicket = ticketB;
+    Access::SetQueued(manager, b);
+    const auto scheduler = Access::SchedulerSnapshot(manager, 40000.0);
+    ASSERT_TRUE(scheduler);
+    PresentationDecision decision;
+    decision.type = PresentationDecisionType::PRESENT;
+    decision.reason = PresentationDecisionReason::DUE;
+    decision.selected = scheduler->queue.front();
+    ASSERT_EQ(Access::ApplySchedulerDecision(manager, *scheduler, decision), Access::Applied());
+    ASSERT_EQ(Access::Past(manager).handle, a.handle);
+    ASSERT_EQ(manager.ObserveUnsubmittedRetainedVideoPredecessor(a.identity), std::optional{ticketA});
+    EXPECT_FALSE(manager.GetVideoPresentationPreparationSnapshot(ticketA));
+    EXPECT_FALSE(manager.GetVideoPresentationPreparationSnapshot(ticketA, true));
+    EXPECT_FALSE(manager.ValidateVideoPresentationPreparationSnapshot(*prepared));
+    EXPECT_TRUE(manager.ValidateRetainedVideoPresentationPreparationSnapshot(*prepared));
+
+    auto wrongTicket = *prepared;
+    ++wrongTicket.workTicket.identity.value;
+    EXPECT_FALSE(manager.ValidateRetainedVideoPresentationPreparationSnapshot(wrongTicket));
+    Access::SetForceNext(manager, true);
+    EXPECT_FALSE(manager.ValidateRetainedVideoPresentationPreparationSnapshot(*prepared));
+    Access::SetForceNext(manager, false);
+    EXPECT_TRUE(manager.ValidateRetainedVideoPresentationPreparationSnapshot(*prepared));
+
+    const auto issued = submitNewer ? ticketB : ticketA;
+    const auto output = Access::ExactIssueOutput(issued, 1, 1);
+    const auto permit = manager.ReserveVideoPresentationPermit(issued, output, 9187);
+    ASSERT_TRUE(permit);
+    ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+    manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                         {1, 1, 1, 1, 1});
+    EXPECT_FALSE(manager.ValidateRetainedVideoPresentationPreparationSnapshot(*prepared));
+    EXPECT_TRUE(manager.ObserveVideoPresentationFeedback(9187,
+                                                         VideoPresentationFeedbackOutcome::PRESENTED));
+    clock.SetTimelineGeneration(2);
+    EXPECT_FALSE(manager.ValidateRetainedVideoPresentationPreparationSnapshot(*prepared));
+  }
 }
 
 TEST(TestRenderManagerPreparationSnapshot, RejectsSemanticAndTimelineRevocation)
@@ -19104,6 +19776,565 @@ TEST(TestRenderManagerSchedulerBoundary, ExactWorkOutputDispositionTracksNearDue
   EXPECT_EQ(revoked.reason, VideoPresentationEligibilityReason::TIMELINE_INVALIDATED);
 }
 
+TEST(TestRenderManagerSchedulerBoundary,
+     OrdinaryDueRetainsExactUnpresentedCurrentOutputWithoutInventingInitialPast)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+
+  auto first = Access::MakeFrame(1, 151, 40.0);
+  const auto firstTicket = Access::AttachIssueTicket(manager, first, 1);
+  Access::SetQueued(manager, first);
+  auto snapshot = Access::SchedulerSnapshot(manager, 40.0);
+  ASSERT_TRUE(snapshot);
+  ASSERT_FALSE(snapshot->current);
+  KODI::VIDEO::PresentationDecision decision;
+  decision.type = PresentationDecisionType::PRESENT;
+  decision.reason = PresentationDecisionReason::DUE;
+  decision.selected = snapshot->queue.front();
+  ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, decision), Access::Applied());
+  EXPECT_EQ(Access::Current(manager).handle, first.handle);
+  EXPECT_FALSE(Access::Past(manager).handle.HasGeneration());
+  EXPECT_EQ(Access::PastSlotCount(manager), 0);
+
+  const auto currentOutput = Access::ExactIssueOutput(
+      firstTicket, 1, static_cast<uint64_t>(first.handle.index));
+  ASSERT_EQ(manager.GetVideoPresentationOutputDisposition(firstTicket, currentOutput).state,
+            VideoPresentationEligibilityState::ELIGIBLE)
+      << "the first current source has a valid ticket but no completed GPU target";
+
+  auto successor = Access::MakeFrame(2, 152, 80.0);
+  const auto successorTicket = Access::AttachIssueTicket(manager, successor, 2);
+  Access::SetQueued(manager, successor);
+  snapshot = Access::SchedulerSnapshot(manager, 40.0);
+  ASSERT_TRUE(snapshot);
+  decision.selected = snapshot->queue.front();
+  ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, decision), Access::Applied());
+
+  EXPECT_EQ(Access::Current(manager).handle, successor.handle);
+  EXPECT_EQ(Access::Past(manager).handle, first.handle);
+  EXPECT_EQ(Access::PastSlotCount(manager), 1);
+  const auto retained =
+      manager.GetVideoPresentationOutputDisposition(firstTicket, currentOutput);
+  EXPECT_EQ(retained.state, VideoPresentationEligibilityState::ELIGIBLE);
+  EXPECT_EQ(retained.reason,
+            VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING);
+  const auto selected = manager.GetVideoPresentationOutputDisposition(
+      successorTicket,
+      Access::ExactIssueOutput(successorTicket, 2,
+                               static_cast<uint64_t>(successor.handle.index)));
+  EXPECT_EQ(selected.state, VideoPresentationEligibilityState::ELIGIBLE);
+  EXPECT_EQ(selected.reason, VideoPresentationEligibilityReason::SCHEDULER_CURRENT);
+  EXPECT_DOUBLE_EQ(Access::PresentPts(manager),
+                   successor.pts - snapshot->timing.DisplayLatency());
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     OrdinaryDuePreservesOneEligiblePastAcrossOverloadWithMonotonicCadence)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 5);
+
+  auto frameA = Access::MakeFrame(1, 161, 0.0);
+  const auto ticketA = Access::AttachIssueTicket(manager, frameA, 1);
+  Access::SetCurrent(manager, frameA);
+  const auto outputA = Access::ExactIssueOutput(ticketA, 1, 1);
+  auto frameB = Access::MakeFrame(2, 162, 40.0);
+  Access::AttachIssueTicket(manager, frameB, 2);
+  Access::SetQueued(manager, frameB);
+
+  auto applyDue = [&](const auto& frame)
+  {
+    const auto snapshot = Access::SchedulerSnapshot(manager, 40.0);
+    EXPECT_TRUE(snapshot);
+    if (!snapshot)
+      return false;
+    KODI::VIDEO::PresentationDecision decision;
+    decision.type = PresentationDecisionType::PRESENT;
+    decision.reason = PresentationDecisionReason::DUE;
+    decision.selected = snapshot->queue.front();
+    return Access::ApplySchedulerDecision(manager, *snapshot, decision) == Access::Applied() &&
+           Access::Current(manager).handle == frame.handle;
+  };
+
+  ASSERT_TRUE(applyDue(frameB));
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+  const double firstPresentPts = Access::PresentPts(manager);
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketA, outputA).reason,
+            VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING);
+
+  auto frameC = Access::MakeFrame(3, 163, 80.0);
+  Access::AttachIssueTicket(manager, frameC, 3);
+  Access::SetQueued(manager, frameC);
+  ASSERT_TRUE(applyDue(frameC));
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle)
+      << "the single exact unpresented predecessor remains the native fallback";
+  EXPECT_TRUE(Access::IsRetiring(manager, frameB.handle));
+  const auto supersededB = manager.GetVideoPresentationOutputDisposition(
+      *frameB.workTicket,
+      Access::ExactIssueOutput(*frameB.workTicket, 2,
+                               static_cast<uint64_t>(frameB.handle.index)));
+  EXPECT_EQ(supersededB.state, VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE);
+  EXPECT_EQ(supersededB.reason, VideoPresentationEligibilityReason::WORK_REVOKED);
+  const double secondPresentPts = Access::PresentPts(manager);
+  EXPECT_GT(secondPresentPts, firstPresentPts);
+
+  auto frameD = Access::MakeFrame(4, 164, 120.0);
+  Access::AttachIssueTicket(manager, frameD, 4);
+  Access::SetQueued(manager, frameD);
+  ASSERT_TRUE(applyDue(frameD));
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+  EXPECT_TRUE(Access::IsRetiring(manager, frameC.handle));
+  EXPECT_EQ(Access::PastSlotCount(manager), 1);
+  EXPECT_EQ(Access::CurrentSlotCount(manager), 1);
+  EXPECT_GT(Access::PresentPts(manager), secondPresentPts);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, ExpiredPastHandsOffOnlyToExactPresentableSuccessor)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  enum class Scenario { EXPIRED, YOUNG, HIGH_REFRESH_YOUNG_SOURCE, NO_COMPLETION,
+                        FOREIGN_COMPLETION, FOREIGN_RUNTIME, LIVE_PERMIT, INPUT_LEASE, EQUAL_PTS,
+                        INVALID_OUTPUT, PROTECT_READY_REPLACEMENT };
+  for (const auto scenario : {Scenario::EXPIRED, Scenario::YOUNG, Scenario::HIGH_REFRESH_YOUNG_SOURCE,
+                             Scenario::NO_COMPLETION, Scenario::FOREIGN_COMPLETION, Scenario::FOREIGN_RUNTIME,
+                             Scenario::LIVE_PERMIT, Scenario::INPUT_LEASE, Scenario::EQUAL_PTS,
+                             Scenario::INVALID_OUTPUT, Scenario::PROTECT_READY_REPLACEMENT})
+  {
+    SCOPED_TRACE(static_cast<int>(scenario));
+    int64_t ticks = 1000000;
+    CDVDClock clock([&ticks] { return ticks; });
+    clock.SetTimelineGeneration(1);
+    CRecordingOutputCommandWinSystem window;
+    CScopedWinSystemRegistration registration(&window);
+    CRenderManager manager(clock, nullptr);
+    Access::ConfigurePool(manager, 5);
+    const double period = scenario == Scenario::HIGH_REFRESH_YOUNG_SOURCE ? 6944.0 : 40000.0;
+    const double now = clock.GetTimingSnapshot().mediaTime;
+    const auto qualify = [](auto& frame) {
+      frame.sourceColorState.classification = VideoSourceClassification::HDR10;
+      frame.colorPolicy.desiredOutput.mode = VideoOutputMode::HDR_PQ;
+      frame.colorPolicy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
+      frame.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+      frame.executionScanState = MakeVideoExecutionScanStateFromSource(frame.sourceScanState);
+      frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+      frame.fieldRequirement = MakeVideoFieldProcessingRequirement(
+          frame.sourceScanState, frame.executionScanState, frame.sourceTemporalState,
+          VideoScanDeinterlaceIntent::NONE, frame.identity, frame.pts);
+    };
+    const bool young = scenario == Scenario::YOUNG || scenario == Scenario::HIGH_REFRESH_YOUNG_SOURCE;
+    const bool chain = scenario == Scenario::PROTECT_READY_REPLACEMENT;
+    auto a = Access::MakeFrame(1, 501, now - (young ? 60000.0 : chain ? 180000.0 : 120000.0));
+    auto b = Access::MakeFrame(2, 502, now - (chain ? 100000.0 : 40000.0));
+    auto c = Access::MakeFrame(3, 503, scenario == Scenario::EQUAL_PTS ? b.pts :
+                                           now - (chain ? 60000.0 : 1000.0));
+    qualify(a);
+    qualify(b);
+    qualify(c);
+    const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+    auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+    const auto ticketC = Access::AttachIssueTicket(manager, c, 3, true);
+    if (scenario == Scenario::FOREIGN_RUNTIME)
+    {
+      ++ticketB.runtimeGeneration;
+      b.workTicket = ticketB;
+    }
+    Access::SetCurrent(manager, a);
+    Access::SetQueued(manager, b);
+    auto snapshot = Access::SchedulerSnapshot(manager, period);
+    ASSERT_TRUE(snapshot);
+    auto decision = EvaluatePresentation(*snapshot);
+    ASSERT_EQ(decision.reason, PresentationDecisionReason::DUE);
+    ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, decision), Access::Applied());
+    ASSERT_EQ(Access::Past(manager).handle, a.handle);
+    const auto outputA = Access::ExactIssueOutput(ticketA, 1, 1);
+    std::optional<VideoPresentationPermit> permit;
+    if (scenario == Scenario::LIVE_PERMIT)
+    {
+      permit = manager.ReserveVideoPresentationPermit(ticketA, outputA, 9501);
+      ASSERT_TRUE(permit);
+    }
+    std::shared_ptr<VideoPresentationCandidateInputRetentionLeaseToken> inputLease;
+    if (scenario == Scenario::INPUT_LEASE)
+      inputLease = Access::HoldCandidateInputToken(manager, ticketA);
+    // An exact producer publication without final PQ output is represented by
+    // NO_COMPLETION: this boundary cannot turn producer readiness into output readiness.
+    if (scenario != Scenario::NO_COMPLETION)
+      window.readyRetentionOutput = scenario == Scenario::FOREIGN_COMPLETION
+                                        ? Access::ExactIssueOutput(ticketC, 3, 3)
+                                        : Access::ExactIssueOutput(ticketB, 2, 2);
+    if (scenario == Scenario::INVALID_OUTPUT)
+      window.readyRetentionOutput->publicationGeneration = 0;
+    Access::SetQueued(manager, c);
+    snapshot = Access::SchedulerSnapshot(manager, period);
+    ASSERT_TRUE(snapshot);
+    decision = EvaluatePresentation(*snapshot);
+    ASSERT_EQ(decision.reason, PresentationDecisionReason::DUE);
+    ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, decision), Access::Applied());
+    ASSERT_EQ(Access::Current(manager).handle, c.handle);
+    EXPECT_EQ(Access::PastSlotCount(manager), 1);
+    EXPECT_EQ(Access::CurrentSlotCount(manager), 1);
+    if (scenario == Scenario::EXPIRED || chain)
+    {
+      EXPECT_EQ(Access::Past(manager).handle, b.handle);
+      EXPECT_TRUE(Access::IsRetiring(manager, a.handle));
+      EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketA, outputA).state,
+                VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE);
+      EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(
+                    ticketB, Access::ExactIssueOutput(ticketB, 2, 2)).reason,
+                VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING);
+      if (chain)
+      {
+        // B remains the exact presentable publication even as another already
+        // due CURRENT (C) is followed by D. Neither C's producer nor its newer
+        // PTS can displace B while B is the only ready publication.
+        auto d = Access::MakeFrame(4, 504, now - 20000.0);
+        qualify(d);
+        Access::AttachIssueTicket(manager, d, 4, true);
+        Access::SetQueued(manager, d);
+        snapshot = Access::SchedulerSnapshot(manager, period);
+        ASSERT_TRUE(snapshot);
+        decision = EvaluatePresentation(*snapshot);
+        ASSERT_EQ(decision.reason, PresentationDecisionReason::DUE);
+        ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, decision), Access::Applied());
+        EXPECT_EQ(Access::Past(manager).handle, b.handle);
+        EXPECT_EQ(Access::Current(manager).handle, d.handle);
+        EXPECT_TRUE(Access::IsRetiring(manager, c.handle));
+        EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(
+                      ticketB, *window.readyRetentionOutput).state,
+                  VideoPresentationEligibilityState::ELIGIBLE);
+        // B can still enter the ordinary native issue transaction after the
+        // further scheduler advance; the handoff did not manufacture a permit.
+        const auto retainedPermit = manager.ReserveVideoPresentationPermit(
+            ticketB, *window.readyRetentionOutput, 9502);
+        EXPECT_TRUE(retainedPermit);
+      }
+    }
+    else
+    {
+      EXPECT_EQ(Access::Past(manager).handle, a.handle);
+      EXPECT_TRUE(Access::IsRetiring(manager, b.handle));
+      EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketA, outputA).state,
+                VideoPresentationEligibilityState::ELIGIBLE);
+    }
+  }
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     RetainedNativePastSurvivesCompatibilityPassAndNonRevokingSelection)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  int64_t ticks = 1000000;
+  CDVDClock clock([&ticks] { return ticks; });
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 5);
+
+  const double startPts = clock.GetTimingSnapshot().mediaTime;
+  auto frameA = Access::MakeFrame(1, 181, startPts - 40000.0);
+  const auto ticketA = Access::AttachIssueTicket(manager, frameA, 1);
+  Access::SetCurrent(manager, frameA);
+  const auto outputA = Access::ExactIssueOutput(ticketA, 1, 1);
+  auto frameB = Access::MakeFrame(2, 182, startPts);
+  Access::AttachIssueTicket(manager, frameB, 2);
+  Access::SetQueued(manager, frameB);
+  auto snapshot = Access::SchedulerSnapshot(manager, 40000.0);
+  ASSERT_TRUE(snapshot);
+  const auto due = EvaluatePresentation(*snapshot);
+  ASSERT_EQ(due.type, PresentationDecisionType::PRESENT);
+  ASSERT_EQ(due.reason, PresentationDecisionReason::DUE);
+  ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, due), Access::Applied());
+  ASSERT_EQ(Access::Past(manager).handle, frameA.handle);
+
+  // Render and FrameMove share this cleanup. Neither constitutes native issue.
+  Access::RetirePastAfterCompatibilityPass(manager);
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketA, outputA).state,
+            VideoPresentationEligibilityState::ELIGIBLE);
+
+  snapshot = Access::SchedulerSnapshot(manager, 40000.0);
+  ASSERT_TRUE(snapshot);
+  const auto empty = EvaluatePresentation(*snapshot);
+  ASSERT_EQ(empty.type, PresentationDecisionType::REQUEST_BUFFER);
+  ASSERT_EQ(empty.reason, PresentationDecisionReason::STARVATION);
+  EXPECT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, empty), Access::NoAction());
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+
+  auto frameC = Access::MakeFrame(3, 183, snapshot->timing.MediaTime() + 1000000.0);
+  const auto ticketC = Access::AttachIssueTicket(manager, frameC, 3);
+  Access::SetQueued(manager, frameC);
+  snapshot = Access::SchedulerSnapshot(manager, 40000.0);
+  ASSERT_TRUE(snapshot);
+  const auto early = EvaluatePresentation(*snapshot);
+  ASSERT_EQ(early.type, PresentationDecisionType::WAIT);
+  ASSERT_EQ(early.reason, PresentationDecisionReason::EARLY);
+  EXPECT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, early), Access::NoAction());
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+
+  // Advance the actual scheduler clock to 20 ms before C becomes due.
+  ticks += static_cast<int64_t>(clock.GetFrequency() * 0.98);
+  snapshot = Access::SchedulerSnapshot(manager, 40000.0);
+  ASSERT_TRUE(snapshot);
+  const auto nearDue = EvaluatePresentation(*snapshot);
+  ASSERT_EQ(nearDue.type, PresentationDecisionType::PRESENT);
+  ASSERT_EQ(nearDue.reason, PresentationDecisionReason::NEAR_DUE);
+  ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, nearDue), Access::Applied());
+  EXPECT_EQ(Access::Current(manager).handle, frameC.handle);
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+  EXPECT_EQ(Access::PastSlotCount(manager), 1);
+  EXPECT_TRUE(Access::IsRetiring(manager, frameB.handle));
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketA, outputA).state,
+            VideoPresentationEligibilityState::ELIGIBLE);
+
+  const auto outputC = Access::ExactIssueOutput(ticketC, 3, 3);
+  const auto permitC = manager.ReserveVideoPresentationPermit(ticketC, outputC, 5183);
+  ASSERT_TRUE(permitC);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitC));
+  manager.FinishVideoPresentationIssue(*permitC, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 3, 3});
+  ASSERT_EQ(Access::NativeSubmissionFrontier(manager), std::optional{ticketC});
+  Access::RetirePastAfterCompatibilityPass(manager);
+  EXPECT_FALSE(Access::Past(manager).handle.HasGeneration());
+  EXPECT_TRUE(Access::IsRetiring(manager, frameA.handle));
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketA, outputA).reason,
+            VideoPresentationEligibilityReason::OUTPUT_FRONTIER_REJECTED);
+  EXPECT_FALSE(manager.ReserveVideoPresentationPermit(ticketA, outputA, 5181));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, NativeSubmittedPastHandsOffRetentionWithoutFeedback)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  enum class Scenario
+  {
+    ACCEPTED_THEN_PRESENTED,
+    ACCEPTED_THEN_DISCARDED,
+    RESERVED,
+    UNCERTAIN,
+    DEFINITIVELY_NOT_SUBMITTED,
+    DISCARDED_BEFORE_SELECTION,
+    ACCEPTED_WITH_UNTICKETED_CURRENT,
+  };
+  for (const bool pq : {false, true})
+  {
+    for (const auto scenario : {Scenario::ACCEPTED_THEN_PRESENTED,
+                                Scenario::ACCEPTED_THEN_DISCARDED, Scenario::RESERVED,
+                                Scenario::UNCERTAIN, Scenario::DEFINITIVELY_NOT_SUBMITTED,
+                                Scenario::DISCARDED_BEFORE_SELECTION,
+                                Scenario::ACCEPTED_WITH_UNTICKETED_CURRENT})
+    {
+      SCOPED_TRACE(static_cast<int>(scenario));
+      SCOPED_TRACE(pq);
+      int64_t ticks = 1000000;
+      CDVDClock clock([&ticks] { return ticks; });
+      clock.SetTimelineGeneration(1);
+      CRenderManager manager(clock, nullptr);
+      Access::ConfigurePool(manager, 5);
+      const auto start = clock.GetTimingSnapshot().mediaTime;
+      auto frameA = Access::MakeFrame(1, 186, start - 40000.0);
+      const auto ticketA = Access::AttachIssueTicket(manager, frameA, 1, pq);
+      Access::SetCurrent(manager, frameA);
+      auto frameB = Access::MakeFrame(2, 187, start);
+      if (scenario != Scenario::ACCEPTED_WITH_UNTICKETED_CURRENT)
+        Access::AttachIssueTicket(manager, frameB, 2, pq);
+      Access::SetQueued(manager, frameB);
+      auto snapshot = Access::SchedulerSnapshot(manager, 40000.0);
+      ASSERT_TRUE(snapshot);
+      const auto first = EvaluatePresentation(*snapshot);
+      ASSERT_EQ(first.type, PresentationDecisionType::PRESENT);
+      ASSERT_EQ(first.reason, PresentationDecisionReason::DUE);
+      ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, first), Access::Applied());
+      ASSERT_EQ(Access::Past(manager).handle, frameA.handle);
+      const auto outputA = Access::ExactIssueOutput(ticketA, 1, 1);
+      const auto permitA = manager.ReserveVideoPresentationPermit(ticketA, outputA, 5186);
+      ASSERT_TRUE(permitA);
+      if (scenario != Scenario::RESERVED)
+      {
+        ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitA));
+        const auto issue = scenario == Scenario::UNCERTAIN
+                               ? VideoPresentationIssueResult::UNCERTAIN
+                           : scenario == Scenario::DEFINITIVELY_NOT_SUBMITTED
+                               ? VideoPresentationIssueResult::DEFINITIVELY_NOT_SUBMITTED
+                               : VideoPresentationIssueResult::ACCEPTED;
+        manager.FinishVideoPresentationIssue(*permitA, issue, {1, 1, 1, 1, 1});
+        if (scenario == Scenario::DISCARDED_BEFORE_SELECTION)
+          ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
+              5186, VideoPresentationFeedbackOutcome::DISCARDED));
+      }
+      ticks += static_cast<int64_t>(clock.GetFrequency() * 0.04);
+      auto frameC = Access::MakeFrame(3, 188, clock.GetTimingSnapshot().mediaTime);
+      Access::AttachIssueTicket(manager, frameC, 3, pq);
+      Access::SetQueued(manager, frameC);
+      snapshot = Access::SchedulerSnapshot(manager, 40000.0);
+      ASSERT_TRUE(snapshot);
+      const auto second = EvaluatePresentation(*snapshot);
+      ASSERT_EQ(second.type, PresentationDecisionType::PRESENT);
+      ASSERT_EQ(second.reason, PresentationDecisionReason::DUE);
+      ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, second), Access::Applied());
+      ASSERT_EQ(Access::Current(manager).handle, frameC.handle);
+      ASSERT_EQ(Access::PastSlotCount(manager), 1);
+      ASSERT_EQ(Access::CurrentSlotCount(manager), 1);
+      const bool handoff = scenario == Scenario::ACCEPTED_THEN_PRESENTED ||
+                           scenario == Scenario::ACCEPTED_THEN_DISCARDED;
+      if (handoff)
+      {
+        ASSERT_TRUE(frameB.workTicket);
+        EXPECT_EQ(Access::Past(manager).handle, frameB.handle);
+        EXPECT_TRUE(Access::IsRetiring(manager, frameA.handle));
+        EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitA),
+                  VideoPresentationPermitState::SUBMITTED);
+        EXPECT_EQ(Access::NativeSubmissionFrontier(manager), std::optional{ticketA});
+        EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticketA));
+        const auto dispositionB = manager.GetVideoPresentationOutputDisposition(
+            *frameB.workTicket, Access::ExactIssueOutput(*frameB.workTicket, 2, 2));
+        EXPECT_EQ(dispositionB.state, VideoPresentationEligibilityState::ELIGIBLE);
+        EXPECT_EQ(dispositionB.reason,
+                  VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING);
+        const auto feedback = scenario == Scenario::ACCEPTED_THEN_PRESENTED
+                                  ? VideoPresentationFeedbackOutcome::PRESENTED
+                                  : VideoPresentationFeedbackOutcome::DISCARDED;
+        EXPECT_TRUE(manager.ObserveVideoPresentationFeedback(5186, feedback));
+        EXPECT_EQ(manager.GetVideoPresentationPermitState(*permitA),
+                  VideoPresentationPermitState::TERMINAL);
+        EXPECT_EQ(Access::Past(manager).handle, frameB.handle);
+        EXPECT_EQ(Access::NativeSubmissionFrontier(manager), std::optional{ticketA});
+        EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(*frameB.workTicket));
+        EXPECT_FALSE(manager.ObserveVideoPresentationFeedback(5186, feedback));
+      }
+      else
+      {
+        EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+        EXPECT_TRUE(Access::IsRetiring(manager, frameB.handle));
+        EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketA, outputA).state,
+                  VideoPresentationEligibilityState::ELIGIBLE);
+      }
+    }
+  }
+}
+
+TEST(TestRenderManagerSchedulerBoundary, UnsubmittedRetainedPredecessorRequiresExactLiveAuthority)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  for (const bool submitNewer : {false, true})
+  {
+    CDVDClock clock;
+    clock.SetTimelineGeneration(1);
+    CRenderManager manager(clock, nullptr);
+    Access::ConfigurePool(manager, 5);
+    auto a = Access::MakeFrame(1, 186, 0.0);
+    const auto ticketA = Access::AttachIssueTicket(manager, a, 1, true);
+    Access::SetCurrent(manager, a);
+    EXPECT_FALSE(manager.ObserveUnsubmittedRetainedVideoPredecessor(a.identity));
+    auto b = Access::MakeFrame(2, 187, 40000.0);
+    const auto ticketB = Access::AttachIssueTicket(manager, b, 2, true);
+    Access::SetQueued(manager, b);
+    const auto snapshot = Access::SchedulerSnapshot(manager, 40000.0);
+    ASSERT_TRUE(snapshot);
+    PresentationDecision decision;
+    decision.type = PresentationDecisionType::PRESENT;
+    decision.reason = PresentationDecisionReason::DUE;
+    decision.selected = snapshot->queue.front();
+    ASSERT_EQ(Access::ApplySchedulerDecision(manager, *snapshot, decision), Access::Applied());
+    ASSERT_EQ(Access::Past(manager).handle, a.handle);
+    ASSERT_EQ(manager.ObserveUnsubmittedRetainedVideoPredecessor(a.identity), std::optional{ticketA});
+    EXPECT_FALSE(manager.ObserveUnsubmittedRetainedVideoPredecessor(b.identity));
+    const auto ticket = submitNewer ? ticketB : ticketA;
+    const auto output = Access::ExactIssueOutput(ticket, 1, 1);
+    const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 9186);
+    ASSERT_TRUE(permit);
+    ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+    manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                         {1, 1, 1, 1, 1});
+    EXPECT_FALSE(manager.ObserveUnsubmittedRetainedVideoPredecessor(a.identity));
+    EXPECT_TRUE(manager.ObserveVideoPresentationFeedback(9186, VideoPresentationFeedbackOutcome::PRESENTED));
+    clock.SetTimelineGeneration(2);
+    EXPECT_FALSE(manager.ObserveUnsubmittedRetainedVideoPredecessor(a.identity));
+  }
+}
+
+TEST(TestRenderManagerSchedulerBoundary, CompatibilityPassStillRetiresUnticketedPast)
+{
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 4);
+  const auto past = Access::MakeFrame(1, 184, 0.0);
+  Access::SetPast(manager, past);
+  Access::SetCurrent(manager, Access::MakeFrame(2, 185, 40.0));
+  Access::RetirePastAfterCompatibilityPass(manager);
+  EXPECT_FALSE(Access::Past(manager).handle.HasGeneration());
+  EXPECT_TRUE(Access::IsRetiring(manager, past.handle));
+}
+
+TEST(TestRenderManagerSchedulerBoundary,
+     NewerNativeSubmissionRejectsOldPastAndRetainsUnpresentedSubmittedPredecessor)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  using Access = CTestRenderManagerFlushAccess;
+  Access::ConfigurePool(manager, 5);
+
+  auto frameA = Access::MakeFrame(1, 171, 0.0);
+  const auto ticketA = Access::AttachIssueTicket(manager, frameA, 1);
+  Access::SetCurrent(manager, frameA);
+  const auto outputA = Access::ExactIssueOutput(ticketA, 1, 1);
+  auto frameB = Access::MakeFrame(2, 172, 40.0);
+  const auto ticketB = Access::AttachIssueTicket(manager, frameB, 2);
+  Access::SetQueued(manager, frameB);
+
+  auto applyDue = [&](const auto& frame)
+  {
+    const auto snapshot = Access::SchedulerSnapshot(manager, 40.0);
+    EXPECT_TRUE(snapshot);
+    if (!snapshot)
+      return false;
+    KODI::VIDEO::PresentationDecision decision;
+    decision.type = PresentationDecisionType::PRESENT;
+    decision.reason = PresentationDecisionReason::DUE;
+    decision.selected = snapshot->queue.front();
+    return Access::ApplySchedulerDecision(manager, *snapshot, decision) == Access::Applied() &&
+           Access::Current(manager).handle == frame.handle;
+  };
+  ASSERT_TRUE(applyDue(frameB));
+  EXPECT_EQ(Access::Past(manager).handle, frameA.handle);
+
+  const auto outputB = Access::ExactIssueOutput(ticketB, 2,
+                                                static_cast<uint64_t>(frameB.handle.index));
+  const auto permitB = manager.ReserveVideoPresentationPermit(ticketB, outputB, 5102);
+  ASSERT_TRUE(permitB);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permitB));
+  manager.FinishVideoPresentationIssue(*permitB, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 2, 2});
+  EXPECT_EQ(Access::NativeSubmissionFrontier(manager), std::optional{ticketB});
+
+  auto frameC = Access::MakeFrame(3, 173, 80.0);
+  Access::AttachIssueTicket(manager, frameC, 3);
+  Access::SetQueued(manager, frameC);
+  ASSERT_TRUE(applyDue(frameC));
+  EXPECT_EQ(Access::Past(manager).handle, frameB.handle);
+  EXPECT_TRUE(Access::IsRetiring(manager, frameA.handle));
+  const auto rejectedA = manager.GetVideoPresentationOutputDisposition(ticketA, outputA);
+  EXPECT_EQ(rejectedA.state, VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE);
+  EXPECT_EQ(rejectedA.reason, VideoPresentationEligibilityReason::OUTPUT_FRONTIER_REJECTED);
+  EXPECT_FALSE(manager.ReserveVideoPresentationPermit(ticketA, outputA, 5101));
+  EXPECT_EQ(manager.GetVideoPresentationOutputDisposition(ticketB, outputB).reason,
+            VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING);
+}
+
 TEST(TestRenderManagerSchedulerBoundary, BobOutputAuthorityTracksSelectedFieldOperation)
 {
   using namespace KODI::VIDEO;
@@ -20127,6 +21358,111 @@ static void VerifyFeedbackSelectionReservation(bool pq)
   EXPECT_EQ(Access::SchedulerEvaluationCount(manager), evaluations + 1);
 }
 
+static void VerifySubmittedSlotPressureEvaluation(bool alreadyReady)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.selectionAnchored = true;
+  CScopedWinSystemRegistration registration(&winSystem);
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CTestRenderMsg renderMsg;
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::ACCEPTED,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  CRenderManager manager(clock, &renderMsg);
+  struct RendererReset
+  {
+    CRenderManager& manager;
+    ~RendererReset() { static_cast<void>(Access::SetRenderer(manager, nullptr)); }
+  } rendererReset{manager};
+  ASSERT_TRUE(Access::SetRenderer(manager, &renderer));
+  Access::SetConfigured(manager, true);
+  Access::ConfigurePool(manager, 4);
+  const double now = clock.GetTimingSnapshot().mediaTime;
+  const auto qualify = [](auto& frame) {
+    frame.sourceColorState.classification = VideoSourceClassification::HDR10;
+    frame.sourceColorState.encoding = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084,
+                                        AVCOL_SPC_BT2020_NCL, VideoColorRange::LIMITED,
+                                        AVCHROMA_LOC_LEFT};
+    frame.colorPolicy = Access::OutputPolicy(OutputEncoding::PQ_BT2020);
+    frame.sourceScanState = MakeVideoSourceScanStateFromFrame(false, false);
+    frame.executionScanState = MakeVideoExecutionScanStateFromSource(frame.sourceScanState);
+    frame.sourceTemporalState = MakeVideoSourceTemporalState(25, 1, false, false, 0);
+    frame.fieldRequirement = MakeVideoFieldProcessingRequirement(
+        frame.sourceScanState, frame.executionScanState, frame.sourceTemporalState,
+        VideoScanDeinterlaceIntent::NONE, frame.identity, frame.pts);
+  };
+  auto current = Access::MakeFrame(1, 301, now - 10'000.0);
+  auto next = Access::MakeFrame(2, 302, now + 100'000'000.0);
+  qualify(current);
+  qualify(next);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 2, true);
+  ASSERT_TRUE(ticket.IsValid());
+  ASSERT_TRUE(Access::AttachIssueTicket(manager, next, 3, true).IsValid());
+  Access::SetCurrent(manager, current);
+  Access::SetQueued(manager, next);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  if (alreadyReady)
+    Access::SetOwnerReadyStep(manager);
+  else
+    Access::SetOwnerFrameStep(manager);
+  bool pressureReady = true;
+  EXPECT_FALSE(manager.ProgressOwnerSubmittedVideoStep(ticket, &pressureReady));
+  EXPECT_FALSE(pressureReady); // No accepted native frontier.
+  const auto permit = manager.ReserveVideoPresentationPermit(
+      ticket, Access::ExactIssueOutput(ticket, 1, 0), 1001);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                      {1, 1, 1, 2, 2});
+  EXPECT_EQ(manager.ProgressOwnerSubmittedVideoStep(ticket, &pressureReady), !alreadyReady);
+  EXPECT_FALSE(pressureReady); // A free logical slot suppresses extra work.
+  EXPECT_EQ(Access::PresentStep(manager), Access::PresentReadyStep());
+  const auto evaluate = [&](const auto& expected) {
+    return manager.ProgressOwnerReadyVideoSelection(&expected, std::nullopt, nullptr, true);
+  };
+  const auto count = Access::SchedulerEvaluationCount(manager);
+  EXPECT_FALSE(evaluate(ticket)); // One free slot: no extra AMD-style owner work.
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), count);
+  auto past = Access::MakeFrame(3, 300, now - 50'000.0);
+  qualify(past);
+  ASSERT_TRUE(Access::AttachIssueTicket(manager, past, 1, true).IsValid());
+  Access::SetPast(manager, past);
+  auto stale = ticket;
+  ++stale.runtimeGeneration;
+  pressureReady = true;
+  EXPECT_FALSE(manager.ProgressOwnerSubmittedVideoStep(stale, &pressureReady));
+  EXPECT_FALSE(pressureReady);
+  EXPECT_FALSE(evaluate(stale));
+  EXPECT_FALSE(manager.ProgressOwnerSubmittedVideoStep(ticket, &pressureReady));
+  EXPECT_TRUE(pressureReady); // Already READY is not a failed accepted frontier.
+  winSystem.selectionHold = VideoPresentationReleaseHold{
+      current.identity, std::chrono::steady_clock::time_point::max()};
+  EXPECT_FALSE(evaluate(ticket));
+  winSystem.selectionHold.reset();
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), count);
+  ASSERT_TRUE(evaluate(ticket));
+  EXPECT_EQ(Access::SchedulerEvaluationCount(manager), count + 1);
+  EXPECT_EQ(Access::FrameMoveCount(manager), 0U);
+  EXPECT_TRUE(Access::Current(manager, current.handle)); // The early head is not forced.
+  EXPECT_TRUE(Access::IsQueued(manager, next.handle));
+  EXPECT_EQ(manager.GetVideoPresentationPermitState(*permit), VideoPresentationPermitState::SUBMITTED);
+  EXPECT_FALSE(manager.HasPhysicallyPresentedVideoWorkTicket(ticket));
+  EXPECT_TRUE(manager.ObserveVideoPresentationFeedback(1001, VideoPresentationFeedbackOutcome::PRESENTED));
+  EXPECT_FALSE(evaluate(ticket));
+}
+
+TEST(TestRenderManagerSchedulerBoundary, SubmittedSlotPressureEvaluatesWithoutFeedbackOrForcedSelection)
+{
+  VerifySubmittedSlotPressureEvaluation(false);
+}
+
+TEST(TestRenderManagerSchedulerBoundary, AlreadyReadySubmittedSlotPressurePreservesAdvanceResult)
+{
+  VerifySubmittedSlotPressureEvaluation(true);
+}
+
 TEST(TestRenderManagerSchedulerBoundary, FeedbackSelectionEvaluationRequiresExactSubmittedFrontier)
 {
   VerifyFeedbackSelectionReservation(false);
@@ -21070,25 +22406,28 @@ TEST(TestRenderManagerResources, AdmissionClosureIsObservedWithoutReservation)
   EXPECT_EQ(outcome.resources.producerBlock, CRenderManager::ProducerBlockReason::ADMISSION_CLOSED);
 }
 
-TEST(TestRenderManagerResources, BackendBlockedCapacityDoesNotReserveOrDiscardPicture)
+TEST(TestRenderManagerResources, UnknownBackendCapacityDoesNotBlockLogicalReservation)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
   CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
-                                   RendererSubmissionCapacity::BLOCKED);
+                                   RendererSubmissionCapacity::UNKNOWN);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer));
   volatile std::atomic_bool stop{false};
 
-  // Pending native topology is reported as backend BLOCKED. The existing
-  // player path maps this bounded wait timeout to OUTPUT_AGAIN, retaining the
-  // decoded picture instead of reserving a slot and submitting it too early.
+  // UNKNOWN is not evidence that backend capacity is unavailable. Preserve
+  // the logical reservation and let the exact submission attempt establish
+  // whether this producer can accept it; only a verified BLOCKED state may
+  // park before reserving.
   const auto outcome = manager.WaitForBuffer(stop, 0ms, {}, VideoPictureIdentity{1, 2, 3},
                                              CRenderManager::PresentationRequestType::NORMAL);
-  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::TIMEOUT);
-  EXPECT_FALSE(outcome.reservation.IsValid());
-  EXPECT_EQ(outcome.resources.backendCapacity, RendererSubmissionCapacity::BLOCKED);
-  EXPECT_EQ(outcome.resources.logicalFreeSlots, 2U);
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::AVAILABLE);
+  ASSERT_TRUE(outcome.reservation.IsValid());
+  EXPECT_EQ(outcome.resources.backendCapacity, RendererSubmissionCapacity::UNKNOWN);
+  EXPECT_EQ(outcome.resources.logicalFreeSlots, 1U);
+  ASSERT_TRUE(manager.CancelPresentation(outcome.reservation));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::Resources(manager).logicalFreeSlots, 2U);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
 }
 
@@ -22029,6 +23368,326 @@ TEST(TestRenderManagerResources, AuthoritativeCompletionWakesBlockedProducer)
   EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::AVAILABLE);
   EXPECT_TRUE(outcome.reservation.IsValid());
   EXPECT_FALSE(CTestRenderManagerFlushAccess::CompleteRetirement(manager, retiring));
+}
+
+TEST(TestRenderManagerResources, OrdinaryBlockedBackendPreservesBoundedWait)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 2);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::BLOCKED);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+  volatile std::atomic_bool stop{false};
+  const auto outcome = manager.WaitForBuffer(
+      stop, 0ms, {}, VideoPictureIdentity{1, 236, 1},
+      CRenderManager::PresentationRequestType::NORMAL);
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::TIMEOUT);
+  EXPECT_FALSE(outcome.reservation.IsValid());
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerResources, ExpiredBackendPictureDoesNotReserveOrRetireNativeWork)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  int64_t ticks = 1000000;
+  CDVDClock clock([&ticks] { return ticks; });
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  const auto now = clock.GetTimingSnapshot().mediaTime;
+  auto current = Access::MakeFrame(1, 236, now - 120000.0);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 1, true);
+  Access::SetCurrent(manager, current);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  const auto output = Access::ExactIssueOutput(ticket, 1, 1);
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 5236);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 1, 1});
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::BLOCKED);
+  Access::SetRenderer(manager, &renderer);
+  volatile std::atomic_bool stop{false};
+  VideoPicture picture;
+  picture.identity = {ticket.source.epoch, ticket.source.sequence + 1, ticket.timelineGeneration};
+  picture.pts = now - 80000.0;
+  picture.iDuration = 40000.0;
+  auto wait = [&](bool enabled, const std::function<bool()>& interrupt = {})
+  {
+    return manager.WaitForBuffer(stop, 0ms, interrupt, picture.identity,
+                                 CRenderManager::PresentationRequestType::NORMAL,
+                                 &picture, nullptr, enabled);
+  };
+  EXPECT_EQ(wait(false).result, CRenderManager::BufferWaitResult::TIMEOUT);
+  EXPECT_EQ(wait(true, [] { return true; }).result,
+            CRenderManager::BufferWaitResult::INTERRUPTED);
+  const auto expired = wait(true);
+  EXPECT_EQ(expired.result, CRenderManager::BufferWaitResult::BACKEND_PICTURE_EXPIRED);
+  EXPECT_FALSE(expired.reservation.IsValid());
+  EXPECT_TRUE(Access::IsCurrent(manager, current.handle));
+  EXPECT_EQ(manager.GetVideoPresentationPermitState(*permit),
+            VideoPresentationPermitState::SUBMITTED);
+  picture.pts = now + 40000.0;
+  EXPECT_EQ(wait(true).result, CRenderManager::BufferWaitResult::TIMEOUT);
+  picture.pts = now - 80000.0;
+  renderer.SetSubmissionOutcome(RendererSubmissionStatus::ACCEPTED,
+                                RendererSubmissionCapacity::AVAILABLE);
+  const auto available = wait(true);
+  EXPECT_EQ(available.result, CRenderManager::BufferWaitResult::AVAILABLE);
+  EXPECT_TRUE(manager.CancelPresentation(available.reservation));
+  EXPECT_TRUE(manager.ObserveVideoPresentationFeedback(5236,
+                                                       VideoPresentationFeedbackOutcome::PRESENTED));
+  Access::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerResources, ReopenedBackendCapacityRechecksQualifiedDecodedDeadline)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  int64_t ticks = 1000000;
+  CDVDClock clock([&ticks] { return ticks; });
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 4);
+  const auto now = clock.GetTimingSnapshot().mediaTime;
+  auto current = Access::MakeFrame(1, 236, now - 120000.0);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 1, true);
+  Access::SetCurrent(manager, current);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  const auto output = Access::ExactIssueOutput(ticket, 1, 1);
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 5236);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 1, 1});
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::BLOCKED);
+  Access::SetRenderer(manager, &renderer);
+  volatile std::atomic_bool stop{false};
+  VideoPicture picture;
+  picture.identity = {ticket.source.epoch, ticket.source.sequence + 1, ticket.timelineGeneration};
+  picture.pts = now - 80000.0;
+  picture.iDuration = 40000.0;
+  // Capacity becomes available from inside the wait predicate, after the
+  // ordinary blocked-backend deadline was sampled. Advance the controlled
+  // clock there, without a real sleep or another thread.
+  const auto wakeWithCapacity = [&](double elapsedSeconds, bool interruptOnRelease = false)
+  {
+    renderer.SetSubmissionOutcome(RendererSubmissionStatus::RETRY_LATER,
+                                  RendererSubmissionCapacity::BLOCKED);
+    picture.pts = clock.GetTimingSnapshot().mediaTime + 40000.0;
+    unsigned int observations = 0;
+    return manager.WaitForBuffer(
+        stop, 250ms,
+        [&]
+        {
+          if (++observations == 2)
+          {
+            ticks += static_cast<int64_t>(clock.GetFrequency() * elapsedSeconds);
+            renderer.SetSubmissionOutcome(RendererSubmissionStatus::ACCEPTED,
+                                          RendererSubmissionCapacity::AVAILABLE);
+          }
+          return interruptOnRelease && observations >= 2;
+        },
+        picture.identity, CRenderManager::PresentationRequestType::NORMAL,
+        &picture, nullptr, true);
+  };
+
+  const auto expired = wakeWithCapacity(0.150);
+  EXPECT_EQ(expired.result, CRenderManager::BufferWaitResult::BACKEND_PICTURE_EXPIRED);
+  EXPECT_FALSE(expired.reservation.IsValid());
+  EXPECT_TRUE(Access::IsCurrent(manager, current.handle));
+  EXPECT_EQ(manager.GetVideoPresentationPermitState(*permit),
+            VideoPresentationPermitState::SUBMITTED);
+
+  const auto timely = wakeWithCapacity(0.005);
+  EXPECT_EQ(timely.result, CRenderManager::BufferWaitResult::AVAILABLE);
+  EXPECT_TRUE(manager.CancelPresentation(timely.reservation));
+
+  const auto interrupted = wakeWithCapacity(0.150, true);
+  EXPECT_EQ(interrupted.result, CRenderManager::BufferWaitResult::INTERRUPTED);
+  EXPECT_FALSE(interrupted.reservation.IsValid());
+  EXPECT_TRUE(manager.ObserveVideoPresentationFeedback(5236,
+                                                       VideoPresentationFeedbackOutcome::PRESENTED));
+  Access::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerResources, ExpiredLogicalSlotPressurePreservesAcceptedOwnership)
+{
+  using namespace KODI::VIDEO;
+  using Access = CTestRenderManagerFlushAccess;
+  int64_t ticks = 1000000;
+  CDVDClock clock([&ticks] { return ticks; });
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  Access::ConfigurePool(manager, 3);
+  const auto now = clock.GetTimingSnapshot().mediaTime;
+  auto current = Access::MakeFrame(1, 236, now - 120000.0);
+  const auto ticket = Access::AttachIssueTicket(manager, current, 1, true);
+  Access::SetCurrent(manager, current);
+  Access::SetRetainedGuiPlayerFacts(manager, true, false, false, false);
+  const auto output = Access::ExactIssueOutput(ticket, 1, 1);
+  const auto permit = manager.ReserveVideoPresentationPermit(ticket, output, 5236);
+  ASSERT_TRUE(permit);
+  ASSERT_TRUE(manager.BeginVideoPresentationIssue(*permit));
+  manager.FinishVideoPresentationIssue(*permit, VideoPresentationIssueResult::ACCEPTED,
+                                       {1, 1, 1, 1, 1});
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::AVAILABLE);
+  Access::SetRenderer(manager, &renderer);
+  volatile std::atomic_bool stop{false};
+  VideoPicture picture;
+  picture.identity = {ticket.source.epoch, ticket.source.sequence + 1, ticket.timelineGeneration};
+  picture.pts = now - 80000.0;
+  picture.iDuration = 40000.0;
+  const auto retiring = Access::MakeFrame(2, 235, now - 160000.0);
+  Access::SetRetiring(manager, retiring);
+  const auto wait = [&](bool enabled)
+  {
+    return manager.WaitForBuffer(stop, 0ms, {}, picture.identity,
+                                 CRenderManager::PresentationRequestType::NORMAL,
+                                 &picture, nullptr, enabled);
+  };
+  EXPECT_EQ(wait(false).result, CRenderManager::BufferWaitResult::TIMEOUT);
+  const auto expired = wait(true);
+  EXPECT_EQ(expired.result, CRenderManager::BufferWaitResult::BACKEND_PICTURE_EXPIRED);
+  EXPECT_FALSE(expired.reservation.IsValid());
+  EXPECT_EQ(expired.resources.logicalFreeSlots, 0U);
+  EXPECT_TRUE(Access::IsRetiring(manager, retiring.handle));
+  EXPECT_TRUE(Access::IsCurrent(manager, current.handle));
+  EXPECT_EQ(manager.GetVideoPresentationPermitState(*permit),
+            VideoPresentationPermitState::SUBMITTED);
+  picture.pts = now + 40000.0;
+  EXPECT_EQ(wait(true).result, CRenderManager::BufferWaitResult::TIMEOUT);
+  EXPECT_TRUE(manager.ObserveVideoPresentationFeedback(5236,
+                                                       VideoPresentationFeedbackOutcome::PRESENTED));
+  Access::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerResources, BackendCapacityNotificationCannotBeLostDuringWaitRegistration)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 2);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+  volatile std::atomic_bool stop{false};
+  std::promise<void> predicateObserved;
+  std::atomic_bool announced{false};
+
+  auto waiter = std::async(std::launch::async, [&]()
+  {
+    return manager.WaitForBuffer(stop, 0ms, [&]
+    {
+      // WaitForBuffer evaluates this interruption predicate while holding
+      // m_presentlock, immediately before it registers on m_presentevent.
+      if (!announced.exchange(true))
+        predicateObserved.set_value();
+      return false;
+    }, VideoPictureIdentity{1, 233, 1}, CRenderManager::PresentationRequestType::NORMAL);
+  });
+
+  predicateObserved.get_future().wait();
+  // Publish the external backend transition, then notify through the
+  // synchronized RenderManager boundary. If the waiter has not entered the
+  // condition wait yet, the notifier blocks on m_presentlock until it has.
+  renderer.SetSubmissionOutcome(RendererSubmissionStatus::ACCEPTED,
+                                RendererSubmissionCapacity::AVAILABLE);
+  manager.NotifyWaitForBuffer();
+
+  const auto outcome = waiter.get();
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::AVAILABLE);
+  EXPECT_TRUE(outcome.reservation.IsValid());
+  EXPECT_TRUE(manager.CancelPresentation(outcome.reservation));
+
+  // The same exact state transition may complete before a producer starts its
+  // wait. The guarded predicate must then observe AVAILABLE without relying on
+  // a remembered notification or a later retry.
+  renderer.SetSubmissionOutcome(RendererSubmissionStatus::RETRY_LATER,
+                                RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN);
+  renderer.SetSubmissionOutcome(RendererSubmissionStatus::ACCEPTED,
+                                RendererSubmissionCapacity::AVAILABLE);
+  const auto completedBeforeWait = manager.WaitForBuffer(
+      stop, 0ms, {}, VideoPictureIdentity{1, 235, 1},
+      CRenderManager::PresentationRequestType::NORMAL);
+  EXPECT_EQ(completedBeforeWait.result, CRenderManager::BufferWaitResult::AVAILABLE);
+  EXPECT_TRUE(completedBeforeWait.reservation.IsValid());
+  EXPECT_TRUE(manager.CancelPresentation(completedBeforeWait.reservation));
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerResources, EventQualifiedBackendCanDemoteToBoundedWait)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 2);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+  volatile std::atomic_bool stop{false};
+  std::promise<void> entered;
+  std::atomic_bool announced{false};
+  auto waiter = std::async(std::launch::async, [&]
+  {
+    return manager.WaitForBuffer(stop, 0ms, [&]
+    {
+      if (!announced.exchange(true))
+        entered.set_value();
+      return false;
+    }, VideoPictureIdentity{1, 237, 1}, CRenderManager::PresentationRequestType::NORMAL);
+  });
+  entered.get_future().wait();
+  renderer.SetSubmissionOutcome(RendererSubmissionStatus::RETRY_LATER,
+                                RendererSubmissionCapacity::BLOCKED);
+  manager.NotifyWaitForBuffer();
+  // Bound the failure path so a broken wait contract does not hang the suite.
+  const auto ready = waiter.wait_for(2s);
+  EXPECT_EQ(ready, std::future_status::ready);
+  if (ready != std::future_status::ready)
+  {
+    stop = true;
+    manager.NotifyWaitForBuffer();
+  }
+  const auto outcome = waiter.get();
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::TIMEOUT);
+  EXPECT_FALSE(outcome.reservation.IsValid());
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
+}
+
+TEST(TestRenderManagerResources, BlockedBackendCapacityWaitIsInterruptibleWithoutReservation)
+{
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 2);
+  CTestSubmissionRenderer renderer(RendererSubmissionStatus::RETRY_LATER,
+                                   RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN);
+  CTestRenderManagerFlushAccess::SetRenderer(manager, &renderer);
+  volatile std::atomic_bool stop{false};
+  std::atomic_bool priority{false};
+  std::promise<void> predicateObserved;
+  std::atomic_bool announced{false};
+
+  auto waiter = std::async(std::launch::async, [&]()
+  {
+    return manager.WaitForBuffer(stop, 0ms, [&]
+    {
+      if (!announced.exchange(true))
+        predicateObserved.set_value();
+      return priority.load();
+    }, VideoPictureIdentity{1, 234, 1}, CRenderManager::PresentationRequestType::NORMAL);
+  });
+
+  predicateObserved.get_future().wait();
+  priority = true;
+  manager.NotifyWaitForBuffer();
+  const auto outcome = waiter.get();
+  EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::INTERRUPTED);
+  EXPECT_FALSE(outcome.reservation.IsValid());
+  CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr);
 }
 
 // S0-F characterization: joins the real scheduler/slot transitions, application wake

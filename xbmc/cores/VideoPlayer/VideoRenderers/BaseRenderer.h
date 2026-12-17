@@ -350,8 +350,18 @@ enum class RendererSubmissionCapacity
 {
   UNKNOWN,
   AVAILABLE,
-  BLOCKED,
+  BLOCKED, //!< Capacity unavailable; the existing bounded wait remains applicable.
+  //! Stronger contract: all transitions out of this exact blocked state, including
+  //! cancellation or demotion to ordinary BLOCKED, independently wake WaitForBuffer.
+  //! Do not report this from a backend until those release paths are qualified.
+  BLOCKED_EVENT_DRIVEN,
 };
+
+inline constexpr bool IsRendererSubmissionCapacityBlocked(RendererSubmissionCapacity capacity)
+{
+  return capacity == RendererSubmissionCapacity::BLOCKED ||
+         capacity == RendererSubmissionCapacity::BLOCKED_EVENT_DRIVEN;
+}
 
 // Exact acknowledgement of the manager-owned renderer execution lifetime.
 // This is a publication/lifecycle result only; it is never GPU completion

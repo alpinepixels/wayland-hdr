@@ -72,6 +72,10 @@ list(APPEND SOURCES TestVulkanLibplaceboRenderExecution.cpp)
   list(APPEND SOURCES TestVulkanLibplaceboProducerBundle.cpp)
   list(APPEND SOURCES TestVulkanCompletedVideoTarget.cpp)
   list(APPEND SOURCES TestVulkanCompletedVideoTargetPublication.cpp)
+  # Keep the large joined runtime-transition test bounded on constrained builders. This is a
+  # test-only source exception; production sources and the Kodi executable retain Release -O3.
+  set_source_files_properties(TestVulkanNativeRuntimeTransitions.cpp PROPERTIES
+                              COMPILE_OPTIONS "$<$<CONFIG:Release>:-O0>")
 endif()
 
 core_add_test_library(rendering_vulkan_test)
@@ -79,6 +83,7 @@ target_include_directories(rendering_vulkan_test PRIVATE ${FFMPEG_INCLUDE_DIRS})
 
 if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
   find_library(WAYLAND_CLIENT_LIBRARY NAMES wayland-client REQUIRED)
+  find_library(KODI_GTEST_LIBRARY NAMES gtest REQUIRED)
   add_executable(vulkan-libplacebo-submit-trace-qualification
                  TestVulkanLibplaceboSubmitTrace.cpp
                  VulkanLibplaceboSubmitTraceMain.cpp
@@ -87,7 +92,7 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
   target_include_directories(vulkan-libplacebo-submit-trace-qualification PRIVATE
                              ${CMAKE_SOURCE_DIR}/xbmc ${GTEST_INCLUDE_DIR})
   target_link_libraries(vulkan-libplacebo-submit-trace-qualification PRIVATE
-                        ${VULKAN_LIBRARY} ${GTEST_LIBRARY_RELEASE})
+                        ${VULKAN_LIBRARY} ${KODI_GTEST_LIBRARY})
   set_target_properties(vulkan-libplacebo-submit-trace-qualification PROPERTIES
                         FOLDER "Build Utilities/tests")
   add_executable(vulkan-libplacebo-host-qualification

@@ -405,6 +405,29 @@ VulkanCommandAbortStatus VulkanCommandPool::Abort(
   return VulkanCommandAbortStatus::SUCCESS;
 }
 
+bool VulkanCommandPool::DiscardUnsubmitted(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity) noexcept
+{
+  if (identity != m_identity || m_api.resetCommandBuffer == nullptr)
+    return false;
+  auto* const slot = Find(recording);
+  if (!slot)
+    return false;
+  const bool recordingOrExecutable = slot->state == VulkanCommandSlotState::RECORDING ||
+                                     slot->state == VulkanCommandSlotState::EXECUTABLE;
+  const bool provenUnsubmittedFailure =
+      slot->state == VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE &&
+      slot->failure.submission == VulkanCommandSubmissionDisposition::NOT_SUBMITTED &&
+      (slot->failure.phase == VulkanCommandShutdownFailurePhase::COMMAND_SUBMISSION ||
+       slot->failure.phase == VulkanCommandShutdownFailurePhase::MARKER_RESERVATION);
+  if ((!recordingOrExecutable && !provenUnsubmittedFailure) ||
+      m_api.resetCommandBuffer(slot->commandBuffer, 0) != VK_SUCCESS)
+    return false;
+  ReleaseSlot(*slot);
+  return true;
+}
+
 VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     const VulkanCommandRecording& recording,
     const GraphicsExecutionContextIdentity& identity,
@@ -433,7 +456,8 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
 {
   token = {};
   acceptedSubmission = {};
-  if (identity != m_identity || completion.ExecutionContext() != m_identity)
+  if (identity != m_identity || completion.ExecutionContext() != m_identity ||
+      completion.QueueAuthority() != m_queueAuthority || completion.QueueCoordinate() != m_queue)
     return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
   auto* slot = Find(recording);
   if (slot == nullptr || slot->state != VulkanCommandSlotState::EXECUTABLE)
@@ -538,7 +562,8 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
 {
   token = {};
   acceptedSubmission = {};
-  if (identity != m_identity || completion.ExecutionContext() != m_identity)
+  if (identity != m_identity || completion.ExecutionContext() != m_identity ||
+      completion.QueueAuthority() != m_queueAuthority || completion.QueueCoordinate() != m_queue)
     return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
   if (!synchronization.IsValid())
     return VulkanCommandSubmitStatus::INVALID_COMMAND;
@@ -697,6 +722,30 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
   TraceAcceptedCommand(token, slot->instance, slot->origin, slot->stage,
                        KODI::UTILS::FlightEvent::SUBMIT);
   return VulkanCommandSubmitStatus::SUCCESS;
+}
+
+VulkanCommandSubmitStatus VulkanCommandPool::SubmitTransferContinuation(
+    const VulkanCommandRecording& recording,
+    const GraphicsExecutionContextIdentity& identity,
+    VulkanCompletionAuthority& completion,
+    const VulkanGpuCompletionDependency& producer,
+    const VulkanCommandSubmitSynchronization& binarySynchronization,
+    VulkanAcceptedTransferContinuation& accepted) noexcept
+{
+  accepted = {};
+  if (!producer.IsValid() || !binarySynchronization.IsValid() ||
+      binarySynchronization.timelineWaitCount != 0)
+    return VulkanCommandSubmitStatus::INVALID_COMMAND;
+  const VulkanTimelineSemaphoreWait wait{&producer, VK_PIPELINE_STAGE_TRANSFER_BIT};
+  auto sync = binarySynchronization;
+  sync.timelineWaits = &wait;
+  sync.timelineWaitCount = 1;
+  VulkanCompletionToken token;
+  VulkanGpuCompletionDependency consumer;
+  const auto result = Submit(recording, identity, completion, sync, token, consumer);
+  if (result == VulkanCommandSubmitStatus::SUCCESS)
+    accepted = VulkanAcceptedTransferContinuation{producer, consumer, recording};
+  return result;
 }
 
 VulkanCommandPollStatus VulkanCommandPool::Poll(
@@ -886,6 +935,31 @@ std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObservePendingRu
     // Unknown, foreign and evidence-unavailable commands retain their own obligations.
     if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || slot.origin != origin ||
         !slot.completion.IsValid())
+      continue;
+    if (!earliest || slot.completion.timelineValue < earliest->completion.timelineValue)
+      earliest = &slot;
+  }
+  return earliest ? m_completionAuthority->AcceptedSubmissionDependency(earliest->completion)
+                  : std::nullopt;
+}
+
+std::optional<VulkanGpuCompletionDependency> VulkanCommandPool::ObserveNextRuntimeWakeAfter(
+    const VulkanCommandOrigin& origin, const VulkanCompletionToken& observedHead) const noexcept
+{
+  const auto head = ObservePendingRuntimeCompletion(origin);
+  if (!head || head->Token() != observedHead)
+    return std::nullopt;
+
+  uint64_t counter{};
+  if (m_completionAuthority->Poll(observedHead, counter) != VulkanCompletionPollStatus::COMPLETE)
+    return std::nullopt;
+
+  const Slot* earliest = nullptr;
+  for (const auto index : m_pendingCompletionSlots)
+  {
+    const auto& slot = m_slots[index];
+    if (slot.state != VulkanCommandSlotState::SUBMITTED_PENDING || slot.origin != origin ||
+        !slot.completion.IsValid() || slot.completion.timelineValue <= counter)
       continue;
     if (!earliest || slot.completion.timelineValue < earliest->completion.timelineValue)
       earliest = &slot;

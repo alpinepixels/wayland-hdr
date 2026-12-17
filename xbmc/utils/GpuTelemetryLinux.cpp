@@ -539,6 +539,30 @@ GpuMeasurement<uint64_t> IntelGraphicsFrequency(const std::filesystem::path& dev
       if (name.starts_with("gt") && it->is_directory(error) && !error)
         readOne(it->path() / "rps_act_freq_mhz");
     }
+    // Older i915 exposes the actual GT frequency on its own DRM card node.
+    // Only use the legacy single-card ABI when there are no per-GT readings
+    // or incomplete per-GT observations. Never substitute requested frequency.
+    if (values.empty() && !unreadable && !missing && (!error || IsMissing(error)))
+    {
+      std::error_code cardError;
+      std::vector<std::filesystem::path> cards;
+      std::filesystem::directory_iterator card(device / "drm", cardError), cardEnd;
+      for (; !cardError && card != cardEnd; card.increment(cardError))
+      {
+        const auto name = card->path().filename().string();
+        if (name.starts_with("card") && name.size() > 4 &&
+            std::all_of(name.begin() + 4, name.end(),
+                        [](unsigned char c) { return std::isdigit(c); }) &&
+            card->is_directory(cardError) && !cardError)
+          cards.push_back(card->path());
+      }
+      if (cardError && !IsMissing(cardError))
+        unreadable = true;
+      if (!cardError && cards.size() == 1)
+        readOne(cards.front() / "gt_act_freq_mhz");
+      else if (cards.size() > 1)
+        unreadable = true;
+    }
   }
   else
   {

@@ -94,6 +94,39 @@ public:
       const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
       std::optional<VulkanWaylandPresentOperation>* nativePresentOperation = nullptr) noexcept;
+
+  //! Nonblocking acquisition for one exact reserved pending output. A successful
+  //! native acquire remains graph-owned even while its fence or prior present
+  //! release is pending. Only the same permit may resume or submit it.
+  [[nodiscard]] bool SupportsPendingOutputAcquire() const noexcept;
+  [[nodiscard]] VulkanWaylandFrameStatus AcquirePendingOutputImage(
+      VulkanRuntimeFrameCoordinator& coordinator,
+      const VulkanPendingFusedVideoOutputRead& binding,
+      const KODI::VIDEO::VideoPresentationPermit& permit,
+      const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+      VulkanWaylandAcquiredImage& acquired) noexcept;
+  //! The caller owns a ready, exact WSI acquire until this returns SUBMITTED or
+  //! CONTAINED. On acceptance this graph exclusively owns copy settlement; a
+  //! rejected recording leaves the original acquire with the caller.
+  [[nodiscard]] VulkanPendingPqNativeCopyStatus SubmitPendingOutputCopy(
+      VulkanRuntimeFrameCoordinator& coordinator,
+      const VulkanPendingFusedVideoOutputRead& binding,
+      const KODI::VIDEO::VideoPresentationPermit& permit,
+      const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+      const VulkanWaylandAcquiredImage& acquired) noexcept;
+  //! Only the same accepted copy may issue. No completed source is manufactured.
+  [[nodiscard]] VulkanWaylandPresentationStatus IssuePendingOutputCopy(
+      const KODI::VIDEO::VideoPresentationPermit& permit,
+      const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+      const VulkanWaylandAcquiredImage& acquired,
+      VulkanWaylandPresentOperation& operation,
+      const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {},
+      const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+          beforeNativePresent = {}) noexcept;
+  [[nodiscard]] const VulkanPendingPqNativeCopyResult* PendingOutputCopy() const noexcept
+  {
+    return m_pendingCopy ? &*m_pendingCopy : nullptr;
+  }
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus Reconcile(
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
           beforeNativePresent = {},
@@ -107,8 +140,18 @@ public:
   [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationPermit>& ActivePermit() const noexcept
   {
     static const std::optional<KODI::VIDEO::VideoPresentationPermit> empty;
-    return m_executor ? m_executor->Permit() : empty;
+    return m_pendingCopy ? m_pendingCopy->permit : m_pendingAcquirePermit ? m_pendingAcquirePermit
+                         : m_executor ? m_executor->Permit() : empty;
   }
+  //! Distinguish the dependent pre-submit acquire from the completed-output executor.
+  [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationPermit>&
+  PendingOutputAcquirePermit() const noexcept
+  {
+    return m_pendingAcquirePermit;
+  }
+  [[nodiscard]] bool PendingOutputOperationBusy() const noexcept { return m_pendingCopyBusy; }
+  //! Observe the exact graph-owned acquire without issuing another acquisition.
+  [[nodiscard]] bool ObservePendingOutputAcquireReady() noexcept;
   [[nodiscard]] bool IsPending() const noexcept;
   [[nodiscard]] bool OwnsNativeGuiSubmission() const noexcept
   {
@@ -116,17 +159,17 @@ public:
   }
   [[nodiscard]] bool HasSubmittedPresentationWork() const noexcept
   {
-    return (m_directExecutor && m_directExecutor->IsPending()) ||
+    return m_pendingCopy.has_value() || (m_directExecutor && m_directExecutor->IsPending()) ||
            (m_executor &&
             (m_executor->State() == VulkanWaylandPresentationStatus::PENDING ||
              m_executor->State() == VulkanWaylandPresentationStatus::CONTAINED));
   }
   [[nodiscard]] bool HasPendingAcquire() const noexcept
   {
-    return m_executor &&
+    return m_pendingAcquirePermit.has_value() || (m_executor &&
            (m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_PENDING ||
             m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING ||
-            m_executor->IsWaitingForPresentRelease());
+            m_executor->IsWaitingForPresentRelease()));
   }
   [[nodiscard]] bool IsWaitingForPresentRelease() const noexcept
   {
@@ -205,6 +248,9 @@ public:
   }
   [[nodiscard]] const VulkanCompletionToken* PendingCopyCompletionToken() const noexcept
   {
+    if (m_pendingCopy)
+      return m_pendingCopy->status == VulkanPendingPqNativeCopyStatus::SUBMITTED
+                 ? &m_pendingCopy->presentationCompletion : nullptr;
     return m_executor ? &m_executor->CompletionToken() : nullptr;
   }
   [[nodiscard]] bool CanPresent(bool acceptedVideoAcquire = false) const noexcept;
@@ -226,6 +272,7 @@ private:
   //! Drop an executor that has already returned its acquired image and source lease.
   //! Returns true when an inert executor was retired.
   bool ReleaseInertExecutor() noexcept;
+  [[nodiscard]] VulkanRuntimePqPresentationGraphStatus ReconcilePendingOutputCopy() noexcept;
   struct ReadyOutputDiagnosticState
   {
     int reason{-1};
@@ -257,6 +304,16 @@ private:
   // Mutually exclusive alternative of the existing PQ owner, not a second scheduler.
   std::unique_ptr<VulkanWaylandPresentationExecutor> m_directExecutor;
   std::optional<VulkanPqPresentationRpuEvidence> m_submittedDirectRpuEvidence;
+
+  // Mutually exclusive with m_executor and m_directExecutor. The frame coordinator owns the source
+  // target; this graph owns the exact command recording and acquired WSI image.
+  std::optional<VulkanPendingPqNativeCopyResult> m_pendingCopy;
+  std::optional<KODI::VIDEO::VideoPresentationPermit> m_pendingAcquirePermit;
+  KODI::VIDEO::VideoPresentationPermitCallbacks m_pendingAcquireCallbacks;
+  VulkanWaylandAcquiredImage m_pendingAcquireImage;
+  bool m_pendingAcquireCancelling{};
+  bool m_pendingCopyBusy{};
+  bool m_pendingCopyCommandSettled{};
   std::optional<VulkanCompletedPqOutput> m_firstCandidateVideoOutput;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_firstCandidateVideoWorkTicket;
   std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>

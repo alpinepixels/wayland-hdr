@@ -599,6 +599,59 @@ TEST(TestFullscreenGuiMaintenance, BackgroundVideoSelectionDoesNotAuthorizeIndep
             OwnerNativeWork::PRESENTATION_RELEASE);
 }
 
+TEST(TestFullscreenGuiMaintenance, ReadyPresentationPrecedesFreshComposition)
+{
+  using namespace KODI::APPLICATION;
+  for (bool presented : {false, true})
+  {
+    for (bool canCompose : {false, true})
+    {
+      for (bool composed : {false, true})
+      {
+        int stage = 0;
+        const auto result = DispatchReadyOwnerPresentationFirst(
+            [&] { EXPECT_EQ(stage++, 0); return presented; },
+            [&] { EXPECT_EQ(stage++, 1); return canCompose; },
+            [&] { EXPECT_EQ(stage++, 2); return composed; });
+        EXPECT_EQ(stage, presented ? 1 : canCompose ? 3 : 2);
+        EXPECT_EQ(result, presented ? OwnerReadyReleaseProgress::PRESENTATION
+                                     : canCompose && composed ? OwnerReadyReleaseProgress::COMPOSITION
+                                                              : OwnerReadyReleaseProgress::NONE);
+      }
+    }
+  }
+}
+
+TEST(TestFullscreenGuiMaintenance, RefusedReadyPresentationCannotDisplaceNewOwnerObligation)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  for (int event = 0; event < 5; ++event)
+  {
+    OwnerPresentationDeadlines deadlines;
+    std::optional<std::chrono::steady_clock::time_point> maintenance;
+    bool unchanged = true;
+    bool composed = false;
+    const auto result = DispatchReadyOwnerPresentationFirst(
+        [&] {
+          if (event == 0) deadlines.presentationRelease = now + 1ms;
+          if (event == 1) deadlines.presentationRelease = now;
+          if (event == 2) deadlines.videoSelection = now;
+          if (event == 3) maintenance = now;
+          if (event == 4) unchanged = false;
+          return false;
+        },
+        [&] {
+          return !deadlines.presentationRelease &&
+                 SelectCurrentOwnerPresentationWork(deadlines, maintenance, now, true, unchanged) ==
+                     OwnerNativeWork::PRESENTATION_RELEASE;
+        },
+        [&] { composed = true; return true; });
+    EXPECT_FALSE(composed);
+    EXPECT_EQ(result, OwnerReadyReleaseProgress::NONE);
+  }
+}
+
 TEST(TestFullscreenGuiMaintenance, NativeProducerCertificateDoesNotPollUnresolvedAdmission)
 {
   using namespace KODI::APPLICATION;
@@ -660,6 +713,52 @@ TEST(TestFullscreenGuiMaintenance, OwnerOutputWaitCannotExtendCurrentDeadline)
   EXPECT_EQ(RemainingOwnerDeadlineNs(deadline, now + 1ms), 500'000u);
   EXPECT_EQ(RemainingOwnerDeadlineNs(deadline, now + 1500us), 0u);
   EXPECT_EQ(RemainingOwnerDeadlineNs(deadline, now + 2ms), 0u);
+}
+
+TEST(TestFullscreenGuiMaintenance, ProducerPublicationPrecedesWakeWithoutSuppressingFallback)
+{
+  using KODI::APPLICATION::DispatchOwnerProducerPublicationBeforeWake;
+  for (const bool eligible : {false, true})
+  {
+    for (const bool accepted : {false, true})
+    {
+      int publicationAttempts = 0;
+      int wakes = 0;
+      const bool published = DispatchOwnerProducerPublicationBeforeWake(
+          eligible,
+          [&] {
+            EXPECT_EQ(wakes, 0);
+            ++publicationAttempts;
+            return accepted;
+          },
+          [&] {
+            EXPECT_EQ(publicationAttempts, eligible ? 1 : 0);
+            ++wakes;
+          });
+      EXPECT_EQ(published, eligible && accepted);
+      EXPECT_EQ(publicationAttempts, eligible ? 1 : 0);
+      EXPECT_EQ(wakes, 1);
+    }
+  }
+}
+
+TEST(TestFullscreenGuiMaintenance, ExactPqHandoffCanRestoreMissingRuntimePublication)
+{
+  using KODI::APPLICATION::CanRestoreOwnerSelectedPublication;
+  EXPECT_FALSE(CanRestoreOwnerSelectedPublication(false, false));
+  EXPECT_TRUE(CanRestoreOwnerSelectedPublication(false, true));
+  EXPECT_TRUE(CanRestoreOwnerSelectedPublication(true, false));
+  EXPECT_TRUE(CanRestoreOwnerSelectedPublication(true, true));
+}
+
+TEST(TestFullscreenGuiMaintenance, ColdPreparationOnlyAdmitsDueQualifiedPqRelease)
+{
+  using KODI::APPLICATION::CanAdmitOwnerPendingReleaseTiming;
+  for (const bool learned : {false, true})
+    for (const bool supported : {false, true})
+      for (const bool due : {false, true})
+        EXPECT_EQ(CanAdmitOwnerPendingReleaseTiming(learned, supported, due),
+                  learned || (supported && due));
 }
 
 TEST(TestFullscreenGuiMaintenance, OwnerExecutionDispatchPreservesOtherWork)

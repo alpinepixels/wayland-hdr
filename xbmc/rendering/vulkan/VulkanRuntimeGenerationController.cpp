@@ -2718,6 +2718,26 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
           m_firstPresentationAttemptState == FirstPresentationAttemptState::DISCARDED)
       {
         const auto& pending = *m_pendingFirstPresentationAuthority;
+        // A GUI-only geometry replacement has no video activation or PQ output seal.
+        // A discard can arrive after the final configure; the owner must reconcile
+        // the candidate and retry exact target supersession without another configure.
+        if (pending.provenance == FirstPresentationProvenance::GUI_ONLY_GEOMETRY_REPLACEMENT)
+        {
+          if (!snapshot || !IsPendingFirstPresentationAuthorityCurrent(pending) ||
+              pending.candidateTarget.identity.surface != snapshot->surfaceIdentity ||
+              !m_currentRuntime ||
+              !m_currentRuntime->ProgressDiscardedGuiGeometryPresentationRetirement(
+                  pending.candidateTarget.generation, pending.candidateTarget.identity))
+          {
+            m_lastProgressFailureReason = "DISCARDED_GUI_GEOMETRY_RETIREMENT_PENDING";
+            return VulkanRuntimeGenerationProgress::WAITING;
+          }
+          // The host uses the same revocation and PTA transaction as a configure.
+          // It may consume pending, so do not access that reference after the call.
+          if (!m_host.RetryDiscardedGuiGeometrySupersession(*snapshot))
+            m_lastProgressFailureReason = "DISCARDED_GUI_GEOMETRY_NOMINATION_PENDING";
+          return VulkanRuntimeGenerationProgress::WAITING;
+        }
         const auto* const activation = pending.videoOutputActivationAuthority
                                           ? &*pending.videoOutputActivationAuthority
                                           : nullptr;
@@ -3617,6 +3637,16 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::BuildAndPubli
     return VulkanRuntimeGenerationProgress::WAITING;
   }
 
+  // The preceding exact retirement can free the target slot in this very pass.
+  // A configure rejected while the previous presentation was sealed must not
+  // require another configure to nominate its replacement.
+  if (!m_host.EnsureReplacementPresentationTarget(m_recipe, *snapshot,
+                                                   m_currentRuntime.get()))
+  {
+    m_lastProgressFailureReason = "REPLACEMENT_PRESENTATION_TARGET_PENDING";
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
+
   CLog::Log(LOGINFO,
             "VULKAN_GEOMETRY_REREALIZE phase=SUCCESSOR_BUILD_BEGIN admittedDrawable={} "
             "requestedDrawable={} runtimeOwner={} runtimeGeneration={} "
@@ -3984,10 +4014,11 @@ void VulkanRuntimeGenerationController::ReportStagedSuccessorRetirement(
                                       ? &*pqOutput->Publication().Current()
                                       : nullptr;
   const auto pqOutputExecutorState = pqOutput
-                                        ? static_cast<uint64_t>(pqOutput->FusedExecutor()->State())
+                                        ? static_cast<uint64_t>(
+                                              pqOutput->NormalExecutorState())
                                         : 0;
-  const bool pqOutputExecutorLease = pqOutput && pqOutput->FusedExecutor()->HasOutputLease();
-  const bool pqOutputExecutorResult = pqOutput && pqOutput->FusedExecutor()->HasCompletedResult();
+  const bool pqOutputExecutorLease = pqOutput && pqOutput->HasNormalOutputLease();
+  const bool pqOutputExecutorResult = pqOutput && pqOutput->HasNormalCompletedResult();
   const bool pqOutputPoolOwned = pqOutput && pqOutput->Targets().HasOutstandingOwnership();
   const uint64_t pqOutputCompletion = completedPq ? completedPq->completion.timelineValue : 0;
   const uint64_t pqOutputSlot = completedPq ? completedPq->view.handle.slot : 0;
@@ -4537,7 +4568,10 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
   if (m_discardedGeometrySuccessorRetirement)
   {
     const auto targets = m_host.ObservePresentationTargets();
-    if (!IsDiscardedGeometrySuccessorRetirementCurrent(snapshot, targets, true))
+    // The revoked execution successor is the retirement authority, not the first
+    // replacement drawable. Further configures can replace PREPARING before this
+    // owner pass. Validate the exact latest target just as during retirement.
+    if (!IsDiscardedGeometrySuccessorRetirementCurrent(snapshot, targets, false))
     {
       m_lastProgressFailureReason = "DISCARDED_GEOMETRY_SUCCESSOR_NOT_CURRENT";
       return VulkanRuntimeGenerationProgress::CURRENT;

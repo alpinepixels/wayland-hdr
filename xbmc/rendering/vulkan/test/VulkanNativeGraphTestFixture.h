@@ -50,6 +50,7 @@ struct NativeGraphState
   unsigned int exactShutdownWaitTimeouts{};
   VkResult counterResult{VK_SUCCESS};
   std::optional<VkResult> nextTimelineMarkerSubmitResult;
+  std::optional<VkResult> nextCommandSubmitResult;
   unsigned int counterQueries{};
   VkResult waitResult{VK_SUCCESS};
   VkResult acquireResult{VK_SUCCESS};
@@ -390,6 +391,13 @@ inline VKAPI_ATTR VkResult VKAPI_CALL NativeGraphQueueSubmit(VkQueue, uint32_t,
     return VK_ERROR_DEVICE_LOST;
   if (submits)
   {
+    if (submits->commandBufferCount != 0 && state->nextCommandSubmitResult)
+    {
+      const auto result = *state->nextCommandSubmitResult;
+      state->nextCommandSubmitResult.reset();
+      if (result != VK_SUCCESS)
+        return result;
+    }
     if (submits->commandBufferCount == 0 && submits->signalSemaphoreCount != 0 &&
         submits->pNext && state->nextTimelineMarkerSubmitResult)
     {

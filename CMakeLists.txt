@@ -635,6 +635,12 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
   find_package(Gtest 1.10.0 REQUIRED ${SEARCH_QUIET})
 
   copy_files_from_filelist_to_buildtree(${CMAKE_SOURCE_DIR}/cmake/installdata/test-reference-data.txt NO_INSTALL)
+  # Keep the large joined Vulkan runtime-transition test bounded for the standalone
+  # kodi-test target as well as the rendering_vulkan_test archive. Production code retains
+  # the configured Release optimization level.
+  set_property(SOURCE
+    ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/test/TestVulkanNativeRuntimeTransitions.cpp
+    APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-O0>")
   add_executable(${APP_NAME_LC}-test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/xbmc/test/xbmc-test.cpp ${test_sources})
   if(CORE_SYSTEM_NAME STREQUAL "linux" AND TARGET rendering_vulkan)
     # Split composition and SDR encoding are retained only as regression and pixel

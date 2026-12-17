@@ -138,6 +138,7 @@ struct VulkanOutputTargetSlotObservation
   VulkanCompletionToken completion;
   bool targetPresent{};
   bool targetValid{};
+  VkImageLayout committedLayout{VK_IMAGE_LAYOUT_UNDEFINED};
 };
 
 class VulkanOutputTargetPool;
@@ -188,6 +189,24 @@ public:
   //! Layout becomes authoritative only when this marker is observed by the pool.
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkExternalWriteSubmitted(
       const VulkanGpuCompletionDependency& dependency) noexcept;
+  //! Register the exact accepted producer and its recorded final layout, without observing GPU
+  //! completion. Only this form is eligible for a dependent read of a pending output.
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
+      const VulkanGpuCompletionDependency& acceptedProducer,
+      VkImageLayout finalLayout) noexcept;
+  //! Reserve a single transfer-read continuation on the same move-only output lease.
+  //! This does not change the committed image layout or grant presentation authority.
+  [[nodiscard]] bool ReserveDependentRead(
+      const VulkanGpuCompletionDependency& producer) noexcept;
+  [[nodiscard]] bool RecordDependentReadLayoutBarrier(const VulkanCommandRecording& recording,
+                                                        VkImageLayout oldLayout,
+                                                        VkImageLayout newLayout) noexcept;
+  //! Only for a proven unsubmitted recording (including proven pre-issue rejection).
+  [[nodiscard]] bool CancelUnsubmittedDependentRead() noexcept;
+  //! Only a command-pool-issued proof of the exact recorded transfer and producer wait is
+  //! accepted. Once issued, invalid evidence contains the target instead of recycling it.
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkDependentReadSubmitted(
+      const VulkanAcceptedTransferContinuation& accepted) noexcept;
   //! Permanently contain this exact target after queue work may have been issued but its
   //! completion/ownership marker could not be committed. The image is never returned to FREE.
   [[nodiscard]] VulkanOutputTargetPoolStatus ContainAfterIssue() noexcept;
@@ -246,6 +265,19 @@ public:
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
       VulkanOutputTargetLease& lease, const VulkanCompletionToken& token) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkSubmitted(
+      VulkanOutputTargetLease& lease,
+      const VulkanGpuCompletionDependency& acceptedProducer,
+      VkImageLayout finalLayout) noexcept;
+  [[nodiscard]] bool ReserveDependentRead(VulkanOutputTargetLease& lease,
+                                            const VulkanGpuCompletionDependency& producer) noexcept;
+  [[nodiscard]] bool RecordDependentReadLayoutBarrier(VulkanOutputTargetLease& lease,
+                                                        const VulkanCommandRecording& recording,
+                                                        VkImageLayout oldLayout,
+                                                        VkImageLayout newLayout) noexcept;
+  [[nodiscard]] bool CancelUnsubmittedDependentRead(VulkanOutputTargetLease& lease) noexcept;
+  [[nodiscard]] VulkanOutputTargetPoolStatus MarkDependentReadSubmitted(
+      VulkanOutputTargetLease& lease, const VulkanAcceptedTransferContinuation& accepted) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus ContainAfterIssue(
       VulkanOutputTargetLease& lease) noexcept;
   [[nodiscard]] VulkanOutputTargetPoolStatus ReleaseAcquired(
@@ -316,6 +348,14 @@ private:
     bool externalWriteCompleted{};
     VulkanCompletionToken completedLibplaceboWrite;
     bool libplaceboWrite{};
+    // Recorded (not CPU-completed) producer layout and exact accepted dependency.
+    std::optional<VkImageLayout> queuedProducerLayout;
+    VulkanGpuCompletionDependency acceptedProducer;
+    VkImageLayout dependentReadLayout{VK_IMAGE_LAYOUT_UNDEFINED};
+    VulkanCommandRecording dependentReadRecording;
+    bool dependentReadReserved{};
+    bool dependentReadEntered{};
+    bool dependentReadSubmitted{};
   };
 
   [[nodiscard]] std::optional<VulkanOutputExternalWriteView> ObserveExternalWriteTarget(

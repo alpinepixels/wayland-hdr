@@ -3589,6 +3589,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_EQ(attached.disposition, VulkanRuntimeVideoGraphAttachDisposition::IMMEDIATE_ACTIVE);
   auto* const graph = bundle.VideoGraph();
   ASSERT_NE(graph, nullptr);
+  auto executionAuthority = std::make_shared<VulkanRuntimeExecutionAuthority>();
+  bundle.SetExecutionAuthority(executionAuthority);
+  const auto activeRecord = executionAuthority->CreateRecord(bundleOwner);
+  ASSERT_NE(activeRecord, nullptr);
+  executionAuthority->PublishActive(activeRecord);
   TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(
       *graph, std::make_unique<Hdr10TestSourceImporter>());
 
@@ -3610,7 +3615,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   picture.iDisplayWidth = 64;
   picture.iDisplayHeight = 36;
 
-  VulkanVideoRenderer renderer(*graph, graph->RuntimeValidityToken());
+  VulkanVideoRenderer renderer(*graph, graph->RuntimeValidityToken(), executionAuthority);
   ASSERT_TRUE(renderer.Configure(picture, 24.0F, 0));
   ASSERT_TRUE(bundle.OutputEnvironment());
   KODI::VIDEO::VideoColorRenderRequest request;
@@ -3694,6 +3699,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     // and keeps the fake callback state alive for the complete interleaving.
     reentrantObservationBusy = graph->ObserveProducerState().status ==
                                VulkanRuntimeVideoGraph::OperationClaimStatus::BUSY;
+    EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN)
+        << "CPU operation-claim contention is not an independently wakeable capacity block";
+    EXPECT_FALSE(graph->ObservePendingProducerCompletion())
+        << "a reentrant observer cannot inspect a producer under another claim";
     reentrantRetirement = graph->RetireFrame(request.handle, RendererRetirementReason::SHUTDOWN);
     reentrantRelease = graph->TryReleaseBuffer(request.handle);
     graphOwnershipConservative = bundle.ObserveOutstandingOwnership().video;
@@ -3704,6 +3713,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     });
     runtimeOwner.join();
   };
+  // Keep the accepted render marker genuinely pending until explicitly signalled below.
+  state.autoComplete = false;
   const auto submitted = graph->Submit(
       picture, execution,
       {KODI::VIDEO::LIBPLACEBO::RendererFieldSelection::FULL,
@@ -3733,7 +3744,47 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(producer.facts);
   EXPECT_TRUE(producer.facts->pendingSubmissionAccepted);
   EXPECT_TRUE(producer.facts->HasAcceptedSelectionTimingSubmission());
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED)
+      << "the exact active producer is accepted and independently completion-observable";
   EXPECT_TRUE(producer.facts->HasAcceptedQueuedSelectionInput(ticket.handle));
+  const auto producerDependency = graph->ObservePendingProducerCompletion();
+  ASSERT_TRUE(producerDependency);
+  EXPECT_TRUE(producerDependency->IsValid());
+  EXPECT_EQ(producerDependency->Token().executionContext, graph->ExecutionContext());
+  EXPECT_LT(state.completedValue, producerDependency->Token().timelineValue);
+  using Admission = VulkanRuntimeVideoGraph::ProducerAdmissionDependencyStatus;
+  EXPECT_EQ(graph->ObserveProducerAdmissionDependency(), Admission::GPU_PENDING);
+  EXPECT_TRUE(TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph)
+                  .CanDeferPendingRenderReconciliation());
+  // The ordinary owner may revisit the same unsignalled render. A deferred
+  // reconcile must leave the exact producer transaction and marker intact.
+  for (int attempt = 0; attempt < 3; ++attempt)
+  {
+    const auto deferred = graph->ReconcilePendingSubmission();
+    EXPECT_EQ(deferred.status,
+              KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::PENDING);
+    EXPECT_EQ(deferred.pending, 1U);
+    EXPECT_EQ(deferred.completed, 0U);
+    EXPECT_EQ(deferred.contained, 0U);
+    EXPECT_TRUE(graph->HasPendingSubmission());
+    EXPECT_EQ(graph->ObservePendingProducerCompletion(), producerDependency);
+  }
+  {
+    // Capacity must not depend on acquiring the prepared-read observation lock.
+    // Use a distinct thread so the mutex contention is real and well-defined.
+    auto preparedReadLock = TEST::VulkanRuntimeVideoGraphTestAccess::LockPreparedReadForTesting(*graph);
+    std::thread observer([&]
+    {
+      EXPECT_EQ(graph->ObserveProducerState().status,
+                VulkanRuntimeVideoGraph::OperationClaimStatus::BUSY);
+      EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+    });
+    observer.join();
+  }
+  state.counterResult = VK_ERROR_UNKNOWN;
+  EXPECT_EQ(graph->ObserveProducerAdmissionDependency(), Admission::GPU_QUERY_UNQUALIFIED);
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
+  state.counterResult = VK_SUCCESS;
   EXPECT_FALSE(producer.facts->HasOnlySelectionInputs(false));
   EXPECT_TRUE(bundle.ObserveOutstandingOwnership().video)
       << "timing certificate cannot retire active producer ownership";
@@ -3775,11 +3826,25 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   facts.preparedCandidateTicket->source.sequence = tail.source.sequence + 1;
   EXPECT_FALSE(facts.HasAcceptedQueuedSelectionInput(ticket.handle));
 
+  // Signalling the exact marker is not the same as reconciling its ownership.
+  // Permit the existing submission reconciliation path rather than blocking on
+  // an already signalled dependency.
+  state.completedValue = state.lastTimelineSignalValue;
+  state.autoComplete = true;
+  EXPECT_TRUE(graph->HasPendingSubmission());
+  EXPECT_EQ(graph->ObserveProducerAdmissionDependency(), Admission::GPU_COMPLETE);
+  EXPECT_FALSE(TEST::VulkanRuntimeVideoGraphTestAccess::Producer(*graph)
+                   .CanDeferPendingRenderReconciliation());
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
   const auto completed = graph->ReconcilePendingSubmission();
   EXPECT_EQ(completed.status,
             KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileStatus::SUCCESS);
   EXPECT_FALSE(graph->HasPendingSubmission());
+  EXPECT_FALSE(graph->ObservePendingProducerCompletion());
+  EXPECT_EQ(graph->ObserveProducerAdmissionDependency(), Admission::NO_EXACT_ACCEPTED_WORK);
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
   renderer.UnInit();
+  executionAuthority->ClearAll();
   ASSERT_TRUE(bundle.BeginQuiesce());
   EXPECT_TRUE(DrainBundle(bundle, state));
   ASSERT_TRUE(bundle.DetachVideoGraph());
@@ -4526,7 +4591,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       << " latestSignal=" << state.lastTimelineSignalValue;
   EXPECT_FALSE(bundle.PresentationGraph()->Coordinator().IsPending());
   EXPECT_FALSE(bundle.OutputGraph()->Publication().Current());
-  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::BLOCKED);
+  EXPECT_EQ(renderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN)
+      << "an unavailable staged execution route is a runtime-transition state, not a "
+         "producer-capacity block";
 
   renderer.UnInit();
   executionAuthority->ClearAll();

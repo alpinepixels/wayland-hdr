@@ -7,6 +7,8 @@
 #include "VulkanDescriptorNativeApi.h"
 #include "VulkanWaylandOutputRealization.h"
 
+#include <array>
+
 namespace KODI::RENDERING::VULKAN
 {
 enum class VulkanRuntimeSdrOutputGraphStatus { SUCCESS, INVALID_INPUT, PIPELINE_FAILED, TARGET_FAILED };
@@ -28,16 +30,47 @@ struct VulkanRuntimeSdrOutputGraphInput
 class VulkanRuntimeSdrOutputGraph final
 {
 public:
+  static constexpr std::size_t MAX_NORMAL_FUSED_EXECUTIONS = 2;
   VulkanRuntimeSdrOutputGraph(const VulkanRuntimeSdrOutputGraph&) = delete;
   VulkanRuntimeSdrOutputGraph& operator=(const VulkanRuntimeSdrOutputGraph&) = delete;
   ~VulkanRuntimeSdrOutputGraph();
   [[nodiscard]] static std::pair<VulkanRuntimeSdrOutputGraphStatus,
                                  std::unique_ptr<VulkanRuntimeSdrOutputGraph>>
   Create(const VulkanRuntimeSdrOutputGraphInput& input);
-  [[nodiscard]] VulkanFusedOutputExecutor& FusedExecutor() noexcept { return *m_fusedExecutor; }
+  //! The zero-argument accessors preserve the original single-lane API for existing observers.
+  //! Transaction owners must use the exact lane returned by ExecuteFused.
+  [[nodiscard]] VulkanFusedOutputExecutor& FusedExecutor() noexcept { return *m_fusedExecutors[0]; }
   [[nodiscard]] const VulkanFusedOutputExecutor& FusedExecutor() const noexcept
   {
-    return *m_fusedExecutor;
+    return *m_fusedExecutors[0];
+  }
+  [[nodiscard]] VulkanFusedOutputExecutor* FusedExecutor(std::size_t lane) noexcept
+  {
+    return lane < m_fusedExecutors.size() ? m_fusedExecutors[lane].get() : nullptr;
+  }
+  [[nodiscard]] const VulkanFusedOutputExecutor* FusedExecutor(std::size_t lane) const noexcept
+  {
+    return lane < m_fusedExecutors.size() ? m_fusedExecutors[lane].get() : nullptr;
+  }
+  [[nodiscard]] const VulkanFusedOutputExecutor* ActiveNormalExecutorForDiagnostics() const noexcept
+  {
+    for (const auto& executor : m_fusedExecutors)
+      if (executor && (executor->State() != VulkanFusedOutputExecutorStatus::IDLE ||
+                       executor->HasPendingCompletionToken() || executor->HasOutputLease() ||
+                       executor->HasCompletedResult() || executor->HasGuiLease() ||
+                       executor->HasVideoLease() || executor->HasRecording()))
+        return executor.get();
+    return FusedExecutor(0);
+  }
+  [[nodiscard]] std::optional<std::size_t> AvailableNormalLane() const noexcept;
+  [[nodiscard]] bool HasNormalOutputLease() const noexcept;
+  [[nodiscard]] bool HasNormalCompletedResult() const noexcept;
+  [[nodiscard]] VulkanFusedOutputExecutorStatus NormalExecutorState() const noexcept;
+  [[nodiscard]] bool OwnsPendingFrameCompletion(
+      const VulkanCompletionToken& token) const noexcept;
+  [[nodiscard]] std::size_t NormalLaneCount() const noexcept
+  {
+    return m_fusedExecutors.size();
   }
   [[nodiscard]] const VulkanFusedOutputPipelineResult& GuiOnlyFusedPipeline() const noexcept
   {
@@ -46,10 +79,13 @@ public:
   //! Normal admission is independent of the preparation lane and published image ownership.
   [[nodiscard]] bool NormalExecutionIdle() const noexcept
   {
-    return m_fusedExecutor && m_fusedExecutor->State() == VulkanFusedOutputExecutorStatus::IDLE &&
-           !m_fusedExecutor->HasPendingCompletionToken() && !m_fusedExecutor->HasOutputLease() &&
-           !m_fusedExecutor->HasCompletedResult() && !m_fusedExecutor->HasGuiLease() &&
-           !m_fusedExecutor->HasVideoLease();
+    for (const auto& executor : m_fusedExecutors)
+      if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::IDLE ||
+          executor->HasPendingCompletionToken() || executor->HasOutputLease() ||
+          executor->HasCompletedResult() || executor->HasGuiLease() ||
+          executor->HasVideoLease() || executor->HasRecording())
+        return false;
+    return true;
   }
   [[nodiscard]] VulkanFusedOutputExecutor& FusedPreparationExecutor() noexcept
   {
@@ -57,28 +93,40 @@ public:
   }
   [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
   {
-    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
-        !m_fusedExecutor->BindVideoProvider(provider))
+    if (!m_fusedPreparationExecutor ||
+        !m_fusedExecutors[0]->BindVideoProvider(provider))
       return false;
+    if (!m_fusedExecutors[1]->BindVideoProvider(provider))
+    {
+      static_cast<void>(m_fusedExecutors[0]->UnbindVideoProvider(provider));
+      return false;
+    }
     if (m_fusedPreparationExecutor->BindVideoProvider(provider))
       return true;
-    static_cast<void>(m_fusedExecutor->UnbindVideoProvider(provider));
+    static_cast<void>(m_fusedExecutors[1]->UnbindVideoProvider(provider));
+    static_cast<void>(m_fusedExecutors[0]->UnbindVideoProvider(provider));
     return false;
   }
   [[nodiscard]] bool UnbindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept
   {
-    if (!m_fusedExecutor || !m_fusedPreparationExecutor ||
+    if (!m_fusedPreparationExecutor ||
         !m_fusedPreparationExecutor->UnbindVideoProvider(provider))
       return false;
-    if (m_fusedExecutor->UnbindVideoProvider(provider))
+    if (m_fusedExecutors[1]->UnbindVideoProvider(provider) &&
+        m_fusedExecutors[0]->UnbindVideoProvider(provider))
       return true;
+    if (!m_fusedExecutors[1]->VideoProviderMatches(&provider))
+      static_cast<void>(m_fusedExecutors[1]->BindVideoProvider(provider));
+    if (!m_fusedExecutors[0]->VideoProviderMatches(&provider))
+      static_cast<void>(m_fusedExecutors[0]->BindVideoProvider(provider));
     static_cast<void>(m_fusedPreparationExecutor->BindVideoProvider(provider));
     return false;
   }
   void SetCommandOrigin(VulkanCommandOrigin origin) noexcept
   {
-    if (m_fusedExecutor)
-      m_fusedExecutor->SetCommandOrigin(origin);
+    for (const auto& executor : m_fusedExecutors)
+      if (executor)
+        executor->SetCommandOrigin(origin);
     if (m_fusedPreparationExecutor)
       m_fusedPreparationExecutor->SetCommandOrigin(origin);
     if (m_targets)
@@ -100,9 +148,16 @@ public:
   [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
       VulkanFusedOutputRequest request) noexcept
   {
-    return m_fusedExecutor ? m_fusedExecutor->Execute(std::move(request))
-                           : VulkanFusedOutputExecutorStatus::INVALID_INPUT;
+    std::size_t lane{};
+    return ExecuteFused(std::move(request), lane);
   }
+  [[nodiscard]] VulkanFusedOutputExecutorStatus ExecuteFused(
+      VulkanFusedOutputRequest request, std::size_t& lane) noexcept;
+  [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFusedExecution(
+      std::size_t lane) noexcept;
+  [[nodiscard]] VulkanFusedOutputProgressStatus PublishCompletedFused(
+      std::size_t lane) noexcept;
+  [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFused(std::size_t lane) noexcept;
   [[nodiscard]] VulkanFusedOutputProgressStatus ReconcileFused() noexcept;
   [[nodiscard]] const char* LastFusedReconcileFailureForDiagnostics() const noexcept
   {
@@ -113,10 +168,14 @@ public:
   [[nodiscard]] bool HasOutstandingOwnership() const noexcept
   {
     return m_targets->HasOutstandingOwnership() || m_publication.Current().has_value() ||
-           (m_fusedExecutor && (m_fusedExecutor->HasOutputLease() ||
-                                m_fusedExecutor->HasCompletedResult())) ||
-           (m_fusedPreparationExecutor && (m_fusedPreparationExecutor->HasOutputLease() ||
-                                           m_fusedPreparationExecutor->HasCompletedResult()));
+           !NormalExecutionIdle() ||
+           (m_fusedPreparationExecutor &&
+            (m_fusedPreparationExecutor->State() != VulkanFusedOutputExecutorStatus::IDLE ||
+             m_fusedPreparationExecutor->HasPendingCompletionToken() ||
+             m_fusedPreparationExecutor->HasOutputLease() ||
+             m_fusedPreparationExecutor->HasCompletedResult() ||
+             m_fusedPreparationExecutor->HasGuiLease() ||
+             m_fusedPreparationExecutor->HasVideoLease()));
   }
 private:
   VulkanRuntimeSdrOutputGraph(VulkanRuntimeFoundation& foundation,
@@ -136,9 +195,10 @@ private:
     const auto encoding = m_realization.IsLinearSdrStorage()
                               ? VulkanFusedOutputEncoding::SDR_LINEAR
                               : VulkanFusedOutputEncoding::SDR_BT1886;
-    m_fusedExecutor = std::make_unique<VulkanFusedOutputExecutor>(
-        nullptr, composition.GuiPool(), *m_targets, foundation.Commands(), foundation.Completion(),
-        m_fusedPipelines, encoding, identity, fusedOutputApi);
+    for (auto& executor : m_fusedExecutors)
+      executor = std::make_unique<VulkanFusedOutputExecutor>(
+          nullptr, composition.GuiPool(), *m_targets, foundation.Commands(),
+          foundation.Completion(), m_fusedPipelines, encoding, identity, fusedOutputApi);
     m_fusedPreparationExecutor = std::make_unique<VulkanFusedOutputExecutor>(
         nullptr, composition.GuiPool(), *m_targets, foundation.Commands(), foundation.Completion(),
         m_fusedPipelines, encoding, identity, fusedOutputApi);
@@ -146,7 +206,8 @@ private:
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanOutputTargetPool> m_targets;
   VulkanFusedOutputPipelineSet m_fusedPipelines;
-  std::unique_ptr<VulkanFusedOutputExecutor> m_fusedExecutor;
+  std::array<std::unique_ptr<VulkanFusedOutputExecutor>, MAX_NORMAL_FUSED_EXECUTIONS>
+      m_fusedExecutors;
   std::unique_ptr<VulkanFusedOutputExecutor> m_fusedPreparationExecutor;
   VulkanDescriptorNativeApi m_descriptorApi;
   VulkanWaylandOutputRealization m_realization;

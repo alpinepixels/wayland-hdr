@@ -586,6 +586,15 @@ void GpuTelemetrySamplingService::Run() noexcept
               accounting.Reset();
             }
 #endif
+            CLog::Log(LOGDEBUG,
+                "G2-GPU-SAMPLE authority={} name={} device={} graphics={} video={} clock={} vram={} power={}",
+                authority->publicationGeneration, static_cast<int>(snapshot->deviceName.state),
+                static_cast<int>(snapshot->deviceGpuUtilisationPercent.state),
+                static_cast<int>(snapshot->kodiGraphicsUtilisationPercent.state),
+                static_cast<int>(snapshot->kodiVideoEngineUtilisationPercent.state),
+                static_cast<int>(snapshot->graphicsClockHertz.state),
+                static_cast<int>(snapshot->vramUsedBytes.state),
+                static_cast<int>(snapshot->powerWatts.state));
             gpuSnapshot = std::move(*snapshot);
           }
 #if defined(TARGET_LINUX)
@@ -704,6 +713,8 @@ void GpuTelemetrySamplingService::Run() noexcept
       if (authority && gpuSnapshot)
       {
         const bool gpuPublished = m_store.Publish(std::move(*gpuSnapshot));
+        CLog::Log(LOGDEBUG, "G2-GPU-PUBLISH authority={} accepted={}",
+                  authority->publicationGeneration, gpuPublished);
         const auto physical = authority->executionContext.physicalDevice;
         if (gpuPublished &&
             (!m_statisticsPhysicalDevice || *m_statisticsPhysicalDevice != physical))

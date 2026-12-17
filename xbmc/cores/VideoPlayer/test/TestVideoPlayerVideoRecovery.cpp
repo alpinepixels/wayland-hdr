@@ -273,3 +273,35 @@ TEST(TestVideoPlayerVideoRecovery, FrameAdvanceWhilePausedRemainsGated)
   EXPECT_FALSE(ShouldPollDecoderOutput(
       DVD_PLAYSPEED_PAUSE, true, true, true, false));
 }
+
+TEST(TestVideoPlayerVideoRecovery, BackendDeadlineUsesExactSourceIntervalAndClock)
+{
+  EXPECT_FALSE(ShouldRetryVideoOutput(CRenderManager::BufferWaitResult::BACKEND_PICTURE_EXPIRED));
+  DVDClockTimingSnapshot clock;
+  clock.timelineGeneration = 3;
+  clock.playbackStateGeneration = 7;
+  clock.mediaTime = 120000.0;
+  const VideoPictureIdentity picture{2, 5, 3};
+  auto remaining = [&](double pts, double duration, double latency = 0.0)
+  {
+    return BackendPictureDeadlineRemainingUs(clock, 7, picture, pts, duration, latency);
+  };
+  EXPECT_EQ(remaining(100000.0, 40000.0), std::optional{20000.0});
+  EXPECT_EQ(remaining(80000.0, 40000.0), std::optional{0.0});
+  EXPECT_EQ(remaining(70000.0, 40000.0), std::optional{-10000.0});
+  EXPECT_EQ(remaining(70000.0, 40000.0, 50000.0), std::optional{-10000.0});
+  EXPECT_EQ(remaining(70000.0, 40000.0, -20000.0), std::optional{10000.0});
+  EXPECT_FALSE(remaining(DVD_NOPTS_VALUE, 40000.0));
+  EXPECT_FALSE(remaining(100000.0, 0.0));
+  clock.paused = true;
+  EXPECT_FALSE(remaining(70000.0, 40000.0));
+  clock.paused = false;
+  clock.playbackSpeed = 2.0;
+  EXPECT_FALSE(remaining(70000.0, 40000.0));
+  clock.playbackSpeed = 1.0;
+  ++clock.playbackStateGeneration;
+  EXPECT_FALSE(remaining(70000.0, 40000.0));
+  --clock.playbackStateGeneration;
+  ++clock.timelineGeneration;
+  EXPECT_FALSE(remaining(70000.0, 40000.0));
+}

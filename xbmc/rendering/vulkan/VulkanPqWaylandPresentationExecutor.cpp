@@ -2,6 +2,7 @@
 #include "VulkanGuiNavigationTrace.h"
 
 #include "VulkanImageLayout.h"
+#include "VulkanRuntimeFrameCoordinator.h"
 #include "utils/FlightRecorder.h"
 
 #include <cstdint>
@@ -11,6 +12,7 @@ namespace KODI::RENDERING::VULKAN
 {
 namespace
 {
+constexpr VkFormat PENDING_COPY_PQ_FORMAT = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 constexpr VkImageLayout SOURCE_LAYOUT = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 template<typename Handle>
 uint64_t HandleValue(Handle handle) noexcept
@@ -20,6 +22,29 @@ uint64_t HandleValue(Handle handle) noexcept
   else
     return static_cast<uint64_t>(handle);
 }
+void FinishPqPermitIssue(const KODI::VIDEO::VideoPresentationPermit& permit,
+                         const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+                         VulkanWaylandFrameStatus present,
+                         const VulkanWaylandPresentOperation& presentOperation) noexcept
+{
+  const auto& identity = presentOperation.identity;
+  const KODI::VIDEO::VideoPresentationNativeAttemptIdentity attempt{
+      identity.executionContext.contextGeneration, identity.surfaceGeneration,
+      identity.swapchainGeneration, identity.imageGeneration, identity.serial};
+  const bool presentAccepted = present == VulkanWaylandFrameStatus::SUCCESS ||
+                               present == VulkanWaylandFrameStatus::SUBOPTIMAL;
+  const auto issueResult =
+      presentAccepted && attempt.IsValid()
+          ? KODI::VIDEO::VideoPresentationIssueResult::ACCEPTED
+          : presentAccepted
+                ? KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN
+          : !attempt.IsValid() ||
+                    presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED
+                ? KODI::VIDEO::VideoPresentationIssueResult::DEFINITIVELY_NOT_SUBMITTED
+                : KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN;
+  callbacks.finishIssue(callbacks.context, permit, issueResult, attempt);
+}
+
 }
 
 bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
@@ -58,6 +83,224 @@ bool IsVulkanPqPresentationCompatible(const VulkanCompletedPqOutput& output,
          output.view.extent.width == swapchain.Extent().width &&
          output.view.extent.height == swapchain.Extent().height &&
          output.view.layout == SOURCE_LAYOUT;
+}
+
+VulkanPendingPqNativeCopyResult SubmitPendingPqNativeCopy(
+    VulkanRuntimeFrameCoordinator& coordinator,
+    const VulkanPendingFusedVideoOutputRead& binding,
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+    const VulkanWaylandOutputRealization& realization,
+    VulkanWaylandSwapchain& swapchain, VulkanWaylandFrameLifecycle& lifecycle,
+    const VulkanWaylandAcquiredImage& acquired, VulkanCommandPool& commands,
+    VulkanCompletionAuthority& completion, VulkanWaylandPresentationNativeApi api,
+    VulkanCommandOrigin origin) noexcept
+{
+  VulkanPendingPqNativeCopyResult result;
+  const auto& identity = completion.ExecutionContext();
+  const auto contract = MakeVulkanWaylandPresentationFormatContract(realization);
+  const auto kodiColorSpace = KodiOwnedVulkanWaylandColorSpace(realization.wsiColorAuthority);
+  const bool colorSpaceCompatible =
+      realization.wsiColorAuthority == VulkanWaylandWsiColorAuthority::GAMESCOPE_HDR10_PQ
+          ? swapchain.ColorSpace() == VK_COLOR_SPACE_HDR10_ST2084_EXT
+          : kodiColorSpace && *kodiColorSpace == swapchain.ColorSpace();
+  if (!binding.pq || !permit.IsValid() || permit.workTicket != binding.ticket ||
+      !callbacks.context || !callbacks.validateIssue || !api.cmdPipelineBarrier ||
+      !api.cmdCopyImage || !identity.IsValid() || binding.handle.executionContext != identity ||
+      realization.executionContext != identity || swapchain.ExecutionContext() != identity ||
+      realization.format != PENDING_COPY_PQ_FORMAT || swapchain.Format() != PENDING_COPY_PQ_FORMAT ||
+      realization.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+      realization.primaries != KODI::VIDEO::OutputColorPrimaries::BT2020 ||
+      realization.transfer != KODI::VIDEO::OutputColorTransfer::PQ ||
+      realization.channelDepth != 10 || !realization.opaqueAlpha ||
+      !swapchain.IsValid() || !colorSpaceCompatible ||
+      realization.colorSpace != swapchain.ColorSpace() ||
+      swapchain.PresentationContract() != contract ||
+      !contract.IsValidFor(swapchain.Format(), swapchain.ColorSpace()) ||
+      swapchain.CompositeAlpha() != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
+      !acquired.IsValid() || acquired.swapchainGeneration != swapchain.Generation() ||
+      !callbacks.validateIssue(callbacks.context, permit) ||
+      lifecycle.ResumeAcquiredImage(swapchain, acquired) != VulkanWaylandFrameStatus::SUCCESS)
+    return result;
+  const auto* record = lifecycle.Record(acquired.index);
+  const auto destination = swapchain.Image(acquired.index);
+  const auto renderFinished = swapchain.RenderFinishedSemaphore(acquired.index);
+  VulkanImageLayoutBarrierIntent toCopy{}, toPresent{};
+  if (!record || destination == VK_NULL_HANDLE || renderFinished == VK_NULL_HANDLE ||
+      !GetVulkanImageLayoutBarrierIntent(record->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         toCopy) ||
+      !GetVulkanImageLayoutBarrierIntent(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, toPresent))
+    return result;
+  const auto oldDestination = record->layout;
+  // Retain exact WSI ownership even if queue acceptance evidence is incomplete.
+  result.permit = permit;
+  result.acquired = acquired;
+  VulkanOutputTargetView source;
+  if (!coordinator.ReservePendingPqPresentationCopy(binding, permit, source))
+    return result;
+
+  // Cancellation is allowed only after the command pool proves non-issue and
+  // discards its recording. Unknown or accepted submission is never cancelled.
+  const auto rejectOrContain = [&]() noexcept
+  {
+    if ((!result.recording.IsValid() || commands.DiscardUnsubmitted(result.recording, identity)) &&
+        coordinator.CancelUnsubmittedPendingVideoOutputRead(binding))
+    {
+      result.recording = {};
+      return;
+    }
+    coordinator.ContainPendingVideoOutputReadAfterIssue(binding);
+    result.status = VulkanPendingPqNativeCopyStatus::CONTAINED;
+  };
+  if (!source.IsValid() || source.handle != binding.handle || source.format != PENDING_COPY_PQ_FORMAT ||
+      source.layout != SOURCE_LAYOUT || source.image == destination ||
+      source.extent.width != swapchain.Extent().width ||
+      source.extent.height != swapchain.Extent().height ||
+      commands.Begin(result.recording, identity, origin,
+                     KODI::UTILS::FlightVulkanCommandStage::NATIVE_PRESENTATION) !=
+          VulkanCommandBeginStatus::SUCCESS)
+  {
+    rejectOrContain();
+    return result;
+  }
+  if (!coordinator.RecordPendingVideoOutputReadBarrier(binding, result.recording,
+          SOURCE_LAYOUT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL))
+  {
+    rejectOrContain();
+    return result;
+  }
+  const auto destinationBarrier = [&](VkImageLayout oldLayout, VkImageLayout newLayout,
+                                       const VulkanImageLayoutBarrierIntent& intent) noexcept
+  {
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcAccessMask = intent.srcAccess;
+    barrier.dstAccessMask = intent.dstAccess;
+    barrier.oldLayout = oldLayout;
+    barrier.newLayout = newLayout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = destination;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    api.cmdPipelineBarrier(result.recording.commandBuffer, intent.srcStage, intent.dstStage,
+                           0, 0, nullptr, 0, nullptr, 1, &barrier);
+  };
+  destinationBarrier(oldDestination, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, toCopy);
+  VkImageCopy region{};
+  region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.extent = {source.extent.width, source.extent.height, 1};
+  api.cmdCopyImage(result.recording.commandBuffer, source.image,
+                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destination,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  if (!coordinator.RecordPendingVideoOutputReadBarrier(binding, result.recording,
+          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, SOURCE_LAYOUT))
+  {
+    rejectOrContain();
+    return result;
+  }
+  destinationBarrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                     toPresent);
+  if (commands.End(result.recording, identity) != VulkanCommandEndStatus::SUCCESS ||
+      !callbacks.validateIssue(callbacks.context, permit))
+  {
+    rejectOrContain();
+    return result;
+  }
+  const VulkanBinarySemaphoreSignal signal{renderFinished};
+  const VulkanBinarySemaphoreWait wait{acquired.acquireSemaphore, VK_PIPELINE_STAGE_TRANSFER_BIT};
+  const VulkanCommandSubmitSynchronization sync{
+      acquired.acquireSemaphore != VK_NULL_HANDLE ? &wait : nullptr,
+      acquired.acquireSemaphore != VK_NULL_HANDLE ? 1U : 0U, &signal, 1};
+  if (commands.SubmitTransferContinuation(result.recording, identity, completion,
+          binding.producer, sync, result.accepted) != VulkanCommandSubmitStatus::SUCCESS)
+  {
+    rejectOrContain();
+    return result;
+  }
+  // The source tracks the unmodified GPU marker; only the WSI receipt carries
+  // the swapchain generation. Always register both owners after queue acceptance.
+  result.presentationCompletion = result.accepted.Consumer().Token();
+  result.presentationCompletion.presentationGeneration = swapchain.Generation();
+  const bool sourceAccepted = coordinator.MarkPendingPqPresentationCopySubmitted(
+      binding, permit, result.accepted);
+  const bool destinationAccepted = lifecycle.MarkSubmitted(acquired, result.presentationCompletion) ==
+                                   VulkanWaylandFrameStatus::SUCCESS;
+  if (!sourceAccepted || !destinationAccepted)
+  {
+    coordinator.ContainPendingVideoOutputReadAfterIssue(binding);
+    result.status = VulkanPendingPqNativeCopyStatus::CONTAINED;
+    return result;
+  }
+  result.status = VulkanPendingPqNativeCopyStatus::SUBMITTED;
+  return result;
+}
+
+VulkanWaylandPresentationStatus IssuePendingPqNativeCopy(
+    VulkanPendingPqNativeCopyResult& copy,
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+    VulkanWaylandSwapchain& swapchain, VulkanWaylandFrameLifecycle& lifecycle,
+    VulkanQueueAuthority& queueAuthority, VulkanQueueCoordinate presentQueue,
+    const VulkanWaylandAcquiredImage& acquired,
+    VulkanWaylandPresentOperation& operation,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
+{
+  operation = {};
+  if (copy.status != VulkanPendingPqNativeCopyStatus::SUBMITTED ||
+      copy.nativeIssueAttempted || !copy.accepted.IsValid() || !permit.IsValid() ||
+      copy.permit != std::optional{permit} || copy.acquired != acquired ||
+      !acquired.IsValid() || acquired.swapchainGeneration != swapchain.Generation() ||
+      !callbacks.context || !callbacks.beginIssue || !callbacks.finishIssue ||
+      !callbacks.validateIssue || !callbacks.cancelIssue ||
+      queueAuthority.ExecutionContext() != swapchain.ExecutionContext() ||
+      copy.recording.executionContext != swapchain.ExecutionContext())
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  const auto* record = lifecycle.Record(acquired.index);
+  auto expected = copy.accepted.Consumer().Token();
+  expected.presentationGeneration = swapchain.Generation();
+  if (!record || record->state != VulkanWaylandImageState::SUBMITTED ||
+      record->swapchainGeneration != acquired.swapchainGeneration ||
+      record->imageGeneration != acquired.imageGeneration ||
+      record->presentOperation || record->completion != expected ||
+      copy.presentationCompletion != expected ||
+      copy.recording.instance != copy.accepted.Recording().instance)
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+
+  // Once the exact copy is handed to native issue, neither a revoked permit nor
+  // an uncertain native result permits another attempt using this receipt.
+  // As on the completed route, beginIssue is the authoritative transition.
+  copy.nativeIssueAttempted = true;
+  if (!callbacks.beginIssue(callbacks.context, permit))
+    return VulkanWaylandPresentationStatus::AUTHORIZATION_REJECTED;
+
+  VulkanWaylandPresentOperationIdentity feedbackAttempt;
+  bool feedbackCreated{};
+  const auto issueHook = [&](const VulkanWaylandPresentOperationIdentity& identity)
+  {
+    if (feedbackOwner.beginIssue)
+    {
+      feedbackAttempt = identity;
+      if (!feedbackOwner.beginIssue(identity, feedbackCreated))
+        return false;
+    }
+    return !beforeNativePresent || beforeNativePresent(identity);
+  };
+  const auto present = lifecycle.Present(swapchain, queueAuthority, presentQueue,
+                                        acquired, operation,
+                                        callbacks.diagnosticWsiDecisionIdentity, issueHook);
+  if (feedbackCreated && feedbackOwner.finishIssue)
+    feedbackOwner.finishIssue(feedbackAttempt, operation);
+  if (feedbackAttempt.IsValid() && feedbackOwner.finishAttempt)
+    feedbackOwner.finishAttempt(feedbackAttempt, operation);
+  FinishPqPermitIssue(permit, callbacks, present, operation);
+  return present == VulkanWaylandFrameStatus::SUCCESS ||
+                 present == VulkanWaylandFrameStatus::SUBOPTIMAL
+             ? VulkanWaylandPresentationStatus::SUCCESS
+             : VulkanWaylandPresentationStatus::PRESENT_FAILED;
 }
 
 VulkanPqWaylandPresentationExecutor::VulkanPqWaylandPresentationExecutor(
@@ -720,24 +963,7 @@ VulkanWaylandPresentationStatus VulkanPqWaylandPresentationExecutor::Execute(
     }
   }
   if (m_permit)
-  {
-    const auto& identity = presentOperation.identity;
-    const KODI::VIDEO::VideoPresentationNativeAttemptIdentity attempt{
-        identity.executionContext.contextGeneration, identity.surfaceGeneration,
-        identity.swapchainGeneration, identity.imageGeneration, identity.serial};
-    const bool presentAccepted = present == VulkanWaylandFrameStatus::SUCCESS ||
-                                 present == VulkanWaylandFrameStatus::SUBOPTIMAL;
-    const auto issueResult =
-        presentAccepted && attempt.IsValid()
-            ? KODI::VIDEO::VideoPresentationIssueResult::ACCEPTED
-            : presentAccepted
-                  ? KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN
-            : !attempt.IsValid() ||
-                      presentOperation.enqueue == VulkanWaylandPresentEnqueueDisposition::NOT_ENQUEUED
-                  ? KODI::VIDEO::VideoPresentationIssueResult::DEFINITIVELY_NOT_SUBMITTED
-                  : KODI::VIDEO::VideoPresentationIssueResult::UNCERTAIN;
-    m_permitCallbacks.finishIssue(m_permitCallbacks.context, *m_permit, issueResult, attempt);
-  }
+    FinishPqPermitIssue(*m_permit, m_permitCallbacks, present, presentOperation);
   if (present != VulkanWaylandFrameStatus::SUCCESS &&
       present != VulkanWaylandFrameStatus::SUBOPTIMAL)
   {

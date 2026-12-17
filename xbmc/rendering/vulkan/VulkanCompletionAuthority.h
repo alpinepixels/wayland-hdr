@@ -4,6 +4,7 @@
 #include "rendering/vulkan/VulkanQueueAuthority.h"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -63,6 +64,25 @@ struct VulkanCompletionToken
   }
   bool operator==(const VulkanCompletionToken&) const = default;
 };
+
+//! A wait after the ordinary dispatch may observe a strictly earlier accepted
+//! producer marker on the same ordered timeline as the already-qualified frame
+//! dependency. The producer wake returns to ordinary dispatch; it is not proof
+//! that the frame completed, and must not grant frame continuation authority.
+[[nodiscard]] inline bool CanWaitForOwnerFrameDependency(
+    const VulkanCompletionToken& frame,
+    const VulkanCompletionToken& observed,
+    bool producerSelected,
+    bool afterDispatch) noexcept
+{
+  if (!frame.IsValid() || !observed.IsValid())
+    return false;
+  if (!producerSelected)
+    return frame == observed;
+  return afterDispatch && observed.presentationGeneration == 0 &&
+         observed.executionContext == frame.executionContext && observed.queue == frame.queue &&
+         observed.semaphore == frame.semaphore && observed.timelineValue < frame.timelineValue;
+}
 
 //! Owner-thread wake bookkeeping, not a completion or ownership authority.
 //! An already-completed marker can wake its owner once. If reconciliation
@@ -204,7 +224,9 @@ public:
 
   [[nodiscard]] VulkanCompletionCreateStatus Initialize() noexcept;
   [[nodiscard]] VulkanCompletionIssueStatus IssueMarker(
-      VulkanCompletionToken& token, uint64_t* queueSubmissionSequence = nullptr) noexcept;
+      VulkanCompletionToken& token,
+      uint64_t* queueSubmissionSequence = nullptr,
+      VulkanGpuCompletionDependency* acceptedSubmission = nullptr) noexcept;
   //! Issue a marker and mint its immutable accepted-submission dependency only on success.
   //! The dependency is not evidence that the marker has completed.
   //! Single accepted marker with up to two exact interop ownership-return waits.
@@ -212,9 +234,6 @@ public:
       VulkanGpuCompletionDependency& dependency, const VulkanCompletionWaits& waits) noexcept;
   [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerWithDependency(
       VulkanGpuCompletionDependency& dependency) noexcept;
-  // Reserves a monotonic value for inclusion in a caller-owned VkSubmitInfo.
-  // The value is consumed even when the caller's submission subsequently fails.
-  [[nodiscard]] VulkanCompletionIssueStatus ReserveMarker(VulkanCompletionToken& token) noexcept;
   [[nodiscard]] VulkanCompletionPollStatus Poll(const VulkanCompletionToken& token) const noexcept;
   // Diagnostic-capable form of Poll. observedCounter is written only after a
   // successful query; completion semantics are identical to Poll(token).
@@ -248,7 +267,10 @@ public:
   }
   [[nodiscard]] VkSemaphore Semaphore() const noexcept { return m_semaphore; }
   [[nodiscard]] VkDevice Device() const noexcept { return m_device; }
-  [[nodiscard]] uint64_t LastAllocatedValue() const noexcept { return m_lastValue; }
+  [[nodiscard]] uint64_t LastAllocatedValue() const noexcept
+  {
+    return m_lastValue.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] uint64_t MaxTimelineSemaphoreValueDifference() const noexcept
   {
     return m_maxTimelineSemaphoreValueDifference;
@@ -263,7 +285,11 @@ private:
       VulkanGpuCompletionDependency& dependency, VkSemaphore semaphore, uint64_t value) noexcept;
   [[nodiscard]] VulkanCompletionIssueStatus IssueMarkerImpl(
       VulkanCompletionToken& token, uint64_t* queueSubmissionSequence,
-      const VulkanCompletionWaits& waits) noexcept;
+      const VulkanCompletionWaits& waits,
+      VulkanGpuCompletionDependency* acceptedSubmission = nullptr) noexcept;
+  // Caller must hold this authority's exact queue lock continuously from
+  // reservation through submission. Failed reservations/submissions consume values.
+  [[nodiscard]] VulkanCompletionIssueStatus ReserveMarker(VulkanCompletionToken& token) noexcept;
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> AcceptedSubmissionDependency(
       const VulkanCompletionToken& token) const noexcept;
   [[nodiscard]] bool ValidateToken(const VulkanCompletionToken& token,
@@ -275,7 +301,7 @@ private:
   VulkanQueueCoordinate m_queue;
   VulkanCompletionApi m_api;
   VkSemaphore m_semaphore{};
-  uint64_t m_lastValue{};
+  std::atomic<uint64_t> m_lastValue{};
   uint64_t m_maxTimelineSemaphoreValueDifference{UINT64_MAX};
 };
 

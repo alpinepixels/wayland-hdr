@@ -932,6 +932,64 @@ TEST(VulkanCompletedVideoTargetPublicationTest,
       << "the old ticket cannot acquire a target after slot and target generation reuse";
 }
 
+TEST(VulkanCompletedVideoTargetPublicationTest,
+     PreparedCurrentAdoptionPreservesExactPriorSource)
+{
+  Fixture fixture;
+  const auto prior = fixture.source;
+  const VideoPictureIdentity selected{prior.epoch, prior.sequence + 1,
+                                      prior.timelineGeneration};
+  const auto lifetime = VideoSourceLifetimeIdentity::FromPicture(prior);
+  const RendererWorkIdentity priorWork{fixture.slot, fixture.resource, 29, {}};
+  const RendererWorkIdentity selectedWork{fixture.slot, fixture.resource, 30, {}};
+  const auto first = fixture.pool.Reserve(fixture.slot, prior, {},
+                                          [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(first.IsAccepted());
+  ASSERT_TRUE(fixture.pool.Commit(first, priorWork));
+  Complete(fixture, *first.target, priorWork, prior);
+  VulkanCompletedVideoTargetPublication publication;
+  ASSERT_EQ(publication.Publish(fixture.pool, *first.target,
+                                Candidate(fixture, *first.target, priorWork, prior), lifetime),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+
+  const auto next = fixture.pool.Reserve(fixture.slot, selected, {},
+                                         [&] { return fixture.MakeTarget(); });
+  ASSERT_TRUE(next.IsAccepted());
+  ASSERT_TRUE(fixture.pool.Commit(next, selectedWork));
+  Complete(fixture, *next.target, selectedWork, selected);
+  auto candidate = Candidate(fixture, *next.target, selectedWork, selected);
+  auto ticket = Ticket(fixture);
+  ticket.source = selected;
+  ++ticket.identity.value;
+  candidate.workTicket = ticket;
+  ASSERT_EQ(publication.RetainForPreparation(fixture.pool, *next.target, candidate, lifetime),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  EXPECT_EQ(publication.FindExact(selected), nullptr);
+  ASSERT_TRUE(publication.Current());
+  EXPECT_EQ(publication.Current()->source, prior);
+
+  ASSERT_EQ(publication.AdoptPrepared(fixture.pool, ticket, lifetime),
+            VulkanCompletedVideoTargetPublicationStatus::SUCCESS);
+  ASSERT_TRUE(publication.Current());
+  EXPECT_EQ(publication.Current()->source, selected);
+  EXPECT_EQ(publication.Current()->workTicket, std::optional{ticket});
+  EXPECT_FALSE(publication.HasPrepared(ticket));
+  const auto* exactPrior = publication.FindExact(prior);
+  ASSERT_NE(exactPrior, nullptr);
+  EXPECT_EQ(exactPrior->work, priorWork);
+  EXPECT_EQ(exactPrior->targetGeneration, first.targetIdentity.targetGeneration);
+  const auto* exactSelected = publication.FindExact(selected);
+  ASSERT_NE(exactSelected, nullptr);
+  EXPECT_EQ(exactSelected->work, selectedWork);
+  EXPECT_EQ(exactSelected->workTicket, std::optional{ticket});
+  auto completion = fixture.MakeCompletion();
+  ASSERT_TRUE(completion);
+  VulkanCompletedVideoTargetReadLease priorRead;
+  ASSERT_EQ(publication.AcquireStableRead(Context(), prior, *completion, priorRead),
+            VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+  EXPECT_EQ(priorRead.ReleaseUnconsumed(), VulkanCompletedVideoTargetReadStatus::ACQUIRED);
+}
+
 TEST(VulkanCompletedVideoTargetPublicationTest, UncertainPreparationReadRemainsContained)
 {
   Fixture fixture;
@@ -1946,6 +2004,11 @@ TEST(VulkanCompletedVideoTargetPublicationTest, IndependentSelectedPublicationRe
   stale.presentationEligibility = VideoPresentationEligibilityState::ELIGIBLE;
   stale.presentationEligibilityReason = VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE;
   EXPECT_TRUE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact, true));
+  stale.presentationEligibilityReason =
+      VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING;
+  EXPECT_TRUE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact, true));
+  stale.presentationEligibilityReason = VideoPresentationEligibilityReason::WORK_TERMINAL;
+  EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact, true));
   EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(stale, ticket, *exact));
   EXPECT_FALSE(frame->MatchesIndependentSelectedPublication(current, ticket, *exact, true));
   auto retained = stale;

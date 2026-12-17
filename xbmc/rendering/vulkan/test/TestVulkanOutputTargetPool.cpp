@@ -43,7 +43,7 @@ protected:
         TEST::CompletionApi());
     ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
     commands = std::make_unique<VulkanCommandPool>(
-        TEST::Device, *queues, TEST::Identity(), VulkanQueueCoordinate{2, 0}, 1,
+        TEST::Device, *queues, TEST::Identity(), VulkanQueueCoordinate{2, 0}, 2,
         TEST::CommandApi());
     ASSERT_EQ(commands->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
   }
@@ -65,7 +65,7 @@ protected:
     if (!image.image)
       return {};
     return std::make_unique<VulkanOffscreenTarget>(std::move(image.image), *commands, *completion,
-                                                   TEST::Identity());
+                                                   TEST::Identity(), TEST::OffscreenApi());
   }
 
   std::unique_ptr<VulkanOutputTargetPool> MakePool(
@@ -79,6 +79,26 @@ protected:
       targets.emplace_back(MakeTarget(format, usage));
     return std::make_unique<VulkanOutputTargetPool>(std::move(targets), *completion, TEST::Identity(),
                                                     VkExtent2D{640, 360}, format, 9);
+  }
+
+  void SubmitPendingProducer(VulkanOutputTargetLease& lease,
+                             VulkanCommandRecording& recording,
+                             VulkanGpuCompletionDependency& dependency)
+  {
+    // A fresh authority has not issued any timeline signals yet.
+    state.counter = 0;
+    ASSERT_EQ(commands->Begin(recording, TEST::Identity()), VulkanCommandBeginStatus::SUCCESS);
+    ASSERT_TRUE(lease.RecordLayoutBarrier(recording.commandBuffer, lease.View().layout,
+                                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    ASSERT_TRUE(lease.RecordLayoutBarrier(recording.commandBuffer,
+                                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+    ASSERT_EQ(commands->End(recording, TEST::Identity()), VulkanCommandEndStatus::SUCCESS);
+    VulkanCompletionToken token;
+    ASSERT_EQ(commands->Submit(recording, TEST::Identity(), *completion, token, dependency),
+              VulkanCommandSubmitStatus::SUCCESS);
+    ASSERT_EQ(lease.MarkSubmitted(dependency, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+              VulkanOutputTargetPoolStatus::PENDING);
   }
 
   VulkanCompletionToken Marker()
@@ -367,6 +387,105 @@ TEST_F(VulkanOutputTargetPoolTest, CompleteRequiresExplicitRetirementAndInvalida
   VulkanOutputTargetLease next;
   ASSERT_EQ(pool->Acquire(next), VulkanOutputTargetPoolStatus::ACQUIRED);
   EXPECT_NE(next.Handle(), old);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, PendingDependentReadRetiresOnlyAfterConsumerCompletion)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto original = lease.Handle();
+  VulkanCommandRecording producer;
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_NO_FATAL_FAILURE(SubmitPendingProducer(lease, producer, dependency));
+  ASSERT_TRUE(dependency.IsValid());
+  EXPECT_FALSE(lease.ReserveDependentRead({}));
+  ASSERT_TRUE(lease.ReserveDependentRead(dependency));
+  EXPECT_FALSE(lease.ReserveDependentRead(dependency));
+  EXPECT_EQ(lease.View().layout, VK_IMAGE_LAYOUT_UNDEFINED);
+  VulkanCommandRecording consumer;
+  ASSERT_EQ(commands->Begin(consumer, TEST::Identity()), VulkanCommandBeginStatus::SUCCESS);
+  EXPECT_FALSE(lease.RecordDependentReadLayoutBarrier(consumer,
+      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+  ASSERT_TRUE(lease.RecordDependentReadLayoutBarrier(consumer,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+  EXPECT_FALSE(lease.RecordDependentReadLayoutBarrier(producer,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+  ASSERT_TRUE(lease.RecordDependentReadLayoutBarrier(consumer,
+      VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+  EXPECT_FALSE(lease.RecordDependentReadLayoutBarrier(consumer,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL));
+  ASSERT_EQ(commands->End(consumer, TEST::Identity()), VulkanCommandEndStatus::SUCCESS);
+  EXPECT_EQ(state.counter, 0U);
+  VulkanAcceptedTransferContinuation accepted;
+  ASSERT_EQ(commands->SubmitTransferContinuation(consumer, TEST::Identity(), *completion,
+                                                 dependency, {}, accepted),
+            VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_TRUE(accepted.IsValid());
+  EXPECT_EQ(accepted.Producer(), dependency);
+  EXPECT_EQ(accepted.Recording().instance, consumer.instance);
+  const auto consumerToken = accepted.Consumer().Token();
+  ASSERT_EQ(lease.MarkDependentReadSubmitted(accepted),
+            VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_FALSE(lease.CancelUnsubmittedDependentRead());
+  EXPECT_EQ(pool->ObserveSlot(original.slot)->completion, consumerToken);
+  state.counter = dependency.Token().timelineValue;
+  EXPECT_EQ(commands->Poll(producer, TEST::Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+  VulkanOutputTargetLease unavailable;
+  EXPECT_EQ(pool->Acquire(unavailable), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
+  state.counter = consumerToken.timelineValue;
+  EXPECT_EQ(commands->Poll(consumer, TEST::Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+  ASSERT_EQ(pool->Acquire(unavailable), VulkanOutputTargetPoolStatus::ACQUIRED);
+  EXPECT_NE(unavailable.Handle(), original);
+  EXPECT_EQ(unavailable.View().layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  EXPECT_FALSE(unavailable.ReserveDependentRead(dependency));
+  EXPECT_EQ(unavailable.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, PendingDependentReadCancellationPreservesProducerAuthority)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  VulkanCommandRecording producer;
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_NO_FATAL_FAILURE(SubmitPendingProducer(lease, producer, dependency));
+  ASSERT_TRUE(lease.ReserveDependentRead(dependency));
+  state.counter = dependency.Token().timelineValue;
+  EXPECT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::PENDING);
+  EXPECT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::INVALID_HANDLE);
+  ASSERT_TRUE(lease.CancelUnsubmittedDependentRead());
+  EXPECT_EQ(commands->Poll(producer, TEST::Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_EQ(lease.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+  EXPECT_TRUE(lease.CommitLayout(VK_IMAGE_LAYOUT_UNDEFINED,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
+  EXPECT_FALSE(lease.ReserveDependentRead(dependency));
+  EXPECT_EQ(lease.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+}
+
+TEST_F(VulkanOutputTargetPoolTest, PendingDependentReadInvalidIssuedMarkerContainsImage)
+{
+  auto pool = MakePool();
+  VulkanOutputTargetLease lease;
+  ASSERT_EQ(pool->Acquire(lease), VulkanOutputTargetPoolStatus::ACQUIRED);
+  const auto original = lease.Handle();
+  VulkanCommandRecording producer;
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_NO_FATAL_FAILURE(SubmitPendingProducer(lease, producer, dependency));
+  ASSERT_TRUE(lease.ReserveDependentRead(dependency));
+  // Simulate post-issue ownership failure. No accepted transfer proof is available.
+  EXPECT_EQ(lease.MarkDependentReadSubmitted({}),
+            VulkanOutputTargetPoolStatus::CONTAINED);
+  EXPECT_FALSE(lease.IsValid());
+  EXPECT_EQ(pool->State(original.slot), VulkanOutputTargetState::RETIRING);
+  state.counter = dependency.Token().timelineValue;
+  EXPECT_EQ(commands->Poll(producer, TEST::Identity()), VulkanCommandPollStatus::COMPLETE);
+  VulkanOutputTargetLease unavailable;
+  EXPECT_EQ(pool->Acquire(unavailable), VulkanOutputTargetPoolStatus::NO_TARGET_AVAILABLE);
 }
 
 TEST_F(VulkanOutputTargetPoolTest, PendingPresentationReadOnAAllowsIndependentTargetB)

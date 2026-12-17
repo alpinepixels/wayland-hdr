@@ -6,6 +6,7 @@
 #include "VulkanOutputTargetPool.h"
 #include "VulkanOutputTransformContract.h"
 #include "VulkanLibplaceboProducerBundle.h"
+#include "VulkanPqPresentationRpuEvidence.h"
 
 #include <array>
 #include <optional>
@@ -106,6 +107,19 @@ public:
       VulkanFusedOutputRequest request) noexcept;
   [[nodiscard]] VulkanFusedOutputExecutorStatus Reconcile() noexcept;
   [[nodiscard]] std::optional<VulkanCompletedFusedOutput> TakeCompleted() noexcept;
+  //! Reserve one transfer read on the exact accepted output. The returned view describes
+  //! the recorded producer-final layout, not observed completion or a publication.
+  [[nodiscard]] bool ReservePendingOutputRead(const VulkanOutputTargetHandle& handle,
+      const VulkanGpuCompletionDependency& producer, VulkanOutputTargetView& view) noexcept;
+  [[nodiscard]] bool RecordPendingOutputReadBarrier(const VulkanCommandRecording& recording,
+      VkImageLayout oldLayout, VkImageLayout newLayout) noexcept;
+  //! The caller must first establish that its recording was never submitted.
+  [[nodiscard]] bool CancelUnsubmittedPendingOutputRead() noexcept;
+  [[nodiscard]] bool MarkPendingOutputReadSubmitted(
+      const VulkanAcceptedTransferContinuation& accepted) noexcept;
+  //! An ambiguous or unmarked issued consumer must never recycle the source image.
+  void ContainPendingOutputReadAfterIssue() noexcept;
+  [[nodiscard]] bool ProducerSettled() const noexcept { return m_producerSettled; }
   [[nodiscard]] bool BindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept;
   [[nodiscard]] bool UnbindVideoProvider(VulkanRuntimeVideoGraphProvider& provider) noexcept;
   //! Observe exact provider binding without admitting work or acquiring a read lease.
@@ -115,6 +129,7 @@ public:
     return m_videoProvider == provider;
   }
   [[nodiscard]] bool HasPendingCompletionToken() const noexcept { return m_token.IsValid(); }
+  [[nodiscard]] bool HasRecording() const noexcept { return m_recording.IsValid(); }
   [[nodiscard]] const VulkanCompletionToken& CompletionToken() const noexcept { return m_token; }
   //! Unlike a reserved timeline value, this witnesses an accepted completion marker.
   [[nodiscard]] const VulkanGpuCompletionDependency& AcceptedCompletion() const noexcept
@@ -133,6 +148,10 @@ public:
   //! The provisional video lease is invalid after that transfer; its identity remains.
   [[nodiscard]] bool HasAcceptedVideoRead(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket, bool preparation) const noexcept;
+  //! Snapshot the exact accepted source before a dependent native issue.
+  //! This is render-input provenance, not completed output or PRESENTED evidence.
+  [[nodiscard]] std::optional<VulkanPqPresentationRpuEvidence> ObservePendingPqRpuEvidence(
+      const KODI::VIDEO::VideoPresentationPermit& permit) const noexcept;
   [[nodiscard]] bool HasGuiLease() const noexcept
   {
     return m_guiLease && m_guiLease->IsValid();
@@ -186,6 +205,7 @@ private:
   [[nodiscard]] VulkanCompletedVideoTargetReadStatus MarkVideoReadPending() noexcept;
   void ReleasePreIssue() noexcept;
   void ContainIssued() noexcept;
+  [[nodiscard]] bool HasExactOutputOwnership() const noexcept;
 
   VulkanRuntimeVideoGraphProvider* m_videoProvider{};
   VulkanGuiTargetPool* m_guiPool{};
@@ -210,6 +230,9 @@ private:
   VulkanCompletionToken m_token;
   VulkanGpuCompletionDependency m_completionDependency;
   std::optional<VulkanCompletedFusedOutput> m_completed;
+  bool m_pendingOutputReadReserved{};
+  VulkanCompletionToken m_pendingOutputReadCompletion;
+  bool m_producerSettled{};
   VkImageLayout m_outputInitialLayout{VK_IMAGE_LAYOUT_UNDEFINED};
   uint64_t m_submissionCount{};
 };

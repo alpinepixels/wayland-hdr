@@ -2152,7 +2152,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       << remaining.composition << '/' << remaining.output << '/' << remaining.presentation << '/'
       << remaining.video << " signals=" << state.lastTimelineSignalValue
       << " completed=" << state.completedValue;
-  EXPECT_FALSE(remaining.gui);
+  EXPECT_TRUE(remaining.gui)
+      << "the current GUI snapshot remains a separate owner until final shutdown retirement";
   EXPECT_FALSE(remaining.composition);
   EXPECT_EQ(publication.ReaderCount(), 0U)
       << "DRAIN reconciles the completed copy and releases its publication reader";

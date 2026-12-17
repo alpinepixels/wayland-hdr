@@ -117,6 +117,7 @@ public:
     INTERRUPTED,
     STOPPED,
     ADMISSION_CLOSED,
+    BACKEND_PICTURE_EXPIRED,
   };
 
   enum class ProducerBlockReason
@@ -415,6 +416,15 @@ public:
     [[nodiscard]] bool IsCurrent() const noexcept { return valid; }
   };
   [[nodiscard]] CurrentPresentationTransport ObserveCurrentPresentationTransport() const;
+  // Read-only media-time bound for retiming an exact, unissued CURRENT picture.
+  struct UnissuedVideoTimingObservation
+  {
+    uint64_t playbackGeneration;
+    double mediaDueInUs;
+    bool clockSyncEnabled;
+  };
+  [[nodiscard]] std::optional<UnissuedVideoTimingObservation> ObserveUnissuedVideoTiming(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket, int64_t refreshNs);
   // Owner-local scheduling witness from an accepted EARLY decision. The native
   // owner observes and commits the exact witness only after runtime qualification;
   // ordinary media servicing preserves a committed witness until it is due or stale.
@@ -439,7 +449,8 @@ public:
   bool ProgressOwnerReadyVideoSelection(
       const KODI::VIDEO::VideoPresentationWorkTicket* expectedSubmitted = nullptr,
       std::optional<RenderFrameHandle> expectedHead = std::nullopt,
-      const EarlyVideoSelectionWindow* expectedTiming = nullptr);
+      const EarlyVideoSelectionWindow* expectedTiming = nullptr,
+      bool requireSubmittedSlotPressure = false);
   //! Reconcile only exact renderer-retirement obligations on the application owner.
   // True only when a pending retirement obligation admits a service attempt.
   // A true result does not imply physical release completed.
@@ -457,7 +468,10 @@ public:
   //! Consume the single-step CURRENT frame after exact native output submission.
   //! The caller must supply the ticket carried by the accepted output, not a fresh observation.
   //! The exact accepted native-submission frontier must also match that ticket.
-  bool ProgressOwnerSubmittedVideoStep(const KODI::VIDEO::VideoPresentationWorkTicket& ticket);
+  //! Optional pressure result is independent of the return value (a newly advanced step).
+  //! It is only a hint; ProgressOwnerReadyVideoSelection must revalidate all authority.
+  bool ProgressOwnerSubmittedVideoStep(const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+                                       bool* submittedSlotPressureReady = nullptr);
   enum class OwnerSubmittedVideoStep
   {
     UNQUALIFIED,
@@ -490,6 +504,10 @@ public:
   // records an eligible presentation opportunity and its source semantics.
   [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationInfo>
   GetRetainedVideoPresentationInfo() const;
+  // Lightweight exact PAST observation for an already accepted output. No new
+  // selection, deadline, resource lease or native presentation authority.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  ObserveUnsubmittedRetainedVideoPredecessor(const VideoPictureIdentity& source) const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationWorkTicketState
   GetVideoPresentationWorkTicketState(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const;
@@ -528,6 +546,10 @@ public:
   [[nodiscard]] bool ValidateVideoPresentationPreparationSnapshot(
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       bool requireQueued = false) const;
+  // Continuation only: validate an immutable snapshot already owned by a submitted
+  // preparation. Never provide a new preparation snapshot for a PAST source.
+  [[nodiscard]] bool ValidateRetainedVideoPresentationPreparationSnapshot(
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot) const;
   [[nodiscard]] KODI::VIDEO::VideoPresentationOutputDisposition
   GetVideoPresentationOutputDisposition(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
@@ -864,7 +886,8 @@ public:
                                   const VideoPictureIdentity& identity,
                                   PresentationRequestType request,
                                   const VideoPicture* selectionInput = nullptr,
-                                  const KODI::VIDEO::VideoColorPolicyResult* selectionPolicy = nullptr);
+                                  const KODI::VIDEO::VideoColorPolicyResult* selectionPolicy = nullptr,
+                                  bool allowBackendPictureDeadline = false);
 
   /**
    * Can be called by player for lateness detection. This is done best by
@@ -1036,7 +1059,8 @@ protected:
       const CClockSync* proposedClockSync = nullptr,
       std::optional<double> unadjustedRenderPts = std::nullopt,
       int64_t targetVblankNs = 0,
-      std::optional<std::chrono::steady_clock::time_point> compatibilitySampleTime = std::nullopt);
+      std::optional<std::chrono::steady_clock::time_point> compatibilitySampleTime = std::nullopt,
+      int64_t preparedHeadMarginNs = 0);
   SchedulerCycleDiagnostic BuildSchedulerCycleDiagnostic(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const KODI::VIDEO::PresentationDecision& decision,
@@ -1659,6 +1683,7 @@ protected:
     RETIRE_QUEUED_PRESENTATION,
     RETIRE_CURRENT_PRESENTATION,
     RETIRE_PAST_PRESENTATION,
+    RETAIN_CURRENT_OUTPUT_PENDING,
   };
 
   enum class RenderSlotTransitionResult
@@ -1925,6 +1950,17 @@ protected:
   bool RetainCurrentAndPresentQueued(const PresentationFrame& current,
                                      const PresentationFrame& queued,
                                      RenderSlotTransitionReason reason);
+  bool IsExactUnpresentedOutputPredecessorLocked(const PresentationFrame& frame,
+                                                 RenderSlotState expected) const;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  ObserveUnsubmittedRetainedVideoPredecessorLocked(const VideoPictureIdentity& source) const;
+  std::optional<KODI::VIDEO::VideoPresentationPreparationSnapshot>
+  GetVideoPresentationPreparationSnapshotImpl(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      bool requireQueued, bool retainedOnly) const;
+  bool ValidateVideoPresentationPreparationSnapshotImpl(
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      bool requireQueued, bool retainedOnly) const;
   bool RetainSkippedQueuedFrame(const PresentationFrame& previousPast,
                                 const PresentationFrame& skipped,
                                 RenderSlotTransitionReason reason);
@@ -1965,6 +2001,9 @@ protected:
       const PresentationFrame& frame) const;
   bool RetirePresentationFrame(const PresentationFrame& frame,
                                RendererRetirementReason reason);
+  // Requires m_presentlock. Does not release the slot or consume native feedback.
+  void RetireStarvedSupersededPastAfterNativeIssueLocked(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket);
 
   // Protected by m_presentlock. This is an observation snapshot only.
   uint64_t m_frameRealizationFailureObservationSerial{};
@@ -1975,6 +2014,7 @@ protected:
       const RendererFrameRealizationResult& result);
   void StageQualifiedVideoDraw(const RendererFrameRealizationResult& result,
                                const PresentationFrame& frame);
+  void RetirePastAfterCompatibilityPassLocked();
   void RetirePastAfterExactCurrentPresentationDrawLocked(
       const PresentationFrame& current,
       const RendererPresentationDrawObservation& draw);

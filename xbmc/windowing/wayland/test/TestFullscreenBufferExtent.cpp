@@ -35,3 +35,26 @@ TEST(TestWaylandFullscreenBufferExtent, OtherOutputExtentsKeepTheScaledExtent)
   EXPECT_EQ(FullscreenBufferExtent({2259, 1271}, 1.7, {0, 0}), CSizeInt(3840, 2161));
   EXPECT_EQ(FullscreenBufferExtent({2259, 1271}, 0.0, {3840, 2160}), CSizeInt(0, 0));
 }
+
+TEST(TestWaylandFullscreenBufferExtent, WindowedExtentChangesRequireApplicationResize)
+{
+  EXPECT_TRUE(NeedsWindowedResize(false, false, {480, 320}, {841, 684},
+                                 {720, 480}, {1262, 1026}));
+  EXPECT_TRUE(NeedsWindowedResize(false, false, {841, 684}, {841, 684},
+                                 {1262, 1026}, {841, 684}));
+  EXPECT_TRUE(NeedsWindowedResize(false, false, {841, 684}, {1262, 1026},
+                                 {1262, 1026}, {1262, 1026}));
+  EXPECT_EQ(ScaleExtent({841, 684}, 1.5), CSizeInt(1262, 1026));
+}
+
+TEST(TestWaylandFullscreenBufferExtent, StateOnlyAndFullscreenChangesDoNotRequireWindowedResize)
+{
+  EXPECT_FALSE(NeedsWindowedResize(false, false, {841, 684}, {841, 684},
+                                  {1262, 1026}, {1262, 1026}));
+  EXPECT_FALSE(NeedsWindowedResize(true, false, {2560, 1440}, {841, 684},
+                                  {3840, 2160}, {1262, 1026}));
+  EXPECT_FALSE(NeedsWindowedResize(false, true, {841, 684}, {2560, 1440},
+                                  {1262, 1026}, {3840, 2160}));
+  EXPECT_FALSE(NeedsWindowedResize(true, true, {2560, 1440}, {1920, 1080},
+                                  {3840, 2160}, {2880, 1620}));
+}

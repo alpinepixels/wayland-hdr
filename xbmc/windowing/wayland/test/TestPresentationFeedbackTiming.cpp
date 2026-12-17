@@ -5,6 +5,8 @@
 
 #include "windowing/wayland/PresentationFeedbackTiming.h"
 
+#include "application/ApplicationRenderWaitPolicy.h"
+
 #include <gtest/gtest.h>
 
 using namespace KODI::WINDOWING::WAYLAND;
@@ -27,6 +29,65 @@ TEST(TestPresentationFeedbackTiming, LatchTargetIsFirstVblankStillReachable)
             1'000'000'000 + refresh);
   EXPECT_FALSE(ComputeLatchTargetedVblankNs(sample, 1'300'000'000, lead, margin, 250'000'000));
   EXPECT_FALSE(ComputeLatchTargetedVblankNs({0, refresh}, 1'000'000'000, lead, margin, 250'000'000));
+}
+
+TEST(TestPresentationFeedbackTiming, VideoLatchReleasePreservesOrdinaryAndUnlearnedPhase)
+{
+  constexpr int64_t target = 2'000'000'000;
+  constexpr int64_t reserve = 2'000'000;
+  for (const int64_t refresh : {41'717'074, 16'666'667, 8'333'333})
+  {
+    EXPECT_EQ(ComputeVideoLatchReleaseNs(target, refresh, 0, reserve),
+              target - refresh + 200'000);
+    EXPECT_EQ(ComputeVideoLatchReleaseNs(target, refresh, 4'000'000, reserve),
+              target - refresh + 200'000);
+  }
+}
+
+TEST(TestPresentationFeedbackTiming, VideoLatchReleaseReservesSubmissionAtSaturatedLead)
+{
+  constexpr int64_t target = 2'000'000'000;
+  constexpr int64_t reserve = 2'000'000;
+  for (const int64_t refresh : {41'717'074, 16'666'667, 8'333'333, 6'944'444})
+  {
+    const int64_t lead = refresh - CPresentationLatchEstimator::GUARD_NS;
+    const int64_t release = ComputeVideoLatchReleaseNs(target, refresh, lead, reserve);
+    EXPECT_EQ(release, target - refresh - 1'500'000);
+    EXPECT_EQ(target - lead - release, reserve);
+    // The phase change is bounded, not an extra refresh of queueing.
+    EXPECT_LT(target - refresh + 200'000 - release, reserve + 200'000);
+  }
+}
+
+TEST(TestPresentationFeedbackTiming, VideoLatchReleaseChangesContinuouslyAtReserveBoundary)
+{
+  constexpr int64_t target = 2'000'000'000;
+  constexpr int64_t refresh = 41'717'074;
+  constexpr int64_t reserve = 2'000'000;
+  constexpr int64_t boundary = refresh - 200'000 - reserve;
+  constexpr int64_t legacy = target - refresh + 200'000;
+  EXPECT_EQ(ComputeVideoLatchReleaseNs(target, refresh, boundary - 1, reserve), legacy);
+  EXPECT_EQ(ComputeVideoLatchReleaseNs(target, refresh, boundary, reserve), legacy);
+  EXPECT_EQ(ComputeVideoLatchReleaseNs(target, refresh, boundary + 1, reserve), legacy - 1);
+  EXPECT_EQ(ComputeVideoLatchReleaseNs(target, refresh, refresh + 1, reserve),
+            target - refresh - 1 - reserve);
+}
+
+TEST(TestPresentationFeedbackTiming, VideoLatchReleaseFitsSelectedGridDeadline)
+{
+  constexpr int64_t refresh = 41'717'074;
+  constexpr int64_t lead = refresh - CPresentationLatchEstimator::GUARD_NS;
+  constexpr int64_t reserve = 2'000'000;
+  constexpr int64_t anchor = 2'000'000'000;
+  const PresentedVblankSample sample{anchor, refresh};
+  const auto target = ComputeLatchTargetedVblankNs(sample, anchor + 1'000'000, lead,
+                                                   reserve, 250'000'000);
+  ASSERT_TRUE(target);
+  const int64_t release = ComputeVideoLatchReleaseNs(*target, refresh, lead, reserve);
+  EXPECT_GE(release, anchor + 1'000'000);
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, release, lead, reserve, 250'000'000), target);
+  EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, release + 1, lead, reserve, 250'000'000),
+            *target + refresh);
 }
 
 TEST(TestPresentationFeedbackTiming, LatchEstimatorLearnsFromMissedVblanks)
@@ -780,4 +841,376 @@ TEST(TestPresentationFeedbackTiming, SelectionRecoveryUsesExactEvaluatedTarget)
   EXPECT_FALSE(evaluate(*target, now, refresh / 500.0));
   EXPECT_EQ(failure, Failure::REFRESH_MISMATCH);
   EXPECT_FALSE(evaluated);
+}
+
+
+TEST(TestPresentationFeedbackTiming, PreparedHeadUsesOnlyItsLearnedEstimate)
+{
+  constexpr int64_t conservative = 61'305'000;
+  constexpr int64_t adopted = 306'000;
+  EXPECT_EQ(SelectPreparationEstimateNs(conservative, adopted, true), adopted);
+  EXPECT_EQ(SelectPreparationEstimateNs(conservative, adopted, false), conservative);
+  EXPECT_EQ(SelectPreparationEstimateNs(conservative, 0, true), conservative);
+  EXPECT_EQ(SelectPreparationEstimateNs(0, 0, true), 0);
+  // A large observation on the qualified path cannot be silently capped to a fast default.
+  EXPECT_EQ(SelectPreparationEstimateNs(conservative, 90'000'000, true), 90'000'000);
+}
+
+TEST(TestPresentationFeedbackTiming, PreparationLearningPreservesIndependentHistory)
+{
+  auto mixed = UpdatePreparationEstimateNs(0, 306'000);
+  auto adopted = UpdatePreparationEstimateNs(0, 306'000);
+  mixed = UpdatePreparationEstimateNs(mixed, 99'673'000);
+  EXPECT_EQ(mixed, 99'673'000);
+  EXPECT_EQ(adopted, 306'000);
+  adopted = UpdatePreparationEstimateNs(adopted, 490'000);
+  EXPECT_EQ(adopted, 490'000);
+  EXPECT_EQ(UpdatePreparationEstimateNs(adopted, 306'000), 484'250);
+  EXPECT_EQ(SelectPreparationEstimateNs(mixed, adopted, false), mixed);
+}
+
+TEST(TestPresentationFeedbackTiming, PreparedHeadPredictionCanChooseEarlierReachableGrid)
+{
+  constexpr int64_t refresh = 41'717'000;
+  const PresentedVblankSample sample{1'000'000'000, refresh};
+  constexpr int64_t now = 1'000'000'000;
+  constexpr int64_t lead = 41'217'000;
+  constexpr int64_t reserve = 2'000'000;
+  const auto prepared = ComputeLatchTargetedVblankNs(sample, now, lead, reserve, 250'000'000);
+  const auto conservative = ComputeLatchTargetedVblankNs(sample, now, lead, 61'305'000 + 1'000'000,
+                                                        250'000'000);
+  ASSERT_TRUE(prepared);
+  ASSERT_TRUE(conservative);
+  EXPECT_LT(*prepared, *conservative);
+  EXPECT_EQ((*conservative - *prepared) % refresh, 0);
+}
+
+TEST(TestPresentationFeedbackTiming, ReadyRetimeChoosesEarliestReachableGrid)
+{
+  constexpr int64_t anchor = 2'000'000'000;
+  for (const int64_t period : {41'717'074, 20'000'000, 16'666'667})
+  {
+    const int64_t lead = period - CPresentationLatchEstimator::GUARD_NS;
+    constexpr int64_t reserve = 2'000'000;
+    const PresentedVblankSample sample{anchor, period};
+    const int64_t original = anchor + 4 * period;
+    const auto choose = [&](int64_t now) {
+      return ComputeEarliestReadyVideoTargetNs(sample, now, original, lead, reserve,
+                                               250'000'000, -100'000.0);
+    };
+    const auto target = choose(anchor + 1'000'000);
+    ASSERT_TRUE(target);
+    EXPECT_EQ(*target, original - 2 * period);
+    const int64_t release = ComputeVideoLatchReleaseNs(*target, period, lead, reserve);
+    EXPECT_EQ(choose(release), target);
+    EXPECT_EQ(choose(release + 1), original - period);
+    EXPECT_FALSE(choose(release + period + 1));
+  }
+}
+
+TEST(TestPresentationFeedbackTiming, ReadyRetimeRejectsInvalidOrChangedGrid)
+{
+  constexpr int64_t anchor = 2'000'000'000;
+  constexpr int64_t period = 41'717'074;
+  constexpr int64_t lead = period - CPresentationLatchEstimator::GUARD_NS;
+  constexpr int64_t reserve = 2'000'000;
+  const PresentedVblankSample sample{anchor, period};
+  const int64_t original = anchor + 3 * period;
+  const int64_t now = anchor + 1'000'000;
+  EXPECT_FALSE(ComputeEarliestReadyVideoTargetNs(sample, now, original + 500'001, lead, reserve,
+                                                 250'000'000, -100'000.0));
+  EXPECT_FALSE(ComputeEarliestReadyVideoTargetNs(sample, now, original, 0, reserve,
+                                                 250'000'000, -100'000.0));
+  EXPECT_FALSE(ComputeEarliestReadyVideoTargetNs(sample, now, original, lead, reserve,
+                                                 500'000, -100'000.0));
+  EXPECT_FALSE(ComputeEarliestReadyVideoTargetNs(sample, anchor - 1, original, lead, reserve,
+                                                 250'000'000, -100'000.0));
+  EXPECT_FALSE(ComputeEarliestReadyVideoTargetNs(sample, now, anchor + period, lead, reserve,
+                                                 250'000'000, -100'000.0));
+  EXPECT_EQ(ComputeEarliestReadyVideoTargetNs(sample, now, original + 20'000, lead, reserve,
+                                              250'000'000, -100'000.0), original - period);
+}
+
+TEST(TestPresentationFeedbackTiming, ReadyRetimeChoosesFirstMediaEligibleGrid)
+{
+  constexpr int64_t anchor = 2'000'000'000;
+  constexpr int64_t period = 20'000'000;
+  constexpr int64_t lead = period - CPresentationLatchEstimator::GUARD_NS;
+  constexpr int64_t reserve = 2'000'000;
+  const PresentedVblankSample sample{anchor, period};
+  const int64_t now = anchor + 1'000'000;
+  const int64_t original = anchor + 5 * period;
+  const auto choose = [&](double dueUs) {
+    return ComputeEarliestReadyVideoTargetNs(sample, now, original, lead, reserve,
+                                             250'000'000, dueUs);
+  };
+  EXPECT_EQ(choose(38'000.0), anchor + 2 * period);
+  EXPECT_EQ(choose(38'000.1), anchor + 3 * period);
+  EXPECT_EQ(choose(78'000.0), anchor + 4 * period);
+  EXPECT_FALSE(choose(78'000.1));
+  EXPECT_FALSE(choose(std::numeric_limits<double>::quiet_NaN()));
+  EXPECT_FALSE(choose(std::numeric_limits<double>::infinity()));
+}
+
+TEST(TestPresentationFeedbackTiming, ReadyRetimePreservesMediaDueBound)
+{
+  EXPECT_TRUE(IsEarlierReadyVideoMediaDue(40'000.0, 41'000'000));
+  EXPECT_FALSE(IsEarlierReadyVideoMediaDue(40'000.1, 41'000'000));
+  EXPECT_TRUE(IsEarlierReadyVideoMediaDue(-100.0, 1'000'000));
+  EXPECT_FALSE(IsEarlierReadyVideoMediaDue(0.0, 0));
+  EXPECT_FALSE(IsEarlierReadyVideoMediaDue(std::numeric_limits<double>::quiet_NaN(), 41'000'000));
+}
+
+TEST(TestPresentationFeedbackTiming, ExactRetainedSourceContinuesAcrossBusyOwnerPasses)
+{
+  using KODI::APPLICATION::CanSelectRetainedVideoSourceForOutput;
+  // The first selection publishes the retained source. Subsequent passes may
+  // have a busy coordinator or an occupied output graph. They must not erase it
+  // just because it is now the published source.
+  bool published = false;
+  ASSERT_TRUE(CanSelectRetainedVideoSourceForOutput(false, published, true, false));
+  published = true;
+  for (int pass = 0; pass < 100; ++pass)
+    EXPECT_TRUE(CanSelectRetainedVideoSourceForOutput(false, published, pass % 2 == 0, true));
+  // A ready current source can still follow the ordinary policy.
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(true, published, true, true));
+}
+
+TEST(TestPresentationFeedbackTiming, RetainedSourceContinuationRequiresExactLiveAuthority)
+{
+  using KODI::APPLICATION::CanSelectRetainedVideoSourceForOutput;
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(false, true, true, false));
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(false, true, false, false));
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(false, false, false, true));
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(true, false, true, false));
+  EXPECT_TRUE(CanSelectRetainedVideoSourceForOutput(false, false, true, false));
+}
+
+TEST(TestPresentationFeedbackTiming, ExactRetainedPriorityAtFreeOutputBoundary)
+{
+  using KODI::APPLICATION::CanSelectRetainedVideoSourceForOutput;
+  // A newer prepared CURRENT must not steal the free composition boundary
+  // from a qualified retained predecessor. Priority is not new capacity.
+  EXPECT_TRUE(CanSelectRetainedVideoSourceForOutput(true, false, true, false, true));
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(true, false, false, false, true));
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(true, false, true, false, false));
+}
+
+TEST(TestPresentationFeedbackTiming, ExactRetainedPriorityContinuesOnlyWithLiveAuthority)
+{
+  using KODI::APPLICATION::CanSelectRetainedVideoSourceForOutput;
+  for (int pass = 0; pass < 100; ++pass)
+    EXPECT_TRUE(CanSelectRetainedVideoSourceForOutput(true, true, false, true, true));
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(true, true, false, true, false));
+  EXPECT_FALSE(CanSelectRetainedVideoSourceForOutput(true, true, true, false, true));
+}
+
+TEST(TestPresentationFeedbackTiming, PipelineFloorLearnsAcrossRefreshPeriods)
+{
+  constexpr int64_t anchor = 2'000'000'000;
+  for (const int64_t refresh : {41'717'074, 20'000'000, 16'666'667, 8'333'333})
+  {
+    CPresentationLatchEstimator estimator;
+    int64_t now = anchor;
+    for (const int64_t latency : {91'000'000, 94'000'000, 87'000'000, 105'000'000})
+    {
+      now += 300'000'000;
+      EXPECT_FALSE(estimator.Observe(now, now + latency, refresh));
+    }
+    EXPECT_EQ(estimator.Observations(), 0U);
+    EXPECT_EQ(estimator.PipelineFloorNs(), 91'000'000);
+    EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), 91'000'000);
+  }
+}
+
+TEST(TestPresentationFeedbackTiming, PipelineFloorRejectsQueuedAndTransitionEvidence)
+{
+  constexpr int64_t refresh = 16'666'667;
+  CPresentationLatchEstimator estimator;
+  int64_t now = 2'000'000'000;
+  for (int i = 0; i < 80; ++i)
+  {
+    now += 300'000'000;
+    EXPECT_FALSE(estimator.Observe(now, now + 110'000'000, refresh, false));
+  }
+  EXPECT_EQ(estimator.PipelineSamples(), 0U);
+  EXPECT_FALSE(estimator.PlanningLeadNs(refresh, 250'000'000));
+  for (int i = 0; i < 3; ++i)
+  {
+    now += 300'000'000;
+    estimator.Observe(now, now + 90'000'000, refresh);
+  }
+  EXPECT_FALSE(estimator.PipelineFloorNs());
+  now += 300'000'000;
+  estimator.Observe(now, now + 90'000'000, refresh);
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), 90'000'000);
+  EXPECT_FALSE(estimator.PlanningLeadNs(refresh, 80'000'000));
+  estimator.Reset();
+  EXPECT_EQ(estimator.PipelineSamples(), 0U);
+  EXPECT_FALSE(estimator.PlanningLeadNs(refresh, 250'000'000));
+}
+
+TEST(TestPresentationFeedbackTiming, PipelineFloorPreservesSingleRefreshLatchAndRejectsTail)
+{
+  constexpr int64_t refresh = 16'666'667;
+  CPresentationLatchEstimator estimator;
+  int64_t now = 2'000'000'000;
+  for (const int64_t latency : {5'000'000, 6'000'000, 20'000'000, 20'000'000,
+                                170'000'000, 180'000'000})
+  {
+    now += 300'000'000;
+    estimator.Observe(now, now + latency, refresh);
+  }
+  EXPECT_EQ(estimator.PipelineFloorNs(), 6'000'000);
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000),
+            estimator.RequiredLeadNs(refresh));
+  EXPECT_EQ(estimator.RequiredLeadNs(refresh), 3'833'333);
+}
+
+TEST(TestPresentationFeedbackTiming, PipelineLeadUsesOneConsistentTargetAndRelease)
+{
+  constexpr int64_t anchor = 2'000'000'000;
+  constexpr int64_t lead = 91'000'000;
+  constexpr int64_t reserve = 2'000'000;
+  for (const int64_t refresh : {41'717'074, 20'000'000, 16'666'667, 8'333'333})
+  {
+    const PresentedVblankSample sample{anchor, refresh};
+    const auto now = anchor + 1'000'000;
+    const auto target = ComputeLatchTargetedVblankNs(sample, now, lead, reserve, 250'000'000);
+    ASSERT_TRUE(target);
+    const auto release = ComputeVideoLatchReleaseNs(*target, refresh, lead, reserve);
+    EXPECT_GE(release, now);
+    EXPECT_LT(release - now, refresh);
+    EXPECT_EQ(*target - release, lead + reserve);
+    EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, release, lead, reserve, 250'000'000), target);
+    EXPECT_EQ(ComputeLatchTargetedVblankNs(sample, release + 1, lead, reserve, 250'000'000),
+              *target + refresh);
+    EXPECT_EQ(ComputeEarliestReadyVideoTargetNs(sample, now, *target + 2 * refresh, lead,
+                                               reserve, 250'000'000, -100'000.0), target);
+  }
+}
+
+TEST(TestPresentationFeedbackTiming, QualifiedLatchTakesPrecedenceOverPipelineFloor)
+{
+  constexpr int64_t refresh = 41'717'074;
+  CPresentationLatchEstimator estimator;
+  int64_t now = 2'000'000'000;
+  for (int i = 0; i < 4; ++i)
+  {
+    now += 300'000'000;
+    estimator.Observe(now, now + 95'000'000, refresh);
+  }
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), 95'000'000);
+  for (const int64_t latency : {72'000'000, 75'000'000})
+  {
+    now += 300'000'000;
+    EXPECT_TRUE(estimator.Observe(now, now + latency, refresh));
+  }
+  EXPECT_EQ(estimator.PipelineFloorNs(), 75'000'000);
+  ASSERT_TRUE(estimator.RequiredLeadNs(refresh));
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), estimator.RequiredLeadNs(refresh));
+  // After a full window with no latch evidence, the stale latch must expire.
+  for (std::size_t i = 0; i < CPresentationLatchEstimator::WINDOW; ++i)
+  {
+    now += 300'000'000;
+    estimator.Observe(now, now + 105'000'000, refresh);
+  }
+  EXPECT_EQ(estimator.PipelineFloorNs(), 105'000'000);
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), 105'000'000);
+}
+
+TEST(TestPresentationFeedbackTiming, PipelineFallbackWhenLatchEvidenceBecomesIncompatible)
+{
+  constexpr int64_t refresh = 41'717'074;
+  CPresentationLatchEstimator estimator;
+  int64_t now = 2'000'000'000;
+  for (const int64_t latency : {75'000'000, 76'000'000, 92'000'000, 95'000'000})
+  {
+    now += 300'000'000;
+    estimator.Observe(now, now + latency, refresh);
+  }
+  ASSERT_TRUE(estimator.RequiredLeadNs(refresh));
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), estimator.RequiredLeadNs(refresh));
+  // Two catches invalidate both previous miss bounds. They also make the
+  // measured pipeline floor short, so neither model has a qualified lead.
+  for (int i = 0; i < 2; ++i)
+  {
+    now += 300'000'000;
+    estimator.Observe(now, now + 20'000'000, refresh);
+  }
+  EXPECT_FALSE(estimator.RequiredLeadNs(refresh));
+  EXPECT_FALSE(estimator.PlanningLeadNs(refresh, 250'000'000));
+  estimator.Reset();
+  constexpr int64_t fasterRefresh = 16'666'667;
+  for (int i = 0; i < 4; ++i)
+  {
+    now += 300'000'000;
+    EXPECT_FALSE(estimator.Observe(now, now + 95'000'000, fasterRefresh));
+  }
+  EXPECT_EQ(estimator.PlanningLeadNs(fasterRefresh, 250'000'000), 95'000'000);
+}
+
+TEST(TestPresentationFeedbackTiming, OverlapAgesIndependentTimingEvidenceWithoutInventingLead)
+{
+  constexpr int64_t refresh = 41'717'074;
+  CPresentationLatchEstimator estimator;
+  int64_t now = 2'000'000'000;
+  const auto observe = [&](int64_t latency, bool independent)
+  {
+    now += 300'000'000;
+    return estimator.Observe(now, now + latency, refresh, independent);
+  };
+  for (const int64_t latency : {17'000'000, 18'000'000, 75'000'000, 76'000'000})
+    observe(latency, true);
+  EXPECT_EQ(estimator.PipelineFloorNs(), 18'000'000);
+  EXPECT_EQ(estimator.UpperBoundLeadNs(), 18'000'000);
+  for (std::size_t i = 0; i < CPresentationLatchEstimator::WINDOW; ++i)
+    EXPECT_FALSE(observe(100'000'000, false));
+  EXPECT_EQ(estimator.PipelineSamples(), 0U);
+  EXPECT_EQ(estimator.MissedSamples(), 0U);
+  EXPECT_EQ(estimator.HitSamples(), 0U);
+  EXPECT_FALSE(estimator.PlanningLeadNs(refresh, 250'000'000));
+  // Fresh independent evidence can establish a prediction after overlap.
+  for (const int64_t latency : {96'000'000, 100'000'000, 91'000'000, 103'000'000})
+    observe(latency, true);
+  EXPECT_EQ(estimator.PipelineFloorNs(), 96'000'000);
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), 96'000'000);
+}
+
+TEST(TestPresentationFeedbackTiming, RecentLatchEvidenceSurvivesMixedPipelineObservations)
+{
+  constexpr int64_t refresh = 41'717'074;
+  CPresentationLatchEstimator estimator;
+  int64_t now = 2'000'000'000;
+  for (std::size_t i = 0; i < 2 * CPresentationLatchEstimator::WINDOW; ++i)
+  {
+    now += 300'000'000;
+    const int64_t latency = i % 8 == 0 ? refresh + 4'000'000 : 100'000'000;
+    estimator.Observe(now, now + latency, refresh, i % 8 == 0);
+  }
+  EXPECT_EQ(estimator.MissedSamples(), 8U);
+  EXPECT_EQ(estimator.PipelineSamples(), 8U);
+  EXPECT_EQ(estimator.RequiredLeadNs(refresh), 4'000'000 + CPresentationLatchEstimator::GUARD_NS);
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), estimator.RequiredLeadNs(refresh));
+}
+
+TEST(TestPresentationFeedbackTiming, InvalidFeedbackDoesNotAgeTimingEvidence)
+{
+  constexpr int64_t refresh = 16'666'667;
+  CPresentationLatchEstimator estimator;
+  int64_t now = 2'000'000'000;
+  for (int i = 0; i < 4; ++i)
+  {
+    now += 300'000'000;
+    estimator.Observe(now, now + 95'000'000, refresh);
+  }
+  for (std::size_t i = 0; i < CPresentationLatchEstimator::WINDOW; ++i)
+    EXPECT_FALSE(estimator.Observe(now, now, refresh, false));
+  EXPECT_EQ(estimator.PipelineSamples(), 4U);
+  EXPECT_EQ(estimator.PlanningLeadNs(refresh, 250'000'000), 95'000'000);
+  estimator.Reset();
+  EXPECT_EQ(estimator.PipelineSamples(), 0U);
+  EXPECT_EQ(estimator.Observations(), 0U);
+  EXPECT_FALSE(estimator.PlanningLeadNs(refresh, 250'000'000));
 }

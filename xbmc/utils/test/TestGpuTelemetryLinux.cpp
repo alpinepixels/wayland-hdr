@@ -698,6 +698,37 @@ TEST(TestGpuTelemetryLinux, IntelEnergyBaselineRejectsSupersededDeviceAuthority)
   EXPECT_EQ(replacement->powerWatts.state, GpuMeasurementState::TEMPORARILY_UNAVAILABLE);
 }
 
+TEST(TestGpuTelemetryLinux, I915LegacyActualClockUsesOnlyResolvedCard)
+{
+  FakeSysfs sysfs;
+  const auto device = sysfs.AddDevice(226, 134, "pci0000:00/0000:00:02.0", "0x8086", "i915");
+  const auto other = sysfs.AddDevice(226, 135, "pci0000:00/0000:03:00.0", "0x8086", "i915");
+  FakeSysfs::Write(device / "drm/card1/gt_act_freq_mhz", "1100");
+  FakeSysfs::Write(device / "drm/card1/gt_cur_freq_mhz", "350");
+  FakeSysfs::Write(other / "drm/card2/gt_act_freq_mhz", "900");
+  const auto authority = Authority(GraphicsPhysicalDeviceIdentity::FromDrmDeviceNumbers(226, 134));
+  IntelGpuTelemetryProvider provider{sysfs.Root()};
+  auto snapshot = provider.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->graphicsClockHertz.IsAvailable());
+  EXPECT_EQ(*snapshot->graphicsClockHertz.value, 1'100'000'000U);
+
+  FakeSysfs::Write(device / "drm/card3/gt_act_freq_mhz", "800");
+  snapshot = provider.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  EXPECT_FALSE(snapshot->graphicsClockHertz.IsAvailable());
+
+  FakeSysfs::Write(device / "gt/gt0/rps_act_freq_mhz", "950");
+  snapshot = provider.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  ASSERT_TRUE(snapshot->graphicsClockHertz.IsAvailable());
+  EXPECT_EQ(*snapshot->graphicsClockHertz.value, 950'000'000U);
+  FakeSysfs::Write(device / "gt/gt1/rps_act_freq_mhz", "900");
+  snapshot = provider.Collect(authority);
+  ASSERT_TRUE(snapshot);
+  EXPECT_FALSE(snapshot->graphicsClockHertz.IsAvailable());
+}
+
 TEST(TestGpuTelemetryLinux, XeClockRequiresConsistentAllTileAndGtObservation)
 {
   FakeSysfs sysfs;

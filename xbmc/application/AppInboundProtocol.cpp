@@ -26,6 +26,8 @@
 #include "windowing/WinSystem.h"
 #include "utils/FlightRecorder.h"
 
+#include <cmath>
+
 CAppInboundProtocol::CAppInboundProtocol(CApplication &app) : m_pApp(app)
 {
 }
@@ -123,8 +125,8 @@ void CAppInboundProtocol::HandleEvents()
           if (!CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_fullScreen)
           {
             CServiceBroker::GetWinSystem()->GetGfxContext().ApplyWindowResize(
-                newEvent.resize.width * newEvent.resize.scale,
-                newEvent.resize.height * newEvent.resize.scale);
+                static_cast<int>(std::round(newEvent.resize.width * newEvent.resize.scale)),
+                static_cast<int>(std::round(newEvent.resize.height * newEvent.resize.scale)));
 
             const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
             settings->SetInt(CSettings::SETTING_WINDOW_WIDTH, newEvent.resize.width);

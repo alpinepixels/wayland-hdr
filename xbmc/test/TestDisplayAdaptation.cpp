@@ -888,6 +888,107 @@ TEST(TestDisplayAdaptation, NativeGeometryIsRetainedForLowerResolutionContent)
   EXPECT_EQ(decision.selectedMode, current);
 }
 
+TEST(TestDisplayAdaptation, AutomaticRefreshRetains4kWhenOnlyLowerGeometryMatchesPulldown)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 59997, "current-4k");
+  const auto fractional30 = Mode(association, 8, 3840, 2160, 29970, "4k-29.97");
+  const auto qhd = Mode(association, 8, 2560, 1440, 59951, "1440p");
+  const auto fhd = Mode(association, 8, 1920, 1080, 59940, "1080p");
+  const auto hd = Mode(association, 8, 1280, 720, 59940, "720p");
+  const auto snapshot = SnapshotWithModes(association, {current, fractional30, qhd, fhd, hd},
+                                          59997, "current-4k");
+  auto content = Content(24000, 1001);
+  content.dimensions = {{VideoContentDimensions{3840, 2160}},
+                        PlaybackEvidenceProvenance::DECODER_OUTPUT,
+                        PlaybackEvidenceQualification::QUALIFIED};
+  const auto policy = BuildDisplayAdaptationPolicy(DisplayAdaptationSettingsValues{}, {1}, snapshot);
+  ASSERT_TRUE(policy);
+  ASSERT_TRUE(policy->allowThreeToTwoPulldown);
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, content, *policy, kNow);
+  EXPECT_TRUE(decision.IsValid());
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::NO_PERMITTED_COMPATIBLE_MODE);
+  EXPECT_EQ(decision.selectedMode, current);
+  EXPECT_FALSE(decision.usedThreeToTwoPulldown);
+}
+
+TEST(TestDisplayAdaptation, AutomaticRefreshRejectsLowerGeometryIntegerCadence)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 59997, "current-4k");
+  const auto fhd = Mode(association, 8, 1920, 1080, 23976, "1080p-23.976");
+  const auto snapshot = SnapshotWithModes(association, {fhd, current}, 59997, "current-4k");
+  auto content = Content(24000, 1001);
+  // Lower-resolution content is not implicit authorisation to change desktop geometry.
+  content.dimensions = {{VideoContentDimensions{1920, 1080}},
+                        PlaybackEvidenceProvenance::DECODER_OUTPUT,
+                        PlaybackEvidenceQualification::QUALIFIED};
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, content, Policy(), kNow);
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  EXPECT_EQ(decision.selectedMode, current);
+  EXPECT_EQ(decision.reason, DisplayModeSelectionReason::NO_PERMITTED_COMPATIBLE_MODE);
+}
+
+TEST(TestDisplayAdaptation, AutomaticRefreshPreservesSameGeometryCadenceChoices)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 59997, "current-4k");
+  const auto fhd = Mode(association, 8, 1920, 1080, 23976, "1080p-23.976");
+  const auto pulldown = Mode(association, 8, 3840, 2160, 59940, "4k-59.94");
+  const auto exact = Mode(association, 8, 3840, 2160, 23976, "4k-23.976");
+  const auto doubled = Mode(association, 8, 3840, 2160, 47952, "4k-47.952");
+  for (const auto& mode : {pulldown, exact, doubled})
+  {
+    const auto snapshot = SnapshotWithModes(association, {fhd, mode, current}, 59997, "current-4k");
+    const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24000, 1001),
+                                                             Policy(), kNow);
+    EXPECT_TRUE(decision.IsValid());
+    EXPECT_EQ(decision.action, DisplayModeSelectionAction::SELECT_ALTERNATIVE);
+    EXPECT_EQ(decision.selectedMode, mode);
+    EXPECT_EQ(decision.usedThreeToTwoPulldown, mode.SameMode(pulldown));
+  }
+}
+
+TEST(TestDisplayAdaptation, ExplicitLowerGeometryPulldownRequiresPermission)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 59997, "current-4k");
+  const auto fhd = Mode(association, 8, 1920, 1080, 59940, "1080p-59.94");
+  const auto snapshot = SnapshotWithModes(association, {current, fhd}, 59997, "current-4k");
+  const auto value = FormatLegacyPhysicalModeValue(fhd.mode);
+  ASSERT_TRUE(value);
+  DisplayAdaptationSettingsValues settings;
+  settings.resolutionWhitelist = {*value};
+  for (const bool allow : {false, true})
+  {
+    settings.allowThreeToTwoPulldown = allow;
+    const auto policy = BuildDisplayAdaptationPolicy(settings, {1}, snapshot);
+    ASSERT_TRUE(policy);
+    const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24000, 1001),
+                                                             *policy, kNow);
+    EXPECT_TRUE(decision.IsValid());
+    EXPECT_EQ(decision.selectedMode, allow ? fhd : current);
+    EXPECT_EQ(decision.action, allow ? DisplayModeSelectionAction::SELECT_ALTERNATIVE
+                                     : DisplayModeSelectionAction::RETAIN_CURRENT);
+    EXPECT_EQ(decision.usedThreeToTwoPulldown, allow);
+  }
+}
+
+TEST(TestDisplayAdaptation, DisallowedGeometryAmbiguityDoesNotBlockRetainedMode)
+{
+  const auto association = Association();
+  const auto current = Mode(association, 8, 3840, 2160, 59997, "current-4k");
+  const auto first = Mode(association, 8, 1920, 1080, 23976, "1080p-first");
+  const auto second = Mode(association, 8, 1920, 1080, 23976, "1080p-second");
+  const auto snapshot = SnapshotWithModes(association, {first, current, second}, 59997, "current-4k");
+  const auto decision = SelectQualifiedPhysicalDisplayMode(snapshot, Content(24000, 1001),
+                                                           Policy(), kNow);
+  EXPECT_TRUE(decision.IsValid());
+  EXPECT_EQ(decision.action, DisplayModeSelectionAction::RETAIN_CURRENT);
+  EXPECT_EQ(decision.selectedMode, current);
+}
+
 TEST(TestDisplayAdaptation, ExplicitWhitelistCanSelectAlternativeGeometry)
 {
   const auto association = Association();

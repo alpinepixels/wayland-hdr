@@ -3412,7 +3412,8 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptPresentedGuiReplacement(
     }) == 1;
   };
   const auto matchingAdditional = [&](OutputResourceKind kind,
-                                      const OutputResourceRequirement& requirement)
+                                      const OutputResourceRequirement& requirement,
+                                      std::optional<uint64_t> exactGeneration = std::nullopt)
   {
     const auto count = std::count_if(bindings.begin(), bindings.end(), [&](const auto& binding)
     {
@@ -3431,6 +3432,7 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptPresentedGuiReplacement(
                     binding.requirement == requirement &&
                     binding.ownerInstanceIdentity == predecessorRuntimeOwner &&
                     binding.ownerResourceGeneration && *binding.ownerResourceGeneration != 0 &&
+                    (!exactGeneration || binding.ownerResourceGeneration == exactGeneration) &&
                     binding.creationOwnerInstanceIdentity == predecessorRuntimeOwner;
            }) == 1;
   };
@@ -3469,9 +3471,20 @@ OutputCoordinatorResult VideoOutputShadowObserver::AdoptPresentedGuiReplacement(
        matchingAdditional(OutputResourceKind::RENDER_TARGET, active->resources.target) &&
        matchingAdditional(OutputResourceKind::GUI_COMPOSITE, active->resources.gui) &&
        static_cast<size_t>(activeBindingCount) == expectedActiveBindings);
+  // A correlated SDR GUI activation owns a runtime-local GUI_COMPOSITE token as well
+  // as its surface and runtime target. An uncorrelated baseline has no such token.
+  // Both are valid predecessors, but every claimed resource must have exact ownership.
+  const bool exactGuiOnlyPredecessorBindings =
+      crossDomainVideo ||
+      (active->resources.metadata.state == OutputResourceRequirementState::NOT_REQUIRED &&
+       active->resources.target.state == OutputResourceRequirementState::NOT_REQUIRED &&
+       matchingAdditional(OutputResourceKind::METADATA, active->resources.metadata) &&
+       matchingAdditional(OutputResourceKind::RENDER_TARGET, active->resources.target) &&
+       matchingAdditional(OutputResourceKind::GUI_COMPOSITE, active->resources.gui,
+                          predecessorRuntimeGeneration) &&
+       static_cast<size_t>(activeBindingCount) == expectedActiveBindings);
   if (!matching(OutputResourceKind::SURFACE, oldSurface, predecessorSwapchainGeneration) ||
-      !matchingRuntimeOutputTarget() ||
-      (!crossDomainVideo && activeBindingCount != 2) ||
+      !matchingRuntimeOutputTarget() || !exactGuiOnlyPredecessorBindings ||
       !exactCrossDomainPredecessorBindings)
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
 

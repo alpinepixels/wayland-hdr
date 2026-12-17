@@ -1,6 +1,7 @@
 #include "VulkanRuntimePqPresentationGraph.h"
 
 #include "VulkanFusedOutputPrimitive.h"
+#include "VulkanRuntimeFrameCoordinator.h"
 
 #include "utils/FlightRecorder.h"
 #include "utils/VideoDiagnosticControl.h"
@@ -252,7 +253,7 @@ bool VulkanRuntimePqPresentationGraph::CanPresent(bool acceptedVideoAcquire) con
 
 const VulkanCompletedPqOutput* VulkanRuntimePqPresentationGraph::ReadyOutput() const noexcept
 {
-  if (m_discardedFirstOutputRetirement || m_directExecutor)
+  if (m_pendingCopy || m_pendingAcquirePermit || m_discardedFirstOutputRetirement || m_directExecutor)
     return nullptr;
   const VulkanCompletedPqOutput* output{};
   int reason{};
@@ -350,7 +351,8 @@ bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
     const ::VideoPictureIdentity& source,
     const KODI::VIDEO::VideoPresentationWorkTicket& workTicket) noexcept
 {
-  if (m_discardedFirstOutputRetirement || !m_output || m_executor || m_directExecutor ||
+  if (m_pendingCopy || m_pendingAcquirePermit || m_discardedFirstOutputRetirement ||
+      !m_output || m_executor || m_directExecutor ||
       !source.IsPresentationAdmissible() || !workTicket.IsValid() ||
       workTicket.source != source)
     return false;
@@ -388,7 +390,7 @@ bool VulkanRuntimePqPresentationGraph::RetainFirstCandidateVideoOutput(
     const KODI::VIDEO::VideoPresentationWorkTicket& workTicket,
     const KODI::VIDEO::VideoPresentationOutputRetentionLease& retentionLease) noexcept
 {
-  if (m_discardedFirstOutputRetirement || !retentionLease.IsValid() ||
+  if (m_pendingCopy || m_pendingAcquirePermit || m_discardedFirstOutputRetirement || !retentionLease.IsValid() ||
       !source.IsPresentationAdmissible() ||
       !workTicket.IsValid() || workTicket.source != source || !m_output || m_executor ||
       m_directExecutor)
@@ -667,7 +669,7 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
 {
   if (nativePresentOperation)
     nativePresentOperation->reset();
-  if (m_directExecutor)
+  if (m_directExecutor || m_pendingCopy || m_pendingAcquirePermit)
     return VulkanRuntimePqPresentationGraphStatus::PENDING;
   if (m_discardedFirstOutputRetirement)
     return VulkanRuntimePqPresentationGraphStatus::NO_COMPLETED_OUTPUT;
@@ -930,6 +932,7 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
 bool VulkanRuntimePqPresentationGraph::CanAcceptDirect() const noexcept
 {
   if (!m_foundation || !m_wayland || !m_output || m_executor || m_directExecutor ||
+      m_pendingCopy || m_pendingAcquirePermit || m_pendingCopyBusy ||
       m_firstCandidateVideoOutput || m_firstCandidateVideoOutputIdentity ||
       m_firstCandidateVideoWorkTicket || m_firstCandidateVideoRetentionLeaseIdentity ||
       m_firstCandidateVideoPresentOperation || m_firstCandidateVideoOutputPromoted ||
@@ -1065,6 +1068,221 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Present
   return status == Native::INVALID_INPUT ? Status::INVALID_INPUT : Status::FAILED;
 }
 
+bool VulkanRuntimePqPresentationGraph::ObservePendingOutputAcquireReady() noexcept
+{
+  if (!m_pendingAcquirePermit || m_pendingAcquireCancelling || m_pendingCopyBusy ||
+      !m_pendingAcquireImage.IsValid() || !SupportsPendingOutputAcquire())
+    return false;
+  auto& target = m_wayland->Target();
+  auto* swapchain = target.Swapchain();
+  auto* lifecycle = target.Lifecycle();
+  if (!swapchain || !lifecycle)
+    return false;
+  m_pendingCopyBusy = true;
+  const auto status = lifecycle->ResumeAcquiredImage(*swapchain, m_pendingAcquireImage);
+  m_pendingCopyBusy = false;
+  return status == VulkanWaylandFrameStatus::SUCCESS;
+}
+
+bool VulkanRuntimePqPresentationGraph::SupportsPendingOutputAcquire() const noexcept
+{
+  if (!m_wayland || !m_wayland->Target().IsReady() || m_directExecutor ||
+      m_wayland->Realization().IsLinearHdrStorage() ||
+      m_wayland->Realization().format != VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+    return false;
+  const auto* swapchain = m_wayland->Target().Swapchain();
+  const auto* lifecycle = m_wayland->Target().Lifecycle();
+  return swapchain && lifecycle &&
+         swapchain->Format() == m_wayland->Realization().format &&
+         swapchain->PresentationContract() ==
+             MakeVulkanWaylandPresentationFormatContract(m_wayland->Realization()) &&
+         swapchain->HostObservableAcquireEnabled() &&
+         swapchain->PresentFenceEnabled() && swapchain->AcquiredImageReleaseEnabled() &&
+         lifecycle->CanCancelExactUnsubmittedAcquire(m_pendingAcquireImage);
+}
+
+VulkanWaylandFrameStatus VulkanRuntimePqPresentationGraph::AcquirePendingOutputImage(
+    VulkanRuntimeFrameCoordinator& coordinator,
+    const VulkanPendingFusedVideoOutputRead& binding,
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+    VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  acquired = {};
+  if (m_pendingCopyBusy || m_pendingCopy || m_executor || m_directExecutor ||
+      m_firstCandidateVideoOutput ||
+      m_firstCandidateVideoOutputIdentity || m_discardedFirstOutputRetirement ||
+      m_pendingAcquireCancelling || !m_foundation || !m_wayland || !m_output ||
+      !m_wayland->Target().IsReady() || !permit.IsValid() || !binding.pq ||
+      permit.workTicket != binding.ticket || permit.outputRetentionLeaseIdentity ||
+      permit.output.fieldOutputOperation ||
+      permit.runtimeOwnerIdentity != m_output->CandidateIdentity().value ||
+      permit.runtimeGeneration != m_output->RuntimeGeneration() ||
+      binding.handle.executionContext != m_identity ||
+      m_output->Publication().Current() ||
+      m_output->Publication().ReservedIdentity() != std::optional{permit.output} ||
+      coordinator.ObservePendingVideoOutputRead(binding.ticket) != std::optional{binding} ||
+      !callbacks.context || !callbacks.validateIssue || !callbacks.cancelIssue ||
+      !callbacks.beginIssue || !callbacks.finishIssue ||
+      (m_pendingAcquirePermit &&
+       (*m_pendingAcquirePermit != permit ||
+        m_pendingAcquireCallbacks.context != callbacks.context ||
+        m_pendingAcquireCallbacks.beginIssue != callbacks.beginIssue ||
+        m_pendingAcquireCallbacks.finishIssue != callbacks.finishIssue ||
+        m_pendingAcquireCallbacks.validateIssue != callbacks.validateIssue ||
+        m_pendingAcquireCallbacks.cancelIssue != callbacks.cancelIssue)))
+    return VulkanWaylandFrameStatus::INVALID_REQUEST;
+  auto* swapchain = m_wayland->Target().Swapchain();
+  auto* lifecycle = m_wayland->Target().Lifecycle();
+  // Limit early acquire to the host-observable, explicitly releasable WSI path.
+  // Never adopt an acquisition belonging to an unrelated request.
+  if (!SupportsPendingOutputAcquire())
+    return VulkanWaylandFrameStatus::INVALID_REQUEST;
+  m_pendingCopyBusy = true;
+  const bool existing = m_pendingAcquirePermit.has_value();
+  m_pendingAcquirePermit = permit;
+  m_pendingAcquireCallbacks = callbacks;
+  if (!callbacks.validateIssue(callbacks.context, permit) ||
+      coordinator.ObservePendingVideoOutputRead(binding.ticket) != std::optional{binding} ||
+      m_output->Publication().ReservedIdentity() != std::optional{permit.output})
+  {
+    if (!existing)
+    {
+      m_pendingAcquirePermit.reset();
+      m_pendingAcquireCallbacks = {};
+    }
+    m_pendingCopyBusy = false;
+    return VulkanWaylandFrameStatus::INVALID_REQUEST;
+  }
+  const auto status = existing
+      ? lifecycle->ResumeAcquiredImage(*swapchain, m_pendingAcquireImage)
+      : lifecycle->Acquire(*swapchain, 0, 0, m_pendingAcquireImage,
+                           callbacks.diagnosticWsiDecisionIdentity);
+  acquired = m_pendingAcquireImage;
+  if (!m_pendingAcquireImage.IsValid())
+  {
+    m_pendingAcquirePermit.reset();
+    m_pendingAcquireCallbacks = {};
+  }
+  m_pendingCopyBusy = false;
+  return status;
+}
+
+VulkanPendingPqNativeCopyStatus VulkanRuntimePqPresentationGraph::SubmitPendingOutputCopy(
+    VulkanRuntimeFrameCoordinator& coordinator,
+    const VulkanPendingFusedVideoOutputRead& binding,
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+    const VulkanWaylandAcquiredImage& acquired) noexcept
+{
+  if (m_pendingCopyBusy || m_pendingCopy || m_executor || m_directExecutor ||
+      m_firstCandidateVideoOutput ||
+      m_firstCandidateVideoOutputIdentity || m_discardedFirstOutputRetirement ||
+      m_pendingAcquireCancelling ||
+      (m_pendingAcquirePermit && (*m_pendingAcquirePermit != permit ||
+          m_pendingAcquireImage != acquired || m_pendingAcquireCallbacks.context != callbacks.context ||
+        m_pendingAcquireCallbacks.beginIssue != callbacks.beginIssue ||
+        m_pendingAcquireCallbacks.finishIssue != callbacks.finishIssue ||
+          m_pendingAcquireCallbacks.validateIssue != callbacks.validateIssue ||
+          m_pendingAcquireCallbacks.cancelIssue != callbacks.cancelIssue)) ||
+      !m_foundation || !m_wayland || !m_output || !m_wayland->Target().IsReady() ||
+      !permit.IsValid() || permit.workTicket != binding.ticket ||
+      permit.runtimeOwnerIdentity != m_output->CandidateIdentity().value ||
+      permit.runtimeGeneration != m_output->RuntimeGeneration() ||
+      binding.handle.executionContext != m_identity ||
+      m_output->Publication().Current() ||
+      m_output->Publication().ReservedIdentity() != std::optional{permit.output})
+    return VulkanPendingPqNativeCopyStatus::REJECTED;
+  auto* swapchain = m_wayland->Target().Swapchain();
+  auto* lifecycle = m_wayland->Target().Lifecycle();
+  if (!swapchain || !lifecycle)
+    return VulkanPendingPqNativeCopyStatus::REJECTED;
+
+  // Reserve the graph slot before invoking callbacks. Neither reentrant normal
+  // presentation nor reconciliation may consume a half-constructed receipt.
+  m_pendingCopy.emplace();
+  m_pendingCopyBusy = true;
+  m_pendingCopy = SubmitPendingPqNativeCopy(
+      coordinator, binding, permit, callbacks, m_wayland->Realization(), *swapchain,
+      *lifecycle, acquired, m_foundation->Commands(), m_foundation->Completion(),
+      m_api, m_commandOrigin);
+  m_pendingCopyBusy = false;
+  const auto status = m_pendingCopy->status;
+  if (status == VulkanPendingPqNativeCopyStatus::REJECTED)
+    m_pendingCopy.reset();
+  else
+  {
+    // Transfer the graph's pre-submit acquire only after queue acceptance or containment.
+    m_pendingAcquirePermit.reset();
+    m_pendingAcquireCallbacks = {};
+    m_pendingAcquireImage = {};
+  }
+  return status;
+}
+
+VulkanWaylandPresentationStatus VulkanRuntimePqPresentationGraph::IssuePendingOutputCopy(
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+    const VulkanWaylandAcquiredImage& acquired,
+    VulkanWaylandPresentOperation& operation,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner,
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent) noexcept
+{
+  operation = {};
+  if (!m_pendingCopy || m_pendingCopyBusy || !m_foundation || !m_wayland)
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  auto* swapchain = m_wayland->Target().Swapchain();
+  auto* lifecycle = m_wayland->Target().Lifecycle();
+  if (!swapchain || !lifecycle)
+    return VulkanWaylandPresentationStatus::INVALID_INPUT;
+  auto& device = m_foundation->Device();
+  m_pendingCopyBusy = true;
+  const auto status = IssuePendingPqNativeCopy(*m_pendingCopy, permit, callbacks, *swapchain,
+      *lifecycle, device.QueueAuthority(), {device.PresentFamily(), 0}, acquired,
+      operation, feedbackOwner, beforeNativePresent);
+  m_pendingCopyBusy = false;
+  return status;
+}
+
+VulkanRuntimePqPresentationGraphStatus
+VulkanRuntimePqPresentationGraph::ReconcilePendingOutputCopy() noexcept
+{
+  auto& copy = *m_pendingCopy;
+  // No implicit issue or cancellation. Unknown submission evidence remains
+  // contained, with its recording and WSI acquire still graph-owned.
+  if (m_pendingCopyBusy || copy.status != VulkanPendingPqNativeCopyStatus::SUBMITTED ||
+      !copy.nativeIssueAttempted || !m_foundation || !m_wayland)
+    return VulkanRuntimePqPresentationGraphStatus::PENDING;
+  auto* swapchain = m_wayland->Target().Swapchain();
+  auto* lifecycle = m_wayland->Target().Lifecycle();
+  if (!swapchain || !lifecycle || !copy.accepted.IsValid() ||
+      !copy.acquired.IsValid() || copy.acquired.swapchainGeneration != swapchain->Generation() ||
+      copy.recording.executionContext != m_identity ||
+      swapchain->ExecutionContext() != m_identity)
+    return VulkanRuntimePqPresentationGraphStatus::PENDING;
+  const auto* record = lifecycle->Record(copy.acquired.index);
+  if (!record || record->swapchainGeneration != copy.acquired.swapchainGeneration ||
+      record->imageGeneration != copy.acquired.imageGeneration ||
+      record->completion != copy.presentationCompletion)
+    return VulkanRuntimePqPresentationGraphStatus::PENDING;
+  if (!m_pendingCopyCommandSettled)
+  {
+    if (m_foundation->Commands().Poll(copy.recording, m_identity) !=
+        VulkanCommandPollStatus::COMPLETE)
+      return VulkanRuntimePqPresentationGraphStatus::PENDING;
+    m_pendingCopyCommandSettled = true;
+  }
+  // This only settles GPU-copy ownership. A queued or uncertain native present
+  // remains under the WSI lifecycle's own release authority. A never-enqueued
+  // image must actually be returned to WSI, even if that requires another pass.
+  if (lifecycle->CompleteSubmission(*swapchain, copy.acquired) != VulkanWaylandFrameStatus::SUCCESS)
+    return VulkanRuntimePqPresentationGraphStatus::PENDING;
+  m_pendingCopy.reset();
+  m_pendingCopyCommandSettled = false;
+  return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
+}
+
 VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconcile(
     const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
         beforeNativePresent,
@@ -1082,6 +1300,26 @@ VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::Reconci
     return status == VulkanWaylandPresentationStatus::COMPLETE
                ? VulkanRuntimePqPresentationGraphStatus::COMPLETE
                : VulkanRuntimePqPresentationGraphStatus::FAILED;
+  }
+  if (m_pendingCopy)
+    return ReconcilePendingOutputCopy();
+  if (m_pendingAcquirePermit)
+  {
+    if (m_pendingCopyBusy)
+      return VulkanRuntimePqPresentationGraphStatus::PENDING;
+    if (m_pendingAcquireCancelling)
+      return CancelPendingAcquire();
+    // The independent presenter may be unavailable during pause, seek or a
+    // replacement. Ordinary reconciliation can retire stale unissued ownership,
+    // but cannot issue native presentation on its behalf.
+    const auto permit = *m_pendingAcquirePermit;
+    m_pendingCopyBusy = true;
+    const bool current = m_output && !m_output->Publication().Current() &&
+        m_output->Publication().ReservedIdentity() == std::optional{permit.output} &&
+        m_pendingAcquireCallbacks.context && m_pendingAcquireCallbacks.validateIssue &&
+        m_pendingAcquireCallbacks.validateIssue(m_pendingAcquireCallbacks.context, permit);
+    m_pendingCopyBusy = false;
+    return current ? VulkanRuntimePqPresentationGraphStatus::PENDING : CancelPendingAcquire();
   }
   if (!m_executor)
     return VulkanRuntimePqPresentationGraphStatus::COMPLETE;
@@ -1170,7 +1408,8 @@ bool VulkanRuntimePqPresentationGraph::ReleaseInertExecutor() noexcept
 
 bool VulkanRuntimePqPresentationGraph::HasOutstandingOwnership() const noexcept
 {
-  return m_executor != nullptr || m_directExecutor != nullptr ||
+  return m_pendingCopy.has_value() || m_pendingAcquirePermit.has_value() ||
+         m_executor != nullptr || m_directExecutor != nullptr ||
          m_firstCandidateVideoOutput.has_value() ||
          m_firstCandidateVideoOutputIdentity.has_value();
 }
@@ -1253,6 +1492,38 @@ VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
   // Direct handoff already crossed native issue; cancellation is not reconciliation.
   if (m_directExecutor)
     return VulkanRuntimePqPresentationGraphStatus::FAILED;
+  if (m_pendingCopyBusy || m_pendingCopy)
+    return VulkanRuntimePqPresentationGraphStatus::FAILED; // already submitted or contained
+  if (m_pendingAcquirePermit)
+  {
+    auto* swapchain = m_wayland ? m_wayland->Target().Swapchain() : nullptr;
+    auto* lifecycle = m_wayland ? m_wayland->Target().Lifecycle() : nullptr;
+    if (!swapchain || !lifecycle ||
+        !lifecycle->CanCancelExactUnsubmittedAcquire(m_pendingAcquireImage))
+      return VulkanRuntimePqPresentationGraphStatus::FAILED;
+    m_pendingCopyBusy = true;
+    if (!m_pendingAcquireCancelling)
+    {
+      m_pendingAcquireCancelling = true;
+      m_pendingAcquireCallbacks.cancelIssue(m_pendingAcquireCallbacks.context,
+                                             *m_pendingAcquirePermit);
+    }
+    const auto ready = lifecycle->ResumeAcquiredImage(*swapchain, m_pendingAcquireImage);
+    if (ready == VulkanWaylandFrameStatus::SUCCESS &&
+        lifecycle->AbandonAcquired(*swapchain, m_pendingAcquireImage) ==
+            VulkanWaylandFrameStatus::SUCCESS)
+    {
+      m_pendingAcquirePermit.reset();
+      m_pendingAcquireCallbacks = {};
+      m_pendingAcquireImage = {};
+      m_pendingAcquireCancelling = false;
+      m_pendingCopyBusy = false;
+      return VulkanRuntimePqPresentationGraphStatus::CANCELLED;
+    }
+    m_pendingCopyBusy = false;
+    // Preserve exact native ownership if the fence or release is not proven.
+    return VulkanRuntimePqPresentationGraphStatus::WAITING_FOR_ACQUIRE;
+  }
   const bool hasFirstCandidateSeal =
       m_firstCandidateVideoOutput || m_firstCandidateVideoOutputIdentity ||
       m_firstCandidateVideoWorkTicket || m_firstCandidateVideoRetentionLeaseIdentity ||
@@ -1312,13 +1583,15 @@ VulkanRuntimePqPresentationGraph::CancelPendingAcquire() noexcept
 
 void VulkanRuntimePqPresentationGraph::ProgressAcceptedAcquireCancellation() noexcept
 {
-  if (m_executor && m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING)
+  if ((m_pendingAcquireCancelling && !m_pendingCopyBusy) ||
+      (m_executor && m_executor->State() == VulkanWaylandPresentationStatus::ACQUIRE_CANCEL_PENDING))
     static_cast<void>(CancelPendingAcquire());
 }
 
 bool VulkanRuntimePqPresentationGraph::IsPending() const noexcept
 {
-  return (m_directExecutor && m_directExecutor->IsPending()) ||
+  return m_pendingCopy.has_value() || m_pendingAcquirePermit.has_value() ||
+         (m_directExecutor && m_directExecutor->IsPending()) ||
          (m_executor && m_executor->IsPending());
 }
 } // namespace KODI::RENDERING::VULKAN

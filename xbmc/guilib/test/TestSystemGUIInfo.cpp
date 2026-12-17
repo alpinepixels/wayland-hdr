@@ -108,6 +108,9 @@ TEST(TestSystemGUIInfo, RegistersParameterizedResourceStatisticsAndPreservesCpuL
   EXPECT_GT(infoManager.TranslateString("System.ResourceGridAverage(gputemperature)"), 0);
   EXPECT_GT(infoManager.TranslateString("System.ResourceGridMaximum(gpupower)"), 0);
   EXPECT_GT(infoManager.TranslateString("System.HasResourceStatistic(cpu)"), 0);
+  EXPECT_GT(infoManager.TranslateString("System.HasResourceStatistic(kodigraphics)"), 0);
+  EXPECT_GT(infoManager.TranslateString("System.ResourceGridCurrent(kodigraphics)"), 0);
+  EXPECT_GT(infoManager.TranslateString("System.ResourceGridAverage(kodivideo)"), 0);
   EXPECT_EQ(infoManager.TranslateString("System.ResourceMonitoringDuration"),
             SYSTEM_RESOURCE_MONITORING_DURATION);
   EXPECT_EQ(infoManager.TranslateString("System.ResourceSamplingDuration"),

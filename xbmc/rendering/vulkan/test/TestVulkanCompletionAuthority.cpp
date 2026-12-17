@@ -2,8 +2,11 @@
 #include "rendering/vulkan/VulkanCompletionAuthority.h"
 #include "rendering/vulkan/VulkanDeferredRetirement.h"
 
+#include <array>
+#include <barrier>
 #include <chrono>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -34,6 +37,7 @@ struct FakeState
   VkSemaphore waitedSemaphore{};
   uint64_t signalValue{};
   VulkanCompletionWaits submittedWaits{};
+  std::vector<uint64_t> submittedValues;
   uint64_t waitedValue{};
   uint64_t waitTimeout{};
   uint64_t counter{};
@@ -118,6 +122,7 @@ VKAPI_ATTR VkResult VKAPI_CALL FakeQueueSubmit(VkQueue queue,
                                   g_state->timelineSubmitInfo.pWaitSemaphoreValues[i]};
   g_state->signalSemaphore = info->pSignalSemaphores[0];
   g_state->signalValue = g_state->timelineSubmitInfo.pSignalSemaphoreValues[0];
+  g_state->submittedValues.push_back(g_state->signalValue);
   return g_state->submitResult;
 }
 
@@ -594,6 +599,52 @@ TEST_F(VulkanCompletionAuthorityTest, MonotonicValues)
   EXPECT_EQ(second.timelineValue, 2U);
 }
 
+TEST_F(VulkanCompletionAuthorityTest, AcceptedMarkerEvidenceOnlyOnSuccessfulSubmission)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken token;
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_EQ(completion->IssueMarker(token, nullptr, &dependency),
+            VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_TRUE(dependency.IsValid());
+  EXPECT_EQ(dependency.Token(), token);
+  state.submitResult = VK_ERROR_INITIALIZATION_FAILED;
+  EXPECT_EQ(completion->IssueMarker(token, nullptr, &dependency),
+            VulkanCompletionIssueStatus::QUEUE_SUBMIT_FAILED);
+  EXPECT_FALSE(token.IsValid());
+  EXPECT_FALSE(dependency.IsValid());
+}
+
+TEST_F(VulkanCompletionAuthorityTest, ConcurrentMarkerSignalsFollowAllocationOrder)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  constexpr size_t count = 64;
+  std::array<std::array<VulkanCompletionIssueStatus, count>, 2> results{};
+  std::barrier start{2};
+  auto issue = [&](size_t index)
+  {
+    start.arrive_and_wait();
+    for (auto& status : results[index])
+    {
+      VulkanCompletionToken token;
+      status = completion->IssueMarker(token);
+    }
+  };
+  std::thread first(issue, 0);
+  std::thread second(issue, 1);
+  first.join();
+  second.join();
+  for (const auto& result : results)
+    for (auto status : result)
+      EXPECT_EQ(status, VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(state.submittedValues.size(), count * 2);
+  for (size_t i = 0; i < state.submittedValues.size(); ++i)
+    EXPECT_EQ(state.submittedValues[i], i + 1);
+  EXPECT_EQ(completion->LastAllocatedValue(), count * 2);
+}
+
 TEST_F(VulkanCompletionAuthorityTest, SignalSemaphoreIsAuthoritySemaphore)
 {
   auto completion = Make();
@@ -752,6 +803,47 @@ TEST_F(VulkanCompletionAuthorityTest, ExactProgressWaitUsesIssuedMarkerAndPreser
   EXPECT_EQ(completion->WaitForExactProgress({}, 7000, &observation),
             VulkanCompletionPollStatus::INVALID_TOKEN);
   EXPECT_EQ(state.waitCalls, waits);
+}
+
+TEST_F(VulkanCompletionAuthorityTest, EarlierProducerMarkerOnlyQualifiesAfterDispatch)
+{
+  auto completion = Make();
+  ASSERT_EQ(completion->Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCompletionToken producer, frame, later;
+  ASSERT_EQ(completion->IssueMarker(producer), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(frame), VulkanCompletionIssueStatus::SUCCESS);
+  ASSERT_EQ(completion->IssueMarker(later), VulkanCompletionIssueStatus::SUCCESS);
+
+  EXPECT_TRUE(CanWaitForOwnerFrameDependency(frame, frame, false, false));
+  EXPECT_TRUE(CanWaitForOwnerFrameDependency(frame, frame, false, true));
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, producer, false, true));
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, producer, true, false));
+  EXPECT_TRUE(CanWaitForOwnerFrameDependency(frame, producer, true, true));
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, frame, true, true));
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, later, true, true));
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency({}, producer, true, true));
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, {}, true, true));
+
+  auto foreign = producer;
+  foreign.executionContext = Identity(20);
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, foreign, true, true));
+  foreign = producer;
+  ++foreign.queue.index;
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, foreign, true, true));
+  foreign = producer;
+  foreign.semaphore = VK_NULL_HANDLE;
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, foreign, true, true));
+  foreign = producer;
+  foreign.semaphore = reinterpret_cast<VkSemaphore>(0x52);
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, foreign, true, true));
+  foreign = producer;
+  foreign.presentationGeneration = 1;
+  EXPECT_FALSE(CanWaitForOwnerFrameDependency(frame, foreign, true, true));
+
+  // An earlier signal cannot be mistaken for completion of the later frame.
+  state.counter = producer.timelineValue;
+  EXPECT_EQ(completion->Poll(producer), VulkanCompletionPollStatus::COMPLETE);
+  EXPECT_EQ(completion->Poll(frame), VulkanCompletionPollStatus::PENDING);
 }
 
 TEST_F(VulkanCompletionAuthorityTest, ExactProgressWakeIsSingleUseUntilMarkerChanges)

@@ -798,6 +798,71 @@
 				</control>
 				<control type="label">
 					<left>930</left>
+					<top>70</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39297]</label>
+					<font>font12</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpu) + System.HasResourceStatistic(kodigraphics)</visible>
+				</control>
+				<control type="label">
+					<left>1190</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(kodigraphics)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpu) + System.HasResourceStatistic(kodigraphics)</visible>
+				</control>
+				<control type="label">
+					<left>1340</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(kodigraphics)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpu) + System.HasResourceStatistic(kodigraphics)</visible>
+				</control>
+				<control type="label">
+					<left>1490</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(kodigraphics)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpu) + System.HasResourceStatistic(kodigraphics)</visible>
+				</control>
+				<control type="label">
+					<left>1640</left>
+					<top>70</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(kodigraphics)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpu) + System.HasResourceStatistic(kodigraphics)</visible>
+				</control>
+				<control type="label">
+					<left>930</left>
 					<top>105</top>
 					<width>250</width>
 					<height>35</height>
@@ -860,6 +925,71 @@
 					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
 					<visible>System.HasResourceStatistic(gpumemory)</visible>
+				</control>
+				<control type="label">
+					<left>930</left>
+					<top>105</top>
+					<width>250</width>
+					<height>35</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39298]</label>
+					<font>font12</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpumemory) + System.HasResourceStatistic(kodivideo)</visible>
+				</control>
+				<control type="label">
+					<left>1190</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(kodivideo)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpumemory) + System.HasResourceStatistic(kodivideo)</visible>
+				</control>
+				<control type="label">
+					<left>1340</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(kodivideo)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpumemory) + System.HasResourceStatistic(kodivideo)</visible>
+				</control>
+				<control type="label">
+					<left>1490</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(kodivideo)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpumemory) + System.HasResourceStatistic(kodivideo)</visible>
+				</control>
+				<control type="label">
+					<left>1640</left>
+					<top>105</top>
+					<width>145</width>
+					<height>35</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(kodivideo)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+					<visible>!System.HasResourceStatistic(gpumemory) + System.HasResourceStatistic(kodivideo)</visible>
 				</control>
 				<control type="label">
 					<left>930</left>

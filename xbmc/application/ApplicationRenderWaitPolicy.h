@@ -378,6 +378,72 @@ inline OwnerNativeWork SelectCurrentOwnerPresentationWork(
              : OwnerNativeWork::NONE;
 }
 
+//! A ready native output gets its existing issue opportunity before fresh composition.
+//! Reobserve owner obligations after a refusal: a presenter can arm an absolute release
+//! without submitting anything. Never let fresh work consume that new frontier.
+enum class OwnerReadyReleaseProgress
+{
+  NONE,
+  PRESENTATION,
+  COMPOSITION,
+};
+
+template<typename Present, typename MayCompose, typename Compose>
+OwnerReadyReleaseProgress DispatchReadyOwnerPresentationFirst(Present&& present,
+                                                              MayCompose&& mayCompose,
+                                                              Compose&& compose)
+{
+  if (present())
+    return OwnerReadyReleaseProgress::PRESENTATION;
+  if (mayCompose() && compose())
+    return OwnerReadyReleaseProgress::COMPOSITION;
+  return OwnerReadyReleaseProgress::NONE;
+}
+
+//! After an accepted producer has settled, give its exact selected publication one
+//! bounded opportunity before notifying capacity waiters. Refusal or an ineligible
+//! scope must never suppress the capacity wake. No new execution authority is granted.
+template<typename Publish, typename Notify>
+bool DispatchOwnerProducerPublicationBeforeWake(bool eligible, Publish&& publish, Notify&& notify)
+{
+  const bool published = eligible && publish();
+  notify();
+  return published;
+}
+
+//! A missing current runtime publication is not a missing activation. Only the
+//! exact, already-qualified PQ handoff may repair that publication; all other
+//! independent callers still require an existing published frame.
+inline constexpr bool CanRestoreOwnerSelectedPublication(bool hasPublishedFrame,
+                                                         bool exactSteadyPqHandoff) noexcept
+{
+  return hasPublishedFrame || exactSteadyPqHandoff;
+}
+
+//! Continuing an already published, exact unsubmitted retained source is not
+//! admission of a new composition. Busy output capacity blocks new selection,
+//! not continuation. A ready CURRENT wins unless exact retained work has
+//! qualified the free capacity or owns the continuing output transaction.
+inline constexpr bool CanSelectRetainedVideoSourceForOutput(
+    bool currentOutputReady,
+    bool retainedAlreadyPublished,
+    bool newSelectionCapacity,
+    bool exactLivePublishedRetained,
+    bool exactRetainedPriority = false) noexcept
+{
+  return (!currentOutputReady || exactRetainedPriority) &&
+         (retainedAlreadyPublished ? exactLivePublishedRetained : newSelectionCapacity);
+}
+
+//! Cold preparation estimation must not block an already-due exact native PQ
+//! release. Future holds and ordinary SDR still require a real learned sample.
+inline constexpr bool CanAdmitOwnerPendingReleaseTiming(bool preparationLearned,
+                                                        bool duePqSupported,
+                                                        bool releaseDue) noexcept
+{
+  return preparationLearned || (duePqSupported && releaseDue);
+}
+
 //! Publication from a successful due selection is a local continuation hint,
 //! not another presentation permit. Only the quiet, qualified application scope
 //! calls this policy; the backend must still admit the exact new composition.

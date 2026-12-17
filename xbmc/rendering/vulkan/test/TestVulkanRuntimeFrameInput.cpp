@@ -325,3 +325,93 @@ TEST(VulkanRuntimeFrameInputTest, RuntimeGeometryRejectsUnpromisedResourceExtent
   EXPECT_FALSE(ResolveVulkanRuntimeVideoFrame(
       publication, 7, 9, TargetIdentity(2), {12}, {128, 72}, {{4, 5}, {63, 36}}));
 }
+
+TEST(VulkanRuntimeFrameInputTest, PromotedCandidateFrameRequiresExactActiveExecutionBinding)
+{
+  using namespace KODI::VIDEO;
+  const auto target = TargetIdentity(2);
+  VideoOutputPreparationCandidateScope scope;
+  scope.sourceIdentity = {1, 1, 3};
+  scope.intentGeneration = 4;
+  scope.rendererGeneration = 6;
+  scope.displayGeneration = 7;
+  scope.settingsGeneration = 8;
+  scope.presentationGeneration = {12};
+  scope.presentationIdentity = target;
+  scope.runtimeCandidateOwner = {30};
+  scope.runtimeGeneration = 9;
+  scope.outputPolicy = {4, 5};
+  scope.outputEnvironment = {7, 8};
+  scope.executionContextGeneration = 11;
+  scope.desiredOutputState.encoding = OutputEncoding::SDR_BT709;
+  scope.desiredOutputState.mode = VideoOutputMode::SDR;
+  ASSERT_TRUE(scope.IsValid());
+  const CandidateFrameExecutionAuthorization authorization{
+      scope, {scope.runtimeCandidateOwner, scope.runtimeGeneration, scope.outputPolicy,
+              scope.outputEnvironment, scope.executionContextGeneration,
+              scope.presentationGeneration, scope.presentationIdentity, 0},
+      {1, 2, 3}, {2, 31}, 2, 6, 19, std::nullopt};
+  ASSERT_TRUE(authorization.IsValid());
+  const VideoPresentationWorkTicket ticket{
+      {1, 26}, authorization.frameIdentity, authorization.frameHandle, 3, 2, 2, 19,
+      30, 9, 11, 12, target, 4, 5, 6, 7, 8};
+  ASSERT_TRUE(ticket.IsValid());
+  const PresentationTargetInstance active{target, {12}, PresentationTargetLifecycle::ACTIVE,
+                                           PresentationTargetUseAdmission::OPEN};
+  const auto matches = [&](const auto& auth, const auto& work, const auto& physical)
+  {
+    return MatchesPromotedCandidateVideoFrame(auth, work, physical, {30}, 9, 11, {4, 5}, {7, 8});
+  };
+  EXPECT_TRUE(matches(authorization, ticket, active));
+  auto preparing = active;
+  preparing.lifecycle = PresentationTargetLifecycle::PREPARING;
+  EXPECT_FALSE(matches(authorization, ticket, preparing));
+  auto closed = active;
+  closed.useAdmission = PresentationTargetUseAdmission::CLOSED;
+  EXPECT_FALSE(matches(authorization, ticket, closed));
+  auto otherTarget = active;
+  otherTarget.generation = {13};
+  EXPECT_FALSE(matches(authorization, ticket, otherTarget));
+  otherTarget = active;
+  otherTarget.identity = TargetIdentity(3);
+  EXPECT_FALSE(matches(authorization, ticket, otherTarget));
+  auto different = ticket;
+  ++different.source.sequence;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.handle.generation;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.rendererLifecycleGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.rendererExecutionGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.runtimeOwnerIdentity;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.runtimeGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.executionContextGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.outputPolicyGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.rendererPolicyGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.displayPolicyGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  different = ticket;
+  ++different.settingsPolicyGeneration;
+  EXPECT_FALSE(matches(authorization, different, active));
+  EXPECT_FALSE(MatchesPromotedCandidateVideoFrame(
+      authorization, ticket, active, {30}, 9, 11, {4, 5}, {7, 9}));
+  EXPECT_FALSE(MatchesPromotedCandidateVideoFrame(
+      authorization, ticket, active, {30}, 9, 11, {4, 6}, {7, 8}));
+  EXPECT_FALSE(MatchesPromotedCandidateVideoFrame(
+      authorization, ticket, active, {31}, 9, 11, {4, 5}, {7, 8}));
+}

@@ -224,7 +224,7 @@ VulkanCompletionAuthority::VulkanCompletionAuthority(VulkanCompletionAuthority&&
     m_queue(other.m_queue),
     m_api(other.m_api),
     m_semaphore(std::exchange(other.m_semaphore, VK_NULL_HANDLE)),
-    m_lastValue(other.m_lastValue),
+    m_lastValue(other.m_lastValue.load(std::memory_order_relaxed)),
     m_maxTimelineSemaphoreValueDifference(other.m_maxTimelineSemaphoreValueDifference)
 {
   other.m_device = VK_NULL_HANDLE;
@@ -247,7 +247,8 @@ VulkanCompletionAuthority& VulkanCompletionAuthority::operator=(
     m_queue = other.m_queue;
     m_api = other.m_api;
     m_semaphore = std::exchange(other.m_semaphore, VK_NULL_HANDLE);
-    m_lastValue = other.m_lastValue;
+    m_lastValue.store(other.m_lastValue.load(std::memory_order_relaxed),
+                      std::memory_order_relaxed);
     m_maxTimelineSemaphoreValueDifference = other.m_maxTimelineSemaphoreValueDifference;
     other.m_device = VK_NULL_HANDLE;
     other.m_queueAuthority = nullptr;
@@ -285,22 +286,27 @@ VulkanCompletionCreateStatus VulkanCompletionAuthority::Initialize() noexcept
 }
 
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarker(
-    VulkanCompletionToken& token, uint64_t* queueSubmissionSequence) noexcept
+    VulkanCompletionToken& token,
+    uint64_t* queueSubmissionSequence,
+    VulkanGpuCompletionDependency* acceptedSubmission) noexcept
 {
-  return IssueMarkerImpl(token, queueSubmissionSequence, {});
+  return IssueMarkerImpl(token, queueSubmissionSequence, {}, acceptedSubmission);
 }
 
 VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerImpl(
     VulkanCompletionToken& token, uint64_t* queueSubmissionSequence,
-    const VulkanCompletionWaits& waits) noexcept
+    const VulkanCompletionWaits& waits,
+    VulkanGpuCompletionDependency* acceptedSubmission) noexcept
 {
+  token = {};
+  if (acceptedSubmission)
+    *acceptedSubmission = {};
   if (queueSubmissionSequence)
     *queueSubmissionSequence = 0;
-  const auto status = ReserveMarker(token);
-  if (status != VulkanCompletionIssueStatus::SUCCESS)
-    return status;
+  if (m_device == VK_NULL_HANDLE || m_queueAuthority == nullptr || m_semaphore == VK_NULL_HANDLE ||
+      !m_identity.IsValid() || m_identity != m_queueAuthority->ExecutionContext())
+    return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
 
-  const uint64_t value = token.timelineValue;
   const auto queue = m_queueAuthority->Queue(m_queue);
   auto lock = m_queueAuthority->Acquire(m_queue);
   if (!queue || !lock || !lock->IsHeld())
@@ -308,6 +314,13 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerImpl(
     token = {};
     return VulkanCompletionIssueStatus::QUEUE_NOT_REGISTERED;
   }
+
+  // Allocate under the same queue lock as the accepted signal submission,
+  // including submissions that embed a marker in a command buffer submit.
+  const auto status = ReserveMarker(token);
+  if (status != VulkanCompletionIssueStatus::SUCCESS)
+    return status;
+  const uint64_t value = token.timelineValue;
 
   VkTimelineSemaphoreSubmitInfo timelineInfo{};
   timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
@@ -372,6 +385,8 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::IssueMarkerImpl(
                                           : VulkanCompletionIssueStatus::QUEUE_SUBMIT_FAILED;
   }
 
+  if (acceptedSubmission)
+    *acceptedSubmission = VulkanGpuCompletionDependency{token};
   return VulkanCompletionIssueStatus::SUCCESS;
 }
 
@@ -424,10 +439,12 @@ VulkanCompletionIssueStatus VulkanCompletionAuthority::ReserveMarker(
     return VulkanCompletionIssueStatus::INVALID_AUTHORITY;
   if (!m_queueAuthority->Contains(m_queue))
     return VulkanCompletionIssueStatus::QUEUE_NOT_REGISTERED;
-  if (m_lastValue == UINT64_MAX)
+  const uint64_t previous = m_lastValue.load(std::memory_order_relaxed);
+  if (previous == UINT64_MAX)
     return VulkanCompletionIssueStatus::VALUE_EXHAUSTED;
 
-  const uint64_t value = ++m_lastValue;
+  const uint64_t value = previous + 1;
+  m_lastValue.store(value, std::memory_order_relaxed);
   uint64_t current{};
   const VkResult query = m_api.getSemaphoreCounterValue(m_device, m_semaphore, &current);
   if (query != VK_SUCCESS)
@@ -583,7 +600,7 @@ VulkanCompletionAuthority::AcceptedSubmissionDependency(
     const VulkanCompletionToken& token) const noexcept
 {
   VulkanCompletionPollStatus failure{};
-  if (!ValidateToken(token, failure) || token.timelineValue > m_lastValue)
+  if (!ValidateToken(token, failure) || token.timelineValue > LastAllocatedValue())
     return std::nullopt;
   return VulkanGpuCompletionDependency{token};
 }

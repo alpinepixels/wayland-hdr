@@ -545,6 +545,26 @@ bool VulkanLibplaceboProducerBundle::PrepareTarget(const RendererSlotHandle& slo
   return true;
 }
 
+std::optional<VulkanGpuCompletionDependency>
+VulkanLibplaceboProducerBundle::ObservePendingRenderCompletion() const noexcept
+{
+  return m_work && m_completionProvider
+             ? m_completionProvider->ObservePendingRenderCompletion(*m_work)
+             : std::nullopt;
+}
+
+bool VulkanLibplaceboProducerBundle::CanDeferPendingRenderReconciliation() const noexcept
+{
+  // Preserve the normal error, revoked-target reclamation and incomplete
+  // producer paths. Only a healthy, exact, sole render reservation can defer.
+  if (!m_work || !m_source || !m_backend || !m_completionProvider || !m_slots ||
+      !m_targetPool || !m_executor || m_renderFailed || m_revokedCompletedWork)
+    return false;
+  const auto snapshot = m_backend->Snapshot();
+  return snapshot.IsReady() && m_completionProvider->IsSoleRenderCompletionPending(
+                                   *m_work, snapshot.executionContext, snapshot.executionDomain);
+}
+
 bool VulkanLibplaceboProducerBundle::ShouldRecordInvalidRequest(
     const InvalidRequestDiagnosticKey& key) noexcept
 {

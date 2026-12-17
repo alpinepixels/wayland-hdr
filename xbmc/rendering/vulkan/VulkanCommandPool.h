@@ -277,6 +277,39 @@ struct VulkanCommandSubmitSynchronization
   }
 };
 
+//! Proof returned only after an accepted command submission carrying the exact producer
+//! timeline wait at TRANSFER. This is submission evidence, never completion evidence.
+class VulkanAcceptedTransferContinuation final
+{
+public:
+  VulkanAcceptedTransferContinuation() = default;
+  [[nodiscard]] bool IsValid() const noexcept
+  {
+    return m_producer.IsValid() && m_consumer.IsValid() && m_recording.IsValid();
+  }
+  [[nodiscard]] const VulkanGpuCompletionDependency& Producer() const noexcept
+  {
+    return m_producer;
+  }
+  [[nodiscard]] const VulkanGpuCompletionDependency& Consumer() const noexcept
+  {
+    return m_consumer;
+  }
+  [[nodiscard]] const VulkanCommandRecording& Recording() const noexcept { return m_recording; }
+
+private:
+  friend class VulkanCommandPool;
+  VulkanAcceptedTransferContinuation(VulkanGpuCompletionDependency producer,
+                                     VulkanGpuCompletionDependency consumer,
+                                     VulkanCommandRecording recording) noexcept
+    : m_producer(producer), m_consumer(consumer), m_recording(recording)
+  {
+  }
+  VulkanGpuCompletionDependency m_producer;
+  VulkanGpuCompletionDependency m_consumer;
+  VulkanCommandRecording m_recording;
+};
+
 class VulkanCommandPool
 {
 public:
@@ -316,6 +349,10 @@ public:
   [[nodiscard]] VulkanCommandAbortStatus Abort(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
+  //! Reclaim an exact recording only while its state proves it was never submitted.
+  [[nodiscard]] bool DiscardUnsubmitted(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity) noexcept;
   [[nodiscard]] VulkanCommandSubmitStatus Submit(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity,
@@ -344,6 +381,15 @@ public:
       const VulkanCommandSubmitSynchronization& synchronization,
       VulkanCompletionToken& token,
       VulkanGpuCompletionDependency& acceptedSubmission) noexcept;
+  //! Submit an exact transfer continuation with any qualified binary WSI synchronization.
+  //! No host completion observation is required and no additional timeline waits are admitted.
+  [[nodiscard]] VulkanCommandSubmitStatus SubmitTransferContinuation(
+      const VulkanCommandRecording& recording,
+      const GraphicsExecutionContextIdentity& identity,
+      VulkanCompletionAuthority& completion,
+      const VulkanGpuCompletionDependency& producer,
+      const VulkanCommandSubmitSynchronization& binarySynchronization,
+      VulkanAcceptedTransferContinuation& accepted) noexcept;
   [[nodiscard]] VulkanCommandPollStatus Poll(
       const VulkanCommandRecording& recording,
       const GraphicsExecutionContextIdentity& identity) noexcept;
@@ -358,6 +404,12 @@ public:
   //! Observation only: no GPU query, submission, command reclamation or ownership transfer.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingRuntimeCompletion(
       const VulkanCommandOrigin& origin) const noexcept;
+  //! Wake selection only: after the exact earliest command has already notified the
+  //! owner, find the earliest accepted command whose shared timeline value is still
+  //! unsignalled. Revalidate the head and query the timeline once; do not reclaim
+  //! commands, change consumer ordering or grant a presentation continuation.
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObserveNextRuntimeWakeAfter(
+      const VulkanCommandOrigin& origin, const VulkanCompletionToken& observedHead) const noexcept;
   //! Observation only. The caller must own the accepted dependent output read. Return its
   //! marker only when no other accepted command would lose independent observation.
   [[nodiscard]] std::optional<VulkanGpuCompletionDependency> ObservePendingCompositionContinuation(

@@ -155,6 +155,89 @@ inline std::optional<int64_t> ComputeLatchTargetedVblankNs(const PresentedVblank
   return sample.presentedNs + vblanks * sample.refreshNs;
 }
 
+// Release the selected output no later than the learned latch minus the
+// submission reserve. Keep the existing post-vblank phase when it fits, or
+// when no lead has been learned. This is a dispatch deadline, not evidence
+// of GPU completion or a promise that the compositor will hit the target.
+// Preparation is a prediction, not presentation or resource authority. An unlearned
+// adoption path never shortens the existing conservative estimate.
+constexpr int64_t SelectPreparationEstimateNs(int64_t conservativeNs,
+                                              int64_t adoptedNs,
+                                              bool exactPreparedHead)
+{
+  return exactPreparedHead && adoptedNs > 0 ? adoptedNs : conservativeNs;
+}
+
+constexpr int64_t UpdatePreparationEstimateNs(int64_t learnedNs, int64_t sampleNs)
+{
+  return sampleNs >= learnedNs ? sampleNs : learnedNs - (learnedNs - sampleNs) / 32;
+}
+
+constexpr int64_t ComputeVideoLatchReleaseNs(int64_t targetVblankNs,
+                                             int64_t refreshNs,
+                                             int64_t learnedLeadNs,
+                                             int64_t submitReserveNs)
+{
+  constexpr int64_t RELEASE_AFTER_VBLANK_NS = 200'000;
+  const int64_t legacyLeadNs = refreshNs - RELEASE_AFTER_VBLANK_NS;
+  const int64_t releaseLeadNs =
+      learnedLeadNs > 0
+          ? std::max(legacyLeadNs, learnedLeadNs +
+                                       std::max<int64_t>(submitReserveNs, 0))
+          : legacyLeadNs;
+  return targetVblankNs - releaseLeadNs;
+}
+
+inline bool IsEarlierReadyVideoMediaDue(double mediaDueInUs, int64_t timeToTargetNs)
+{
+  constexpr double CLOCK_GUARD_US = 1000.0;
+  return std::isfinite(mediaDueInUs) && timeToTargetNs > 0 &&
+         mediaDueInUs + CLOCK_GUARD_US <= static_cast<double>(timeToTargetNs) / 1000.0;
+}
+
+// An exact, already-ready CURRENT can recover any earlier grid point that
+// satisfies BOTH the existing release phase and the guarded media due time.
+// No change to the lead estimator, release policy, or presentation authority.
+inline std::optional<int64_t> ComputeEarliestReadyVideoTargetNs(
+    const PresentedVblankSample& sample,
+    int64_t nowNs,
+    int64_t originalTargetNs,
+    int64_t learnedLeadNs,
+    int64_t submitReserveNs,
+    int64_t maximumSampleAgeNs,
+    double mediaDueInUs)
+{
+  constexpr int64_t GRID_GUARD_NS = 500'000;
+  if (sample.refreshNs <= 2 * GRID_GUARD_NS || sample.presentedNs <= 0 ||
+      nowNs < sample.presentedNs || nowNs - sample.presentedNs > maximumSampleAgeNs ||
+      originalTargetNs <= nowNs || learnedLeadNs <= 0 ||
+      submitReserveNs <= 0)
+    return std::nullopt;
+  const int64_t offset = originalTargetNs - sample.presentedNs;
+  const int64_t gridIndex = (offset + sample.refreshNs / 2) / sample.refreshNs;
+  const int64_t aligned = sample.presentedNs + gridIndex * sample.refreshNs;
+  if (std::abs(aligned - originalTargetNs) > GRID_GUARD_NS || gridIndex < 2)
+    return std::nullopt;
+  const int64_t last = aligned - sample.refreshNs;
+  // Prove a media-eligible earlier target exists before converting the media
+  // duration to integer nanoseconds. This also rejects nonfinite due times.
+  if (!IsEarlierReadyVideoMediaDue(mediaDueInUs, last - nowNs))
+    return std::nullopt;
+  const int64_t releaseLeadNs =
+      -ComputeVideoLatchReleaseNs(0, sample.refreshNs, learnedLeadNs, submitReserveNs);
+  const double guardedMediaNs = (mediaDueInUs + 1000.0) * 1000.0;
+  const int64_t requiredNs = guardedMediaNs > static_cast<double>(releaseLeadNs)
+                                 ? static_cast<int64_t>(std::ceil(guardedMediaNs))
+                                 : releaseLeadNs;
+  const auto candidate = ComputeLatchTargetedVblankNs(sample, nowNs, requiredNs, 0,
+                                                       maximumSampleAgeNs);
+  if (!candidate || *candidate > last || *candidate >= originalTargetNs ||
+      ComputeVideoLatchReleaseNs(*candidate, sample.refreshNs, learnedLeadNs, submitReserveNs) < nowNs ||
+      !IsEarlierReadyVideoMediaDue(mediaDueInUs, *candidate - nowNs))
+    return std::nullopt;
+  return candidate;
+}
+
 // The time at which ComputeLatchTargetedVblankNs() next returns a later vblank: the target stays
 // the first vblank at or after now + margin + lead until that sum passes it. Nullopt under the
 // same rules.
@@ -346,51 +429,53 @@ public:
 
   void Reset()
   {
-    m_count = 0;
+    m_missedLeads.fill(0);
+    m_hitLeads.fill(0);
+    m_pipelineLatencies.fill(0);
     m_next = 0;
-    m_hitCount = 0;
-    m_hitNext = 0;
     m_observations = 0;
   }
 
-  //! Times on the presentation clock. Returns whether the observation was usable.
+  //! Times on the presentation clock. Returns whether the observation was usable
+  //! for the single-refresh latch model, not the separate pipeline prediction.
   bool Observe(int64_t submittedNs, int64_t presentedNs, int64_t refreshNs,
                bool missAttributionQualified = true)
   {
     if (refreshNs <= 0 || submittedNs <= 0 || presentedNs <= submittedNs)
       return false;
-    // More than two refreshes means it waited behind earlier work, not on a latch.
-    if (presentedNs - submittedNs > 2 * refreshNs)
+    const int64_t latencyNs = presentedNs - submittedNs;
+    // All valid feedback advances the same evidence window. An unqualified
+    // observation ages earlier evidence but cannot establish a miss or floor.
+    // Otherwise a short startup sample can survive indefinitely during overlap.
+    const auto index = m_next;
+    m_next = (m_next + 1) % WINDOW;
+    m_missedLeads[index] = 0;
+    m_hitLeads[index] = 0;
+    m_pipelineLatencies[index] = missAttributionQualified ? latencyNs : 0;
+    // The single-refresh latch inference still requires this bound.
+    if (latencyNs > 2 * refreshNs)
       return false;
     const int64_t previousVblank = presentedNs - refreshNs;
     if (submittedNs < previousVblank && !missAttributionQualified)
       return false;
     ++m_observations;
     if (submittedNs < previousVblank)
-    {
-      m_missedLeads[m_next] = previousVblank - submittedNs;
-      m_next = (m_next + 1) % WINDOW;
-      m_count = std::min(m_count + 1, WINDOW);
-    }
+      m_missedLeads[index] = previousVblank - submittedNs;
     else
-    {
-      m_hitLeads[m_hitNext] = presentedNs - submittedNs;
-      m_hitNext = (m_hitNext + 1) % WINDOW;
-      m_hitCount = std::min(m_hitCount + 1, WINDOW);
-    }
+      m_hitLeads[index] = latencyNs;
     return true;
   }
 
   //! Lead to plan for, or nullopt until at least two compatible misses establish it.
   [[nodiscard]] std::optional<int64_t> RequiredLeadNs(int64_t refreshNs) const
   {
-    if (m_count < 2 || refreshNs <= 2 * GUARD_NS)
+    if (refreshNs <= 2 * GUARD_NS)
       return std::nullopt;
     const auto upper = UpperBoundLeadNs();
     std::array<int64_t, WINDOW> sorted{};
-    const auto end = std::copy_if(m_missedLeads.begin(), m_missedLeads.begin() + m_count,
+    const auto end = std::copy_if(m_missedLeads.begin(), m_missedLeads.end(),
                                   sorted.begin(), [upper](int64_t miss)
-                                  { return !upper || miss < *upper; });
+                                  { return miss > 0 && (!upper || miss < *upper); });
     if (end - sorted.begin() < 2)
       return std::nullopt;
     std::sort(sorted.begin(), end, std::greater<>());
@@ -405,25 +490,61 @@ public:
   //! its vblank, so one mistimed feedback cannot set it alone. Nullopt before two catches.
   [[nodiscard]] std::optional<int64_t> UpperBoundLeadNs() const
   {
-    if (m_hitCount < 2)
-      return std::nullopt;
     std::array<int64_t, WINDOW> sorted{};
-    std::copy_n(m_hitLeads.begin(), m_hitCount, sorted.begin());
-    std::sort(sorted.begin(), sorted.begin() + m_hitCount);
+    const auto end = std::copy_if(m_hitLeads.begin(), m_hitLeads.end(), sorted.begin(),
+                                  [](int64_t lead) { return lead > 0; });
+    if (end - sorted.begin() < 2)
+      return std::nullopt;
+    std::sort(sorted.begin(), end);
     return sorted[1];
   }
 
+  //! Lower-envelope prediction of submit-to-vblank latency, in time units.
+  //! Four independent observations are required; the second shortest rejects
+  //! one anomalously short measurement and avoids learning the queued tail.
+  //! This is a prediction, not a decomposition of compositor/GPU latency.
+  [[nodiscard]] std::optional<int64_t> PipelineFloorNs() const
+  {
+    std::array<int64_t, WINDOW> sorted{};
+    const auto end = std::copy_if(m_pipelineLatencies.begin(), m_pipelineLatencies.end(),
+                                  sorted.begin(), [](int64_t latency) { return latency > 0; });
+    if (end - sorted.begin() < 4)
+      return std::nullopt;
+    std::sort(sorted.begin(), end);
+    return sorted[1];
+  }
+
+  //! Use one effective planning lead, not pipeline latency PLUS latch lead.
+  //! A qualified latch prediction describes the phase needed by the scheduler;
+  //! the elapsed pipeline floor cannot distinguish latch from downstream work.
+  //! Use the latter only when no compatible latch estimate is available. This
+  //! preserves the multi-refresh fallback where latch observations are absent.
+  [[nodiscard]] std::optional<int64_t> PlanningLeadNs(int64_t refreshNs,
+                                                    int64_t maximumPredictionNs) const
+  {
+    if (const auto latch = RequiredLeadNs(refreshNs))
+      return latch;
+    const auto floor = PipelineFloorNs();
+    if (refreshNs > 0 && floor && *floor > refreshNs && *floor <= maximumPredictionNs)
+      return floor;
+    return std::nullopt;
+  }
+
+  [[nodiscard]] std::size_t PipelineSamples() const { return CountEvidence(m_pipelineLatencies); }
   [[nodiscard]] uint64_t Observations() const { return m_observations; }
-  [[nodiscard]] std::size_t MissedSamples() const { return m_count; }
-  [[nodiscard]] std::size_t HitSamples() const { return m_hitCount; }
+  [[nodiscard]] std::size_t MissedSamples() const { return CountEvidence(m_missedLeads); }
+  [[nodiscard]] std::size_t HitSamples() const { return CountEvidence(m_hitLeads); }
 
 private:
+  static std::size_t CountEvidence(const std::array<int64_t, WINDOW>& samples)
+  {
+    return std::count_if(samples.begin(), samples.end(), [](int64_t value) { return value > 0; });
+  }
+
   std::array<int64_t, WINDOW> m_missedLeads{};
-  std::size_t m_count{0};
-  std::size_t m_next{0};
   std::array<int64_t, WINDOW> m_hitLeads{};
-  std::size_t m_hitCount{0};
-  std::size_t m_hitNext{0};
+  std::array<int64_t, WINDOW> m_pipelineLatencies{};
+  std::size_t m_next{0};
   uint64_t m_observations{0};
 };
 

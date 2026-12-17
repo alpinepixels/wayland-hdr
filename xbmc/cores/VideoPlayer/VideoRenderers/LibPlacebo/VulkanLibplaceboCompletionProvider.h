@@ -54,6 +54,18 @@ public:
   }
   [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanCompletionToken> CompletionToken(
       const RendererCompletionReservation& reservation) const;
+  // Accepted GPU dependency, not terminal completion or publication evidence.
+  // Caller must hold the same producer ownership as Poll/CompletionToken.
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+  ObservePendingCompletion(const RendererCompletionReservation& reservation) const;
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+  ObservePendingRenderCompletion(const RendererWorkIdentity& work) const;
+  // A read-only fast path for ordinary owner reconciliation. Never defer
+  // terminal, contained, reserved or additional completion obligations.
+  [[nodiscard]] bool IsSoleRenderCompletionPending(
+      const RendererWorkIdentity& work,
+      const GraphicsExecutionContextIdentity& context,
+      const LibplaceboExecutionDomain& domain) const;
 
   //! Accepted marker for this exact reservation, including while it is pending.
   //! Does not observe completion and does not relax CompletionToken's terminal-only contract.

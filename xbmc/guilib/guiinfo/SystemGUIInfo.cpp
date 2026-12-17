@@ -182,7 +182,9 @@ std::optional<long double> ResourceStatValue(const KODI::UTILS::ResourceTelemetr
       (StringUtils::EqualsNoCase(metric, "gpu") ||
        StringUtils::EqualsNoCase(metric, "gpumemory") ||
        StringUtils::EqualsNoCase(metric, "gputemperature") ||
-       StringUtils::EqualsNoCase(metric, "gpupower")))
+       StringUtils::EqualsNoCase(metric, "gpupower") ||
+       StringUtils::EqualsNoCase(metric, "kodigraphics") ||
+       StringUtils::EqualsNoCase(metric, "kodivideo")))
   {
     const auto currentAuthority = GpuTelemetryStore::GetInstance().GetDeviceAuthority(
         GUIProcessingObservationScope::IsInformationCandidate());
@@ -208,6 +210,10 @@ std::optional<long double> ResourceStatValue(const KODI::UTILS::ResourceTelemetr
                                  : std::chrono::seconds(6));
   if (StringUtils::EqualsNoCase(metric, "gpupower"))
     return ResourceStatValue(snapshot.gpuPowerWatts, info);
+  if (StringUtils::EqualsNoCase(metric, "kodigraphics"))
+    return ResourceStatValue(snapshot.kodiGraphicsUtilisationPercent, info);
+  if (StringUtils::EqualsNoCase(metric, "kodivideo"))
+    return ResourceStatValue(snapshot.kodiVideoUtilisationPercent, info);
   return std::nullopt;
 }
 
@@ -231,6 +237,10 @@ bool HasResourceStat(const KODI::UTILS::ResourceTelemetrySnapshot& snapshot,
     return snapshot.gpuTemperatureCelsius.HasHistory();
   if (StringUtils::EqualsNoCase(metric, "gpupower"))
     return snapshot.gpuPowerWatts.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "kodigraphics"))
+    return snapshot.kodiGraphicsUtilisationPercent.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "kodivideo"))
+    return snapshot.kodiVideoUtilisationPercent.HasHistory();
   return false;
 }
 
@@ -350,7 +360,9 @@ bool CSystemGUIInfo::ObserveResourceInformation(const CGUIInfo& info) const
   const bool gpuMetric = StringUtils::EqualsNoCase(metric, "gpu") ||
       StringUtils::EqualsNoCase(metric, "gpumemory") ||
       StringUtils::EqualsNoCase(metric, "gputemperature") ||
-      StringUtils::EqualsNoCase(metric, "gpupower");
+      StringUtils::EqualsNoCase(metric, "gpupower") ||
+      StringUtils::EqualsNoCase(metric, "kodigraphics") ||
+      StringUtils::EqualsNoCase(metric, "kodivideo");
   // All current GPU resource reads observe device authority atomically with
   // the lookup above. Native temperature uses the same publication and age
   // contract. The legacy command still requires independent GUI servicing.

@@ -8,6 +8,8 @@
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
+#include <algorithm>
+
 namespace KODI::RENDERING::VULKAN
 {
 namespace
@@ -47,9 +49,10 @@ VulkanRuntimePqOutputGraph::VulkanRuntimePqOutputGraph(
     m_candidate(candidate),
     m_runtimeGeneration(runtimeGeneration)
 {
-  m_fusedExecutor = std::make_unique<VulkanFusedOutputExecutor>(
-      nullptr, guiPool, *m_targets, commands, completion, m_fusedPipelines,
-      m_fusedPipelines[0].encoding, identity, fusedOutputApi);
+  for (auto& executor : m_fusedExecutors)
+    executor = std::make_unique<VulkanFusedOutputExecutor>(
+        nullptr, guiPool, *m_targets, commands, completion, m_fusedPipelines,
+        m_fusedPipelines[0].encoding, identity, fusedOutputApi);
   m_fusedPreparationExecutor = std::make_unique<VulkanFusedOutputExecutor>(
       nullptr, guiPool, *m_targets, commands, completion, m_fusedPipelines,
       m_fusedPipelines[0].encoding, identity, fusedOutputApi);
@@ -58,7 +61,8 @@ VulkanRuntimePqOutputGraph::VulkanRuntimePqOutputGraph(
 VulkanRuntimePqOutputGraph::~VulkanRuntimePqOutputGraph()
 {
   m_fusedPreparationExecutor.reset();
-  m_fusedExecutor.reset();
+  for (auto& executor : m_fusedExecutors)
+    executor.reset();
   if (m_device)
     DestroyVulkanFusedOutputPipelineSet(*m_device, m_fusedPipelines, m_descriptorApi);
 }
@@ -192,22 +196,51 @@ std::optional<VulkanCompletedPqOutput> VulkanRuntimePqOutputGraph::WrapFusedOutp
 
 VulkanFusedOutputProgressStatus VulkanRuntimePqOutputGraph::ReconcileFused() noexcept
 {
-  if (!m_fusedExecutor)
+  return ReconcileFused(0);
+}
+
+VulkanFusedOutputProgressStatus
+VulkanRuntimePqOutputGraph::ReconcileFused(std::size_t lane) noexcept
+{
+  const auto execution = ReconcileFusedExecution(lane);
+  return execution == VulkanFusedOutputProgressStatus::COMPLETE
+             ? PublishCompletedFused(lane)
+             : execution;
+}
+
+VulkanFusedOutputProgressStatus
+VulkanRuntimePqOutputGraph::ReconcileFusedExecution(std::size_t lane) noexcept
+{
+  auto* const executor = FusedExecutor(lane);
+  if (!executor)
     return VulkanFusedOutputProgressStatus::INVALID_INPUT;
-  const auto status = m_fusedExecutor->Reconcile();
+  const auto status = executor->Reconcile();
   if (status == VulkanFusedOutputExecutorStatus::PENDING)
     return VulkanFusedOutputProgressStatus::PENDING;
   if (status != VulkanFusedOutputExecutorStatus::COMPLETE)
     return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
-  if (!m_fusedExecutor->HasCompletedResult())
+  if (!executor->HasCompletedResult())
     return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
-  if (m_publication.HasCurrent())
+  return VulkanFusedOutputProgressStatus::COMPLETE;
+}
+
+VulkanFusedOutputProgressStatus
+VulkanRuntimePqOutputGraph::PublishCompletedFused(
+    std::size_t lane,
+    const std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>& reservation) noexcept
+{
+  auto* const executor = FusedExecutor(lane);
+  if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::COMPLETE ||
+      !executor->HasCompletedResult())
+    return VulkanFusedOutputProgressStatus::INVALID_INPUT;
+  if (!m_publication.CanPublish(reservation))
     return VulkanFusedOutputProgressStatus::PUBLICATION_OCCUPIED;
-  auto completed = m_fusedExecutor->TakeCompleted();
+  auto completed = executor->TakeCompleted();
   if (!completed || !completed->IsValid())
     return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
   auto wrapped = WrapFusedOutput(std::move(*completed));
-  if (!wrapped || !m_publication.Publish(std::move(*wrapped)))
+  if (!wrapped || m_publication.TryPublish(*wrapped, reservation) !=
+                      VulkanCompletedPqOutputPublication::PublishResult::PUBLISHED)
   {
     if (wrapped && wrapped->lease.IsValid())
       static_cast<void>(wrapped->lease.RetireComplete());
@@ -218,15 +251,25 @@ VulkanFusedOutputProgressStatus VulkanRuntimePqOutputGraph::ReconcileFused() noe
 
 bool VulkanRuntimePqOutputGraph::CanAcceptComposition() const noexcept
 {
-  const bool leaseHeld = m_fusedExecutor && m_fusedExecutor->HasOutputLease();
+  const VulkanFusedOutputExecutor* pendingExecutor{};
+  for (const auto& executor : m_fusedExecutors)
+  {
+    if (executor && (executor->HasOutputLease() || executor->HasCompletedResult() ||
+                     executor->State() != VulkanFusedOutputExecutorStatus::IDLE))
+    {
+      pendingExecutor = executor.get();
+      break;
+    }
+  }
+  const bool leaseHeld = HasNormalOutputLease();
   const auto* const published = m_publication.Current() ? &*m_publication.Current() : nullptr;
   const auto reason = static_cast<uint16_t>(AdmissionBlockerForDiagnostics(false));
   const auto* source = published;
   const auto* const activeSource = source && source->videoSourceIdentity
                                        ? &*source->videoSourceIdentity : nullptr;
-  const auto pendingHandle = m_fusedExecutor ? m_fusedExecutor->OutputHandle()
+  const auto pendingHandle = pendingExecutor ? pendingExecutor->OutputHandle()
                                              : VulkanOutputTargetHandle{};
-  const auto* pendingToken = m_fusedExecutor ? &m_fusedExecutor->CompletionToken() : nullptr;
+  const auto* pendingToken = pendingExecutor ? &pendingExecutor->CompletionToken() : nullptr;
   AdmissionDiagnosticState diagnostic{reason,
                                       activeSource ? activeSource->epoch : 0,
                                       activeSource ? activeSource->sequence : 0,
@@ -262,42 +305,118 @@ bool FusedLaneIdle(const VulkanFusedOutputExecutor* executor) noexcept
   return executor && executor->State() == VulkanFusedOutputExecutorStatus::IDLE &&
          !executor->HasPendingCompletionToken() && !executor->HasOutputLease() &&
          !executor->HasCompletedResult() && !executor->HasGuiLease() &&
-         !executor->HasVideoLease();
+         !executor->HasVideoLease() && !executor->HasRecording();
 }
 } // namespace
 
 bool VulkanRuntimePqOutputGraph::NormalExecutionIdle() const noexcept
 {
-  return FusedLaneIdle(m_fusedExecutor.get());
+  return std::all_of(m_fusedExecutors.begin(), m_fusedExecutors.end(), [](const auto& executor) {
+    return FusedLaneIdle(executor.get());
+  });
 }
 
 bool VulkanRuntimePqOutputGraph::HasOutstandingOwnership() const noexcept
 {
   return (m_targets && m_targets->HasOutstandingOwnership()) || m_publication.HasCurrent() ||
-         !FusedLaneIdle(m_fusedExecutor.get()) || !FusedLaneIdle(m_fusedPreparationExecutor.get());
+         !NormalExecutionIdle() || !FusedLaneIdle(m_fusedPreparationExecutor.get());
 }
 
-bool VulkanRuntimePqOutputGraph::HasExecutionCapacity() const noexcept
+bool VulkanRuntimePqOutputGraph::HasExecutionCapacity(bool sourceBearingVideo) const noexcept
 {
-  return AdmissionBlockerForDiagnostics(true) == VulkanPqExecutionCapacityBlocker::NONE;
+  return AdmissionBlockerForDiagnostics(sourceBearingVideo) ==
+         VulkanPqExecutionCapacityBlocker::NONE;
 }
 
 VulkanPqExecutionCapacityBlocker
 VulkanRuntimePqOutputGraph::AdmissionBlockerForDiagnostics(bool sourceBearingVideo) const noexcept
 {
-  if (!m_fusedExecutor || !m_targets)
+  if (!m_targets || !FusedExecutor(0) || !FusedExecutor(1))
     return VulkanPqExecutionCapacityBlocker::GRAPH_UNAVAILABLE;
-  if (m_fusedExecutor->HasOutputLease())
-    return VulkanPqExecutionCapacityBlocker::OUTPUT_LEASE_HELD;
-  if (m_fusedExecutor->HasCompletedResult())
-    return VulkanPqExecutionCapacityBlocker::COMPLETED_RESULT_HELD;
-  if (!NormalExecutionIdle())
+  if (!AvailableNormalLane())
+  {
+    if (HasNormalOutputLease())
+      return VulkanPqExecutionCapacityBlocker::OUTPUT_LEASE_HELD;
+    if (HasNormalCompletedResult())
+      return VulkanPqExecutionCapacityBlocker::COMPLETED_RESULT_HELD;
     return VulkanPqExecutionCapacityBlocker::EXECUTOR_NOT_COMPLETE;
+  }
+  if (!sourceBearingVideo)
+  {
+    for (const auto& executor : m_fusedExecutors)
+    {
+      if (!executor || (executor->State() == VulkanFusedOutputExecutorStatus::IDLE &&
+                        !executor->HasPendingCompletionToken() && !executor->HasOutputLease() &&
+                        !executor->HasCompletedResult() && !executor->HasGuiLease() &&
+                        !executor->HasVideoLease()))
+        continue;
+      if (executor->HasOutputLease())
+        return VulkanPqExecutionCapacityBlocker::OUTPUT_LEASE_HELD;
+      if (executor->HasCompletedResult())
+        return VulkanPqExecutionCapacityBlocker::COMPLETED_RESULT_HELD;
+      return VulkanPqExecutionCapacityBlocker::EXECUTOR_NOT_COMPLETE;
+    }
+  }
   if (!sourceBearingVideo && m_publication.Current())
     return VulkanPqExecutionCapacityBlocker::PUBLICATION_OCCUPIED;
   if (!m_targets->HasFreeTarget())
     return VulkanPqExecutionCapacityBlocker::NO_FREE_TARGET;
   return VulkanPqExecutionCapacityBlocker::NONE;
+}
+
+std::optional<std::size_t> VulkanRuntimePqOutputGraph::AvailableNormalLane() const noexcept
+{
+  for (std::size_t lane = 0; lane < m_fusedExecutors.size(); ++lane)
+    if (FusedLaneIdle(m_fusedExecutors[lane].get()))
+      return lane;
+  return std::nullopt;
+}
+
+bool VulkanRuntimePqOutputGraph::HasNormalOutputLease() const noexcept
+{
+  return std::any_of(m_fusedExecutors.begin(), m_fusedExecutors.end(), [](const auto& executor) {
+    return executor && executor->HasOutputLease();
+  });
+}
+
+bool VulkanRuntimePqOutputGraph::HasNormalCompletedResult() const noexcept
+{
+  return std::any_of(m_fusedExecutors.begin(), m_fusedExecutors.end(), [](const auto& executor) {
+    return executor && executor->HasCompletedResult();
+  });
+}
+
+VulkanFusedOutputExecutorStatus VulkanRuntimePqOutputGraph::NormalExecutorState() const noexcept
+{
+  for (const auto& executor : m_fusedExecutors)
+    if (executor && !FusedLaneIdle(executor.get()))
+      return executor->State();
+  return VulkanFusedOutputExecutorStatus::IDLE;
+}
+
+bool VulkanRuntimePqOutputGraph::OwnsPendingFrameCompletion(
+    const VulkanCompletionToken& token) const noexcept
+{
+  if (!token.IsValid())
+    return false;
+  return std::any_of(m_fusedExecutors.begin(), m_fusedExecutors.end(),
+                     [&token](const auto& executor) {
+                       return executor && executor->State() ==
+                                                  VulkanFusedOutputExecutorStatus::PENDING &&
+                              executor->CompletionToken() == token;
+                     });
+}
+
+VulkanFusedOutputExecutorStatus VulkanRuntimePqOutputGraph::ExecuteFused(
+    VulkanFusedOutputRequest request, std::size_t& lane) noexcept
+{
+  const auto available = AvailableNormalLane();
+  if (!available)
+    return VulkanFusedOutputExecutorStatus::OUTPUT_UNAVAILABLE;
+  lane = *available;
+  auto* const executor = FusedExecutor(lane);
+  return executor ? executor->Execute(std::move(request))
+                  : VulkanFusedOutputExecutorStatus::INVALID_INPUT;
 }
 
 bool VulkanRuntimePqOutputGraph::RetireCompletedGuiOnlyOutputForVideoComposition() noexcept
@@ -432,22 +551,11 @@ bool VulkanRuntimePqOutputGraph::RetireCompletedVideoOutputForDisposition(
       current->executionContext != m_identity || !m_targets)
     return false;
 
-  const auto& handle = current->view.handle;
-  const KODI::VIDEO::VideoPresentationOutputIdentity exactOutput{
-      current->workTicket->identity,
-      *current->videoSourceIdentity,
-      current->publicationGeneration,
-      handle.poolGeneration,
-      static_cast<uint64_t>(handle.slot),
-      handle.slotGeneration,
-      handle.targetGeneration,
-      handle.imageGeneration,
-      handle.executionContext.contextGeneration,
-      current->candidate.value,
-      current->runtimeGeneration,
-      current->fieldOutputOperation};
-  if (!disposition.IsFor(*current->workTicket, exactOutput))
+  const auto exactOutput = current->ExactPresentationOutputIdentity();
+  if (!exactOutput || !disposition.IsFor(*current->workTicket, *exactOutput))
     return false;
+
+  const auto& handle = current->view.handle;
 
   // The RenderManager disposition only revokes presentation opportunity. It does
   // not complete GPU work or release a consumer borrow; retain every existing

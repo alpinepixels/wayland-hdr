@@ -356,4 +356,53 @@ VulkanLibplaceboCompletionProvider::AcceptedCompletionDependency(
     return std::nullopt;
   return record->dependency;
 }
+
+std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+VulkanLibplaceboCompletionProvider::ObservePendingCompletion(
+    const RendererCompletionReservation& reservation) const
+{
+  if (!m_registry || !reservation.IsValid() || reservation.executionContext != m_context ||
+      reservation.executionDomain != m_domain || !m_authority ||
+      m_authority->ExecutionContext() != m_context)
+    return std::nullopt;
+  const auto record = std::find_if(m_registry->records.cbegin(), m_registry->records.cend(),
+                                   [&reservation](const auto& item)
+                                   { return item.reservation == reservation; });
+  if (record == m_registry->records.cend() ||
+      record->state != RendererCompletionReservationState::ATTACHED_PENDING ||
+      !record->dependency.IsValid() || record->dependency.Token() != record->token ||
+      record->token.semaphore != m_authority->Semaphore() ||
+      record->token.queue != m_authority->QueueCoordinate())
+    return std::nullopt;
+  return record->dependency;
+}
+std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+VulkanLibplaceboCompletionProvider::ObservePendingRenderCompletion(
+    const RendererWorkIdentity& work) const
+{
+  if (!m_registry || !work.IsValid())
+    return std::nullopt;
+  const auto key = RendererCompletionKey::Render(work);
+  const auto record = std::find_if(m_registry->records.cbegin(), m_registry->records.cend(),
+                                   [&key](const auto& item)
+                                   { return item.reservation.key == key; });
+  // Reserve rejects duplicate keys. Reuse the full reservation validation.
+  return record != m_registry->records.cend() ? ObservePendingCompletion(record->reservation)
+                                              : std::nullopt;
+}
+
+bool VulkanLibplaceboCompletionProvider::IsSoleRenderCompletionPending(
+    const RendererWorkIdentity& work,
+    const GraphicsExecutionContextIdentity& context,
+    const LibplaceboExecutionDomain& domain) const
+{
+  if (!m_registry || m_registry->records.size() != 1 || context != m_context ||
+      domain != m_domain || !m_authority)
+    return false;
+  const auto dependency = ObservePendingRenderCompletion(work);
+  // Do not mutate the registry or acknowledge a receipt here. COMPLETE and
+  // query failures must pass through the existing completion coordinator.
+  return dependency && m_authority->Poll(dependency->Token()) ==
+                           KODI::RENDERING::VULKAN::VulkanCompletionPollStatus::PENDING;
+}
 } // namespace KODI::VIDEO::LIBPLACEBO

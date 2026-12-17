@@ -37,6 +37,19 @@ inline CSizeInt ScaleExtent(CSizeInt logicalExtent, double scale)
           static_cast<int>(std::round(static_cast<double>(logicalExtent.Height()) * scale))};
 }
 
+//! Ordinary windowed geometry needs the application resize handshake even when the
+//! physical display mode has not changed. State-only configures do not.
+inline bool NeedsWindowedResize(bool wasFullscreen,
+                               bool fullscreen,
+                               CSizeInt oldLogical,
+                               CSizeInt newLogical,
+                               CSizeInt oldDrawable,
+                               CSizeInt newDrawable)
+{
+  return !wasFullscreen && !fullscreen &&
+         (oldLogical != newLogical || oldDrawable != newDrawable);
+}
+
 //! Buffer extent for a fullscreen surface on an output with the given native mode.
 //!
 //! The fractional-scale rule (logical extent x scale, rounded) only approximates the output's

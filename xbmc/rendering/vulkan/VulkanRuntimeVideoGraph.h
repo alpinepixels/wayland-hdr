@@ -155,7 +155,7 @@ public:
     {
       if (m_graph)
       {
-        m_graph->m_operationOrder.Release();
+        m_graph->ReleaseOperationOrder();
         m_graph = nullptr;
         m_runtimeGeneration = 0;
         m_executionContext = {};
@@ -287,6 +287,24 @@ public:
   [[nodiscard]] bool AbandonLibplaceboImagesForDeviceLoss(
       const VulkanTerminalDeviceTeardownAuthority& authority) noexcept;
   [[nodiscard]] ProducerStateObservation ObserveProducerState() const noexcept;
+  enum class ProducerAdmissionDependencyStatus : uint8_t
+  {
+    CLAIM_BUSY,
+    NO_EXACT_ACCEPTED_WORK,
+    GPU_PENDING,
+    GPU_COMPLETE,
+    GPU_QUERY_UNQUALIFIED,
+  };
+  //! Narrow capacity observation: accepted work with an unsignalled render marker
+  //! cannot admit a new picture. Other states retain ordinary reconciliation.
+  //! This is not a selection-timing certificate or an indefinite-wait guarantee.
+  [[nodiscard]] ProducerAdmissionDependencyStatus ObserveProducerAdmissionDependency() const noexcept;
+  [[nodiscard]] std::optional<VulkanGpuCompletionDependency>
+  ObservePendingProducerCompletion() const noexcept;
+  // Reconcile only the exact completed CURRENT input. Queued inputs retain
+  // their existing preparation-aware consumer.
+  [[nodiscard]] bool ReconcileCompletedCurrentProducer(
+      const VulkanCompletionToken& token, ::CRenderManager& renderManager) noexcept;
   [[nodiscard]] ProducerStateObservation ObserveProducerStateOwned(
       const OperationClaim& claim) const noexcept;
   [[nodiscard]] PublicationObservation ObserveCurrentAndExactPublication(
@@ -534,7 +552,8 @@ public:
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
   ReconcilePendingSubmission() noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
-  ReconcilePendingSubmissionOwned(OperationClaim& claim) noexcept;
+  ReconcilePendingSubmissionOwned(OperationClaim& claim,
+                                  bool allowPendingRenderDeferral = false) noexcept;
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::RendererCompletionReconcileResult
   ReconcilePendingSubmissionForPreparation(
       ::CRenderManager& renderManager,
@@ -713,7 +732,10 @@ private:
   {
     return m_operationOrder.EnterLeaseOperation();
   }
-  void LeaveLeaseOperation() noexcept override { m_operationOrder.Release(); }
+  void LeaveLeaseOperation() noexcept override { ReleaseOperationOrder(); }
+  void ReleaseOperationOrder() noexcept;
+  void RequestProducerProgressOnOperationRelease() const noexcept;
+  void NotifyProducerProgress() const noexcept;
 
   VulkanRuntimeFoundation* m_foundation{};
   std::unique_ptr<VulkanLibplaceboProducerBundle> m_producer;

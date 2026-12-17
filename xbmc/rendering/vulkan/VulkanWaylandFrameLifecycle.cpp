@@ -930,6 +930,7 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::CompleteSubmission(
   if (record->state == VulkanWaylandImageState::PRESENT_QUEUED ||
       record->state == VulkanWaylandImageState::PRESENT_RELEASED)
   {
+    // WSI release may already have been observed independently of copy settlement.
     record->completion = {};
     return VulkanWaylandFrameStatus::SUCCESS;
   }

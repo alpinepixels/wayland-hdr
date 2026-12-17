@@ -153,6 +153,13 @@ public:
   [[nodiscard]] std::optional<bool> DispatchOwnerRuntimeLifecycle() override;
   float GetFrameLatencyAdjustment() override;
   [[nodiscard]] FrameSelectionTiming GetFrameSelectionTiming() override;
+  [[nodiscard]] FrameSelectionTiming GetFrameSelectionTimingForHead(
+      const CRenderManager* manager,
+      const KODI::VIDEO::VideoPresentationWorkTicket& head) override;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+  ObserveExactPresentableVideoOutputForRetentionHandoff(
+      const CRenderManager* manager,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept override;
   //! The GUI is drawn into pooled offscreen targets, not a swapchain whose previous frames are
   //! known to be intact, so no earlier content can be relied on: a partial redraw would leave
   //! whatever the reused target held outside the dirty regions. Report undefined content, so
@@ -193,7 +200,7 @@ public:
   ObserveOwnerPendingPqReleaseAfterRender() override;
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
-  [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked() override;
+  [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked(bool afterDispatch = false) override;
   [[nodiscard]] bool ProgressOwnerQueuedPreparationForFeedbackWait() override;
   [[nodiscard]] uint64_t ProgressOwnerPqCallbackQueuedPreparation(uint64_t callbackIdentity) override;
   [[nodiscard]] uint64_t ObserveOwnerQueuedPreparationFeedback(uint64_t marker,
@@ -203,7 +210,8 @@ public:
       bool allowCallbackCopySettlement = false,
       std::optional<std::chrono::steady_clock::time_point> releaseDeadline = std::nullopt) noexcept override;
   [[nodiscard]] bool UsesNativeOwnerMediaExecution() const noexcept override { return true; }
-  [[nodiscard]] bool ProgressOwnerExecutionCompletion() noexcept override;
+  [[nodiscard]] bool ProgressOwnerExecutionCompletion(
+      bool* selectedPublished = nullptr) noexcept override;
   bool ProgressOwnerPresentationFeedback() noexcept override;
   void ObserveOwnerWsiFenceReadiness() noexcept override;
   bool ProgressOwnerVideoPreparation() noexcept override;
@@ -327,6 +335,12 @@ public:
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor) noexcept override;
+  [[nodiscard]] bool EnsureReplacementPresentationTarget(
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& recipe,
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot,
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor) noexcept override;
+  [[nodiscard]] bool RetryDiscardedGuiGeometrySupersession(
+      const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
   [[nodiscard]] bool CanPrepareSuccessorWhileActive(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
@@ -512,6 +526,11 @@ private:
   PendingOwnerExecutionCompletion(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept;
 
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanGpuCompletionDependency>
+  PendingOwnerObservableCompletion(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
+      bool& producerSelected) noexcept;
+
   bool CanUseSteadyStateGuiRuntime(const char** blocker = nullptr);
   bool IsOrdinaryGuiPresentationSettled(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime);
@@ -602,7 +621,8 @@ private:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
           FirstPresentationAuthority* firstPresentation = nullptr,
-      bool acceptedVideoAcquire = false) noexcept;
+      bool acceptedVideoAcquire = false,
+      const KODI::VIDEO::VideoPresentationWorkTicket* pendingTicket = nullptr) noexcept;
   //! Linear SDR (FP16 extended-linear storage, logical SDR policy) whose surface carries the
   //! runtime's own linear BT.709 image description. Not PQ; keeps SDR execution semantics.
   [[nodiscard]] bool RuntimeUsesLinearSdrDescription(
@@ -737,7 +757,9 @@ private:
   void UpdateSelectedVideoLatch(std::optional<VideoPictureIdentity> selectedSource,
                                 bool retainedNearDueSelected) noexcept;
   [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
-      const VideoPictureIdentity& source, bool samplePreparation = true) noexcept;
+      const VideoPictureIdentity& source, bool samplePreparation = true,
+      bool allowDuePendingPq = false, bool requireDuePendingPq = false,
+      const KODI::VIDEO::VideoPresentationWorkTicket* readyTicket = nullptr) noexcept;
   [[nodiscard]] bool CanServiceSteadyStateOwnerRuntime() noexcept;
   [[nodiscard]] bool CanContinueQueuedVideoPreparationOnPq(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
@@ -766,6 +788,8 @@ private:
       const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& requiredPendingProducer =
           std::nullopt,
       bool serviceDirectSelection = false) noexcept;
+  bool ProgressOwnerSelectedVideoPublicationForTicket(
+      const KODI::VIDEO::VideoPresentationWorkTicket* expectedTicket) noexcept;
   void PublishCurrentVideoFrame(
       bool* reconciledCurrentT = nullptr,
       bool recordCurrentTReconciliation = false,
@@ -885,13 +909,29 @@ private:
     bool preparationSampled{};
     // A deadline-owned observation is not a preparation-time sample.
     bool preparationObservationDeferred{};
+    // Set only by the exact successful prepared-output adoption handoff.
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> adoptedPreparationTicket{};
+    // Original selection lineage for a one-shot, pre-permit readiness refinement.
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retimeTicket{};
+    uint64_t retimePlaybackGeneration{};
+    bool retimeClockSyncEnabled{};
+    uint64_t retimeSurfaceGeneration{};
+    uint32_t retimeClockId{};
+    int64_t retimeRefreshNs{};
   };
   std::optional<LatchWindowTarget> m_latchWindowTarget;
   //! Learned time from a frame's selection until its output is presentable (fast rise, slow
   //! decay). Selection plans its target vblank with it, so a target the output cannot reach in
   //! time is never chosen. 0 until measured.
   std::atomic<int64_t> m_selectionPreparationNs{0};
-  [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs) const noexcept;
+  // Keep the legacy mixed observation as the conservative fallback. The fast
+  // prediction learns only from a successful, still-exact prepared adoption.
+  std::atomic<int64_t> m_adoptedSelectionPreparationNs{0};
+  [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs,
+                                               bool preparedHead = false) const noexcept;
+  [[nodiscard]] bool HasExactPreparedSelectionHead(
+      const KODI::VIDEO::VideoPresentationWorkTicket& head) const noexcept;
+  [[nodiscard]] FrameSelectionTiming GetQualifiedFrameSelectionTiming(bool preparedHead);
   //! Owner-thread observations of the latest backend pass, consumed together.
   OwnerPresentationReadiness m_ownerPresentationReadiness;
   //! Exact held output observation, not a second presentation authority.
@@ -975,6 +1015,9 @@ private:
   [[nodiscard]] bool IsOwnerVideoSelectionRuntimeCurrent() const noexcept;
   bool m_idlePresentReleaseMayDeferQueueReplenishment{false};
   KODI::RENDERING::VULKAN::VulkanExactCompletionWakeState m_idleExactCompletionWake;
+  // Wake bookkeeping only. The compatibility path remains responsible for a
+  // producer not reconciled on its first wake until C2 backpressure is qualified.
+  std::optional<KODI::RENDERING::VULKAN::VulkanCompletionToken> m_observedProducerCompletion;
   // The frame callback paces the native target submitted when it was armed. Retain that exact
   // identity so a genuine drawable replacement can retire only an obsolete callback hint.
   std::optional<KODI::VIDEO::PresentationTargetInstance> m_frameCallbackPacingTargetIdentity;

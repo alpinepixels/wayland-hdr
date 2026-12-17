@@ -394,6 +394,30 @@ TEST_F(VulkanCommandPoolTest, SubmitUsesAuthorityAndRetainsToken)
   EXPECT_EQ(command.signalSemaphores.size(), 0U);
 }
 
+TEST_F(VulkanCommandPoolTest, ForeignQueueAuthorityCannotAllocateSharedMarker)
+{
+  auto pool = Make(1);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanQueueAuthority otherQueues(
+      Identity(), std::vector<VulkanQueueAuthority::QueueBinding>{{{3, 0}, Queue}});
+  VulkanCompletionAuthority foreign(Device, otherQueues, Identity(), {3, 0}, UINT64_MAX,
+                                    CompletionApi());
+  ASSERT_EQ(foreign.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
+  VulkanCommandRecording recording;
+  ASSERT_EQ(pool->Begin(recording, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken token;
+  EXPECT_EQ(pool->Submit(recording, Identity(), foreign, token),
+            VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN);
+  const VulkanCommandSubmitSynchronization synchronization{};
+  EXPECT_EQ(pool->Submit(recording, Identity(), foreign, synchronization, token),
+            VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN);
+  EXPECT_FALSE(token.IsValid());
+  EXPECT_EQ(foreign.LastAllocatedValue(), 0U);
+  EXPECT_EQ(completionState.submitCalls, 0);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::EXECUTABLE);
+}
+
 TEST_F(VulkanCommandPoolTest, OneSubmitCarriesBinaryWaitAndRenderFinishedSignal)
 {
   auto pool = Make(1);
@@ -460,6 +484,37 @@ TEST_F(VulkanCommandPoolTest, DependentSubmissionCarriesExactTimelineWait)
   ASSERT_EQ(command.waitStages.size(), 1U);
   EXPECT_EQ(command.waitStages[0], VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
   EXPECT_EQ(consumerToken.timelineValue, producerToken.timelineValue + 1);
+}
+
+TEST_F(VulkanCommandPoolTest, AcceptedTransferContinuationCarriesExactWaitAndRecording)
+{
+  auto pool = Make(2);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  VulkanCommandRecording producer;
+  ASSERT_EQ(pool->Begin(producer, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(producer, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken token;
+  VulkanGpuCompletionDependency dependency;
+  ASSERT_EQ(pool->Submit(producer, Identity(), *completion, token, dependency),
+            VulkanCommandSubmitStatus::SUCCESS);
+  VulkanCommandRecording consumer;
+  ASSERT_EQ(pool->Begin(consumer, Identity()), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(consumer, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanAcceptedTransferContinuation accepted;
+  EXPECT_EQ(pool->SubmitTransferContinuation(consumer, Identity(), *completion, {}, {}, accepted),
+            VulkanCommandSubmitStatus::INVALID_COMMAND);
+  EXPECT_FALSE(accepted.IsValid());
+  ASSERT_EQ(pool->SubmitTransferContinuation(consumer, Identity(), *completion, dependency, {},
+                                            accepted), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_TRUE(accepted.IsValid());
+  EXPECT_EQ(accepted.Producer(), dependency);
+  EXPECT_EQ(accepted.Recording().instance, consumer.instance);
+  EXPECT_GT(accepted.Consumer().Token().timelineValue, token.timelineValue);
+  ASSERT_EQ(command.waitCount, 1U);
+  ASSERT_EQ(command.waitValues.size(), 1U);
+  EXPECT_EQ(command.waitValues[0], token.timelineValue);
+  ASSERT_EQ(command.waitStages.size(), 1U);
+  EXPECT_EQ(command.waitStages[0], VK_PIPELINE_STAGE_TRANSFER_BIT);
 }
 
 TEST_F(VulkanCommandPoolTest, InvalidTimelineDependencyIsRejectedBeforeQueueSubmit)
@@ -1182,6 +1237,56 @@ TEST_F(VulkanCommandPoolTest, RuntimeCompletionObservationUsesAcceptedMarkersInT
   ASSERT_EQ(pool->Poll(foreign, Identity()), VulkanCommandPollStatus::COMPLETE);
   EXPECT_FALSE(pool->ObservePendingRuntimeCompletion(predecessor));
   EXPECT_EQ(pool->Abort(recording, Identity()), VulkanCommandAbortStatus::SUCCESS);
+  EXPECT_TRUE(pool->IsQuiescent());
+}
+
+TEST_F(VulkanCommandPoolTest, ObservedHeadDoesNotHideLaterUnsignalledRuntimeWake)
+{
+  auto pool = Make(4);
+  ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
+  const VulkanCommandOrigin current{21, 7, Identity(), true};
+  const VulkanCommandOrigin foreign{21, 6, Identity(), true};
+  VulkanCommandRecording first, other, middle, last;
+  ASSERT_EQ(pool->Begin(first, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(other, Identity(), foreign), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(middle, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->Begin(last, Identity(), current), VulkanCommandBeginStatus::SUCCESS);
+  ASSERT_EQ(pool->End(first, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(other, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(middle, Identity()), VulkanCommandEndStatus::SUCCESS);
+  ASSERT_EQ(pool->End(last, Identity()), VulkanCommandEndStatus::SUCCESS);
+  VulkanCompletionToken a, b, c, d;
+  ASSERT_EQ(pool->Submit(first, Identity(), *completion, a), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(other, Identity(), *completion, b), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(middle, Identity(), *completion, c), VulkanCommandSubmitStatus::SUCCESS);
+  ASSERT_EQ(pool->Submit(last, Identity(), *completion, d), VulkanCommandSubmitStatus::SUCCESS);
+  EXPECT_FALSE(pool->ObserveNextRuntimeWakeAfter(current, a));
+  completionState.counter = a.timelineValue;
+  const auto next = pool->ObserveNextRuntimeWakeAfter(current, a);
+  ASSERT_TRUE(next);
+  EXPECT_EQ(next->Token(), c);
+  EXPECT_FALSE(pool->ObserveNextRuntimeWakeAfter(current, b));
+  EXPECT_FALSE(pool->ObserveNextRuntimeWakeAfter(foreign, a));
+  EXPECT_FALSE(pool->ObserveNextRuntimeWakeAfter(current, c));
+  completionState.counter = c.timelineValue;
+  const auto later = pool->ObserveNextRuntimeWakeAfter(current, a);
+  ASSERT_TRUE(later);
+  EXPECT_EQ(later->Token(), d);
+  // Wake selection must not consume or reorder the original head.
+  ASSERT_TRUE(pool->ObservePendingRuntimeCompletion(current));
+  EXPECT_EQ(pool->ObservePendingRuntimeCompletion(current)->Token(), a);
+  EXPECT_EQ(pool->State(first.slot), VulkanCommandSlotState::SUBMITTED_PENDING);
+  EXPECT_EQ(pool->State(middle.slot), VulkanCommandSlotState::SUBMITTED_PENDING);
+  completionState.queryResult = VK_ERROR_DEVICE_LOST;
+  EXPECT_FALSE(pool->ObserveNextRuntimeWakeAfter(current, a));
+  completionState.queryResult = VK_SUCCESS;
+  completionState.counter = d.timelineValue;
+  EXPECT_FALSE(pool->ObserveNextRuntimeWakeAfter(current, a));
+  ASSERT_EQ(pool->Poll(first, Identity()), VulkanCommandPollStatus::COMPLETE);
+  EXPECT_FALSE(pool->ObserveNextRuntimeWakeAfter(current, a));
+  ASSERT_EQ(pool->Poll(other, Identity()), VulkanCommandPollStatus::COMPLETE);
+  ASSERT_EQ(pool->Poll(middle, Identity()), VulkanCommandPollStatus::COMPLETE);
+  ASSERT_EQ(pool->Poll(last, Identity()), VulkanCommandPollStatus::COMPLETE);
   EXPECT_TRUE(pool->IsQuiescent());
 }
 

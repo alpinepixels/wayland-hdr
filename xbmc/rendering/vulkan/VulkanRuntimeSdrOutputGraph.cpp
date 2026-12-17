@@ -2,12 +2,15 @@
 
 #include "VulkanOutputNumericalPolicy.h"
 
+#include <algorithm>
+
 namespace KODI::RENDERING::VULKAN
 {
 VulkanRuntimeSdrOutputGraph::~VulkanRuntimeSdrOutputGraph()
 {
   m_fusedPreparationExecutor.reset();
-  m_fusedExecutor.reset();
+  for (auto& executor : m_fusedExecutors)
+    executor.reset();
   if (m_foundation)
     DestroyVulkanFusedOutputPipelineSet(m_foundation->Device(), m_fusedPipelines, m_descriptorApi);
 }
@@ -113,13 +116,29 @@ std::optional<VulkanCompletedSdrOutput> VulkanRuntimeSdrOutputGraph::WrapFusedOu
 
 VulkanFusedOutputProgressStatus VulkanRuntimeSdrOutputGraph::ReconcileFused() noexcept
 {
+  return ReconcileFused(0);
+}
+
+VulkanFusedOutputProgressStatus VulkanRuntimeSdrOutputGraph::ReconcileFused(
+    std::size_t lane) noexcept
+{
+  const auto execution = ReconcileFusedExecution(lane);
+  return execution == VulkanFusedOutputProgressStatus::COMPLETE
+             ? PublishCompletedFused(lane)
+             : execution;
+}
+
+VulkanFusedOutputProgressStatus VulkanRuntimeSdrOutputGraph::ReconcileFusedExecution(
+    std::size_t lane) noexcept
+{
   m_lastFusedReconcileFailureForDiagnostics = "NONE";
-  if (!m_fusedExecutor)
+  auto* const executor = FusedExecutor(lane);
+  if (!executor)
   {
     m_lastFusedReconcileFailureForDiagnostics = "EXECUTOR_UNAVAILABLE";
     return VulkanFusedOutputProgressStatus::INVALID_INPUT;
   }
-  const auto status = m_fusedExecutor->Reconcile();
+  const auto status = executor->Reconcile();
   if (status == VulkanFusedOutputExecutorStatus::PENDING)
     return VulkanFusedOutputProgressStatus::PENDING;
   if (status != VulkanFusedOutputExecutorStatus::COMPLETE)
@@ -127,14 +146,24 @@ VulkanFusedOutputProgressStatus VulkanRuntimeSdrOutputGraph::ReconcileFused() no
     m_lastFusedReconcileFailureForDiagnostics = "EXECUTOR_NOT_COMPLETE";
     return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
   }
-  if (!m_fusedExecutor->HasCompletedResult())
+  if (!executor->HasCompletedResult())
   {
     m_lastFusedReconcileFailureForDiagnostics = "COMPLETED_RESULT_ABSENT";
     return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
   }
+  return VulkanFusedOutputProgressStatus::COMPLETE;
+}
+
+VulkanFusedOutputProgressStatus VulkanRuntimeSdrOutputGraph::PublishCompletedFused(
+    std::size_t lane) noexcept
+{
+  auto* const executor = FusedExecutor(lane);
+  if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::COMPLETE ||
+      !executor->HasCompletedResult())
+    return VulkanFusedOutputProgressStatus::INVALID_INPUT;
   if (m_publication.Current() || m_publication.ReaderCount() != 0)
     return VulkanFusedOutputProgressStatus::PUBLICATION_OCCUPIED;
-  auto completed = m_fusedExecutor->TakeCompleted();
+  auto completed = executor->TakeCompleted();
   if (!completed)
   {
     m_lastFusedReconcileFailureForDiagnostics = "COMPLETED_RESULT_TAKE_FAILED";
@@ -159,5 +188,71 @@ VulkanFusedOutputProgressStatus VulkanRuntimeSdrOutputGraph::ReconcileFused() no
     return VulkanFusedOutputProgressStatus::EXECUTION_FAILED;
   }
   return VulkanFusedOutputProgressStatus::COMPLETE;
+}
+
+std::optional<std::size_t> VulkanRuntimeSdrOutputGraph::AvailableNormalLane() const noexcept
+{
+  for (std::size_t lane = 0; lane < m_fusedExecutors.size(); ++lane)
+  {
+    const auto& executor = m_fusedExecutors[lane];
+    if (executor && executor->State() == VulkanFusedOutputExecutorStatus::IDLE &&
+        !executor->HasPendingCompletionToken() && !executor->HasOutputLease() &&
+        !executor->HasCompletedResult() && !executor->HasGuiLease() &&
+        !executor->HasVideoLease() && !executor->HasRecording())
+      return lane;
+  }
+  return std::nullopt;
+}
+
+bool VulkanRuntimeSdrOutputGraph::HasNormalOutputLease() const noexcept
+{
+  return std::any_of(m_fusedExecutors.begin(), m_fusedExecutors.end(), [](const auto& executor) {
+    return executor && executor->HasOutputLease();
+  });
+}
+
+bool VulkanRuntimeSdrOutputGraph::HasNormalCompletedResult() const noexcept
+{
+  return std::any_of(m_fusedExecutors.begin(), m_fusedExecutors.end(), [](const auto& executor) {
+    return executor && executor->HasCompletedResult();
+  });
+}
+
+VulkanFusedOutputExecutorStatus VulkanRuntimeSdrOutputGraph::NormalExecutorState() const noexcept
+{
+  for (const auto& executor : m_fusedExecutors)
+  {
+    if (executor && (executor->State() != VulkanFusedOutputExecutorStatus::IDLE ||
+                     executor->HasPendingCompletionToken() || executor->HasOutputLease() ||
+                     executor->HasCompletedResult() || executor->HasGuiLease() ||
+                     executor->HasVideoLease()))
+      return executor->State();
+  }
+  return VulkanFusedOutputExecutorStatus::IDLE;
+}
+
+bool VulkanRuntimeSdrOutputGraph::OwnsPendingFrameCompletion(
+    const VulkanCompletionToken& token) const noexcept
+{
+  if (!token.IsValid())
+    return false;
+  return std::any_of(m_fusedExecutors.begin(), m_fusedExecutors.end(),
+                     [&token](const auto& executor) {
+                       return executor && executor->State() ==
+                                                  VulkanFusedOutputExecutorStatus::PENDING &&
+                              executor->CompletionToken() == token;
+                     });
+}
+
+VulkanFusedOutputExecutorStatus VulkanRuntimeSdrOutputGraph::ExecuteFused(
+    VulkanFusedOutputRequest request, std::size_t& lane) noexcept
+{
+  const auto available = AvailableNormalLane();
+  if (!available)
+    return VulkanFusedOutputExecutorStatus::OUTPUT_UNAVAILABLE;
+  lane = *available;
+  auto* const executor = FusedExecutor(lane);
+  return executor ? executor->Execute(std::move(request))
+                  : VulkanFusedOutputExecutorStatus::INVALID_INPUT;
 }
 } // namespace KODI::RENDERING::VULKAN

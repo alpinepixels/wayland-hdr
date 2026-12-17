@@ -11,10 +11,16 @@
 #include "utils/log.h"
 
 #include <algorithm>
+#include <limits>
 
 namespace KODI::RENDERING::VULKAN
 {
-VulkanRuntimeFrameCoordinator::~VulkanRuntimeFrameCoordinator() = default;
+VulkanRuntimeFrameCoordinator::~VulkanRuntimeFrameCoordinator()
+{
+  for (auto& transaction : m_fusedTransactions)
+    if (transaction)
+      ReleasePqPublicationReservation(*transaction);
+}
 
 namespace
 {
@@ -49,19 +55,54 @@ bool FusedExecutionOwnsWork(const VulkanFusedOutputExecutor* executor) noexcept
           executor->State() == VulkanFusedOutputExecutorStatus::COMPLETE ||
           executor->State() == VulkanFusedOutputExecutorStatus::CONTAINED ||
           executor->HasCompletedResult() || executor->HasGuiLease() ||
-          executor->HasVideoLease() || executor->HasOutputLease());
+          executor->HasVideoLease() || executor->HasOutputLease() || executor->HasRecording());
 }
 
 bool FusedLanesOwnWork(VulkanRuntimeSdrOutputGraph* sdr,
                        VulkanRuntimePqOutputGraph* pq) noexcept
 {
-  return (sdr && (FusedExecutionOwnsWork(&sdr->FusedExecutor()) ||
+  return (sdr && (!sdr->NormalExecutionIdle() ||
                   FusedExecutionOwnsWork(&sdr->FusedPreparationExecutor()))) ||
-         (pq && (FusedExecutionOwnsWork(pq->FusedExecutor()) ||
+         (pq && (!pq->NormalExecutionIdle() ||
                  FusedExecutionOwnsWork(pq->FusedPreparationExecutor())));
 }
 
 } // namespace
+
+bool MatchesPromotedCandidateVideoFrame(
+    const KODI::VIDEO::CandidateFrameExecutionAuthorization& authorization,
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    const KODI::VIDEO::PresentationTargetInstance& activeTarget,
+    KODI::VIDEO::OutputOwnerInstanceIdentity activeOwner,
+    uint64_t activeRuntimeGeneration,
+    uint64_t activeExecutionContextGeneration,
+    KODI::VIDEO::OutputPolicyGenerationIdentity activePolicy,
+    KODI::VIDEO::OutputEnvironmentIdentity activeEnvironment) noexcept
+{
+  const auto& binding = authorization.executionBinding;
+  const auto& scope = authorization.candidateScope;
+  return authorization.IsValid() && ticket.IsValid() && activeTarget.IsStructurallyValid() &&
+         activeTarget.AdmitsNewUse() &&
+         authorization.frameIdentity == ticket.source && authorization.frameHandle == ticket.handle &&
+         authorization.rendererLifecycleGeneration == ticket.rendererLifecycleGeneration &&
+         authorization.rendererExecutionGeneration == ticket.rendererExecutionGeneration &&
+         authorization.rendererGeneration == ticket.rendererPolicyGeneration &&
+         scope.displayGeneration == ticket.displayPolicyGeneration &&
+         scope.settingsGeneration == ticket.settingsPolicyGeneration &&
+         binding.owner == activeOwner && ticket.runtimeOwnerIdentity == activeOwner.value &&
+         binding.runtimeGeneration == activeRuntimeGeneration &&
+         ticket.runtimeGeneration == activeRuntimeGeneration &&
+         binding.executionContextGeneration == activeExecutionContextGeneration &&
+         ticket.executionContextGeneration == activeExecutionContextGeneration &&
+         binding.presentationIdentity == activeTarget.identity &&
+         ticket.presentationTargetIdentity == activeTarget.identity &&
+         binding.presentationGeneration == activeTarget.generation &&
+         ticket.presentationTargetGeneration == activeTarget.generation.value &&
+         binding.outputPolicy == activePolicy &&
+         ticket.outputPolicyAuthorityIdentity == activePolicy.authorityIdentity &&
+         ticket.outputPolicyGeneration == activePolicy.generation &&
+         binding.outputEnvironment == activeEnvironment;
+}
 
 std::optional<VulkanRuntimeFrameInput::VideoFrame> ResolveVulkanRuntimeVideoFrame(
     const KODI::VIDEO::VideoPresentationGeometryPublication& publication,
@@ -171,12 +212,40 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccep
     uint64_t diagnosticOpportunityIdentity,
     VulkanVideoAdmissionObservation* admission) noexcept
 {
+  return ProgressAcceptedImpl(input, diagnosticOpportunityIdentity, admission, false);
+}
+
+VulkanRuntimeFrameCoordinatorStatus
+VulkanRuntimeFrameCoordinator::ProgressOwnerSelectedSecondTransaction(
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission) noexcept
+{
+  return ProgressAcceptedImpl(input, diagnosticOpportunityIdentity, admission, true);
+}
+
+VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAcceptedImpl(
+    const VulkanRuntimeFrameInput& input,
+    uint64_t diagnosticOpportunityIdentity,
+    VulkanVideoAdmissionObservation* admission,
+    bool allowSecondTransaction) noexcept
+{
   if (admission)
     *admission = {};
   if (!diagnosticOpportunityIdentity)
     diagnosticOpportunityIdentity = KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity();
   if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
-    return Reconcile(diagnosticOpportunityIdentity);
+  {
+    const bool hadFusedTransactions = HasPendingFusedTransactions();
+    const auto reconciled = Reconcile(diagnosticOpportunityIdentity);
+    // A queued input may occupy the second bounded lane while an earlier fused transaction
+    // remains pending. If the reconciliation emptied the ledger, preserve the existing one-shot
+    // completion behavior and let the next authoritative owner opportunity admit new work.
+    if (!allowSecondTransaction || !hadFusedTransactions || !HasPendingFusedTransactions() ||
+        !CanAcceptTransactionInput(input))
+      return reconciled;
+    return Start(input, diagnosticOpportunityIdentity, admission);
+  }
   if (m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
     return m_state;
   // The existing pending transaction has been reconciled above. Only NEW
@@ -193,6 +262,271 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressAccep
   return Start(input, diagnosticOpportunityIdentity, admission);
 }
 
+std::size_t VulkanRuntimeFrameCoordinator::PendingFusedTransactionCount() const noexcept
+{
+  return std::count_if(m_fusedTransactions.begin(), m_fusedTransactions.end(),
+                       [](const auto& transaction) { return transaction.has_value(); });
+}
+
+VulkanRuntimeFrameCoordinator::PendingFusedOutputTransaction*
+VulkanRuntimeFrameCoordinator::OldestPendingFusedTransaction() noexcept
+{
+  PendingFusedOutputTransaction* oldest{};
+  for (auto& transaction : m_fusedTransactions)
+    if (transaction && (!oldest || transaction->identity < oldest->identity))
+      oldest = &*transaction;
+  return oldest;
+}
+
+const VulkanRuntimeFrameCoordinator::PendingFusedOutputTransaction*
+VulkanRuntimeFrameCoordinator::OldestPendingFusedTransaction() const noexcept
+{
+  const PendingFusedOutputTransaction* oldest{};
+  for (const auto& transaction : m_fusedTransactions)
+    if (transaction && (!oldest || transaction->identity < oldest->identity))
+      oldest = &*transaction;
+  return oldest;
+}
+
+VulkanRuntimeFrameCoordinator::PendingFusedOutputTransaction*
+VulkanRuntimeFrameCoordinator::FindPendingFusedTransaction(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  if (!ticket.IsValid())
+    return nullptr;
+  for (auto& transaction : m_fusedTransactions)
+    if (transaction && transaction->input.videoFrame &&
+        transaction->input.videoFrame->workTicket == std::optional{ticket})
+      return &*transaction;
+  return nullptr;
+}
+
+const VulkanRuntimeFrameCoordinator::PendingFusedOutputTransaction*
+VulkanRuntimeFrameCoordinator::FindPendingFusedTransaction(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  if (!ticket.IsValid())
+    return nullptr;
+  for (const auto& transaction : m_fusedTransactions)
+    if (transaction && transaction->input.videoFrame &&
+        transaction->input.videoFrame->workTicket == std::optional{ticket})
+      return &*transaction;
+  return nullptr;
+}
+
+bool VulkanRuntimeFrameCoordinator::IsDuplicatePendingInput(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (!m_composition || !input.outputTransform.IsValid())
+    return false;
+  const VulkanLogicalCompositionContract logicalComposition{
+      m_composition->ExecutionContext(),
+      {input.outputTransform.outputWidth, input.outputTransform.outputHeight},
+      VulkanGuiWorkingTargetContract::FORMAT, m_composition->WorkingDomain().mode,
+      input.guiReferenceWhiteIsSdr, input.guiPremultipliedAlpha};
+  const auto boundOutputTransform = input.outputTransform.logicalComposition
+      ? (input.outputTransform.logicalComposition == std::optional{logicalComposition}
+             ? std::optional{input.outputTransform}
+             : std::nullopt)
+      : BindOutputTransformToLogicalComposition(input.outputTransform, logicalComposition);
+  if (!boundOutputTransform)
+    return false;
+
+  std::optional<VulkanGuiCurrentContentIdentity> guiContent;
+  if (m_gui)
+    guiContent = m_gui->Targets().CurrentContentIdentity();
+  for (const auto& transaction : m_fusedTransactions)
+  {
+    if (!transaction || transaction->input.compositionMode != input.compositionMode ||
+        transaction->input.outputTransformGeneration != input.outputTransformGeneration ||
+        transaction->input.realizationGeneration != input.realizationGeneration ||
+        !SameOutputTransform(transaction->input.outputTransform, *boundOutputTransform) ||
+        transaction->input.videoFrame.has_value() != input.videoFrame.has_value())
+      continue;
+    if (input.videoFrame)
+    {
+      const auto& prior = *transaction->input.videoFrame;
+      const auto& next = *input.videoFrame;
+      if (prior.source != next.source || prior.workTicket != next.workTicket ||
+          prior.fieldOperation != next.fieldOperation || prior.placement != next.placement ||
+          prior.runtimeGeneration != next.runtimeGeneration ||
+          prior.rendererExecutionGeneration != next.rendererExecutionGeneration)
+        continue;
+    }
+    if (HasGuiCompositionInput(input.compositionMode) &&
+        transaction->expectedGuiContent != guiContent)
+      continue;
+    if (!HasGuiCompositionInput(input.compositionMode) ||
+        transaction->expectedGuiContent == guiContent)
+      return true;
+  }
+  return false;
+}
+
+void VulkanRuntimeFrameCoordinator::SyncFusedTransactionSummary() noexcept
+{
+  auto* const oldest = OldestPendingFusedTransaction();
+  m_fusedOutputPending = oldest != nullptr;
+  if (!oldest)
+  {
+    m_fusedOutputPq = false;
+    m_fusedExpectedGuiContent.reset();
+    m_diagnosticTransactionIdentity = 0;
+    return;
+  }
+  m_fusedOutputPq = oldest->pq;
+  m_fusedExpectedGuiContent = oldest->expectedGuiContent;
+  m_diagnosticTransactionIdentity = oldest->diagnosticTransactionIdentity;
+}
+
+bool VulkanRuntimeFrameCoordinator::CanAcceptTransactionInput(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING ||
+      PendingFusedTransactionCount() >= MAX_PENDING_FUSED_TRANSACTIONS ||
+      !m_composition || !m_gui || m_pendingVideo || HasPendingVideoGraphAttachment() ||
+      !input.outputTransform.IsValid() ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested || IsDuplicatePendingInput(input))
+    return false;
+  const auto* const oldest = OldestPendingFusedTransaction();
+  const VulkanLogicalCompositionContract logicalComposition{
+      m_composition->ExecutionContext(),
+      {input.outputTransform.outputWidth, input.outputTransform.outputHeight},
+      VulkanGuiWorkingTargetContract::FORMAT, m_composition->WorkingDomain().mode,
+      input.guiReferenceWhiteIsSdr, input.guiPremultipliedAlpha};
+  const auto boundOutputTransform = input.outputTransform.logicalComposition
+      ? (input.outputTransform.logicalComposition == std::optional{logicalComposition}
+             ? std::optional{input.outputTransform}
+             : std::nullopt)
+      : BindOutputTransformToLogicalComposition(input.outputTransform, logicalComposition);
+  // The second lane exists to overlap future selected video sources. GUI-only refreshes,
+  // candidate work and transitions retain their existing single-transaction ordering.
+  if (!oldest || !oldest->input.videoExpected || !oldest->input.videoFrame ||
+      !IsVideoCompositionMode(oldest->input.compositionMode) || !input.videoExpected ||
+      !input.videoFrame || !IsVideoCompositionMode(input.compositionMode) ||
+      oldest->input.outputTransformGeneration != input.outputTransformGeneration ||
+      oldest->input.realizationGeneration != input.realizationGeneration ||
+      !boundOutputTransform ||
+      !SameOutputTransform(oldest->input.outputTransform, *boundOutputTransform) ||
+      oldest->pq != (input.outputTransform.surfaceEncoding ==
+                     KODI::VIDEO::OutputSurfaceEncoding::PQ))
+    return false;
+  const auto& oldestFrame = *oldest->input.videoFrame;
+  const auto& nextFrame = *input.videoFrame;
+  if ((IsVideoCompositionMode(input.compositionMode) && !input.videoExpected) ||
+      !nextFrame.IsValid() || !nextFrame.workTicket || !oldestFrame.workTicket ||
+      !oldestFrame.workTicket->IsValid() || !nextFrame.workTicket->IsValid() ||
+      nextFrame.workTicket->source != nextFrame.source)
+    return false;
+  const auto& oldestTicket = *oldestFrame.workTicket;
+  const auto& nextTicket = *nextFrame.workTicket;
+  if (oldestFrame.runtimeGeneration != nextFrame.runtimeGeneration ||
+      oldestFrame.rendererExecutionGeneration != nextFrame.rendererExecutionGeneration ||
+      oldestTicket.timelineGeneration != nextTicket.timelineGeneration ||
+      oldestTicket.schedulerLifecycleGeneration != nextTicket.schedulerLifecycleGeneration ||
+      oldestTicket.rendererLifecycleGeneration != nextTicket.rendererLifecycleGeneration ||
+      oldestTicket.runtimeOwnerIdentity != nextTicket.runtimeOwnerIdentity ||
+      oldestTicket.runtimeGeneration != nextTicket.runtimeGeneration ||
+      oldestTicket.executionContextGeneration != nextTicket.executionContextGeneration ||
+      oldestTicket.presentationTargetGeneration != nextTicket.presentationTargetGeneration ||
+      oldestTicket.presentationTargetIdentity != nextTicket.presentationTargetIdentity ||
+      oldestTicket.outputPolicyAuthorityIdentity != nextTicket.outputPolicyAuthorityIdentity ||
+      oldestTicket.outputPolicyGeneration != nextTicket.outputPolicyGeneration ||
+      oldestTicket.rendererPolicyGeneration != nextTicket.rendererPolicyGeneration ||
+      oldestTicket.displayPolicyGeneration != nextTicket.displayPolicyGeneration ||
+      oldestTicket.settingsPolicyGeneration != nextTicket.settingsPolicyGeneration)
+    return false;
+  if (nextFrame.candidateAuthorization || nextFrame.candidateInputRetentionLease)
+    return false;
+  if (input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
+    return m_pqOutput && m_pqOutput->HasExecutionCapacity(
+                             IsVideoCompositionMode(input.compositionMode) && input.videoExpected);
+  if (input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR || !m_output)
+    return false;
+  return m_output->AvailableNormalLane().has_value() && m_output->Targets().HasFreeTarget();
+}
+
+bool VulkanRuntimeFrameCoordinator::CanAcceptFreshOwnerPqSecondTransaction(
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING ||
+      PendingFusedTransactionCount() != 1 ||
+      input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoExpected ||
+      input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+      !input.videoFrame || !input.videoFrame->workTicket ||
+      input.videoFrame->fieldOperation || input.videoFrame->candidateAuthorization ||
+      input.videoFrame->candidateInputRetentionLease || IsRejectedPqVideoInput(input))
+    return false;
+
+  const auto* const oldest = OldestPendingFusedTransaction();
+  if (!oldest || !oldest->pq || oldest->publicationRevokedForVideoDetach ||
+      oldest->input.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
+      !oldest->input.videoFrame || !oldest->input.videoFrame->workTicket ||
+      oldest->input.videoFrame->fieldOperation || oldest->input.videoFrame->candidateAuthorization ||
+      oldest->input.videoFrame->candidateInputRetentionLease)
+    return false;
+
+  const auto& prior = *oldest->input.videoFrame;
+  const auto& next = *input.videoFrame;
+  // A same-source GUI refresh is not a new video transaction, even when its GUI
+  // generation changed. Require a strictly newer source in the same timeline.
+  if (next.source.epoch != prior.source.epoch ||
+      next.source.timelineGeneration != prior.source.timelineGeneration ||
+      next.source.sequence <= prior.source.sequence ||
+      HasAcceptedVideoCompositionSource(next.source) ||
+      !m_lastVideoGuiTransaction || m_lastVideoGuiTransaction->source != prior.source ||
+      m_lastVideoGuiTransaction->workTicket != prior.workTicket)
+    return false;
+
+  // Existing coordinator authority retains exact transform, ticket, capacity,
+  // target and duplicate-input qualification. No new lane or buffer is created.
+  return CanAcceptTransactionInput(input);
+}
+
+bool VulkanRuntimeFrameCoordinator::OwnsPendingFrameExecutionCompletion(
+    const VulkanCompletionToken& completion) const noexcept
+{
+  if (!completion.IsValid())
+    return false;
+  return std::any_of(m_fusedTransactions.begin(), m_fusedTransactions.end(),
+                     [this, &completion](const auto& transaction) {
+                       if (!transaction || transaction->completion != completion)
+                         return false;
+                       const auto* const executor = transaction->pq
+                           ? (m_pqOutput ? m_pqOutput->FusedExecutor(transaction->outputLane)
+                                         : nullptr)
+                           : (m_output ? m_output->FusedExecutor(transaction->outputLane) : nullptr);
+                       return executor && executor->State() ==
+                                              VulkanFusedOutputExecutorStatus::PENDING &&
+                              executor->CompletionToken() == completion;
+                     });
+}
+
+std::optional<VulkanGpuCompletionDependency>
+VulkanRuntimeFrameCoordinator::ObservePendingFusedExecutionDependency(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  const auto* const transaction = FindPendingFusedTransaction(ticket);
+  if (!transaction || !transaction->input.videoExpected ||
+      !IsVideoCompositionMode(transaction->input.compositionMode))
+    return std::nullopt;
+  const auto* const executor = transaction->pq
+                                   ? (m_pqOutput ? m_pqOutput->FusedExecutor(transaction->outputLane)
+                                                 : nullptr)
+                                   : (m_output ? m_output->FusedExecutor(transaction->outputLane)
+                                               : nullptr);
+  if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::PENDING ||
+      !executor->CompletionToken().IsValid() ||
+      !executor->AcceptedCompletion().IsValid() ||
+      executor->AcceptedCompletion().Token() != executor->CompletionToken() ||
+      transaction->completion != executor->CompletionToken() ||
+      transaction->completionDependency != executor->AcceptedCompletion() ||
+      transaction->outputHandle != executor->OutputHandle())
+    return std::nullopt;
+  return transaction->completionDependency;
+}
+
 VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
     const VulkanRuntimeFrameInput& input,
     uint64_t diagnosticOpportunityIdentity,
@@ -206,8 +540,39 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Start(
                                         ? KODI::UTILS::NextFlightDiagnosticIdentity()
                                         : 0;
   const auto stateBefore = m_state;
+  const bool addingBehindPendingWork =
+      stateBefore == VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+      HasPendingFusedTransactions();
+  const auto inputBefore = m_input;
+  std::optional<std::size_t> availableLaneBefore;
+  const bool pqRouteBefore = input.outputTransform.surfaceEncoding ==
+                             KODI::VIDEO::OutputSurfaceEncoding::PQ;
+  if (pqRouteBefore && m_pqOutput)
+    availableLaneBefore = m_pqOutput->AvailableNormalLane();
+  else if (!pqRouteBefore && m_output)
+    availableLaneBefore = m_output->AvailableNormalLane();
   auto rejection = VulkanVideoAdmissionRejection::NONE;
   const auto result = StartImpl(input, diagnosticOpportunityIdentity, rejection);
+  if (addingBehindPendingWork && result != VulkanRuntimeFrameCoordinatorStatus::PENDING)
+  {
+    const auto* const newlyUsedLane =
+        availableLaneBefore
+            ? (pqRouteBefore
+                   ? (m_pqOutput ? m_pqOutput->FusedExecutor(*availableLaneBefore) : nullptr)
+                   : (m_output ? m_output->FusedExecutor(*availableLaneBefore) : nullptr))
+            : nullptr;
+    const bool submissionContained = newlyUsedLane &&
+        newlyUsedLane->State() == VulkanFusedOutputExecutorStatus::CONTAINED;
+    if (!submissionContained)
+    {
+      // A rejected second input is not authority to invalidate the first admitted transaction.
+      // Restore the logical owner summary while preserving the exact rejection for its caller.
+      m_state = stateBefore;
+      m_input = inputBefore;
+      m_compositionDescriptor.reset();
+      SyncFusedTransactionSummary();
+    }
+  }
   if (admission && result == VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE)
   {
     admission->rejection = rejection;
@@ -1228,11 +1593,49 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparationImpl(
           ? m_preparedVideoGui->completed->guiContentIdentity ==
                 std::optional{m_preparedVideoGui->guiContent}
           : executor->HasGuiLeaseFor(m_preparedVideoGui->guiContent);
-  const bool stillAuthoritative =
-      !videoDetach && renderManager &&
+  const bool liveTicket = !videoDetach && renderManager &&
       renderManager->GetVideoPresentationWorkTicketState(snapshot.workTicket) ==
-          KODI::VIDEO::VideoPresentationWorkTicketState::VALID &&
-      renderManager->ValidateVideoPresentationPreparationSnapshot(snapshot) &&
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID;
+  const bool ordinarySnapshot = liveTicket &&
+      renderManager->ValidateVideoPresentationPreparationSnapshot(snapshot);
+  // The GPU command has already been accepted; a CURRENT-to-PAST transition is
+  // not in itself revocation of that exact completed preparation. Require the
+  // existing retained presentation authority AND an adopted source publication,
+  // so a stranded prepared producer result cannot hold the output indefinitely.
+  bool retainedSnapshot = false;
+  bool retainedAuthority = false;
+  bool retainedGuiSuperseded = false;
+  if (!ordinarySnapshot && liveTicket && guiRuntimeStillExact && guiSnapshotStillExact &&
+      m_pqOutput && !m_output && m_video && m_composition && m_preparedVideoGui->completed &&
+      !snapshot.fieldOutputOperation &&
+      m_preparedVideoGui->input.outputTransform.surfaceEncoding ==
+          KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      renderManager->ValidateRetainedVideoPresentationPreparationSnapshot(snapshot))
+  {
+    retainedAuthority = true;
+    const auto& frame = m_preparedVideoGui->input.videoFrame;
+    const auto currentGui = m_gui->Targets().CurrentContentIdentity();
+    retainedGuiSuperseded = currentGui &&
+        currentGui->target.poolGeneration == m_preparedVideoGui->guiContent.target.poolGeneration &&
+        currentGui->target.executionContext ==
+            m_preparedVideoGui->guiContent.target.executionContext &&
+        currentGui->contentGeneration > m_preparedVideoGui->guiContent.contentGeneration;
+    if (frame && frame->geometry && !retainedGuiSuperseded)
+    {
+      const auto publication = m_video->ObserveCurrentAndExactPublication(
+          snapshot.workTicket.source, std::nullopt,
+          snapshot.workTicket.rendererExecutionGeneration);
+      if (publication.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED)
+        return VulkanRuntimeFrameCoordinatorStatus::PENDING;
+      retainedSnapshot = publication.exact &&
+          publication.exact->key.workTicket == std::optional{snapshot.workTicket} &&
+          publication.exact->IsCurrentFor(
+              m_composition->ExecutionContext(), snapshot.workTicket.source,
+              frame->geometry->compositionResourceIdentity.targetGeneration,
+              frame->geometry->compositionResourceIdentity.imageGeneration);
+    }
+  }
+  const bool stillAuthoritative = liveTicket && (ordinarySnapshot || retainedSnapshot) &&
       guiRuntimeStillExact && guiSnapshotStillExact;
 
   if (!stillAuthoritative)
@@ -1250,9 +1653,12 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparationImpl(
         KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
         "VULKAN-VIDEO-PREPARATION phase=CANCELLED result=RETIRED reason={} "
         "source={}:{}:{} ticket={} gpuWorkTerminal=true",
-        videoDetach                                     ? "VIDEO_GRAPH_DETACH_AUTHORITY_REVOKED"
-        : guiRuntimeStillExact && guiSnapshotStillExact ? "LIVE_TICKET_REVOKED_OR_SNAPSHOT_STALE"
-                                                        : "GUI_SNAPSHOT_AUTHORITY_INVALID",
+        videoDetach                                       ? "VIDEO_GRAPH_DETACH_AUTHORITY_REVOKED"
+        : !liveTicket                                     ? "LIVE_TICKET_REVOKED"
+        : !guiRuntimeStillExact || !guiSnapshotStillExact  ? "GUI_SNAPSHOT_AUTHORITY_INVALID"
+        : retainedGuiSuperseded                           ? "RETAINED_GUI_CONTENT_SUPERSEDED"
+        : retainedAuthority                               ? "RETAINED_EXACT_TARGET_UNAVAILABLE"
+                                                           : "LIVE_SNAPSHOT_STALE",
         source.epoch, source.sequence, source.timelineGeneration, ticket);
     return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
   }
@@ -1293,6 +1699,13 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
        frame.fieldOperation != prepared.input.videoFrame->fieldOperation ||
        frame.placement != prepared.input.videoFrame->placement)))
     return false;
+  const bool exactCurrent = current.valid && current.current &&
+      current.identity == snapshot.workTicket.source &&
+      current.workTicket == std::optional{snapshot.workTicket};
+  const bool exactRetained = !exactCurrent && !joined && m_pqOutput && !m_output &&
+      !snapshot.fieldOutputOperation &&
+      prepared.input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ &&
+      renderManager.ValidateRetainedVideoPresentationPreparationSnapshot(snapshot);
   const VulkanLogicalCompositionContract selectedLogicalComposition{
       m_composition ? m_composition->ExecutionContext() : GraphicsExecutionContextIdentity{},
       {selectedInput.outputTransform.outputWidth, selectedInput.outputTransform.outputHeight},
@@ -1309,11 +1722,10 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
     return BindOutputTransformToLogicalComposition(selectedInput.outputTransform,
                                                    selectedLogicalComposition);
   }();
-  if (!current.valid || !current.current || current.identity != snapshot.workTicket.source ||
-      current.workTicket != std::optional{snapshot.workTicket} ||
+  if ((!exactCurrent && !exactRetained) ||
       renderManager.GetVideoPresentationWorkTicketState(snapshot.workTicket) !=
           KODI::VIDEO::VideoPresentationWorkTicketState::VALID ||
-      !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot) ||
+      (!exactRetained && !renderManager.ValidateVideoPresentationPreparationSnapshot(snapshot)) ||
       frame.source != snapshot.workTicket.source || frame.workTicket !=
           std::optional{snapshot.workTicket} || !frame.geometry ||
       frame.fieldOperation != snapshot.fieldOutputOperation ||
@@ -1401,7 +1813,7 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
   // its leases intact until that publication slot becomes available on a later owner pass.
   if (prepared.input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::PQ)
   {
-    if (!m_pqOutput || m_pqOutput->Publication().HasCurrent())
+    if (!m_pqOutput || !m_pqOutput->Publication().CanPublish())
     {
       m_deferredPreparedVideoGuiTicket = snapshot.workTicket;
       return false;
@@ -1449,6 +1861,9 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
     }
     return true;
   };
+  if (exactRetained &&
+      !renderManager.ValidateRetainedVideoPresentationPreparationSnapshot(snapshot))
+    return false;
   const auto adoptedOutputTargetGeneration = prepared.completed->view.handle.targetGeneration;
   if (!publishPreparedOutput())
   {
@@ -1492,9 +1907,9 @@ bool VulkanRuntimeFrameCoordinator::AdoptPreparedVideoGui(
       KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
       "VULKAN-VIDEO-PREPARATION phase=ADOPTED source={}:{}:{} ticket={} "
       "outputTargetGeneration={} guiContentGeneration={} outputPublished=true "
-      "nativePermit=false",
+      "nativePermit=false retainedContinuation={}",
       adoptedSource.epoch, adoptedSource.sequence, adoptedSource.timelineGeneration, adoptedTicket,
-      adoptedOutputTargetGeneration, adoptedGuiContentGeneration);
+      adoptedOutputTargetGeneration, adoptedGuiContentGeneration, exactRetained);
   return true;
 }
 
@@ -1517,6 +1932,9 @@ bool VulkanRuntimeFrameCoordinator::ReleaseCandidateVideoInputRetentionLease(
   };
 
   releaseFromInput(m_input);
+  for (auto& transaction : m_fusedTransactions)
+    if (transaction)
+      releaseFromInput(transaction->input);
   if (m_preparedVideoGui)
     releaseFromInput(m_preparedVideoGui->input);
   return released;
@@ -1538,6 +1956,9 @@ bool VulkanRuntimeFrameCoordinator::ReleaseTerminalCandidateVideoInputRetention(
   };
 
   releaseFromInput(m_input);
+  for (auto& transaction : m_fusedTransactions)
+    if (transaction)
+      releaseFromInput(transaction->input);
   if (m_preparedVideoGui)
     releaseFromInput(m_preparedVideoGui->input);
 
@@ -2001,6 +2422,18 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
     return VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT;
   }
 
+  // Select a bounded executor lane before acquiring any source, GUI or output lease. The lane
+  // index becomes part of this transaction's owner record and is never inferred again from
+  // whichever executor happens to be idle during completion observation.
+  const auto outputLane = pqFusedRoute ? m_pqOutput->AvailableNormalLane()
+                                       : m_output->AvailableNormalLane();
+  const bool outputTargetAvailable = pqFusedRoute
+                                         ? m_pqOutput->Targets().HasFreeTarget()
+                                         : m_output->Targets().HasFreeTarget();
+  if (!outputLane || !outputTargetAvailable ||
+      PendingFusedTransactionCount() >= MAX_PENDING_FUSED_TRANSACTIONS)
+    return VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY;
+
   const auto workingDomain = m_composition->WorkingDomain();
   if (!workingDomain.IsValid() ||
       (HasGuiCompositionInput(compositionMode) &&
@@ -2288,8 +2721,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                                   ? frame->workTicket->runtimeGeneration
                                   : 0});
   }
-  const auto executorState = pqFusedRoute ? m_pqOutput->FusedExecutor()->State()
-                                           : m_output->FusedExecutor().State();
+  const auto* const selectedExecutor = pqFusedRoute
+                                          ? m_pqOutput->FusedExecutor(*outputLane)
+                                          : m_output->FusedExecutor(*outputLane);
+  const auto executorState = selectedExecutor ? selectedExecutor->State()
+                                               : VulkanFusedOutputExecutorStatus::INVALID_INPUT;
   if (executorState != VulkanFusedOutputExecutorStatus::IDLE)
   {
     m_compositionDescriptor.reset();
@@ -2321,17 +2757,30 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
   }
   effectiveInput.outputTransform = *boundTransform;
   m_input = effectiveInput;
+  const auto transactionSlot = std::find_if(
+      m_fusedTransactions.begin(), m_fusedTransactions.end(),
+      [](const auto& transaction) { return !transaction.has_value(); });
+  if (transactionSlot == m_fusedTransactions.end() || m_nextFusedTransactionIdentity == 0 ||
+      m_nextFusedTransactionIdentity == std::numeric_limits<uint64_t>::max())
+  {
+    m_compositionDescriptor.reset();
+    m_input = inputBeforeAdmission;
+    return VulkanRuntimeFrameCoordinatorStatus::CPU_BUSY;
+  }
   VulkanFusedOutputRequest request{
       std::move(compositionInput), *boundTransform, effectiveInput.outputTransformGeneration,
       effectiveInput.realizationGeneration,
       FusedEncodingForTransform(*boundTransform)};
+  std::size_t actualOutputLane = *outputLane;
   const auto fusedStatus = pqFusedRoute
-                               ? m_pqOutput->ExecuteFused(std::move(request))
-                               : m_output->ExecuteFused(std::move(request));
+                               ? m_pqOutput->ExecuteFused(std::move(request), actualOutputLane)
+                               : m_output->ExecuteFused(std::move(request), actualOutputLane);
   m_lastFusedOutputStatusForDiagnostics = fusedStatus;
-  m_lastFusedOutputFailureForDiagnostics = pqFusedRoute
-                                               ? m_pqOutput->FusedExecutor()->LastFailureForDiagnostics()
-                                               : m_output->FusedExecutor().LastFailureForDiagnostics();
+  auto* const fusedExecutor = pqFusedRoute ? m_pqOutput->FusedExecutor(actualOutputLane)
+                                           : m_output->FusedExecutor(actualOutputLane);
+  m_lastFusedOutputFailureForDiagnostics = fusedExecutor
+                                               ? fusedExecutor->LastFailureForDiagnostics()
+                                               : "EXECUTOR_UNAVAILABLE";
   if (fusedStatus != VulkanFusedOutputExecutorStatus::PENDING)
   {
     CLog::Log(LOGERROR,
@@ -2350,9 +2799,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                   ? effectiveInput.videoFrame->workTicket->identity.value : 0,
               compositionInput.guiLease.IsValid(),
               compositionInput.videoLease && compositionInput.videoLease->IsValid());
-    auto* const fusedExecutor = pqFusedRoute ? m_pqOutput->FusedExecutor()
-                                             : &m_output->FusedExecutor();
-    if (fusedExecutor->State() == VulkanFusedOutputExecutorStatus::CONTAINED)
+    if (fusedExecutor && fusedExecutor->State() == VulkanFusedOutputExecutorStatus::CONTAINED)
     {
       m_composition->ContainDescriptorAfterIssue(std::move(m_compositionDescriptor),
                                                  fusedExecutor->AcceptedCompletion());
@@ -2389,9 +2836,16 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::StartImpl(
                ? VulkanRuntimeFrameCoordinatorStatus::VIDEO_UNAVAILABLE
                : VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE;
   }
+  const auto transactionIdentity = m_nextFusedTransactionIdentity++;
+  transactionSlot->emplace(PendingFusedOutputTransaction{
+      transactionIdentity, effectiveInput, std::move(m_compositionDescriptor), pqFusedRoute,
+      guiContentSnapshot, m_diagnosticTransactionIdentity, actualOutputLane,
+      fusedExecutor ? fusedExecutor->OutputHandle() : VulkanOutputTargetHandle{},
+      fusedExecutor ? fusedExecutor->CompletionToken() : VulkanCompletionToken{},
+      fusedExecutor ? fusedExecutor->AcceptedCompletion() : VulkanGpuCompletionDependency{},
+      std::nullopt, std::nullopt, false});
   m_fusedOutputPending = true;
-  m_fusedOutputPq = pqFusedRoute;
-  m_fusedExpectedGuiContent = guiContentSnapshot;
+  SyncFusedTransactionSummary();
   m_lastAcceptedCompositionMode = compositionMode;
   m_state = VulkanRuntimeFrameCoordinatorStatus::PENDING;
   // Only an accepted fused submission can satisfy this logical composition demand.
@@ -2456,8 +2910,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::Reconcile(
 std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendingSdrOutputForTicket(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
 {
-  if (m_fusedOutputPq || !m_output || m_pqOutput || m_preparedVideoGui || m_preparationDescriptor ||
-      m_input.selectedSdrDependencyContinuation != std::optional{ticket} ||
+  const auto* const transaction = FindPendingFusedTransaction(ticket);
+  if (!transaction || transaction->pq || !m_output || m_pqOutput || m_preparedVideoGui ||
+      m_preparationDescriptor ||
+      transaction->input.selectedSdrDependencyContinuation != std::optional{ticket} ||
       !CanReconcileAcceptedSdrVideo(ticket.runtimeGeneration))
     return std::nullopt;
   return ObserveExactFusedVideoOutput(ticket);
@@ -2466,7 +2922,8 @@ std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendi
 std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendingPqOutputForTicket(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
 {
-  if (!m_fusedOutputPq || !m_pqOutput || m_output ||
+  const auto* const transaction = FindPendingFusedTransaction(ticket);
+  if (!transaction || !transaction->pq || !m_pqOutput || m_output ||
       !CanObservePqContinuationWithQueuedPreparation())
     return std::nullopt;
   const auto token = ObserveExactFusedVideoOutput(ticket);
@@ -2475,35 +2932,243 @@ std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObservePendi
   if (m_preparedVideoGui)
   {
     const auto& prepared = *m_preparedVideoGui;
-    if (prepared.completed->view.handle.slot == m_pqOutput->FusedExecutor()->OutputHandle().slot ||
+    const auto* const executor = m_pqOutput->FusedExecutor(transaction->outputLane);
+    if (!executor ||
+        prepared.completed->view.handle.slot == executor->OutputHandle().slot ||
         prepared.snapshot.workTicket == ticket || prepared.snapshot.workTicket.source == ticket.source ||
-        prepared.input.outputTransformGeneration != m_input.outputTransformGeneration ||
-        prepared.input.realizationGeneration != m_input.realizationGeneration)
+        prepared.input.outputTransformGeneration != transaction->input.outputTransformGeneration ||
+        prepared.input.realizationGeneration != transaction->input.realizationGeneration)
       return std::nullopt;
   }
   return token;
 }
 
+std::optional<VulkanPendingFusedVideoOutputRead>
+VulkanRuntimeFrameCoordinator::ObservePendingVideoOutputRead(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  const auto* const transaction = FindPendingFusedTransaction(ticket);
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !transaction ||
+      transaction != OldestPendingFusedTransaction() || transaction->outputPublished ||
+      transaction->publicationRevokedForVideoDetach || m_pendingVideo ||
+      m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
+      m_firstCandidateSdrCancellationRequested ||
+      (transaction->pq ? (!m_pqOutput || m_pqOutput->Publication().Current())
+                       : (!m_output || m_output->Publication().Current())))
+    return std::nullopt;
+  const auto token = transaction->pq ? ObservePendingPqOutputForTicket(ticket)
+                                     : ObservePendingSdrOutputForTicket(ticket);
+  const auto dependency = ObservePendingFusedExecutionDependency(ticket);
+  if (!token || !dependency || !dependency->IsValid() || dependency->Token() != *token ||
+      !transaction->outputHandle.IsValid() || !transaction->input.outputTransformGeneration ||
+      !transaction->input.realizationGeneration)
+    return std::nullopt;
+  return VulkanPendingFusedVideoOutputRead{ticket, transaction->identity,
+      transaction->outputHandle, *dependency, transaction->input.outputTransformGeneration,
+      transaction->input.realizationGeneration, transaction->pq};
+}
+
+VulkanFusedOutputExecutor* VulkanRuntimeFrameCoordinator::FindPendingVideoOutputReadExecutor(
+    const VulkanPendingFusedVideoOutputRead& binding) noexcept
+{
+  const auto* const transaction = FindPendingFusedTransaction(binding.ticket);
+  // Settlement and cancellation must still reach their original owner after admission
+  // closes (for example, after producer settlement or runtime revocation).
+  if (!transaction || transaction->identity != binding.transactionIdentity ||
+      transaction->pq != binding.pq || transaction->outputPublished ||
+      transaction->outputHandle != binding.handle ||
+      transaction->completionDependency != binding.producer ||
+      transaction->completion != binding.producer.Token() ||
+      transaction->input.outputTransformGeneration != binding.outputTransformGeneration ||
+      transaction->input.realizationGeneration != binding.realizationGeneration)
+    return nullptr;
+  auto* const executor = binding.pq
+      ? (m_pqOutput ? m_pqOutput->FusedExecutor(transaction->outputLane) : nullptr)
+      : (m_output ? m_output->FusedExecutor(transaction->outputLane) : nullptr);
+  return executor && executor->State() == VulkanFusedOutputExecutorStatus::PENDING &&
+         executor->OutputHandle() == binding.handle &&
+         executor->AcceptedCompletion() == binding.producer &&
+         executor->CompletionToken() == binding.producer.Token() ? executor : nullptr;
+}
+
+std::optional<KODI::VIDEO::VideoPresentationOutputIdentity>
+VulkanRuntimeFrameCoordinator::ReservePendingPqPresentationIdentity(
+    const VulkanPendingFusedVideoOutputRead& binding) noexcept
+{
+  if (!binding.pq || !m_pqOutput ||
+      ObservePendingVideoOutputRead(binding.ticket) != std::optional{binding})
+    return std::nullopt;
+  auto* const transaction = FindPendingFusedTransaction(binding.ticket);
+  if (!transaction || !FindPendingVideoOutputReadExecutor(binding) ||
+      binding.ticket.runtimeGeneration != m_pqOutput->RuntimeGeneration() ||
+      binding.handle.executionContext != m_pqOutput->ExecutionContext())
+    return std::nullopt;
+  auto& publication = m_pqOutput->Publication();
+  if (transaction->pqPublicationReservation)
+    return publication.ReservedIdentity() == transaction->pqPublicationReservation
+               ? transaction->pqPublicationReservation : std::nullopt;
+  const auto& handle = binding.handle;
+  KODI::VIDEO::VideoPresentationOutputIdentity identity{
+      binding.ticket.identity, binding.ticket.source, 0,
+      handle.poolGeneration, static_cast<uint64_t>(handle.slot), handle.slotGeneration,
+      handle.targetGeneration, handle.imageGeneration, handle.executionContext.contextGeneration,
+      m_pqOutput->CandidateIdentity().value, m_pqOutput->RuntimeGeneration(), std::nullopt,
+      binding.producer.Token().timelineValue, binding.outputTransformGeneration};
+  transaction->pqPublicationReservation = publication.ReservePendingIdentity(identity);
+  return transaction->pqPublicationReservation;
+}
+
+std::optional<VulkanPqPresentationRpuEvidence>
+VulkanRuntimeFrameCoordinator::ObservePendingPqRpuEvidence(
+    const KODI::VIDEO::VideoPresentationPermit& permit) noexcept
+{
+  if (!permit.IsValid() || !m_pqOutput ||
+      m_pqOutput->Publication().ReservedIdentity() != std::optional{permit.output})
+    return std::nullopt;
+  const auto binding = ObservePendingVideoOutputRead(permit.workTicket);
+  const auto* transaction = FindPendingFusedTransaction(permit.workTicket);
+  if (!binding || !binding->pq || !transaction ||
+      transaction->pqPublicationReservation != std::optional{permit.output})
+    return std::nullopt;
+  const auto* executor = FindPendingVideoOutputReadExecutor(*binding);
+  return executor ? executor->ObservePendingPqRpuEvidence(permit) : std::nullopt;
+}
+
+void VulkanRuntimeFrameCoordinator::ReleasePqPublicationReservation(
+    PendingFusedOutputTransaction& transaction) noexcept
+{
+  if (m_pqOutput && transaction.pqPublicationReservation)
+    static_cast<void>(m_pqOutput->Publication().CancelReservedIdentity(
+        *transaction.pqPublicationReservation));
+  transaction.pqPublicationReservation.reset();
+}
+
+bool VulkanRuntimeFrameCoordinator::ReservePendingPqPresentationCopy(
+    const VulkanPendingFusedVideoOutputRead& binding,
+    const KODI::VIDEO::VideoPresentationPermit& permit, VulkanOutputTargetView& view) noexcept
+{
+  view = {};
+  if (!binding.pq || !m_pqOutput || !permit.IsValid() ||
+      permit.workTicket != binding.ticket || permit.outputRetentionLeaseIdentity ||
+      permit.output.fieldOutputOperation ||
+      ObservePendingVideoOutputRead(binding.ticket) != std::optional{binding})
+    return false;
+  auto* const transaction = FindPendingFusedTransaction(binding.ticket);
+  if (!transaction || transaction->pqNativeCopyPermit || transaction->pqNativeCopySubmitted ||
+      transaction->pqPublicationReservation != std::optional{permit.output} ||
+      m_pqOutput->Publication().ReservedIdentity() != std::optional{permit.output})
+    return false;
+  if (!ReservePendingVideoOutputRead(binding, view))
+    return false;
+  transaction->pqNativeCopyPermit = permit;
+  return true;
+}
+
+bool VulkanRuntimeFrameCoordinator::MarkPendingPqPresentationCopySubmitted(
+    const VulkanPendingFusedVideoOutputRead& binding,
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const VulkanAcceptedTransferContinuation& accepted) noexcept
+{
+  auto* const executor = FindPendingVideoOutputReadExecutor(binding);
+  auto* const transaction = FindPendingFusedTransaction(binding.ticket);
+  if (!executor || !transaction || !transaction->pqNativeCopyPermit ||
+      transaction->pqNativeCopySubmitted)
+    return false;
+  if (transaction->pqNativeCopyPermit != std::optional{permit} ||
+      !m_pqOutput || m_pqOutput->Publication().ReservedIdentity() != std::optional{permit.output})
+  {
+    // This call follows native queue issue. An identity mismatch cannot prove non-issue.
+    executor->ContainPendingOutputReadAfterIssue();
+    return false;
+  }
+  if (!executor->MarkPendingOutputReadSubmitted(accepted))
+    return false;
+  transaction->pqNativeCopySubmitted = true;
+  return true;
+}
+
+bool VulkanRuntimeFrameCoordinator::ReservePendingVideoOutputRead(
+    const VulkanPendingFusedVideoOutputRead& binding, VulkanOutputTargetView& view) noexcept
+{
+  view = {};
+  if (ObservePendingVideoOutputRead(binding.ticket) != std::optional{binding})
+    return false;
+  auto* const executor = FindPendingVideoOutputReadExecutor(binding);
+  return executor && executor->ReservePendingOutputRead(binding.handle, binding.producer, view);
+}
+
+bool VulkanRuntimeFrameCoordinator::RecordPendingVideoOutputReadBarrier(
+    const VulkanPendingFusedVideoOutputRead& binding, const VulkanCommandRecording& recording,
+    VkImageLayout oldLayout, VkImageLayout newLayout) noexcept
+{
+  auto* const executor = FindPendingVideoOutputReadExecutor(binding);
+  return executor && executor->RecordPendingOutputReadBarrier(recording, oldLayout, newLayout);
+}
+
+bool VulkanRuntimeFrameCoordinator::CancelUnsubmittedPendingVideoOutputRead(
+    const VulkanPendingFusedVideoOutputRead& binding) noexcept
+{
+  auto* const executor = FindPendingVideoOutputReadExecutor(binding);
+  if (!executor || !executor->CancelUnsubmittedPendingOutputRead())
+    return false;
+  if (auto* const transaction = FindPendingFusedTransaction(binding.ticket))
+    transaction->pqNativeCopyPermit.reset();
+  return true;
+}
+
+bool VulkanRuntimeFrameCoordinator::MarkPendingVideoOutputReadSubmitted(
+    const VulkanPendingFusedVideoOutputRead& binding,
+    const VulkanAcceptedTransferContinuation& accepted) noexcept
+{
+  auto* const executor = FindPendingVideoOutputReadExecutor(binding);
+  const auto* const transaction = FindPendingFusedTransaction(binding.ticket);
+  if (executor && transaction && transaction->pqNativeCopyPermit)
+  {
+    // A native copy must settle through its exact permit-bearing path.
+    executor->ContainPendingOutputReadAfterIssue();
+    return false;
+  }
+  return executor && executor->MarkPendingOutputReadSubmitted(accepted);
+}
+
+void VulkanRuntimeFrameCoordinator::ContainPendingVideoOutputReadAfterIssue(
+    const VulkanPendingFusedVideoOutputRead& binding) noexcept
+{
+  if (auto* const executor = FindPendingVideoOutputReadExecutor(binding))
+    executor->ContainPendingOutputReadAfterIssue();
+}
+
 std::optional<VulkanCompletionToken> VulkanRuntimeFrameCoordinator::ObserveExactFusedVideoOutput(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
 {
-  if (!ticket.IsValid() || !m_composition || !m_video || !m_input.videoExpected ||
-      !IsVideoCompositionMode(m_input.compositionMode) || !m_input.videoFrame ||
-      !m_input.videoFrame->IsValid() || m_input.videoFrame->fieldOperation ||
-      m_input.videoFrame->candidateAuthorization || m_input.videoFrame->candidateInputRetentionLease ||
-      m_input.videoFrame->workTicket != std::optional{ticket} ||
-      m_input.videoFrame->source != ticket.source || !m_compositionDescriptor ||
-      m_input.outputTransform.surfaceEncoding != (m_fusedOutputPq
+  const auto* const transaction = FindPendingFusedTransaction(ticket);
+  if (!ticket.IsValid() || !transaction || !m_composition || !m_video ||
+      !transaction->input.videoExpected ||
+      !IsVideoCompositionMode(transaction->input.compositionMode) ||
+      !transaction->input.videoFrame || !transaction->input.videoFrame->IsValid() ||
+      transaction->input.videoFrame->fieldOperation ||
+      transaction->input.videoFrame->candidateAuthorization ||
+      transaction->input.videoFrame->candidateInputRetentionLease ||
+      transaction->input.videoFrame->workTicket != std::optional{ticket} ||
+      transaction->input.videoFrame->source != ticket.source || !transaction->descriptor ||
+      transaction->input.outputTransform.surfaceEncoding != (transaction->pq
           ? KODI::VIDEO::OutputSurfaceEncoding::PQ : KODI::VIDEO::OutputSurfaceEncoding::SDR))
     return std::nullopt;
-  const auto token = ObservePendingFrameExecutionCompletion();
-  const auto* executor = m_fusedOutputPq ? (m_pqOutput ? m_pqOutput->FusedExecutor() : nullptr)
-                                       : (m_output ? &m_output->FusedExecutor() : nullptr);
-  if (!token || !executor || !executor->HasAcceptedVideoRead(ticket, false) ||
-      (HasGuiCompositionInput(m_input.compositionMode) &&
-       (!m_fusedExpectedGuiContent || !executor->OwnsPendingGuiReadFor(*m_fusedExpectedGuiContent))))
+  const auto* const executor = transaction->pq
+                                   ? (m_pqOutput ? m_pqOutput->FusedExecutor(transaction->outputLane)
+                                                 : nullptr)
+                                   : (m_output ? m_output->FusedExecutor(transaction->outputLane)
+                                               : nullptr);
+  if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::PENDING ||
+      !executor->CompletionToken().IsValid() || !executor->HasAcceptedVideoRead(ticket, false) ||
+      executor->CompletionToken() != transaction->completion ||
+      executor->OutputHandle() != transaction->outputHandle ||
+      executor->AcceptedCompletion() != transaction->completionDependency ||
+      (HasGuiCompositionInput(transaction->input.compositionMode) &&
+       (!transaction->expectedGuiContent ||
+        !executor->OwnsPendingGuiReadFor(*transaction->expectedGuiContent))))
     return std::nullopt;
-  return token;
+  return executor->CompletionToken();
 }
 
 std::optional<VulkanCompletionToken>
@@ -2515,17 +3180,30 @@ VulkanRuntimeFrameCoordinator::ObservePendingFrameExecutionCompletion() const no
       m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !m_fusedOutputPending)
     return std::nullopt;
 
-  // Only the admitted ordinary fused transaction owns this observation. The
-  // preparation lane and presentation copy have their own completion authorities.
-  const auto* const executor = m_fusedOutputPq
-                                   ? (m_pqOutput ? m_pqOutput->FusedExecutor() : nullptr)
-                                   : (m_output ? &m_output->FusedExecutor() : nullptr);
-  if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::PENDING ||
-      !executor->HasOutputLease() || !executor->CompletionToken().IsValid() ||
-      !executor->AcceptedCompletion().IsValid() ||
-      executor->AcceptedCompletion().Token() != executor->CompletionToken())
-    return std::nullopt;
-  return executor->CompletionToken();
+  uint64_t earliestIdentity = std::numeric_limits<uint64_t>::max();
+  std::optional<VulkanCompletionToken> earliestToken;
+  for (const auto& transaction : m_fusedTransactions)
+  {
+    if (!transaction || transaction->identity >= earliestIdentity)
+      continue;
+    const auto* const executor = transaction->pq
+                                    ? (m_pqOutput ? m_pqOutput->FusedExecutor(transaction->outputLane)
+                                                  : nullptr)
+                                    : (m_output ? m_output->FusedExecutor(transaction->outputLane)
+                                                : nullptr);
+    if (executor && executor->State() == VulkanFusedOutputExecutorStatus::PENDING &&
+        executor->HasOutputLease() && executor->CompletionToken().IsValid() &&
+        executor->AcceptedCompletion().IsValid() &&
+        executor->AcceptedCompletion().Token() == executor->CompletionToken() &&
+        transaction->completion == executor->CompletionToken() &&
+        transaction->completionDependency == executor->AcceptedCompletion() &&
+        transaction->outputHandle == executor->OutputHandle())
+    {
+      earliestIdentity = transaction->identity;
+      earliestToken = executor->CompletionToken();
+    }
+  }
+  return earliestToken;
 }
 
 bool VulkanRuntimeFrameCoordinator::CanReconcileAcceptedSdrVideo(
@@ -2533,35 +3211,36 @@ bool VulkanRuntimeFrameCoordinator::CanReconcileAcceptedSdrVideo(
 {
   if (!runtimeGeneration || !m_video || !m_composition || !m_output || m_pendingVideo ||
       m_firstCandidateSdrObservationBinding || m_firstCandidateSdrPublishedBinding ||
-      m_firstCandidateSdrCancellationRequested || m_fusedOutputPq ||
-      !ObservePendingFrameExecutionCompletion())
+      m_firstCandidateSdrCancellationRequested || !ObservePendingFrameExecutionCompletion())
     return false;
 
-  return m_input.videoExpected && IsVideoCompositionMode(m_input.compositionMode) &&
-         m_input.videoFrame && m_input.videoFrame->IsValid() &&
-         m_input.videoFrame->runtimeGeneration == runtimeGeneration &&
-         m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  return std::any_of(m_fusedTransactions.begin(), m_fusedTransactions.end(),
+                     [runtimeGeneration](const auto& transaction) {
+                       return transaction && !transaction->pq &&
+                              transaction->input.videoExpected &&
+                              IsVideoCompositionMode(transaction->input.compositionMode) &&
+                              transaction->input.videoFrame &&
+                              transaction->input.videoFrame->IsValid() &&
+                              transaction->input.videoFrame->runtimeGeneration ==
+                                  runtimeGeneration &&
+                              transaction->input.outputTransform.surfaceEncoding ==
+                                  KODI::VIDEO::OutputSurfaceEncoding::SDR;
+                     });
 }
 
 bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlySdr() const noexcept
 {
   if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING ||
-      m_input.compositionMode != VulkanCompositionMode::GUI_ONLY || m_input.videoExpected ||
-      m_input.videoFrame ||
-      m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
       HasPendingVideoGraphAttachment() || !m_output || !m_composition)
     return false;
 
-  return m_fusedOutputPending && HasPendingFusedGuiOnlyOutput(false);
+  return HasPendingFusedGuiOnlyOutput(false);
 }
 
 bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlyPq() const noexcept
 {
-  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING ||
-      m_input.compositionMode != VulkanCompositionMode::GUI_ONLY || m_input.videoExpected ||
-      m_input.videoFrame ||
-      m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
-      m_pendingVideo || HasPendingVideoGraphAttachment() || !m_pqOutput ||
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || m_pendingVideo ||
+      HasPendingVideoGraphAttachment() || !m_pqOutput ||
       !m_composition)
     return false;
 
@@ -2570,20 +3249,32 @@ bool VulkanRuntimeFrameCoordinator::HasPendingGuiOnlyPq() const noexcept
 
 bool VulkanRuntimeFrameCoordinator::HasPendingFusedGuiOnlyOutput(bool pq) const noexcept
 {
-  if (!m_fusedOutputPending || m_fusedOutputPq != pq || !m_input.outputTransform.logicalComposition ||
-      !m_input.outputTransform.logicalComposition->IsValid() ||
-      m_composition->ExecutionContext() !=
-          (pq ? m_pqOutput->ExecutionContext() : m_output->ExecutionContext()))
+  if (!m_composition)
     return false;
-
-  const auto* const executor = pq ? m_pqOutput->FusedExecutor() : &m_output->FusedExecutor();
-  if (!executor)
-    return false;
-
-  if (executor->State() == VulkanFusedOutputExecutorStatus::PENDING)
-    return executor->HasOutputLease() && executor->CompletionToken().IsValid();
-  return executor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
-         executor->HasCompletedResult();
+  for (const auto& transaction : m_fusedTransactions)
+  {
+    if (!transaction || transaction->pq != pq ||
+        transaction->input.compositionMode != VulkanCompositionMode::GUI_ONLY ||
+        transaction->input.videoExpected || transaction->input.videoFrame ||
+        transaction->input.outputTransform.surfaceEncoding !=
+            (pq ? KODI::VIDEO::OutputSurfaceEncoding::PQ
+                : KODI::VIDEO::OutputSurfaceEncoding::SDR) ||
+        !transaction->input.outputTransform.logicalComposition ||
+        !transaction->input.outputTransform.logicalComposition->IsValid() ||
+        m_composition->ExecutionContext() !=
+            (pq ? m_pqOutput->ExecutionContext() : m_output->ExecutionContext()))
+      continue;
+    const auto* const executor = pq
+                                     ? m_pqOutput->FusedExecutor(transaction->outputLane)
+                                     : m_output->FusedExecutor(transaction->outputLane);
+    if (transaction->outputPublished ||
+        (executor && executor->State() == VulkanFusedOutputExecutorStatus::PENDING &&
+         executor->HasOutputLease() && executor->CompletionToken().IsValid()) ||
+        (executor && executor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
+         executor->HasCompletedResult()))
+      return true;
+  }
+  return false;
 }
 
 VulkanRuntimeFrameCoordinatorStatus
@@ -2638,6 +3329,7 @@ VulkanRuntimeFrameCoordinator::ObserveFirstCandidateGuiOnlySdr(
 bool VulkanRuntimeFrameCoordinator::RetireSupersededFirstCandidateGuiOnlySdrPublication(
     const VulkanFirstCandidateSdrBinding& binding) noexcept
 {
+  const auto* const transaction = OldestPendingFusedTransaction();
   if (!binding.IsValid() || m_firstCandidateSdrCancellationRequested ||
       m_firstCandidateSdrPublishedBinding ||
       (m_firstCandidateSdrObservationBinding &&
@@ -2647,7 +3339,8 @@ bool VulkanRuntimeFrameCoordinator::RetireSupersededFirstCandidateGuiOnlySdrPubl
       m_input.outputTransform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
       !m_input.outputTransform.logicalComposition ||
       !m_input.outputTransform.logicalComposition->IsValid() ||
-      m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !m_fusedOutputPending ||
+      m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !transaction ||
+      PendingFusedTransactionCount() != 1 ||
       m_fusedOutputPq || !m_fusedExpectedGuiContent ||
       !m_fusedExpectedGuiContent->IsValid() || m_output->Publication().ReaderCount() != 0)
     return false;
@@ -2659,16 +3352,16 @@ bool VulkanRuntimeFrameCoordinator::RetireSupersededFirstCandidateGuiOnlySdrPubl
       current->executionContext != m_composition->ExecutionContext() ||
       current->outputTransformGeneration != m_input.outputTransformGeneration ||
       current->realizationGeneration != m_input.realizationGeneration ||
-      current->logicalComposition != m_input.outputTransform.logicalComposition ||
-      current->view.extent.width != m_input.outputTransform.outputWidth ||
-      current->view.extent.height != m_input.outputTransform.outputHeight)
+      current->logicalComposition != transaction->input.outputTransform.logicalComposition ||
+      current->view.extent.width != transaction->input.outputTransform.outputWidth ||
+      current->view.extent.height != transaction->input.outputTransform.outputHeight)
     return false;
 
-  const auto& executor = m_output->FusedExecutor();
-  if (executor.State() != VulkanFusedOutputExecutorStatus::PENDING ||
-      !executor.HasOutputLease() || !executor.HasPendingCompletionToken() ||
-      !executor.CompletionToken().IsValid() ||
-      !executor.OwnsPendingGuiReadFor(*m_fusedExpectedGuiContent))
+  const auto* const executor = m_output->FusedExecutor(transaction->outputLane);
+  if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::PENDING ||
+      !executor->HasOutputLease() || !executor->HasPendingCompletionToken() ||
+      !executor->CompletionToken().IsValid() ||
+      !executor->OwnsPendingGuiReadFor(*m_fusedExpectedGuiContent))
     return false;
 
   // Publication::Retire is the existing ownership boundary. It refuses to release a result
@@ -2694,7 +3387,9 @@ bool VulkanRuntimeFrameCoordinator::CanObserveFirstCandidateGuiOnlySdr(
   if (m_firstCandidateSdrObservationBinding &&
       m_firstCandidateSdrObservationBinding != std::optional{binding})
     return false;
-  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING ||
+  const auto* const transaction = OldestPendingFusedTransaction();
+  if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING || !transaction ||
+      PendingFusedTransactionCount() != 1 ||
       m_output->Publication().Current())
     return false;
 
@@ -2708,12 +3403,12 @@ bool VulkanRuntimeFrameCoordinator::CanObserveFirstCandidateGuiOnlySdr(
 
   if (m_fusedOutputPending)
   {
-    const auto& executor = m_output->FusedExecutor();
+    const auto* const executor = m_output->FusedExecutor(transaction->outputLane);
     return !m_fusedOutputPq && m_fusedExpectedGuiContent &&
-           m_fusedExpectedGuiContent->IsValid() && executor.State() ==
-               VulkanFusedOutputExecutorStatus::PENDING && executor.HasOutputLease() &&
-           executor.HasPendingCompletionToken() && executor.CompletionToken().IsValid() &&
-           executor.OwnsPendingGuiReadFor(*m_fusedExpectedGuiContent);
+           m_fusedExpectedGuiContent->IsValid() && executor && executor->State() ==
+               VulkanFusedOutputExecutorStatus::PENDING && executor->HasOutputLease() &&
+           executor->HasPendingCompletionToken() && executor->CompletionToken().IsValid() &&
+           executor->OwnsPendingGuiReadFor(*m_fusedExpectedGuiContent);
   }
 
   return false;
@@ -2812,19 +3507,25 @@ bool VulkanRuntimeFrameCoordinator::CancelFirstCandidateGuiOnlySdr(
   // transferring it to candidate or presentation authority.
   if (m_fusedOutputPending && !m_fusedOutputPq &&
       m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING && m_output && m_composition &&
+      PendingFusedTransactionCount() == 1 && OldestPendingFusedTransaction() &&
       m_input.compositionMode == VulkanCompositionMode::GUI_ONLY && !m_input.videoExpected &&
       !m_input.videoFrame &&
       m_input.outputTransform.surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
       !m_output->Publication().Current() && m_output->Publication().ReaderCount() == 0 &&
       !m_firstCandidateSdrPublication.Current() && !m_firstCandidateSdrPublishedBinding)
   {
-    const auto& executor = m_output->FusedExecutor();
-    const bool submitted = executor.State() == VulkanFusedOutputExecutorStatus::PENDING &&
-                           executor.HasOutputLease() &&
-                           executor.HasPendingCompletionToken() &&
-                           executor.CompletionToken().IsValid();
-    const bool completed = executor.State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
-                           executor.HasCompletedResult();
+    const auto* const transaction = OldestPendingFusedTransaction();
+    const auto* const executor = transaction
+                                     ? m_output->FusedExecutor(transaction->outputLane)
+                                     : nullptr;
+    const bool submitted = executor &&
+                           executor->State() == VulkanFusedOutputExecutorStatus::PENDING &&
+                           executor->HasOutputLease() &&
+                           executor->HasPendingCompletionToken() &&
+                           executor->CompletionToken().IsValid();
+    const bool completed = executor &&
+                           executor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
+                           executor->HasCompletedResult();
     if (submitted || completed)
       return true;
   }
@@ -2972,29 +3673,308 @@ VulkanRuntimeFrameCoordinatorStatus
 VulkanRuntimeFrameCoordinator::ReconcileFusedOutput() noexcept
 {
   m_lastFusedOutputJoinFailureForDiagnostics = "NONE";
-  if (!m_fusedOutputPending ||
-      (m_fusedOutputPq ? (!m_pqOutput || !m_input.outputTransform.logicalComposition)
-                       : (!m_output || !m_input.outputTransform.logicalComposition)))
+  if (!HasPendingFusedTransactions())
   {
-    m_lastFusedOutputJoinFailureForDiagnostics = "FUSED_TRANSACTION_OR_OUTPUT_GRAPH_UNAVAILABLE";
+    m_lastFusedOutputJoinFailureForDiagnostics = "FUSED_LEDGER_EMPTY";
     return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   }
 
-  const auto expectedSource = m_input.videoFrame
-                                  ? std::optional{m_input.videoFrame->source}
+  for (auto& slot : m_fusedTransactions)
+  {
+    if (!slot)
+      continue;
+    auto& transaction = *slot;
+    const auto retireTransaction = [&]() noexcept {
+      ReleasePqPublicationReservation(transaction);
+      slot.reset();
+    };
+
+    if (transaction.pqOutputForRetirement)
+    {
+      auto& output = *transaction.pqOutputForRetirement;
+      if (!output.lease.IsValid() ||
+          output.lease.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
+        continue;
+      transaction.pqOutputForRetirement.reset();
+      retireTransaction();
+      continue;
+    }
+
+    // Once a prior exact join has failed, remaining work still owns its resources and must
+    // complete through its own token. It can no longer publish into the single-current
+    // mailbox; retain the completed lease here until its exact pool retirement succeeds.
+    if (transaction.completedForRetirement)
+    {
+      auto& completed = *transaction.completedForRetirement;
+      if (!completed.lease.IsValid() ||
+          completed.lease.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
+        continue;
+      transaction.completedForRetirement.reset();
+      retireTransaction();
+      continue;
+    }
+
+    auto* const executor = transaction.pq
+                               ? (m_pqOutput ? m_pqOutput->FusedExecutor(transaction.outputLane)
+                                             : nullptr)
+                               : (m_output ? m_output->FusedExecutor(transaction.outputLane)
+                                           : nullptr);
+    if (!executor)
+    {
+      m_lastFusedOutputJoinFailureForDiagnostics = "TRANSACTION_EXECUTOR_UNAVAILABLE";
+      m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+      continue;
+    }
+
+    if (!transaction.outputHandle.IsValid() || !transaction.completion.IsValid() ||
+        !transaction.completionDependency.IsValid() ||
+        transaction.completionDependency.Token() != transaction.completion ||
+        (!transaction.outputPublished &&
+         (executor->OutputHandle() != transaction.outputHandle ||
+          executor->CompletionToken() != transaction.completion ||
+          executor->AcceptedCompletion() != transaction.completionDependency)))
+    {
+      m_lastFusedOutputJoinFailureForDiagnostics = "TRANSACTION_EXECUTION_IDENTITY_MISMATCH";
+      m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+    }
+
+    if (!transaction.outputPublished)
+    {
+      const auto progress = transaction.pq
+                               ? m_pqOutput->ReconcileFusedExecution(transaction.outputLane)
+                               : m_output->ReconcileFusedExecution(transaction.outputLane);
+      if (progress == VulkanFusedOutputProgressStatus::PENDING)
+      {
+        // A dependent copy can retain the image after the original producer command
+        // has retired. Its transfer-only recording does not reference this descriptor.
+        if (executor->ProducerSettled())
+          transaction.descriptor.reset();
+        continue;
+      }
+      if (progress != VulkanFusedOutputProgressStatus::COMPLETE)
+      {
+        m_lastFusedOutputJoinFailureForDiagnostics =
+            progress == VulkanFusedOutputProgressStatus::INVALID_INPUT
+                ? "FUSED_GRAPH_RECONCILE_INVALID_INPUT"
+                : "FUSED_GRAPH_RECONCILE_EXECUTION_FAILED";
+        if (!transaction.pq && m_output)
+          m_lastFusedOutputJoinFailureForDiagnostics =
+              m_output->LastFusedReconcileFailureForDiagnostics();
+        if (executor->State() == VulkanFusedOutputExecutorStatus::CONTAINED)
+        {
+          if (transaction.descriptor)
+            m_composition->ContainDescriptorAfterIssue(
+                std::move(transaction.descriptor), executor->AcceptedCompletion());
+          retireTransaction(); // The command and descriptor now belong to their exact containment owners.
+        }
+        else if (executor->State() == VulkanFusedOutputExecutorStatus::IDLE &&
+                 !executor->HasPendingCompletionToken() && !executor->HasOutputLease() &&
+                 !executor->HasCompletedResult() && !executor->HasGuiLease() &&
+                 !executor->HasVideoLease())
+        {
+          // A pre-issue rejection has no asynchronous owner left to drain. Release the exact
+          // descriptor and transaction now; retain all other failures until their executor or
+          // completed-output owner reports the corresponding retirement event.
+          transaction.descriptor.reset();
+          retireTransaction();
+        }
+        m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+        continue;
+      }
+
+      // Reconcile() observed both command and output-target completion. The descriptor is no
+      // longer referenced by the submitted command buffer; source and lease provenance remain
+      // in this ledger record for FIFO publication and exact joining.
+      transaction.descriptor.reset();
+    }
+
+    if (transaction.pqNativeCopySubmitted)
+    {
+      // The transfer has already taken this output's one-shot presentation opportunity.
+      // GPU completion returns the lease to this coordinator, not to the rolling mailbox.
+      // Native issue/feedback and swapchain release remain separate owners.
+      auto completed = executor->TakeCompleted();
+      if (!completed)
+      {
+        m_lastFusedOutputJoinFailureForDiagnostics = "NATIVE_PQ_COPY_RESULT_ABSENT";
+        m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+        continue;
+      }
+      const auto& permit = transaction.pqNativeCopyPermit;
+      const bool exact = permit && permit->IsValid() && m_pqOutput &&
+          transaction.pqPublicationReservation == std::optional{permit->output} &&
+          m_pqOutput->Publication().ReservedIdentity() == std::optional{permit->output} &&
+          completed->IsValid() && completed->view.handle == transaction.outputHandle &&
+          completed->completion == transaction.completion &&
+          completed->workTicket == std::optional{permit->workTicket} &&
+          completed->videoSourceIdentity == std::optional{permit->source} &&
+          !completed->fieldOutputOperation &&
+          completed->guiContentIdentity == transaction.expectedGuiContent &&
+          SameOutputTransform(completed->transform, transaction.input.outputTransform) &&
+          completed->outputTransformGeneration == transaction.input.outputTransformGeneration &&
+          completed->realizationGeneration == transaction.input.realizationGeneration;
+      if (!exact)
+      {
+        m_lastFusedOutputJoinFailureForDiagnostics = "NATIVE_PQ_COPY_RESULT_MISMATCH";
+        m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+      }
+      // Even a rejected join must retain its actual completed lease until retirement.
+      transaction.completedForRetirement.emplace(std::move(*completed));
+      if (transaction.completedForRetirement->lease.IsValid() &&
+          transaction.completedForRetirement->lease.RetireComplete() ==
+              VulkanOutputTargetPoolStatus::RETIRED)
+      {
+        transaction.completedForRetirement.reset();
+        retireTransaction();
+      }
+      continue;
+    }
+
+    if (transaction.publicationRevokedForVideoDetach)
+    {
+      if (!transaction.completedForRetirement &&
+          executor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
+          executor->HasCompletedResult())
+        transaction.completedForRetirement = executor->TakeCompleted();
+      if (transaction.completedForRetirement)
+      {
+        auto& completed = *transaction.completedForRetirement;
+        if (completed.lease.IsValid() &&
+            completed.lease.RetireComplete() == VulkanOutputTargetPoolStatus::RETIRED)
+        {
+          transaction.completedForRetirement.reset();
+          retireTransaction();
+        }
+      }
+      continue;
+    }
+
+    if (m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING)
+    {
+      if (transaction.outputPublished)
+      {
+        const auto joined = ReconcileFusedOutput(transaction, false);
+        if (joined == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+        {
+          if (transaction.pq)
+          {
+            auto output = m_pqOutput->Publication().Take();
+            if (output)
+            {
+              transaction.outputPublished = false;
+              transaction.pqOutputForRetirement.emplace(std::move(*output));
+              if (transaction.pqOutputForRetirement->lease.IsValid() &&
+                  transaction.pqOutputForRetirement->lease.RetireComplete() ==
+                      VulkanOutputTargetPoolStatus::RETIRED)
+              {
+                transaction.pqOutputForRetirement.reset();
+                retireTransaction();
+              }
+            }
+          }
+          else if (m_output->Publication().Retire())
+          {
+            transaction.outputPublished = false;
+            retireTransaction();
+          }
+        }
+        else if (!transaction.outputPublished && !transaction.pqOutputForRetirement)
+          retireTransaction();
+        continue;
+      }
+      if (!transaction.completedForRetirement &&
+          executor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
+          executor->HasCompletedResult())
+        transaction.completedForRetirement = executor->TakeCompleted();
+      if (transaction.completedForRetirement)
+      {
+        auto& completed = *transaction.completedForRetirement;
+        if (completed.lease.IsValid() &&
+            completed.lease.RetireComplete() == VulkanOutputTargetPoolStatus::RETIRED)
+        {
+          transaction.completedForRetirement.reset();
+          retireTransaction();
+        }
+      }
+      continue;
+    }
+
+    const auto* const oldest = OldestPendingFusedTransaction();
+    const bool mayPublish = oldest && oldest->identity == transaction.identity;
+    const auto reconciled = ReconcileFusedOutput(transaction, mayPublish);
+    if (reconciled == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
+    {
+      // The exact publication now owns the completed output lease and carries all metadata
+      // needed by presentation/disposition. Retire the execution transaction record at this
+      // transfer boundary so the next completed lane can progress without waiting for WSI
+      // consumption of the single-current publication.
+      retireTransaction();
+    }
+    else if (reconciled == VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED)
+    {
+      m_state = reconciled;
+      if (!transaction.outputPublished && !transaction.completedForRetirement &&
+          !transaction.pqOutputForRetirement &&
+          executor->State() == VulkanFusedOutputExecutorStatus::IDLE)
+        retireTransaction();
+    }
+  }
+
+  SyncFusedTransactionSummary();
+  if (HasPendingFusedTransactions())
+    return m_state;
+  if (m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING)
+  {
+    m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
+    if (!ActivatePendingVideoGraph())
+      m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
+  }
+  return m_state;
+}
+
+VulkanRuntimeFrameCoordinatorStatus
+VulkanRuntimeFrameCoordinator::ReconcileFusedOutput(
+    PendingFusedOutputTransaction& transaction, bool mayPublish) noexcept
+{
+  if (!m_composition ||
+      (transaction.pq ? (!m_pqOutput || !transaction.input.outputTransform.logicalComposition)
+                      : (!m_output || !transaction.input.outputTransform.logicalComposition)))
+  {
+    m_lastFusedOutputJoinFailureForDiagnostics =
+        "FUSED_TRANSACTION_OR_OUTPUT_GRAPH_UNAVAILABLE";
+    return VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+  }
+
+  if (!transaction.outputPublished)
+  {
+    if (!mayPublish)
+      return VulkanRuntimeFrameCoordinatorStatus::PENDING;
+    const auto progress = transaction.pq
+                              ? m_pqOutput->PublishCompletedFused(
+                                    transaction.outputLane, transaction.pqPublicationReservation)
+                              : m_output->PublishCompletedFused(transaction.outputLane);
+    if (progress == VulkanFusedOutputProgressStatus::PUBLICATION_OCCUPIED)
+      return VulkanRuntimeFrameCoordinatorStatus::PENDING;
+    if (progress != VulkanFusedOutputProgressStatus::COMPLETE)
+    {
+      m_lastFusedOutputJoinFailureForDiagnostics = "FUSED_PUBLICATION_FAILED";
+      return VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+    }
+    transaction.outputPublished = true;
+  }
+
+  const auto& input = transaction.input;
+  const auto expectedSource = input.videoFrame
+                                  ? std::optional{input.videoFrame->source}
                                   : std::nullopt;
-  const auto expectedTicket = m_input.videoFrame
-                                  ? m_input.videoFrame->workTicket
-                                  : std::nullopt;
-  const auto expectedField = m_input.videoFrame
-                                 ? m_input.videoFrame->fieldOperation
-                                 : std::nullopt;
+  const auto expectedTicket = input.videoFrame ? input.videoFrame->workTicket : std::nullopt;
+  const auto expectedField = input.videoFrame ? input.videoFrame->fieldOperation : std::nullopt;
   const auto exactCommon = [&](const auto& output) -> const char* {
     if (!output.IsValid())
       return "COMPLETED_PUBLICATION_INVALID";
     if (output.source.IsValid())
       return "UNEXPECTED_SOURCE_LEVEL_IDENTITY";
-    if (output.logicalComposition != m_input.outputTransform.logicalComposition)
+    if (output.logicalComposition != input.outputTransform.logicalComposition)
       return "LOGICAL_COMPOSITION_MISMATCH";
     if (output.videoSourceIdentity != expectedSource)
       return "VIDEO_SOURCE_IDENTITY_MISMATCH";
@@ -3002,167 +3982,102 @@ VulkanRuntimeFrameCoordinator::ReconcileFusedOutput() noexcept
       return "WORK_TICKET_MISMATCH";
     if (output.fieldOutputOperation != expectedField)
       return "FIELD_OPERATION_MISMATCH";
-    if (output.guiContentIdentity != m_fusedExpectedGuiContent)
+    if (output.guiContentIdentity != transaction.expectedGuiContent)
       return "GUI_CONTENT_IDENTITY_MISMATCH";
     if (output.executionContext != m_composition->ExecutionContext() ||
         output.view.handle.executionContext != m_composition->ExecutionContext())
       return "EXECUTION_CONTEXT_MISMATCH";
-    if (output.outputTransformGeneration != m_input.outputTransformGeneration)
+    if (output.view.handle != transaction.outputHandle)
+      return "OUTPUT_TARGET_IDENTITY_MISMATCH";
+    if (output.completion != transaction.completion)
+      return "COMPLETION_TOKEN_MISMATCH";
+    if (output.outputTransformGeneration != input.outputTransformGeneration)
       return "OUTPUT_TRANSFORM_GENERATION_MISMATCH";
-    if (output.view.extent.width != m_input.outputTransform.outputWidth ||
-        output.view.extent.height != m_input.outputTransform.outputHeight)
+    if (output.realizationGeneration != input.realizationGeneration)
+      return "REALIZATION_GENERATION_MISMATCH";
+    if (output.view.extent.width != input.outputTransform.outputWidth ||
+        output.view.extent.height != input.outputTransform.outputHeight)
       return "OUTPUT_EXTENT_MISMATCH";
     return nullptr;
   };
+
   const bool cancelledFirstCandidate =
-      !m_fusedOutputPq && m_firstCandidateSdrCancellationRequested &&
+      !transaction.pq && m_firstCandidateSdrCancellationRequested &&
       m_firstCandidateSdrObservationBinding &&
       m_firstCandidateSdrObservationBinding->IsValid() &&
-      !m_firstCandidateSdrPublishedBinding &&
-      !m_firstCandidateSdrPublication.Current();
-  const auto retireCancelledCandidatePublication = [&]() noexcept {
-    if (!cancelledFirstCandidate || !m_output ||
-        m_firstCandidateSdrObservationBinding == std::nullopt ||
-        m_output->Publication().ReaderCount() != 0 ||
-        !m_output->Publication().Current())
-      return false;
-    const auto& output = *m_output->Publication().Current();
-    if (const auto* const failure = exactCommon(output))
-    {
-      m_lastFusedOutputJoinFailureForDiagnostics = failure;
-      return false;
-    }
-    if (output.realizationGeneration != m_input.realizationGeneration ||
-        output.view.format != m_output->Targets().Format() ||
-        !m_output->Publication().Retire())
-      return false;
-
-    // Retire only after the fused completion and exact publication join above. No candidate
-    // publication, WSI permit, or native presentation is created for a superseded request.
-    m_fusedOutputPending = false;
-    m_fusedOutputPq = false;
-    m_fusedExpectedGuiContent.reset();
-    m_compositionDescriptor.reset();
-    m_firstCandidateSdrObservationBinding.reset();
-    m_firstCandidateSdrCancellationRequested = false;
-    m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
-    if (!ActivatePendingVideoGraph())
-    {
-      m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
-      return false;
-    }
-    return true;
+      !m_firstCandidateSdrPublishedBinding && !m_firstCandidateSdrPublication.Current();
+  const auto failJoin = [&](const char* failure) noexcept {
+    m_lastFusedOutputJoinFailureForDiagnostics = failure;
+    CLog::Log(LOGERROR,
+              "VULKAN_FUSED_OUTPUT result=REJECTED boundary=COMPLETED_PUBLICATION_JOIN "
+              "reason={} transaction={} source={}:{}:{} ticket={} pq={} realization={} "
+              "runtime={}",
+              failure, transaction.identity, expectedSource ? expectedSource->epoch : 0,
+              expectedSource ? expectedSource->sequence : 0,
+              expectedSource ? expectedSource->timelineGeneration : 0,
+              expectedTicket ? expectedTicket->identity.value : 0, transaction.pq,
+              input.realizationGeneration,
+              expectedTicket ? expectedTicket->runtimeGeneration : 0);
+    return VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
   };
 
-  const auto progress = m_fusedOutputPq ? m_pqOutput->ReconcileFused()
-                                         : m_output->ReconcileFused();
-  if (progress == VulkanFusedOutputProgressStatus::PENDING)
-    return m_state;
-  if (progress == VulkanFusedOutputProgressStatus::PUBLICATION_OCCUPIED)
-  {
-    if (retireCancelledCandidatePublication())
-      return m_state;
-    return m_state;
-  }
-  if (progress != VulkanFusedOutputProgressStatus::COMPLETE)
-  {
-    m_lastFusedOutputJoinFailureForDiagnostics =
-        progress == VulkanFusedOutputProgressStatus::INVALID_INPUT
-            ? "FUSED_GRAPH_RECONCILE_INVALID_INPUT"
-            : "FUSED_GRAPH_RECONCILE_EXECUTION_FAILED";
-    if (!m_fusedOutputPq && m_output)
-      m_lastFusedOutputJoinFailureForDiagnostics =
-          m_output->LastFusedReconcileFailureForDiagnostics();
-    CLog::Log(LOGERROR,
-              "VULKAN_FUSED_OUTPUT result=REJECTED boundary=GRAPH_RECONCILE "
-              "reason={} progress={} executorState={} outputLease={} completedResult={} "
-              "publicationCurrent={} pq={}",
-              m_lastFusedOutputJoinFailureForDiagnostics, static_cast<int>(progress),
-              static_cast<int>(m_fusedOutputPq ? m_pqOutput->FusedExecutor()->State()
-                                               : m_output->FusedExecutor().State()),
-              m_fusedOutputPq ? m_pqOutput->FusedExecutor()->HasOutputLease()
-                              : m_output->FusedExecutor().HasOutputLease(),
-              m_fusedOutputPq ? m_pqOutput->FusedExecutor()->HasCompletedResult()
-                              : m_output->FusedExecutor().HasCompletedResult(),
-              m_fusedOutputPq ? m_pqOutput->Publication().HasCurrent()
-                              : m_output->Publication().Current().has_value(),
-              m_fusedOutputPq);
-    auto* const executor = m_fusedOutputPq ? m_pqOutput->FusedExecutor()
-                                          : &m_output->FusedExecutor();
-    if (executor->State() == VulkanFusedOutputExecutorStatus::CONTAINED)
-      m_composition->ContainDescriptorAfterIssue(std::move(m_compositionDescriptor),
-                                                 executor->AcceptedCompletion());
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
-  }
-
-  const char* exactFailure{};
-  if (m_fusedOutputPq)
+  if (transaction.pq)
   {
     const auto& publication = m_pqOutput->Publication().Current();
-    exactFailure = publication ? exactCommon(*publication) : "PQ_PUBLICATION_ABSENT";
-    if (!exactFailure && publication->realizationGeneration != m_input.realizationGeneration)
-      exactFailure = "REALIZATION_GENERATION_MISMATCH";
-    if (!exactFailure && publication->candidate != m_pqOutput->CandidateIdentity())
-      exactFailure = "CANDIDATE_IDENTITY_MISMATCH";
-    if (!exactFailure && publication->runtimeGeneration != m_pqOutput->RuntimeGeneration())
-      exactFailure = "RUNTIME_GENERATION_MISMATCH";
-    if (!exactFailure && publication->transfer != m_input.outputTransform.transfer)
-      exactFailure = "TRANSFER_MISMATCH";
-    if (!exactFailure && publication->primaries != m_input.outputTransform.primaries)
-      exactFailure = "PRIMARIES_MISMATCH";
-    if (!exactFailure && publication->range != m_input.outputTransform.range)
-      exactFailure = "RANGE_MISMATCH";
-    if (exactFailure && publication)
+    const char* failure = publication ? exactCommon(*publication) : "PQ_PUBLICATION_ABSENT";
+    if (!failure && transaction.pqPublicationReservation &&
+        publication->ExactPresentationOutputIdentity() != transaction.pqPublicationReservation)
+      failure = "PQ_RESERVED_PUBLICATION_IDENTITY_MISMATCH";
+    if (!failure && publication->candidate != m_pqOutput->CandidateIdentity())
+      failure = "CANDIDATE_IDENTITY_MISMATCH";
+    if (!failure && publication->runtimeGeneration != m_pqOutput->RuntimeGeneration())
+      failure = "RUNTIME_GENERATION_MISMATCH";
+    if (!failure && publication->transfer != input.outputTransform.transfer)
+      failure = "TRANSFER_MISMATCH";
+    if (!failure && publication->primaries != input.outputTransform.primaries)
+      failure = "PRIMARIES_MISMATCH";
+    if (!failure && publication->range != input.outputTransform.range)
+      failure = "RANGE_MISMATCH";
+    if (failure)
     {
+      if (!publication)
+        return failJoin(failure);
       auto invalid = m_pqOutput->Publication().Take();
-      if (invalid && invalid->lease.IsValid())
-        static_cast<void>(invalid->lease.RetireComplete());
+      if (!invalid)
+        return failJoin(failure);
+      transaction.outputPublished = false;
+      if (invalid->lease.IsValid() &&
+          invalid->lease.RetireComplete() == VulkanOutputTargetPoolStatus::RETIRED)
+        return failJoin(failure);
+      transaction.pqOutputForRetirement.emplace(std::move(*invalid));
+      return failJoin(failure);
     }
   }
   else
   {
     const auto& publication = m_output->Publication().Current();
-    exactFailure = publication ? exactCommon(*publication) : "SDR_PUBLICATION_ABSENT";
-    if (!exactFailure && publication->realizationGeneration != m_input.realizationGeneration)
-      exactFailure = "REALIZATION_GENERATION_MISMATCH";
-    if (!exactFailure && publication->view.format != m_output->Targets().Format())
-      exactFailure = "OUTPUT_FORMAT_MISMATCH";
-    if (exactFailure && publication)
-      static_cast<void>(m_output->Publication().Retire());
-  }
-  if (exactFailure)
-  {
-    m_lastFusedOutputJoinFailureForDiagnostics = exactFailure;
-    CLog::Log(LOGERROR,
-              "VULKAN_FUSED_OUTPUT result=REJECTED boundary=COMPLETED_PUBLICATION_JOIN "
-              "reason={} source={}:{}:{} ticket={} pq={} realization={} runtime={}",
-              exactFailure, expectedSource ? expectedSource->epoch : 0,
-              expectedSource ? expectedSource->sequence : 0,
-              expectedSource ? expectedSource->timelineGeneration : 0,
-              expectedTicket ? expectedTicket->identity.value : 0, m_fusedOutputPq,
-              m_input.realizationGeneration,
-              m_pqOutput ? m_pqOutput->RuntimeGeneration()
-                         : (expectedTicket ? expectedTicket->runtimeGeneration : 0));
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::OUTPUT_FAILED;
+    const char* failure = publication ? exactCommon(*publication) : "SDR_PUBLICATION_ABSENT";
+    if (!failure && publication->view.format != m_output->Targets().Format())
+      failure = "OUTPUT_FORMAT_MISMATCH";
+    if (failure)
+    {
+      if (publication && m_output->Publication().Retire())
+        transaction.outputPublished = false;
+      return failJoin(failure);
+    }
   }
 
   if (cancelledFirstCandidate)
   {
-    if (retireCancelledCandidatePublication())
-      return m_state;
-    // A publication reader is a real output-use obligation. Keep the completed transaction
-    // owned and let the next owner opportunity retry after that reader releases it.
-    return m_state;
+    if (!m_output || m_firstCandidateSdrObservationBinding == std::nullopt ||
+        m_output->Publication().ReaderCount() != 0 ||
+        !m_output->Publication().Retire())
+      return VulkanRuntimeFrameCoordinatorStatus::PENDING;
+    transaction.outputPublished = false;
+    m_firstCandidateSdrObservationBinding.reset();
+    m_firstCandidateSdrCancellationRequested = false;
   }
-
-  m_fusedOutputPending = false;
-  m_fusedOutputPq = false;
-  m_fusedExpectedGuiContent.reset();
-  m_compositionDescriptor.reset();
-  m_state = VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
-  if (!ActivatePendingVideoGraph())
-    return m_state = VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED;
-  return m_state;
+  return VulkanRuntimeFrameCoordinatorStatus::COMPLETE;
 }
 
 bool VulkanRuntimeFrameCoordinator::HasValidPendingTransaction() const noexcept
@@ -3173,30 +4088,34 @@ bool VulkanRuntimeFrameCoordinator::HasValidPendingTransaction() const noexcept
   if (!m_composition || m_state != VulkanRuntimeFrameCoordinatorStatus::PENDING)
     return false;
 
-  const bool fusedGuiOnlyInput =
-      m_fusedOutputPending && m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING &&
-      m_input.compositionMode == VulkanCompositionMode::GUI_ONLY && !m_input.videoExpected &&
-      !m_input.videoFrame && m_input.outputTransform.IsValid() &&
-      m_input.outputTransform.logicalComposition &&
-      m_input.outputTransformGeneration != 0 && m_input.realizationGeneration != 0 &&
-      m_fusedExpectedGuiContent && m_fusedExpectedGuiContent->IsValid();
+  const auto* const transaction = OldestPendingFusedTransaction();
+  const bool fusedGuiOnlyInput = transaction && PendingFusedTransactionCount() == 1 &&
+      m_state == VulkanRuntimeFrameCoordinatorStatus::PENDING &&
+      transaction->input.compositionMode == VulkanCompositionMode::GUI_ONLY &&
+      !transaction->input.videoExpected && !transaction->input.videoFrame &&
+      transaction->input.outputTransform.IsValid() &&
+      transaction->input.outputTransform.logicalComposition &&
+      transaction->input.outputTransformGeneration != 0 &&
+      transaction->input.realizationGeneration != 0 &&
+      transaction->expectedGuiContent && transaction->expectedGuiContent->IsValid();
   const bool fusedDomainMatches =
-      m_fusedOutputPq
-          ? m_pqOutput && m_input.outputTransform.surfaceEncoding ==
+      transaction && transaction->pq
+          ? m_pqOutput && transaction->input.outputTransform.surfaceEncoding ==
                               KODI::VIDEO::OutputSurfaceEncoding::PQ
-          : m_output && m_input.outputTransform.surfaceEncoding ==
+          : m_output && transaction && transaction->input.outputTransform.surfaceEncoding ==
                             KODI::VIDEO::OutputSurfaceEncoding::SDR;
   const auto* fusedExecutor =
-      m_fusedOutputPq ? (m_pqOutput ? m_pqOutput->FusedExecutor() : nullptr)
-                      : (m_output ? &m_output->FusedExecutor() : nullptr);
+      transaction && transaction->pq
+          ? (m_pqOutput ? m_pqOutput->FusedExecutor(transaction->outputLane) : nullptr)
+          : (transaction && m_output ? m_output->FusedExecutor(transaction->outputLane) : nullptr);
   const bool fusedExecutorOwnsExactInput =
-      fusedGuiOnlyInput && fusedExecutor &&
+      fusedGuiOnlyInput && fusedExecutor && transaction->expectedGuiContent &&
       ((fusedExecutor->State() == VulkanFusedOutputExecutorStatus::PENDING &&
         fusedExecutor->HasOutputLease() && fusedExecutor->CompletionToken().IsValid() &&
-        fusedExecutor->HasAcceptedGuiReadFor(*m_fusedExpectedGuiContent)) ||
+        fusedExecutor->HasAcceptedGuiReadFor(*transaction->expectedGuiContent)) ||
        (fusedExecutor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
         fusedExecutor->HasCompletedResult() &&
-        fusedExecutor->HasGuiLeaseFor(*m_fusedExpectedGuiContent)));
+        fusedExecutor->HasGuiLeaseFor(*transaction->expectedGuiContent)));
   return fusedGuiOnlyInput && fusedDomainMatches && fusedExecutorOwnsExactInput;
 }
 
@@ -3374,11 +4293,100 @@ bool VulkanRuntimeFrameCoordinator::CancelPendingVideoGraph(VulkanRuntimeVideoGr
   return true;
 }
 
+bool VulkanRuntimeFrameCoordinator::RevokePendingVideoTransactionsForDetach(
+    VulkanRuntimeVideoGraph& video) noexcept
+{
+  if (!m_composition || video.ExecutionContext() != m_composition->ExecutionContext())
+    return false;
+  // A queued graph attachment has no accepted source transaction in the active fused ledger;
+  // its preparation owner is drained immediately below this boundary by the runtime.
+  if (m_video != &video)
+    return m_pendingVideo == &video;
+
+  // Validate the whole bounded set before changing any record. Detachment revokes future
+  // publication of accepted source work, but does not release a GPU-referenced resource or
+  // rewrite a publication that already transferred to the output graph.
+  const auto matchesAcceptedExecution = [this, &video](
+      const PendingFusedOutputTransaction& transaction) noexcept {
+    if (!transaction.input.videoExpected || !transaction.input.videoFrame ||
+        !IsVideoCompositionMode(transaction.input.compositionMode) ||
+        !transaction.input.videoFrame->workTicket ||
+        !transaction.input.videoFrame->workTicket->IsValid() ||
+        transaction.input.videoFrame->workTicket->source !=
+            transaction.input.videoFrame->source ||
+        transaction.input.videoFrame->runtimeGeneration != video.RuntimeGeneration())
+      return false;
+
+    const auto& ticket = *transaction.input.videoFrame->workTicket;
+    const auto* const executor = transaction.pq
+                                     ? (m_pqOutput
+                                            ? m_pqOutput->FusedExecutor(transaction.outputLane)
+                                            : nullptr)
+                                     : (m_output ? m_output->FusedExecutor(transaction.outputLane)
+                                                 : nullptr);
+    if (!executor || !executor->VideoProviderMatches(&video))
+      return false;
+    if (transaction.completedForRetirement)
+      return transaction.completedForRetirement->videoSourceIdentity ==
+                 std::optional{transaction.input.videoFrame->source} &&
+             transaction.completedForRetirement->workTicket == std::optional{ticket} &&
+             transaction.completedForRetirement->view.handle == transaction.outputHandle &&
+             transaction.completedForRetirement->completion == transaction.completion;
+    if (executor->OutputHandle() != transaction.outputHandle ||
+        executor->CompletionToken() != transaction.completion ||
+        executor->AcceptedCompletion() != transaction.completionDependency ||
+        !transaction.completionDependency.IsValid() ||
+        transaction.completionDependency.Token() != transaction.completion)
+      return false;
+    if (executor->State() == VulkanFusedOutputExecutorStatus::PENDING)
+      return executor->HasAcceptedVideoRead(ticket, false);
+    return executor->State() == VulkanFusedOutputExecutorStatus::COMPLETE &&
+           executor->HasCompletedResult();
+  };
+
+  for (const auto& slot : m_fusedTransactions)
+  {
+    if (!slot || slot->outputPublished || slot->publicationRevokedForVideoDetach ||
+        !slot->input.videoExpected || !slot->input.videoFrame ||
+        !IsVideoCompositionMode(slot->input.compositionMode))
+      continue;
+    if (!matchesAcceptedExecution(*slot))
+    {
+      if (m_lastVideoDetachBlocker != 16)
+      {
+        const auto& frame = *slot->input.videoFrame;
+        CLog::Log(LOGERROR,
+                  "VULKAN-VIDEO-DETACH result=BLOCKED reason=FUSED_TRANSACTION_IDENTITY "
+                  "runtimeGeneration={} source={}:{}:{} ticket={} transaction={} lane={}",
+                  video.RuntimeGeneration(), frame.source.epoch, frame.source.sequence,
+                  frame.source.timelineGeneration,
+                  frame.workTicket ? frame.workTicket->identity.value : 0,
+                  slot->identity, slot->outputLane);
+        m_lastVideoDetachBlocker = 16;
+      }
+      return false;
+    }
+  }
+
+  for (auto& slot : m_fusedTransactions)
+  {
+    if (!slot || slot->outputPublished || slot->publicationRevokedForVideoDetach ||
+        !slot->input.videoExpected || !slot->input.videoFrame ||
+        !IsVideoCompositionMode(slot->input.compositionMode))
+      continue;
+    slot->publicationRevokedForVideoDetach = true;
+  }
+  if (m_lastVideoDetachBlocker == 16)
+    m_lastVideoDetachBlocker = -1;
+  return true;
+}
+
 int VulkanRuntimeFrameCoordinator::VideoGraphDetachBlockerForDiagnostics(
     const VulkanRuntimeVideoGraph& video) const noexcept
 {
-  const auto* normal = m_pqOutput ? m_pqOutput->FusedExecutor()
-                                  : (m_output ? &m_output->FusedExecutor() : nullptr);
+  const auto* normal = m_pqOutput ? m_pqOutput->ActiveNormalExecutorForDiagnostics()
+                                  : (m_output ? m_output->ActiveNormalExecutorForDiagnostics()
+                                              : nullptr);
   const auto* preparation = m_pqOutput ? m_pqOutput->FusedPreparationExecutor()
                                        : (m_output ? &m_output->FusedPreparationExecutor() : nullptr);
   return
@@ -3401,8 +4409,9 @@ bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGra
   {
     if (m_lastVideoDetachBlocker != blocker)
     {
-      const auto* normal = m_pqOutput ? m_pqOutput->FusedExecutor()
-                                     : (m_output ? &m_output->FusedExecutor() : nullptr);
+      const auto* normal = m_pqOutput ? m_pqOutput->ActiveNormalExecutorForDiagnostics()
+                                     : (m_output ? m_output->ActiveNormalExecutorForDiagnostics()
+                                                 : nullptr);
       const auto* preparation = m_pqOutput ? m_pqOutput->FusedPreparationExecutor()
                                            : (m_output ? &m_output->FusedPreparationExecutor() : nullptr);
       KODI_VIDEO_DIAGNOSTIC_LOG(

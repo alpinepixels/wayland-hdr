@@ -79,6 +79,36 @@ TEST(VulkanOperationOrderGateTest, LeaseOperationWaitsForTheExactHolderToRelease
   EXPECT_FALSE(gate.IsHeld());
 }
 
+TEST(VulkanOperationOrderGateTest, ContestedOwnerWakeIsConsumedByExactlyOneRelease)
+{
+  VulkanOperationOrderGate gate;
+  EXPECT_FALSE(gate.RequestReleaseWake());
+  ASSERT_TRUE(gate.TryAcquire());
+  EXPECT_TRUE(gate.RequestReleaseWake());
+  EXPECT_TRUE(gate.RequestReleaseWake());
+  EXPECT_TRUE(gate.Release());
+  EXPECT_FALSE(gate.RequestReleaseWake());
+  ASSERT_TRUE(gate.TryAcquire());
+  EXPECT_FALSE(gate.Release());
+}
+
+TEST(VulkanOperationOrderGateTest, ReleaseRacingWakeRegistrationCannotLoseTheWake)
+{
+  VulkanOperationOrderGate gate;
+  for (int i = 0; i < 256; ++i)
+  {
+    ASSERT_TRUE(gate.TryAcquire());
+    bool registered{};
+    std::thread requester([&] { registered = gate.RequestReleaseWake(); });
+    const bool releaseWake = gate.Release();
+    requester.join();
+    // Exactly one side must arrange a wake: a registered release, or the
+    // requester after the release has already won.
+    EXPECT_EQ(registered, releaseWake);
+    EXPECT_FALSE(gate.IsHeld());
+  }
+}
+
 // Models the production shape: the producer thread reserves targets under nonblocking claims
 // (growing a vector, which reallocates), while the composition thread walks the same records
 // through lease operations. Under the gate the walker never observes a container mid-change;

@@ -8,6 +8,56 @@
 
 namespace KODI::RENDERING::VULKAN
 {
+// The caller retains the exact acquired WSI image and the scheduler permit. A
+// rejected copy has no issued GPU work; containment must retain the recording
+// and image until authoritative recovery. Neither result grants native issue.
+class VulkanRuntimeFrameCoordinator;
+struct VulkanPendingFusedVideoOutputRead;
+enum class VulkanPendingPqNativeCopyStatus
+{
+  REJECTED,
+  SUBMITTED,
+  CONTAINED,
+};
+struct VulkanPendingPqNativeCopyResult
+{
+  VulkanPendingPqNativeCopyStatus status{VulkanPendingPqNativeCopyStatus::REJECTED};
+  VulkanCommandRecording recording;
+  VulkanAcceptedTransferContinuation accepted;
+  VulkanCompletionToken presentationCompletion;
+  std::optional<KODI::VIDEO::VideoPresentationPermit> permit;
+  VulkanWaylandAcquiredImage acquired;
+  bool nativeIssueAttempted{};
+};
+
+//! Owner-serialized copy of a reserved, still-pending PQ producer into an exact
+//! ready WSI acquire. Never calls vkQueuePresentKHR or publishes completed pixels.
+[[nodiscard]] VulkanPendingPqNativeCopyResult SubmitPendingPqNativeCopy(
+    VulkanRuntimeFrameCoordinator& coordinator,
+    const VulkanPendingFusedVideoOutputRead& binding,
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+    const VulkanWaylandOutputRealization& realization,
+    VulkanWaylandSwapchain& swapchain, VulkanWaylandFrameLifecycle& lifecycle,
+    const VulkanWaylandAcquiredImage& acquired, VulkanCommandPool& commands,
+    VulkanCompletionAuthority& completion, VulkanWaylandPresentationNativeApi api,
+    VulkanCommandOrigin origin = {}) noexcept;
+
+//! Issue only the exact already-submitted dependent copy. The scheduler's
+//! begin/finish callbacks remain authoritative. The caller owns copy settlement
+//! and WSI retirement even when issue is denied or the native result is uncertain.
+[[nodiscard]] VulkanWaylandPresentationStatus IssuePendingPqNativeCopy(
+    VulkanPendingPqNativeCopyResult& copy,
+    const KODI::VIDEO::VideoPresentationPermit& permit,
+    const KODI::VIDEO::VideoPresentationPermitCallbacks& callbacks,
+    VulkanWaylandSwapchain& swapchain, VulkanWaylandFrameLifecycle& lifecycle,
+    VulkanQueueAuthority& queueAuthority, VulkanQueueCoordinate presentQueue,
+    const VulkanWaylandAcquiredImage& acquired,
+    VulkanWaylandPresentOperation& operation,
+    const VulkanWaylandNativeFeedbackOwner& feedbackOwner = {},
+    const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>&
+        beforeNativePresent = {}) noexcept;
+
 //! The completed PQ image remains owned by this executor until its exact copy submission completes.
 //! The copy is representation-preserving; this class performs no color or signal conversion.
 class VulkanPqWaylandPresentationExecutor final

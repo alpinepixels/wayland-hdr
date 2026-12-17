@@ -552,6 +552,21 @@ public:
       const VulkanNativeRuntimeRecipe& recipe,
       const VulkanNativeRuntimeSnapshot& snapshot,
       VulkanRuntimeBundle* predecessor) noexcept = 0;
+  //! Reconcile platform-owned target nomination before an ordinary replacement build.
+  //! False defers construction; this grants neither execution nor presentation authority.
+  [[nodiscard]] virtual bool EnsureReplacementPresentationTarget(
+      const VulkanNativeRuntimeRecipe&, const VulkanNativeRuntimeSnapshot&,
+      const VulkanRuntimeBundle*) noexcept
+  {
+    return true;
+  }
+  //! Retry the platform's existing exact GUI geometry supersession after consumed
+  //! DISCARDED feedback and independently observed native resource terminality.
+  [[nodiscard]] virtual bool RetryDiscardedGuiGeometrySupersession(
+      const VulkanNativeRuntimeSnapshot&) noexcept
+  {
+    return false;
+  }
   //! A capability query: true only when candidate-local preparation can coexist with
   //! this active runtime without changing any current presentation/resource authority.
   [[nodiscard]] virtual bool CanPrepareSuccessorWhileActive(

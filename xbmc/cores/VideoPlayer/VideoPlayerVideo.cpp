@@ -1630,14 +1630,30 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(VideoPicture* p
   m_renderManager.PublishQualifiedRuntimeContentRequirement(*pPicture, colorPolicy);
 
   m_renderManager.HandleGUIRenderStarvation();
+  // Timestamp-qualified ordinary progressive output can shed an expired decoded picture
+  // under established backend pressure without dropping compressed reference packets.
+  const bool allowBackendPictureDeadline =
+      m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_speed == DVD_PLAYSPEED_NORMAL &&
+      !m_paused && !m_stalled && !forceNextPicture && !frameAdvance && !m_bFpsInvalid &&
+      !m_hints.vfr && !m_hints.stills && m_pendingVideoStartTimestamp.has_value() &&
+      pPicture->sourceScanState.IsScanQualified() &&
+      pPicture->sourceScanState.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
+      pPicture->iRepeatPicture == 0.0 && m_messageQueue.GetDataSize() > 0;
   const CRenderManager::BufferWaitOutcome waitOutcome = m_renderManager.WaitForBuffer(
       m_bAbortOutput, maxWaitTime, [this]() { return m_messageQueue.HasPriorityMessages(); },
-      pPicture->identity, presentationRequest, pPicture, &colorPolicy);
+      pPicture->identity, presentationRequest, pPicture, &colorPolicy,
+      allowBackendPictureDeadline);
   if (!outputAdmission)
   {
     if (waitOutcome.reservation.IsValid())
       m_renderManager.CancelPresentation(waitOutcome.reservation);
     pPicture->Reset();
+    return OUTPUT_DROPPED;
+  }
+
+  if (waitOutcome.result == CRenderManager::BufferWaitResult::BACKEND_PICTURE_EXPIRED)
+  {
+    m_droppingStats.AddOutputDropGain(pPicture->pts, 1);
     return OUTPUT_DROPPED;
   }
 

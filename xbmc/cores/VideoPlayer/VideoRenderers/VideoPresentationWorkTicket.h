@@ -65,6 +65,7 @@ enum class VideoPresentationEligibilityReason
   TIMELINE_INVALIDATED,
   OUTPUT_MISMATCH,
   OUTPUT_FRONTIER_REJECTED,
+  SCHEDULER_RETAINED_OUTPUT_PENDING,
 };
 
 //! Native acquired-image identity, not a retained output-pool publication.
@@ -83,6 +84,13 @@ struct VideoPresentationDirectOutputIdentity
   }
   bool operator==(const VideoPresentationDirectOutputIdentity&) const = default;
 };
+
+[[nodiscard]] constexpr bool IsSchedulerRetainedPresentationReason(
+    VideoPresentationEligibilityReason reason) noexcept
+{
+  return reason == VideoPresentationEligibilityReason::SCHEDULER_RETAINED_NEAR_DUE ||
+         reason == VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING;
+}
 
 struct VideoPresentationOutputIdentity
 {

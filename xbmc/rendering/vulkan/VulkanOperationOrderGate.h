@@ -30,9 +30,9 @@ public:
   //! Nonblocking. Fails while held by any thread, including the caller.
   [[nodiscard]] bool TryAcquire() noexcept
   {
-    bool expected = false;
-    if (!m_active.compare_exchange_strong(expected, true, std::memory_order_acquire,
-                                          std::memory_order_relaxed))
+    unsigned expected = 0;
+    if (!m_state.compare_exchange_strong(expected, HELD, std::memory_order_acquire,
+                                         std::memory_order_relaxed))
       return false;
     m_owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
     return true;
@@ -46,36 +46,63 @@ public:
       return false;
     for (;;)
     {
-      bool expected = false;
-      if (m_active.compare_exchange_weak(expected, true, std::memory_order_acquire,
-                                         std::memory_order_relaxed))
+      unsigned expected = 0;
+      if (m_state.compare_exchange_strong(expected, HELD, std::memory_order_acquire,
+                                           std::memory_order_relaxed))
         break;
-      // Blocks until the current holder's Release() changes the flag. No timeout.
-      m_active.wait(true, std::memory_order_relaxed);
+      // Blocks until the held state changes. No timeout. A wake-request bit
+      // carries no ownership and does not authorize entry.
+      m_state.wait(expected, std::memory_order_relaxed);
     }
     m_owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
     return true;
   }
 
-  void Release() noexcept
+  //! Arm a one-shot release wake for a contested owner operation. True means
+  //! the current (or a subsequently acquired) holder owns the notification;
+  //! false means no holder remains and the requester must arrange its own wake.
+  //! The bit and ownership share one atomic state so release cannot slip
+  //! between the held check and registration.
+  [[nodiscard]] bool RequestReleaseWake() noexcept
   {
-    m_owner.store(std::thread::id{}, std::memory_order_relaxed);
-    m_active.store(false, std::memory_order_release);
-    m_active.notify_all();
+    unsigned state = m_state.load(std::memory_order_acquire);
+    while ((state & HELD) != 0)
+    {
+      if ((state & RELEASE_WAKE) != 0)
+        return true;
+      if (m_state.compare_exchange_weak(state, state | RELEASE_WAKE,
+                                        std::memory_order_acq_rel, std::memory_order_acquire))
+        return true;
+    }
+    return false;
   }
 
-  [[nodiscard]] bool IsHeld() const noexcept { return m_active.load(std::memory_order_acquire); }
+  //! Return true exactly once for an armed owner wake. Notify outside the
+  //! operation order; this is CPU progress evidence, never GPU completion.
+  bool Release() noexcept
+  {
+    m_owner.store(std::thread::id{}, std::memory_order_relaxed);
+    const auto state = m_state.exchange(0, std::memory_order_acq_rel);
+    m_state.notify_all();
+    return (state & RELEASE_WAKE) != 0;
+  }
+
+  [[nodiscard]] bool IsHeld() const noexcept
+  {
+    return (m_state.load(std::memory_order_acquire) & HELD) != 0;
+  }
 
   //! Only the holding thread stores its own id, and it clears it before releasing, so a thread
   //! can observe its own id here only while it is the holder.
   [[nodiscard]] bool HeldByCurrentThread() const noexcept
   {
-    return m_active.load(std::memory_order_acquire) &&
-           m_owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
+    return IsHeld() && m_owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
   }
 
 private:
-  std::atomic_bool m_active{false};
+  static constexpr unsigned HELD = 1;
+  static constexpr unsigned RELEASE_WAKE = 2;
+  std::atomic<unsigned> m_state{0};
   std::atomic<std::thread::id> m_owner{};
 };
 } // namespace KODI::RENDERING::VULKAN

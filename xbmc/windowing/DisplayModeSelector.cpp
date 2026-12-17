@@ -666,7 +666,14 @@ PhysicalDisplayModeSelectionDecision SelectQualifiedPhysicalDisplayMode(
   const auto whitelistCandidateStatus = [&](const QualifiedPhysicalDisplayMode& mode)
   {
     if (policy.whitelistEligibility == VideoModeWhitelistEligibility::NOT_CONFIGURED)
-      return WhitelistCandidateStatus::ALLOWED;
+    {
+      // Automatic refresh adjustment is refresh-only unless the user explicitly
+      // authorises another geometry in the whitelist. Qualify geometry before
+      // cadence selection: an exact lower-resolution cadence must not displace
+      // a retained desktop mode merely because its cadence is unmatched.
+      return IsCurrentGeometry(mode, currentMode) ? WhitelistCandidateStatus::ALLOWED
+                                                 : WhitelistCandidateStatus::NOT_ALLOWED;
+    }
     if (policy.whitelistEligibility != VideoModeWhitelistEligibility::ELIGIBLE)
       return WhitelistCandidateStatus::NOT_ALLOWED;
 
