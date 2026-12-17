@@ -247,7 +247,7 @@ public:
     const auto* provenance = GetFFmpegVideoPacketProvenance(packet.opaque_ref);
     ASSERT_NE(provenance, nullptr);
     if (provenance)
-      decoder.RecordLayeredRecoveryFact(packet, *provenance);
+      static_cast<void>(decoder.RecordLayeredRecoveryFact(packet, *provenance));
   }
 };
 

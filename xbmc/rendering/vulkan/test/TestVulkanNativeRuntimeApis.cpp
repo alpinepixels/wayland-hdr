@@ -192,11 +192,13 @@ TEST(VulkanNativeRuntimeApisTest, CompositionDescriptorLayoutDoesNotRequireGraph
     const auto layout = CreateVulkanCompositionDescriptorLayout(device, mode, api);
     ASSERT_NE(layout, VK_NULL_HANDLE);
     ASSERT_EQ(state.bindings.size(), VulkanCompositionDescriptorSamplersPerSet(mode));
-    EXPECT_EQ(state.bindings.front().binding,
-              mode == VulkanCompositionMode::GUI_ONLY ? VULKAN_COMPOSITION_GUI_BINDING
-                                                     : VULKAN_COMPOSITION_VIDEO_BINDING);
+    EXPECT_EQ(state.bindings.front().binding, mode == VulkanCompositionMode::GUI_ONLY
+                                                  ? VULKAN_COMPOSITION_GUI_BINDING
+                                                  : VULKAN_COMPOSITION_VIDEO_BINDING);
     if (mode == VulkanCompositionMode::VIDEO_GUI)
+    {
       EXPECT_EQ(state.bindings.back().binding, VULKAN_COMPOSITION_GUI_BINDING);
+    }
     for (const auto& binding : state.bindings)
     {
       EXPECT_EQ(binding.descriptorType, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);

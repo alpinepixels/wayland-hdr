@@ -2,14 +2,22 @@
 set -euo pipefail
 
 TOOL_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
-KODI_BUILD_DIR=${KODI_BUILD_DIR:-/home/dana/kodi-wayland-hdr-build}
-GAMESCOPE=${GAMESCOPE_BIN:-/home/dana/build/gamescope-stock-3.17.0-test/src/gamescope}
+KODI_SOURCE="$(cd -- "$TOOL_DIR/../../.." && pwd -P)"
+KODI_BUILD_DIR=${KODI_BUILD_DIR:-$KODI_SOURCE/build}
+GAMESCOPE=${GAMESCOPE_BIN:-$(command -v gamescope || true)}
 KODI_BIN=${KODI_BIN:-$KODI_BUILD_DIR/kodi.bin}
 KODI_LAUNCHER="$TOOL_DIR/run-kodi.sh"
 PATCH_SHA="$(sha256sum "$TOOL_DIR/gamescope-3.17.0-native-wayland-hdr-wsi.patch" | awk '{print $1}')"
 PATCH_ID="${PATCH_SHA:0:12}"
 WSI_PREFIX="$KODI_BUILD_DIR/gamescope-wsi-native-wayland-3.17.0-$PATCH_ID/app"
-DESKTOP_DIR=${QUALIFICATION_LOG_DIR:-/home/dana/Desktop}
+DESKTOP_DIR=${QUALIFICATION_LOG_DIR:-${XDG_DESKTOP_DIR:-}}
+if [[ -z "$DESKTOP_DIR" ]]; then
+  if command -v xdg-user-dir >/dev/null 2>&1; then
+    DESKTOP_DIR=$(xdg-user-dir DESKTOP)
+  else
+    DESKTOP_DIR="$HOME/Desktop"
+  fi
+fi
 STAMP="$(date +%Y%m%d-%H%M%S)"
 PREFIX="$DESKTOP_DIR/kodi-native-wayland-frog-$STAMP"
 GAMESCOPE_LOG="$PREFIX-gamescope.log"
@@ -22,7 +30,8 @@ fail() {
   exit 1
 }
 
-[[ -x "$GAMESCOPE" ]] || fail "stock Gamescope binary not found: $GAMESCOPE"
+[[ -n "$GAMESCOPE" && -x "$GAMESCOPE" ]] ||
+  fail "stock Gamescope binary not found; set GAMESCOPE_BIN or add gamescope to PATH"
 [[ -x "$KODI_BIN" ]] || fail "Kodi binary not found: $KODI_BIN"
 [[ -x "$KODI_LAUNCHER" ]] || fail "Kodi WSI launcher is not executable: $KODI_LAUNCHER"
 [[ -d "$KODI_BUILD_DIR" ]] || fail "Kodi build directory is missing"

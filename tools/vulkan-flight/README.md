@@ -551,7 +551,7 @@ HDR bits are client-observed colour-manager capabilities; `effective_kodi_hdr_en
 Kodi policy snapshot, not a direct KWin or display-panel HDR-mode observation.
 
 The same profile writes `video_color_policy_decisions.csv` with the exact per-source
-`hdrOutputPreference`, `display.hdrEnabled`, tone-map method and `CanToneMap()` evaluation/result,
+`hdrOutputPreference`, `display.hdrOutputRouteEnabled`, tone-map method and `CanToneMap()` evaluation/result,
 alongside source and policy generations and the selected route. It also writes
 `wayland_image_description_presentations.csv`: the full candidate image-description identity
 when attachment reaches `MARSHALLED`, then its exact identity binding to feedback ID and WSI

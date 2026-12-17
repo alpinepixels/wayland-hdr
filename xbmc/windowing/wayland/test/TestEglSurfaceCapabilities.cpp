@@ -2218,9 +2218,9 @@ TEST(TestW3B2C1Publication, EquivalentRequeryPreservesSemanticGeneration)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto a = W3CObservation(1, 1, false);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
-             a, W3CDeliver(W3CChange::AVAILABLE, a), W3CProfile);
-  pub.Update(W3CQuery(W3CStatus::QUERYING, 1, 2), std::nullopt, {}, W3CProfile);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), a,
+                               W3CDeliver(W3CChange::AVAILABLE, a), W3CProfile));
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::QUERYING, 1, 2), std::nullopt, {}, W3CProfile));
   EXPECT_EQ(pub.GetSnapshot().freshness, W3CFreshness::REFRESHING);
   const auto b = W3CObservation(1, 2, false);
   const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 2), b, {}, W3CProfile);
@@ -2237,14 +2237,14 @@ TEST(TestW3B2C1Publication, LiveSdrHdrSdrChangesAreSeparate)
   const auto sdr1 = W3CObservation(1, 1, false);
   const auto hdr = W3CObservation(1, 2, true);
   const auto sdr2 = W3CObservation(1, 3, false);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
-             sdr1, W3CDeliver(W3CChange::AVAILABLE, sdr1), W3CProfile);
-  const auto b = pub.Update(W3CQuery(W3CStatus::READY, 1, 2),
-                            hdr, W3CDeliver(W3CChange::CHANGED, hdr), W3CProfile);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), sdr1,
+                               W3CDeliver(W3CChange::AVAILABLE, sdr1), W3CProfile));
+  const auto b = pub.Update(W3CQuery(W3CStatus::READY, 1, 2), hdr,
+                            W3CDeliver(W3CChange::CHANGED, hdr), W3CProfile);
   EXPECT_EQ(b.result.classification, W3CClass::HDR_CLASSIFIED);
   EXPECT_EQ(b.semanticGeneration, 2u);
-  const auto c = pub.Update(W3CQuery(W3CStatus::READY, 1, 3),
-                            sdr2, W3CDeliver(W3CChange::CHANGED, sdr2), W3CProfile);
+  const auto c = pub.Update(W3CQuery(W3CStatus::READY, 1, 3), sdr2,
+                            W3CDeliver(W3CChange::CHANGED, sdr2), W3CProfile);
   EXPECT_EQ(c.result.classification, W3CClass::SDR_CLASSIFIED);
   EXPECT_EQ(c.semanticGeneration, 3u);
 }
@@ -2253,10 +2253,9 @@ TEST(TestW3B2C1Publication, RefreshDoesNotInventSdr)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto o = W3CObservation(1, 1, true);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
-             o, W3CDeliver(W3CChange::AVAILABLE, o), W3CProfile);
-  const auto s = pub.Update(W3CQuery(W3CStatus::QUERYING, 1, 2),
-                            std::nullopt, {}, W3CProfile);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o,
+                               W3CDeliver(W3CChange::AVAILABLE, o), W3CProfile));
+  const auto s = pub.Update(W3CQuery(W3CStatus::QUERYING, 1, 2), std::nullopt, {}, W3CProfile);
   EXPECT_EQ(s.result.classification, W3CClass::HDR_CLASSIFIED);
   EXPECT_EQ(s.freshness, W3CFreshness::REFRESHING);
   EXPECT_EQ(s.semanticGeneration, 1u);
@@ -2266,15 +2265,14 @@ TEST(TestW3B2C1Publication, FailureRevokesOnce)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto o = W3CObservation(1, 1, true);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
-             o, W3CDeliver(W3CChange::AVAILABLE, o), W3CProfile);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o,
+                               W3CDeliver(W3CChange::AVAILABLE, o), W3CProfile));
   const auto a = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2), std::nullopt,
                             {W3CChange::REVOKED, std::nullopt}, W3CProfile);
   EXPECT_EQ(a.result.classification, W3CClass::NO_OBSERVATION);
   EXPECT_EQ(a.freshness, W3CFreshness::NO_OBSERVATION);
   EXPECT_EQ(a.semanticGeneration, 2u);
-  const auto b = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2), std::nullopt,
-                            {}, W3CProfile);
+  const auto b = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2), std::nullopt, {}, W3CProfile);
   EXPECT_EQ(b.semanticGeneration, 2u);
 }
 
@@ -2282,17 +2280,16 @@ TEST(TestW3B2C1Publication, OutputReplacementMarksOldObservation)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto old = W3CObservation(1, 1, true);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
-             old, W3CDeliver(W3CChange::AVAILABLE, old), W3CProfile);
-  const auto s = pub.Update(W3CQuery(W3CStatus::QUERYING, 2, 2, 65),
-                            std::nullopt, {}, W3CProfile);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), old,
+                               W3CDeliver(W3CChange::AVAILABLE, old), W3CProfile));
+  const auto s = pub.Update(W3CQuery(W3CStatus::QUERYING, 2, 2, 65), std::nullopt, {}, W3CProfile);
   EXPECT_EQ(s.freshness, W3CFreshness::PREVIOUS_OUTPUT);
   EXPECT_EQ(s.semanticGeneration, 2u);
   ASSERT_TRUE(s.observation);
   EXPECT_EQ(s.observation->outputGlobalName, 64u);
   const auto next = W3CObservation(2, 2, false, 65);
-  const auto n = pub.Update(W3CQuery(W3CStatus::READY, 2, 2, 65),
-                            next, W3CDeliver(W3CChange::CHANGED, next), W3CProfile);
+  const auto n = pub.Update(W3CQuery(W3CStatus::READY, 2, 2, 65), next,
+                            W3CDeliver(W3CChange::CHANGED, next), W3CProfile);
   EXPECT_EQ(n.result.classification, W3CClass::SDR_CLASSIFIED);
   EXPECT_EQ(n.freshness, W3CFreshness::CURRENT);
   EXPECT_EQ(n.semanticGeneration, 3u);
@@ -2302,11 +2299,11 @@ TEST(TestW3B2C1Publication, StalePositiveCannotReplaceCurrent)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto old = W3CObservation(1, 1, false);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
-             old, W3CDeliver(W3CChange::AVAILABLE, old), W3CProfile);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), old,
+                               W3CDeliver(W3CChange::AVAILABLE, old), W3CProfile));
   const auto stale = W3CObservation(1, 2, true);
-  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 2, 3, 65),
-                            stale, W3CDeliver(W3CChange::CHANGED, stale), W3CProfile);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 2, 3, 65), stale,
+                            W3CDeliver(W3CChange::CHANGED, stale), W3CProfile);
   EXPECT_EQ(s.result.classification, W3CClass::SDR_CLASSIFIED);
   EXPECT_EQ(s.freshness, W3CFreshness::PREVIOUS_OUTPUT);
   EXPECT_EQ(s.semanticGeneration, 2u);
@@ -2316,9 +2313,9 @@ TEST(TestW3B2C1Publication, UnqualifiedProfileDoesNotGrantHdr)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto o = W3CObservation(1, 1, true);
-  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o,
-                            W3CDeliver(W3CChange::AVAILABLE, o),
-                            W3C::CurrentOutputColourEvidenceProfile::UNQUALIFIED);
+  const auto s =
+      pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o, W3CDeliver(W3CChange::AVAILABLE, o),
+                 W3C::CurrentOutputColourEvidenceProfile::UNQUALIFIED);
   EXPECT_EQ(s.result.classification, W3CClass::NOT_DETERMINED);
   EXPECT_EQ(s.freshness, W3CFreshness::CURRENT);
 }
@@ -2327,9 +2324,9 @@ TEST(TestW3B2C1Publication, ProfileChangeReclassifiesWithoutNewB1Event)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto o = W3CObservation(1, 1, true);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o,
-             W3CDeliver(W3CChange::AVAILABLE, o),
-             W3C::CurrentOutputColourEvidenceProfile::UNQUALIFIED);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o,
+                               W3CDeliver(W3CChange::AVAILABLE, o),
+                               W3C::CurrentOutputColourEvidenceProfile::UNQUALIFIED));
   const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 1), o, {}, W3CProfile);
   EXPECT_EQ(s.result.classification, W3CClass::HDR_CLASSIFIED);
   EXPECT_EQ(s.semanticGeneration, 2u);
@@ -2339,13 +2336,13 @@ TEST(TestW3B2C1Publication, TargetLuminanceChangeHonoursB1SemanticChange)
 {
   W3C::CCurrentOutputColourPublication pub;
   auto a = W3CObservation(1, 1, true);
-  pub.Update(W3CQuery(W3CStatus::READY, 1, 1), a,
-             W3CDeliver(W3CChange::AVAILABLE, a), W3CProfile);
+  static_cast<void>(pub.Update(W3CQuery(W3CStatus::READY, 1, 1), a,
+                               W3CDeliver(W3CChange::AVAILABLE, a), W3CProfile));
   auto b = W3CObservation(1, 2, true);
   // B1 owns the full-facts comparison. Simulate its semantic CHANGED result
   // without assuming all B1 fields are interpreted by the B2 classifier.
-  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 2), b,
-                            W3CDeliver(W3CChange::CHANGED, b), W3CProfile);
+  const auto s = pub.Update(W3CQuery(W3CStatus::READY, 1, 2), b, W3CDeliver(W3CChange::CHANGED, b),
+                            W3CProfile);
   EXPECT_EQ(s.semanticGeneration, 2u);
   EXPECT_EQ(s.result.classification, W3CClass::HDR_CLASSIFIED);
 }
@@ -2365,14 +2362,12 @@ TEST(TestW3B2C1Publication, FailedQueryOverridesStalePositiveDelivery)
 {
   W3C::CCurrentOutputColourPublication pub;
   const auto original = W3CObservation(1, 1, true);
-  const auto initial = pub.Update(W3CQuery(W3CStatus::READY, 1, 1),
-                                  original, W3CDeliver(W3CChange::AVAILABLE, original),
-                                  W3CProfile);
+  const auto initial = pub.Update(W3CQuery(W3CStatus::READY, 1, 1), original,
+                                  W3CDeliver(W3CChange::AVAILABLE, original), W3CProfile);
   EXPECT_EQ(initial.semanticGeneration, 1u);
   const auto stale = W3CObservation(1, 1, true);
-  const auto revoked = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2),
-                                  std::nullopt, W3CDeliver(W3CChange::CHANGED, stale),
-                                  W3CProfile);
+  const auto revoked = pub.Update(W3CQuery(W3CStatus::FAILED, 1, 2), std::nullopt,
+                                  W3CDeliver(W3CChange::CHANGED, stale), W3CProfile);
   EXPECT_EQ(revoked.result.classification, W3CClass::NO_OBSERVATION);
   EXPECT_EQ(revoked.freshness, W3CFreshness::NO_OBSERVATION);
   EXPECT_FALSE(revoked.observation.has_value());

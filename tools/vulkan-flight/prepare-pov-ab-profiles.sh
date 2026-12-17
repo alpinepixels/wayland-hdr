@@ -2,7 +2,9 @@
 set -Eeuo pipefail
 
 SOURCE_DATA=${1:-"$HOME/.kodi"}
-PROFILE_ROOT=${2:-"$HOME/Desktop/Archive/kodi-pov-ab-profiles"}
+DESKTOP_DIR=${XDG_DESKTOP_DIR:-$(xdg-user-dir DESKTOP 2>/dev/null || true)}
+DESKTOP_DIR=${DESKTOP_DIR:-"$HOME/Desktop"}
+PROFILE_ROOT=${2:-"$DESKTOP_DIR/kodi-pov-ab-profiles"}
 ENABLED="$PROFILE_ROOT/pov-enabled"
 DISABLED="$PROFILE_ROOT/pov-disabled"
 

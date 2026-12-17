@@ -1361,7 +1361,6 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
 
   const uint32_t oldWidth = currentDescriptor.width;
   const uint32_t oldHeight = currentDescriptor.height;
-  const auto oldTargetIdentity = currentDescriptor.identity;
   const uint64_t oldTargetGeneration = currentDescriptor.identity.targetGeneration;
   const uint64_t newTargetGeneration =
       replacement.target->Descriptor().identity.targetGeneration;
@@ -1746,6 +1745,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     // selects software decoding for the probe; importer selection remains the
     // ordinary production admission decision and the rest of the standalone
     // presentation path is unchanged.
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
     if (std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr &&
         staged->picture->sourceColorState.classification ==
             KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7)
@@ -1760,6 +1760,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           importedLayout->packing.bitShift,
           importer == graph.softwareImporter.get() ? "software" : "unexpected");
     }
+#endif
 
     const bool candidateStructurallyValid =
         imported.imported->IsStructurallyValid();

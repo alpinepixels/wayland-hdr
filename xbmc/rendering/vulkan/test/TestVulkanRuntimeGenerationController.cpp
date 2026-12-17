@@ -1109,7 +1109,7 @@ public:
 
   void CancelOutputActivationTransaction(
       const OutputActivationPreparationTicket&,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation&) noexcept override
+      const KODI::VIDEO::OutputActivationTransaction&) noexcept override
   {
     ++outputActivationCancellationCalls;
   }
@@ -1305,7 +1305,7 @@ public:
   void OutputActivationCommitted(
       VulkanRuntimeBundle*,
       VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket) noexcept override
   {
     ++outputActivationCommittedCalls;
@@ -1427,7 +1427,7 @@ public:
       VulkanRuntimeBundle& candidate,
       VulkanRuntimeBundle*,
       OutputActivationPreparationTicket& preparation,
-      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override
+      KODI::VIDEO::OutputActivationTransaction& reservation) noexcept override
   {
     preparation = {};
     reservation = {};
@@ -1458,7 +1458,7 @@ public:
   }
 
   KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept override
   {
@@ -4255,7 +4255,7 @@ TEST_F(VulkanRuntimeGenerationControllerTest,
   for (bool hdrEnabled : {true, false, true})
   {
     candidate = EnvironmentCandidate(203.0F);
-    candidate.display.hdrEnabled = hdrEnabled;
+    candidate.display.hdrOutputRouteEnabled = hdrEnabled;
     published = environmentAuthority.Publish(candidate);
   }
   ASSERT_EQ(published.outputEnvironment.Identity(),

@@ -2787,6 +2787,8 @@ TEST(TestKWinPhysicalDisplayAdaptation, R70ColourTerminalProjectionAndReleaseRem
   ++foreign.sequence;
   EXPECT_FALSE(BuildKWinColourTerminalResolutionEvidence(foreign, shared, baseline, *terminal));
   auto changed = *terminal;
+  ASSERT_TRUE(changed.observation);
+  changed.observation->identity = baseline.identity;
   ++changed.observation->identity.deviceLifetime;
   EXPECT_FALSE(BuildKWinColourTerminalResolutionEvidence(transaction, shared, baseline, changed));
 

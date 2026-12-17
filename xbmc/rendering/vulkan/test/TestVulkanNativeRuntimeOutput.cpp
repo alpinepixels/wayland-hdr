@@ -1103,7 +1103,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   KODI::VIDEO::DisplayColorCapabilities displayCapabilities;
   displayCapabilities.generation = bundle.OutputEnvironment()->displayGeneration;
   displayCapabilities.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  displayCapabilities.hdrEnabled = true;
+  displayCapabilities.hdrOutputRouteEnabled = true;
   displayCapabilities.pqBt2020 = true;
   displayCapabilities.peakLuminanceNits = 1000.0F;
   displayCapabilities.luminanceSource = KODI::VIDEO::HdrOutputLuminanceSource::ACTIVE_DISPLAY;
@@ -2116,7 +2116,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   VideoColorPolicySnapshots facts;
   facts.hasOutputEnvironment = true;
   facts.outputEnvironment = recipe.outputEnvironment;
-  facts.display.hdrEnabled = false;
+  facts.display.hdrOutputRouteEnabled = false;
 
   const auto initial = system.GetVideoColorPolicyAuthority().Publish(facts);
   ASSERT_TRUE(initial.HasValidGenerations());
@@ -2177,7 +2177,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_NE(current.display.generation, initial.display.generation);
   ASSERT_NE(current.settings.generation,
             current.outputEnvironment.settingsGeneration);
-  ASSERT_FALSE(current.display.hdrEnabled);
+  ASSERT_FALSE(current.display.hdrOutputRouteEnabled);
 
   auto desired = recipe;
   desired.outputPolicy = *active.OutputPolicy();
@@ -2296,7 +2296,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   KODI::VIDEO::OutputCoordinatorResult promotedRequest;
   {
     std::scoped_lock serviceLock(transitionService.Mutex());
-    auto& coordinator = transitionService.Observer().Coordinator();
+    auto& coordinator = CTestVulkanNativeTransportAccess::Coordinator(
+        transitionService.Authority());
     promotedRequest = coordinator.Request(authorization, promotedContracts, 100);
     ASSERT_EQ(promotedRequest.code, OutputCoordinatorResultCode::REQUESTED);
     ASSERT_TRUE(promotedRequest.correlation);
@@ -2529,7 +2530,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
-    pendingResult = transitionService.Observer().Coordinator().Request(
+    pendingResult = CTestVulkanNativeTransportAccess::Coordinator(transitionService.Authority()).Request(
         pendingAuthorization, pendingContracts, 100);
   }
   ASSERT_EQ(pendingResult.code, OutputCoordinatorResultCode::REQUESTED);
@@ -2584,7 +2585,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     auto& transitionService = system.GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
     coordinatorPending =
-        transitionService.Observer().Coordinator().GetPending();
+        transitionService.Authority().Coordinator().GetPending();
   }
   ASSERT_TRUE(coordinatorPending);
   EXPECT_EQ(coordinatorPending->state, PendingOutputState::REQUESTED);
@@ -2599,12 +2600,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
-    EXPECT_TRUE(transitionService.Observer().Coordinator().RequalifyActive());
+    EXPECT_TRUE(CTestVulkanNativeTransportAccess::Coordinator(transitionService.Authority())
+                    .RequalifyActive());
   }
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
-    EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+    EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
   }
   EXPECT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareSuccessorWhileActive(
       system, active, noVideoRequest, noVideoSnapshot));
@@ -2627,7 +2629,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
-    sdrPending = transitionService.Observer().Coordinator().Request(
+    sdrPending = CTestVulkanNativeTransportAccess::Coordinator(transitionService.Authority()).Request(
         sdrVideoAuthorization, sdrVideoContracts, 100, true);
   }
   ASSERT_EQ(sdrPending.code, OutputCoordinatorResultCode::REQUESTED);
@@ -2654,7 +2656,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   {
     auto& transitionService = system.GetVideoOutputTransitionService();
     std::scoped_lock serviceLock(transitionService.Mutex());
-    EXPECT_TRUE(transitionService.Observer().Coordinator().RequalifyActive());
+    EXPECT_TRUE(CTestVulkanNativeTransportAccess::Coordinator(transitionService.Authority())
+                    .RequalifyActive());
   }
 
   ASSERT_TRUE(active.BeginQuiesce());
@@ -2980,7 +2983,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   auto policySnapshots = system.GetVideoColorPolicyAuthority().GetPublished();
   ASSERT_TRUE(policySnapshots);
   policySnapshots->display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  policySnapshots->display.hdrEnabled = true;
+  policySnapshots->display.hdrOutputRouteEnabled = true;
   policySnapshots->display.pqBt2020 = true;
   policySnapshots->outputEnvironment.displayQuery.status =
       DisplayCapabilityQueryStatus::AVAILABLE;
@@ -3132,7 +3135,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
                          outputEnvironment, false));
 
   auto stalePolicies = *policySnapshots;
-  stalePolicies.display.hdrEnabled = false;
+  stalePolicies.display.hdrOutputRouteEnabled = false;
   EXPECT_FALSE(requalify(intent, *beforeGeometry.preparing, *afterGeometry.active,
                          *afterGeometry.preparing, stalePolicies, outputPolicy,
                          outputEnvironment));
@@ -3206,7 +3209,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 
   // A staged runtime may not yet contain its video graph. Capacity is a hint for
   // the renderer's currently executable path, so that incomplete candidate must not
-  // shadow the active SDR predecessor.
+  // represent the active SDR predecessor.
   VulkanVideoRenderer renderer(*sdr->VideoGraph(), sdr->VideoGraph()->RuntimeValidityToken(),
                                executionAuthority);
   EXPECT_TRUE(sdr->VideoGraph()->IsAcceptingNewWork());
@@ -4965,7 +4968,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   // before any video renderer/RenderManager exists. The successor remains PREPARING only in PTA.
   ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasRenderManager(system));
   auto& transitionService = system.GetVideoOutputTransitionService();
-  const auto& startupCoordinator = transitionService.Observer().Coordinator();
+  const auto& startupCoordinator = transitionService.Authority().Coordinator();
   ASSERT_TRUE(startupCoordinator.GetActive());
   EXPECT_FALSE(startupCoordinator.GetPending());
   ASSERT_TRUE(startupCoordinator.GetActive()->targetUse);
@@ -4979,7 +4982,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(startupCoordinator.GetActive()->transitionGeneration, 0U);
   EXPECT_FALSE(startupCoordinator.GetActive()->transitionProvenance);
   const auto startupOwner = startupCoordinator.GetActive()->ownerIdentity;
-  const auto startupBindings = transitionService.Observer().OwnerBindingsFor(startupOwner);
+  const auto startupBindings = transitionService.Authority().OwnerBindingsFor(startupOwner);
   ASSERT_EQ(std::count_if(startupBindings.begin(), startupBindings.end(), [](const auto& binding)
                           { return binding.lifecycle == OutputOwnerBindingLifecycle::ACTIVE; }),
             2U);
@@ -5035,8 +5038,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   WaylandVulkanOutputRealizationTestAccess::CommitOutputActivation(
       system, *runtime2Bundle);
 
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity, startupOwner);
-  EXPECT_FALSE(transitionService.Observer().Coordinator().GetPending());
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity, startupOwner);
+  EXPECT_FALSE(transitionService.Authority().Coordinator().GetPending());
 
   EXPECT_EQ(
       system.GetOutputPreparationSurfaceSnapshot().publicationGeneration,
@@ -5234,9 +5237,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   pqCommand.runtimeOutputCandidateScope = pqScope;
   pqCommand.runtimeOutputContracts = pqContracts;
   const auto pqAdmission = transitionService.AdmitRuntimeOutputCandidate(std::move(pqCommand));
-  ASSERT_EQ(pqAdmission.classification, VideoOutputShadowClassification::NEW_AUTHORIZATION);
+  ASSERT_EQ(pqAdmission.classification, VideoOutputAuthorityClassification::NEW_AUTHORIZATION);
   ASSERT_TRUE(pqAdmission.correlation);
-  const auto& pqPending = transitionService.Observer().Coordinator().GetPending();
+  const auto& pqPending = transitionService.Authority().Coordinator().GetPending();
   ASSERT_TRUE(pqPending);
   EXPECT_EQ(pqPending->state, PendingOutputState::READY);
   ASSERT_TRUE(pqPending->authorization.targetUse);
@@ -5245,8 +5248,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(pqPending->authorization.targetUse->targetIdentity, *pqIdentity);
   EXPECT_EQ(pqPending->preparedResources.target.state,
             OutputResourceRequirementState::NOT_REQUIRED);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->ownerIdentity, startupOwner);
-  EXPECT_EQ(transitionService.Observer().Coordinator().GetActive()->targetUse->targetIdentity,
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity, startupOwner);
+  EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->targetUse->targetIdentity,
             identity2);
   const auto finalPresentation = presentationAuthority.Snapshot();
   ASSERT_TRUE(finalPresentation.active);
@@ -5373,7 +5376,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   VideoColorPolicySnapshots snapshots;
   snapshots.hasOutputEnvironment = true;
   snapshots.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  snapshots.display.hdrEnabled = true;
+  snapshots.display.hdrOutputRouteEnabled = true;
   snapshots.display.pqBt2020 = true;
   snapshots.outputEnvironment.displayQuery = displayQuery;
   snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;

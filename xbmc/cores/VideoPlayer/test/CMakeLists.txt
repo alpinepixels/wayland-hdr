@@ -74,7 +74,7 @@ set(SOURCES TestAudioFrameAdmission.cpp
             TestPresentationTargetReconciliation.cpp
             TestVideoOutputCoordinator.cpp
             TestVideoOutputPreparationCollector.cpp
-            TestVideoOutputShadow.cpp
+            TestVideoOutputAuthority.cpp
             TestVideoPicture.cpp
             TestSourceContributorIdentity.cpp
             TestPlaybackTimePublication.cpp

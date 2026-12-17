@@ -1346,7 +1346,7 @@ bool CVideoPlayer::CloseFile(bool reopen)
 {
   if (m_closeFinalized)
   {
-    // Do not repeat UnInit(): it invalidates output-shadow state. Re-observing
+    // Do not repeat UnInit(): it invalidates output-authority state. Re-observing
     // the exact policy request (or legacy idle-SDR command) is harmless while pending/committed.
     return RequestIdleOutputTransition(m_renderManager);
   }

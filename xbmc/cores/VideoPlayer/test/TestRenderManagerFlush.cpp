@@ -1056,15 +1056,15 @@ public:
   static const KODI::VIDEO::VideoOutputCoordinator* OutputCoordinator(
       const CRenderManager& manager)
   {
-    return &manager.m_outputShadowObserver.Coordinator();
+    return &manager.m_outputAuthority.m_coordinator;
   }
 
   static OutputRetirementObservation ObserveOutputRetirement(
       CRenderManager& manager,
       const KODI::VIDEO::PresentationTargetUseCorrelation& target)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
-    const auto& coordinator = manager.m_outputShadowObserver.Coordinator();
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
+    const auto& coordinator = manager.m_outputAuthority.m_coordinator;
     OutputRetirementObservation observation;
     observation.status = coordinator.ObservePresentationTargetOutputRetirement(target);
     if (const auto& active = coordinator.GetActive())
@@ -1099,12 +1099,12 @@ public:
   {
     KODI::VIDEO::VideoAuthorityRevocationEvent event;
     KODI::VIDEO::VideoAuthorityRevocationScope scopes;
-    bool drainOutputShadowMailbox{false};
+    bool drainOutputAuthorizationMailbox{false};
     bool drainRendererRetirementNotifications{false};
     RendererRetirementReason retirementReason{RendererRetirementReason::NONE};
     size_t retirementCount{0};
     std::optional<KODI::VIDEO::VideoAuthorityTargetResult> policyInputResult;
-    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> outputShadowResult;
+    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> outputAuthorityResult;
     std::optional<KODI::VIDEO::VideoAuthorityTargetResult>
         outputPreparationCollectorResult;
   };
@@ -1408,10 +1408,10 @@ public:
   static bool PublishOutputCommand(CRenderManager& manager,
                                    const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     const bool published = manager.m_outputAuthorizationMailbox.Publish(command) ==
                            KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED;
-    manager.m_outputShadowMailboxServicePending.store(true, std::memory_order_release);
+    manager.m_outputAuthorizationMailboxServicePending.store(true, std::memory_order_release);
     return published;
   }
 
@@ -1419,64 +1419,64 @@ public:
       CRenderManager& manager,
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     const auto result = manager.m_outputAuthorizationMailbox.Publish(command);
-    manager.m_outputShadowMailboxServicePending.store(true, std::memory_order_release);
+    manager.m_outputAuthorizationMailboxServicePending.store(true, std::memory_order_release);
     return result;
   }
 
   static bool BeginOutputActivationDeferral(CRenderManager& manager,
                                             KODI::VIDEO::OutputTransitionCorrelation correlation)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     const bool begun = manager.m_outputAuthorizationMailbox.BeginActivationDeferral(correlation);
     if (begun)
-      manager.m_outputShadowMailboxActivationDeferred.store(true, std::memory_order_release);
+      manager.m_outputAuthorizationMailboxActivationDeferred.store(true, std::memory_order_release);
     return begun;
   }
 
   static bool EndOutputActivationDeferral(CRenderManager& manager,
                                           KODI::VIDEO::OutputTransitionCorrelation correlation)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     const bool ended = manager.m_outputAuthorizationMailbox.EndActivationDeferral(correlation);
     if (ended)
-      manager.m_outputShadowMailboxActivationDeferred.store(false, std::memory_order_release);
+      manager.m_outputAuthorizationMailboxActivationDeferred.store(false, std::memory_order_release);
     return ended;
   }
 
   static std::optional<KODI::VIDEO::CurrentOutputMailboxEvent> OutputMailboxEvent(
       CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     return manager.m_outputAuthorizationMailbox.Peek();
   }
 
-  static KODI::VIDEO::CurrentOutputMailboxResult InitializeOutputShadowQualification(
+  static KODI::VIDEO::CurrentOutputMailboxResult InitializeOutputAuthorityQualification(
       CRenderManager& manager)
   {
     KODI::VIDEO::CurrentOutputMailboxResult result;
     {
-      std::unique_lock lock(manager.m_outputShadowMutex);
+      std::unique_lock lock(manager.m_outputAuthorityMutex);
       result = manager.m_outputAuthorizationMailbox.Invalidate();
     }
     if (result == KODI::VIDEO::CurrentOutputMailboxResult::INVALIDATED)
-      manager.DrainOutputShadowMailbox();
+      manager.DrainOutputAuthorizationMailbox();
     return result;
   }
 
-  static std::optional<KODI::VIDEO::VideoOutputShadowObservation>
-  ObserveNextOutputShadowEvent(CRenderManager& manager, std::string& baselineInputs)
+  static std::optional<KODI::VIDEO::VideoOutputAuthorityObservation>
+  ObserveNextOutputAuthorityEvent(CRenderManager& manager, std::string& baselineInputs)
   {
     using namespace KODI::VIDEO;
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     const auto event = manager.m_outputAuthorizationMailbox.Peek();
     if (!event)
       return std::nullopt;
     baselineInputs = BaselineAdoptionInputs(manager);
     const auto observation =
-        manager.m_outputShadowObserver.Observe(*event, event->qualificationGeneration);
-    if (observation.reason != VideoOutputShadowReason::GENERATION_EXHAUSTED)
+        manager.m_outputAuthority.Observe(*event, event->qualificationGeneration);
+    if (observation.reason != VideoOutputAuthorityReason::GENERATION_EXHAUSTED)
       static_cast<void>(manager.m_outputAuthorizationMailbox.Consume(*event));
     return observation;
   }
@@ -1485,49 +1485,49 @@ public:
       CRenderManager& manager,
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     const auto result = manager.m_outputAuthorizationMailbox.TransferSystemNeutralToPlatform(command);
     if (result == KODI::VIDEO::CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM)
       manager.m_transferredCanonicalIdleSdrSuccessor = command;
     return result;
   }
 
-  static const std::optional<KODI::VIDEO::PendingOutputRecord>& ShadowPending(
+  static const std::optional<KODI::VIDEO::PendingOutputRecord>& AuthorityPending(
       const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.Coordinator().GetPending();
+    return manager.m_outputAuthority.m_coordinator.GetPending();
   }
 
-  static std::optional<KODI::VIDEO::OutputTransitionCorrelation> ShadowPendingCorrelation(
+  static std::optional<KODI::VIDEO::OutputTransitionCorrelation> AuthorityPendingCorrelation(
       const CRenderManager& manager)
   {
-    const auto& coordinator = manager.m_outputShadowObserver.Coordinator();
+    const auto& coordinator = manager.m_outputAuthority.m_coordinator;
     const auto& pending = coordinator.GetPending();
     return pending ? coordinator.Correlate(pending->transitionGeneration) : std::nullopt;
   }
 
-  static std::optional<KODI::VIDEO::ActiveOutputRecord> ShadowActiveOutput(
+  static std::optional<KODI::VIDEO::ActiveOutputRecord> AuthorityActiveOutput(
       const CRenderManager& manager)
   {
-    const auto& active = manager.m_outputShadowObserver.Coordinator().GetActive();
+    const auto& active = manager.m_outputAuthority.m_coordinator.GetActive();
     return active;
   }
 
-  static std::optional<KODI::VIDEO::OutputTransitionCorrelation> ShadowCorrelation(
+  static std::optional<KODI::VIDEO::OutputTransitionCorrelation> AuthorityCorrelation(
       const CRenderManager& manager, uint64_t transitionGeneration)
   {
-    return manager.m_outputShadowObserver.Coordinator().Correlate(transitionGeneration);
+    return manager.m_outputAuthority.m_coordinator.Correlate(transitionGeneration);
   }
 
-  static std::vector<KODI::VIDEO::RetiringOutputRecord> ShadowRetiringOutputs(
+  static std::vector<KODI::VIDEO::RetiringOutputRecord> AuthorityRetiringOutputs(
       const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.Coordinator().GetRetiring();
+    return manager.m_outputAuthority.m_coordinator.GetRetiring();
   }
 
-  static bool ShadowHasActive(const CRenderManager& manager)
+  static bool AuthorityHasActive(const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.Coordinator().GetActive().has_value();
+    return manager.m_outputAuthority.m_coordinator.GetActive().has_value();
   }
 
   static KODI::VIDEO::OutputCoordinatorResult AdoptSdrGuiBaseline(CRenderManager& manager)
@@ -1563,7 +1563,7 @@ public:
     contracts.outputWidth = 1920;
     contracts.outputHeight = 1080;
     contracts.executionContextGeneration = 1;
-    return manager.m_outputShadowObserver.Coordinator().AdoptExistingOutputBaseline(
+    return manager.m_outputAuthority.m_coordinator.AdoptExistingOutputBaseline(
         targetUse, contracts, resources);
   }
 
@@ -1574,38 +1574,38 @@ public:
     return manager.m_videoNativeSubmissionFrontier;
   }
 
-  static int ShadowLastReason(const CRenderManager& manager)
+  static int AuthorityLastReason(const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.m_lastLoggedReason
-               ? static_cast<int>(*manager.m_outputShadowObserver.m_lastLoggedReason)
+    return manager.m_outputAuthority.m_lastLoggedReason
+               ? static_cast<int>(*manager.m_outputAuthority.m_lastLoggedReason)
                : -1;
   }
 
-  static int ShadowLastClassification(const CRenderManager& manager)
+  static int AuthorityLastClassification(const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.m_lastLoggedClassification
-               ? static_cast<int>(*manager.m_outputShadowObserver.m_lastLoggedClassification)
+    return manager.m_outputAuthority.m_lastLoggedClassification
+               ? static_cast<int>(*manager.m_outputAuthority.m_lastLoggedClassification)
                : -1;
   }
 
-  static bool ShadowHasAuthorization(const CRenderManager& manager)
+  static bool AuthorityHasAuthorization(const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.Authorization().has_value();
+    return manager.m_outputAuthority.Authorization().has_value();
   }
 
-  static bool ShadowRequiresRequalification(const CRenderManager& manager)
+  static bool AuthorityRequiresRequalification(const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.m_requiresRequalification;
+    return manager.m_outputAuthority.m_requiresRequalification;
   }
 
-  static std::string ShadowMailboxState(CRenderManager& manager)
+  static std::string AuthorizationMailboxState(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     const auto event = manager.m_outputAuthorizationMailbox.Peek();
     return fmt::format("count={} mailboxQualification={} observerQualification={} eventType={} ",
                        manager.m_outputAuthorizationMailbox.PendingCount(),
                        manager.m_outputAuthorizationMailbox.QualificationGeneration(),
-                       manager.m_outputShadowObserver.m_qualificationGeneration,
+                       manager.m_outputAuthority.m_qualificationGeneration,
                        event ? static_cast<int>(event->type) : -1);
   }
 
@@ -1614,7 +1614,7 @@ public:
     const auto event = manager.m_outputAuthorizationMailbox.Peek();
     if (!event || !event->command || !event->command->preparation)
       return "event/command/preparation missing";
-    const auto& baseline = manager.m_outputShadowObserver.m_existingPhysicalBaseline;
+    const auto& baseline = manager.m_outputAuthority.m_existingPhysicalBaseline;
     const auto& preparation = *event->command->preparation;
     const auto built = BuildVideoOutputContracts(event->command->policy, preparation);
     const bool targetMatches = baseline && event->command->authorization.targetUse &&
@@ -1644,41 +1644,57 @@ public:
         static_cast<int>(built.contracts.surface.range));
   }
 
-  static std::optional<KODI::VIDEO::OutputPresentationAuthorization> ShadowAuthorization(
+  static std::optional<KODI::VIDEO::OutputPresentationAuthorization> AuthorityAuthorization(
       const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.Authorization();
+    return manager.m_outputAuthority.Authorization();
   }
 
-  static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> ShadowCurrentCommand(
+  static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand> AuthorityCurrentCommand(
       const CRenderManager& manager)
   {
-    return manager.m_outputShadowObserver.CurrentCommand();
+    return manager.m_outputAuthority.CurrentCommand();
   }
 
   static std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   LatestOutputAuthorizationCommand(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     return manager.m_outputAuthorizationMailbox.LatestCommand();
   }
 
   static size_t OutputAuthorizationPendingCount(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     return manager.m_outputAuthorizationMailbox.PendingCount();
   }
 
-  static uint64_t OutputShadowObserverQualification(CRenderManager& manager)
+  static uint64_t OutputAuthorityObserverQualification(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
-    return manager.m_outputShadowObserver.m_qualificationGeneration;
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
+    return manager.m_outputAuthority.m_qualificationGeneration;
   }
 
-  static uint64_t OutputShadowObserverGeneration(CRenderManager& manager)
+  static uint64_t OutputAuthorityObserverGeneration(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
-    return manager.m_outputShadowObserver.m_observationGeneration;
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
+    return manager.m_outputAuthority.m_observationGeneration;
+  }
+
+  static KODI::VIDEO::VideoOutputTransitionService& OutputTransitionService(
+      CRenderManager& manager)
+  {
+    return manager.m_outputTransitionService;
+  }
+
+  static KODI::VIDEO::OutputActivationDeferralResult BeginOutputTransitionServiceDeferral(
+      CRenderManager& manager,
+      KODI::VIDEO::OutputTransitionCorrelation correlation)
+  {
+    const auto result = manager.m_outputTransitionService.BeginActivationDeferral(correlation);
+    if (result == KODI::VIDEO::OutputActivationDeferralResult::BEGUN)
+      manager.m_outputAuthorizationMailboxActivationDeferred.store(true, std::memory_order_release);
+    return result;
   }
 
   static bool EndOutputTransitionServiceDeferral(
@@ -1690,7 +1706,7 @@ public:
     // while the platform activation call is still on the stack.
     const bool ended = manager.m_outputTransitionService.EndActivationDeferral(correlation);
     if (ended)
-      manager.m_outputShadowMailboxActivationDeferred.store(false, std::memory_order_release);
+      manager.m_outputAuthorizationMailboxActivationDeferred.store(false, std::memory_order_release);
     return ended;
   }
 
@@ -1710,7 +1726,7 @@ public:
         manager.BuildCurrentOutputAuthorizationCommandLocked(frame, timelineGeneration);
     if (!command)
       return false;
-    return manager.PublishOutputShadowCommandLocked(*command) ==
+    return manager.PublishOutputAuthorizationCommandLocked(*command) ==
            KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED;
   }
 
@@ -1725,17 +1741,17 @@ public:
         manager.BuildCurrentOutputAuthorizationCommandLocked(frame, timelineGeneration);
     if (!command)
       return false;
-    return manager.PublishOutputShadowCommandLocked(*command) ==
+    return manager.PublishOutputAuthorizationCommandLocked(*command) ==
            KODI::VIDEO::CurrentOutputMailboxResult::PUBLISHED;
   }
 
-  static void DrainOutputShadow(CRenderManager& manager) { manager.DrainOutputShadowMailbox(); }
+  static void DrainOutputAuthority(CRenderManager& manager) { manager.DrainOutputAuthorizationMailbox(); }
 
-  static void DrainOutputShadow(CRenderManager& manager,
+  static void DrainOutputAuthority(CRenderManager& manager,
                                 const std::function<void()>& afterPreparation,
                                 const std::function<void()>& beforeDiagnostic = {})
   {
-    manager.DrainOutputShadowMailbox(afterPreparation, beforeDiagnostic);
+    manager.DrainOutputAuthorizationMailbox(afterPreparation, beforeDiagnostic);
   }
 
   using AuthorityExecution =
@@ -1880,10 +1896,10 @@ public:
   static RevocationFacts Facts(
       const CRenderManager::AuthorityRevocationSnapshot& snapshot)
   {
-    return {snapshot.event, snapshot.scopes, snapshot.drainOutputShadowMailbox,
+    return {snapshot.event, snapshot.scopes, snapshot.drainOutputAuthorizationMailbox,
             !snapshot.rendererRetirementNotifications.empty(), snapshot.retirementReason,
             snapshot.rendererRetirementNotifications.size(), snapshot.policyInputSnapshotResult,
-            snapshot.outputShadowResult, snapshot.outputPreparationCollectorResult};
+            snapshot.outputAuthorityResult, snapshot.outputPreparationCollectorResult};
   }
 
   static std::optional<RevocationFacts> RevokeAuthority(
@@ -2003,7 +2019,7 @@ public:
     // it, before the ordinary owner fan-out drains that event.
     RendererFlushMailboxObservation observation;
     {
-      std::unique_lock lock(manager.m_outputShadowMutex);
+      std::unique_lock lock(manager.m_outputAuthorityMutex);
       observation.event = manager.m_outputAuthorizationMailbox.Peek();
     }
     observation.execution = manager.ExecuteAuthorityRevocationFanoutUnlocked(*snapshot);
@@ -2027,7 +2043,7 @@ public:
     return facts;
   }
 
-  static KODI::VIDEO::VideoAuthorityTargetResult InvalidateOutputShadow(
+  static KODI::VIDEO::VideoAuthorityTargetResult InvalidateOutputAuthority(
       CRenderManager& manager)
   {
     using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
@@ -2036,26 +2052,26 @@ public:
     CRenderManager::AuthorityRevocationSnapshot snapshot;
     const KODI::VIDEO::VideoAuthorityRevocationRequest request{
         Event::TIMELINE_INVALIDATION,
-        Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+        Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
             Scope::PLATFORM_PREPARATION};
     snapshot.event = request.event;
     snapshot.scopes = request.scopes;
 
     {
       std::unique_lock lock(manager.m_presentlock);
-      manager.RevokeOutputShadowAuthorizationLocked(
+      manager.RevokeOutputAuthorizationLocked(
           snapshot, request, std::nullopt);
     }
 
-    return *snapshot.outputShadowResult;
+    return *snapshot.outputAuthorityResult;
   }
 
-  static KODI::VIDEO::VideoAuthorityTargetResult RevokeOutputShadow(
+  static KODI::VIDEO::VideoAuthorityTargetResult RevokeOutputAuthority(
       CRenderManager& manager,
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       uint64_t expectedQualificationGeneration)
   {
-    return manager.RevokeOutputShadowAuthorization(
+    return manager.RevokeOutputAuthorization(
         request, expectedQualificationGeneration);
   }
 
@@ -2084,20 +2100,20 @@ public:
   }
 
 
-  static size_t OutputShadowPendingCount(CRenderManager& manager)
+  static size_t OutputAuthorityPendingCount(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     return manager.m_outputAuthorizationMailbox.PendingCount();
   }
 
-  static bool PresentationAndShadowLocksAreAvailable(CRenderManager& manager)
+  static bool PresentationAndAuthorityLocksAreAvailable(CRenderManager& manager)
   {
     if (!manager.m_presentlock.try_lock())
       return false;
     manager.m_presentlock.unlock();
-    if (!manager.m_outputShadowMutex.try_lock())
+    if (!manager.m_outputAuthorityMutex.try_lock())
       return false;
-    manager.m_outputShadowMutex.unlock();
+    manager.m_outputAuthorityMutex.unlock();
     return true;
   }
 
@@ -2119,7 +2135,7 @@ public:
     return !stateAvailable && presentationAvailable;
   }
 
-  static bool StatePresentationAndShadowLocksAreAvailable(CRenderManager& manager)
+  static bool StatePresentationAndAuthorityLocksAreAvailable(CRenderManager& manager)
   {
     if (!manager.m_statelock.try_lock())
       return false;
@@ -2127,43 +2143,43 @@ public:
     if (!manager.m_presentlock.try_lock())
       return false;
     manager.m_presentlock.unlock();
-    if (!manager.m_outputShadowMutex.try_lock())
+    if (!manager.m_outputAuthorityMutex.try_lock())
       return false;
-    manager.m_outputShadowMutex.unlock();
+    manager.m_outputAuthorityMutex.unlock();
     return true;
   }
 
-  static void SetOutputShadowGenerations(CRenderManager& manager,
+  static void SetOutputAuthorityGenerations(CRenderManager& manager,
                                          uint64_t mailboxGeneration,
                                          uint64_t qualificationGeneration)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     manager.m_outputAuthorizationMailbox.m_mailboxGeneration = mailboxGeneration;
     manager.m_outputAuthorizationMailbox.m_qualificationGeneration = qualificationGeneration;
-    manager.m_outputShadowObserver.m_qualificationGeneration = qualificationGeneration;
+    manager.m_outputAuthority.m_qualificationGeneration = qualificationGeneration;
   }
 
-  static void SetOutputShadowObservationGeneration(CRenderManager& manager, uint64_t generation)
+  static void SetOutputAuthorityObservationGeneration(CRenderManager& manager, uint64_t generation)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
-    manager.m_outputShadowObserver.m_observationGeneration = generation;
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
+    manager.m_outputAuthority.m_observationGeneration = generation;
   }
 
-  static uint8_t OutputShadowDeferredDiagnostics(CRenderManager& manager)
+  static uint8_t OutputAuthorityDeferredDiagnostics(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
-    return manager.m_outputShadowDeferredDiagnostics;
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
+    return manager.m_outputAuthorityDeferredDiagnostics;
   }
 
-  static uint64_t OutputShadowObservationGeneration(CRenderManager& manager)
+  static uint64_t OutputAuthorityObservationGeneration(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
-    return manager.m_outputShadowObserver.m_observationGeneration;
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
+    return manager.m_outputAuthority.m_observationGeneration;
   }
 
-  static uint64_t OutputShadowQualificationGeneration(CRenderManager& manager)
+  static uint64_t OutputAuthorityQualificationGeneration(CRenderManager& manager)
   {
-    std::unique_lock lock(manager.m_outputShadowMutex);
+    std::unique_lock lock(manager.m_outputAuthorityMutex);
     return manager.m_outputAuthorizationMailbox.QualificationGeneration();
   }
 
@@ -2820,7 +2836,7 @@ public:
                                     const KODI::VIDEO::PresentationDecision& decision)
   {
     const int result = static_cast<int>(manager.ApplySchedulerDecision(snapshot, decision));
-    manager.DrainOutputShadowMailbox();
+    manager.DrainOutputAuthorizationMailbox();
     return result;
   }
 
@@ -3723,11 +3739,11 @@ public:
       return std::nullopt;
 
     const auto observation =
-        manager.m_outputShadowObserver.Observe(
+        manager.m_outputAuthority.Observe(
             *event, manager.m_outputAuthorizationMailbox.QualificationGeneration());
     (void)observation;
 
-    return manager.m_outputShadowObserver.CurrentCommand();
+    return manager.m_outputAuthority.CurrentCommand();
   }
 
   static int PresentStep(const CRenderManager& manager)
@@ -3977,7 +3993,7 @@ TEST(TestRenderManagerShutdownAdmission,
   CScopedWinSystemRegistration winSystemRegistration{&system};
   auto& presentation = system.GetPresentationTargetAuthority();
   auto& transitionService = system.GetVideoOutputTransitionService();
-  const auto* const canonicalCoordinator = &transitionService.Observer().Coordinator();
+  const auto* const canonicalCoordinator = &transitionService.Authority().Coordinator();
   const auto target = CTestRenderManagerFlushAccess::Target();
   const auto generation = presentation.BeginPreparing(target);
   ASSERT_TRUE(generation);
@@ -4008,7 +4024,7 @@ TEST(TestRenderManagerShutdownAdmission,
     EXPECT_FALSE(manager.IsConfigured());
   }
 
-  EXPECT_EQ(&transitionService.Observer().Coordinator(), canonicalCoordinator);
+  EXPECT_EQ(&transitionService.Authority().Coordinator(), canonicalCoordinator);
 
   const auto afterStop = presentation.Snapshot();
   ASSERT_TRUE(afterStop.active);
@@ -4284,7 +4300,7 @@ struct IntegratedWaylandRuntimeHost final : KODI::RENDERING::VULKAN::VulkanRunti
   void OutputActivationCommitted(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const HostActivationTicket& ticket) noexcept override
   {
     outputActivationCommittedCalled = true;
@@ -4606,10 +4622,11 @@ struct IntegratedOutputActivationHost final
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       OutputActivationPreparationTicket& preparation,
-      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override
+      KODI::VIDEO::OutputActivationTransaction& reservation) noexcept override
   {
     using namespace KODI::VIDEO;
     reservation = {};
+    auto& transitions = CTestRenderManagerFlushAccess::OutputTransitionService(manager);
     const auto& correlation = candidate.OutputTransitionProvenance();
     if (!correlation || !correlation->IsValid())
       return OutputActivationPreparation::FAILED;
@@ -4619,11 +4636,11 @@ struct IntegratedOutputActivationHost final
       return OutputActivationPreparation::FAILED;
     if (!preparation.deferralBegun)
     {
-      const auto deferral = manager.BeginVulkanOutputActivationDeferral(*correlation);
-      if (deferral == CRenderManager::VulkanOutputActivationDeferralResult::STALE_CORRELATION)
+      const auto deferral = CTestRenderManagerFlushAccess::BeginOutputTransitionServiceDeferral(
+          manager, *correlation);
+      if (deferral == OutputActivationDeferralResult::STALE_CORRELATION)
         return OutputActivationPreparation::FAILED;
-      if (deferral ==
-          CRenderManager::VulkanOutputActivationDeferralResult::WAITING_FOR_PENDING_READY)
+      if (deferral == OutputActivationDeferralResult::WAITING_FOR_PENDING_READY)
         return OutputActivationPreparation::WAITING;
       preparation.deferralBegun = true;
     }
@@ -4636,7 +4653,7 @@ struct IntegratedOutputActivationHost final
       if (predecessor)
         context.predecessorRuntime = PhysicalActivationRuntimeIdentity{
             predecessor->OwnerInstanceIdentity(), predecessor->Generation()};
-      const auto planned = manager.PrepareVulkanPhysicalActivationPlan(
+      const auto planned = transitions.PreparePhysicalActivationPlan(
           *correlation, preparation.physicalActivationPlan, context);
       if (planned.code != OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED)
         return OutputActivationPreparation::FAILED;
@@ -4659,10 +4676,10 @@ struct IntegratedOutputActivationHost final
       if (!preparation.activationAttemptGeneration)
       {
         preparation.activationAttemptGeneration =
-            manager.VulkanDestructiveActivationAttempt(*correlation);
+            transitions.DestructiveActivationAttempt(*correlation);
         if (!preparation.activationAttemptGeneration)
         {
-          const auto begun = manager.BeginVulkanDestructiveActivation(
+          const auto begun = transitions.BeginDestructiveActivation(
               preparation.physicalActivationPlan);
           if (begun.code != OutputCoordinatorResultCode::DESTRUCTIVE_ACTIVATION_STARTED ||
               !begun.activationAttemptGeneration)
@@ -4671,7 +4688,7 @@ struct IntegratedOutputActivationHost final
         }
       }
       if (!preparation.previousSurfaceDestroyed &&
-          !manager.VulkanPreviousSurfaceDestroyed(*correlation))
+          !transitions.PreviousSurfaceDestroyed(*correlation))
       {
         PreviousSurfaceDisposition disposition{PreviousSurfaceDisposition::NOT_PRESENT};
         if (predecessor)
@@ -4683,7 +4700,7 @@ struct IntegratedOutputActivationHost final
           preparation.previousSurfaceDestructionPerformed = true;
           disposition = PreviousSurfaceDisposition::DESTROYED;
         }
-        const auto recorded = manager.RecordVulkanPreviousSurfaceDisposition(
+        const auto recorded = transitions.RecordPreviousSurfaceDisposition(
             preparation.physicalActivationPlan, *preparation.activationAttemptGeneration,
             disposition);
         if (recorded.code != OutputCoordinatorResultCode::PREVIOUS_SURFACE_DESTROYED)
@@ -4692,12 +4709,12 @@ struct IntegratedOutputActivationHost final
         }
         preparation.previousSurfaceDestroyed = true;
       }
-      preparation.candidateSurfaceToken = manager.PreparedVulkanSurfaceOwnerToken(*correlation);
+      preparation.candidateSurfaceToken = transitions.PreparedSurfaceOwnerToken(*correlation);
       if (!preparation.candidateSurfaceToken)
         return OutputActivationPreparation::WAITING;
     }
 
-    const auto status = manager.PrepareVulkanOutputActivation(
+    const auto status = transitions.PrepareOutputActivation(
         preparation.physicalActivationPlan, preparation.candidateSurfaceToken,
         preparation.activationAttemptGeneration, reservation);
     if (status == OutputOwnerBindingStatus::BOUND)
@@ -4712,27 +4729,31 @@ struct IntegratedOutputActivationHost final
   }
 
   KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept override
   {
-    return manager.CommitVulkanOutputActivation(reservation, commitHostAndRuntime, commitContext);
+    return CTestRenderManagerFlushAccess::OutputTransitionService(manager).CommitOutputActivation(
+        reservation, commitHostAndRuntime, commitContext);
   }
 
   void CancelOutputActivationTransaction(
       const OutputActivationPreparationTicket& preparation,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override
+      const KODI::VIDEO::OutputActivationTransaction& reservation) noexcept override
   {
     if (preparation.IsValid())
-      manager.CancelVulkanOutputActivationReservation(preparation.correlation, reservation);
+      CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+          .CancelOutputActivationTransaction(preparation.correlation, reservation);
     if (preparation.destructiveAttemptBegun && preparation.activationAttemptGeneration &&
         !preparation.previousSurfaceDestroyed &&
         !preparation.previousSurfaceDestructionPerformed)
-      static_cast<void>(manager.AbortVulkanDestructiveActivationBeforeDisposition(
+      static_cast<void>(CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+                            .AbortDestructiveActivationBeforeDisposition(
           preparation.correlation, *preparation.activationAttemptGeneration));
     if (preparation.previousSurfaceDestructionPerformed &&
         !preparation.previousSurfaceDestroyed && preparation.activationAttemptGeneration)
-      static_cast<void>(manager.RecordVulkanPreviousSurfaceDisposition(
+      static_cast<void>(CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+                            .RecordPreviousSurfaceDisposition(
           preparation.physicalActivationPlan, *preparation.activationAttemptGeneration,
           KODI::VIDEO::PreviousSurfaceDisposition::DESTROYED));
   }
@@ -4747,7 +4768,7 @@ struct IntegratedOutputActivationHost final
   void OutputActivationCommitted(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle*,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle&,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& ticket) noexcept override
   {
     if (ticket.presentation)
@@ -4828,7 +4849,7 @@ struct IntegratedOutputActivationHost final
           binding.ownerInstanceIdentity != runtime.OwnerInstanceIdentity() ||
           !binding.requirement.HasToken())
         return false;
-      const auto retiring = CTestRenderManagerFlushAccess::ShadowRetiringOutputs(manager);
+      const auto retiring = CTestRenderManagerFlushAccess::AuthorityRetiringOutputs(manager);
       const auto exactRecord = std::find_if(
           retiring.begin(), retiring.end(),
           [&binding, &ownerIdentity](const auto& record)
@@ -5112,8 +5133,8 @@ TEST(TestRenderManagerIntegratedOutputActivation,
             nullptr)
       << "no exact committed owner means WAIT; another runtime must not substitute";
   EXPECT_EQ(host.controller.CurrentExecutionRuntime(), runtime3);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 
   auto* baselineRuntime = host.controller.FindCommittedRuntimeForPresentationTarget(
       activePresentation3->generation, activePresentation3->identity);
@@ -5156,15 +5177,15 @@ TEST(TestRenderManagerIntegratedOutputActivation,
       baselineRuntime->WaylandTarget()->Target().Identity().swapchainGeneration,
       baselineRuntime->WaylandTarget()->Target().Identity().executionContext.contextGeneration,
       baselineSurface));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
   // Production has already established the observer's qualification epoch by
   // the time its first preparation command is delivered. Model that non-owner
   // lifecycle event explicitly; it must not create coordinator ownership.
-  ASSERT_EQ(CTestRenderManagerFlushAccess::InitializeOutputShadowQualification(manager),
+  ASSERT_EQ(CTestRenderManagerFlushAccess::InitializeOutputAuthorityQualification(manager),
             CurrentOutputMailboxResult::INVALIDATED);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 
   std::optional<OutputEnvironmentSnapshot> latestOutputEnvironment;
   const auto publishOutputRequest =
@@ -5202,35 +5223,35 @@ TEST(TestRenderManagerIntegratedOutputActivation,
     {
       std::string baselineInputs;
       const auto observation =
-          CTestRenderManagerFlushAccess::ObserveNextOutputShadowEvent(manager, baselineInputs);
+          CTestRenderManagerFlushAccess::ObserveNextOutputAuthorityEvent(manager, baselineInputs);
       EXPECT_TRUE(observation);
       if (observation)
       {
-        EXPECT_NE(observation->classification, VideoOutputShadowClassification::REJECTED)
+        EXPECT_NE(observation->classification, VideoOutputAuthorityClassification::REJECTED)
             << "reason=" << static_cast<int>(observation->reason)
             << " build=" << static_cast<int>(observation->buildStatus) << " " << baselineInputs;
       }
     }
     else
     {
-      CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+      CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
     }
-    return CTestRenderManagerFlushAccess::ShadowPendingCorrelation(manager);
+    return CTestRenderManagerFlushAccess::AuthorityPendingCorrelation(manager);
   };
 
   const auto initialBaselineObservation =
       publishOutputRequest(72001, 10, 8, 20, 1920, 1080, *activePresentation3, 203.0F);
   EXPECT_FALSE(initialBaselineObservation);
-  auto coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
+  auto coordinatorActive = CTestRenderManagerFlushAccess::AuthorityActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive)
-      << "pending=" << CTestRenderManagerFlushAccess::ShadowPending(manager).has_value()
-      << " lastReason=" << CTestRenderManagerFlushAccess::ShadowLastReason(manager)
-      << " authorization=" << CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager)
-      << " mailbox=" << CTestRenderManagerFlushAccess::ShadowMailboxState(manager);
+      << "pending=" << CTestRenderManagerFlushAccess::AuthorityPending(manager).has_value()
+      << " lastReason=" << CTestRenderManagerFlushAccess::AuthorityLastReason(manager)
+      << " authorization=" << CTestRenderManagerFlushAccess::AuthorityHasAuthorization(manager)
+      << " mailbox=" << CTestRenderManagerFlushAccess::AuthorizationMailboxState(manager);
   EXPECT_TRUE(coordinatorActive->ownerIdentity.IsValid());
   EXPECT_EQ(coordinatorActive->transitionGeneration, 0U)
       << "first coordinator ownership mutation must adopt the live baseline";
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 
   // Exact WSI release is independent from target 3's physical-presentation proof. Only after the
   // target-2 present fence signals may its destructively retired target become tear-down ready.
@@ -5269,15 +5290,15 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   // surface replacement; it should keep the same active surface non-destructive.
   auto correlation2 =
       publishOutputRequest(72002, 10, 8, 20, 1920, 1080, *presentationState.active, 250.0F);
-  ASSERT_TRUE(correlation2) << "active=" << CTestRenderManagerFlushAccess::ShadowHasActive(manager)
+  ASSERT_TRUE(correlation2) << "active=" << CTestRenderManagerFlushAccess::AuthorityHasActive(manager)
                             << " pending="
-                            << CTestRenderManagerFlushAccess::ShadowPending(manager).has_value()
+                            << CTestRenderManagerFlushAccess::AuthorityPending(manager).has_value()
                             << " classification="
-                            << CTestRenderManagerFlushAccess::ShadowLastClassification(manager)
+                            << CTestRenderManagerFlushAccess::AuthorityLastClassification(manager)
                             << " reason="
-                            << CTestRenderManagerFlushAccess::ShadowLastReason(manager) << " "
-                            << CTestRenderManagerFlushAccess::ShadowMailboxState(manager);
-  const auto pending2 = CTestRenderManagerFlushAccess::ShadowPending(manager);
+                            << CTestRenderManagerFlushAccess::AuthorityLastReason(manager) << " "
+                            << CTestRenderManagerFlushAccess::AuthorizationMailboxState(manager);
+  const auto pending2 = CTestRenderManagerFlushAccess::AuthorityPending(manager);
   ASSERT_TRUE(pending2);
   EXPECT_EQ(pending2->contracts.surface.encoding, coordinatorActive->contracts.surface.encoding);
   EXPECT_EQ(pending2->contracts.surface.channelDepth,
@@ -5293,7 +5314,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   ASSERT_TRUE(host.controller.IsActive());
   ASSERT_EQ(host.controller.AdmittedGeneration(), 3U);
   ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 3U);
-  coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
+  coordinatorActive = CTestRenderManagerFlushAccess::AuthorityActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
   ASSERT_EQ(manager.GetVulkanOutputOwnerBindings(*correlation2).size(), 2U);
   const auto bindings2 = manager.GetVulkanOutputOwnerBindings(*correlation2);
@@ -5347,11 +5368,12 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   }
   ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 4U);
   ASSERT_EQ(host.controller.CurrentExecutionRuntime()->State(), VulkanRuntimeState::ACTIVE);
-  coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
+  coordinatorActive = CTestRenderManagerFlushAccess::AuthorityActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
   EXPECT_EQ(coordinatorActive->transitionGeneration, correlation3->transitionGeneration);
-  EXPECT_EQ(manager.BeginVulkanOutputActivationDeferral(*correlation3),
-            CRenderManager::VulkanOutputActivationDeferralResult::STALE_CORRELATION);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputTransitionService(manager)
+                .BeginActivationDeferral(*correlation3),
+            OutputActivationDeferralResult::STALE_CORRELATION);
   ASSERT_TRUE(host.sawTargetRetirementBeforeRelease);
   ASSERT_EQ(host.releasedTargetTokens, (std::vector<uint64_t>{targetToken2.generation}));
   ASSERT_EQ(host.targetCompletionStatuses,
@@ -5373,7 +5395,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
       TargetRealizationBinding(presentationState.active->generation,
                                presentationState.active->identity)
           .realizationIdentity;
-  const auto liveOutputCommand = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto liveOutputCommand = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(liveOutputCommand && liveOutputCommand->preparation);
   const auto liveOutputContracts =
       BuildVideoOutputContracts(liveOutputCommand->policy, *liveOutputCommand->preparation);
@@ -5397,7 +5419,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
       << " renderer_participation="
       << static_cast<int>(renderer.presentationTargetParticipantObservation.participation)
       << " command="
-      << CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager).has_value()
+      << CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager).has_value()
       << " binding_calls=" << renderer.presentationTargetBindingCalls
       << " realization_current="
       << (renderer.presentationTargetParticipantObservation.realization
@@ -5476,7 +5498,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   ASSERT_TRUE(presentationState.preparing && presentationState.active);
   EXPECT_EQ(presentationState.preparing->identity, target4);
   EXPECT_EQ(presentationState.active->identity, target3);
-  coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
+  coordinatorActive = CTestRenderManagerFlushAccess::AuthorityActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
   EXPECT_EQ(coordinatorActive->transitionGeneration, correlation3->transitionGeneration);
 
@@ -5491,7 +5513,7 @@ TEST(TestRenderManagerIntegratedOutputActivation,
   ASSERT_TRUE(host.controller.IsActive());
   ASSERT_EQ(host.controller.AdmittedGeneration(), 4U);
   ASSERT_EQ(host.controller.RuntimeInstanceGeneration(), 5U);
-  coordinatorActive = CTestRenderManagerFlushAccess::ShadowActiveOutput(manager);
+  coordinatorActive = CTestRenderManagerFlushAccess::AuthorityActiveOutput(manager);
   ASSERT_TRUE(coordinatorActive);
   EXPECT_EQ(coordinatorActive->transitionGeneration, correlation4->transitionGeneration);
   ASSERT_EQ(host.releasedTargetTokens.size(), 2U);
@@ -5658,9 +5680,9 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
         EXPECT_TRUE(authorizationPublished);
         if (!authorizationPublished)
           return false;
-        CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+        CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
 
-        auto command = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+        auto command = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
         if (!command)
           command = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
         EXPECT_TRUE(command);
@@ -5668,7 +5690,7 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
         if (!command || !command->preparation)
           return false;
         const auto contracts = BuildVideoOutputContracts(command->policy, *command->preparation);
-        const auto& pending = CTestRenderManagerFlushAccess::ShadowPending(manager);
+        const auto& pending = CTestRenderManagerFlushAccess::AuthorityPending(manager);
         EXPECT_TRUE(pending);
         if (pending && contracts.IsValid())
         {
@@ -7873,8 +7895,8 @@ CTestRenderManagerFlushAccess::Frame AuthorizeCurrentOutputForRevocationTest(
       AuthoritativeOutputPolicy(manager));
   EXPECT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   return frame;
 }
 
@@ -10757,7 +10779,7 @@ TEST(TestRenderManagerColorTransport,
   manager.UpdateSourceLifetimeEpoch(picture.identity.epoch, "TEST_TONEMAPPED_SDR_RECOVERY");
   static_cast<void>(manager.ResolveColorPolicy(picture));
   auto candidate = Access::PublishedColorSnapshots(manager);
-  candidate.display.hdrEnabled = false;
+  candidate.display.hdrOutputRouteEnabled = false;
   candidate.settings.hdrOutputPreference = HdrOutputPreference::FORCE_SDR;
   candidate.settings.rendererPreference = RendererPreference::COLOR_PROCESSOR;
   candidate.settings.toneMapMethod = VideoToneMapMethod::HABLE;
@@ -11652,8 +11674,8 @@ TEST(TestRenderManagerColorPolicySnapshots, InitialPublicationDoesNotRevokeOutpu
   EXPECT_NE(publication.snapshots.renderer.generation, 0U);
   EXPECT_NE(publication.snapshots.display.generation, 0U);
   EXPECT_NE(publication.snapshots.settings.generation, 0U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObservationGeneration(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObservationGeneration(manager), 0U);
 }
 
 TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRevokesCurrentOutputNotCurrentFrame)
@@ -11677,9 +11699,9 @@ TEST(TestRenderManagerColorPolicySnapshots, RendererChangeRevokesCurrentOutputNo
   ASSERT_TRUE(publication.revocation);
   EXPECT_EQ(publication.revocation->event, Event::COLOR_POLICY_CHANGE);
   EXPECT_EQ(publication.revocation->scopes,
-            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+            Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION |
                 Scope::POLICY_QUALIFICATION);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
   ASSERT_TRUE(publication.revocation->policyInputResult);
   EXPECT_EQ(publication.revocation->policyInputResult->outcome,
@@ -11703,7 +11725,7 @@ TEST(TestRenderManagerColorPolicySnapshots, DisplayChangeRevokesCurrentOutput)
 
   ASSERT_TRUE(publication.revocation);
   EXPECT_GT(publication.snapshots.display.generation, candidate.display.generation);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 }
 
 TEST(TestRenderManagerColorPolicySnapshots, SettingsChangeRevokesCurrentOutput)
@@ -11723,7 +11745,7 @@ TEST(TestRenderManagerColorPolicySnapshots, SettingsChangeRevokesCurrentOutput)
 
   ASSERT_TRUE(publication.revocation);
   EXPECT_GT(publication.snapshots.settings.generation, candidate.settings.generation);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 }
 
 TEST(TestRenderManagerColorPolicySnapshots, IdenticalPublicationPreservesCurrentOutput)
@@ -11733,15 +11755,15 @@ TEST(TestRenderManagerColorPolicySnapshots, IdenticalPublicationPreservesCurrent
   CRenderManager manager(clock, nullptr);
   AuthorizeCurrentOutputForRevocationTest(manager, 704);
   const uint64_t observationGeneration =
-      CTestRenderManagerFlushAccess::OutputShadowObservationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityObservationGeneration(manager);
 
   const auto candidate = CTestRenderManagerFlushAccess::PublishedColorSnapshots(manager);
   const auto publication =
       CTestRenderManagerFlushAccess::PublishColorSnapshotsThroughManager(manager, candidate);
 
   EXPECT_FALSE(publication.revocation);
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObservationGeneration(manager),
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObservationGeneration(manager),
             observationGeneration);
 }
 
@@ -11770,7 +11792,7 @@ TEST(TestRenderManagerPolicyInputRevocation, LateComputedPolicyIsRejected100Time
     ASSERT_TRUE(reservation);
     const auto result = manager.RevokePolicyInputSnapshotAuthority(
         {Event::COLOR_POLICY_CHANGE,
-         Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+         Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION |
              Scope::POLICY_QUALIFICATION},
         {policy.rendererGeneration, policy.displayGeneration, policy.settingsGeneration});
     ASSERT_EQ(result.outcome, KODI::VIDEO::VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
@@ -11872,12 +11894,12 @@ TEST(TestRenderManagerPolicyInputRevocation, AdmittedFrameValuesAndOtherAuthorit
   CTestRenderManagerFlushAccess::SetQueued(manager, queued);
   CTestRenderManagerFlushAccess::SetCurrent(manager, current);
   CTestRenderManagerFlushAccess::SetRetiring(manager, retiring);
-  const auto shadowBefore = CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager);
+  const auto authorityBefore = CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager);
   const auto collectorBefore =
       CTestRenderManagerFlushAccess::StoredOutputPreparationComponents(manager);
   const auto result = manager.RevokePolicyInputSnapshotAuthority(
       {Event::OWNERSHIP_CONTAINMENT,
-       Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION},
       KODI::VIDEO::GetAuthorityTuple(snapshots));
   EXPECT_EQ(result.outcome, KODI::VIDEO::VideoAuthorityTargetOutcome::LOGICAL_AUTHORITY_REVOKED);
@@ -11894,7 +11916,7 @@ TEST(TestRenderManagerPolicyInputRevocation, AdmittedFrameValuesAndOtherAuthorit
     EXPECT_EQ(stored.colorPolicy.settingsGeneration, policy.settingsGeneration);
     EXPECT_EQ(stored.colorPolicy.execution, policy.execution);
   }
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), shadowBefore);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), authorityBefore);
   EXPECT_EQ(CTestRenderManagerFlushAccess::StoredOutputPreparationComponents(manager),
             collectorBefore);
 }
@@ -11993,7 +12015,7 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   ASSERT_TRUE(reset);
   EXPECT_EQ(reset->event, Event::PRESENTATION_RESET);
   EXPECT_EQ(reset->scopes,
-            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                 Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(reset->retirementReason, RendererRetirementReason::PRESENTATION_RESET);
 
@@ -12002,7 +12024,7 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   ASSERT_TRUE(timeline);
   EXPECT_EQ(timeline->event, Event::TIMELINE_INVALIDATION);
   EXPECT_EQ(timeline->scopes,
-            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                 Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(timeline->retirementReason, RendererRetirementReason::TIMELINE_INVALIDATION);
 
@@ -12011,7 +12033,7 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   ASSERT_TRUE(reconfigure);
   EXPECT_EQ(reconfigure->event, Event::RENDERER_RECONFIGURE);
   EXPECT_EQ(reconfigure->scopes,
-            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+            Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                 Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION);
   EXPECT_EQ(reconfigure->retirementReason, RendererRetirementReason::RENDERER_RECONFIGURE);
 
@@ -12021,7 +12043,7 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   EXPECT_EQ(shutdown->event, Event::SHUTDOWN);
   EXPECT_EQ(shutdown->scopes,
             Scope::ADMISSION | Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-                Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION);
+                Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(shutdown->retirementReason, RendererRetirementReason::SHUTDOWN);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
 }
@@ -12140,7 +12162,7 @@ TEST(TestRenderManagerOwnershipValidation, ContainmentUsesExactRevocationTransac
   EXPECT_EQ(containment->event, Event::OWNERSHIP_CONTAINMENT);
   EXPECT_EQ(containment->scopes,
             Scope::ADMISSION | Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-                Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION);
+                Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION);
   EXPECT_EQ(containment->retirementReason, RendererRetirementReason::OWNERSHIP_CONTAINMENT);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
 }
@@ -12267,11 +12289,11 @@ TEST(TestRenderManagerFlush, PhysicalReconciliationDoesNotRepeatLogicalRevocatio
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
           manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 
   const uint64_t before =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
   RendererFlushResult pending;
   pending.slots.push_back(
       MakeFlushSlot(1, 14, false, false, false, RendererReleaseStatus::PENDING));
@@ -12279,13 +12301,13 @@ TEST(TestRenderManagerFlush, PhysicalReconciliationDoesNotRepeatLogicalRevocatio
       manager, {RenderFlushReason::TIMELINE_INVALIDATION}, pending);
   CTestRenderManagerFlushAccess::DrainRetirements(manager, &renderer);
   const uint64_t afterRevocation =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
 
   EXPECT_EQ(afterRevocation, before + 1);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
 
   CTestRenderManagerFlushAccess::CompleteFlushRetirements(manager, pending);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
             afterRevocation);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsRetiring(manager, frame.handle));
   EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
@@ -12294,7 +12316,7 @@ TEST(TestRenderManagerFlush, PhysicalReconciliationDoesNotRepeatLogicalRevocatio
   released.slots.push_back(
       MakeFlushSlot(1, 14, false, false, false, RendererReleaseStatus::RELEASED));
   CTestRenderManagerFlushAccess::CompleteFlushRetirements(manager, released);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
             afterRevocation);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsFree(manager, frame.handle.index));
   EXPECT_EQ(renderer.retirementNotifications.size(), 1U);
@@ -15164,8 +15186,8 @@ TEST(TestRenderManagerQueueAdmission,
   Access::SetCurrent(manager, frame);
 
   ASSERT_EQ(Access::Current(manager).handle, frame.handle);
-  ASSERT_FALSE(Access::ShadowPending(manager));
-  ASSERT_TRUE(Access::ShadowRetiringOutputs(manager).empty());
+  ASSERT_FALSE(Access::AuthorityPending(manager));
+  ASSERT_TRUE(Access::AuthorityRetiringOutputs(manager).empty());
   ASSERT_EQ(Access::OutputAuthorizationPendingCount(manager), 0U);
 
   EXPECT_TRUE(manager.CanSkipPlayerGuiPassForRetainedVideo());
@@ -15733,7 +15755,7 @@ TEST(TestRenderManagerLifecycle,
     CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
     ASSERT_EQ(CTestRenderManagerFlushAccess::AdoptSdrGuiBaseline(manager).code,
               KODI::VIDEO::OutputCoordinatorResultCode::ADOPTED_BASELINE);
-    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
     const auto targets = CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager);
     ASSERT_FALSE(targets.active);
     ASSERT_FALSE(targets.preparing);
@@ -15742,16 +15764,16 @@ TEST(TestRenderManagerLifecycle,
     manager.ResetPresentation();
 
     EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active);
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager))
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager))
         << "no physical predecessor or outstanding target exists to retain";
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasAuthorization(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
     EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityRequiresRequalification(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
   }
 
-  // Exercise reset with an actual accepted shadow command as well. The command
+  // Exercise reset with an actual accepted output command as well. The command
   // must be revoked even though no physical presentation target is active.
   {
     CRecordingOutputCommandWinSystem winSystem;
@@ -15761,14 +15783,14 @@ TEST(TestRenderManagerLifecycle,
     clock.SetTimelineGeneration(1);
     CRenderManager manager(clock, nullptr);
     const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 961);
-    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
-    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
-    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-    ASSERT_EQ(CTestRenderManagerFlushAccess::ShadowPending(manager)->state,
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityHasAuthorization(manager));
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+    ASSERT_EQ(CTestRenderManagerFlushAccess::AuthorityPending(manager)->state,
               KODI::VIDEO::PendingOutputState::REQUESTED);
-    ASSERT_EQ(CTestRenderManagerFlushAccess::ShadowPending(manager)->authorization.handle,
+    ASSERT_EQ(CTestRenderManagerFlushAccess::AuthorityPending(manager)->authorization.handle,
               frame.handle);
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
     const auto targets = CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager);
     ASSERT_FALSE(targets.active);
     ASSERT_FALSE(targets.preparing);
@@ -15777,12 +15799,12 @@ TEST(TestRenderManagerLifecycle,
     manager.ResetPresentation();
 
     EXPECT_FALSE(CTestRenderManagerFlushAccess::PresentationTargetSnapshot(manager).active);
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasAuthorization(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasAuthorization(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
     EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowRequiresRequalification(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager))
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityRequiresRequalification(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager))
         << "reset without a physical target discards the obsolete REQUESTED predecessor";
   }
 }
@@ -16089,7 +16111,7 @@ TEST(TestRenderManagerSchedulerBoundary,
   EXPECT_EQ(application.revocation->scopes,
             KODI::VIDEO::VideoAuthorityRevocationScope::PRESENTATION |
                 KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+                KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
                 KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION);
   EXPECT_EQ(application.revocation->retirementReason,
             RendererRetirementReason::SCHEDULER_DROPPED);
@@ -16290,8 +16312,8 @@ TEST(TestRenderManagerOutputPreparation,
   const auto first = ConfigureStage4ACurrent(manager, 8901);
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, first, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  const auto initial = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  const auto initial = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(initial);
   EXPECT_FALSE(initial->preparation);
 
@@ -16352,13 +16374,13 @@ TEST(TestRenderManagerOutputPreparation, StaleAndExactDuplicatePublicationsDoNot
   const auto accepted = CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager);
   ASSERT_TRUE(accepted);
   const uint64_t qualification =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
 
   auto duplicate = publications.metadata;
   duplicate.publicationGeneration = 2;
   const auto duplicateResult = manager.PublishOutputImageDescriptionPreparation(duplicate, CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager));
   EXPECT_EQ(duplicateResult.status, KODI::VIDEO::OutputPreparationPublicationStatus::UNCHANGED);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
             qualification);
 
   auto newerSurface = publications.surface;
@@ -16591,7 +16613,7 @@ TEST(TestRenderManagerOutputPreparation,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
           Scope::PLATFORM_PREPARATION};
 
   CDVDClock emptyClock;
@@ -16702,7 +16724,7 @@ TEST(TestRenderManagerOutputPreparation,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
           Scope::PLATFORM_PREPARATION};
 
   CDVDClock clock;
@@ -16768,35 +16790,35 @@ TEST(TestRenderManagerOutputPreparation,
 
   const std::array<KODI::VIDEO::VideoAuthorityRevocationRequest, 10> requests{{
       {Event::TIMELINE_INVALIDATION,
-       Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION},
       {Event::SHUTDOWN,
        Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-           Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
+           Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION},
       {Event::OWNERSHIP_CONTAINMENT,
        Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-           Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
+           Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION},
       {Event::RENDERER_RECONFIGURE,
-       Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION},
       {Event::COLOR_POLICY_CHANGE,
-       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION},
       {Event::OUTPUT_ADAPTER_CHANGE,
-       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION | Scope::OUTPUT_TRANSITION},
       {Event::PLATFORM_CAPABILITY_LOSS,
-       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION},
       {Event::SURFACE_REPLACEMENT,
-       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION},
       {Event::FLUSH_PRESERVE,
-       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
            Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION},
       {Event::FLUSH_INVALIDATE,
        Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-           Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+           Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION |
            Scope::POLICY_QUALIFICATION},
   }};
 
@@ -16839,7 +16861,7 @@ TEST(TestRenderManagerOutputPreparation,
           excluded,
           {Event::PRESENTATION_RESET,
            Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-               Scope::OUTPUT_SHADOW},
+               Scope::OUTPUT_AUTHORITY},
           1);
 
   EXPECT_EQ(excludedResult.outcome, Outcome::FAILED);
@@ -16887,7 +16909,7 @@ TEST(TestRenderManagerOutputPreparation,
           manager,
           {Event::TIMELINE_INVALIDATION,
            Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-               Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
+               Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION},
           maximum);
 
   EXPECT_EQ(result.outcome, Outcome::FAILED);
@@ -16918,7 +16940,7 @@ TEST(
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
           Scope::PLATFORM_PREPARATION};
 
   for (int iteration = 0; iteration < 100; ++iteration)
@@ -17034,7 +17056,7 @@ TEST(
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::SURFACE_REPLACEMENT,
-      Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
           Scope::PLATFORM_PREPARATION};
 
   for (int iteration = 0; iteration < 100; ++iteration)
@@ -17175,14 +17197,14 @@ TEST(
       CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, OwnerServiceSkipsEmptyMailbox)
+TEST(TestRenderManagerOutputAuthority, OwnerServiceSkipsEmptyMailbox)
 {
   CDVDClock clock;
   CRenderManager manager(clock, nullptr);
-  EXPECT_FALSE(manager.ServiceOutputShadowMailbox());
+  EXPECT_FALSE(manager.ServiceOutputAuthorizationMailbox());
 }
 
-TEST(TestRenderManagerOutputShadow, OnlyExactSuccessfulCurrentPromotionAuthorizes)
+TEST(TestRenderManagerOutputAuthority, OnlyExactSuccessfulCurrentPromotionAuthorizes)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17208,13 +17230,13 @@ TEST(TestRenderManagerOutputShadow, OnlyExactSuccessfulCurrentPromotionAuthorize
   const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
   EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
             CTestRenderManagerFlushAccess::Applied());
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::ShadowPending(manager)->authorization.handle,
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::AuthorityPending(manager)->authorization.handle,
             frame.handle);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
 }
 
-TEST(TestRenderManagerSchedulerBoundary, BackendShadowCannotRevokeAuthoritativePresentation)
+TEST(TestRenderManagerSchedulerBoundary, BackendCannotRevokePresentationAuthority)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17251,7 +17273,7 @@ TEST(TestRenderManagerSchedulerBoundary, BackendShadowCannotRevokeAuthoritativeP
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
-TEST(TestRenderManagerOutputShadow, NonCurrentAndStalePresentationsCannotAuthorize)
+TEST(TestRenderManagerOutputAuthority, NonCurrentAndStalePresentationsCannotAuthorize)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17294,7 +17316,7 @@ TEST(TestRenderManagerOutputShadow, NonCurrentAndStalePresentationsCannotAuthori
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, freeFrame, 1));
 }
 
-TEST(TestRenderManagerOutputShadow, BackendShadowCannotRevokeCurrentAuthorization)
+TEST(TestRenderManagerOutputAuthority, BackendCannotRevokeCurrentAuthorization)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17328,7 +17350,7 @@ TEST(TestRenderManagerOutputShadow, BackendShadowCannotRevokeCurrentAuthorizatio
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputAuthorization(manager, staleHandle, 1));
 }
 
-TEST(TestRenderManagerOutputShadow, InvalidPolicyQualificationCannotAuthorize)
+TEST(TestRenderManagerOutputAuthority, InvalidPolicyQualificationCannotAuthorize)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17366,7 +17388,7 @@ TEST(TestRenderManagerOutputShadow, InvalidPolicyQualificationCannotAuthorize)
   expectRejected(policy, 1);
 }
 
-TEST(TestRenderManagerOutputShadow, CancelledRealReservationCannotAuthorize)
+TEST(TestRenderManagerOutputAuthority, CancelledRealReservationCannotAuthorize)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17378,11 +17400,11 @@ TEST(TestRenderManagerOutputShadow, CancelledRealReservationCannotAuthorize)
   const auto reservation = manager.ReservePresentation(identity);
   ASSERT_TRUE(reservation);
   ASSERT_TRUE(manager.CancelPresentation(*reservation));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, AdapterPublicationInvalidatesUndrainedAuthorization)
+TEST(TestRenderManagerOutputAuthority, AdapterPublicationInvalidatesUndrainedAuthorization)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17399,11 +17421,11 @@ TEST(TestRenderManagerOutputShadow, AdapterPublicationInvalidatesUndrainedAuthor
 
   CTestRenderManagerFlushAccess::SetOutputPreparation(
       manager, CTestRenderManagerFlushAccess::OutputPreparation());
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, PlatformCapabilityLossRevokesOutputWithoutRetiringFrame)
+TEST(TestRenderManagerOutputAuthority, PlatformCapabilityLossRevokesOutputWithoutRetiringFrame)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17412,11 +17434,11 @@ TEST(TestRenderManagerOutputShadow, PlatformCapabilityLossRevokesOutputWithoutRe
 
   manager.NotifyPlatformCapabilityLoss();
 
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
-TEST(TestRenderManagerOutputShadow, SurfaceReplacementRevokesOutputWithoutRetiringFrame)
+TEST(TestRenderManagerOutputAuthority, SurfaceReplacementRevokesOutputWithoutRetiringFrame)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17431,12 +17453,12 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementRevokesOutputWithoutRetiri
   // published. The successor must then be consumed immediately; it may lack
   // adapter preparation, but its immutable transport is current for later
   // exact producer collection.
-  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto successor = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(successor);
   EXPECT_GT(successor->mailboxGeneration, 1U);
   EXPECT_GT(successor->qualificationGeneration, 1U);
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
   ASSERT_EQ(winSystem.commands.size(), 1U);
   EXPECT_EQ(winSystem.commands.front().mailboxGeneration, successor->mailboxGeneration);
   EXPECT_EQ(winSystem.commands.front().qualificationGeneration,
@@ -17461,7 +17483,7 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementRevokesOutputWithoutRetiri
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      StaleDeferredPhysicalCommandIsTerminalAndDoesNotBlockSuccessor)
 {
   using namespace KODI::VIDEO;
@@ -17511,7 +17533,7 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(queuedObsolete->command->mailboxGeneration, 1U);
   EXPECT_EQ(queuedObsolete->qualificationGeneration, 1U);
 
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
 
   ASSERT_EQ(winSystem.commands.size(), 2U);
   EXPECT_EQ(winSystem.commands[0].mailboxGeneration, queuedObsolete->command->mailboxGeneration);
@@ -17523,12 +17545,12 @@ TEST(TestRenderManagerOutputShadow,
       << "a terminal STALE handoff must consume only its exact FIFO entry and allow the next "
          "authorized command to progress";
 
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
   EXPECT_EQ(winSystem.commands.size(), 2U)
       << "a consumed stale command must not be delivered again on a later mailbox drain";
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      DeferredInvalidationDrainsAfterActivationProgressWithoutOvertakingSuccessor)
 {
   using namespace KODI::VIDEO;
@@ -17539,7 +17561,7 @@ TEST(TestRenderManagerOutputShadow,
   winSystem.platformPresentationActivation = true;
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
   const auto frame = AuthorizeCurrentOutputForRevocationTest(manager, 714);
-  const auto correlation = CTestRenderManagerFlushAccess::ShadowPendingCorrelation(manager);
+  const auto correlation = CTestRenderManagerFlushAccess::AuthorityPendingCorrelation(manager);
   ASSERT_TRUE(correlation);
 
   // Begin the exact mailbox deferral through the test seam to isolate drain ordering from Vulkan
@@ -17547,9 +17569,9 @@ TEST(TestRenderManagerOutputShadow,
   // and observer after the activation owner has established the deferral state.
   ASSERT_TRUE(CTestRenderManagerFlushAccess::BeginOutputActivationDeferral(manager, *correlation));
   const auto observerQualificationBefore =
-      CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityObserverQualification(manager);
   const auto observerGenerationBefore =
-      CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityObserverGeneration(manager);
 
   manager.NotifySurfaceReplacement();
   const auto heldInvalidation = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
@@ -17561,14 +17583,14 @@ TEST(TestRenderManagerOutputShadow,
 
   // An owner pass while activation is still unresolved neither consumes the head nor loops on
   // it. The command behind the invalidation cannot overtake it or serve as its release event.
-  manager.ServiceOutputShadowMailbox();
+  manager.ServiceOutputAuthorizationMailbox();
   const auto stillHeld = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
   ASSERT_TRUE(stillHeld);
   EXPECT_EQ(stillHeld->type, CurrentOutputMailboxEventType::INVALIDATION);
   EXPECT_EQ(stillHeld->qualificationGeneration, heldQualification);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObserverQualification(manager),
             observerQualificationBefore);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObserverGeneration(manager),
             observerGenerationBefore)
       << "a held entry must not call CommitPrepared during the same owner pass";
   EXPECT_TRUE(winSystem.commands.empty());
@@ -17582,11 +17604,11 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_TRUE(headAfterSettlement);
   EXPECT_EQ(headAfterSettlement->type, CurrentOutputMailboxEventType::INVALIDATION);
   EXPECT_EQ(headAfterSettlement->qualificationGeneration, heldQualification);
-  manager.ServiceOutputShadowMailbox();
+  manager.ServiceOutputAuthorizationMailbox();
 
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObserverQualification(manager),
             heldQualification);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObserverGeneration(manager),
             observerGenerationBefore + 2)
       << "the held invalidation and its FIFO successor command are each committed once";
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
@@ -17595,16 +17617,16 @@ TEST(TestRenderManagerOutputShadow,
             frame.identity.epoch);
   EXPECT_EQ(winSystem.commands.front().qualificationGeneration, heldQualification);
 
-  manager.ServiceOutputShadowMailbox();
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverQualification(manager),
+  manager.ServiceOutputAuthorizationMailbox();
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObserverQualification(manager),
             heldQualification);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowObserverGeneration(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityObserverGeneration(manager),
             observerGenerationBefore + 2);
   EXPECT_EQ(winSystem.commands.size(), 1U)
       << "the committed invalidation and successor must not be repeated on later owner passes";
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      HeldInvalidationCannotWaitForMailboxSuccessorToSettleActivation)
 {
   using namespace KODI::VIDEO;
@@ -17615,7 +17637,7 @@ TEST(TestRenderManagerOutputShadow,
   winSystem.platformPresentationActivation = true;
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
   static_cast<void>(AuthorizeCurrentOutputForRevocationTest(manager, 715));
-  const auto correlation = CTestRenderManagerFlushAccess::ShadowPendingCorrelation(manager);
+  const auto correlation = CTestRenderManagerFlushAccess::AuthorityPendingCorrelation(manager);
   ASSERT_TRUE(correlation);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::BeginOutputActivationDeferral(manager, *correlation));
 
@@ -17628,7 +17650,7 @@ TEST(TestRenderManagerOutputShadow,
   // The successor command is behind the invalidation and cannot serve as the activation
   // completion that releases it. If settlement depended on draining that FIFO item, this
   // ordering would deadlock. The production transition service settles the correlation directly.
-  manager.ServiceOutputShadowMailbox();
+  manager.ServiceOutputAuthorizationMailbox();
   auto head = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
   ASSERT_TRUE(head);
   EXPECT_EQ(head->qualificationGeneration, heldInvalidation->qualificationGeneration);
@@ -17638,14 +17660,14 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_TRUE(head);
   EXPECT_EQ(head->qualificationGeneration, heldInvalidation->qualificationGeneration);
 
-  manager.ServiceOutputShadowMailbox();
+  manager.ServiceOutputAuthorizationMailbox();
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
   ASSERT_EQ(winSystem.commands.size(), 1U);
   EXPECT_EQ(winSystem.commands.front().qualificationGeneration,
             heldInvalidation->qualificationGeneration);
 }
 
-TEST(TestRenderManagerOutputShadow, SurfaceReplacementDoesNotCreateShadowSuccessBeforeHandoff)
+TEST(TestRenderManagerOutputAuthority, SurfaceReplacementDoesNotCreateAuthorityBeforeHandoff)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17658,9 +17680,9 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementDoesNotCreateShadowSuccess
   manager.NotifySurfaceReplacement();
 
   ASSERT_EQ(winSystem.commands.size(), 1U);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
@@ -17687,7 +17709,7 @@ TEST(TestRenderManagerColorPolicySnapshot,
             DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE);
   EXPECT_EQ(candidate.display.capabilityQueryStatus,
             DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE);
-  EXPECT_FALSE(candidate.display.hdrEnabled);
+  EXPECT_FALSE(candidate.display.hdrOutputRouteEnabled);
   EXPECT_FALSE(candidate.display.pqBt2020);
 
   // Range and GUI reference white are separate settings/policy authorities.
@@ -17704,7 +17726,7 @@ TEST(TestRenderManagerColorPolicySnapshot,
   EXPECT_TRUE(candidate.outputEnvironment.HasAuthoritativeGuiFacts());
 }
 
-TEST(TestRenderManagerOutputShadow, SurfaceReplacementProductionSignalDispatchesExactSuccessor)
+TEST(TestRenderManagerOutputAuthority, SurfaceReplacementProductionSignalDispatchesExactSuccessor)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17721,17 +17743,17 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementProductionSignalDispatches
   winSystem.EmitOutputAuthorityInvalidation(
       CWinSystemBase::OutputAuthorityInvalidation::SURFACE_REPLACEMENT);
 
-  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto successor = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(successor);
   ASSERT_EQ(winSystem.commands.size(), 1U);
   EXPECT_EQ(winSystem.commands.front().mailboxGeneration, successor->mailboxGeneration);
   EXPECT_EQ(winSystem.commands.front().qualificationGeneration,
             successor->qualificationGeneration);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
-TEST(TestRenderManagerOutputShadow, SurfaceReplacementPendingHandoffStillDrainsExactSuccessor)
+TEST(TestRenderManagerOutputAuthority, SurfaceReplacementPendingHandoffStillDrainsExactSuccessor)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -17745,12 +17767,12 @@ TEST(TestRenderManagerOutputShadow, SurfaceReplacementPendingHandoffStillDrainsE
   manager.NotifySurfaceReplacement();
 
   ASSERT_EQ(winSystem.commands.size(), 1U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::IsCurrent(manager, frame.handle));
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      RepeatedCanonicalIdleSdrRequestPreservesTransferredExactCommand)
 {
   using namespace KODI::VIDEO;
@@ -17790,10 +17812,10 @@ TEST(TestRenderManagerOutputShadow,
   // A later duplicate stop remains idempotent after physical terminal delivery.
   EXPECT_TRUE(manager.RequestCanonicalIdleSdrSuccessor());
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      SurfaceReplacementRequalifiesTransferredIdleSdrAfterVideoPlayerClose)
 {
   using namespace KODI::VIDEO;
@@ -17866,7 +17888,7 @@ TEST(TestRenderManagerOutputShadow,
 // unlike SynchronousSurfaceReplacementDuringIdleSdrDispatchPreservesSuccessor.
 // The queued replacement models the exact timing of an EGL transition returning
 // REPLACED_AWAITING_EXACT_SUCCESSOR; no callback is emitted in Submit().
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      QueuedWaylandSurfaceReplacementReissuesIdleSdrWhilePlayerRegistered)
 {
   using namespace KODI::VIDEO;
@@ -17909,7 +17931,7 @@ TEST(TestRenderManagerOutputShadow,
             winSystem.commands.front().qualificationGeneration);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      DistinctQueuedSurfaceReplacementsReconcileByExactEventIdentity)
 {
   using namespace KODI::VIDEO;
@@ -17965,7 +17987,7 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(winSystem.maximumDispatchDepth, 1U);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      PendingWithoutQueuedReplacementCannotSuppressLaterSurfaceReplacement)
 {
   using namespace KODI::VIDEO;
@@ -18007,7 +18029,7 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(winSystem.maximumDispatchDepth, 1U);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      QueuedWaylandSurfaceReplacementAfterPlayerTeardownRequiresSurvivingIdleSdrSuccessor)
 {
   using namespace KODI::VIDEO;
@@ -18099,7 +18121,7 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(winSystem.maximumDispatchDepth, 1U);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      SynchronousSurfaceReplacementDuringIdleSdrDispatchPreservesSuccessor)
 {
   using namespace KODI::VIDEO;
@@ -18144,7 +18166,7 @@ TEST(TestRenderManagerOutputShadow,
             winSystem.commands.front().qualificationGeneration);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      IdleSdrCompletionWorksWithoutImageDescriptionPreparationPlatform)
 {
   using namespace KODI::VIDEO;
@@ -18186,9 +18208,9 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_EQ(winSystem.commands.size(), 1U);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
 
-  // The platform callback targets the application-scoped ledger, not the player's shadow.
+  // The platform callback targets the application-scoped ledger, not the player's intent cache.
   ASSERT_TRUE(winSystem.idleSdrCompletionHandler);
   EXPECT_EQ(completionLedger->Prepare(exactIdleCommand),
             SystemNeutralOutputCompletionLedgerResult::DUPLICATE);
@@ -18202,7 +18224,7 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_TRUE(player->CloseFile());
   EXPECT_TRUE(player->CloseFile());
   EXPECT_EQ(winSystem.commands.size(), 1U);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
 
   // The application-scoped owner remains installed when the player dies. Its exact terminal
   // record rejects a duplicate callback.
@@ -18259,7 +18281,7 @@ TEST(TestRenderManagerShutdown, DeferredTerminalInvalidationRetainsParticipantUn
   EXPECT_EQ(winSystem.terminalDetachCount, 1U);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      AcceptedIdleSdrCompletionOwnerSurvivesVideoPlayerDestruction)
 {
   using namespace KODI::VIDEO;
@@ -18301,7 +18323,7 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_TRUE(queuedCompletionTask);
 
   // ClosePlayer's final local shared_ptr destruction runs the repeat-close path; transferred
-  // local transport state makes it idempotent without requiring the player's shadow to commit.
+  // local transport state makes it idempotent without requiring the player's intent cache to commit.
   ASSERT_TRUE(player->CloseFile());
   ASSERT_EQ(winSystem.commands.size(), 1U);
   player.reset();
@@ -18332,6 +18354,66 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_FALSE(winSystem.idleSdrCompletionHandler);
 }
 
+TEST(TestRenderManagerOutputAuthority,
+     DeferredSystemNeutralCommandsReachLedgerInMailboxOrder)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  CRecordingOutputCommandWinSystem winSystem;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+  auto ledger = std::make_shared<SystemNeutralOutputCompletionLedger>();
+  winSystem.SetSystemNeutralOutputCompletionLedger(ledger);
+
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots)
+                  .HasValidGenerations());
+  const auto seed = CTestRenderManagerFlushAccess::IdleSdrAuthorization(manager);
+  ASSERT_TRUE(seed);
+  ASSERT_EQ(seed->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
+
+  const OutputTransitionCorrelation deferral{{92}, 1};
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::BeginOutputActivationDeferral(manager, deferral));
+  ASSERT_EQ(CTestRenderManagerFlushAccess::PublishDeferredOutputCommand(manager, *seed),
+            CurrentOutputMailboxResult::DEFERRED);
+  ASSERT_EQ(CTestRenderManagerFlushAccess::PublishDeferredOutputCommand(manager, *seed),
+            CurrentOutputMailboxResult::DEFERRED);
+
+  const auto first = CTestRenderManagerFlushAccess::OutputMailboxEvent(manager);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(first->requiresPlatformHandoff);
+  ASSERT_TRUE(first->command);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 2U);
+  EXPECT_EQ(ledger->OutstandingCount(), 0U);
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::EndOutputActivationDeferral(manager, deferral));
+  manager.ServiceOutputAuthorizationMailbox();
+
+  ASSERT_EQ(winSystem.commands.size(), 2U);
+  EXPECT_EQ(winSystem.commands[0].mailboxGeneration, first->command->mailboxGeneration);
+  EXPECT_GT(winSystem.commands[1].mailboxGeneration, winSystem.commands[0].mailboxGeneration);
+  EXPECT_EQ(ledger->OutstandingCount(), 2U);
+  EXPECT_EQ(ledger->Prepare(winSystem.commands[0]),
+            SystemNeutralOutputCompletionLedgerResult::DUPLICATE)
+      << "the older FIFO head remains an exact live ledger obligation after the newer command "
+         "has advanced the prepared watermark";
+
+  EXPECT_EQ(ledger->Complete(winSystem.commands[1], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger->Complete(winSystem.commands[0], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger->OutstandingCount(), 0U);
+}
+
 TEST(TestRenderManagerOutputImageDescriptionPreparation,
      SurfaceReplacementReissuesCurrentAuthorizationForLateInitialProducers)
 {
@@ -18355,10 +18437,10 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   // This models HDR EGL surface recreation after the first logical output
   // command has been accepted but before the surface/render-target producers
   // are complete.  The current frame remains legal; only the physical
-  // preparation and output-shadow lifetimes are replaced.
+  // preparation and output-authority lifetimes are replaced.
   manager.NotifySurfaceReplacement();
 
-  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto successor = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(successor);
   ASSERT_EQ(winSystem.commands.size(), 1U);
   EXPECT_EQ(winSystem.commands.front().mailboxGeneration, successor->mailboxGeneration);
@@ -18439,7 +18521,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   } rendererReset{manager};
   const auto frame = ConfigureStage4ACurrent(manager, 8810);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
 
   CRecordingOutputCommandWinSystem winSystem;
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
@@ -18523,7 +18605,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   // This is the sole recovery trigger. No additional picture, input event or
   // renderer pass is injected between surface replacement and the new request.
   manager.NotifySurfaceReplacement();
-  const auto successor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto successor = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(successor);
   ASSERT_GT(successor->mailboxGeneration, obsoletePreparation.outputCommandMailboxGeneration);
   ASSERT_GT(successor->qualificationGeneration,
@@ -18553,7 +18635,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
             publications.target.executionContextGeneration);
   EXPECT_EQ(accepted->target.encoding, publications.target.encoding);
   EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 8810U);
-  const auto currentCommand = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto currentCommand = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(currentCommand);
   EXPECT_TRUE(currentCommand->preparation.has_value());
   EXPECT_EQ(currentCommand->authorization.identity.sequence, frame.identity.sequence);
@@ -18597,7 +18679,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   } rendererReset{manager};
   const auto frame = ConfigureStage4ACurrent(manager, 8811);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
 
   CRecordingOutputCommandWinSystem winSystem;
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
@@ -18645,13 +18727,13 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   manager.NotifySurfaceReplacement();
   ASSERT_EQ(platform->commands.size(), 1U);
   const auto firstPreparation = platform->commands.back();
-  const auto firstSurfaceSuccessor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto firstSurfaceSuccessor = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(firstSurfaceSuccessor);
 
   manager.NotifySurfaceReplacement();
   ASSERT_EQ(platform->commands.size(), 2U);
   const auto currentPreparation = platform->commands.back();
-  const auto currentSurfaceSuccessor = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto currentSurfaceSuccessor = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(currentSurfaceSuccessor);
   EXPECT_GT(currentSurfaceSuccessor->mailboxGeneration,
             firstSurfaceSuccessor->mailboxGeneration);
@@ -18695,7 +18777,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   CRenderManager manager(clock, nullptr);
   const auto frame = ConfigureStage4ACurrent(manager, 8812);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
   CRecordingOutputCommandWinSystem winSystem;
   CScopedWinSystemRegistration registeredWinSystem(&winSystem);
   auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
@@ -18711,7 +18793,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }
 
-TEST(TestRenderManagerOutputShadow, AdapterPublicationUsesExactRevocationTransaction)
+TEST(TestRenderManagerOutputAuthority, AdapterPublicationUsesExactRevocationTransaction)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
   using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
@@ -18727,13 +18809,13 @@ TEST(TestRenderManagerOutputShadow, AdapterPublicationUsesExactRevocationTransac
   ASSERT_TRUE(revocation);
   EXPECT_EQ(revocation->event, Event::OUTPUT_ADAPTER_CHANGE);
   EXPECT_EQ(revocation->scopes,
-            Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+            Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION |
                 Scope::OUTPUT_TRANSITION);
-  EXPECT_TRUE(revocation->drainOutputShadowMailbox);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_TRUE(revocation->drainOutputAuthorizationMailbox);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, InvalidRevocationFailsClosedWithoutShadowMutation)
+TEST(TestRenderManagerOutputAuthority, InvalidRevocationFailsClosedWithoutAuthorityMutation)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
   using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
@@ -18750,16 +18832,16 @@ TEST(TestRenderManagerOutputShadow, InvalidRevocationFailsClosedWithoutShadowMut
       AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
-  ASSERT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+  ASSERT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
 
   const auto revocation = CTestRenderManagerFlushAccess::RevokeAuthority(
-      manager, {static_cast<Event>(-1), Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW});
+      manager, {static_cast<Event>(-1), Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY});
 
   EXPECT_FALSE(revocation);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
 }
 
-TEST(TestRenderManagerOutputShadow, RevocationFanoutHooksRunWithOwnershipLocksAvailable)
+TEST(TestRenderManagerOutputAuthority, RevocationFanoutHooksRunWithOwnershipLocksAvailable)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
   using Scope = KODI::VIDEO::VideoAuthorityRevocationScope;
@@ -18774,23 +18856,23 @@ TEST(TestRenderManagerOutputShadow, RevocationFanoutHooksRunWithOwnershipLocksAv
   const auto snapshot = CTestRenderManagerFlushAccess::BeginAuthorityRevocation(
       manager,
       {Event::COLOR_POLICY_CHANGE,
-       Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION |
+       Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION |
            Scope::POLICY_QUALIFICATION});
   ASSERT_TRUE(snapshot);
 
-  CTestRenderManagerFlushAccess::DrainOutputShadow(
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(
       manager,
       [&]
       {
         preparationUnlocked =
             CTestRenderManagerFlushAccess::
-                StatePresentationAndShadowLocksAreAvailable(manager);
+                StatePresentationAndAuthorityLocksAreAvailable(manager);
       },
       [&]
       {
         diagnosticUnlocked =
             CTestRenderManagerFlushAccess::
-                StatePresentationAndShadowLocksAreAvailable(manager);
+                StatePresentationAndAuthorityLocksAreAvailable(manager);
       });
   CTestRenderManagerFlushAccess::ExecuteAuthorityRevocation(manager, *snapshot);
 
@@ -18798,7 +18880,7 @@ TEST(TestRenderManagerOutputShadow, RevocationFanoutHooksRunWithOwnershipLocksAv
   EXPECT_TRUE(diagnosticUnlocked);
 }
 
-TEST(TestRenderManagerOutputShadow, PolicyRevocationRejectsPreparationCopiedOutsideLocks)
+TEST(TestRenderManagerOutputAuthority, PolicyRevocationRejectsPreparationCopiedOutsideLocks)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -18819,7 +18901,7 @@ TEST(TestRenderManagerOutputShadow, PolicyRevocationRejectsPreparationCopiedOuts
   std::thread drain(
       [&]
       {
-        CTestRenderManagerFlushAccess::DrainOutputShadow(
+        CTestRenderManagerFlushAccess::DrainOutputAuthority(
             manager,
             [&]
             {
@@ -18840,11 +18922,11 @@ TEST(TestRenderManagerOutputShadow, PolicyRevocationRejectsPreparationCopiedOuts
 
   releasePreparation.set_value();
   drain.join();
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, FailedPromotionProducesNoShadowIntent)
+TEST(TestRenderManagerOutputAuthority, FailedPromotionProducesNoOutputAuthorityIntent)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -18864,10 +18946,10 @@ TEST(TestRenderManagerOutputShadow, FailedPromotionProducesNoShadowIntent)
   ++decision.selected->handle.generation;
   EXPECT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
             CTestRenderManagerFlushAccess::StaleHandle());
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, ResetInvalidatesShadowIntentWithoutCreatingResources)
+TEST(TestRenderManagerOutputAuthority, ResetInvalidatesOutputAuthorityIntentWithoutCreatingResources)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -18885,14 +18967,14 @@ TEST(TestRenderManagerOutputShadow, ResetInvalidatesShadowIntentWithoutCreatingR
   const auto decision = KODI::VIDEO::EvaluatePresentation(*snapshot);
   ASSERT_EQ(CTestRenderManagerFlushAccess::ApplySchedulerDecision(manager, *snapshot, decision),
             CTestRenderManagerFlushAccess::Applied());
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 
   manager.ResetPresentation();
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, FlushTimelineAndReplacementInvalidateUndrainedCommands)
+TEST(TestRenderManagerOutputAuthority, FlushTimelineAndReplacementInvalidateUndrainedCommands)
 {
   for (const auto reason : {RenderFlushReason::TIMELINE_INVALIDATION,
                             RenderFlushReason::RECONFIGURE, RenderFlushReason::SHUTDOWN})
@@ -18912,14 +18994,14 @@ TEST(TestRenderManagerOutputShadow, FlushTimelineAndReplacementInvalidateUndrain
     ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
 
     CTestRenderManagerFlushAccess::Apply(manager, RenderFlushRequest{reason}, {});
-    CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+    CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
   }
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      EquivalentFrameReplacementRetainsStablePhysicalOutputAuthorization)
 {
   CDVDClock clock;
@@ -18953,12 +19035,12 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_EQ(replacement.result, CTestRenderManagerFlushAccess::Applied());
   EXPECT_FALSE(replacement.revocation);
 
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle, first.handle);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowHasActive(manager));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager)->handle, first.handle);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      TargetLocalRevocationClassifiesEmptyExactAndRepeatedAuthority)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
@@ -18967,7 +19049,7 @@ TEST(TestRenderManagerOutputShadow,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
           Scope::PLATFORM_PREPARATION};
 
   CDVDClock clock;
@@ -18976,17 +19058,17 @@ TEST(TestRenderManagerOutputShadow,
   CTestRenderManagerFlushAccess::ConfigurePool(manager, 4);
 
   const uint64_t emptyGeneration =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
   const auto empty =
-      CTestRenderManagerFlushAccess::RevokeOutputShadow(
+      CTestRenderManagerFlushAccess::RevokeOutputAuthority(
           manager, request, emptyGeneration);
   EXPECT_EQ(
       empty.target,
-      KODI::VIDEO::VideoAuthorityRevocationTarget::OUTPUT_SHADOW_AUTHORIZATION);
+      KODI::VIDEO::VideoAuthorityRevocationTarget::OUTPUT_AUTHORIZATION);
   EXPECT_EQ(empty.outcome, Outcome::NO_OBLIGATION);
   EXPECT_FALSE(empty.cleanup);
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
       emptyGeneration);
 
   CTestRenderManagerFlushAccess::SetOutputPreparation(
@@ -19001,13 +19083,13 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
           manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 
   const uint64_t exactGeneration =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
   const auto revoked =
-      CTestRenderManagerFlushAccess::RevokeOutputShadow(
+      CTestRenderManagerFlushAccess::RevokeOutputAuthority(
           manager, request, exactGeneration);
 
   EXPECT_EQ(revoked.outcome, Outcome::LOGICAL_AUTHORITY_REVOKED);
@@ -19015,24 +19097,24 @@ TEST(TestRenderManagerOutputShadow,
       revoked.obligation,
       KODI::VIDEO::VideoAuthorityTargetObligation::LOGICAL_AUTHORITY);
   EXPECT_FALSE(revoked.cleanup);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+      CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
       exactGeneration + 1);
 
   const auto repeated =
-      CTestRenderManagerFlushAccess::RevokeOutputShadow(
+      CTestRenderManagerFlushAccess::RevokeOutputAuthority(
           manager, request, exactGeneration);
   EXPECT_EQ(repeated.outcome, Outcome::NO_OBLIGATION);
   EXPECT_FALSE(repeated.cleanup);
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
       exactGeneration + 1);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      StaleTargetLocalRevocationPreservesNewerAuthorization)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
@@ -19041,7 +19123,7 @@ TEST(TestRenderManagerOutputShadow,
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::NEWER_OUTPUT_AUTHORIZATION,
-      Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
           Scope::OUTPUT_TRANSITION};
 
   CDVDClock clock;
@@ -19068,13 +19150,13 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
           manager, first, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
 
   const uint64_t oldGeneration =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
 
   ASSERT_EQ(
-      CTestRenderManagerFlushAccess::RevokeOutputShadow(
+      CTestRenderManagerFlushAccess::RevokeOutputAuthority(
           manager, request, oldGeneration)
           .outcome,
       Outcome::LOGICAL_AUTHORITY_REVOKED);
@@ -19082,31 +19164,31 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
           manager, second, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
 
   const uint64_t newerGeneration =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
   ASSERT_GT(newerGeneration, oldGeneration);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   ASSERT_EQ(
-      CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle,
+      CTestRenderManagerFlushAccess::AuthorityAuthorization(manager)->handle,
       second.handle);
 
   const auto stale =
-      CTestRenderManagerFlushAccess::RevokeOutputShadow(
+      CTestRenderManagerFlushAccess::RevokeOutputAuthority(
           manager, request, oldGeneration);
 
   EXPECT_EQ(stale.outcome, Outcome::NO_OBLIGATION);
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
       newerGeneration);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle,
+      CTestRenderManagerFlushAccess::AuthorityAuthorization(manager)->handle,
       second.handle);
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      TargetLocalRevocationCoversEveryMappedEvent)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
@@ -19116,7 +19198,7 @@ TEST(TestRenderManagerOutputShadow,
 
   const Scope allLogicalScopes =
       Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-      Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION |
+      Scope::OUTPUT_AUTHORITY | Scope::POLICY_QUALIFICATION |
       Scope::OUTPUT_TRANSITION | Scope::PLATFORM_PREPARATION;
 
   uint64_t sequence{20000};
@@ -19130,12 +19212,12 @@ TEST(TestRenderManagerOutputShadow,
         KODI::VIDEO::GetVideoAuthorityRevocationTargetRules(event);
     ASSERT_NE(rules, nullptr);
 
-    bool outputShadowMapped{false};
+    bool outputAuthorityMapped{false};
     for (const auto& rule : *rules)
     {
-      if (rule.target == Target::OUTPUT_SHADOW_AUTHORIZATION)
+      if (rule.target == Target::OUTPUT_AUTHORIZATION)
       {
-        outputShadowMapped = true;
+        outputAuthorityMapped = true;
         EXPECT_EQ(
             rule.applicability,
             KODI::VIDEO::VideoAuthorityTargetApplicability::REQUIRED);
@@ -19146,7 +19228,7 @@ TEST(TestRenderManagerOutputShadow,
         EXPECT_FALSE(rule.physicalCleanupMayRemainPending);
       }
     }
-    ASSERT_TRUE(outputShadowMapped);
+    ASSERT_TRUE(outputAuthorityMapped);
 
     const KODI::VIDEO::VideoAuthorityRevocationRequest request{
         event, allLogicalScopes};
@@ -19172,17 +19254,17 @@ TEST(TestRenderManagerOutputShadow,
         CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
             manager, frame, 1));
     ASSERT_EQ(
-        CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+        CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
 
     const uint64_t generation =
         CTestRenderManagerFlushAccess::
-            OutputShadowQualificationGeneration(manager);
+            OutputAuthorityQualificationGeneration(manager);
 
     const auto result =
-        CTestRenderManagerFlushAccess::RevokeOutputShadow(
+        CTestRenderManagerFlushAccess::RevokeOutputAuthority(
             manager, request, generation);
 
-    EXPECT_EQ(result.target, Target::OUTPUT_SHADOW_AUTHORIZATION);
+    EXPECT_EQ(result.target, Target::OUTPUT_AUTHORIZATION);
     EXPECT_EQ(result.outcome, Outcome::LOGICAL_AUTHORITY_REVOKED);
     EXPECT_EQ(
         result.obligation,
@@ -19192,13 +19274,13 @@ TEST(TestRenderManagerOutputShadow,
         KODI::VIDEO::VideoAuthorityTargetFailureReason::NONE);
     EXPECT_FALSE(result.cleanup);
     EXPECT_EQ(
-        CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+        CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
     EXPECT_FALSE(
-        CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+        CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   }
 }
 
-TEST(TestRenderManagerOutputShadow,
+TEST(TestRenderManagerOutputAuthority,
      TargetLocalGenerationExhaustionFailsClosed)
 {
   using Event = KODI::VIDEO::VideoAuthorityRevocationEvent;
@@ -19224,24 +19306,24 @@ TEST(TestRenderManagerOutputShadow,
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
           manager, frame, 1));
   ASSERT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+      CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
 
   const uint64_t exhausted = std::numeric_limits<uint64_t>::max();
-  CTestRenderManagerFlushAccess::SetOutputShadowGenerations(
+  CTestRenderManagerFlushAccess::SetOutputAuthorityGenerations(
       manager, exhausted - 1, exhausted);
 
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       Event::TIMELINE_INVALIDATION,
-      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+      Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
           Scope::PLATFORM_PREPARATION};
 
   const auto result =
-      CTestRenderManagerFlushAccess::RevokeOutputShadow(
+      CTestRenderManagerFlushAccess::RevokeOutputAuthority(
           manager, request, exhausted);
 
   EXPECT_EQ(result.target,
             KODI::VIDEO::VideoAuthorityRevocationTarget::
-                OUTPUT_SHADOW_AUTHORIZATION);
+                OUTPUT_AUTHORIZATION);
   EXPECT_EQ(result.outcome, Outcome::FAILED);
   EXPECT_EQ(
       result.obligation,
@@ -19250,17 +19332,17 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_FALSE(result.cleanup);
 
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(
           manager),
       exhausted);
   EXPECT_EQ(
-      CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+      CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
   EXPECT_NE(
-      CTestRenderManagerFlushAccess::OutputShadowDeferredDiagnostics(manager),
+      CTestRenderManagerFlushAccess::OutputAuthorityDeferredDiagnostics(manager),
       0U);
 }
 
-TEST(TestRenderManagerOutputShadow, InvalidationDuringPreparationRejectsCopiedCommand)
+TEST(TestRenderManagerOutputAuthority, InvalidationDuringPreparationRejectsCopiedCommand)
 {
   using Outcome = KODI::VIDEO::VideoAuthorityTargetOutcome;
   using Obligation = KODI::VIDEO::VideoAuthorityTargetObligation;
@@ -19290,7 +19372,7 @@ TEST(TestRenderManagerOutputShadow, InvalidationDuringPreparationRejectsCopiedCo
     bool invalidated{false};
     std::optional<KODI::VIDEO::VideoAuthorityTargetResult> revocation;
 
-    CTestRenderManagerFlushAccess::DrainOutputShadow(
+    CTestRenderManagerFlushAccess::DrainOutputAuthority(
         manager,
         [&]
         {
@@ -19298,7 +19380,7 @@ TEST(TestRenderManagerOutputShadow, InvalidationDuringPreparationRejectsCopiedCo
           {
             invalidated = true;
             revocation =
-                CTestRenderManagerFlushAccess::InvalidateOutputShadow(manager);
+                CTestRenderManagerFlushAccess::InvalidateOutputAuthority(manager);
           }
         });
 
@@ -19306,21 +19388,21 @@ TEST(TestRenderManagerOutputShadow, InvalidationDuringPreparationRejectsCopiedCo
     ASSERT_TRUE(revocation);
     EXPECT_EQ(revocation->target,
               KODI::VIDEO::VideoAuthorityRevocationTarget::
-                  OUTPUT_SHADOW_AUTHORIZATION);
+                  OUTPUT_AUTHORIZATION);
     EXPECT_EQ(revocation->outcome, Outcome::LOGICAL_AUTHORITY_REVOKED);
     EXPECT_EQ(revocation->obligation, Obligation::LOGICAL_AUTHORITY);
     EXPECT_EQ(revocation->failureReason,
               KODI::VIDEO::VideoAuthorityTargetFailureReason::NONE);
     EXPECT_FALSE(revocation->cleanup);
 
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
     EXPECT_EQ(
-        CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+        CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
   }
 }
 
-TEST(TestRenderManagerOutputShadow, NewerCommandDuringPreparationSupersedesCopiedCommand)
+TEST(TestRenderManagerOutputAuthority, NewerCommandDuringPreparationSupersedesCopiedCommand)
 {
   for (int iteration = 0; iteration < 100; ++iteration)
   {
@@ -19355,7 +19437,7 @@ TEST(TestRenderManagerOutputShadow, NewerCommandDuringPreparationSupersedesCopie
             manager, first, 1));
 
     bool superseded{false};
-    CTestRenderManagerFlushAccess::DrainOutputShadow(
+    CTestRenderManagerFlushAccess::DrainOutputAuthority(
         manager,
         [&]
         {
@@ -19370,16 +19452,16 @@ TEST(TestRenderManagerOutputShadow, NewerCommandDuringPreparationSupersedesCopie
         });
 
     ASSERT_TRUE(superseded);
-    ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
     EXPECT_EQ(
-        CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle,
+        CTestRenderManagerFlushAccess::AuthorityAuthorization(manager)->handle,
         second.handle);
     EXPECT_EQ(
-        CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+        CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
   }
 }
 
-TEST(TestRenderManagerOutputShadow, CommitCompletesBeforeLaterInvalidationClearsIntent)
+TEST(TestRenderManagerOutputAuthority, CommitCompletesBeforeLaterInvalidationClearsIntent)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -19393,15 +19475,15 @@ TEST(TestRenderManagerOutputShadow, CommitCompletesBeforeLaterInvalidationClears
       AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 
-  CTestRenderManagerFlushAccess::InvalidateOutputShadow(manager);
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+  CTestRenderManagerFlushAccess::InvalidateOutputAuthority(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, PreparationAndDiagnosticsRunWithBothLocksAvailable)
+TEST(TestRenderManagerOutputAuthority, PreparationAndDiagnosticsRunWithBothLocksAvailable)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -19417,23 +19499,23 @@ TEST(TestRenderManagerOutputShadow, PreparationAndDiagnosticsRunWithBothLocksAva
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
   bool preparationUnlocked{false};
   bool diagnosticUnlocked{false};
-  CTestRenderManagerFlushAccess::DrainOutputShadow(
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(
       manager,
       [&]
       {
         preparationUnlocked =
-            CTestRenderManagerFlushAccess::PresentationAndShadowLocksAreAvailable(manager);
+            CTestRenderManagerFlushAccess::PresentationAndAuthorityLocksAreAvailable(manager);
       },
       [&]
       {
         diagnosticUnlocked =
-            CTestRenderManagerFlushAccess::PresentationAndShadowLocksAreAvailable(manager);
+            CTestRenderManagerFlushAccess::PresentationAndAuthorityLocksAreAvailable(manager);
       });
   EXPECT_TRUE(preparationUnlocked);
   EXPECT_TRUE(diagnosticUnlocked);
 }
 
-TEST(TestRenderManagerOutputShadow, PublicationCompletesWhilePreparationIsBlockedUnlocked)
+TEST(TestRenderManagerOutputAuthority, PublicationCompletesWhilePreparationIsBlockedUnlocked)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -19460,7 +19542,7 @@ TEST(TestRenderManagerOutputShadow, PublicationCompletesWhilePreparationIsBlocke
   std::thread drain(
       [&]
       {
-        CTestRenderManagerFlushAccess::DrainOutputShadow(manager,
+        CTestRenderManagerFlushAccess::DrainOutputAuthority(manager,
                                                          [&]
                                                          {
                                                            if (blockOnce)
@@ -19477,11 +19559,11 @@ TEST(TestRenderManagerOutputShadow, PublicationCompletesWhilePreparationIsBlocke
   releasePreparation.set_value();
   drain.join();
 
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
-  EXPECT_EQ(CTestRenderManagerFlushAccess::ShadowAuthorization(manager)->handle, second.handle);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
+  EXPECT_EQ(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager)->handle, second.handle);
 }
 
-TEST(TestRenderManagerOutputShadow, InvalidationCompletesWhileDiagnosticsAreBlockedUnlocked)
+TEST(TestRenderManagerOutputAuthority, InvalidationCompletesWhileDiagnosticsAreBlockedUnlocked)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -19503,7 +19585,7 @@ TEST(TestRenderManagerOutputShadow, InvalidationCompletesWhileDiagnosticsAreBloc
   std::thread drain(
       [&]
       {
-        CTestRenderManagerFlushAccess::DrainOutputShadow(manager, {},
+        CTestRenderManagerFlushAccess::DrainOutputAuthority(manager, {},
                                                          [&]
                                                          {
                                                            if (blockOnce)
@@ -19515,15 +19597,15 @@ TEST(TestRenderManagerOutputShadow, InvalidationCompletesWhileDiagnosticsAreBloc
                                                          });
       });
   diagnosticEntered.get_future().wait();
-  CTestRenderManagerFlushAccess::InvalidateOutputShadow(manager);
+  CTestRenderManagerFlushAccess::InvalidateOutputAuthority(manager);
   releaseDiagnostic.set_value();
   drain.join();
 
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
 }
 
-TEST(TestRenderManagerOutputShadow, GenerationExhaustionPropagatesWithoutLosingState)
+TEST(TestRenderManagerOutputAuthority, GenerationExhaustionPropagatesWithoutLosingState)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -19538,25 +19620,25 @@ TEST(TestRenderManagerOutputShadow, GenerationExhaustionPropagatesWithoutLosingS
   ASSERT_TRUE(
       CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, frame, 1));
 
-  CTestRenderManagerFlushAccess::SetOutputShadowGenerations(manager, 1,
+  CTestRenderManagerFlushAccess::SetOutputAuthorityGenerations(manager, 1,
                                                             std::numeric_limits<uint64_t>::max());
-  CTestRenderManagerFlushAccess::SetOutputShadowObservationGeneration(
+  CTestRenderManagerFlushAccess::SetOutputAuthorityObservationGeneration(
       manager, std::numeric_limits<uint64_t>::max());
-  CTestRenderManagerFlushAccess::InvalidateOutputShadow(manager);
-  EXPECT_NE(CTestRenderManagerFlushAccess::OutputShadowDeferredDiagnostics(manager), 0U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowDeferredDiagnostics(manager), 0U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+  CTestRenderManagerFlushAccess::InvalidateOutputAuthority(manager);
+  EXPECT_NE(CTestRenderManagerFlushAccess::OutputAuthorityDeferredDiagnostics(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityDeferredDiagnostics(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
 
-  CTestRenderManagerFlushAccess::SetOutputShadowGenerations(
+  CTestRenderManagerFlushAccess::SetOutputAuthorityGenerations(
       manager, std::numeric_limits<uint64_t>::max(), std::numeric_limits<uint64_t>::max());
   EXPECT_FALSE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
-  EXPECT_NE(CTestRenderManagerFlushAccess::OutputShadowDeferredDiagnostics(manager), 0U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 1U);
+  EXPECT_NE(CTestRenderManagerFlushAccess::OutputAuthorityDeferredDiagnostics(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 1U);
 }
 
-TEST(TestRenderManagerOutputShadow, ShutdownDrainTerminatesBeforeManagerDestruction)
+TEST(TestRenderManagerOutputAuthority, ShutdownDrainTerminatesBeforeManagerDestruction)
 {
   CDVDClock clock;
   clock.SetTimelineGeneration(1);
@@ -19574,9 +19656,9 @@ TEST(TestRenderManagerOutputShadow, ShutdownDrainTerminatesBeforeManagerDestruct
     ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
     CTestRenderManagerFlushAccess::Apply(manager, RenderFlushRequest{RenderFlushReason::SHUTDOWN},
                                          {});
-    CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-    EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
-    EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowPending(manager));
+    CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+    EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
+    EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityPending(manager));
   }
   SUCCEED();
 }
@@ -23984,67 +24066,67 @@ const std::array<AuthorityEventCase, 13>
         {AuthorityEvent::TIMELINE_INVALIDATION,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::PRESENTATION_RESET,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::RENDERER_RECONFIGURE,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
         {AuthorityEvent::SHUTDOWN,
          AuthorityScope::ADMISSION |
              AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::COLOR_POLICY_CHANGE,
          AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
         {AuthorityEvent::OUTPUT_ADAPTER_CHANGE,
          AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::OUTPUT_TRANSITION},
         {AuthorityEvent::CURRENT_PRESENTATION_LOST,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::OWNERSHIP_CONTAINMENT,
          AuthorityScope::ADMISSION |
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::NEWER_OUTPUT_AUTHORIZATION,
          AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::OUTPUT_TRANSITION},
         {AuthorityEvent::PLATFORM_CAPABILITY_LOSS,
          AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::SURFACE_REPLACEMENT,
          AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION},
         {AuthorityEvent::FLUSH_PRESERVE,
          AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
         {AuthorityEvent::FLUSH_INVALIDATE,
          AuthorityScope::PRESENTATION |
              AuthorityScope::CURRENT_OUTPUT |
-             AuthorityScope::OUTPUT_SHADOW |
+             AuthorityScope::OUTPUT_AUTHORITY |
              AuthorityScope::PLATFORM_PREPARATION |
              AuthorityScope::POLICY_QUALIFICATION},
     }};
@@ -24175,7 +24257,7 @@ TEST(TestRenderManagerAuthorityFanout,
           {
             locksAvailable =
                 CTestRenderManagerFlushAccess::
-                    StatePresentationAndShadowLocksAreAvailable(
+                    StatePresentationAndAuthorityLocksAreAvailable(
                         manager);
             return KODI::VIDEO::VideoAuthorityTargetResult{
                 AuthorityTarget::PREPARING_RESOURCE_OWNER,
@@ -24200,7 +24282,7 @@ TEST(TestRenderManagerAuthorityFanout,
   const KODI::VIDEO::VideoAuthorityRevocationRequest request{
       AuthorityEvent::PLATFORM_CAPABILITY_LOSS,
       AuthorityScope::CURRENT_OUTPUT |
-          AuthorityScope::OUTPUT_SHADOW |
+          AuthorityScope::OUTPUT_AUTHORITY |
           AuthorityScope::PLATFORM_PREPARATION};
 
   const auto execution =
@@ -24299,7 +24381,7 @@ TEST(TestRenderManagerAuthorityFanout,
               {AuthorityEvent::TIMELINE_INVALIDATION,
                AuthorityScope::PRESENTATION |
                    AuthorityScope::CURRENT_OUTPUT |
-                   AuthorityScope::OUTPUT_SHADOW |
+                   AuthorityScope::OUTPUT_AUTHORITY |
                    AuthorityScope::PLATFORM_PREPARATION});
 
   ASSERT_TRUE(execution);
@@ -24473,7 +24555,7 @@ TEST(TestRenderManagerAuthorityFanout,
             queued.handle);
   EXPECT_EQ(CTestRenderManagerFlushAccess::PolicyInputAuthorityState(manager),
             KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::REVOKED);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 2U);
   EXPECT_EQ(preparing->calls, 1U);
@@ -24501,8 +24583,8 @@ TEST(TestRenderManagerAuthorityFanout,
       CTestRenderManagerFlushAccess::SourceState(), AuthoritativeOutputPolicy(manager));
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(
       manager, current, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  ASSERT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   CTestRenderManagerFlushAccess::SetQueued(manager, queued);
 
   auto preparing = std::make_shared<CTestRenderManagerDeferredTarget>(
@@ -24539,7 +24621,7 @@ TEST(TestRenderManagerAuthorityFanout,
             queued.handle);
   EXPECT_EQ(CTestRenderManagerFlushAccess::PolicyInputAuthorityState(manager),
             KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::CURRENT);
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   EXPECT_TRUE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 1U);
   EXPECT_EQ(preparing->calls, 0U);
@@ -24605,7 +24687,7 @@ TEST(TestRenderManagerAuthorityFanout,
             queued.handle);
   EXPECT_EQ(CTestRenderManagerFlushAccess::PolicyInputAuthorityState(manager),
             KODI::VIDEO::VideoColorPolicySnapshotAuthorityState::REVOKED);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowAuthorization(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityAuthorization(manager));
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AcceptedOutputPreparation(manager));
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 2U);
   EXPECT_EQ(preparing->calls, 1U);
@@ -24632,7 +24714,7 @@ TEST(TestRenderManagerAuthorityFanout,
   EXPECT_EQ(facts->event, Event::TIMELINE_INVALIDATION);
   EXPECT_TRUE(KODI::VIDEO::HasVideoAuthorityRevocationScopes(
       facts->scopes, Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-                         Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION));
+                         Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION));
   EXPECT_EQ(facts->retirementReason,
             RendererRetirementReason::TIMELINE_INVALIDATION);
   EXPECT_FALSE(facts->policyInputResult);
@@ -24921,11 +25003,11 @@ TEST(TestRenderManagerSchedulerBoundary,
   CTestRenderManagerFlushAccess::SetOutputAdapterPreparationSnapshotForTest(manager, preparation);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, first,
                                                                                      1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  const auto initialCommand = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  const auto initialCommand = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(initialCommand);
   const auto initialQualification =
-      CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager);
+      CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager);
 
   auto nextPreparation = preparation;
   ++nextPreparation.target.generation;
@@ -24959,10 +25041,10 @@ TEST(TestRenderManagerSchedulerBoundary,
       << " newT=" << (nextCommand && nextCommand->preparation
                            ? nextCommand->preparation->target.generation
                            : 0);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowQualificationGeneration(manager),
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityQualificationGeneration(manager),
             initialQualification);
   const auto commandAfterFrameAdvance =
-      CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+      CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(commandAfterFrameAdvance);
   EXPECT_EQ(commandAfterFrameAdvance->mailboxGeneration, initialCommand->mailboxGeneration);
   EXPECT_EQ(commandAfterFrameAdvance->qualificationGeneration,
@@ -24985,8 +25067,8 @@ TEST(TestRenderManagerSchedulerBoundary,
   CTestRenderManagerFlushAccess::SetOutputAdapterPreparationSnapshotForTest(manager, preparation);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::SetCurrentAndPublishOutputAuthorization(manager, first,
                                                                                      1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  const auto stable = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  const auto stable = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(stable);
   ASSERT_TRUE(stable->preparation);
 
@@ -25008,7 +25090,7 @@ TEST(TestRenderManagerSchedulerBoundary,
       CTestRenderManagerFlushAccess::OutputAuthorization(manager, next, 1);
   ASSERT_TRUE(waitingCommand);
   EXPECT_FALSE(waitingCommand->preparation);
-  const auto retained = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto retained = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(retained);
   EXPECT_EQ(retained->mailboxGeneration, stable->mailboxGeneration);
   EXPECT_EQ(retained->qualificationGeneration, stable->qualificationGeneration);
@@ -25030,7 +25112,7 @@ TEST(TestRenderManagerSchedulerBoundary,
   EXPECT_FALSE(followingApplied.revocation)
       << "once exact preparation returns with the same physical contract, frame progression "
          "continues without creating a replacement output lifetime";
-  const auto afterPreparation = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto afterPreparation = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(afterPreparation);
   EXPECT_EQ(afterPreparation->mailboxGeneration, stable->mailboxGeneration);
   EXPECT_EQ(afterPreparation->qualificationGeneration, stable->qualificationGeneration);
@@ -25272,7 +25354,7 @@ TEST(TestRenderManagerOutputPreparation,
           manager, *scheduler, decision),
       CTestRenderManagerFlushAccess::Applied());
   const auto stableOutputAuthority =
-      CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+      CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(stableOutputAuthority);
   EXPECT_EQ(stableOutputAuthority->authorization.identity.sequence, first.identity.sequence);
 
@@ -25546,7 +25628,7 @@ TEST(TestRenderManagerOutputPreparation,
 
   ASSERT_EQ(rules->size(), 1U);
   EXPECT_TRUE(mapped(
-      VideoAuthorityRevocationTarget::OUTPUT_SHADOW_AUTHORIZATION));
+      VideoAuthorityRevocationTarget::OUTPUT_AUTHORIZATION));
   EXPECT_FALSE(mapped(
       VideoAuthorityRevocationTarget::OUTPUT_PREPARATION_COLLECTOR));
   EXPECT_FALSE(mapped(
@@ -25599,7 +25681,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
       CTestRenderManagerFlushAccess::Applied());
 
   const auto stableOutputAuthority =
-      CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+      CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(stableOutputAuthority);
   EXPECT_EQ(stableOutputAuthority->authorization.identity.sequence, first.identity.sequence);
 
@@ -25657,7 +25739,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   ASSERT_EQ(secondCollectorGeneration, firstCollectorGeneration);
 
   const auto retainedOutputAuthority =
-      CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+      CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(retainedOutputAuthority);
   EXPECT_EQ(retainedOutputAuthority->mailboxGeneration,
             stableOutputAuthority->mailboxGeneration);
@@ -25850,9 +25932,9 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
   EXPECT_FALSE(
       CTestRenderManagerFlushAccess::StoredRenderTargetExecutionContextGeneration(manager));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager));
-  const auto retainedCommand = CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager);
+  const auto retainedCommand = CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager);
   ASSERT_TRUE(retainedCommand);
   EXPECT_EQ(retainedCommand->authorization.identity.epoch, frame.identity.epoch);
   EXPECT_EQ(retainedCommand->authorization.identity.sequence, frame.identity.sequence);
@@ -26070,8 +26152,8 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   CRenderManager manager(clock, nullptr);
   const auto frame = ConfigureStage4ACurrent(manager, 88020);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputAuthorization(manager, frame, 1));
-  CTestRenderManagerFlushAccess::DrainOutputShadow(manager);
-  const auto firstAuthorization = CTestRenderManagerFlushAccess::ShadowAuthorization(manager);
+  CTestRenderManagerFlushAccess::DrainOutputAuthority(manager);
+  const auto firstAuthorization = CTestRenderManagerFlushAccess::AuthorityAuthorization(manager);
   ASSERT_TRUE(firstAuthorization);
 
   auto platform = std::make_shared<CRecordingOutputImageDescriptionPreparationPlatform>();
@@ -26112,9 +26194,9 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   ASSERT_TRUE(accepted);
   EXPECT_EQ(accepted->metadata.preparedResourceGeneration, 770U);
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputPreparationCollectorGeneration(manager), 1U);
-  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputShadowPendingCount(manager), 0U);
+  EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorityPendingCount(manager), 0U);
 
-  const auto retainedAuthorization = CTestRenderManagerFlushAccess::ShadowAuthorization(manager);
+  const auto retainedAuthorization = CTestRenderManagerFlushAccess::AuthorityAuthorization(manager);
   ASSERT_TRUE(retainedAuthorization);
   EXPECT_EQ(retainedAuthorization->owner, firstAuthorization->owner);
   EXPECT_EQ(retainedAuthorization->identity.epoch, firstAuthorization->identity.epoch);
@@ -26128,7 +26210,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
   manager.SetOutputImageDescriptionPreparationPlatform({});
 }
 
-TEST(TestRenderManagerOutputShadow, HdrGuiBootstrapPrecedesCompleteAdapterPreparation)
+TEST(TestRenderManagerOutputAuthority, HdrGuiBootstrapPrecedesCompleteAdapterPreparation)
 {
   using namespace KODI::VIDEO;
 
@@ -26173,8 +26255,8 @@ TEST(TestRenderManagerOutputShadow, HdrGuiBootstrapPrecedesCompleteAdapterPrepar
   EXPECT_EQ(command->guiPreparation->authorization.handle, frame.handle);
 }
 
-TEST(TestRenderManagerOutputShadow,
-     CanonicalIdleSdrCompletionTransfersOutOfPlayerShadowAndRemainsExact)
+TEST(TestRenderManagerOutputAuthority,
+     CanonicalIdleSdrCompletionTransfersOutOfPlayerIntentCacheAndRemainsExact)
 {
   using namespace KODI::VIDEO;
 
@@ -26210,7 +26292,7 @@ TEST(TestRenderManagerOutputShadow,
   ASSERT_TRUE(pending);
   EXPECT_TRUE(pending->IsTransportValid());
   EXPECT_EQ(pending->authorization.owner, OutputAuthorizationOwner::SYSTEM_NEUTRAL);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
 
   SystemNeutralOutputCompletionLedger ledger;
   ASSERT_EQ(ledger.Prepare(*pending), SystemNeutralOutputCompletionLedgerResult::PREPARED);
@@ -26220,10 +26302,10 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(CTestRenderManagerFlushAccess::OutputAuthorizationPendingCount(manager), 0U);
 
   // Physical terminal evidence is recorded by the long-lived ledger. It does not mutate the
-  // dying player's local shadow into current-output truth.
+  // dying player's local intent cache into current-output truth.
   EXPECT_EQ(ledger.Complete(*pending, false),
             SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
 
   // A replacement command is independent and exact. A late result for the failed command
   // cannot complete it.
@@ -26236,11 +26318,95 @@ TEST(TestRenderManagerOutputShadow,
   EXPECT_EQ(CTestRenderManagerFlushAccess::TransferIdleSdr(manager, *successor),
             CurrentOutputMailboxResult::TRANSFERRED_TO_PLATFORM);
   EXPECT_EQ(ledger.Complete(*pending, true), SystemNeutralOutputCompletionLedgerResult::STALE);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
 
   EXPECT_EQ(ledger.Complete(*successor, true),
             SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
-  EXPECT_FALSE(CTestRenderManagerFlushAccess::ShadowCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
+}
+
+TEST(TestRenderManagerOutputAuthority,
+     SystemNeutralCompletionLedgerRetainsOnlyLiveObligationsAndRejectsTerminalReplay)
+{
+  using namespace KODI::VIDEO;
+
+  CDVDClock clock;
+  CRenderManager manager(clock, nullptr);
+  VideoColorPolicySnapshots snapshots;
+  snapshots.hasOutputEnvironment = true;
+  snapshots.outputEnvironment.displayQuery.status = DisplayCapabilityQueryStatus::AVAILABLE;
+  snapshots.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.range = OutputColorRange::FULL;
+  snapshots.outputEnvironment.guiReferenceWhiteStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  snapshots.outputEnvironment.guiReferenceWhiteNits = 203.0F;
+  snapshots.outputEnvironment.guiReferenceWhiteProvenance =
+      GuiReferenceWhiteProvenance::USER_POLICY;
+  const auto published = CTestRenderManagerFlushAccess::PublishColorSnapshots(manager, snapshots);
+  ASSERT_TRUE(published.HasValidGenerations());
+  const auto unqualified = CTestRenderManagerFlushAccess::IdleSdrAuthorization(manager);
+  ASSERT_TRUE(unqualified);
+
+  SystemNeutralOutputCompletionLedger ledger;
+  std::vector<CurrentOutputAuthorizationCommand> outstanding;
+  for (unsigned int i = 0; i < 3; ++i)
+  {
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *unqualified));
+    const auto command = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+    ASSERT_TRUE(command && command->IsTransportValid());
+    ASSERT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+    EXPECT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::DUPLICATE);
+    ASSERT_EQ(ledger.Accept(*command), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+    outstanding.push_back(*command);
+    EXPECT_EQ(ledger.OutstandingCount(), outstanding.size());
+  }
+
+  auto conflicting = outstanding.back();
+  ++conflicting.qualificationGeneration;
+  ASSERT_TRUE(conflicting.IsTransportValid());
+  EXPECT_EQ(ledger.Prepare(conflicting), SystemNeutralOutputCompletionLedgerResult::STALE);
+  EXPECT_EQ(ledger.OutstandingCount(), 3U);
+
+  // Physical callbacks are independent obligations and are permitted to arrive out of order.
+  EXPECT_EQ(ledger.Complete(outstanding[2], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger.OutstandingCount(), 2U);
+  EXPECT_EQ(ledger.Complete(outstanding[0], false),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE);
+  EXPECT_EQ(ledger.OutstandingCount(), 1U);
+  EXPECT_EQ(ledger.Complete(outstanding[1], true),
+            SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS);
+  EXPECT_EQ(ledger.OutstandingCount(), 0U);
+  for (const auto& command : outstanding)
+  {
+    EXPECT_EQ(ledger.Prepare(command), SystemNeutralOutputCompletionLedgerResult::STALE);
+    EXPECT_EQ(ledger.Complete(command, true), SystemNeutralOutputCompletionLedgerResult::STALE);
+  }
+
+  // Sustained sequential completion leaves no terminal command records behind. The scalar
+  // mailbox high-water mark continues rejecting each exact terminal replay.
+  for (unsigned int i = 0; i < 512; ++i)
+  {
+    ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *unqualified));
+    const auto command = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+    ASSERT_TRUE(command && command->IsTransportValid());
+    ASSERT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+    ASSERT_EQ(ledger.Accept(*command), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+    ASSERT_EQ(ledger.Complete(*command, (i & 1U) == 0),
+              (i & 1U) == 0 ? SystemNeutralOutputCompletionLedgerResult::COMPLETED_SUCCESS
+                            : SystemNeutralOutputCompletionLedgerResult::COMPLETED_FAILURE);
+    EXPECT_EQ(ledger.OutstandingCount(), 0U);
+    EXPECT_EQ(ledger.Prepare(*command), SystemNeutralOutputCompletionLedgerResult::STALE);
+  }
+
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishOutputCommand(manager, *unqualified));
+  const auto cancelled = CTestRenderManagerFlushAccess::LatestOutputAuthorizationCommand(manager);
+  ASSERT_TRUE(cancelled);
+  ASSERT_EQ(ledger.Prepare(*cancelled), SystemNeutralOutputCompletionLedgerResult::PREPARED);
+  ASSERT_EQ(ledger.Accept(*cancelled), SystemNeutralOutputCompletionLedgerResult::ACCEPTED);
+  ledger.CancelPending();
+  EXPECT_EQ(ledger.OutstandingCount(), 0U);
+  EXPECT_EQ(ledger.Complete(*cancelled, true), SystemNeutralOutputCompletionLedgerResult::STALE);
+  EXPECT_EQ(ledger.Prepare(*cancelled), SystemNeutralOutputCompletionLedgerResult::CANCELLED);
 }
 
 TEST(TestRenderManagerOutputImageDescriptionPreparation,
@@ -26354,7 +26520,7 @@ TEST(TestRenderManagerOutputImageDescriptionPreparation,
       {VideoAuthorityRevocationEvent::TIMELINE_INVALIDATION,
        VideoAuthorityRevocationScope::PRESENTATION |
            VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-           VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+           VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
            VideoAuthorityRevocationScope::PLATFORM_PREPARATION},
       oldCommand.collectorQualificationGeneration);
   EXPECT_EQ(revoked.outcome,

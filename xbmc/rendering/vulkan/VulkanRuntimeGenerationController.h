@@ -3,7 +3,7 @@
 #include "VulkanNativeRuntimeBuilder.h"
 #include "VulkanRuntimeExecutionAuthority.h"
 #include "VulkanRuntimeGenerationState.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 
 #include <array>
 #include <cstdint>
@@ -639,7 +639,7 @@ public:
   [[nodiscard]] virtual bool CancelUnsubmittedPqVideoGuiGeometryCandidate(
       VulkanRuntimeBundle&,
       const VulkanVideoOutputActivationAuthority&,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation&) noexcept
+      const KODI::VIDEO::OutputActivationTransaction&) noexcept
   {
     return false;
   }
@@ -682,7 +682,7 @@ public:
       VulkanRuntimeBundle& candidate,
       VulkanRuntimeBundle* predecessor,
       OutputActivationPreparationTicket& preparation,
-      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+      KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
   {
     reservation = {};
     preparation = {};
@@ -708,7 +708,7 @@ public:
   //! legitimately prevent an otherwise desired successor from being staged.
   [[nodiscard]] virtual bool HasPendingOutputTransition() const noexcept { return false; }
   [[nodiscard]] virtual KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation&,
+      const KODI::VIDEO::OutputActivationTransaction&,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept
   {
@@ -718,12 +718,12 @@ public:
   }
   virtual void CancelOutputActivation(
       KODI::VIDEO::OutputTransitionCorrelation correlation,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+      const KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
   {
   }
   virtual void CancelOutputActivationTransaction(
       const OutputActivationPreparationTicket& preparation,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+      const KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
   {
     if (preparation.IsValid())
       CancelOutputActivation(preparation.correlation, reservation);
@@ -737,7 +737,7 @@ public:
   virtual void OutputActivationCommitted(
       VulkanRuntimeBundle* predecessor,
       VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const HostActivationTicket& hostTicket) noexcept
   {
   }
@@ -746,7 +746,7 @@ public:
   //! preserves legacy host behavior; Wayland Vulkan opts into the split explicitly.
   [[nodiscard]] virtual bool DefersPhysicalActivationPromotion() const noexcept { return false; }
   [[nodiscard]] virtual KODI::VIDEO::OutputActivationCommitGateResult PublishOutputExecution(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       KODI::VIDEO::OutputActivationCommitFunction publishExecution,
       void* publishContext) noexcept
   {
@@ -755,7 +755,7 @@ public:
   virtual void OutputExecutionPublished(
       VulkanRuntimeBundle* predecessor,
       VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const HostActivationTicket& hostTicket,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
       noexcept
@@ -767,7 +767,7 @@ public:
   [[nodiscard]] virtual bool CommitPresentedOutputActivation(
       VulkanRuntimeBundle&,
       VulkanRuntimeBundle*,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation&,
+      const KODI::VIDEO::OutputActivationTransaction&,
       const HostActivationTicket&,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>&,
       const std::optional<VulkanVideoOutputActivationAuthority>&) noexcept
@@ -821,7 +821,7 @@ public:
   [[nodiscard]] virtual KODI::VIDEO::OutputActivationCommitGateResult
   AbandonPostExecutionPhysicalActivation(
       VulkanRuntimeBundle&,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation&,
+      const KODI::VIDEO::OutputActivationTransaction&,
       const HostActivationTicket&,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>&) noexcept
   {
@@ -839,8 +839,8 @@ public:
   {
     return false;
   }
-  [[nodiscard]] virtual bool IsOutputActivationReservationCurrent(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation&) const noexcept
+  [[nodiscard]] virtual bool IsOutputActivationTransactionCurrent(
+      const KODI::VIDEO::OutputActivationTransaction&) const noexcept
   {
     return false;
   }
@@ -1000,7 +1000,7 @@ public:
     FirstPresentationProvenance provenance{FirstPresentationProvenance::TRANSITION};
     uint64_t feedbackProvenanceIdentity{};
     KODI::VIDEO::PhysicalActivationPlan plan;
-    KODI::VIDEO::OutputCoordinatorActivationReservation reservation;
+    KODI::VIDEO::OutputActivationTransaction reservation;
     VulkanRuntimeGenerationHost::HostActivationTicket hostTicket;
     KODI::VIDEO::PhysicalActivationRuntimeIdentity candidateRuntime;
     KODI::VIDEO::PresentationTargetInstance candidateTarget;
@@ -1652,7 +1652,7 @@ private:
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket outputPreparation;
     std::optional<VulkanRuntimeGenerationHost::HostActivationTicket> hostTicket;
     std::optional<VulkanRuntimeGenerationState::PublicationTicket> runtimeTicket;
-    KODI::VIDEO::OutputCoordinatorActivationReservation outputReservation;
+    KODI::VIDEO::OutputActivationTransaction outputReservation;
     std::optional<VulkanRuntimeGenerationHost::OutputActivationProgressIdentity>
         blockedOutputPlanState;
     bool outputPlanPreflightComplete{};
@@ -1693,7 +1693,7 @@ private:
     std::optional<KODI::VIDEO::RuntimeOutputCandidateScope> outputCandidateScope;
     VulkanRuntimePresentationArmState presentationArm{VulkanRuntimePresentationArmState::NOT_REQUIRED};
     VulkanRuntimeGenerationHost::OutputActivationPreparationTicket outputPreparation;
-    KODI::VIDEO::OutputCoordinatorActivationReservation outputReservation;
+    KODI::VIDEO::OutputActivationTransaction outputReservation;
     std::optional<VulkanRuntimeGenerationHost::OutputActivationProgressIdentity>
         blockedOutputPlanState;
     bool outputPlanPreflightComplete{};

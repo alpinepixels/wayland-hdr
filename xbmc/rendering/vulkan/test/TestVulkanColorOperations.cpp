@@ -171,19 +171,22 @@ TEST(TestVulkanColorOperations, CatalogueLookupMatchesTheReplacedArms)
                       // HDR10 and HLG SDR conversion were added after the arms were replaced.
                       // Their admission is checked against the current operation contracts.
                       const auto operation = ClassifyQualifiedColorOperation(request);
-                      if (operation &&
-                          (operation->kind == Kind::HDR10_TO_SDR ||
-                           operation->kind == Kind::HLG_TO_SDR))
+                      if (operation && (operation->kind == Kind::HDR10_TO_SDR ||
+                                        operation->kind == Kind::HLG_TO_SDR))
                         continue;
                       // The catalogue never admits what the arms refused.
                       if (catalogue)
+                      {
                         ASSERT_TRUE(legacy) << describe();
+                      }
                       // Without peak detection the two are identical. With it, the catalogue is
                       // deliberately stricter: the HLG, HDR10+ reference-white and Dolby Vision
                       // arms ignored the modifier, while the declared set admits no PQ operation
                       // with peak detection (policy never produces one for this executor).
                       if (!peak)
+                      {
                         ASSERT_EQ(catalogue, legacy) << describe();
+                      }
                     }
   EXPECT_GT(legacyAdmitted, 0) << "the matrix must exercise admitted shapes";
 }

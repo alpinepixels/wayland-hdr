@@ -7,7 +7,7 @@
 
 #include "ActiveOutputAuthorityTarget.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 
 #include <functional>
 #include <optional>

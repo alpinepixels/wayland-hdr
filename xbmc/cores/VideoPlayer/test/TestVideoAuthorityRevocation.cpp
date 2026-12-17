@@ -33,11 +33,11 @@ struct EventScopes
 };
 
 constexpr Scope PRESENTATION_OUTPUT =
-    Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW;
+    Scope::PRESENTATION | Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY;
 constexpr Scope PREPARATION_AWARE_PRESENTATION_OUTPUT =
     PRESENTATION_OUTPUT | Scope::PLATFORM_PREPARATION;
 constexpr Scope PREPARATION_AWARE_OUTPUT =
-    Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION;
+    Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION;
 
 constexpr std::array<EventScopes, 13> EVENT_SCOPES{{
     {Event::TIMELINE_INVALIDATION, PREPARATION_AWARE_PRESENTATION_OUTPUT},
@@ -52,11 +52,11 @@ constexpr std::array<EventScopes, 13> EVENT_SCOPES{{
     {Event::CURRENT_PRESENTATION_LOST, PREPARATION_AWARE_PRESENTATION_OUTPUT},
     {Event::OWNERSHIP_CONTAINMENT, PREPARATION_AWARE_PRESENTATION_OUTPUT | Scope::ADMISSION},
     {Event::NEWER_OUTPUT_AUTHORIZATION,
-     Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION},
+     Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::OUTPUT_TRANSITION},
     {Event::PLATFORM_CAPABILITY_LOSS,
-     Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
+     Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION},
     {Event::SURFACE_REPLACEMENT,
-     Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION},
+     Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION},
     {Event::FLUSH_PRESERVE, PREPARATION_AWARE_OUTPUT | Scope::POLICY_QUALIFICATION},
     {Event::FLUSH_INVALIDATE,
      PREPARATION_AWARE_PRESENTATION_OUTPUT | Scope::POLICY_QUALIFICATION},
@@ -66,7 +66,7 @@ constexpr std::array<Scope, 7> INDIVIDUAL_SCOPES{{
     Scope::PRESENTATION,
     Scope::ADMISSION,
     Scope::CURRENT_OUTPUT,
-    Scope::OUTPUT_SHADOW,
+    Scope::OUTPUT_AUTHORITY,
     Scope::POLICY_QUALIFICATION,
     Scope::OUTPUT_TRANSITION,
     Scope::PLATFORM_PREPARATION,
@@ -156,7 +156,7 @@ TEST(TestVideoAuthorityRevocation, IndependentOptionalScopesRemainCombinable)
 
 TEST(TestVideoAuthorityRevocation, ColorPolicyChangeDoesNotCancelPresentation)
 {
-  const Scope scopes = Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+  const Scope scopes = Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                        Scope::PLATFORM_PREPARATION | Scope::POLICY_QUALIFICATION;
   EXPECT_FALSE(HasVideoAuthorityRevocationScopes(scopes, Scope::PRESENTATION));
   EXPECT_EQ(ValidateVideoAuthorityRevocationRequest({Event::COLOR_POLICY_CHANGE, scopes}),
@@ -165,7 +165,7 @@ TEST(TestVideoAuthorityRevocation, ColorPolicyChangeDoesNotCancelPresentation)
 
 TEST(TestVideoAuthorityRevocation, NewerOutputAuthorizationDoesNotCancelPresentationOrAdmission)
 {
-  const Scope scopes = Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW | Scope::OUTPUT_TRANSITION;
+  const Scope scopes = Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY | Scope::OUTPUT_TRANSITION;
   EXPECT_FALSE(HasVideoAuthorityRevocationScopes(scopes, Scope::PRESENTATION));
   EXPECT_FALSE(HasVideoAuthorityRevocationScopes(scopes, Scope::ADMISSION));
   EXPECT_EQ(ValidateVideoAuthorityRevocationRequest({Event::NEWER_OUTPUT_AUTHORIZATION, scopes}),
@@ -199,7 +199,7 @@ TEST(TestVideoAuthorityRevocation, PreparingOwnerEventsRequirePlatformPreparatio
 TEST(TestVideoAuthorityRevocation, PlatformPreparationIsADeferredLogicalScope)
 {
   const VideoAuthorityRevocationRequest request{Event::SURFACE_REPLACEMENT,
-                                                Scope::CURRENT_OUTPUT | Scope::OUTPUT_SHADOW |
+                                                Scope::CURRENT_OUTPUT | Scope::OUTPUT_AUTHORITY |
                                                     Scope::PLATFORM_PREPARATION};
   EXPECT_EQ(ValidateVideoAuthorityRevocationRequest(request), Status::VALID);
   EXPECT_TRUE(std::is_trivially_copyable_v<decltype(request)>);
@@ -215,8 +215,8 @@ TEST(TestVideoAuthorityRevocation, FormattingIsStableAndOrdered)
             "PRESENTATION|CURRENT_OUTPUT|POLICY_QUALIFICATION|PLATFORM_PREPARATION");
   const Scope unknown = static_cast<Scope>(1U << 31);
   EXPECT_EQ(ToString(unknown), "UNKNOWN");
-  EXPECT_EQ(ToString(Scope::OUTPUT_SHADOW | Scope::PRESENTATION | unknown),
-            "PRESENTATION|OUTPUT_SHADOW|UNKNOWN");
+  EXPECT_EQ(ToString(Scope::OUTPUT_AUTHORITY | Scope::PRESENTATION | unknown),
+            "PRESENTATION|OUTPUT_AUTHORITY|UNKNOWN");
 }
 
 TEST(TestVideoAuthorityRevocation, DefaultRequestCannotValidate)
@@ -326,7 +326,7 @@ TEST(TestVideoAuthorityRevocationTargetContract, CurrentTargetsNameOnlyRealProdu
       Target::ADMISSION_SUBMISSION,
       Target::CURRENT_PRESENTATION,
       Target::POLICY_INPUT_SNAPSHOT_AUTHORITY,
-      Target::OUTPUT_SHADOW_AUTHORIZATION,
+      Target::OUTPUT_AUTHORIZATION,
       Target::OUTPUT_PREPARATION_COLLECTOR,
   }};
 
@@ -371,7 +371,7 @@ TEST(TestVideoAuthorityRevocationTargetContract, FrameValuesAndDiagnosticsAreNot
   }
 }
 
-TEST(TestVideoAuthorityRevocationTargetContract, ContractsRemainUnderOutputShadowAuthority)
+TEST(TestVideoAuthorityRevocationTargetContract, ContractsRemainUnderVideoOutputAuthority)
 {
   for (const Event event : {Event::OUTPUT_ADAPTER_CHANGE, Event::NEWER_OUTPUT_AUTHORIZATION,
                             Event::PLATFORM_CAPABILITY_LOSS, Event::SURFACE_REPLACEMENT})
@@ -379,7 +379,7 @@ TEST(TestVideoAuthorityRevocationTargetContract, ContractsRemainUnderOutputShado
     const auto* rules = GetVideoAuthorityRevocationTargetRules(event);
     ASSERT_NE(rules, nullptr);
     EXPECT_NE(std::find_if(rules->begin(), rules->end(), [](const auto& rule)
-                           { return rule.target == Target::OUTPUT_SHADOW_AUTHORIZATION; }),
+                           { return rule.target == Target::OUTPUT_AUTHORIZATION; }),
               rules->end());
   }
 }

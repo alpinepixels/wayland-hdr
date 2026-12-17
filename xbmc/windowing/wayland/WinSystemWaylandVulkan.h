@@ -366,7 +366,7 @@ public:
   [[nodiscard]] bool CancelUnsubmittedPqVideoGuiGeometryCandidate(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const KODI::RENDERING::VULKAN::VulkanVideoOutputActivationAuthority& authority,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept
+      const KODI::VIDEO::OutputActivationTransaction& reservation) noexcept
       override;
   [[nodiscard]] bool CompletePqVideoGuiGeometrySupersession(
       const KODI::VIDEO::PresentationTargetActivationTicket& ticket,
@@ -396,13 +396,13 @@ public:
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
-      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+      KODI::VIDEO::OutputActivationTransaction& reservation) noexcept override;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparation
   PrepareOutputActivationUnreported(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
-      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
+      KODI::VIDEO::OutputActivationTransaction& reservation) noexcept;
   [[nodiscard]] bool PreparePhysicalActivationPlan(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
@@ -412,25 +412,25 @@ public:
   OutputActivationProgressState() const noexcept override;
   [[nodiscard]] bool HasPendingOutputTransition() const noexcept override;
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult CommitOutputActivation(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept override;
   [[nodiscard]] bool DefersPhysicalActivationPromotion() const noexcept override { return true; }
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult PublishOutputExecution(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       KODI::VIDEO::OutputActivationCommitFunction publishExecution,
       void* publishContext) noexcept override;
   void OutputExecutionPublished(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
       noexcept override;
   [[nodiscard]] bool CommitPresentedOutputActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope,
       const std::optional<KODI::RENDERING::VULKAN::VulkanVideoOutputActivationAuthority>&
@@ -466,7 +466,7 @@ public:
   [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult
   AbandonPostExecutionPhysicalActivation(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket,
       const std::optional<KODI::VIDEO::RuntimeOutputCandidateScope>& runtimeOutputScope)
       noexcept override;
@@ -476,17 +476,17 @@ public:
                                       uint64_t authorityIdentity) noexcept override;
   [[nodiscard]] bool IsPresentationActivationCurrent(
       const KODI::VIDEO::PresentationTargetActivationTicket& ticket) const noexcept override;
-  [[nodiscard]] bool IsOutputActivationReservationCurrent(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) const noexcept override;
+  [[nodiscard]] bool IsOutputActivationTransactionCurrent(
+      const KODI::VIDEO::OutputActivationTransaction& reservation) const noexcept override;
   void CancelOutputActivationTransaction(
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept override;
+      const KODI::VIDEO::OutputActivationTransaction& reservation) noexcept override;
   void FinishOutputActivationCancellation(
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::OutputActivationPreparationTicket& preparation) noexcept override;
   void OutputActivationCommitted(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* predecessor,
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& candidate,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       const KODI::RENDERING::VULKAN::VulkanRuntimeGenerationHost::HostActivationTicket& hostTicket) noexcept override;
   void RuntimePublished(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) noexcept override;

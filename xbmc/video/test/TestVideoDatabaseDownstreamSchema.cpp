@@ -194,14 +194,15 @@ TEST(TestVideoDatabaseOpen, ReadyDatabaseOpensWhileAnotherConnectionOwnsWriter)
   using namespace std::chrono_literals;
   auto& manager = CServiceBroker::GetDatabaseManager();
   if (!manager.CanOpen("MyVideos"))
+  {
     ASSERT_TRUE(manager.Initialize());
+  }
   ASSERT_TRUE(manager.CanOpen("MyVideos"));
 
   TestableVideoDatabase writer;
   ASSERT_TRUE(writer.Open());
-  ASSERT_EQ(1, writer.GetSingleValueInt(
-                   "SELECT schemaVersion FROM kodi_wayland_hdr_schema "
-                   "WHERE component='video_settings'"));
+  ASSERT_EQ(1, writer.GetSingleValueInt("SELECT schemaVersion FROM kodi_wayland_hdr_schema "
+                                        "WHERE component='video_settings'"));
   // Hold a real SQLite RESERVED write transaction, not a synthetic mutex. A read/open is
   // allowed; BEGIN IMMEDIATE on a second connection is not.
   ASSERT_EQ(SQLITE_OK, sqlite3_exec(writer.SqliteHandle(), "BEGIN IMMEDIATE", nullptr, nullptr,

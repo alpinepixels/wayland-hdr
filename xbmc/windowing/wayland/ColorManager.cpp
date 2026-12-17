@@ -2048,7 +2048,7 @@ CColorManager::SubmitCurrentOutputAuthorizationCommand(
   };
 
   // The exact command is delivered only after RenderManager made its presentation current and
-  // the output-shadow mailbox assigned its existing identity. The authorization-only API remains
+  // the output-authority mailbox assigned its existing identity. The authorization-only API remains
   // for legacy consumers, but this modern path never reconstructs policy from a side channel.
   if (!command.IsTransportValid())
     return logReturn(CurrentOutputAuthorizationCommandDeliveryStatus::INVALID, "INVALID_COMMAND");

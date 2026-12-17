@@ -104,6 +104,7 @@ std::shared_ptr<const EncodedArtworkRecovery> CTexture::AcquireEncodedArtworkRec
     return m_encodedArtworkRecovery;
   if (m_encodedArtworkRecovery)
   {
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
     try
     {
       const auto* enabled = std::getenv("KODI_ARTWORK_ASYNC_RECOVERY_PROBE");
@@ -115,6 +116,7 @@ std::shared_ptr<const EncodedArtworkRecovery> CTexture::AcquireEncodedArtworkRec
                   RecoveryContentRevision());
     }
     catch (...) {}
+#endif
   }
   return {};
 }
@@ -507,11 +509,16 @@ bool CTexture::LoadFromFileInternal(const std::string& texturePath,
                           encodedBytes < decodedBytes;
     const char* retain = std::getenv("KODI_ARTWORK_ENCODED_OWNERSHIP");
     const char* single = std::getenv("KODI_ARTWORK_SINGLE_DECODE");
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
     const char* probe = std::getenv("KODI_ARTWORK_RECOVERY_PROBE");
+    const bool diagnosticProbe = probe && std::strcmp(probe, "1") == 0;
+#else
+    constexpr bool diagnosticProbe = false;
+#endif
     const bool retainEnabled = !retain || std::strcmp(retain, "1") == 0;
     // An explicitly requested diagnostic comparison takes precedence.
     const bool singleDecode = retainEnabled && (!single || std::strcmp(single, "1") == 0) &&
-                              !(probe && std::strcmp(probe, "1") == 0);
+                              !diagnosticProbe;
     if (singleDecode)
     {
       if (eligible && buf.capacity() < decodedBytes && buf.capacity() <= 8 * 1024 * 1024)

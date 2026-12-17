@@ -24,7 +24,7 @@
 #include "cores/VideoPlayer/VideoOutputPreparationRequest.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
 #include "cores/VideoPlayer/VideoOutputImageDescriptionPreparation.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoRenderers/OverlayRenderer.h"
@@ -105,9 +105,6 @@ class CRenderManager
 public:
   static constexpr unsigned int PRESENTATION_PAST_FRAME_CAPACITY = 1;
   static constexpr unsigned int PRESENTATION_FUTURE_FRAME_CAPACITY = 0;
-
-  using VulkanOutputActivationDeferralResult =
-      KODI::VIDEO::OutputActivationDeferralResult;
 
   enum class BufferWaitResult
   {
@@ -330,7 +327,7 @@ public:
   unsigned int GetOrientation() const;
   void FrameMove();
   // Fast no-op unless a publication or deferred diagnostic has made the mailbox actionable.
-  bool ServiceOutputShadowMailbox();
+  bool ServiceOutputAuthorizationMailbox();
   // Read-only Phase-9 observation API. It never polls a backend, changes
   // authority, or completes a retiring frame.
   [[nodiscard]] RetirementLivenessSnapshot GetRetirementLivenessSnapshot(
@@ -657,7 +654,7 @@ public:
   KODI::VIDEO::VideoAuthorityTargetResult RevokePolicyInputSnapshotAuthority(
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       const KODI::VIDEO::VideoColorPolicySnapshotAuthorityTuple& expectedCurrent);
-  KODI::VIDEO::VideoAuthorityTargetResult RevokeOutputShadowAuthorization(
+  KODI::VIDEO::VideoAuthorityTargetResult RevokeOutputAuthorization(
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       uint64_t expectedQualificationGeneration);
   [[nodiscard]] uint64_t OutputPreparationCollectorQualificationGeneration() const;
@@ -723,7 +720,7 @@ public:
       uint64_t targetGeneration,
       const KODI::VIDEO::PresentationTargetIdentity& targetIdentity);
   [[nodiscard]] bool CancelUnsubmittedVideoGuiCandidate(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
+      const KODI::VIDEO::OutputActivationTransaction& reservation,
       KODI::VIDEO::OutputOwnerInstanceIdentity ownerIdentity,
       KODI::VIDEO::OutputSurfaceEncoding expectedEncoding =
           KODI::VIDEO::OutputSurfaceEncoding::PQ) noexcept;
@@ -743,8 +740,6 @@ public:
       KODI::VIDEO::OutputResourceKind kind,
       KODI::VIDEO::OutputResourceToken token,
       KODI::VIDEO::OutputResourceCompletion completion);
-  [[nodiscard]] VulkanOutputActivationDeferralResult BeginVulkanOutputActivationDeferral(
-      KODI::VIDEO::OutputTransitionCorrelation correlation);
   [[nodiscard]] bool EndVulkanOutputActivationDeferral(
       KODI::VIDEO::OutputTransitionCorrelation correlation);
 
@@ -754,67 +749,6 @@ public:
   // remains authoritative.
   void RequalifyCurrentOutputTargetAfterVulkanActivation();
 
-  [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus PrepareVulkanOutputActivation(
-      KODI::VIDEO::OutputTransitionCorrelation correlation,
-      std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
-      std::optional<uint64_t> activationAttemptGeneration,
-      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation);
-  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult PrepareVulkanPhysicalActivationPlan(
-      KODI::VIDEO::OutputTransitionCorrelation correlation,
-      KODI::VIDEO::PhysicalActivationPlan& plan,
-      KODI::VIDEO::PhysicalActivationPlanContext context = {});
-  [[nodiscard]] KODI::VIDEO::OutputOwnerBindingStatus PrepareVulkanOutputActivation(
-      const KODI::VIDEO::PhysicalActivationPlan& plan,
-      std::optional<KODI::VIDEO::OutputResourceToken> surfaceToken,
-      std::optional<uint64_t> activationAttemptGeneration,
-      KODI::VIDEO::OutputCoordinatorActivationReservation& reservation);
-  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult BeginVulkanDestructiveActivation(
-      KODI::VIDEO::OutputTransitionCorrelation correlation);
-  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult BeginVulkanDestructiveActivation(
-      const KODI::VIDEO::PhysicalActivationPlan& plan);
-  [[nodiscard]] bool AbortVulkanDestructiveActivationBeforeDisposition(
-      KODI::VIDEO::OutputTransitionCorrelation correlation,
-      uint64_t activationAttemptGeneration) noexcept;
-  [[nodiscard]] bool RequiresVulkanDestructiveActivation(
-      KODI::VIDEO::OutputTransitionCorrelation correlation) const;
-  [[nodiscard]] std::optional<uint64_t> VulkanDestructiveActivationAttempt(
-      KODI::VIDEO::OutputTransitionCorrelation correlation) const;
-  [[nodiscard]] bool VulkanPreviousSurfaceDestroyed(
-      KODI::VIDEO::OutputTransitionCorrelation correlation) const;
-  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult RecordVulkanPreviousSurfaceDisposition(
-      KODI::VIDEO::OutputTransitionCorrelation correlation,
-      uint64_t activationAttemptGeneration,
-      KODI::VIDEO::PreviousSurfaceDisposition disposition);
-  [[nodiscard]] KODI::VIDEO::OutputCoordinatorResult RecordVulkanPreviousSurfaceDisposition(
-      const KODI::VIDEO::PhysicalActivationPlan& plan,
-      uint64_t activationAttemptGeneration,
-      KODI::VIDEO::PreviousSurfaceDisposition disposition);
-  [[nodiscard]] std::optional<KODI::VIDEO::OutputResourceToken>
-  PreparedVulkanSurfaceOwnerToken(KODI::VIDEO::OutputTransitionCorrelation correlation) const;
-  [[nodiscard]] bool IsVulkanOutputActivationCurrent(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) const;
-  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult CommitVulkanOutputActivation(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
-      KODI::VIDEO::OutputActivationCommitFunction commitHostAndRuntime,
-      void* commitContext) noexcept;
-  //! Publish the candidate execution runtime while retaining the exact coordinator/owner
-  //! reservation for the later physical-presentation proof. This deliberately does not promote
-  //! either output authority.
-  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult PublishVulkanOutputExecution(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation,
-      KODI::VIDEO::OutputActivationCommitFunction publishExecution,
-      void* publishContext) noexcept;
-  //! Apply the exact held reservation only after its separate physical-presentation proof.
-  [[nodiscard]] KODI::VIDEO::OutputActivationCommitGateResult PromoteVulkanOutputActivation(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
-  void CancelVulkanOutputActivation(
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
-  void CancelVulkanOutputActivation(
-      KODI::VIDEO::OutputTransitionCorrelation correlation,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
-  void CancelVulkanOutputActivationReservation(
-      KODI::VIDEO::OutputTransitionCorrelation correlation,
-      const KODI::VIDEO::OutputCoordinatorActivationReservation& reservation) noexcept;
   void SetOutputImageDescriptionPreparationPlatform(
       std::weak_ptr<KODI::VIDEO::IOutputImageDescriptionPreparationPlatform> platform);
   // Read-only Phase-9 preparation health view. The platform remains owner of
@@ -858,7 +792,7 @@ public:
   [[nodiscard]] bool RequestCanonicalIdleSdrSuccessor();
   // The platform reports the exact terminal physical outcome for a previously
   // accepted system-neutral successor. Only physical success may make its
-  // output-shadow command current.
+  // output-authority command current.
 
   /*!
    * \brief True if any subtitle/overlay is visible on the current presented
@@ -1173,7 +1107,7 @@ protected:
   uint64_t m_sourceLifetimeAuthorityGeneration{0};
   bool m_terminalShutdownPending{false}; // m_statelock
   bool m_terminalRendererRetired{false}; // m_statelock
-  bool m_terminalOutputInvalidationQueued{false}; // m_outputShadowMutex
+  bool m_terminalOutputInvalidationQueued{false}; // m_outputAuthorityMutex
   bool m_bTriggerUpdateResolution = false; // m_statelock
   bool m_bRenderGUI = true; // m_presentlock
   bool m_renderedDebugOverlay = false;
@@ -1450,17 +1384,17 @@ protected:
     std::optional<RenderFrameHandle> currentPresentationBefore;
     std::optional<KODI::VIDEO::VideoAuthorityTargetResult> currentPresentationResult;
 
-    bool drainOutputShadowMailbox{false};
-    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> outputShadowResult;
-    uint64_t requestedOutputShadowQualificationGeneration{0};
-    uint64_t observedOutputShadowQualificationGeneration{0};
-    uint64_t resultingOutputShadowQualificationGeneration{0};
-    size_t outputShadowMailboxPendingBefore{0};
-    size_t outputShadowMailboxPendingAfterMutation{0};
-    bool outputShadowInvalidationPendingBefore{false};
-    bool outputShadowInvalidationPendingAfterMutation{false};
-    bool outputShadowAuthorizationBefore{false};
-    bool outputShadowAuthorizationRetainedForDrain{false};
+    bool drainOutputAuthorizationMailbox{false};
+    std::optional<KODI::VIDEO::VideoAuthorityTargetResult> outputAuthorityResult;
+    uint64_t requestedOutputQualificationGeneration{0};
+    uint64_t observedOutputQualificationGeneration{0};
+    uint64_t resultingOutputQualificationGeneration{0};
+    size_t outputAuthorizationMailboxPendingBefore{0};
+    size_t outputAuthorizationMailboxPendingAfterMutation{0};
+    bool outputAuthorityInvalidationPendingBefore{false};
+    bool outputAuthorityInvalidationPendingAfterMutation{false};
+    bool outputAuthorityAuthorizationBefore{false};
+    bool outputAuthorityAuthorizationRetainedForDrain{false};
 
     std::optional<KODI::VIDEO::VideoAuthorityTargetResult>
         outputPreparationCollectorResult;
@@ -1500,12 +1434,12 @@ protected:
     KODI::VIDEO::VideoAuthorityRevocationAggregateSummary summary;
   };
 
-  // Requires m_presentlock. This function may take m_outputShadowMutex in the
+  // Requires m_presentlock. This function may take m_outputAuthorityMutex in the
   // established order but performs no fan-out, observer preparation, or diagnostics.
   [[nodiscard]] std::optional<AuthorityRevocationSnapshot> BeginAuthorityRevocationLocked(
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       bool preserveOutputPreparationCollector = false,
-      KODI::VIDEO::CurrentOutputInvalidationMode outputShadowInvalidationMode =
+      KODI::VIDEO::CurrentOutputInvalidationMode outputAuthorityInvalidationMode =
           KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
   void FinalizeAuthorityRevocationLocked(AuthorityRevocationSnapshot& snapshot);
   // Requires all manager ownership locks to be released on entry.
@@ -1517,13 +1451,13 @@ protected:
                                             std::string_view reason);
   void SnapshotRendererRetirementWorkLocked(AuthorityRevocationSnapshot& snapshot,
                                             RendererRetirementReason reason);
-  void RevokeOutputShadowAuthorizationLocked(
+  void RevokeOutputAuthorizationLocked(
       AuthorityRevocationSnapshot& snapshot,
       const KODI::VIDEO::VideoAuthorityRevocationRequest& request,
       std::optional<uint64_t> expectedQualificationGeneration,
-      KODI::VIDEO::CurrentOutputInvalidationMode outputShadowInvalidationMode =
+      KODI::VIDEO::CurrentOutputInvalidationMode outputAuthorityInvalidationMode =
           KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
-  void LogOutputShadowAuthorizationRevocation(
+  void LogOutputAuthorizationRevocation(
       const AuthorityRevocationSnapshot& snapshot) const;
   void RevokeOutputPreparationCollectorLocked(
       AuthorityRevocationSnapshot& snapshot,
@@ -1648,9 +1582,9 @@ protected:
   mutable std::string m_lastDolbyVisionReshapeDiagnostic;
   mutable std::string m_lastDolbyVisionExecutionDiagnostic;
   mutable std::string m_lastDolbyVisionEnhancementDiagnostic;
-  // Lock order is m_presentlock -> m_outputShadowMutex. The shadow drain takes only
-  // m_outputShadowMutex and must never acquire m_presentlock.
-  uint8_t m_outputShadowDeferredDiagnostics{0};
+  // Lock order is m_presentlock -> m_outputAuthorityMutex. The authority drain takes only
+  // m_outputAuthorityMutex and must never acquire m_presentlock.
+  uint8_t m_outputAuthorityDeferredDiagnostics{0};
 
   struct PresentationSnapshot
   {
@@ -2037,14 +1971,14 @@ protected:
   [[nodiscard]] bool PublishCanonicalIdleSdrSuccessor(bool retainForOwnerService);
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
   GetStableOutputAuthorizationCommandLocked() const;
-  KODI::VIDEO::CurrentOutputMailboxResult PublishOutputShadowCommandLocked(
+  KODI::VIDEO::CurrentOutputMailboxResult PublishOutputAuthorizationCommandLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
   std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>
-  PublishOutputShadowCommandAndCopyLocked(
+  PublishOutputAuthorizationCommandAndCopyLocked(
       const KODI::VIDEO::CurrentOutputAuthorizationCommand& command);
-  void DrainOutputShadowMailbox(const std::function<void()>& afterPreparation = {},
+  void DrainOutputAuthorizationMailbox(const std::function<void()>& afterPreparation = {},
                                 const std::function<void()>& beforeDiagnostic = {});
-  void NotifyOwnerOutputShadowMailbox();
+  void NotifyOwnerOutputAuthorizationMailbox();
   std::string GetRenderBufferState() const;
   void ObserveVideoRuntimeQualification(
       const KODI::VIDEO::VideoPresentationInfo& presentation,
@@ -2072,12 +2006,12 @@ protected:
       m_ownedOutputTransitionService;
   KODI::VIDEO::VideoOutputTransitionService& m_outputTransitionService;
   KODI::VIDEO::CurrentOutputAuthorizationMailbox& m_outputAuthorizationMailbox;
-  KODI::VIDEO::VideoOutputShadowObserver& m_outputShadowObserver;
-  std::mutex& m_outputShadowMutex;
+  KODI::VIDEO::VideoOutputAuthority& m_outputAuthority;
+  std::mutex& m_outputAuthorityMutex;
   // Fast summaries refreshed at publication/drain boundaries; idle owner passes avoid mailbox locks.
-  std::atomic<bool> m_outputShadowMailboxServicePending{false};
+  std::atomic<bool> m_outputAuthorizationMailboxServicePending{false};
   // An activation-deferred FIFO head is retried only when its deferral is explicitly settled.
-  std::atomic<bool> m_outputShadowMailboxActivationDeferred{false};
+  std::atomic<bool> m_outputAuthorizationMailboxActivationDeferred{false};
   const uint64_t m_runtimeQualificationSessionId;
 
   CClockSync m_clockSync;

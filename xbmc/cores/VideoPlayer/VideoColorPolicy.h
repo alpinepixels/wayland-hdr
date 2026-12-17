@@ -115,10 +115,10 @@ struct OutputEnvironmentSnapshot
   // Generation of effective settings-derived output-environment facts, not
   // the broader video-policy settings generation.
   uint64_t settingsGeneration{0};
-  // Effective HDR route selected by the canonical policy publisher. The raw display
-  // query can advertise PQ on an SDR output, so capability equivalence alone is insufficient.
-  bool hdrPolicyEnabled{false};
-
+  // Canonical effective HDR output route captured with these environment facts. The raw
+  // display query can advertise PQ while policy disables the route, so capability facts alone
+  // cannot qualify reuse of this immutable environment snapshot.
+  bool hdrOutputRouteEnabled{false};
   [[nodiscard]] OutputEnvironmentIdentity Identity() const noexcept
   {
     return {displayGeneration, settingsGeneration};
@@ -539,13 +539,15 @@ struct DisplayColorCapabilities
 {
   uint64_t generation{0};
   DisplayCapabilityQueryStatus capabilityQueryStatus{DisplayCapabilityQueryStatus::NOT_QUERIED};
-  bool hdrEnabled{false};
+  // Effective policy gate for HDR output, separate from display capability and physical state.
+  bool hdrOutputRouteEnabled{false};
+  // Advertised PQ/BT.2020 output capability. Selecting PQ also requires the route gate and
+  // source/processing prerequisites.
   bool pqBt2020{false};
-  // Compositor-managed outputs only: the compositor accepts PQ surfaces (hdrEnabled, pqBt2020)
-  // but its witness reports the output itself as SDR, so it would map PQ to SDR itself. The
-  // policy prefers Kodi's own HDR-to-SDR route here and hands PQ to the compositor only when
-  // Kodi will not tone-map. Never set for a physical HDR output or a non-compositor platform.
-  bool outputWitnessedSdr{false};
+  // Independently observed physical output state for compositor-managed backends. Unknown is
+  // nullopt; observed HDR is true and observed SDR is false. This observation grants no output
+  // contract or presentation authority by itself.
+  std::optional<bool> compositorOutputHdrState;
   HlgOutputCapability hlg{HlgOutputCapability::NONE};
   bool hdr10Plus{false};
   bool nativeDolbyVision{false};
@@ -773,6 +775,8 @@ struct VideoColorPolicyResult
   SafeFallbackExecution safeFallbackExecution{SafeFallbackExecution::NONE};
   PolicyReason reason{PolicyReason::INVALID_SOURCE};
   VideoProcessingColorState processing;
+  // Semantic output selected by policy. This is requested output intent, not evidence that the
+  // compositor or physical target has realised it; the output transaction owns that authority.
   VideoOutputColorState desiredOutput;
   // Stable source/renderer/route eligibility, independent of the current
   // peak-detection preference and resulting execution path.
@@ -786,12 +790,12 @@ struct VideoColorPolicyResult
   std::optional<VideoOutputProcessingIntent> outputProcessingIntent;
   // Output-intent context used by the existing settings applicability resolver. These facts
   // do not grant output or presentation authority.
-  bool sdrOutputRequested{false};
+  bool sdrOutputRouteRequired{false};
   bool colorProcessorAllowed{false};
   // Exact inputs used by the policy decision. These are carried for bounded flight evidence;
   // they do not add output or presentation authority.
   HdrOutputPreference hdrOutputPreference{HdrOutputPreference::AUTO};
-  bool displayHdrEnabled{false};
+  bool hdrOutputRouteEnabled{false};
   bool canToneMapEvaluated{false};
   bool canToneMap{false};
   VideoToneMapMethod toneMapPreference{VideoToneMapMethod::OFF};
@@ -835,7 +839,7 @@ enum class ProspectiveNativeColourRequirement
 [[nodiscard]] DisplayColorCapabilities MakeDisplayColorCapabilities(
     const DisplayCapabilityQuery& query,
     uint64_t generation,
-    bool hdrEnabled,
+    bool hdrOutputRouteEnabled,
     HlgOutputCapability verifiedHlgOutput = HlgOutputCapability::NONE,
     std::optional<float> peakLuminanceNits = std::nullopt,
     std::optional<float> minimumLuminanceNits = std::nullopt,

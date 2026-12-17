@@ -109,7 +109,7 @@ enum class VideoColorPolicySnapshotAuthorityState
 [[nodiscard]] VideoColorPolicySettings NormalizeVideoColorPolicySettings(
     VideoColorPolicySettings settings);
 [[nodiscard]] DisplayColorCapabilities MakeConservativeDisplayColorCapabilities(
-    const DisplayCapabilityQuery& query, bool hdrEnabled);
+    const DisplayCapabilityQuery& query, bool hdrOutputRouteEnabled);
 [[nodiscard]] bool IsHdrPolicyOutputEnabled(const CHDRCapabilities& capabilities,
                                             bool outputActive,
                                             bool settingEnabled);

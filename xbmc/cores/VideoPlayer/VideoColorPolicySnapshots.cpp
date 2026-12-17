@@ -80,13 +80,38 @@ bool HasSameDisplayColorCapabilities(const DisplayColorCapabilities& left,
                                      const DisplayColorCapabilities& right)
 {
   return left.capabilityQueryStatus == right.capabilityQueryStatus &&
-         left.hdrEnabled == right.hdrEnabled && left.pqBt2020 == right.pqBt2020 &&
-         left.outputWitnessedSdr == right.outputWitnessedSdr && left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
+         left.hdrOutputRouteEnabled == right.hdrOutputRouteEnabled &&
+         left.pqBt2020 == right.pqBt2020 &&
+         left.compositorOutputHdrState == right.compositorOutputHdrState &&
+         left.hlg == right.hlg && left.hdr10Plus == right.hdr10Plus &&
          left.nativeDolbyVision == right.nativeDolbyVision &&
          SameOptionalFloat(left.minimumLuminanceNits, right.minimumLuminanceNits) &&
          SameOptionalFloat(left.peakLuminanceNits, right.peakLuminanceNits) &&
          left.luminanceSource == right.luminanceSource;
 }
+
+namespace
+{
+bool HasSameDisplayColorPolicyCapabilities(const DisplayColorCapabilities& left,
+                                          const DisplayColorCapabilities& right)
+{
+  // The compositor witness remains part of each published snapshot. It changes the policy
+  // generation only when the HDR route is enabled and the compositor specifically witnesses
+  // SDR, which is the condition that changes the selected output policy.
+  auto leftPolicy = left;
+  auto rightPolicy = right;
+  const auto policyRelevantWitness = [](const DisplayColorCapabilities& display)
+  {
+    return display.hdrOutputRouteEnabled &&
+                   display.compositorOutputHdrState == std::optional<bool>{false}
+               ? std::optional<bool>{false}
+               : std::optional<bool>{true};
+  };
+  leftPolicy.compositorOutputHdrState = policyRelevantWitness(left);
+  rightPolicy.compositorOutputHdrState = policyRelevantWitness(right);
+  return HasSameDisplayColorCapabilities(leftPolicy, rightPolicy);
+}
+} // namespace
 
 VideoColorPolicySettings NormalizeVideoColorPolicySettings(VideoColorPolicySettings settings)
 {
@@ -98,13 +123,13 @@ VideoColorPolicySettings NormalizeVideoColorPolicySettings(VideoColorPolicySetti
 }
 
 DisplayColorCapabilities MakeConservativeDisplayColorCapabilities(
-    const DisplayCapabilityQuery& query, bool hdrEnabled)
+    const DisplayCapabilityQuery& query, bool hdrOutputRouteEnabled)
 {
   DisplayColorCapabilities display;
   display.capabilityQueryStatus = query.status;
-  display.hdrEnabled = query.status == DisplayCapabilityQueryStatus::AVAILABLE && hdrEnabled;
+  display.hdrOutputRouteEnabled = query.status == DisplayCapabilityQueryStatus::AVAILABLE && hdrOutputRouteEnabled;
   display.pqBt2020 = query.capabilities.SupportsHDR10();
-  if (display.hdrEnabled && display.pqBt2020)
+  if (display.hdrOutputRouteEnabled && display.pqBt2020)
   {
     if (query.peakLuminanceNits)
     {
@@ -163,7 +188,7 @@ bool HasSameOutputEnvironmentSnapshot(const OutputEnvironmentSnapshot& left,
 bool HasSameOutputEnvironmentDisplayFacts(const OutputEnvironmentSnapshot& left,
                                           const OutputEnvironmentSnapshot& right)
 {
-  return left.hdrPolicyEnabled == right.hdrPolicyEnabled &&
+  return left.hdrOutputRouteEnabled == right.hdrOutputRouteEnabled &&
          left.displayQuery.status == right.displayQuery.status &&
          SameCapabilities(left.displayQuery.capabilities, right.displayQuery.capabilities) &&
          SameOptionalFloat(left.displayQuery.minimumLuminanceNits,
@@ -192,10 +217,10 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
     VideoColorPolicySnapshots candidate)
 {
   candidate.settings = NormalizeVideoColorPolicySettings(candidate.settings);
-  // Bind the effective route before comparing facts or assigning generations. This also
-  // captures backend-specific policy overrides without sampling the display a second time.
+  // Keep the standalone output-environment value aligned with the authoritative display-policy
+  // snapshot. Consumers compare this immutable environment independently of the full snapshot.
   if (candidate.hasOutputEnvironment)
-    candidate.outputEnvironment.hdrPolicyEnabled = candidate.display.hdrEnabled;
+    candidate.outputEnvironment.hdrOutputRouteEnabled = candidate.display.hdrOutputRouteEnabled;
   if (m_state == VideoColorPolicySnapshotAuthorityState::NEVER_PUBLISHED)
   {
     candidate.renderer.generation = 1;
@@ -219,7 +244,7 @@ VideoColorPolicySnapshots VideoColorPolicySnapshotOwner::Publish(
             ? m_published->renderer.generation
             : NextSemanticGeneration(m_published->renderer.generation);
     candidate.display.generation =
-        HasSameDisplayColorCapabilities(candidate.display, m_published->display) &&
+        HasSameDisplayColorPolicyCapabilities(candidate.display, m_published->display) &&
                 candidate.hasOutputEnvironment == m_published->hasOutputEnvironment &&
                 (!candidate.hasOutputEnvironment ||
                  HasSameOutputEnvironmentDisplayFacts(candidate.outputEnvironment,
@@ -299,10 +324,14 @@ VideoAuthorityTargetResult VideoColorPolicySnapshotOwner::Revoke(
 
 std::string ToString(const VideoColorPolicySnapshots& snapshots)
 {
+  const char* const compositorHdrWitness =
+      snapshots.display.compositorOutputHdrState
+          ? (*snapshots.display.compositorOutputHdrState ? "HDR" : "SDR")
+          : "UNKNOWN";
   return StringUtils::Format(
       "rendererGen={} import={} targetMode={} dv={} hlg={} hdr10plus={} pqToneMap={} toneMaps={} "
       "hdr10Containment={} peakDetectCap={} native={} "
-      "displayGen={} hdr={} pq={} sdrWitness={} hlg={} hdr10plus={} dv={} min={} peak={} peakSource={} "
+      "displayGen={} hdrRoute={} pqCapability={} compositorHdrWitness={} hlg={} hdr10plus={} dv={} min={} peak={} peakSource={} "
       "settingsGen={} rendererPref={} "
       "hdrPref={} p81={} toneMap={} peakDetect={}",
       snapshots.renderer.generation, static_cast<int>(snapshots.renderer.sourceImport),
@@ -314,8 +343,8 @@ std::string ToString(const VideoColorPolicySnapshots& snapshots)
           : -1,
       snapshots.renderer.hdr10SignalContainment, snapshots.renderer.peakDetection,
       snapshots.renderer.nativePlatformPresentation, snapshots.display.generation,
-      snapshots.display.hdrEnabled, snapshots.display.pqBt2020,
-      snapshots.display.outputWitnessedSdr, static_cast<int>(snapshots.display.hlg), snapshots.display.hdr10Plus,
+      snapshots.display.hdrOutputRouteEnabled, snapshots.display.pqBt2020,
+      compositorHdrWitness, static_cast<int>(snapshots.display.hlg), snapshots.display.hdr10Plus,
       snapshots.display.nativeDolbyVision, snapshots.display.minimumLuminanceNits.value_or(0.0F),
       snapshots.display.peakLuminanceNits.value_or(0.0F),
       static_cast<int>(snapshots.display.luminanceSource), snapshots.settings.generation,

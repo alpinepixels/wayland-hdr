@@ -77,9 +77,9 @@ struct VulkanGuiPixelProbeResult
   bool submissionAttempted{};
 };
 
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
 [[nodiscard]] float VulkanGuiBinary16ToFloat(uint16_t bits) noexcept;
 [[nodiscard]] bool VulkanGuiPixelProbeEnabled() noexcept;
-
 class VulkanGuiPixelProbe final : public VulkanDeferredRetirementItem
 {
 public:
@@ -114,4 +114,33 @@ private:
   VulkanGuiPixelProbeNativeApi m_api;
   [[nodiscard]] VulkanGuiPixelProbeResult ReadMapped(VulkanOffscreenTarget& target) noexcept;
 };
+#else
+[[nodiscard]] inline bool VulkanGuiPixelProbeEnabled() noexcept
+{
+  return false;
+}
+
+// Keep the target-pool interface source-compatible while excluding readback and
+// fault-observation code from ordinary builds.
+class VulkanGuiPixelProbe final : public VulkanDeferredRetirementItem
+{
+public:
+  VulkanGuiPixelProbe() = default;
+  ~VulkanGuiPixelProbe() override = default;
+  [[nodiscard]] VulkanGuiPixelProbeResult Read(
+      VulkanOffscreenTarget&, VulkanCommandPool&, VulkanCompletionAuthority&,
+      const GraphicsExecutionContextIdentity&, uint32_t, uint32_t, uint64_t,
+      VulkanGuiPixelProbeNativeApi = {}) noexcept
+  {
+    return {};
+  }
+  [[nodiscard]] VulkanGuiPixelProbeResult Poll(
+      VulkanOffscreenTarget&, VulkanCommandPool&,
+      const GraphicsExecutionContextIdentity&) noexcept
+  {
+    return {};
+  }
+  void AbandonForDeviceTeardown() noexcept override {}
+};
+#endif
 } // namespace KODI::RENDERING::VULKAN

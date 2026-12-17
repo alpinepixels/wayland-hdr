@@ -60,7 +60,7 @@ bool IsToneMappingInputEligible(const VideoPresentationInfo& presentation)
 {
   if (!presentation.source.color.IsStructurallyValid() ||
       presentation.source.color.classification != VideoSourceClassification::HDR10 ||
-      !HasCurrentPolicy(presentation) || !presentation.colorPolicy.sdrOutputRequested ||
+      !HasCurrentPolicy(presentation) || !presentation.colorPolicy.sdrOutputRouteRequired ||
       !presentation.colorPolicy.colorProcessorAllowed ||
       !presentation.rendererCapabilities.colorCapabilities->pqToneMapping ||
       !HasSupportedVideoToneMapMethod(
@@ -259,7 +259,7 @@ VideoSettingsCapabilities ResolveVideoSettingsCapabilities(
         result.toneMapping = incomplete;
         result.toneMappingParameter = incomplete;
       }
-      else if (presentation.colorPolicy.sdrOutputRequested)
+      else if (presentation.colorPolicy.sdrOutputRouteRequired)
       {
         const bool eligible = IsToneMappingInputEligible(presentation);
         result.toneMapping = eligible

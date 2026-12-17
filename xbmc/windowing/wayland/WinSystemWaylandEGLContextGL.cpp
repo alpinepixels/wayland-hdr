@@ -555,7 +555,7 @@ void CWinSystemWaylandEGLContextGL::ReconcileExternalVideoOutput()
   std::vector<OutputOwnerResourceBinding> retiring;
   {
     std::lock_guard lock(service.Mutex());
-    auto& observer = service.Observer();
+    auto& observer = service.Authority();
     const auto& pending = observer.Coordinator().GetPending();
     if (pending && service.Mailbox().Empty() && !service.Mailbox().ActivationDeferred())
     {
@@ -574,7 +574,7 @@ void CWinSystemWaylandEGLContextGL::ReconcileExternalVideoOutput()
       }
     }
   }
-  // Query platform lifetime authorities without holding the shadow mutex. Only report terminal
+  // Query platform lifetime authorities without holding the output authority mutex. Only report terminal
   // evidence for the exact resource, not the fact that a newer generation is active.
   for (const auto& binding : retiring)
   {
@@ -606,13 +606,13 @@ void CWinSystemWaylandEGLContextGL::ReconcileExternalVideoOutput()
       return;
     evidence.gui = gui->active->resource;
   }
-  // Platform execution is on the GL owner thread. Recheck the mailbox and exact shadow
+  // Platform execution is on the GL owner thread. Recheck the mailbox and exact authority
   // correlation after querying the physical owners, so a newer command cannot inherit this proof.
   std::lock_guard lock(service.Mutex());
   if (!service.Mailbox().Empty() || service.Mailbox().ActivationDeferred() ||
       service.Mailbox().QualificationGeneration() != command->qualificationGeneration)
     return;
-  const auto result = service.Observer().ReconcileExternalOutputActivation(*correlation, *command, evidence);
+  const auto result = service.Authority().ReconcileExternalOutputActivation(*correlation, *command, evidence);
   if (result == OutputOwnerBindingStatus::BOUND)
     CLog::Log(LOGINFO, "GL-OUTPUT-ACTIVATION correlation={}:{} surface={} metadata={} gui={} result=ACTIVE",
               correlation->coordinatorLifetimeIdentity.value, correlation->transitionGeneration,

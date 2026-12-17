@@ -171,10 +171,10 @@ VideoColorPolicyResult Result(const VideoSourceColorState& source,
   result.safeFallbackExecution = safeFallbackExecution;
   result.reason = reason;
   result.processing = processing;
-  result.sdrOutputRequested = WantsSdr(display, settings);
+  result.sdrOutputRouteRequired = WantsSdr(display, settings);
   result.colorProcessorAllowed = CanUseColorProcessor(settings);
   result.hdrOutputPreference = settings.hdrOutputPreference;
-  result.displayHdrEnabled = display.hdrEnabled;
+  result.hdrOutputRouteEnabled = display.hdrOutputRouteEnabled;
   result.toneMapPreference = settings.toneMapMethod;
   result.toneMapPreferenceParameter = settings.toneMapParameter;
   const bool qualifiedExecution =
@@ -337,8 +337,8 @@ PolicyReason ImportFailureReason(SourceScanMode scanMode)
 
 bool WantsSdr(const DisplayColorCapabilities& display, const VideoColorPolicySettings& settings)
 {
-  return settings.hdrOutputPreference == HdrOutputPreference::FORCE_SDR || !display.hdrEnabled ||
-         display.outputWitnessedSdr;
+  return settings.hdrOutputPreference == HdrOutputPreference::FORCE_SDR || !display.hdrOutputRouteEnabled ||
+         display.compositorOutputHdrState == std::optional<bool>{false};
 }
 
 bool CanToneMap(const VideoSourceColorState& source,
@@ -692,7 +692,8 @@ VideoColorPolicyResult ResolvePqOutput(const VideoSourceColorState& source,
   // own HDR-to-SDR route is preferred there; when Kodi will not tone-map, PQ goes to the
   // compositor instead of refusing playback. FORCE_SDR remains a request for Kodi's SDR output.
   const bool compositorToneMapping =
-      !canToneMap && display.outputWitnessedSdr && display.hdrEnabled &&
+      !canToneMap && display.compositorOutputHdrState == std::optional<bool>{false} &&
+      display.hdrOutputRouteEnabled &&
       settings.hdrOutputPreference != HdrOutputPreference::FORCE_SDR;
   if (compositorToneMapping && reason == PolicyReason::NONE)
     reason = PolicyReason::COMPOSITOR_TONE_MAPPING;
@@ -798,7 +799,7 @@ VideoColorPolicyResult ResolveHlgBaseLayer(const VideoSourceColorState& source,
     return RejectResult(source, renderer, display, settings, PolicyDisposition::UNSUPPORTED,
                         PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
 
-  if (display.hdrEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END &&
+  if (display.hdrOutputRouteEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END &&
       settings.hdrOutputPreference != HdrOutputPreference::FORCE_SDR)
   {
     if (!IsImportable(renderer, scanMode))
@@ -1029,7 +1030,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
     case VideoSourceClassification::HDR10:
       if (opaque)
       {
-        if (display.hdrEnabled && display.pqBt2020)
+        if (display.hdrOutputRouteEnabled && display.pqBt2020)
           return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
                         ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                         PolicyReason::NONE, {ProcessingPath::NATIVE_PLATFORM},
@@ -1046,7 +1047,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
     {
       if (opaque)
       {
-        if (renderer.hdr10Plus == Hdr10PlusCapability::NATIVE_OUTPUT && display.hdrEnabled &&
+        if (renderer.hdr10Plus == Hdr10PlusCapability::NATIVE_OUTPUT && display.hdrOutputRouteEnabled &&
             display.pqBt2020 && display.hdr10Plus)
           return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
                         ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
@@ -1058,7 +1059,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
                             PolicyReason::HDR10_PLUS_OUTPUT_UNAVAILABLE);
       }
 
-      if (renderer.hdr10Plus == Hdr10PlusCapability::NATIVE_OUTPUT && display.hdrEnabled &&
+      if (renderer.hdr10Plus == Hdr10PlusCapability::NATIVE_OUTPUT && display.hdrOutputRouteEnabled &&
           display.pqBt2020 && display.hdr10Plus && renderer.nativePlatformPresentation)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
                       ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
@@ -1081,7 +1082,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
       processing.dynamicMetadata = renderer.hdr10Plus == Hdr10PlusCapability::RETAIN_ONLY
                                        ? DynamicMetadataMode::RETAIN_ONLY
                                        : DynamicMetadataMode::NONE;
-      const PolicyReason reason = display.hdrEnabled && display.pqBt2020 && !display.hdr10Plus
+      const PolicyReason reason = display.hdrOutputRouteEnabled && display.pqBt2020 && !display.hdr10Plus
                                       ? PolicyReason::HDR10_PLUS_OUTPUT_UNAVAILABLE
                                       : PolicyReason::HDR10_PLUS_PROCESSING_UNAVAILABLE;
       return ResolvePqOutput(source, renderer, display, settings, scanMode, processing,
@@ -1092,7 +1093,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
     {
       if (opaque)
       {
-        if (display.hdrEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END)
+        if (display.hdrOutputRouteEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END)
           return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
                         ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
                         PolicyReason::NONE, {ProcessingPath::NATIVE_PLATFORM},
@@ -1101,7 +1102,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
                             PolicyReason::HLG_NATIVE_OUTPUT_UNAVAILABLE);
       }
 
-      if (display.hdrEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END &&
+      if (display.hdrOutputRouteEnabled && display.hlg == HlgOutputCapability::NATIVE_END_TO_END &&
           settings.hdrOutputPreference != HdrOutputPreference::FORCE_SDR)
       {
         if (!IsImportable(renderer, scanMode))
@@ -1143,7 +1144,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
 
     case VideoSourceClassification::DOLBY_VISION_PROFILE_5:
     {
-      if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
+      if (NativePresentationAvailable(renderer) && display.hdrOutputRouteEnabled &&
           display.nativeDolbyVision &&
           (opaque || settings.rendererPreference == RendererPreference::NATIVE_PLATFORM))
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
@@ -1205,7 +1206,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
     }
 
     case VideoSourceClassification::DOLBY_VISION_PROFILE_7:
-      if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
+      if (NativePresentationAvailable(renderer) && display.hdrOutputRouteEnabled &&
           display.nativeDolbyVision && opaque)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
                       ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
@@ -1300,7 +1301,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
                       OutputEncoding::PQ_BT2020);
       }
 
-      if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
+      if (NativePresentationAvailable(renderer) && display.hdrOutputRouteEnabled &&
           display.nativeDolbyVision && opaque &&
           settings.p81ReshapePreference != DolbyVisionReshapePreference::APPLY)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
@@ -1363,7 +1364,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
         return ResolvePqOutput(source, renderer, display, settings, scanMode, processing);
       }
 
-      if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
+      if (NativePresentationAvailable(renderer) && display.hdrOutputRouteEnabled &&
           display.nativeDolbyVision && opaque)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
                       ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
@@ -1379,7 +1380,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
                             PolicyDisposition::UNSUPPORTED,
                             PolicyReason::DV_BASE_LAYER_NOT_PROVEN);
 
-      if (display.hdrEnabled &&
+      if (display.hdrOutputRouteEnabled &&
           display.hlg == HlgOutputCapability::NATIVE_END_TO_END &&
           settings.hdrOutputPreference != HdrOutputPreference::FORCE_SDR)
       {
@@ -1454,7 +1455,7 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
 
     case VideoSourceClassification::DOLBY_VISION_UNSUPPORTED:
     {
-      if (NativePresentationAvailable(renderer) && display.hdrEnabled &&
+      if (NativePresentationAvailable(renderer) && display.hdrOutputRouteEnabled &&
           display.nativeDolbyVision && opaque)
         return Result(source, renderer, display, settings, PolicyDisposition::SUPPORTED,
                       ColorExecutionDisposition::DIRECT, SafeFallbackExecution::NONE,
@@ -1530,7 +1531,7 @@ ProspectiveNativeColourRequirement ResolveProspectiveNativeColourRequirement(
   const bool testPq = !forceSdr && !sourceSdr;
   if (testPq && !nativePqRouteSupported)
     return Requirement::UNDETERMINED;
-  route.hdrEnabled = testPq;
+  route.hdrOutputRouteEnabled = testPq;
   route.pqBt2020 = testPq;
   const auto policy = ResolveVideoColorPolicyRoute(input, renderer, route, settings);
   if (policy.execution == ColorExecutionDisposition::REJECT)
@@ -1550,7 +1551,7 @@ ProspectiveNativeColourRequirement ResolveProspectiveNativeColourRequirement(
 
 DisplayColorCapabilities MakeDisplayColorCapabilities(const DisplayCapabilityQuery& query,
                                                       uint64_t generation,
-                                                      bool hdrEnabled,
+                                                      bool hdrOutputRouteEnabled,
                                                       HlgOutputCapability verifiedHlgOutput,
                                                       std::optional<float> peakLuminanceNits,
                                                       std::optional<float> minimumLuminanceNits,
@@ -1559,7 +1560,8 @@ DisplayColorCapabilities MakeDisplayColorCapabilities(const DisplayCapabilityQue
   DisplayColorCapabilities snapshot;
   snapshot.generation = generation;
   snapshot.capabilityQueryStatus = query.status;
-  snapshot.hdrEnabled = query.status == DisplayCapabilityQueryStatus::AVAILABLE && hdrEnabled;
+  snapshot.hdrOutputRouteEnabled =
+      query.status == DisplayCapabilityQueryStatus::AVAILABLE && hdrOutputRouteEnabled;
   snapshot.pqBt2020 = query.capabilities.SupportsHDR10();
   snapshot.hlg = query.capabilities.SupportsHLG() ? verifiedHlgOutput : HlgOutputCapability::NONE;
   snapshot.hdr10Plus = query.capabilities.SupportsHDR10Plus();

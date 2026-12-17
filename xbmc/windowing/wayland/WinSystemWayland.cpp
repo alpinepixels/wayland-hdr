@@ -5922,12 +5922,16 @@ bool CWinSystemWayland::MessagePump()
     const auto beforeClassification = beforeColour.result.classification;
     // W3-B2-D3: explicit diagnostic test opt-in only.
     // Never infer compositor identity or grant output authority.
+#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
     const char* requestedReferenceProfile =
         getenv("KODI_W3_B2_KWIN_REFERENCE_20261118");
     const bool useReferenceProfile =
         requestedReferenceProfile &&
         requestedReferenceProfile[0] == '1' &&
         requestedReferenceProfile[1] == '\0';
+#else
+    constexpr bool useReferenceProfile = false;
+#endif
     const auto evidenceProfile =
         useReferenceProfile
             ? CurrentOutputColourEvidenceProfile::KWIN_REFERENCE_20261118

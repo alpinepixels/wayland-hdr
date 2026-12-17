@@ -1173,7 +1173,7 @@ TEST(TestVideoColorStateFFmpeg, FfmpegParsedHdr10PlusReachesPolicyAndCandidate)
   snapshots.renderer.pqToneMapping = true;
   snapshots.display.generation = 12;
   snapshots.display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  snapshots.display.hdrEnabled = true;
+  snapshots.display.hdrOutputRouteEnabled = true;
   snapshots.display.pqBt2020 = true;
   snapshots.display.peakLuminanceNits = 1000.0F;
   snapshots.display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;

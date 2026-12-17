@@ -1490,7 +1490,7 @@ TEST(TestWaylandVulkanGamescopeHdrPolicyBridge,
   ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::EstablishOwnerThread(system));
   const auto original = system.PublishInitialVideoColorPolicySnapshot();
   EXPECT_FALSE(original.display.pqBt2020);
-  EXPECT_FALSE(original.display.hdrEnabled);
+  EXPECT_FALSE(original.display.hdrOutputRouteEnabled);
 
   const auto authority = GamescopeHdrPolicyFixture();
   ASSERT_TRUE(authority.IsValid());
@@ -1498,7 +1498,7 @@ TEST(TestWaylandVulkanGamescopeHdrPolicyBridge,
   const auto published = system.RefreshVideoColorPolicyEnvironment();
   ASSERT_TRUE(published.has_value());
   EXPECT_TRUE(published->display.pqBt2020);
-  EXPECT_TRUE(published->display.hdrEnabled);
+  EXPECT_TRUE(published->display.hdrOutputRouteEnabled);
   ASSERT_TRUE(published->display.peakLuminanceNits.has_value());
   EXPECT_GT(*published->display.peakLuminanceNits, 0.0F);
   EXPECT_EQ(published->display.luminanceSource,
@@ -1517,7 +1517,7 @@ TEST(TestWaylandVulkanGamescopeHdrPolicyBridge,
   const auto revoked = system.RefreshVideoColorPolicyEnvironment();
   ASSERT_TRUE(revoked.has_value());
   EXPECT_FALSE(revoked->display.pqBt2020);
-  EXPECT_FALSE(revoked->display.hdrEnabled);
+  EXPECT_FALSE(revoked->display.hdrOutputRouteEnabled);
   EXPECT_EQ(revoked->outputEnvironment.displayQuery.status,
             DisplayCapabilityQueryStatus::UNSUPPORTED);
   EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
@@ -1536,7 +1536,7 @@ TEST(TestWaylandVulkanGamescopeHdrPolicyBridge, InvalidNativeCandidateCannotPubl
   WaylandVulkanOutputRealizationTestAccess::PublishGamescopeHdrPolicyForTesting(system, authority);
   const auto environment = system.ResolveVideoColorPolicyEnvironment();
   EXPECT_FALSE(environment.display.pqBt2020);
-  EXPECT_FALSE(environment.display.hdrEnabled);
+  EXPECT_FALSE(environment.display.hdrOutputRouteEnabled);
   EXPECT_EQ(system.GetHDRGuiOutputCapability(), HDRGuiOutputCapability::UNKNOWN);
 }
 
@@ -1574,7 +1574,7 @@ TEST(TestWaylandVulkanHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences
   query.capabilities.SetHDR10();
   WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(system, query);
   const auto initial = system.PublishInitialVideoColorPolicySnapshot();
-  ASSERT_TRUE(initial.display.hdrEnabled);
+  ASSERT_TRUE(initial.display.hdrOutputRouteEnabled);
   ASSERT_TRUE(initial.HasValidGenerations());
   for (const bool legacyEnabled : {false, true})
   {
@@ -1588,7 +1588,7 @@ TEST(TestWaylandVulkanHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences
         ASSERT_TRUE(settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR, sdrEnabled));
         EXPECT_EQ(system.IsHDRDisplaySettingEnabled(), hdrEnabled);
         const auto environment = system.ResolveVideoColorPolicyEnvironment();
-        EXPECT_TRUE(environment.display.hdrEnabled);
+        EXPECT_TRUE(environment.display.hdrOutputRouteEnabled);
         EXPECT_TRUE(environment.display.pqBt2020);
         EXPECT_TRUE(environment.display.peakLuminanceNits.has_value());
         const auto published = system.RefreshVideoColorPolicyEnvironment();
@@ -1603,10 +1603,10 @@ TEST(TestWaylandVulkanHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences
   // No preference may fabricate an available capability or PQ support.
   query.status = DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE;
   WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(system, query);
-  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrEnabled);
+  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrOutputRouteEnabled);
   query = DisplayCapabilityQuery{DisplayCapabilityQueryStatus::AVAILABLE};
   WaylandVulkanOutputRealizationTestAccess::SetDisplayCapabilityQueryForTesting(system, query);
-  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrEnabled);
+  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrOutputRouteEnabled);
   EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
 }
 

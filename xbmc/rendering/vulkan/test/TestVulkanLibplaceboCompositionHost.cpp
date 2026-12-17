@@ -413,7 +413,7 @@ void ResolveJoinedHdrSource(VideoColorRenderRequest& color,
   DisplayColorCapabilities display;
   display.generation = color.displayGeneration;
   display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
-  display.hdrEnabled = true;
+  display.hdrOutputRouteEnabled = true;
   display.pqBt2020 = true;
   display.minimumLuminanceNits = 1e-6F;
   display.peakLuminanceNits = 1000.0F;

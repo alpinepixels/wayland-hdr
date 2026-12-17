@@ -796,7 +796,7 @@ TEST(TestFullscreenGuiMaintenance, NativeOwnerMediaReasonsRemainIndependent)
   CApplicationWakeSignal wake;
   const auto generation = wake.Snapshot();
   const auto guiWork = wake.SnapshotGuiWork();
-  wake.Notify(Reason::OUTPUT_SHADOW_MAILBOX);
+  wake.Notify(Reason::OUTPUT_AUTHORITY_MAILBOX);
   EXPECT_NE(wake.Snapshot(), generation);
   EXPECT_EQ(wake.SnapshotGuiWork(), guiWork);
 }
@@ -1289,12 +1289,14 @@ TEST(TestFullscreenGuiMaintenance, FeedbackSelectionRecoveryIsBoundedAndStaleOnl
 {
   using namespace KODI::APPLICATION;
   const auto now = GUIProcessingObservation::Clock::time_point{};
-  const auto run = [&](bool allow, bool stopAfterRecovery, bool finalQualified) {
+  const auto run = [&](bool allow, bool stopAfterRecovery, bool finalQualified)
+  {
     int drains = 0;
     int observations = 0;
     const auto result = CompleteFeedbackSelectionEvaluation(
         [&] { return ++drains != 2 || !stopAfterRecovery; }, [&] { return allow; },
-        [&](bool* recovered, bool staleOnly) {
+        [&](bool* recovered, bool staleOnly)
+        {
           ++observations;
           OwnerVideoWaitObservation observed;
           observed.retry = OwnerVideoRetry::SELECTION;
@@ -1322,7 +1324,9 @@ TEST(TestFullscreenGuiMaintenance, FeedbackSelectionRecoveryIsBoundedAndStaleOnl
     EXPECT_EQ(observations, allow && !stopAfterRecovery ? 2 : 1);
     EXPECT_EQ(result.has_value(), !(allow && stopAfterRecovery));
     if (result)
+    {
       EXPECT_EQ(result->deadlines.videoSelection.has_value(), allow && finalQualified);
+    }
   };
   run(true, false, true);
   run(true, false, false);
@@ -1406,31 +1410,42 @@ TEST(TestFullscreenGuiMaintenance, JoinedReleaseAdmissionServicesConsumersBefore
     const char* result = "unknown";
     const auto resumed = ServiceOwnerReleaseVideoAdmission(
         work, observed, returned, hints, configuration, retirement, preparation,
-        [&] {
-          return CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms,
-              9, identity, true, work.Snapshot() != returned);
+        [&]
+        {
+          return CanContinueOwnerReleaseAdmissionWait(*pass, deadlines, now, now + 10ms, 9,
+                                                      identity, true, work.Snapshot() != returned);
         },
-        [&] {
+        [&]
+        {
           EXPECT_EQ(++order, 1);
-          EXPECT_TRUE(work.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
-              CApplicationWakeSignal::ReasonBit(Reason::RENDER_MANAGER_RETIREMENT), retirement, [] {}));
+          EXPECT_TRUE(work.DispatchReasonsSince(
+              CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
+                  CApplicationWakeSignal::ReasonBit(Reason::RENDER_MANAGER_RETIREMENT),
+              retirement, [] {}));
           if (interrupt == 1)
             work.Notify(Reason::PRESENTATION_FEEDBACK, 81);
           if (interrupt == 2)
             identity = 10;
         },
-        [&] {
+        [&]
+        {
           EXPECT_EQ(++order, 2);
           if (interrupt == 3)
             work.Notify(Reason::VIDEO_ADMISSION, 43);
         },
-        [&] {
+        [&]
+        {
           EXPECT_EQ(++order, 3);
           if (interrupt != 4)
-            EXPECT_TRUE(work.DispatchReasonsSince(CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
-                CApplicationWakeSignal::ReasonBit(Reason::VIDEO_QUEUE_REPLENISHMENT), preparation, [] {}));
+          {
+            EXPECT_TRUE(work.DispatchReasonsSince(
+                CApplicationWakeSignal::ReasonBit(Reason::VIDEO_ADMISSION) |
+                    CApplicationWakeSignal::ReasonBit(Reason::VIDEO_QUEUE_REPLENISHMENT),
+                preparation, [] {}));
+          }
           return interrupt == 5; // A new publication requires ordinary dispatch.
-        }, result);
+        },
+        result);
     if (interrupt == 0)
     {
       ASSERT_TRUE(resumed) << "EXACT_SERVICED_VIDEO_ADMISSION_MUST_RESUME_RELEASE_WAIT";

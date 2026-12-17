@@ -432,7 +432,7 @@ KODI::VIDEO::VideoAuthorityDeferredTargetRequest RevocationRequest(
   return {target,
           {KODI::VIDEO::VideoAuthorityRevocationEvent::SURFACE_REPLACEMENT,
            KODI::VIDEO::VideoAuthorityRevocationScope::CURRENT_OUTPUT |
-               KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_SHADOW |
+               KODI::VIDEO::VideoAuthorityRevocationScope::OUTPUT_AUTHORITY |
                KODI::VIDEO::VideoAuthorityRevocationScope::PLATFORM_PREPARATION}};
 }
 } // namespace

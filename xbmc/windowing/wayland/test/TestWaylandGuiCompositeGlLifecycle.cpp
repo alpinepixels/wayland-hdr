@@ -1502,7 +1502,7 @@ TEST(TestWaylandGlHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences)
   query.capabilities.SetHDR10();
   system.query = query;
   const auto initial = system.PublishInitialVideoColorPolicySnapshot();
-  ASSERT_TRUE(initial.display.hdrEnabled);
+  ASSERT_TRUE(initial.display.hdrOutputRouteEnabled);
   ASSERT_TRUE(initial.HasValidGenerations());
   for (const bool legacyEnabled : {false, true})
   {
@@ -1516,7 +1516,7 @@ TEST(TestWaylandGlHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences)
         ASSERT_TRUE(settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR, sdrEnabled));
         EXPECT_EQ(system.IsHDRDisplaySettingEnabled(), hdrEnabled);
         const auto environment = system.ResolveVideoColorPolicyEnvironment();
-        EXPECT_TRUE(environment.display.hdrEnabled);
+        EXPECT_TRUE(environment.display.hdrOutputRouteEnabled);
         EXPECT_TRUE(environment.display.pqBt2020);
         EXPECT_TRUE(environment.display.peakLuminanceNits.has_value());
         const auto published = system.RefreshVideoColorPolicyEnvironment();
@@ -1531,10 +1531,10 @@ TEST(TestWaylandGlHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences)
   // No preference may fabricate an available capability or PQ support.
   query.status = DisplayCapabilityQueryStatus::AUTHORITY_UNAVAILABLE;
   system.query = query;
-  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrEnabled);
+  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrOutputRouteEnabled);
   query = DisplayCapabilityQuery{DisplayCapabilityQueryStatus::AVAILABLE};
   system.query = query;
-  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrEnabled);
+  EXPECT_FALSE(system.ResolveVideoColorPolicyEnvironment().display.hdrOutputRouteEnabled);
   EXPECT_EQ(system.GetOSHDRStatus(), HDR_STATUS::HDR_OFF);
 }
 

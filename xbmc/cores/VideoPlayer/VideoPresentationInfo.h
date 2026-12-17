@@ -16,7 +16,7 @@
 #include "ImportedVideoRepresentation.h"
 #include "VideoScaleRelationship.h"
 #include "VideoRealizedOutputObservation.h"
-#include "VideoOutputShadow.h"
+#include "VideoOutputAuthority.h"
 #include "VideoOutputPreparationCollector.h"
 #include "VideoSourceQualification.h"
 #include "PresentationTargetCoordinator.h"

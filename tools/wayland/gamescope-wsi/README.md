@@ -15,10 +15,11 @@ revision from replacing an earlier WSI build.
 
 ## Build
 
-The build script defaults to the production Kodi build at
-/home/dana/kodi-wayland-hdr-build and a Gamescope checkout at the pinned
-revision. The pinned vkroots submodule and wrap sources for GLM and stb must be
-available under that checkout. The script checks their exact revisions,
+The build script defaults to a `build` directory in this Kodi checkout and a
+Gamescope checkout at `$HOME/src/gamescope-3.17.0`. Override these paths with
+`KODI_BUILD_DIR` and `GAMESCOPE_SOURCE` when your builds are elsewhere. The
+pinned vkroots submodule and wrap sources for GLM and stb must be available
+under the Gamescope checkout. The script checks their exact revisions,
 archives only the required source, verifies stock control-protocol v7, builds
 only the WSI target, and installs the library and JSON manifest into the
 app-local prefix.

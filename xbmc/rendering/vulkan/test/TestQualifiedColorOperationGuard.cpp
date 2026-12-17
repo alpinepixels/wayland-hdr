@@ -38,7 +38,7 @@ DisplayColorCapabilities Display(bool hdr)
   display.capabilityQueryStatus = DisplayCapabilityQueryStatus::AVAILABLE;
   if (hdr)
   {
-    display.hdrEnabled = true;
+    display.hdrOutputRouteEnabled = true;
     display.pqBt2020 = true;
     display.peakLuminanceNits = 1000.0F;
     display.luminanceSource = HdrOutputLuminanceSource::ACTIVE_DISPLAY;

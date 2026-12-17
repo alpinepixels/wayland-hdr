@@ -201,6 +201,8 @@ const char* SignalEnvelopeFirstFailedGate(
       return "FINAL_LINEAR_INTERVAL";
     case VideoSignalEnvelopeQualificationFailure::CONTAINMENT_UNQUALIFIED:
       return "CONTAINMENT_EXECUTION_IDENTITY";
+    case VideoSignalEnvelopeQualificationFailure::PICTURE_ADJUSTMENT_UNQUALIFIED:
+      return "PICTURE_ADJUSTMENT_UNQUALIFIED";
     case VideoSignalEnvelopeQualificationFailure::SAMPLER_FAMILY_UNQUALIFIED:
       return "SAMPLER_FAMILY";
     case VideoSignalEnvelopeQualificationFailure::NONE:

@@ -165,16 +165,16 @@ KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::ResolveVideoColorPolicyEn
   // run its own HDR-to-SDR route. Automatic HDR switching runs on the prospective route and
   // republishes this once the witness reports HDR. No witness keeps the advertised route.
   const bool compositorManaged = UsesCompositorManagedHdrOutput();
-  const bool hdrPolicyEnabled = compositorManaged
+  const bool hdrOutputRouteEnabled = compositorManaged
                                     ? query.status == DisplayCapabilityQueryStatus::AVAILABLE &&
                                           query.capabilities.SupportsHDR10()
                                     : IsHdrPolicyOutputEnabled(
                                           query.capabilities,
                                           GetOSHDRStatus() == HDR_STATUS::HDR_ON,
                                           IsHDRDisplaySettingEnabled());
-  candidate.display = MakeConservativeDisplayColorCapabilities(query, hdrPolicyEnabled);
-  candidate.display.outputWitnessedSdr = compositorManaged && candidate.display.hdrEnabled &&
-                                         GetObservedOutputHdrEnabled() == std::optional<bool>{false};
+  candidate.display = MakeConservativeDisplayColorCapabilities(query, hdrOutputRouteEnabled);
+  candidate.display.compositorOutputHdrState =
+      compositorManaged ? GetObservedOutputHdrEnabled() : std::nullopt;
 
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   candidate.outputEnvironment.displayQuery = query;

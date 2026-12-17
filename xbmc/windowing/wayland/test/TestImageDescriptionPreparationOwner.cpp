@@ -239,14 +239,14 @@ TEST(TestWaylandImageDescriptionPreparationOwner,
   const std::array requests{
       PreparationScopedRevocation(Event::SHUTDOWN,
                                   Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-                                      Scope::OUTPUT_SHADOW | Scope::PLATFORM_PREPARATION),
+                                      Scope::OUTPUT_AUTHORITY | Scope::PLATFORM_PREPARATION),
       PreparationScopedRevocation(Event::RENDERER_RECONFIGURE,
                                   Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-                                      Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION |
+                                      Scope::OUTPUT_AUTHORITY | Scope::POLICY_QUALIFICATION |
                                       Scope::PLATFORM_PREPARATION),
       PreparationScopedRevocation(Event::FLUSH_INVALIDATE,
                                   Scope::PRESENTATION | Scope::CURRENT_OUTPUT |
-                                      Scope::OUTPUT_SHADOW | Scope::POLICY_QUALIFICATION |
+                                      Scope::OUTPUT_AUTHORITY | Scope::POLICY_QUALIFICATION |
                                       Scope::PLATFORM_PREPARATION),
   };
   for (const auto& request : requests)
@@ -257,7 +257,7 @@ TEST(TestWaylandImageDescriptionPreparationOwner,
 
   const auto malformed = owner.Revoke(PreparationScopedRevocation(
       Event::SHUTDOWN, Scope::PRESENTATION | Scope::ADMISSION | Scope::CURRENT_OUTPUT |
-                           Scope::OUTPUT_SHADOW));
+                           Scope::OUTPUT_AUTHORITY));
   EXPECT_EQ(malformed.outcome, VideoAuthorityTargetOutcome::FAILED);
   EXPECT_EQ(malformed.failureReason, VideoAuthorityTargetFailureReason::INVALID_RESULT);
 }

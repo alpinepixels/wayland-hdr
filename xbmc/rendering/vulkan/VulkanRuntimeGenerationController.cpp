@@ -999,7 +999,7 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
       m_recipe.outputEnvironment.Identity() == recipe.outputEnvironment.Identity();
   // The collector SDR VIDEO_GUI route learns its exact transition correlation through the
   // recipe: frame T, rendered by this staged candidate, opens the coordinator transition and
-  // the output shadow publishes that correlation. The correlation identifies coordinator work,
+  // the output authority publishes that correlation. The correlation identifies coordinator work,
   // not the physical realization (RuntimeMatchesDesiredRecipe), so the candidate that rendered
   // and still leases T adopts it exactly as the preparation-intent and GUI_ONLY arming paths
   // do. Revoking it instead would strand T's execution lease on a superseded owner whenever no
@@ -6529,7 +6529,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
     }
   }
   // This exact same-contract successor is allowed to execute a source frame only so the normal
-  // output-shadow/coordinator path can create a fresh correlation from that frame's exact target
+  // output-authority/coordinator path can create a fresh correlation from that frame's exact target
   // use. It must remain in this existing transaction until that correlation is bound; it cannot
   // prepare activation, reserve PTA, submit natively, or promote without it.
   if (exactPreCorrelationPqVideoGuiExecutionCandidate)
@@ -7843,7 +7843,7 @@ bool VulkanRuntimeGenerationController::IsPendingFirstPresentationAuthorityCurre
           authority.candidateTarget.generation.value ||
       m_currentRuntime->OutputPresentationTargetIdentity() != authority.candidateTarget.identity ||
       !m_host.IsPresentationActivationCurrent(*authority.hostTicket.presentation) ||
-      !m_host.IsOutputActivationReservationCurrent(authority.reservation) ||
+      !m_host.IsOutputActivationTransactionCurrent(authority.reservation) ||
       !IsExactRetiredPredecessorProvenanceCurrent(authority))
     return false;
   const auto active = m_executionAuthority->AcquireActive();
@@ -8467,7 +8467,7 @@ bool VulkanRuntimeGenerationController::BeginUnsubmittedPqVideoGuiGeometrySupers
   else if (!pending->reservation.IsValid())
     rejectReason = "OUTPUT_RESERVATION_INVALID";
   else if (!m_host.IsPresentationActivationCurrent(ticket) ||
-           !m_host.IsOutputActivationReservationCurrent(pending->reservation))
+           !m_host.IsOutputActivationTransactionCurrent(pending->reservation))
     rejectReason = "CANDIDATE_ACTIVATION_RESERVATION_NOT_CURRENT";
   else if (pending->candidateRuntime != PhysicalActivationRuntimeIdentity{
                m_currentRuntime->OwnerInstanceIdentity(), m_currentRuntime->Generation()})

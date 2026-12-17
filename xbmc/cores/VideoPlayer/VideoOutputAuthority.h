@@ -17,6 +17,7 @@
 #include <array>
 #include <optional>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <memory>
 #include <vector>
@@ -59,7 +60,7 @@ struct CurrentOutputAuthorizationCommand
   std::optional<VideoOutputContracts> runtimeOutputContracts;
 
   // A command crosses the RenderManager/window-system boundary only after the
-  // output-shadow mailbox has assigned its existing exact generations.  The
+  // output-authority mailbox has assigned its existing exact generations.  The
   // policy and authorization stay together; callers must not reconstruct one
   // from a separate asynchronous path.
   [[nodiscard]] bool IsTransportValid() const
@@ -350,7 +351,7 @@ enum class CurrentOutputInvalidationMode
   REQUALIFY_COMMITTED_OUTPUT_FOR_TIMELINE,
 };
 
-// An invalidation revokes the shadow/coordinator state observed when it was
+// An invalidation revokes the authority/coordinator state observed when it was
 // requested. Coordinator-wide counters are not a record identity: one pending
 // transaction can become ACTIVE without changing those counters. Keep the
 // enqueue-time active/pending/retiring roles and their exact owner/PTA lineage
@@ -417,7 +418,7 @@ struct CurrentOutputMailboxEvent
   uint64_t qualificationGeneration{0};
   std::optional<CurrentOutputAuthorizationCommand> command;
   // Commands published while runtime activation is deferred have not yet crossed the platform
-  // handoff boundary. The drain must deliver them before applying their shadow event.
+  // handoff boundary. The drain must deliver them before applying their authority event.
   bool requiresPlatformHandoff{false};
   CurrentOutputInvalidationMode invalidationMode{
       CurrentOutputInvalidationMode::DISCARD_COORDINATOR};
@@ -426,7 +427,7 @@ struct CurrentOutputMailboxEvent
 
 // Exact physical facts for an already-live Vulkan output. The window system stages these only
 // after validating its active runtime/Wayland target against PresentationTargetAuthority; the
-// observer later adopts them only when a qualified output command names that same target.
+// authority later adopts them only when a qualified output command names that same target.
 struct OutputExistingPhysicalBaselineFacts
 {
   PresentationTargetUseCorrelation targetUse;
@@ -523,6 +524,7 @@ public:
   [[nodiscard]] SystemNeutralOutputCompletionLedgerResult Cancel(
       const CurrentOutputAuthorizationCommand& command);
   void CancelPending() noexcept;
+  [[nodiscard]] size_t OutstandingCount();
 
 private:
   struct Entry
@@ -539,7 +541,13 @@ private:
       const CurrentOutputAuthorizationCommand& command) const noexcept;
 
   std::mutex m_mutex;
-  std::vector<Entry> m_entries;
+  // Only PREPARED/ACCEPTED native obligations are retained. Mailbox generations are assigned
+  // monotonically by the application-lifetime CurrentOutputAuthorizationMailbox before a
+  // command can be submitted. The high-water mark therefore rejects an absent terminal replay
+  // without retaining one tombstone per completed command. Earlier commands already admitted
+  // remain independently addressable in m_entries and may complete out of order.
+  std::map<uint64_t, Entry> m_entries;
+  uint64_t m_highestPreparedMailboxGeneration{0};
   bool m_cancelled{false};
 };
 
@@ -552,7 +560,7 @@ public:
           CurrentOutputInvalidationMode::DISCARD_COORDINATOR,
       std::optional<CurrentOutputInvalidationProvenance> provenance = std::nullopt);
   // Unlike Peek(), this exposes the exact latest command even while a prior invalidation is still
-  // pending for the shadow observer. It is used only by the publisher to copy its just-assigned
+  // pending for the output authority. It is used only by the publisher to copy its just-assigned
   // transport command before releasing the mailbox lock.
   [[nodiscard]] std::optional<CurrentOutputAuthorizationCommand> LatestCommand() const;
   // A coalesced non-timeline invalidation must not inherit the timeline-only rebind exception.
@@ -587,7 +595,7 @@ public:
   }
 
 private:
-  friend class VideoOutputShadowTestAccess;
+  friend class VideoOutputAuthorityTestAccess;
   friend class ::CTestRenderManagerFlushAccess;
 
   uint64_t m_mailboxGeneration{0};
@@ -601,7 +609,7 @@ private:
   std::deque<CurrentOutputMailboxEvent> m_activationDeferredEvents;
 };
 
-enum class VideoOutputShadowClassification
+enum class VideoOutputAuthorityClassification
 {
   NEW_AUTHORIZATION,
   SYSTEM_NEUTRAL_IDLE,
@@ -611,7 +619,7 @@ enum class VideoOutputShadowClassification
   STALE_INVALIDATION,
 };
 
-enum class VideoOutputShadowReason
+enum class VideoOutputAuthorityReason
 {
   NONE,
   STALE_MAILBOX_GENERATION,
@@ -624,10 +632,10 @@ enum class VideoOutputShadowReason
   ROUTINE_PREDECESSOR_FRAME_DEFERRED,
 };
 
-struct VideoOutputShadowObservation
+struct VideoOutputAuthorityObservation
 {
-  VideoOutputShadowClassification classification{VideoOutputShadowClassification::REJECTED};
-  VideoOutputShadowReason reason{VideoOutputShadowReason::NONE};
+  VideoOutputAuthorityClassification classification{VideoOutputAuthorityClassification::REJECTED};
+  VideoOutputAuthorityReason reason{VideoOutputAuthorityReason::NONE};
   VideoOutputContractBuildStatus buildStatus{VideoOutputContractBuildStatus::VALID};
   uint64_t observationGeneration{0};
   std::optional<uint64_t> transitionGeneration;
@@ -676,7 +684,7 @@ struct OutputOwnerBindingPromotionDiagnostics
   size_t matchingBindings{};
 };
 
-enum class OutputActivationReservationPreparationStage
+enum class OutputActivationTransactionPreparationStage
 {
   NONE,
   MAILBOX_CORRELATION,
@@ -685,10 +693,10 @@ enum class OutputActivationReservationPreparationStage
   BOUND,
 };
 
-struct OutputActivationReservationPreparationDiagnostics
+struct OutputActivationTransactionPreparationDiagnostics
 {
-  OutputActivationReservationPreparationStage stage{
-      OutputActivationReservationPreparationStage::NONE};
+  OutputActivationTransactionPreparationStage stage{
+      OutputActivationTransactionPreparationStage::NONE};
   OutputCoordinatorResultCode coordinatorResult{OutputCoordinatorResultCode::INVALID_PREREQUISITES};
   OutputOwnerBindingStatus ownerBindingStatus{OutputOwnerBindingStatus::INVALID};
   uint64_t coordinatorPhysicalActivationPlanGeneration{};
@@ -777,8 +785,12 @@ struct OutputOwnerBindingPromotionTicket
   }
 };
 
-struct OutputCoordinatorActivationReservation
+struct OutputActivationTransaction
 {
+  // One VideoOutputAuthority owns both the coordinator-output and runtime-binding registries.
+  // The owner-binding proof incorporates the coordinator activation proof and additionally seals
+  // the exact runtime bindings to mutate. Either registry can invalidate its proof independently;
+  // the transaction revalidates both at the common commit boundary.
   OutputTransitionCorrelation correlation;
   OutputCoordinatorActivationTicket coordinator;
   OutputOwnerBindingPromotionTicket ownerBindings;
@@ -833,13 +845,13 @@ enum class OutputActivationDeferralResult
 // contractually no-fail.
 using OutputActivationCommitFunction = bool (*)(void*) noexcept;
 
-struct PreparedVideoOutputShadowEvent
+struct PreparedVideoOutputAuthorityEvent
 {
   CurrentOutputMailboxEvent event;
   std::optional<VideoOutputContractBuildResult> build;
 };
 
-[[nodiscard]] PreparedVideoOutputShadowEvent PrepareVideoOutputShadowEvent(
+[[nodiscard]] PreparedVideoOutputAuthorityEvent PrepareVideoOutputAuthorityEvent(
     const CurrentOutputMailboxEvent& event);
 
 // Evidence from a compatibility backend that has already installed its physical output.
@@ -854,24 +866,23 @@ struct ExternalOutputActivationEvidence
   uint64_t destroyedSurfaceGeneration{0};
 };
 
-class VideoOutputShadowObserver
+class VideoOutputAuthority
 {
 public:
-  [[nodiscard]] VideoOutputShadowObservation Observe(const CurrentOutputMailboxEvent& event,
+  [[nodiscard]] VideoOutputAuthorityObservation Observe(const CurrentOutputMailboxEvent& event,
                                                      uint64_t currentQualificationGeneration,
                                                      std::optional<PresentationTargetUseCorrelation>
                                                          exactActiveTarget = std::nullopt);
-  [[nodiscard]] VideoOutputShadowObservation CommitPrepared(
-      const PreparedVideoOutputShadowEvent& prepared, uint64_t currentQualificationGeneration,
+  [[nodiscard]] VideoOutputAuthorityObservation CommitPrepared(
+      const PreparedVideoOutputAuthorityEvent& prepared, uint64_t currentQualificationGeneration,
       std::optional<PresentationTargetUseCorrelation> exactActiveTarget = std::nullopt,
       std::optional<PresentationTargetUseCorrelation> exactCurrentCandidateTarget = std::nullopt);
   // Only a successfully requalified timeline invalidation needs a fresh active-target
-  // observation at the subsequent command commit. Caller holds the shadow mutex.
+  // observation at the subsequent command commit. Caller holds the output authority mutex.
   [[nodiscard]] bool NeedsTimelineRebindWitness() const noexcept
   {
     return m_requiresRequalification && m_timelineRequalification.has_value();
   }
-  [[nodiscard]] VideoOutputCoordinator& Coordinator() { return m_coordinator; }
   [[nodiscard]] const VideoOutputCoordinator& Coordinator() const { return m_coordinator; }
   [[nodiscard]] uint64_t OwnerBindingRevision() const noexcept { return m_ownerBindingRevision; }
   // Caller holds the transition service mutex and has independently qualified the current
@@ -941,11 +952,13 @@ public:
       OutputCoordinatorActivationTicket ticket) const noexcept;
   void CommitCoordinatorActivation(OutputCoordinatorActivationTicket ticket) noexcept;
   void CancelCoordinatorActivation(OutputCoordinatorActivationTicket ticket) noexcept;
-  [[nodiscard]] const std::optional<OutputPresentationAuthorization>& Authorization() const
+  // Compatibility view derived from the retained exact command. No second authorization copy
+  // is stored by the authority.
+  [[nodiscard]] std::optional<OutputPresentationAuthorization> Authorization() const
   {
-    return m_authorization;
+    return m_currentCommand ? std::optional{m_currentCommand->authorization} : std::nullopt;
   }
-  // The output-shadow observer already owns the current accepted command's authority. Retain
+  // The output authority already owns the current accepted command's authority. Retain
   // its immutable transport identity after mailbox consumption so preparation can never
   // reconstruct command ordering from authorization alone.
   [[nodiscard]] const std::optional<CurrentOutputAuthorizationCommand>& CurrentCommand() const
@@ -966,7 +979,7 @@ public:
       OutputTransitionCorrelation correlation,
       OutputOwnerInstanceIdentity ownerIdentity) noexcept;
   [[nodiscard]] OutputOwnerBindingStatus CancelUnsubmittedVideoGuiCandidate(
-      const OutputCoordinatorActivationReservation& reservation,
+      const OutputActivationTransaction& reservation,
       OutputOwnerInstanceIdentity ownerIdentity,
       OutputSurfaceEncoding expectedEncoding = OutputSurfaceEncoding::PQ) noexcept;
   // Observe retained runtime metadata only for an exact recovered frame on the
@@ -1039,7 +1052,7 @@ public:
 
 private:
   friend class VideoOutputTransitionService;
-  friend class VideoOutputShadowTestAccess;
+  friend class VideoOutputAuthorityTestAccess;
   friend class ::CTestRenderManagerFlushAccess;
   friend class ::CTestVulkanNativeTransportAccess;
 
@@ -1059,8 +1072,8 @@ private:
       std::optional<uint64_t> ownerResourceGeneration,
       std::optional<OutputOwnerInstanceIdentity> ownerInstanceIdentity = std::nullopt);
   [[nodiscard]] OutputOwnerBindingStatus TryMarkCoordinatorReady();
-  [[nodiscard]] VideoOutputShadowObservation CommitRuntimeOutputCandidate(
-      VideoOutputShadowObservation observation,
+  [[nodiscard]] VideoOutputAuthorityObservation CommitRuntimeOutputCandidate(
+      VideoOutputAuthorityObservation observation,
       const CurrentOutputMailboxEvent& event,
       uint64_t currentQualificationGeneration,
       const VideoOutputContracts& contracts);
@@ -1090,7 +1103,6 @@ private:
       const OutputActivationAbandonmentTicket& ticket) noexcept;
 
   VideoOutputCoordinator m_coordinator;
-  std::optional<OutputPresentationAuthorization> m_authorization;
   std::optional<CurrentOutputAuthorizationCommand> m_currentCommand;
   // Exact evidence from CancelRuntimeOutputOwnersCandidate, not a guess from
   // REQUESTED state. Never reused for a subsequent candidate or correlation.
@@ -1116,8 +1128,8 @@ private:
   std::optional<CurrentOutputInvalidationProvenance> m_timelineRequalification;
   std::optional<OutputExistingPhysicalBaselineFacts> m_existingPhysicalBaseline;
   bool m_baselineAdoptionDecisionLogged{false};
-  std::optional<VideoOutputShadowClassification> m_lastLoggedClassification;
-  std::optional<VideoOutputShadowReason> m_lastLoggedReason;
+  std::optional<VideoOutputAuthorityClassification> m_lastLoggedClassification;
+  std::optional<VideoOutputAuthorityReason> m_lastLoggedReason;
   // One log per changed coordinator-readiness state for a transition. This is diagnostic only;
   // owner bindings and their exact qualification remain authoritative.
   std::array<uint64_t, 6> m_lastCoordinatorReadinessDiagnosticKey{};
@@ -1127,7 +1139,7 @@ private:
 };
 
 // Application-presentation-lifetime owner for the existing output transition
-// transport and shadow. The mutex, mailbox, and observer form one synchronized
+// transport and authority. The mutex, mailbox, and authority form one synchronized
 // state unit: mailbox qualification generations must not restart when a video
 // RenderManager is replaced.
 class VideoOutputTransitionService
@@ -1147,11 +1159,11 @@ public:
   {
     return m_mailbox;
   }
-  [[nodiscard]] VideoOutputShadowObserver& Observer() noexcept { return m_observer; }
-  [[nodiscard]] const VideoOutputShadowObserver& Observer() const noexcept { return m_observer; }
+  [[nodiscard]] VideoOutputAuthority& Authority() noexcept { return m_authority; }
+  [[nodiscard]] const VideoOutputAuthority& Authority() const noexcept { return m_authority; }
   [[nodiscard]] std::mutex& Mutex() noexcept { return m_mutex; }
   [[nodiscard]] std::mutex& Mutex() const noexcept { return m_mutex; }
-  [[nodiscard]] VideoOutputShadowObservation AdmitRuntimeOutputCandidate(
+  [[nodiscard]] VideoOutputAuthorityObservation AdmitRuntimeOutputCandidate(
       CurrentOutputAuthorizationCommand command);
   [[nodiscard]] OutputOwnerBindingStatus RegisterRuntimeOutputOwnersCandidate(
       OutputTransitionCorrelation correlation,
@@ -1195,38 +1207,33 @@ public:
   [[nodiscard]] std::optional<OutputResourceToken> PreparedSurfaceOwnerToken(
       OutputTransitionCorrelation correlation) const;
   [[nodiscard]] OutputOwnerBindingStatus PrepareOutputActivation(
-      OutputTransitionCorrelation correlation,
-      std::optional<OutputResourceToken> surfaceToken,
-      std::optional<uint64_t> activationAttemptGeneration,
-      OutputCoordinatorActivationReservation& reservation);
-  [[nodiscard]] OutputOwnerBindingStatus PrepareOutputActivation(
       const PhysicalActivationPlan& plan,
       std::optional<OutputResourceToken> surfaceToken,
       std::optional<uint64_t> activationAttemptGeneration,
-      OutputCoordinatorActivationReservation& reservation,
-      OutputActivationReservationPreparationDiagnostics* diagnostics = nullptr,
+      OutputActivationTransaction& reservation,
+      OutputActivationTransactionPreparationDiagnostics* diagnostics = nullptr,
       std::optional<uint64_t> successorSurfaceResourceGeneration = std::nullopt);
   [[nodiscard]] bool IsOutputActivationCurrent(
-      const OutputCoordinatorActivationReservation& reservation) const;
+      const OutputActivationTransaction& reservation) const;
   [[nodiscard]] OutputActivationCommitGateResult CommitOutputActivation(
-      const OutputCoordinatorActivationReservation& reservation,
+      const OutputActivationTransaction& reservation,
       OutputActivationCommitFunction commitHostAndRuntime,
       void* commitContext) noexcept;
   [[nodiscard]] OutputActivationCommitGateResult PublishOutputExecution(
-      const OutputCoordinatorActivationReservation& reservation,
+      const OutputActivationTransaction& reservation,
       OutputActivationCommitFunction publishExecution,
       void* publishContext) noexcept;
   [[nodiscard]] std::optional<OutputActivationAbandonmentTicket>
   PrepareOutputActivationAbandonment(
-      const OutputCoordinatorActivationReservation& reservation,
+      const OutputActivationTransaction& reservation,
       OutputOwnerInstanceIdentity candidateRuntimeOwner) noexcept;
   [[nodiscard]] OutputActivationCommitGateResult CommitOutputActivationAbandonment(
       const OutputActivationAbandonmentTicket& ticket,
       OutputActivationCommitFunction abandonPresentationTarget,
       void* commitContext) noexcept;
-  void CancelOutputActivationReservation(
+  void CancelOutputActivationTransaction(
       OutputTransitionCorrelation correlation,
-      const OutputCoordinatorActivationReservation& reservation) noexcept;
+      const OutputActivationTransaction& reservation) noexcept;
   [[nodiscard]] OutputCoordinatorResult AdoptExistingPhysicalBaseline(
       const OutputExistingPhysicalBaselineFacts& facts,
       const VideoOutputContracts& contracts);
@@ -1277,6 +1284,11 @@ public:
       OutputResourceCompletion completion);
 
 private:
+  // Caller holds m_mutex. Both registry proofs are checked together at every final activation
+  // gate; preparation and operation-specific validation remain at their existing boundaries.
+  [[nodiscard]] bool AreOutputActivationProofsCurrentLocked(
+      const OutputActivationTransaction& reservation) const noexcept;
+
   struct PresentationTargetVideoRetirementRecord
   {
     PresentationTargetGeneration generation;
@@ -1287,7 +1299,7 @@ private:
   };
 
   CurrentOutputAuthorizationMailbox m_mailbox;
-  VideoOutputShadowObserver m_observer;
+  VideoOutputAuthority m_authority;
   std::vector<PresentationTargetVideoRetirementRecord> m_videoRetirementRecords;
   mutable std::mutex m_mutex;
 };

@@ -61,8 +61,9 @@ if [[ ${1:-} == --analyze-only ]]; then
   exit "$ANALYSIS_STATUS"
 fi
 
-SRC=${KODI_SOURCE:-/home/dana/kodi-wayland-hdr}
-BUILD=${KODI_BUILD:-/home/dana/kodi-wayland-hdr-build}
+KODI_SOURCE_DEFAULT=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
+SRC=${KODI_SOURCE:-$KODI_SOURCE_DEFAULT}
+BUILD=${KODI_BUILD:-$SRC/build}
 KODI_BIN_EXPLICIT=${KODI_BIN+x}
 BIN=${KODI_BIN:-$BUILD/kodi.bin}
 DESKTOP=${XDG_DESKTOP_DIR:-$HOME/Desktop}

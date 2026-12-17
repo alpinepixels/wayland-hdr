@@ -22,7 +22,7 @@
 #include "application/ApplicationPresentationPolicy.h"
 #include "messaging/ApplicationMessenger.h"
 #include "application/ApplicationRenderWaitPolicy.h"
-#include "cores/VideoPlayer/VideoOutputShadow.h"
+#include "cores/VideoPlayer/VideoOutputAuthority.h"
 
 #include <limits>
 #include <memory>

@@ -1589,7 +1589,9 @@ TEST(TestGUIMediaWindow, SupersededRawDirectoryNeverFinalizesOrPublishes)
   window->fetch = [&](const std::string& requested, CFileItemList& items)
   {
     if (requested == older)
+    {
       EXPECT_TRUE(window->UpdatePath(newer));
+    }
     items.SetPath(requested);
     items.Add(std::make_shared<CFileItem>(requested));
     return true;
@@ -1843,7 +1845,9 @@ TEST(TestGUIMediaWindow, ForegroundSupersessionCancelsOldRequestAndAcceptsNewRes
     EXPECT_TRUE(items);
     EXPECT_FALSE(cancelled);
     if (items)
+    {
       EXPECT_EQ(newer, items->GetPath());
+    }
     return completed.Wait(std::chrono::milliseconds(0));
   };
   bool cancelled = false;
@@ -8008,7 +8012,9 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
 
   auto* window = new CTestAnimatedWindow(windowId, eligible);
   auto* osd = new CTestRunningDialog(WINDOW_DIALOG_VIDEO_OSD);
@@ -8022,7 +8028,9 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   // An unprocessed or newly activated window cannot qualify.
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
 
   unsigned int currentTime = 1;
 
@@ -8047,8 +8055,10 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   settleWindow();
   ASSERT_EQ(manager.CanRetainGuiOnlyWindow(), eligible);
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_EQ(manager.HasUnrenderedGuiChanges(), !eligible)
         << "Home must qualify its own active composition without a fullscreen window";
+  }
   if (!eligible)
     return;
 
@@ -8060,34 +8070,46 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
   EXPECT_TRUE(osd->IsControlDirty());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
+  }
 
   // Dirty state appearing after Process must reject reuse.
   window->MarkDirtyRegion();
   ASSERT_TRUE(window->IsControlDirty());
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
 
   settleWindow();
   ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
+  }
 
   // SetInvalid may arrive after Process without setting the dirty-state bit.
   window->SetInvalid();
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
   settleWindow();
   ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
+  }
 
   window->SetCustom(true);
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
   window->SetCustom(false);
   EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
 
@@ -8096,12 +8118,16 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
   EXPECT_TRUE(manager.HasPendingInvalidation());
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
 
   settleWindow();
   ASSERT_TRUE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_FALSE(manager.HasUnrenderedGuiChanges());
+  }
 
   // Dialog admission must invalidate the previous composition.
   manager.RegisterDialog(osd);
@@ -8109,14 +8135,18 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
 
   osd->SetRunning(false);
   manager.RemoveDialog(WINDOW_DIALOG_VIDEO_OSD);
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
 
   settleWindow();
   EXPECT_TRUE(manager.CanRetainGuiOnlyWindow());
@@ -8126,7 +8156,9 @@ static void CheckGuiOnlyWindowRetention(int windowId, bool eligible)
 
   EXPECT_FALSE(manager.CanRetainGuiOnlyWindow());
   if (windowId == WINDOW_HOME)
+  {
     EXPECT_TRUE(manager.HasUnrenderedGuiChanges());
+  }
 }
 
 TEST(TestGUIWindowTransition, FullscreenMaintenanceRejectsDirtyAndDialogWork)
