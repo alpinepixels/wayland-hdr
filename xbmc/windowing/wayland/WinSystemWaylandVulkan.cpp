@@ -10344,6 +10344,56 @@ bool CWinSystemWaylandVulkan::IsPresentRenderOrdinaryGuiSettled(
   return IsOrdinaryGuiPresentationSettled(*runtime);
 }
 
+// Idle steady-state linear SDR video: the ACTIVE runtime has no unsubmitted video output and no
+// GUI work, so this pass has nothing to present. Like PQ readiness WAITING, it must not reserve
+// presentation feedback or arm a frame callback: a reservation alone would classify the owner wait
+// as awaiting feedback, and a new callback request would replace the submitted callback witness the
+// feedback-settled wait depends on. The next output publication or GUI change is a real
+// presentation opportunity and keeps every existing gate.
+bool CWinSystemWaylandVulkan::IsPresentRenderLinearSdrVideoIdle(
+    const PresentRenderSettledGuiInput& input)
+{
+  auto* const runtime = input.runtime;
+  const auto& presentation = *input.presentation;
+  const auto& presentationTarget = *input.presentationTarget;
+  if (!input.frameCallbackReady || input.rendered || !input.videoLayer ||
+      input.firstCandidatePresentation || input.pqSelected || !runtime ||
+      input.retryFirstCandidateAfterFrameCallback || !RuntimeUsesLinearSdrDescription(*runtime) ||
+      !m_runtimeController || m_runtimeRecipeUpdatePending ||
+      m_runtimeController->ActivationPhase() || m_runtimeController->IsFirstPresentationPending() ||
+      m_runtimeController->StagedExecutionRuntime() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed() ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !m_runtimeController->IsActive() ||
+      m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
+      runtime != m_runtimeController->CurrentExecutionRuntime() ||
+      ObserveSteadyStateNormalVideoGuiRuntime() != runtime || m_pqSurfaceActivation.HasTransition() ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      !presentation.active || presentation.preparing || presentation.retiring ||
+      !presentationTarget ||
+      presentation.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
+      presentationTarget->identity != presentation.active->identity ||
+      presentationTarget->generation != presentation.active->generation ||
+      !runtime->HasPresentedVideoFrame() || runtime->HasReadyNativeGuiDemand())
+    return false;
+
+  // An unsubmitted direct (fused) output is presentation work.
+  const auto* const coordinator = runtime->FrameCoordinator();
+  if (!coordinator || coordinator->ObserveReadyDirectJoinedOutput().has_value())
+    return false;
+
+  // So is a completed composed publication that is not the presented frame.
+  if (runtime->HasCompletedVideoSdrOutputForPresentation())
+  {
+    const auto* const current = runtime->CompletedVideoSdrOutputForPresentation();
+    if (!current || !current->videoSourceIdentity || !current->workTicket ||
+        !runtime->HasPresentedVideoFrameExact(*current->videoSourceIdentity, *current->workTicket))
+      return false;
+  }
+  return true;
+}
+
 // Producer-wait certificate for a steady-state pass that submitted nothing. Every predicate is
 // recorded in the probe; producer facts are captured for the eligibility record.
 bool CWinSystemWaylandVulkan::ObservePresentRenderVideoAdmissionIdle(
@@ -11562,6 +11612,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   settledGuiInput.presentation = &presentation;
   settledGuiInput.presentationTarget = &presentationTarget;
   const bool settledOrdinaryGui = IsPresentRenderOrdinaryGuiSettled(settledGuiInput);
+  const bool idleLinearSdrVideo =
+      !settledOrdinaryGui && IsPresentRenderLinearSdrVideoIdle(settledGuiInput);
 
   if (!runtime)
   {
@@ -11601,7 +11653,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         linearDescriptionReadiness == PqFrameReadiness::STEADY_STATE;
     if (frameCallbackReady && !retryFirstCandidateAfterFrameCallback && !settledOrdinaryGui)
     {
-      if (firstCandidateSdrOutputReady && linearDescriptionPresentable)
+      if (firstCandidateSdrOutputReady && linearDescriptionPresentable && !idleLinearSdrVideo)
         presentationFeedbackId = PrepareRuntimeFramePresentation(true, false,
                                                                  presentOpportunityIdentity,
                                                                  !firstCandidatePresentation);
@@ -11682,13 +11734,14 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // this exact request below instead of waiting forever for a nonexistent wl_surface.commit.
   const bool armNativeFrameCallback =
       frameCallbackReady && frameCallbackCanBeArmed && !retryFirstCandidateAfterFrameCallback &&
-      !settledOrdinaryGui && firstCandidateSdrOutputReady;
+      !settledOrdinaryGui && !idleLinearSdrVideo && firstCandidateSdrOutputReady;
   const uint64_t newCallbackIdentity =
       armNativeFrameCallback ? ArmNativePresentationCallback(presentationTarget) : 0;
 
   const NativePresentationAttemptInput attemptInput{
       runtime, presentation, presentationTarget, pqReadiness, frameCallbackReady,
-      retryFirstCandidateAfterFrameCallback, firstCandidatePresentation, settledOrdinaryGui,
+      retryFirstCandidateAfterFrameCallback, firstCandidatePresentation,
+      settledOrdinaryGui || idleLinearSdrVideo,
       sdrPresentationAttemptedDuringProgression, pqSelected, firstCandidateSdrBinding,
       presentationFeedbackId, presentOpportunityIdentity, genericSdrDiagnostics,
       callbackIndependentFirstPresentation && firstCandidatePresentation,
