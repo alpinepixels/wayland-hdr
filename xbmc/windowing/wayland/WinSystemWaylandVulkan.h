@@ -1010,6 +1010,17 @@ private:
       const char* phase, bool bridgeAccepted, KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
       const std::optional<VideoPictureIdentity>& previousRuntimeSource,
       const std::optional<VideoPictureIdentity>& selectedSource);
+  // PublishCurrentVideoFrame phases.
+  void AdoptCurrentProducerTarget(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime, const KODI::VIDEO::VideoPresentationInfo& presentation,
+      std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& adoptedCurrentTarget);
+  [[nodiscard]] std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeFrameInput::VideoFrame>
+  ResolveVideoFrameForRuntime(
+      const KODI::VIDEO::VideoPresentationInfo& sourcePresentation, KODI::RENDERING::VULKAN::VulkanRuntimeBundle& owner,
+      std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> candidateAuthorization,
+      const KODI::VIDEO::VideoPresentationInfo& presentation,
+      KODI::UTILS::FlightVideoFrameResolutionReason& videoFrameResolutionReason,
+      const KODI::VIDEO::VideoPresentationWorkTicket* ownerSelectedTicket);
   // PresentRender steady-state runtime selection and GUI_ONLY owner continuations.
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ObserveSteadyStateVideoRuntime(
       bool requireVideoOnly);

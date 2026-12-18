@@ -15218,6 +15218,361 @@ bool CWinSystemWaylandVulkan::ProgressOwnerSelectedVideoPublicationForTicket(
          rejected("publication_not_accepted");
 }
 
+// Adopt the producer's prepared result for the exact CURRENT selected ticket, so the target
+// stays retained for composition. Sets adoptedCurrentTarget only on successful adoption; it
+// never issues a native permit.
+void CWinSystemWaylandVulkan::AdoptCurrentProducerTarget(
+    VulkanRuntimeBundle* runtime, const KODI::VIDEO::VideoPresentationInfo& presentation,
+    std::optional<KODI::VIDEO::VideoPresentationWorkTicket>& adoptedCurrentTarget)
+{
+  if (presentation.IsCurrent() && presentation.workTicket && runtime->VideoGraph())
+  {
+    auto preparedTicket = runtime->VideoGraph()->PreparedCandidateTicket();
+    const auto& candidateAuthorization =
+        presentation.candidateFrameExecutionAuthorization;
+    const bool exactCandidateCurrent = candidateAuthorization &&
+        candidateAuthorization->IsValid() &&
+        candidateAuthorization->frameIdentity == presentation.identity &&
+        candidateAuthorization->frameHandle == presentation.handle &&
+        presentation.workTicket->runtimeOwnerIdentity == runtime->OwnerInstanceIdentity().value &&
+        presentation.workTicket->runtimeGeneration == runtime->Generation() &&
+        presentation.workTicket->presentationTargetIdentity ==
+            runtime->OutputPresentationTargetIdentity() &&
+        presentation.workTicket->presentationTargetGeneration ==
+            runtime->OutputPresentationTargetGeneration() &&
+        IsOutputPreparationCandidateFrameCurrent(*candidateAuthorization);
+    if (exactCandidateCurrent && !preparedTicket &&
+        runtime->VideoGraph()->PreparationCandidateTicket() == presentation.workTicket)
+    {
+      // Execution authority can move to the candidate before physical promotion. In that state
+      // the selected exact candidate ticket must still receive its nonblocking producer
+      // completion poll before frame resolution; the controller's later candidate pass is not
+      // a substitute because this owner boundary is where the target is adopted for composition.
+      static_cast<void>(runtime->VideoGraph()->ReconcilePendingSubmission());
+      preparedTicket = runtime->VideoGraph()->PreparedCandidateTicket();
+    }
+    if (preparedTicket && *preparedTicket == *presentation.workTicket)
+    {
+      const auto preparedSnapshot =
+          m_renderManager->GetVideoPresentationPreparationSnapshot(*preparedTicket);
+      if (!preparedSnapshot)
+      {
+        RecordQueuedVideoPreparation(runtime, *preparedTicket, KODI::UTILS::FlightEvent::DEFER, 0,
+                                KODI::UTILS::FlightQueuedPreparationReason::SNAPSHOT_UNAVAILABLE);
+      }
+      else if (!m_renderManager->ValidateVideoPresentationPreparationSnapshot(*preparedSnapshot))
+      {
+        RecordQueuedVideoPreparation(runtime, *preparedTicket, KODI::UTILS::FlightEvent::REJECT, 0,
+                                KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
+      }
+      else
+      {
+        const auto adopted =
+            runtime->VideoGraph()->AdoptPrepared(*m_renderManager, *preparedSnapshot);
+        const bool adoptedSuccessfully =
+            adopted ==
+            KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
+        const bool adoptionBusy =
+            adopted ==
+            KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPublicationStatus::CPU_BUSY;
+        RecordQueuedVideoPreparation(runtime,
+            *preparedTicket,
+            adoptedSuccessfully ? KODI::UTILS::FlightEvent::TRANSFER
+            : adoptionBusy      ? KODI::UTILS::FlightEvent::DEFER
+                                : KODI::UTILS::FlightEvent::REJECT,
+            static_cast<uint16_t>(adopted),
+            adoptedSuccessfully
+                ? KODI::UTILS::FlightQueuedPreparationReason::PREPARED_RESULT_ADOPTED
+            : adoptionBusy ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
+                           : KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
+        if (adoptedSuccessfully)
+          adoptedCurrentTarget = *preparedTicket;
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
+            "VULKAN-VIDEO-PREPARATION selected_target_adoption source={}:{}:{} ticket={} "
+            "status={} currentSelection=true presentationPermit=false",
+            preparedTicket->source.epoch, preparedTicket->source.sequence,
+            preparedTicket->source.timelineGeneration, preparedTicket->identity.value,
+            static_cast<int>(adopted));
+      }
+    }
+  }
+}
+
+// Resolve sourcePresentation into the exact composed video frame for owner, or report why it
+// cannot be. presentation is the owner pass's current presentation, which keys the
+// rejection diagnostics; videoFrameResolutionReason receives the rejection reason.
+std::optional<VulkanRuntimeFrameInput::VideoFrame>
+CWinSystemWaylandVulkan::ResolveVideoFrameForRuntime(
+    const KODI::VIDEO::VideoPresentationInfo& sourcePresentation, VulkanRuntimeBundle& owner,
+    std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization> candidateAuthorization,
+    const KODI::VIDEO::VideoPresentationInfo& presentation,
+    KODI::UTILS::FlightVideoFrameResolutionReason& videoFrameResolutionReason,
+    const KODI::VIDEO::VideoPresentationWorkTicket* ownerSelectedTicket)
+{
+  if (!sourcePresentation.IsValid() ||
+      (!sourcePresentation.current &&
+       (!sourcePresentation.workTicket ||
+        sourcePresentation.presentationEligibility !=
+            KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE ||
+        !KODI::VIDEO::IsSchedulerRetainedPresentationReason(
+            sourcePresentation.presentationEligibilityReason))))
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        sourcePresentation.current ? "PRESENTATION_INVALID" : "RETAINED_WORK_NOT_ELIGIBLE",
+        owner);
+    return std::nullopt;
+  }
+  if (!sourcePresentation.geometryPublication)
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "GEOMETRY_PUBLICATION_ABSENT", owner);
+    return std::nullopt;
+  }
+  if (!sourcePresentation.geometryPublication->IsStructurallyValid())
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "GEOMETRY_PUBLICATION_INVALID", owner);
+    return std::nullopt;
+  }
+  if (sourcePresentation.geometryPublication->frame != sourcePresentation.identity)
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "PUBLICATION_FRAME_IDENTITY_MISMATCH", owner);
+    return std::nullopt;
+  }
+  if (sourcePresentation.rendererCapabilities.rendererExecutionGeneration == 0)
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "RENDERER_EXECUTION_GENERATION_ABSENT", owner);
+    return std::nullopt;
+  }
+
+  bool promotedCandidateFrame = false;
+  if (candidateAuthorization)
+  {
+    const auto& binding = candidateAuthorization->executionBinding;
+    const auto& ticket = sourcePresentation.workTicket;
+    if (!sourcePresentation.IsCurrent() || !ticket ||
+        candidateAuthorization->frameIdentity != sourcePresentation.identity ||
+        candidateAuthorization->frameHandle != sourcePresentation.handle ||
+        !candidateAuthorization->IsValid() ||
+        candidateAuthorization->rendererExecutionGeneration !=
+            sourcePresentation.rendererCapabilities.rendererExecutionGeneration ||
+        binding.owner != owner.OwnerInstanceIdentity() ||
+        binding.runtimeGeneration != owner.Generation() ||
+        binding.presentationIdentity != owner.OutputPresentationTargetIdentity() ||
+        binding.presentationGeneration.value != owner.OutputPresentationTargetGeneration() ||
+        ticket->runtimeOwnerIdentity != owner.OwnerInstanceIdentity().value ||
+        ticket->runtimeGeneration != owner.Generation() ||
+        ticket->presentationTargetIdentity != owner.OutputPresentationTargetIdentity() ||
+        ticket->presentationTargetGeneration != owner.OutputPresentationTargetGeneration())
+    {
+      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+          "CANDIDATE_EXECUTION_AUTHORITY_INVALID", owner);
+      return std::nullopt;
+    }
+    if (!IsOutputPreparationCandidateFrameCurrent(*candidateAuthorization))
+    {
+      // Physical promotion consumes the preparation scope. A later frame already admitted
+      // on that exact execution binding does not need a new candidate scope. Reclassify only
+      // the local consumer input, and only against the current committed physical owner.
+      // RenderManager's immutable admission provenance and all leases stay untouched.
+      const auto targets = GetPresentationTargetAuthority().Snapshot();
+      const auto& policy = owner.OutputPolicy();
+      const auto& environment = owner.OutputEnvironment();
+      const auto* graph = owner.VideoGraph();
+      if (!owner.IsActive() || owner.RequiresCandidateVideoExecution() ||
+          !m_runtimeController->FirstPresentationPromotionConsumed() ||
+          m_runtimeController->PendingFirstPresentationAuthority() ||
+          !targets.active || !policy || !environment || !graph ||
+          m_runtimeController->CurrentExecutionRuntime() != &owner ||
+          m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+              targets.active->generation, targets.active->identity) != &owner ||
+          !MatchesPromotedCandidateVideoFrame(
+              *candidateAuthorization, *ticket, *targets.active, owner.OwnerInstanceIdentity(),
+              owner.Generation(), graph->ExecutionContext().contextGeneration,
+              {policy->authorityIdentity, policy->generation}, environment->Identity()))
+      {
+        NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+            "CANDIDATE_EXECUTION_AUTHORITY_INVALID", owner);
+        return std::nullopt;
+      }
+      promotedCandidateFrame = true;
+    }
+  }
+  else if (owner.RequiresCandidateVideoExecution())
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "CANDIDATE_EXECUTION_AUTHORITY_ABSENT", owner);
+    return std::nullopt;
+  }
+
+  const auto* ownerComposition = owner.CompositionGraph();
+  auto* ownerVideo = owner.VideoGraph();
+  const auto& targetIdentity = owner.OutputPresentationTargetIdentity();
+  const auto targetGeneration = owner.OutputPresentationTargetGeneration();
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation;
+  if (sourcePresentation.selectedFieldSample)
+  {
+    fieldOperation = KODI::VIDEO::MakeVideoFieldOutputOperationIdentity(
+        sourcePresentation.fieldRequirement, sourcePresentation.identity,
+        sourcePresentation.rendererCapabilities.rendererExecutionGeneration,
+        owner.Generation(), sourcePresentation.selectedFieldSample->identity.ordinal);
+    if (!fieldOperation || fieldOperation->sample != *sourcePresentation.selectedFieldSample)
+    {
+      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+          "FIELD_OPERATION_NOT_CURRENT", owner);
+      return std::nullopt;
+    }
+  }
+  const bool bobRequired = sourcePresentation.fieldRequirement.deinterlace ==
+                           KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB;
+  if (bobRequired && !fieldOperation)
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "BOB_FIELD_SELECTION_UNAVAILABLE", owner);
+    return std::nullopt;
+  }
+  const auto completedVideo = ownerVideo
+                                  ? ownerVideo->ObserveExactPublication(
+                                        sourcePresentation.identity, fieldOperation,
+                                        sourcePresentation.rendererCapabilities
+                                            .rendererExecutionGeneration)
+                                  : std::nullopt;
+  if (!ownerComposition)
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "COMPOSITION_GRAPH_ABSENT", owner);
+    return std::nullopt;
+  }
+  if (!completedVideo)
+  {
+    // Exact joined output is an alternative selected product, never a raw
+    // video publication. The independent raw/candidate fast paths stay raw-only.
+    if (!ownerSelectedTicket && !candidateAuthorization && !fieldOperation && owner.IsActive() &&
+        owner.FrameCoordinator())
+    {
+      auto joined = owner.FrameCoordinator()->ResolveSelectedJoinedVideoFrame(
+          *m_renderManager, sourcePresentation, owner.OutputTransformGeneration(),
+          owner.RealizationGeneration());
+      if (joined)
+        return joined;
+    }
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "EXACT_COMPLETED_VIDEO_TARGET_ABSENT", owner);
+    return std::nullopt;
+  }
+  if (!completedVideo->IsStructurallyValid())
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "EXACT_COMPLETED_VIDEO_TARGET_INVALID", owner);
+    return std::nullopt;
+  }
+  if (!targetIdentity.IsValid())
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "RUNTIME_TARGET_IDENTITY_INVALID", owner);
+    return std::nullopt;
+  }
+  if (targetGeneration == 0)
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "RUNTIME_TARGET_GENERATION_ABSENT", owner);
+    return std::nullopt;
+  }
+
+  const auto outputExtent = ownerComposition->Extent();
+  if (sourcePresentation.workTicket &&
+      !m_renderManager->ValidateVideoPresentationWorkTicket(*sourcePresentation.workTicket))
+  {
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "RENDER_MANAGER_WORK_TICKET_REVOKED", owner);
+    return std::nullopt;
+  }
+  if (promotedCandidateFrame)
+  {
+    // The ordinary path must consume the completed publication of THIS admitted ticket,
+    // not an earlier candidate's output, even when the source identity happens to match.
+    if (!ownerVideo || completedVideo->key.workTicket != sourcePresentation.workTicket ||
+        completedVideo->key.executionContext != ownerVideo->ExecutionContext() ||
+        completedVideo->key.fieldOutputOperation != fieldOperation)
+    {
+      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+          "CANDIDATE_EXECUTION_AUTHORITY_INVALID", owner);
+      return std::nullopt;
+    }
+    candidateAuthorization.reset();
+  }
+  const KODI::VIDEO::PixelExtent processedExtent{completedVideo->extent.width,
+                                                 completedVideo->extent.height};
+  const KODI::VIDEO::CompositionResourceGeometry resource{
+      {completedVideo->key.targetGeneration, completedVideo->key.imageGeneration},
+      processedExtent};
+  auto resolved = ResolveVulkanRuntimeVideoFrame(
+      *sourcePresentation.geometryPublication,
+      sourcePresentation.rendererCapabilities.rendererExecutionGeneration, owner.Generation(),
+      targetIdentity, {targetGeneration}, {outputExtent.width, outputExtent.height}, resource,
+      sourcePresentation.workTicket, fieldOperation, candidateAuthorization);
+  if (resolved && promotedCandidateFrame)
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
+        "G2-SW02 PROMOTED_CANDIDATE_FRAME source={}:{}:{} ticket={} owner={} target={}",
+        resolved->source.epoch, resolved->source.sequence, resolved->source.timelineGeneration,
+        sourcePresentation.workTicket->identity.value, owner.OwnerInstanceIdentity().value,
+        owner.OutputPresentationTargetGeneration());
+  }
+  if (resolved && candidateAuthorization &&
+      owner.NeedsCandidateFirstVideoInputRetention())
+  {
+    const auto& ticket = sourcePresentation.workTicket;
+    const auto inputRetention = ticket
+        ? m_renderManager->RetainCandidateVideoInput(*ticket, *candidateAuthorization)
+        : std::nullopt;
+    if (!inputRetention)
+    {
+      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+          "CANDIDATE_INPUT_RETENTION_REJECTED", owner);
+      return std::nullopt;
+    }
+    resolved->candidateInputRetentionLease = *inputRetention;
+  }
+  if (!resolved)
+    NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
+        "CANONICAL_GEOMETRY_OR_PLACEMENT_REJECTED", owner);
+  else
+  {
+    if (KODI::UTILS::VideoDiagnosticControl::ShouldLogCategory(
+            KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG))
+    {
+      const auto key = "ACCEPTED:" + std::to_string(resolved->source.epoch) + ":" +
+                       std::to_string(resolved->source.sequence) + ":" +
+                       std::to_string(resolved->source.timelineGeneration) + ":" +
+                       std::to_string(owner.OwnerInstanceIdentity().value) + ":" +
+                       std::to_string(owner.Generation()) + ":" +
+                       std::to_string(resolved->geometry->targetGeneration.value);
+      if (key != m_lastVideoGeometryResolutionDiagnostic)
+      {
+        KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+            KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
+            "VIDEO-GEOMETRY-RESOLUTION result=ACCEPTED frame={}:{}:{} "
+            "runtimeOwner={} runtimeGeneration={} resourceTargetGeneration={} "
+            "resourceImageGeneration={} presentationTargetGeneration={} surface={} drawable={}",
+            resolved->source.epoch, resolved->source.sequence,
+            resolved->source.timelineGeneration, owner.OwnerInstanceIdentity().value,
+            owner.Generation(), resolved->geometry->compositionResourceIdentity.targetGeneration,
+            resolved->geometry->compositionResourceIdentity.imageGeneration,
+            resolved->geometry->targetGeneration.value,
+            resolved->geometry->targetIdentity.surface.generation,
+            resolved->geometry->targetIdentity.drawable.value);
+        m_lastVideoGeometryResolutionDiagnostic = key;
+      }
+    }
+  }
+  return resolved;
+}
+
 void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     bool* reconciledCurrentT, bool recordCurrentTReconciliation,
     const KODI::VIDEO::VideoPresentationWorkTicket* ownerSelectedTicket) noexcept
@@ -15480,82 +15835,8 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   // CURRENT target until it becomes PAST and its preparation authority expires.
   // Adoption retains the previous exact target; it does not issue a native permit.
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> adoptedCurrentTarget;
-  const auto adoptCurrentProducerTarget = [&]() {
-    if (presentation.IsCurrent() && presentation.workTicket && runtime->VideoGraph())
-    {
-      auto preparedTicket = runtime->VideoGraph()->PreparedCandidateTicket();
-      const auto& candidateAuthorization =
-          presentation.candidateFrameExecutionAuthorization;
-      const bool exactCandidateCurrent = candidateAuthorization &&
-          candidateAuthorization->IsValid() &&
-          candidateAuthorization->frameIdentity == presentation.identity &&
-          candidateAuthorization->frameHandle == presentation.handle &&
-          presentation.workTicket->runtimeOwnerIdentity == runtime->OwnerInstanceIdentity().value &&
-          presentation.workTicket->runtimeGeneration == runtime->Generation() &&
-          presentation.workTicket->presentationTargetIdentity ==
-              runtime->OutputPresentationTargetIdentity() &&
-          presentation.workTicket->presentationTargetGeneration ==
-              runtime->OutputPresentationTargetGeneration() &&
-          IsOutputPreparationCandidateFrameCurrent(*candidateAuthorization);
-      if (exactCandidateCurrent && !preparedTicket &&
-          runtime->VideoGraph()->PreparationCandidateTicket() == presentation.workTicket)
-      {
-        // Execution authority can move to the candidate before physical promotion. In that state
-        // the selected exact candidate ticket must still receive its nonblocking producer
-        // completion poll before frame resolution; the controller's later candidate pass is not
-        // a substitute because this owner boundary is where the target is adopted for composition.
-        static_cast<void>(runtime->VideoGraph()->ReconcilePendingSubmission());
-        preparedTicket = runtime->VideoGraph()->PreparedCandidateTicket();
-      }
-      if (preparedTicket && *preparedTicket == *presentation.workTicket)
-      {
-        const auto preparedSnapshot =
-            m_renderManager->GetVideoPresentationPreparationSnapshot(*preparedTicket);
-        if (!preparedSnapshot)
-        {
-          RecordQueuedVideoPreparation(runtime, *preparedTicket, KODI::UTILS::FlightEvent::DEFER, 0,
-                                  KODI::UTILS::FlightQueuedPreparationReason::SNAPSHOT_UNAVAILABLE);
-        }
-        else if (!m_renderManager->ValidateVideoPresentationPreparationSnapshot(*preparedSnapshot))
-        {
-          RecordQueuedVideoPreparation(runtime, *preparedTicket, KODI::UTILS::FlightEvent::REJECT, 0,
-                                  KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
-        }
-        else
-        {
-          const auto adopted =
-              runtime->VideoGraph()->AdoptPrepared(*m_renderManager, *preparedSnapshot);
-          const bool adoptedSuccessfully =
-              adopted ==
-              KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPublicationStatus::SUCCESS;
-          const bool adoptionBusy =
-              adopted ==
-              KODI::RENDERING::VULKAN::VulkanCompletedVideoTargetPublicationStatus::CPU_BUSY;
-          RecordQueuedVideoPreparation(runtime,
-              *preparedTicket,
-              adoptedSuccessfully ? KODI::UTILS::FlightEvent::TRANSFER
-              : adoptionBusy      ? KODI::UTILS::FlightEvent::DEFER
-                                  : KODI::UTILS::FlightEvent::REJECT,
-              static_cast<uint16_t>(adopted),
-              adoptedSuccessfully
-                  ? KODI::UTILS::FlightQueuedPreparationReason::PREPARED_RESULT_ADOPTED
-              : adoptionBusy ? KODI::UTILS::FlightQueuedPreparationReason::GRAPH_OPERATION_BUSY
-                             : KODI::UTILS::FlightQueuedPreparationReason::AUTHORITY_INVALIDATED);
-          if (adoptedSuccessfully)
-            adoptedCurrentTarget = *preparedTicket;
-          KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
-              KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
-              "VULKAN-VIDEO-PREPARATION selected_target_adoption source={}:{}:{} ticket={} "
-              "status={} currentSelection=true presentationPermit=false",
-              preparedTicket->source.epoch, preparedTicket->source.sequence,
-              preparedTicket->source.timelineGeneration, preparedTicket->identity.value,
-              static_cast<int>(adopted));
-        }
-      }
-    }
-  };
   if (!ownerSelectedTicket)
-    adoptCurrentProducerTarget();
+    AdoptCurrentProducerTarget(runtime, presentation, adoptedCurrentTarget);
   const auto previousRuntimeSource = runtime->PresentedVideoSourceIdentity();
   const bool selectedOutputReady =
       presentation.IsCurrent() && presentation.workTicket && runtime->VideoGraph() &&
@@ -15715,7 +15996,7 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     return;
 
   if (ownerSelectedTicket)
-    adoptCurrentProducerTarget();
+    AdoptCurrentProducerTarget(runtime, presentation, adoptedCurrentTarget);
   else if (retainedPredecessorSelected && adoptedCurrentTarget && presentation.workTicket)
   {
     const auto& adopted = *adoptedCurrentTarget;
@@ -15729,273 +16010,6 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   }
   auto videoFrameResolutionReason =
       KODI::UTILS::FlightVideoFrameResolutionReason::RESOLVED;
-  const auto resolveForRuntime = [&](const KODI::VIDEO::VideoPresentationInfo& sourcePresentation,
-                                     VulkanRuntimeBundle& owner,
-                                     std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization>
-                                         candidateAuthorization)
-      -> std::optional<VulkanRuntimeFrameInput::VideoFrame> {
-    if (!sourcePresentation.IsValid() ||
-        (!sourcePresentation.current &&
-         (!sourcePresentation.workTicket ||
-          sourcePresentation.presentationEligibility !=
-              KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE ||
-          !KODI::VIDEO::IsSchedulerRetainedPresentationReason(
-              sourcePresentation.presentationEligibilityReason))))
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          sourcePresentation.current ? "PRESENTATION_INVALID" : "RETAINED_WORK_NOT_ELIGIBLE",
-          owner);
-      return std::nullopt;
-    }
-    if (!sourcePresentation.geometryPublication)
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "GEOMETRY_PUBLICATION_ABSENT", owner);
-      return std::nullopt;
-    }
-    if (!sourcePresentation.geometryPublication->IsStructurallyValid())
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "GEOMETRY_PUBLICATION_INVALID", owner);
-      return std::nullopt;
-    }
-    if (sourcePresentation.geometryPublication->frame != sourcePresentation.identity)
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "PUBLICATION_FRAME_IDENTITY_MISMATCH", owner);
-      return std::nullopt;
-    }
-    if (sourcePresentation.rendererCapabilities.rendererExecutionGeneration == 0)
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "RENDERER_EXECUTION_GENERATION_ABSENT", owner);
-      return std::nullopt;
-    }
-
-    bool promotedCandidateFrame = false;
-    if (candidateAuthorization)
-    {
-      const auto& binding = candidateAuthorization->executionBinding;
-      const auto& ticket = sourcePresentation.workTicket;
-      if (!sourcePresentation.IsCurrent() || !ticket ||
-          candidateAuthorization->frameIdentity != sourcePresentation.identity ||
-          candidateAuthorization->frameHandle != sourcePresentation.handle ||
-          !candidateAuthorization->IsValid() ||
-          candidateAuthorization->rendererExecutionGeneration !=
-              sourcePresentation.rendererCapabilities.rendererExecutionGeneration ||
-          binding.owner != owner.OwnerInstanceIdentity() ||
-          binding.runtimeGeneration != owner.Generation() ||
-          binding.presentationIdentity != owner.OutputPresentationTargetIdentity() ||
-          binding.presentationGeneration.value != owner.OutputPresentationTargetGeneration() ||
-          ticket->runtimeOwnerIdentity != owner.OwnerInstanceIdentity().value ||
-          ticket->runtimeGeneration != owner.Generation() ||
-          ticket->presentationTargetIdentity != owner.OutputPresentationTargetIdentity() ||
-          ticket->presentationTargetGeneration != owner.OutputPresentationTargetGeneration())
-      {
-        NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-            "CANDIDATE_EXECUTION_AUTHORITY_INVALID", owner);
-        return std::nullopt;
-      }
-      if (!IsOutputPreparationCandidateFrameCurrent(*candidateAuthorization))
-      {
-        // Physical promotion consumes the preparation scope. A later frame already admitted
-        // on that exact execution binding does not need a new candidate scope. Reclassify only
-        // the local consumer input, and only against the current committed physical owner.
-        // RenderManager's immutable admission provenance and all leases stay untouched.
-        const auto targets = GetPresentationTargetAuthority().Snapshot();
-        const auto& policy = owner.OutputPolicy();
-        const auto& environment = owner.OutputEnvironment();
-        const auto* graph = owner.VideoGraph();
-        if (!owner.IsActive() || owner.RequiresCandidateVideoExecution() ||
-            !m_runtimeController->FirstPresentationPromotionConsumed() ||
-            m_runtimeController->PendingFirstPresentationAuthority() ||
-            !targets.active || !policy || !environment || !graph ||
-            m_runtimeController->CurrentExecutionRuntime() != &owner ||
-            m_runtimeController->FindCommittedRuntimeForPresentationTarget(
-                targets.active->generation, targets.active->identity) != &owner ||
-            !MatchesPromotedCandidateVideoFrame(
-                *candidateAuthorization, *ticket, *targets.active, owner.OwnerInstanceIdentity(),
-                owner.Generation(), graph->ExecutionContext().contextGeneration,
-                {policy->authorityIdentity, policy->generation}, environment->Identity()))
-        {
-          NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-              "CANDIDATE_EXECUTION_AUTHORITY_INVALID", owner);
-          return std::nullopt;
-        }
-        promotedCandidateFrame = true;
-      }
-    }
-    else if (owner.RequiresCandidateVideoExecution())
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "CANDIDATE_EXECUTION_AUTHORITY_ABSENT", owner);
-      return std::nullopt;
-    }
-
-    const auto* ownerComposition = owner.CompositionGraph();
-    auto* ownerVideo = owner.VideoGraph();
-    const auto& targetIdentity = owner.OutputPresentationTargetIdentity();
-    const auto targetGeneration = owner.OutputPresentationTargetGeneration();
-    std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOperation;
-    if (sourcePresentation.selectedFieldSample)
-    {
-      fieldOperation = KODI::VIDEO::MakeVideoFieldOutputOperationIdentity(
-          sourcePresentation.fieldRequirement, sourcePresentation.identity,
-          sourcePresentation.rendererCapabilities.rendererExecutionGeneration,
-          owner.Generation(), sourcePresentation.selectedFieldSample->identity.ordinal);
-      if (!fieldOperation || fieldOperation->sample != *sourcePresentation.selectedFieldSample)
-      {
-        NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-            "FIELD_OPERATION_NOT_CURRENT", owner);
-        return std::nullopt;
-      }
-    }
-    const bool bobRequired = sourcePresentation.fieldRequirement.deinterlace ==
-                             KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB;
-    if (bobRequired && !fieldOperation)
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "BOB_FIELD_SELECTION_UNAVAILABLE", owner);
-      return std::nullopt;
-    }
-    const auto completedVideo = ownerVideo
-                                    ? ownerVideo->ObserveExactPublication(
-                                          sourcePresentation.identity, fieldOperation,
-                                          sourcePresentation.rendererCapabilities
-                                              .rendererExecutionGeneration)
-                                    : std::nullopt;
-    if (!ownerComposition)
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "COMPOSITION_GRAPH_ABSENT", owner);
-      return std::nullopt;
-    }
-    if (!completedVideo)
-    {
-      // Exact joined output is an alternative selected product, never a raw
-      // video publication. The independent raw/candidate fast paths stay raw-only.
-      if (!ownerSelectedTicket && !candidateAuthorization && !fieldOperation && owner.IsActive() &&
-          owner.FrameCoordinator())
-      {
-        auto joined = owner.FrameCoordinator()->ResolveSelectedJoinedVideoFrame(
-            *m_renderManager, sourcePresentation, owner.OutputTransformGeneration(),
-            owner.RealizationGeneration());
-        if (joined)
-          return joined;
-      }
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "EXACT_COMPLETED_VIDEO_TARGET_ABSENT", owner);
-      return std::nullopt;
-    }
-    if (!completedVideo->IsStructurallyValid())
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "EXACT_COMPLETED_VIDEO_TARGET_INVALID", owner);
-      return std::nullopt;
-    }
-    if (!targetIdentity.IsValid())
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "RUNTIME_TARGET_IDENTITY_INVALID", owner);
-      return std::nullopt;
-    }
-    if (targetGeneration == 0)
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "RUNTIME_TARGET_GENERATION_ABSENT", owner);
-      return std::nullopt;
-    }
-
-    const auto outputExtent = ownerComposition->Extent();
-    if (sourcePresentation.workTicket &&
-        !m_renderManager->ValidateVideoPresentationWorkTicket(*sourcePresentation.workTicket))
-    {
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "RENDER_MANAGER_WORK_TICKET_REVOKED", owner);
-      return std::nullopt;
-    }
-    if (promotedCandidateFrame)
-    {
-      // The ordinary path must consume the completed publication of THIS admitted ticket,
-      // not an earlier candidate's output, even when the source identity happens to match.
-      if (!ownerVideo || completedVideo->key.workTicket != sourcePresentation.workTicket ||
-          completedVideo->key.executionContext != ownerVideo->ExecutionContext() ||
-          completedVideo->key.fieldOutputOperation != fieldOperation)
-      {
-        NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-            "CANDIDATE_EXECUTION_AUTHORITY_INVALID", owner);
-        return std::nullopt;
-      }
-      candidateAuthorization.reset();
-    }
-    const KODI::VIDEO::PixelExtent processedExtent{completedVideo->extent.width,
-                                                   completedVideo->extent.height};
-    const KODI::VIDEO::CompositionResourceGeometry resource{
-        {completedVideo->key.targetGeneration, completedVideo->key.imageGeneration},
-        processedExtent};
-    auto resolved = ResolveVulkanRuntimeVideoFrame(
-        *sourcePresentation.geometryPublication,
-        sourcePresentation.rendererCapabilities.rendererExecutionGeneration, owner.Generation(),
-        targetIdentity, {targetGeneration}, {outputExtent.width, outputExtent.height}, resource,
-        sourcePresentation.workTicket, fieldOperation, candidateAuthorization);
-    if (resolved && promotedCandidateFrame)
-    {
-      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
-          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
-          "G2-SW02 PROMOTED_CANDIDATE_FRAME source={}:{}:{} ticket={} owner={} target={}",
-          resolved->source.epoch, resolved->source.sequence, resolved->source.timelineGeneration,
-          sourcePresentation.workTicket->identity.value, owner.OwnerInstanceIdentity().value,
-          owner.OutputPresentationTargetGeneration());
-    }
-    if (resolved && candidateAuthorization &&
-        owner.NeedsCandidateFirstVideoInputRetention())
-    {
-      const auto& ticket = sourcePresentation.workTicket;
-      const auto inputRetention = ticket
-          ? m_renderManager->RetainCandidateVideoInput(*ticket, *candidateAuthorization)
-          : std::nullopt;
-      if (!inputRetention)
-      {
-        NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-            "CANDIDATE_INPUT_RETENTION_REJECTED", owner);
-        return std::nullopt;
-      }
-      resolved->candidateInputRetentionLease = *inputRetention;
-    }
-    if (!resolved)
-      NoteVideoGeometryResolutionRejection(presentation, videoFrameResolutionReason,
-          "CANONICAL_GEOMETRY_OR_PLACEMENT_REJECTED", owner);
-    else
-    {
-      if (KODI::UTILS::VideoDiagnosticControl::ShouldLogCategory(
-              KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG))
-      {
-        const auto key = "ACCEPTED:" + std::to_string(resolved->source.epoch) + ":" +
-                         std::to_string(resolved->source.sequence) + ":" +
-                         std::to_string(resolved->source.timelineGeneration) + ":" +
-                         std::to_string(owner.OwnerInstanceIdentity().value) + ":" +
-                         std::to_string(owner.Generation()) + ":" +
-                         std::to_string(resolved->geometry->targetGeneration.value);
-        if (key != m_lastVideoGeometryResolutionDiagnostic)
-        {
-          KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
-              KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
-              "VIDEO-GEOMETRY-RESOLUTION result=ACCEPTED frame={}:{}:{} "
-              "runtimeOwner={} runtimeGeneration={} resourceTargetGeneration={} "
-              "resourceImageGeneration={} presentationTargetGeneration={} surface={} drawable={}",
-              resolved->source.epoch, resolved->source.sequence,
-              resolved->source.timelineGeneration, owner.OwnerInstanceIdentity().value,
-              owner.Generation(), resolved->geometry->compositionResourceIdentity.targetGeneration,
-              resolved->geometry->compositionResourceIdentity.imageGeneration,
-              resolved->geometry->targetGeneration.value,
-              resolved->geometry->targetIdentity.surface.generation,
-              resolved->geometry->targetIdentity.drawable.value);
-          m_lastVideoGeometryResolutionDiagnostic = key;
-        }
-      }
-    }
-    return resolved;
-  };
 
   std::optional<KODI::VIDEO::CandidateFrameExecutionAuthorization>
       runtimeCandidateAuthorization;
@@ -16003,8 +16017,9 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
       presentation.workTicket &&
       presentation.workTicket->runtimeOwnerIdentity == runtime->OwnerInstanceIdentity().value)
     runtimeCandidateAuthorization = presentation.candidateFrameExecutionAuthorization;
-  const auto currentFrame =
-      resolveForRuntime(presentation, *runtime, runtimeCandidateAuthorization);
+  const auto currentFrame = ResolveVideoFrameForRuntime(
+      presentation, *runtime, runtimeCandidateAuthorization, presentation,
+      videoFrameResolutionReason, ownerSelectedTicket);
   // No new live resource is fabricated for a submitted joined selection after its copy
   // completes. Preserve only the existing semantic selection while it remains exact.
   // Staged/runtime transition work must still run through the ordinary path.
@@ -16433,7 +16448,9 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
           }
         }
 
-        stagedFrame = resolveForRuntime(candidatePresentation, *staged, candidateAuthorization);
+        stagedFrame = ResolveVideoFrameForRuntime(candidatePresentation, *staged, candidateAuthorization,
+                                                  presentation, videoFrameResolutionReason,
+                                                  ownerSelectedTicket);
       }
     }
     if (!staged->SetPresentedVideoFrame(true, std::move(stagedFrame)))
