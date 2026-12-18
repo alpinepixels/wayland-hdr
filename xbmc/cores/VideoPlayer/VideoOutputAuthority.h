@@ -1056,6 +1056,20 @@ private:
   friend class ::CTestRenderManagerFlushAccess;
   friend class ::CTestVulkanNativeTransportAccess;
 
+  // CommitPrepared branches. The two that return true have finished the commit early.
+  [[nodiscard]] bool CommitInvalidationEvent(
+      const CurrentOutputMailboxEvent& event, uint64_t currentQualificationGeneration,
+      const std::optional<PresentationTargetUseCorrelation>& exactActiveTarget,
+      VideoOutputAuthorityObservation& observation);
+  void CommitFirstAuthorization(const CurrentOutputMailboxEvent& event,
+                                const VideoOutputContractBuildResult& built,
+                                const std::optional<ActiveOutputRecord>& activeBeforeBaseline,
+                                const std::optional<PendingOutputRecord>& pendingBeforeBaseline,
+                                VideoOutputAuthorityObservation& observation);
+  [[nodiscard]] bool CommitSuccessorAuthorization(
+      const CurrentOutputMailboxEvent& event, const VideoOutputContractBuildResult& built,
+      const std::optional<PresentationTargetUseCorrelation>& exactActiveTarget,
+      bool exactCandidateVideoTargetSuccessor, VideoOutputAuthorityObservation& observation);
   [[nodiscard]] OutputCoordinatorResult AdoptPresentedGuiReplacement(
       const PresentationTargetUseCorrelation& predecessorTargetUse,
       OutputOwnerInstanceIdentity predecessorRuntimeOwner,
