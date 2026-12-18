@@ -455,6 +455,15 @@ private:
                                std::optional<std::chrono::steady_clock::time_point>
                                    ownerMaintenanceDeadline = std::nullopt,
                                bool scopedRenderLoop = false);
+  // WaitForOwnerOpportunity wait primitives (state and requests in ApplicationOwnerWait.h).
+  struct OwnerWaitScope;
+  struct OwnerPortWait;
+  struct OwnerWorkWait;
+  template <typename Wait>
+  auto AdmitScriptThreadsDuring(Wait&& wait);
+  auto WaitOnOwnerPort(const OwnerWaitScope& scope, const OwnerPortWait& wait);
+  [[nodiscard]] bool IsOwnerGuiActive(OwnerWaitScope& scope);
+  auto WaitForOwnerWork(OwnerWaitScope& scope, const OwnerWorkWait& wait);
   bool CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer);
   bool CanMaintainIdleHomeGuiProcessing(const CApplicationPlayer& appPlayer) const;
   void RetireGraphicsSessionAuthority();
