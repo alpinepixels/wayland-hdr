@@ -10092,6 +10092,160 @@ struct CWinSystemWaylandVulkan::NativePresentationCloseoutResult
   uint64_t targetGeneration;
 };
 
+// Steady-state video runtime: the exact committed execution runtime behind the physically
+// ACTIVE presentation target, with no activation, staged successor, surface transition or
+// pending first-presentation authority. requireVideoOnly selects the video-only diagnostic
+// runtime; false selects the ordinary runtime.
+VulkanRuntimeBundle* CWinSystemWaylandVulkan::ObserveSteadyStateVideoRuntime(bool requireVideoOnly)
+{
+  if (!m_runtimeController ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
+      m_runtimeController->StagedExecutionRuntime() ||
+      m_pqSurfaceActivation.HasTransition() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed())
+    return nullptr;
+
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  if (!targets.active || targets.preparing ||
+      targets.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE)
+    return nullptr;
+
+  auto* const activeRuntime = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+      targets.active->generation, targets.active->identity);
+  if (!activeRuntime || activeRuntime != m_runtimeController->CurrentExecutionRuntime() ||
+      !activeRuntime->IsActive() ||
+      activeRuntime->IsVideoOnlyDiagnosticActive() != requireVideoOnly ||
+      !activeRuntime->IsVideoFrameExpected() ||
+      activeRuntime->OutputPresentationTargetGeneration() != targets.active->generation.value ||
+      activeRuntime->OutputPresentationTargetIdentity() != targets.active->identity)
+    return nullptr;
+  return activeRuntime;
+}
+
+// The steady-state NORMAL SDR VIDEO_GUI runtime, with every graph its owner pass uses.
+VulkanRuntimeBundle* CWinSystemWaylandVulkan::ObserveSteadyStateNormalVideoGuiRuntime()
+{
+  if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL)
+    return nullptr;
+  auto* const activeRuntime = ObserveSteadyStateVideoRuntime(false);
+  if (!activeRuntime || activeRuntime->PqOutputContract() ||
+      !activeRuntime->OutputGraph() || !activeRuntime->VideoGraph() ||
+      !activeRuntime->CompositionGraph() || !activeRuntime->GuiGraph() ||
+      !activeRuntime->FrameCoordinator())
+    return nullptr;
+  return activeRuntime;
+}
+
+// One bounded, nonblocking reconciliation of exact NORMAL SDR GUI_ONLY work on the ACTIVE
+// runtime/target. It never issues WSI work.
+void CWinSystemWaylandVulkan::ReconcilePresentRenderNormalSdrGuiOnly(
+    VulkanRuntimeBundle* runtime, bool firstCandidatePresentation,
+    uint64_t presentOpportunityIdentity)
+{
+  if (!runtime || firstCandidatePresentation || !m_runtimeController ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
+      m_runtimeController->StagedExecutionRuntime() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed() ||
+      m_pqSurfaceActivation.HasTransition() ||
+      runtime != m_runtimeController->CurrentExecutionRuntime() || !runtime->IsActive() ||
+      runtime->IsVideoFrameExpected() ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      runtime->PqOutputContract() ||
+      runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
+    return;
+
+  const auto active = GetPresentationTargetAuthority().Snapshot();
+  if (!active.active || active.preparing ||
+      active.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
+      runtime->OutputPresentationTargetGeneration() != active.active->generation.value ||
+      runtime->OutputPresentationTargetIdentity() != active.active->identity ||
+      m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+          active.active->generation, active.active->identity) != runtime)
+    return;
+
+  static_cast<void>(runtime->ReconcilePendingGuiOnlySdrForPresentRender(
+      presentOpportunityIdentity));
+}
+
+// One bounded, nonblocking progression of a steady-state GUI_ONLY PQ output on the ACTIVE
+// runtime/target. PQ readiness, feedback and native presentation stay with PresentRender.
+void CWinSystemWaylandVulkan::ProgressPresentRenderSteadyStateGuiOnlyPq(
+    VulkanRuntimeBundle* runtime, bool firstCandidatePresentation,
+    uint64_t presentOpportunityIdentity)
+{
+  if (!m_runtimeController || !runtime || firstCandidatePresentation ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
+      m_runtimeController->StagedExecutionRuntime() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed() ||
+      m_pqSurfaceActivation.HasTransition() ||
+      runtime != m_runtimeController->CurrentExecutionRuntime() || !runtime->IsActive() ||
+      runtime->IsVideoFrameExpected() ||
+      !runtime->PqOutputGraph() || !runtime->PqPresentationGraph() ||
+      !runtime->FrameCoordinator() ||
+      !runtime->FrameCoordinator()->HasPendingGuiOnlyPq() ||
+      runtime->FrameCoordinator()->LastAcceptedCompositionMode() !=
+          KODI::RENDERING::VULKAN::VulkanCompositionMode::GUI_ONLY ||
+      runtime->PqOutputGraph()->Publication().HasCurrent() ||
+      !runtime->PqOutputGraph()->HasPublicationCapacity() ||
+      runtime->PqPresentationGraph()->IsPending() ||
+      runtime->PqPresentationGraph()->HasOutstandingOwnership())
+    return;
+
+  const auto active = GetPresentationTargetAuthority().Snapshot();
+  if (!active.active || active.preparing ||
+      active.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
+      runtime->OutputPresentationTargetGeneration() != active.active->generation.value ||
+      runtime->OutputPresentationTargetIdentity() != active.active->identity ||
+      m_runtimeController->FindCommittedRuntimeForPresentationTarget(
+          active.active->generation, active.active->identity) != runtime)
+    return;
+
+  const auto runtimeOwner = runtime->OwnerInstanceIdentity();
+  const uint64_t runtimeGeneration = runtime->Generation();
+  // An accepted GUI-only PQ transaction has its own coordinator consumer. Keep the broad
+  // path only for cases outside that exact settlement contract (including exceptional modes).
+  if (!runtime->ReconcilePendingGuiOnlyPqForPresentRender(presentOpportunityIdentity))
+    static_cast<void>(runtime->ProgressNativeFrameWork(
+        KODI::RENDERING::VULKAN::VulkanNativeProgressOrigin::WAYLAND_PRESENT_GUI_ONLY_PQ,
+        presentOpportunityIdentity));
+  const auto* const publication = runtime->PqOutputGraph()->Publication().Current()
+                                      ? &*runtime->PqOutputGraph()->Publication().Current()
+                                      : nullptr;
+  if (publication && publication->IsValid() && !publication->videoSourceIdentity &&
+      publication->candidate == runtimeOwner &&
+      publication->runtimeGeneration == runtimeGeneration &&
+      publication->executionContext == runtime->PqOutputGraph()->ExecutionContext())
+  {
+    const auto currentTargets = GetPresentationTargetAuthority().Snapshot();
+    if (currentTargets.active && !currentTargets.preparing &&
+        currentTargets.active->generation.value ==
+            runtime->OutputPresentationTargetGeneration() &&
+        currentTargets.active->identity == runtime->OutputPresentationTargetIdentity() &&
+        currentTargets.active->lifecycle ==
+            KODI::VIDEO::PresentationTargetLifecycle::ACTIVE)
+      KODI::UTILS::RecordFlightEvent(
+          KODI::UTILS::FlightComponent::GUI_ONLY_PQ_HANDOFF,
+          KODI::UTILS::FlightEvent::STATE, 1,
+          static_cast<uint16_t>(KODI::UTILS::FlightGuiOnlyPqHandoffReason::
+                                    SAME_OWNER_PRESENT_REEVALUATION),
+          {presentOpportunityIdentity, runtimeOwner.value, runtimeGeneration,
+           publication->view.handle.poolGeneration, publication->view.handle.slot,
+           publication->view.handle.slotGeneration,
+           publication->view.handle.targetGeneration,
+           publication->view.handle.imageGeneration,
+           static_cast<uint64_t>(runtime->PqPresentationGraph()->IsPending()),
+           static_cast<uint64_t>(runtime->PqPresentationGraph()->HasOutstandingOwnership()),
+           currentTargets.active->generation.value,
+           currentTargets.active->identity.drawable.value});
+  }
+}
+
 void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 {
   // Every exit that does not reach the steady-state report below leaves the pass non-idle.
@@ -10243,46 +10397,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   bool sdrPresentationAttemptedDuringProgression{};
   bool deferGuiOnlyReadyOutputCallbackPacing{};
   KODI::VIDEO::VideoPresentationInfo guiOnlyCallbackPacingVideo;
-  const auto steadyStateVideoRuntimeForMode = [this](bool requireVideoOnly) -> VulkanRuntimeBundle* {
-    if (!m_runtimeController ||
-        m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
-        !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
-        m_runtimeController->StagedExecutionRuntime() ||
-        m_pqSurfaceActivation.HasTransition() ||
-        m_runtimeController->PendingFirstPresentationAuthority() ||
-        !m_runtimeController->FirstPresentationPromotionConsumed())
-      return nullptr;
-
-    const auto targets = GetPresentationTargetAuthority().Snapshot();
-    if (!targets.active || targets.preparing ||
-        targets.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE)
-      return nullptr;
-
-    auto* const activeRuntime = m_runtimeController->FindCommittedRuntimeForPresentationTarget(
-        targets.active->generation, targets.active->identity);
-    if (!activeRuntime || activeRuntime != m_runtimeController->CurrentExecutionRuntime() ||
-        !activeRuntime->IsActive() ||
-        activeRuntime->IsVideoOnlyDiagnosticActive() != requireVideoOnly ||
-        !activeRuntime->IsVideoFrameExpected() ||
-        activeRuntime->OutputPresentationTargetGeneration() != targets.active->generation.value ||
-        activeRuntime->OutputPresentationTargetIdentity() != targets.active->identity)
-      return nullptr;
-    return activeRuntime;
-  };
-  const auto steadyStateVideoRuntime = [&]() -> VulkanRuntimeBundle* {
-    return steadyStateVideoRuntimeForMode(true);
-  };
-  const auto steadyStateNormalVideoGuiRuntime = [&]() -> VulkanRuntimeBundle* {
-    if (GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL)
-      return nullptr;
-    auto* const activeRuntime = steadyStateVideoRuntimeForMode(false);
-    if (!activeRuntime || activeRuntime->PqOutputContract() ||
-        !activeRuntime->OutputGraph() || !activeRuntime->VideoGraph() ||
-        !activeRuntime->CompositionGraph() || !activeRuntime->GuiGraph() ||
-        !activeRuntime->FrameCoordinator())
-      return nullptr;
-    return activeRuntime;
-  };
   // Late-T reconciliation is a steady-state optimization only. During replacement the ordinary
   // controller/player owner path retains responsibility for producer reconciliation and
   // candidate progression; PresentRender must not create an extra predecessor/successor
@@ -10299,11 +10413,11 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       videoGuiCoordinatorStateAtOwnerEntry =
           static_cast<uint64_t>(entryRuntime->FrameCoordinator()->State()) + 1;
   }
-  auto* const lateTRuntimeBeforePublish = steadyStateVideoRuntime();
-  auto* const normalVideoGuiRuntimeBeforePublish = steadyStateNormalVideoGuiRuntime();
+  auto* const lateTRuntimeBeforePublish = ObserveSteadyStateVideoRuntime(true);
+  auto* const normalVideoGuiRuntimeBeforePublish = ObserveSteadyStateNormalVideoGuiRuntime();
   auto* normalPqRuntimeBeforePublish =
       GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL
-          ? steadyStateVideoRuntimeForMode(false) : nullptr;
+          ? ObserveSteadyStateVideoRuntime(false) : nullptr;
   if (normalPqRuntimeBeforePublish && !normalPqRuntimeBeforePublish->PqOutputContract())
     normalPqRuntimeBeforePublish = nullptr;
   if (m_runtimeController)
@@ -10373,7 +10487,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
               RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 6);
               result = "reconciled_not_published";
               const auto stillCurrent = m_renderManager->GetVideoPresentationInfo();
-              if (steadyStateVideoRuntimeForMode(false) == normalPqRuntimeBeforePublish &&
+              if (ObserveSteadyStateVideoRuntime(false) == normalPqRuntimeBeforePublish &&
                   stillCurrent.IsCurrent() && stillCurrent.identity == current.identity &&
                   stillCurrent.workTicket == current.workTicket &&
                   m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket) &&
@@ -10477,112 +10591,16 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // completion during callback pacing. Both use the same exact ACTIVE runtime/target authority.
   // Reconciliation itself is a single nonblocking coordinator call; publication never issues
   // WSI work from this helper.
-  const auto reconcileActiveNormalSdrGuiOnly = [this, runtime, firstCandidatePresentation,
-                                                 presentOpportunityIdentity]() {
-    if (!runtime || firstCandidatePresentation || !m_runtimeController ||
-        m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
-        !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
-        m_runtimeController->StagedExecutionRuntime() ||
-        m_runtimeController->PendingFirstPresentationAuthority() ||
-        !m_runtimeController->FirstPresentationPromotionConsumed() ||
-        m_pqSurfaceActivation.HasTransition() ||
-        runtime != m_runtimeController->CurrentExecutionRuntime() || !runtime->IsActive() ||
-        runtime->IsVideoFrameExpected() ||
-        GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
-        runtime->PqOutputContract() ||
-        runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR)
-      return;
-
-    const auto active = GetPresentationTargetAuthority().Snapshot();
-    if (!active.active || active.preparing ||
-        active.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
-        runtime->OutputPresentationTargetGeneration() != active.active->generation.value ||
-        runtime->OutputPresentationTargetIdentity() != active.active->identity ||
-        m_runtimeController->FindCommittedRuntimeForPresentationTarget(
-            active.active->generation, active.active->identity) != runtime)
-      return;
-
-    static_cast<void>(runtime->ReconcilePendingGuiOnlySdrForPresentRender(
-        presentOpportunityIdentity));
-  };
   // Pre-callback opportunity: do not remove; it is useful when completion is already visible.
-  reconcileActiveNormalSdrGuiOnly();
+  ReconcilePresentRenderNormalSdrGuiOnly(runtime, firstCandidatePresentation,
+                                         presentOpportunityIdentity);
 
   // A steady-state GUI_ONLY PQ output may complete during an owner opportunity. Keep the
   // existing pre-callback observation and use the same exact gate after callback pacing on the
   // not-ready path. The runtime progression call is bounded and nonblocking; the existing PQ
   // readiness/feedback/native path below remains the sole presentation authority.
-  const auto progressSteadyStateGuiOnlyPq = [this, runtime, firstCandidatePresentation,
-                                              presentOpportunityIdentity]() {
-    if (!m_runtimeController || !runtime || firstCandidatePresentation ||
-        m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
-        !m_runtimeController->IsActive() || m_runtimeController->ActivationPhase() ||
-        m_runtimeController->StagedExecutionRuntime() ||
-        m_runtimeController->PendingFirstPresentationAuthority() ||
-        !m_runtimeController->FirstPresentationPromotionConsumed() ||
-        m_pqSurfaceActivation.HasTransition() ||
-        runtime != m_runtimeController->CurrentExecutionRuntime() || !runtime->IsActive() ||
-        runtime->IsVideoFrameExpected() ||
-        !runtime->PqOutputGraph() || !runtime->PqPresentationGraph() ||
-        !runtime->FrameCoordinator() ||
-        !runtime->FrameCoordinator()->HasPendingGuiOnlyPq() ||
-        runtime->FrameCoordinator()->LastAcceptedCompositionMode() !=
-            KODI::RENDERING::VULKAN::VulkanCompositionMode::GUI_ONLY ||
-        runtime->PqOutputGraph()->Publication().HasCurrent() ||
-        !runtime->PqOutputGraph()->HasPublicationCapacity() ||
-        runtime->PqPresentationGraph()->IsPending() ||
-        runtime->PqPresentationGraph()->HasOutstandingOwnership())
-      return;
-
-    const auto active = GetPresentationTargetAuthority().Snapshot();
-    if (!active.active || active.preparing ||
-        active.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
-        runtime->OutputPresentationTargetGeneration() != active.active->generation.value ||
-        runtime->OutputPresentationTargetIdentity() != active.active->identity ||
-        m_runtimeController->FindCommittedRuntimeForPresentationTarget(
-            active.active->generation, active.active->identity) != runtime)
-      return;
-
-    const auto runtimeOwner = runtime->OwnerInstanceIdentity();
-    const uint64_t runtimeGeneration = runtime->Generation();
-    // An accepted GUI-only PQ transaction has its own coordinator consumer. Keep the broad
-    // path only for cases outside that exact settlement contract (including exceptional modes).
-    if (!runtime->ReconcilePendingGuiOnlyPqForPresentRender(presentOpportunityIdentity))
-      static_cast<void>(runtime->ProgressNativeFrameWork(
-          KODI::RENDERING::VULKAN::VulkanNativeProgressOrigin::WAYLAND_PRESENT_GUI_ONLY_PQ,
-          presentOpportunityIdentity));
-    const auto* const publication = runtime->PqOutputGraph()->Publication().Current()
-                                        ? &*runtime->PqOutputGraph()->Publication().Current()
-                                        : nullptr;
-    if (publication && publication->IsValid() && !publication->videoSourceIdentity &&
-        publication->candidate == runtimeOwner &&
-        publication->runtimeGeneration == runtimeGeneration &&
-        publication->executionContext == runtime->PqOutputGraph()->ExecutionContext())
-    {
-      const auto currentTargets = GetPresentationTargetAuthority().Snapshot();
-      if (currentTargets.active && !currentTargets.preparing &&
-          currentTargets.active->generation.value ==
-              runtime->OutputPresentationTargetGeneration() &&
-          currentTargets.active->identity == runtime->OutputPresentationTargetIdentity() &&
-          currentTargets.active->lifecycle ==
-              KODI::VIDEO::PresentationTargetLifecycle::ACTIVE)
-        KODI::UTILS::RecordFlightEvent(
-            KODI::UTILS::FlightComponent::GUI_ONLY_PQ_HANDOFF,
-            KODI::UTILS::FlightEvent::STATE, 1,
-            static_cast<uint16_t>(KODI::UTILS::FlightGuiOnlyPqHandoffReason::
-                                      SAME_OWNER_PRESENT_REEVALUATION),
-            {presentOpportunityIdentity, runtimeOwner.value, runtimeGeneration,
-             publication->view.handle.poolGeneration, publication->view.handle.slot,
-             publication->view.handle.slotGeneration,
-             publication->view.handle.targetGeneration,
-             publication->view.handle.imageGeneration,
-             static_cast<uint64_t>(runtime->PqPresentationGraph()->IsPending()),
-             static_cast<uint64_t>(runtime->PqPresentationGraph()->HasOutstandingOwnership()),
-             currentTargets.active->generation.value,
-             currentTargets.active->identity.drawable.value});
-    }
-  };
-  progressSteadyStateGuiOnlyPq();
+  ProgressPresentRenderSteadyStateGuiOnlyPq(runtime, firstCandidatePresentation,
+                                            presentOpportunityIdentity);
 
   if (genericSdrDiagnostics)
     RecordPresentRenderRuntimeSelection(presentOpportunityIdentity, runtime, presentationTarget,
@@ -10639,7 +10657,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                                              videoGuiCoordinatorStateAtOwnerEntry);
   const bool currentTReadyForLateContinuation = reconciledCurrentT || exactCurrentTPublished;
   if (currentTReadyForLateContinuation && !firstCandidatePresentation && runtime &&
-      steadyStateVideoRuntime() == runtime && presentation.active && presentationTarget &&
+      ObserveSteadyStateVideoRuntime(true) == runtime && presentation.active && presentationTarget &&
       presentation.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
       !presentation.preparing && presentationTarget->generation == presentation.active->generation &&
       presentationTarget->identity == presentation.active->identity)
@@ -10696,7 +10714,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     const auto* const coordinator = runtime->FrameCoordinator();
     const auto surface = GetPresentationSurfaceIdentity();
     const char* result = "scope";
-    if (steadyStateVideoRuntimeForMode(false) == runtime &&
+    if (ObserveSteadyStateVideoRuntime(false) == runtime &&
         GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
         !IsFrameOpen() && CanUseSteadyStateGuiRuntime() &&
         GetGfxContext().IsFullScreenVideo() &&
@@ -10744,7 +10762,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
             if (revalidated.IsCurrent() && revalidated.identity == current.identity &&
                 revalidated.workTicket == current.workTicket &&
                 m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket) &&
-                steadyStateVideoRuntimeForMode(false) == runtime &&
+                ObserveSteadyStateVideoRuntime(false) == runtime &&
                 runtime->ProgressOwnerVideoComposition(*current.workTicket, current.identity,
                                                        false, false, true))
               result = "submitted";
@@ -10764,7 +10782,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // coordinator progression opportunity. This is deliberately narrower than producer
   // reconciliation: the dedicated origin leaves any newer producer ticket untouched, and it
   // never issues native presentation or bypasses the existing target-qualified presenter.
-  auto* const normalLateRuntime = steadyStateNormalVideoGuiRuntime();
+  auto* const normalLateRuntime = ObserveSteadyStateNormalVideoGuiRuntime();
   if (normalLateRuntime && normalLateRuntime == runtime && !firstCandidatePresentation &&
       m_renderManager)
   {
@@ -10862,7 +10880,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         result = Result::TICKET_REVOKED;
       else if (!videoGraph->ObserveExactCurrentSource(current))
         result = Result::EXACT_T_UNAVAILABLE;
-      else if (steadyStateNormalVideoGuiRuntime() != normalLateRuntime ||
+      else if (ObserveSteadyStateNormalVideoGuiRuntime() != normalLateRuntime ||
                normalLateRuntime != m_runtimeController->CurrentExecutionRuntime() ||
                !activeTargetValid || !revalidatedTargets.active ||
                revalidatedTargets.preparing ||
@@ -11307,7 +11325,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     // Give exact NORMAL SDR GUI_ONLY work one bounded nonblocking observation before the ordinary
     // presenter selects the publication and performs its existing WSI/native checks.
     if (!settledOrdinaryGui)
-      reconcileActiveNormalSdrGuiOnly();
+      ReconcilePresentRenderNormalSdrGuiOnly(runtime, firstCandidatePresentation,
+                                             presentOpportunityIdentity);
   }
   else
   {
@@ -11356,7 +11375,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
           runtime->PqOutputContract() && runtime->FrameCoordinator() &&
           runtime->FrameCoordinator()->LastAcceptedCompositionMode() ==
               KODI::RENDERING::VULKAN::VulkanCompositionMode::GUI_ONLY)
-        progressSteadyStateGuiOnlyPq();
+        ProgressPresentRenderSteadyStateGuiOnlyPq(runtime, firstCandidatePresentation,
+                                                  presentOpportunityIdentity);
     }
 
     if (runtime)
@@ -11489,7 +11509,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A reserved feedback ID does not turn that dependency into compositor feedback.
   // Preserve activation/replacement and non-SDR scheduling paths.
   const bool sdrCompositionInFlight = steadyStateIdlePass &&
-      pqReadiness == PqFrameReadiness::NOT_PQ && videoLayer && steadyStateNormalVideoGuiRuntime() == runtime &&
+      pqReadiness == PqFrameReadiness::NOT_PQ && videoLayer && ObserveSteadyStateNormalVideoGuiRuntime() == runtime &&
       runtime->FrameCoordinator() &&
       runtime->FrameCoordinator()->ObservePendingFrameExecutionCompletion().has_value();
   // A missing video publication alone is not a producer-wait certificate.
@@ -11516,7 +11536,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                      Predicate::NO_PROGRESSION_PERFORMED) ||
         !probe.Check(m_renderManager != nullptr, "no-render-manager",
                      Predicate::RENDER_MANAGER_PRESENT) ||
-        !probe.Check(steadyStateNormalVideoGuiRuntime() == runtime, "runtime-mismatch",
+        !probe.Check(ObserveSteadyStateNormalVideoGuiRuntime() == runtime, "runtime-mismatch",
                      Predicate::QUALIFIED_RUNTIME_MATCH) ||
         !probe.Check(m_renderManager->CanWaitForVideoProducer(), "scheduler-refused",
                      Predicate::SCHEDULER_PERMITS_WAIT))
@@ -11624,7 +11644,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     if (!steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
         latchWindowHeld || sdrCompositionInFlight ||
         sdrPresentationAttemptedDuringProgression || !m_renderManager ||
-        steadyStateNormalVideoGuiRuntime() != runtime || m_runtimeRecipeUpdatePending ||
+        ObserveSteadyStateNormalVideoGuiRuntime() != runtime || m_runtimeRecipeUpdatePending ||
         presentation.preparing || presentation.retiring ||
         (m_latchWindowTarget && !m_latchWindowTarget->submitted))
       return false;
@@ -11775,7 +11795,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   m_idlePresentReleaseMayDeferQueueReplenishment =
       m_ownerPresentationReadiness.QualifiedReleaseHold() &&
       pqReadiness == PqFrameReadiness::NOT_PQ && videoLayer && runtime &&
-      steadyStateNormalVideoGuiRuntime() == runtime && !m_runtimeRecipeUpdatePending &&
+      ObserveSteadyStateNormalVideoGuiRuntime() == runtime && !m_runtimeRecipeUpdatePending &&
       !presentation.preparing && !presentation.retiring &&
       !sdrCompositionInFlight &&
       runtime->HasCompletedVideoSdrOutputForPresentation() &&
@@ -11830,7 +11850,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       postTargets.active && presentation.active &&
       postTargets.active->identity == presentation.active->identity &&
       postTargets.active->generation == presentation.active->generation &&
-      !m_runtimeRecipeUpdatePending && steadyStateNormalVideoGuiRuntime() == runtime &&
+      !m_runtimeRecipeUpdatePending && ObserveSteadyStateNormalVideoGuiRuntime() == runtime &&
       m_runtimeController->LatestRequestedGeneration() == m_runtimeController->AdmittedGeneration() &&
       HasFrameCallbackTraceRequest() && IsFrameCallbackWakeImminent())
   {

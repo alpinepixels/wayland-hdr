@@ -996,6 +996,16 @@ private:
       const PresentRenderEligibilityDiagnosticFacts& facts);
   void RecordPresentRenderCloseout(const PresentRenderCloseoutDiagnosticFacts& facts);
   void RecordPresentRenderOwnerStop(const PresentRenderOwnerStopDiagnosticFacts& facts);
+  // PresentRender steady-state runtime selection and GUI_ONLY owner continuations.
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ObserveSteadyStateVideoRuntime(
+      bool requireVideoOnly);
+  [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ObserveSteadyStateNormalVideoGuiRuntime();
+  void ReconcilePresentRenderNormalSdrGuiOnly(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime, bool firstCandidatePresentation,
+      uint64_t presentOpportunityIdentity);
+  void ProgressPresentRenderSteadyStateGuiOnlyPq(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime, bool firstCandidatePresentation,
+      uint64_t presentOpportunityIdentity);
 
   std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
   [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
