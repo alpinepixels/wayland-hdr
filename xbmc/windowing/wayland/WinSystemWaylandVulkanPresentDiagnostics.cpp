@@ -1105,4 +1105,194 @@ void CWinSystemWaylandVulkan::TraceRetainedVideoRoutes(
       m_latchWindowTarget && m_latchWindowTarget->source == ticket.source, graph->IsPending());
 }
 
+// Successor coexistence gate report, logged once per distinct gate state.
+void CWinSystemWaylandVulkan::ReportSuccessorGate(const SuccessorGateFacts& gate, const char* result,
+                                                  const char* reason, bool routesEvaluated,
+                                                  bool routePqTransition, bool routePqPreparation,
+                                                  bool routePqParticipant, bool routeSdrEnvironment,
+                                                  bool routeNonVideo)
+{
+  using namespace KODI::VIDEO;
+  using namespace KODI::WINDOWING;
+  const auto& active = *gate.active;
+  const auto& desired = *gate.desired;
+  const auto& presentation = *gate.presentation;
+  const auto& coordinatorPending = *gate.coordinatorPending;
+  const auto& coordinatorPendingCorrelation = *gate.coordinatorPendingCorrelation;
+  const bool coordinatorHasPreparedActivation = gate.coordinatorHasPreparedActivation;
+  std::vector<uint64_t> key;
+  key.reserve(64);
+  const auto appendTarget = [&](const auto& target) {
+    key.push_back(target.has_value());
+    if (!target)
+      return;
+    key.push_back(target->generation.value);
+    key.push_back(target->identity.surface.generation);
+    key.push_back(target->identity.drawable.value);
+    key.push_back(static_cast<uint64_t>(target->identity.output.surfaceEncoding));
+    key.push_back(static_cast<uint64_t>(target->identity.output.primaries));
+    key.push_back(static_cast<uint64_t>(target->identity.output.transfer));
+    key.push_back(static_cast<uint64_t>(target->identity.output.range));
+    key.push_back(static_cast<uint64_t>(target->identity.output.targetEncoding));
+    key.push_back(static_cast<uint64_t>(target->identity.formatAlpha.componentModel));
+    key.push_back(static_cast<uint64_t>(target->identity.formatAlpha.precision));
+    key.push_back(static_cast<uint64_t>(target->identity.formatAlpha.alpha));
+    key.push_back(static_cast<uint64_t>(target->lifecycle));
+  };
+  appendTarget(presentation.active);
+  appendTarget(presentation.preparing);
+  appendTarget(presentation.retiring);
+  key.push_back(coordinatorPendingCorrelation
+                    ? coordinatorPendingCorrelation->coordinatorLifetimeIdentity.value
+                    : 0);
+  key.push_back(coordinatorPendingCorrelation
+                    ? coordinatorPendingCorrelation->transitionGeneration
+                    : 0);
+  key.push_back(coordinatorPending
+                    ? static_cast<uint64_t>(coordinatorPending->state) + 1
+                    : 0);
+  key.push_back(coordinatorPending && coordinatorPending->destructiveActivation.has_value());
+  key.push_back(coordinatorHasPreparedActivation);
+  key.push_back(coordinatorPending
+                    ? coordinatorPending->authorization.identity.epoch
+                    : 0);
+  key.push_back(coordinatorPending
+                    ? coordinatorPending->authorization.identity.sequence
+                    : 0);
+  key.push_back(coordinatorPending
+                    ? coordinatorPending->authorization.identity.timelineGeneration
+                    : 0);
+  key.push_back(coordinatorPending
+                    ? coordinatorPending->authorization.targetUse.has_value()
+                    : 0);
+  if (coordinatorPending && coordinatorPending->authorization.targetUse)
+  {
+    key.push_back(coordinatorPending->authorization.targetUse->targetGeneration.value);
+    key.push_back(coordinatorPending->authorization.targetUse->targetIdentity.surface.generation);
+    key.push_back(coordinatorPending->authorization.targetUse->targetIdentity.drawable.value);
+  }
+  if (coordinatorPending)
+  {
+    const auto& contracts = coordinatorPending->contracts;
+    key.push_back(static_cast<uint64_t>(coordinatorPending->authorization.owner));
+    key.push_back(static_cast<uint64_t>(contracts.participants));
+    key.push_back(contracts.videoRenderTargetRequired);
+    key.push_back(static_cast<uint64_t>(contracts.surface.encoding));
+    key.push_back(contracts.surface.channelDepth);
+    key.push_back(static_cast<uint64_t>(contracts.surface.range));
+    key.push_back(static_cast<uint64_t>(contracts.metadata.primaries));
+    key.push_back(static_cast<uint64_t>(contracts.metadata.transfer));
+    key.push_back(static_cast<uint64_t>(contracts.metadata.range));
+    key.push_back(static_cast<uint64_t>(contracts.gui.encoding));
+    key.push_back(static_cast<uint64_t>(contracts.target.encoding));
+    key.push_back(contracts.target.executionContextGeneration);
+    key.push_back(contracts.outputWidth);
+    key.push_back(contracts.outputHeight);
+  }
+  key.push_back(active.OwnerInstanceIdentity().value);
+  key.push_back(active.Generation());
+  key.push_back(active.OutputPresentationTargetGeneration());
+  key.push_back(active.OutputPresentationTargetIdentity().surface.generation);
+  key.push_back(active.OutputPresentationTargetIdentity().drawable.value);
+  key.push_back(active.IsActive());
+  key.push_back(active.CanAcceptNewWork());
+  // Coalesce on the blocked transition, not on each incoming frame recipe. The diagnostic
+  // payload still records the first observed desired source and intent; changes in those
+  // frame-local identities do not create a warning/log event storm while the same coordinator
+  // correlation remains blocked for the same reason. Coordinator state, exact pending output
+  // contract, physical targets, result and blocker remain part of the key, so real owner
+  // progression emits a new state and the eventual ALLOWED result emits the resolution.
+  static_cast<void>(routesEvaluated);
+  static_cast<void>(routePqTransition);
+  static_cast<void>(routePqPreparation);
+  static_cast<void>(routePqParticipant);
+  static_cast<void>(routeSdrEnvironment);
+  static_cast<void>(routeNonVideo);
+  for (const char* cursor = result; *cursor != '\0'; ++cursor)
+    key.push_back(static_cast<uint64_t>(*cursor));
+  for (const char* cursor = reason; *cursor != '\0'; ++cursor)
+    key.push_back(static_cast<uint64_t>(*cursor));
+  if (key == m_lastSuccessorGateDiagnostic)
+    return;
+  m_lastSuccessorGateDiagnostic = std::move(key);
+
+  const auto activeGeneration =
+      presentation.active ? presentation.active->generation.value : uint64_t{0};
+  const auto pendingTargetGeneration =
+      coordinatorPending && coordinatorPending->authorization.targetUse
+          ? coordinatorPending->authorization.targetUse->targetGeneration.value
+          : uint64_t{0};
+  KODI_VIDEO_DIAGNOSTIC_LOG(
+      LOGINFO,
+      "VULKAN-RUNTIME-SUCCESSOR-GATE result={} reason={} owner={} runtime={} activeTarget={} "
+      "pending={}:{}:{} pendingOwner={} pendingSource={}:{}:{} pendingTarget={} "
+      "pendingContract={}/{}/{}/{}/{} pendingExtent={}/{} pendingVideoTarget={} "
+      "desiredCorrelation={}:{} desiredSource={}:{}:{} intent={} rendererGen={}/{}/{} "
+      "displayGen={} settingsGen={} target={}/{}:{} desiredPolicy={}/{} activation={}/{}",
+      result, reason, active.OwnerInstanceIdentity().value, active.Generation(), activeGeneration,
+      coordinatorPendingCorrelation
+          ? coordinatorPendingCorrelation->coordinatorLifetimeIdentity.value
+          : 0,
+      coordinatorPendingCorrelation ? coordinatorPendingCorrelation->transitionGeneration : 0,
+      coordinatorPending ? static_cast<int>(coordinatorPending->state) : -1,
+      coordinatorPending ? static_cast<int>(coordinatorPending->authorization.owner) : -1,
+      coordinatorPending ? coordinatorPending->authorization.identity.epoch : 0,
+      coordinatorPending ? coordinatorPending->authorization.identity.sequence : 0,
+      coordinatorPending ? coordinatorPending->authorization.identity.timelineGeneration : 0,
+      pendingTargetGeneration,
+      coordinatorPending ? static_cast<int>(coordinatorPending->contracts.participants) : -1,
+      coordinatorPending ? static_cast<int>(coordinatorPending->contracts.surface.encoding) : -1,
+      coordinatorPending ? static_cast<int>(coordinatorPending->contracts.metadata.transfer) : -1,
+      coordinatorPending ? static_cast<int>(coordinatorPending->contracts.gui.encoding) : -1,
+      coordinatorPending ? static_cast<int>(coordinatorPending->contracts.target.encoding) : -1,
+      coordinatorPending ? static_cast<int>(coordinatorPending->contracts.target.width) : 0,
+      coordinatorPending ? static_cast<int>(coordinatorPending->contracts.target.height) : 0,
+      coordinatorPending && coordinatorPending->contracts.videoRenderTargetRequired,
+      desired.outputTransitionCorrelation
+          ? desired.outputTransitionCorrelation->coordinatorLifetimeIdentity.value
+          : 0,
+      desired.outputTransitionCorrelation
+          ? desired.outputTransitionCorrelation->transitionGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->sourceIdentity.epoch
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->sourceIdentity.sequence
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->sourceIdentity.timelineGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->intentGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->rendererLifecycleGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->rendererExecutionGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->rendererPolicyGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->displayPolicyGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->settingsPolicyGeneration
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->presentationTargetGeneration.value
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->presentationTargetIdentity.surface.generation
+          : 0,
+      desired.videoOutputPreparationIntent
+          ? desired.videoOutputPreparationIntent->presentationTargetIdentity.drawable.value
+          : 0,
+      static_cast<int>(desired.outputPolicy.encoding), desired.outputPolicy.generation,
+      coordinatorPending && coordinatorPending->destructiveActivation.has_value(),
+      coordinatorHasPreparedActivation);
+}
+
 } // namespace KODI::WINDOWING::WAYLAND

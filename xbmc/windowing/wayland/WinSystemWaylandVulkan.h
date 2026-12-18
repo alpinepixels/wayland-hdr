@@ -347,6 +347,15 @@ public:
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe& desired,
       const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot& snapshot) noexcept override;
+  // CanPrepareSuccessorWhileActive phases (facts in WinSystemWaylandVulkanPresentDiagnostics.h).
+  struct SuccessorGateFacts;
+  void ReportSuccessorGate(const SuccessorGateFacts& gate, const char* result, const char* reason,
+                           bool routesEvaluated, bool routePqTransition, bool routePqPreparation,
+                           bool routePqParticipant, bool routeSdrEnvironment, bool routeNonVideo);
+  [[nodiscard]] const char* PendingTransitionIntentCandidateRejection(const SuccessorGateFacts& gate,
+                                                                    bool preparationRequestCurrent);
+  void QualifyPendingVideoTransitionOwnership(const SuccessorGateFacts& gate,
+                                              bool& ownsPendingVideoTransition);
   [[nodiscard]] KODI::RENDERING::VULKAN::CandidateBuildReadiness
   EvaluateCandidateBuildReadiness(
       const KODI::RENDERING::VULKAN::VulkanRuntimeBundle& active,

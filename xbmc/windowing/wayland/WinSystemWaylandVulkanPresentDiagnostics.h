@@ -14,6 +14,8 @@
 
 #include "WinSystemWaylandVulkan.h"
 #include "cores/VideoPlayer/PresentationTargetCoordinator.h"
+#include "cores/VideoPlayer/VideoOutputCoordinator.h"
+#include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
 #include "rendering/vulkan/VulkanRuntimeBundle.h"
 #include "rendering/vulkan/VulkanRuntimeFrameCoordinator.h"
 #include "utils/FlightRecorder.h"
@@ -94,5 +96,18 @@ struct CWinSystemWaylandVulkan::PublishVideoFrameInputFacts
   KODI::UTILS::FlightVideoFrameResolutionReason videoFrameResolutionReason{};
   bool videoExpected{};
   const std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeFrameInput::VideoFrame>* currentFrame{};
+};
+
+//! CanPrepareSuccessorWhileActive's arguments and the coordinator facts it observed once under
+//! the transition-service lock.
+struct CWinSystemWaylandVulkan::SuccessorGateFacts
+{
+  const KODI::RENDERING::VULKAN::VulkanRuntimeBundle* active{};
+  const KODI::RENDERING::VULKAN::VulkanNativeRuntimeRecipe* desired{};
+  const KODI::RENDERING::VULKAN::VulkanNativeRuntimeSnapshot* snapshot{};
+  const KODI::VIDEO::PresentationTargetCoordinatorSnapshot* presentation{};
+  const std::optional<KODI::VIDEO::PendingOutputRecord>* coordinatorPending{};
+  const std::optional<KODI::VIDEO::OutputTransitionCorrelation>* coordinatorPendingCorrelation{};
+  bool coordinatorHasPreparedActivation{};
 };
 } // namespace KODI::WINDOWING::WAYLAND
