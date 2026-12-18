@@ -1,7 +1,7 @@
 #pragma once
 
 #include "VulkanRuntimePqOutputGraph.h"
-#include "VulkanRuntimeWaylandTarget.h"
+#include "rendering/vulkan/wayland/VulkanRuntimeWaylandTarget.h"
 #include "VulkanPqWaylandPresentationExecutor.h"
 #include "VulkanPqPresentationRpuEvidence.h"
 

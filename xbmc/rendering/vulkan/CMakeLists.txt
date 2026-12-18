@@ -41,7 +41,7 @@ list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanRuntim
                     VulkanRuntimeExecutionAuthority.cpp
                     VulkanGuiFrameBridge.cpp
                     VulkanRuntimeFrameCoordinator.cpp
-                    VulkanRuntimeFoundation.cpp VulkanRuntimeWaylandTarget.cpp
+                    VulkanRuntimeFoundation.cpp wayland/VulkanRuntimeWaylandTarget.cpp
                     VulkanRuntimeGuiGraph.cpp VulkanRuntimeVideoGraph.cpp
                     VulkanRuntimeCompositionGraph.cpp)
 list(APPEND SOURCES VulkanNativeRuntimeBuilder.cpp)
@@ -102,13 +102,13 @@ set(HEADERS VulkanDevice.h
             VulkanRuntimeGenerationController.h
             VulkanRuntimeFoundation.h
             VulkanRuntimeFrameCoordinator.h
-            VulkanRuntimeWaylandTarget.h VulkanRuntimeGuiGraph.h VulkanRuntimeVideoGraph.h
+            wayland/VulkanRuntimeWaylandTarget.h VulkanRuntimeGuiGraph.h VulkanRuntimeVideoGraph.h
             VulkanRuntimeCompositionGraph.h VulkanGuiFrameBridge.h
             VulkanNativeRuntimeBuilder.h
             VulkanVideoRenderer.h
             VulkanRuntimeSdrOutputGraph.h
             VulkanRuntimePresentationGraph.h
-            VulkanWaylandSurfaceOwner.h
+            wayland/VulkanWaylandSurfaceOwner.h
             VulkanWaylandSwapchain.h
             VulkanGuiWorkingTargetContract.h
             VulkanCompositionColor.h
@@ -120,12 +120,12 @@ set(HEADERS VulkanDevice.h
             VulkanCompositionFrameExecutor.h
             VulkanOutputTransformContract.h
             VulkanOutputNumericalPolicy.h
-            VulkanWaylandOutputRealization.h
+            wayland/VulkanWaylandOutputRealization.h
             VulkanWaylandSurfaceFacts.h
             VulkanWaylandFrameLifecycle.h
             VulkanWaylandPresentationExecutor.h
             VulkanPqWaylandPresentationExecutor.h
-            VulkanWaylandPresentationFormat.h
+            wayland/VulkanWaylandPresentationFormat.h
             VulkanWaylandPresentationTarget.h
             VulkanSdrWaylandPresentationCoordinator.h
             VulkanGuiShaderSet.h)
@@ -147,9 +147,9 @@ list(APPEND HEADERS VulkanFusedOutputPipeline.h VulkanFusedOutputPrimitive.h
 list(APPEND SOURCES VulkanCompositionPipeline.cpp)
 list(APPEND SOURCES VulkanOutputTransformContract.cpp)
 list(APPEND SOURCES VulkanOutputNumericalPolicy.cpp)
-list(APPEND SOURCES VulkanWaylandOutputRealization.cpp)
+list(APPEND SOURCES wayland/VulkanWaylandOutputRealization.cpp)
 list(APPEND SOURCES VulkanWaylandSurfaceFacts.cpp)
-list(APPEND SOURCES VulkanWaylandSurfaceOwner.cpp VulkanWaylandSwapchain.cpp)
+list(APPEND SOURCES wayland/VulkanWaylandSurfaceOwner.cpp VulkanWaylandSwapchain.cpp)
 list(APPEND SOURCES VulkanWaylandFrameLifecycle.cpp VulkanWaylandPresentationExecutor.cpp
                     VulkanPqWaylandPresentationExecutor.cpp)
 list(APPEND SOURCES VulkanWaylandPresentationTarget.cpp)

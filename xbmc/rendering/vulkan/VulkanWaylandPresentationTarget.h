@@ -1,7 +1,7 @@
 #pragma once
 
 #include "VulkanWaylandFrameLifecycle.h"
-#include "VulkanWaylandSurfaceOwner.h"
+#include "rendering/vulkan/wayland/VulkanWaylandSurfaceOwner.h"
 #include "VulkanWaylandSwapchain.h"
 
 #include <memory>

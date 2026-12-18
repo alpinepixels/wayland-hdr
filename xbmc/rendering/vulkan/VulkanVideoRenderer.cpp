@@ -2,7 +2,7 @@
 
 #include "ServiceBroker.h"
 #include "VulkanColorOperations.h"
-#include "VulkanGamescopePqActivation.h"
+#include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 #include "VulkanRuntimeBundle.h"
 #include "VulkanVideoRenderTargetPreparation.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"

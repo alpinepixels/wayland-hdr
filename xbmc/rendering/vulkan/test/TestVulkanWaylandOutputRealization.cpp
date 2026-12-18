@@ -1,5 +1,5 @@
-#include "rendering/vulkan/VulkanWaylandOutputRealization.h"
-#include "rendering/vulkan/VulkanGamescopePqActivation.h"
+#include "rendering/vulkan/wayland/VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 #include "rendering/vulkan/VulkanWaylandSwapchain.h"
 #include "windowing/wayland/GamescopeHdrPolicyBridge.h"
 

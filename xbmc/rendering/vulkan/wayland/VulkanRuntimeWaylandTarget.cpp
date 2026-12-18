@@ -1,5 +1,5 @@
-#include "VulkanRuntimeWaylandTarget.h"
-#include "VulkanGamescopePqActivation.h"
+#include "rendering/vulkan/wayland/VulkanRuntimeWaylandTarget.h"
+#include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 
 #include <algorithm>
 #include <cstdlib>

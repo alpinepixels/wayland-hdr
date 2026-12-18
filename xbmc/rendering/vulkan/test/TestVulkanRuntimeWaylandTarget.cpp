@@ -1,4 +1,4 @@
-#include "../VulkanRuntimeWaylandTarget.h"
+#include "rendering/vulkan/wayland/VulkanRuntimeWaylandTarget.h"
 
 #include <gtest/gtest.h>
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "VulkanRuntimeBundle.h"
-#include "VulkanRuntimeWaylandTarget.h"
+#include "rendering/vulkan/wayland/VulkanRuntimeWaylandTarget.h"
 #include "VulkanNativeOutputPolicy.h"
 #include "cores/VideoPlayer/VideoOutputCoordinator.h"
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"

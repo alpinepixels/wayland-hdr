@@ -1,7 +1,7 @@
 #pragma once
 
 #include "VulkanWaylandPresentationExecutor.h"
-#include "VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/wayland/VulkanWaylandOutputRealization.h"
 #include "VulkanWaylandPresentationTarget.h"
 #include "windowing/PresentationGeometry.h"
 #include "cores/VideoPlayer/PresentationTargetIdentity.h"

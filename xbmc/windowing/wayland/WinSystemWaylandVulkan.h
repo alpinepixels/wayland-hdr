@@ -9,7 +9,7 @@
 #include "rendering/vulkan/VulkanNativeOutputPolicy.h"
 #include "rendering/vulkan/VulkanNativeRuntimeBuilder.h"
 #include "rendering/vulkan/VulkanPqPresentationRpuFeedbackJoin.h"
-#include "rendering/vulkan/VulkanPqSurfaceActivation.h"
+#include "rendering/vulkan/wayland/VulkanPqSurfaceActivation.h"
 #include "rendering/vulkan/VulkanRuntimeGenerationController.h"
 #include "settings/lib/ISettingCallback.h"
 #include "utils/FlightRecorder.h"

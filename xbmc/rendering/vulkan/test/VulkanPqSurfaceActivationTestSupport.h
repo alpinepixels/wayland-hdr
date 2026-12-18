@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../VulkanPqSurfaceActivation.h"
+#include "rendering/vulkan/wayland/VulkanPqSurfaceActivation.h"
 
 #include <gtest/gtest.h>
 

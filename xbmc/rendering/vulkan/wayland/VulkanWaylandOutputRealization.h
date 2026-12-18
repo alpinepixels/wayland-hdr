@@ -1,8 +1,8 @@
 #pragma once
 
-#include "VulkanOutputTransformContract.h"
-#include "VulkanWaylandPresentationFormat.h"
-#include "VulkanWaylandSurfaceFacts.h"
+#include "rendering/vulkan/VulkanOutputTransformContract.h"
+#include "rendering/vulkan/wayland/VulkanWaylandPresentationFormat.h"
+#include "rendering/vulkan/VulkanWaylandSurfaceFacts.h"
 
 #include <cstdint>
 #include <optional>

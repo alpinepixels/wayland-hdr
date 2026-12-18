@@ -17,7 +17,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 #include "messaging/ApplicationMessenger.h"
-#include "rendering/vulkan/VulkanGamescopePqActivation.h"
+#include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 #include "rendering/vulkan/VulkanOutputTransformContract.h"
 #include "rendering/vulkan/VulkanRuntimeVideoGraph.h"
 #include "rendering/vulkan/VulkanVideoDiagnosticMode.h"

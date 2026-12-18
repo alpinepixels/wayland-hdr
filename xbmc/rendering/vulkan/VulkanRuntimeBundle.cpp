@@ -1,7 +1,7 @@
 #include "VulkanRuntimeBundle.h"
 
 #include "ServiceBroker.h"
-#include "VulkanGamescopePqActivation.h"
+#include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 #include "VulkanFusedOutputPrimitive.h"
 #include "VulkanGuiWorkingTargetContract.h"
 #include "VulkanVideoDiagnosticMode.h"

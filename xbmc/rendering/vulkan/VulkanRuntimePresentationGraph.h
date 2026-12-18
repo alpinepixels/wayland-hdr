@@ -2,7 +2,7 @@
 
 #include "VulkanRuntimeSdrOutputGraph.h"
 #include "VulkanSdrWaylandPresentationCoordinator.h"
-#include "VulkanRuntimeWaylandTarget.h"
+#include "rendering/vulkan/wayland/VulkanRuntimeWaylandTarget.h"
 
 namespace KODI::RENDERING::VULKAN
 {

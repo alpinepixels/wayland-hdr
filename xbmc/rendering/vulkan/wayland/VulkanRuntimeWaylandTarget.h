@@ -1,8 +1,8 @@
 #pragma once
 
-#include "VulkanRuntimeFoundation.h"
-#include "VulkanWaylandOutputRealization.h"
-#include "VulkanWaylandPresentationTarget.h"
+#include "rendering/vulkan/VulkanRuntimeFoundation.h"
+#include "rendering/vulkan/wayland/VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/VulkanWaylandPresentationTarget.h"
 
 #include <functional>
 #include <memory>

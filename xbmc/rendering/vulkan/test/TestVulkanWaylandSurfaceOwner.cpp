@@ -1,4 +1,4 @@
-#include "rendering/vulkan/VulkanWaylandSurfaceOwner.h"
+#include "rendering/vulkan/wayland/VulkanWaylandSurfaceOwner.h"
 
 #include <gtest/gtest.h>
 

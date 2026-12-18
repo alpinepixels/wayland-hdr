@@ -6,7 +6,7 @@
 #pragma once
 
 #include "GamescopeHdrControlState.h"
-#include "rendering/vulkan/VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/wayland/VulkanWaylandOutputRealization.h"
 #include "utils/DisplayInfo.h"
 #include "utils/HDRCapabilities.h"
 

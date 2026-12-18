@@ -5,7 +5,7 @@
 #include "VulkanFusedOutputExecutor.h"
 #include "VulkanRuntimeSdrOutputDescriptor.h"
 #include "VulkanDescriptorNativeApi.h"
-#include "VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/wayland/VulkanWaylandOutputRealization.h"
 
 #include <array>
 

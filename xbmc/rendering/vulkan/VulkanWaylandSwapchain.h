@@ -1,8 +1,8 @@
 #pragma once
 
 #include "VulkanPresentationState.h"
-#include "VulkanWaylandPresentationFormat.h"
-#include "VulkanWaylandSurfaceOwner.h"
+#include "rendering/vulkan/wayland/VulkanWaylandPresentationFormat.h"
+#include "rendering/vulkan/wayland/VulkanWaylandSurfaceOwner.h"
 
 #include <cstdint>
 #include <functional>

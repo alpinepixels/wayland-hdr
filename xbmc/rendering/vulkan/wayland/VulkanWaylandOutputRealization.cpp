@@ -1,6 +1,6 @@
-#include "VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/wayland/VulkanWaylandOutputRealization.h"
 
-#include "VulkanWaylandSwapchain.h"
+#include "rendering/vulkan/VulkanWaylandSwapchain.h"
 
 #include <array>
 #include <cmath>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "VulkanWaylandPresentationTarget.h"
+#include "rendering/vulkan/VulkanWaylandPresentationTarget.h"
 #include "cores/VideoPlayer/PresentationTargetCoordinator.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
 #include "utils/FlightRecorder.h"

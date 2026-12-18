@@ -1,6 +1,6 @@
 #pragma once
 
-#include "VulkanWaylandOutputRealization.h"
+#include "rendering/vulkan/wayland/VulkanWaylandOutputRealization.h"
 
 #include <cmath>
 #include <limits>
