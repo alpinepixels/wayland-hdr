@@ -809,4 +809,300 @@ void CWinSystemWaylandVulkan::RecordPresentRenderOwnerStop(
   }
 }
 
+// Records why PublishCurrentVideoFrame could not resolve the video frame. The reason feeds only
+// the records and log levels below; each distinct rejection is logged once.
+void CWinSystemWaylandVulkan::NoteVideoGeometryResolutionRejection(
+    const KODI::VIDEO::VideoPresentationInfo& presentation,
+    KODI::UTILS::FlightVideoFrameResolutionReason& videoFrameResolutionReason, const char* reason,
+    VulkanRuntimeBundle& owner)
+{
+  using ResolutionReason = KODI::UTILS::FlightVideoFrameResolutionReason;
+  if (std::strcmp(reason, "PRESENTATION_INVALID") == 0)
+    videoFrameResolutionReason = ResolutionReason::PRESENTATION_INVALID;
+  else if (std::strcmp(reason, "RETAINED_WORK_NOT_ELIGIBLE") == 0)
+    videoFrameResolutionReason = ResolutionReason::RETAINED_WORK_NOT_ELIGIBLE;
+  else if (std::strcmp(reason, "GEOMETRY_PUBLICATION_ABSENT") == 0)
+    videoFrameResolutionReason = ResolutionReason::GEOMETRY_PUBLICATION_ABSENT;
+  else if (std::strcmp(reason, "GEOMETRY_PUBLICATION_INVALID") == 0)
+    videoFrameResolutionReason = ResolutionReason::GEOMETRY_PUBLICATION_INVALID;
+  else if (std::strcmp(reason, "PUBLICATION_FRAME_IDENTITY_MISMATCH") == 0)
+    videoFrameResolutionReason = ResolutionReason::PUBLICATION_FRAME_IDENTITY_MISMATCH;
+  else if (std::strcmp(reason, "RENDERER_EXECUTION_GENERATION_ABSENT") == 0)
+    videoFrameResolutionReason = ResolutionReason::RENDERER_EXECUTION_GENERATION_ABSENT;
+  else if (std::strcmp(reason, "COMPOSITION_GRAPH_ABSENT") == 0)
+    videoFrameResolutionReason = ResolutionReason::COMPOSITION_GRAPH_ABSENT;
+  else if (std::strcmp(reason, "EXACT_COMPLETED_VIDEO_TARGET_ABSENT") == 0)
+    videoFrameResolutionReason = ResolutionReason::EXACT_COMPLETED_VIDEO_TARGET_ABSENT;
+  else if (std::strcmp(reason, "EXACT_COMPLETED_VIDEO_TARGET_INVALID") == 0)
+    videoFrameResolutionReason = ResolutionReason::EXACT_COMPLETED_VIDEO_TARGET_INVALID;
+  else if (std::strcmp(reason, "RUNTIME_TARGET_IDENTITY_INVALID") == 0)
+    videoFrameResolutionReason = ResolutionReason::RUNTIME_TARGET_IDENTITY_INVALID;
+  else if (std::strcmp(reason, "RUNTIME_TARGET_GENERATION_ABSENT") == 0)
+    videoFrameResolutionReason = ResolutionReason::RUNTIME_TARGET_GENERATION_ABSENT;
+  else if (std::strcmp(reason, "RENDER_MANAGER_WORK_TICKET_REVOKED") == 0)
+    videoFrameResolutionReason = ResolutionReason::RENDER_MANAGER_WORK_TICKET_REVOKED;
+  else if (std::strcmp(reason, "CANONICAL_GEOMETRY_OR_PLACEMENT_REJECTED") == 0)
+    videoFrameResolutionReason = ResolutionReason::CANONICAL_GEOMETRY_OR_PLACEMENT_REJECTED;
+  if (!KODI::UTILS::VideoDiagnosticControl::ShouldLogCategory(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG))
+    return;
+  const auto key = std::string(reason) + ":" +
+                   std::to_string(presentation.identity.epoch) + ":" +
+                   std::to_string(presentation.identity.sequence) + ":" +
+                   std::to_string(presentation.identity.timelineGeneration) + ":" +
+                   std::to_string(owner.OwnerInstanceIdentity().value) + ":" +
+                   std::to_string(owner.Generation());
+  if (key == m_lastVideoGeometryResolutionDiagnostic)
+    return;
+  const auto completedTarget = owner.VideoGraph()
+                                   ? owner.VideoGraph()->ObserveExactPublication(
+                                         presentation.identity, std::nullopt,
+                                         presentation.rendererCapabilities
+                                             .rendererExecutionGeneration)
+                                   : std::nullopt;
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGINFO,
+      "VIDEO-GEOMETRY-RESOLUTION result=REJECTED reason={} frame={}:{}:{} "
+      "handle={} runtimeOwner={} runtimeGeneration={} rendererExecutionGeneration={} "
+      "publicationPresent={} publicationValid={} publicationFrameMatches={} "
+      "compositionGraph={} videoGraph={} completedTargetPresent={} "
+      "completedTargetValid={} targetIdentityValid={} targetGeneration={} outputExtent={}:{}",
+      reason, presentation.identity.epoch, presentation.identity.sequence,
+      presentation.identity.timelineGeneration, presentation.handle.ToString(),
+      owner.OwnerInstanceIdentity().value, owner.Generation(),
+      presentation.rendererCapabilities.rendererExecutionGeneration,
+      presentation.geometryPublication.has_value(),
+      presentation.geometryPublication && presentation.geometryPublication->IsStructurallyValid(),
+      presentation.geometryPublication &&
+          presentation.geometryPublication->frame == presentation.identity,
+      owner.CompositionGraph() != nullptr, owner.VideoGraph() != nullptr,
+      completedTarget.has_value(),
+      completedTarget && completedTarget->IsStructurallyValid() &&
+          completedTarget->key.source == presentation.identity,
+      owner.OutputPresentationTargetIdentity().IsValid(),
+      owner.OutputPresentationTargetGeneration(),
+      owner.CompositionGraph() ? owner.CompositionGraph()->Extent().width : 0,
+      owner.CompositionGraph() ? owner.CompositionGraph()->Extent().height : 0);
+  m_lastVideoGeometryResolutionDiagnostic = key;
+}
+
+// Video frame input resolution and state records (VIDEO_FRAME_INPUT_RESOLUTION/_STATE).
+void CWinSystemWaylandVulkan::RecordPublishVideoFrameInput(const PublishVideoFrameInputFacts& facts)
+{
+  auto* const runtime = facts.runtime;
+  const auto& presentation = *facts.presentation;
+  const auto videoFrameResolutionReason = facts.videoFrameResolutionReason;
+  const bool videoExpected = facts.videoExpected;
+  const auto& currentFrame = *facts.currentFrame;
+  const auto ticket = presentation.workTicket;
+  const bool ticketValid = ticket &&
+      m_renderManager->ValidateVideoPresentationWorkTicket(*ticket);
+  std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> selectedFieldOperation;
+  bool selectedFieldOperationValid = true;
+  if (presentation.selectedFieldSample)
+  {
+    selectedFieldOperation = KODI::VIDEO::MakeVideoFieldOutputOperationIdentity(
+        presentation.fieldRequirement, presentation.identity,
+        presentation.rendererCapabilities.rendererExecutionGeneration,
+        runtime->Generation(), presentation.selectedFieldSample->identity.ordinal);
+    selectedFieldOperationValid = selectedFieldOperation &&
+                                  selectedFieldOperation->sample ==
+                                      *presentation.selectedFieldSample;
+  }
+  const auto exactT = runtime->VideoGraph() && presentation.IsCurrent() && ticket &&
+                              selectedFieldOperationValid
+                          ? runtime->VideoGraph()->ObserveExactPublication(
+                                presentation.identity, selectedFieldOperation,
+                                presentation.rendererCapabilities.rendererExecutionGeneration)
+                          : std::nullopt;
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VIDEO_DIAGNOSTIC,
+      KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(videoFrameResolutionReason),
+      static_cast<uint16_t>(KODI::UTILS::FlightVideoProgressReason::
+                                VIDEO_FRAME_INPUT_RESOLUTION),
+      {KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity(),
+       runtime->OwnerInstanceIdentity().value, runtime->Generation(),
+       presentation.identity.epoch, presentation.identity.sequence,
+       presentation.identity.timelineGeneration,
+       ticket ? ticket->identity.authorityGeneration : 0,
+       ticket ? ticket->identity.value : 0,
+       exactT && exactT->IsStructurallyValid() && exactT->key.workTicket == ticket
+           ? exactT->key.targetGeneration
+           : 0,
+       exactT && exactT->IsStructurallyValid() && exactT->key.workTicket == ticket
+           ? exactT->key.imageGeneration
+           : 0,
+       runtime->OutputPresentationTargetGeneration(),
+       runtime->VideoGraph() ? runtime->VideoGraph()->ExecutionContext().contextGeneration : 0});
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::VIDEO_DIAGNOSTIC,
+      KODI::UTILS::FlightEvent::STATE,
+      static_cast<uint16_t>(videoFrameResolutionReason),
+      static_cast<uint16_t>(KODI::UTILS::FlightVideoProgressReason::
+                                VIDEO_FRAME_INPUT_STATE),
+      {KODI::UTILS::CurrentFlightDiagnosticOpportunityIdentity(),
+       static_cast<uint64_t>(videoExpected), static_cast<uint64_t>(presentation.IsCurrent()),
+       static_cast<uint64_t>(ticketValid),
+       static_cast<uint64_t>(exactT && exactT->IsStructurallyValid() &&
+                             exactT->key.workTicket == ticket),
+       static_cast<uint64_t>(currentFrame.has_value()),
+       runtime->FrameCoordinator()
+           ? static_cast<uint64_t>(runtime->FrameCoordinator()->State())
+           : 0,
+       static_cast<uint64_t>(runtime->CompositionGraph() != nullptr),
+       static_cast<uint64_t>(runtime->VideoGraph() != nullptr),
+       static_cast<uint64_t>(runtime->IsActive()),
+       runtime->OutputPresentationTargetGeneration(), runtime->Generation()});
+}
+
+// Unresolved video geometry: logged once per distinct reason, at debug level for transient
+// and pending cases and as a warning for structural rejections.
+void CWinSystemWaylandVulkan::LogVideoGeometryRejection(
+    VulkanRuntimeBundle* runtime, const KODI::VIDEO::VideoPresentationInfo& presentation,
+    KODI::UTILS::FlightVideoFrameResolutionReason videoFrameResolutionReason)
+{
+  const int reason =
+              !presentation.IsValid()                                                                 ? 0
+              : !presentation.current &&
+                        presentation.presentationEligibility !=
+                            KODI::VIDEO::VideoPresentationEligibilityState::ELIGIBLE
+                  ? 0
+      : !presentation.geometryPublication                                                     ? 1
+      : !runtime->CompositionGraph()                                                          ? 2
+      : !presentation.geometryPublication->IsStructurallyValid()                              ? 3
+      : presentation.geometryPublication->frame != presentation.identity                      ? 4
+      : !runtime->OutputPresentationTargetIdentity().IsValid() ||
+                runtime->OutputPresentationTargetGeneration() == 0
+          ? 5
+          : 6;
+  if (reason != m_lastVideoGeometryRejectReason)
+  {
+    static constexpr const char* reasons[]{"PRESENTATION_NOT_CURRENT",  "PUBLICATION_ABSENT",
+                                           "COMPOSITION_TARGET_ABSENT", "PUBLICATION_INVALID",
+                                           "FRAME_IDENTITY_MISMATCH",   "EXECUTION_TARGET_ABSENT",
+                                           "RESOLUTION_REJECTED",       "NO_RESOLVED_FRAME_YET"};
+    using ResolutionReason = KODI::UTILS::FlightVideoFrameResolutionReason;
+    const bool exactVideoTargetPending =
+        videoFrameResolutionReason == ResolutionReason::EXACT_COMPLETED_VIDEO_TARGET_ABSENT;
+    // A seek or flush revokes the selected frame's work, and its exact target is produced a
+    // pass later: the next frame resolves. Structural rejections remain warnings.
+    // RESOLVED with no current frame means nothing was resolved this pass (for example the
+    // first pass of a new epoch), not that resolution refused the frame.
+    const bool notYetResolved =
+        reason == 6 && videoFrameResolutionReason == ResolutionReason::RESOLVED;
+    const bool transientResolution =
+        notYetResolved ||
+        (reason == 6 &&
+         (videoFrameResolutionReason == ResolutionReason::PRESENTATION_INVALID ||
+          videoFrameResolutionReason == ResolutionReason::RETAINED_WORK_NOT_ELIGIBLE ||
+          videoFrameResolutionReason == ResolutionReason::RENDER_MANAGER_WORK_TICKET_REVOKED));
+    CLog::Log(reason <= 2 || reason == 5 || exactVideoTargetPending || transientResolution
+                  ? LOGDEBUG
+                  : LOGWARNING,
+              "VIDEO-GEOMETRY-REJECT reason={} resolution={} frame={}:{}:{} semantic={} "
+              "targetGeneration={}",
+              exactVideoTargetPending ? "EXACT_COMPLETED_VIDEO_TARGET_ABSENT"
+              : notYetResolved        ? reasons[7]
+                                      : reasons[reason],
+              static_cast<int>(videoFrameResolutionReason), presentation.identity.epoch,
+              presentation.identity.sequence, presentation.identity.timelineGeneration,
+              presentation.geometryPublication
+                  ? presentation.geometryPublication->semantic.identity.value
+                  : 0,
+              runtime->OutputPresentationTargetGeneration());
+    m_lastVideoGeometryRejectReason = reason;
+  }
+}
+
+// G2-SW08a: retained-route ownership at an owner transition. Diagnostic only.
+void CWinSystemWaylandVulkan::TraceRetainedVideoRoutes(
+    const char* phase, bool bridgeAccepted, VulkanRuntimeBundle* runtime,
+    const std::optional<VideoPictureIdentity>& previousRuntimeSource,
+    const std::optional<VideoPictureIdentity>& selectedSource)
+{
+  if (!KODI::UTILS::CAUSAL::Enabled() || previousRuntimeSource == selectedSource ||
+      std::this_thread::get_id() != m_runtimeOwnerThread || !runtime->IsActive() ||
+      runtime != m_runtimeController->CurrentExecutionRuntime() || !runtime->PqOutputContract() ||
+      !runtime->VideoGraph() || !runtime->FrameCoordinator() || !runtime->PqOutputGraph() ||
+      !runtime->PqPresentationGraph())
+    return;
+  const auto retained = m_renderManager->GetRetainedVideoPresentationInfo();
+  if (!retained || !retained->workTicket ||
+      m_renderManager->ObserveUnsubmittedRetainedVideoPredecessor(retained->identity) !=
+          retained->workTicket)
+    return;
+  const auto& ticket = *retained->workTicket;
+  const auto* const producer = runtime->VideoGraph();
+  if (ticket.runtimeOwnerIdentity != runtime->OwnerInstanceIdentity().value ||
+      ticket.runtimeGeneration != runtime->Generation() ||
+      ticket.executionContextGeneration != producer->ExecutionContext().contextGeneration ||
+      ticket.presentationTargetGeneration != runtime->OutputPresentationTargetGeneration() ||
+      ticket.presentationTargetIdentity != runtime->OutputPresentationTargetIdentity())
+    return;
+  const auto producerState = producer->ObserveProducerState();
+  const auto publications = producer->ObserveCurrentAndExactPublication(
+      ticket.source, std::nullopt, ticket.rendererExecutionGeneration);
+  const auto* const coordinator = runtime->FrameCoordinator();
+  const auto& pq = runtime->PqOutputGraph()->Publication();
+  const auto* const graph = runtime->PqPresentationGraph();
+  const auto& reserved = pq.ReservedIdentity();
+  const auto& published = pq.Current();
+  const auto* const ready = graph->ReadyOutput();
+  const auto& permit = graph->ActivePermit();
+  const auto& acquirePermit = graph->PendingOutputAcquirePermit();
+  const auto* const copy = graph->PendingOutputCopy();
+  const auto matchesOutput = [&ticket](const KODI::RENDERING::VULKAN::VulkanCompletedPqOutput* output) {
+    return output && output->workTicket == std::optional{ticket} &&
+           output->videoSourceIdentity == std::optional{ticket.source};
+  };
+  const auto matchesPermit = [&ticket](const auto& observed) {
+    return observed && observed->workTicket == ticket;
+  };
+  const auto exactHeld = [&](const KODI::RENDERING::VULKAN::VulkanCompletedPqOutput* output) {
+    return matchesOutput(output) && m_ownerPresentationRelease &&
+           m_ownerPresentationRelease->manager == m_renderManager &&
+           ObserveHeldVideoOutput(output) == std::optional{m_ownerPresentationRelease->output};
+  };
+  const bool exactT = publications.exact && publications.exact->IsStructurallyValid() &&
+                      publications.exact->key.workTicket == std::optional{ticket} &&
+                      publications.exact->key.executionContext == producer->ExecutionContext();
+  KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+      "G2-SW08A RETAINED_ROUTES phase={} accepted={} source={}:{}:{} authority={} ticket={} "
+      "owner={} runtime={} context={} target={} iteration={} "
+      "bridgeExact={} producerObserved={} producerPendingExact={} candidateExact={} "
+      "producerReadOwned={} publicationObserved={} exactT={} currentTTicket={} "
+      "fusedDependencyExact={} pendingPqExact={} queuedGuiExact={} coordinatorInputExact={} "
+      "fusedCount={} pqReservedExact={} pqPublishedExact={} pqPublishedTicket={} "
+      "readyExact={} permitExact={} acquirePermitExact={} copyPermitExact={} "
+      "heldExact={} pendingReleaseExact={} latchSourceMatch={} nativePending={}",
+      phase, bridgeAccepted, ticket.source.epoch, ticket.source.sequence,
+      ticket.source.timelineGeneration, ticket.identity.authorityGeneration, ticket.identity.value,
+      ticket.runtimeOwnerIdentity, ticket.runtimeGeneration, ticket.executionContextGeneration,
+      ticket.presentationTargetGeneration, KODI::UTILS::CurrentFlightApplicationIteration(),
+      runtime->HasPresentedVideoFrameExact(ticket.source, ticket),
+      producerState.facts.has_value(),
+      producerState.facts && producerState.facts->pendingWorkTicket == std::optional{ticket},
+      producerState.facts && producerState.facts->preparedCandidateTicket == std::optional{ticket},
+      producerState.facts && producerState.facts->outstandingReadOwnership,
+      publications.status == KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED, exactT,
+      publications.current && publications.current->key.workTicket
+          ? publications.current->key.workTicket->identity.value : 0,
+      coordinator->ObservePendingFusedExecutionDependency(ticket).has_value(),
+      coordinator->ObservePendingPqOutputForTicket(ticket).has_value(),
+      coordinator->QueuedVideoGuiWorkTicket() == std::optional{ticket},
+      coordinator->InputVideoWorkTicketForDiagnostics() == std::optional{ticket},
+      coordinator->PendingFusedTransactionCount(),
+      reserved && reserved->workTicketIdentity == ticket.identity && reserved->source == ticket.source &&
+          reserved->runtimeOwnerIdentity == ticket.runtimeOwnerIdentity &&
+          reserved->runtimeGeneration == ticket.runtimeGeneration &&
+          reserved->executionContextGeneration == ticket.executionContextGeneration,
+      matchesOutput(published ? &*published : nullptr),
+      published && published->workTicket ? published->workTicket->identity.value : 0,
+      matchesOutput(ready), matchesPermit(permit), matchesPermit(acquirePermit),
+      copy && matchesPermit(copy->permit), exactHeld(ready) || exactHeld(published ? &*published : nullptr),
+      m_ownerPendingOutputRelease && m_ownerPendingOutputRelease->ticket == ticket,
+      m_latchWindowTarget && m_latchWindowTarget->source == ticket.source, graph->IsPending());
+}
+
 } // namespace KODI::WINDOWING::WAYLAND

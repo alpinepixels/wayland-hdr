@@ -996,6 +996,20 @@ private:
       const PresentRenderEligibilityDiagnosticFacts& facts);
   void RecordPresentRenderCloseout(const PresentRenderCloseoutDiagnosticFacts& facts);
   void RecordPresentRenderOwnerStop(const PresentRenderOwnerStopDiagnosticFacts& facts);
+  // PublishCurrentVideoFrame diagnostics (WinSystemWaylandVulkanPresentDiagnostics.cpp).
+  struct PublishVideoFrameInputFacts;
+  void NoteVideoGeometryResolutionRejection(
+      const KODI::VIDEO::VideoPresentationInfo& presentation,
+      KODI::UTILS::FlightVideoFrameResolutionReason& videoFrameResolutionReason,
+      const char* reason, KODI::RENDERING::VULKAN::VulkanRuntimeBundle& owner);
+  void RecordPublishVideoFrameInput(const PublishVideoFrameInputFacts& facts);
+  void LogVideoGeometryRejection(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime, const KODI::VIDEO::VideoPresentationInfo& presentation,
+      KODI::UTILS::FlightVideoFrameResolutionReason videoFrameResolutionReason);
+  void TraceRetainedVideoRoutes(
+      const char* phase, bool bridgeAccepted, KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      const std::optional<VideoPictureIdentity>& previousRuntimeSource,
+      const std::optional<VideoPictureIdentity>& selectedSource);
   // PresentRender steady-state runtime selection and GUI_ONLY owner continuations.
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle* ObserveSteadyStateVideoRuntime(
       bool requireVideoOnly);

@@ -15,6 +15,7 @@
 #include "WinSystemWaylandVulkan.h"
 #include "cores/VideoPlayer/PresentationTargetCoordinator.h"
 #include "rendering/vulkan/VulkanRuntimeBundle.h"
+#include "rendering/vulkan/VulkanRuntimeFrameCoordinator.h"
 #include "utils/FlightRecorder.h"
 #include "utils/RenderEligibilityDiagnostics.h"
 
@@ -84,5 +85,14 @@ struct CWinSystemWaylandVulkan::PresentRenderOwnerStopDiagnosticFacts
   bool retryAfterFrameCallback{};
   uint64_t presentOpportunityIdentity{};
   uint64_t progressionCallsThisOpportunity{};
+};
+
+struct CWinSystemWaylandVulkan::PublishVideoFrameInputFacts
+{
+  KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime{};
+  const KODI::VIDEO::VideoPresentationInfo* presentation{};
+  KODI::UTILS::FlightVideoFrameResolutionReason videoFrameResolutionReason{};
+  bool videoExpected{};
+  const std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeFrameInput::VideoFrame>* currentFrame{};
 };
 } // namespace KODI::WINDOWING::WAYLAND
