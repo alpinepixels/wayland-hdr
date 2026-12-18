@@ -999,6 +999,24 @@ protected:
       std::optional<AuthorityRevocationSnapshot>& revocation,
       std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand = nullptr,
       OutputAuthorizationPublicationRoute* publicationRoute = nullptr);
+  // ApplyValidatedSchedulerDecision phases.
+  [[nodiscard]] std::optional<SchedulerApplicationResult> RetireSchedulerPastLocked(
+      const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+      const KODI::VIDEO::PresentationDecision& decision, const DVDClockTimingSnapshot& clock,
+      bool ordinaryDueSelection, bool ordinaryNonRevokingDecision, bool& hadPast,
+      bool& preservedPastForOutput);
+  [[nodiscard]] bool DefersOrdinaryGeometryCandidateCommandLocked(
+      const KODI::VIDEO::PresentationTimingSample& currentTiming,
+      const std::optional<PresentationFrame>& selected, const PresentationFrame& selectedCurrent);
+  [[nodiscard]] std::optional<SchedulerApplicationResult> PublishSelectedOutputCommandLocked(
+      const std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>& command, bool hasCurrent,
+      std::optional<AuthorityRevocationSnapshot>& revocation,
+      std::optional<KODI::VIDEO::CurrentOutputAuthorizationCommand>* publishedOutputCommand,
+      OutputAuthorizationPublicationRoute* publicationRoute);
+  void RecordSchedulerTransition(const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
+                                 const KODI::VIDEO::PresentationDecision& decision,
+                                 const KODI::VIDEO::PresentationTimingSample& currentTiming,
+                                 const std::optional<PresentationFrame>& selected);
   SchedulerApplicationResult EvaluateAndApplySchedulerSnapshot(
       const KODI::VIDEO::PresentationSchedulerSnapshot& snapshot,
       const CClockSync* proposedClockSync = nullptr,
