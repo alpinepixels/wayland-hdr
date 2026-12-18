@@ -7,6 +7,7 @@
  */
 
 #include "RenderManager.h"
+#include "cores/VideoPlayer/VideoRenderers/RenderManagerPictureSubmission.h"
 #include "utils/FlightOwnerCausality.h"
 #include "utils/RenderEligibilityDiagnostics.h"
 
@@ -15050,6 +15051,676 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
                          ResolveColorPolicy(picture));
 }
 
+// Flight detail 31: one CPU-side AddVideoPicture interval boundary. Observational only.
+void CRenderManager::RecordPictureSubmissionStage(const VideoPicture& picture,
+                                                  const PresentationReservation& reservation,
+                                                  uint16_t stage, uint64_t ticketAuthority,
+                                                  uint64_t ticketValue) noexcept
+{
+  KODI::UTILS::RecordFlightEvent(
+      KODI::UTILS::FlightComponent::RENDER_MANAGER,
+      KODI::UTILS::FlightEvent::STATE, stage, 31,
+      {picture.identity.epoch, picture.identity.sequence,
+       picture.identity.timelineGeneration, static_cast<uint64_t>(reservation.handle.index),
+       reservation.handle.generation, ticketAuthority, ticketValue, 0, 0, 0, 0, 0});
+}
+
+// The renderer-manager admission of a Vulkan-decoded carrier, logged once per picture.
+void CRenderManager::LogVulkanDecodeAdmission(const VideoPicture& picture,
+                                              const PresentationReservation& reservation,
+                                              bool& vd5AdmissionLogged, const char* result,
+                                              const char* reason, bool outputQualified,
+                                              bool executionQualified)
+{
+  if (!picture.vulkanDecodedPicture || vd5AdmissionLogged)
+    return;
+  vd5AdmissionLogged = true;
+  KODI_VIDEO_DIAGNOSTIC_LOGF(
+      LOGINFO,
+      "VULKAN-DECODE-RM-ADMISSION frame={}:{}:{} handle={} carrier=true outputQualified={} "
+      "executionQualified={} result={} reason={}",
+      picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
+      reservation.handle.ToString(), outputQualified, executionQualified, result, reason);
+}
+
+// AddVideoPicture's renderer phase, under m_rendererLifecycleMutex with the presentation
+// lock released: resolve the field contract, qualify execution and the output signal, and
+// submit to the renderer. Results return through the request's pointers to the caller's
+// locals; this phase never ends the submission itself.
+void CRenderManager::SubmitPictureToRendererLocked(CBaseRenderer* renderer,
+                                                   const PictureRendererSubmission& in)
+{
+  const VideoPicture& picture = *in.picture;
+  const PresentationReservation& reservation = *in.reservation;
+  const auto& executionScanMode = *in.executionScanMode;
+  const bool directColorTransport = in.directColorTransport;
+  const uint64_t submissionLifecycleGeneration = in.submissionLifecycleGeneration;
+  const RenderFrameHandle handle = in.handle;
+  const auto fieldDeinterlaceIntent = in.fieldDeinterlaceIntent;
+  const auto& exactFramePtsTicks = *in.exactFramePtsTicks;
+  const auto& progressiveFieldRequirement = *in.progressiveFieldRequirement;
+  auto& signalSubmissionCalled = *in.signalSubmissionCalled;
+  auto& signalSubmission = *in.signalSubmission;
+  auto& submitVideoPictureCalled = *in.submitVideoPictureCalled;
+  auto& qualifiedExecutionAdmission = *in.qualifiedExecutionAdmission;
+  auto& candidateFrameExecutionAuthorization = *in.candidateFrameExecutionAuthorization;
+  auto& submission = *in.submission;
+  auto& qualifiedExecutionRejected = *in.qualifiedExecutionRejected;
+  auto& graphOperationBusy = *in.graphOperationBusy;
+  auto& runtimePreparationPending = *in.runtimePreparationPending;
+  auto& runtimeTransitionPending = *in.runtimeTransitionPending;
+  auto& queuedPreparationRequest = *in.queuedPreparationRequest;
+  auto& preparationRequestAccepted = *in.preparationRequestAccepted;
+  auto& preparationRequiresImmediateOwner = *in.preparationRequiresImmediateOwner;
+  auto& fieldRequirement = *in.fieldRequirement;
+  auto& submittingFrame = *in.submittingFrame;
+  auto& qualifiedExecution = *in.qualifiedExecution;
+  auto& wantsDoublePass = *in.wantsDoublePass;
+  const auto recordSubmissionStage = [&](uint16_t stage, uint64_t ticketAuthority = 0,
+                                         uint64_t ticketValue = 0) noexcept {
+    RecordPictureSubmissionStage(picture, reservation, stage, ticketAuthority, ticketValue);
+  };
+  const auto logVd5Admission = [&](const char* result, const char* reason,
+                                   bool outputQualified, bool executionQualified)
+  {
+    LogVulkanDecodeAdmission(picture, reservation, *in.vd5AdmissionLogged, result, reason,
+                             outputQualified, executionQualified);
+  };
+  wantsDoublePass = renderer->WantsDoublePass();
+
+  const auto resolvedFieldRequirement = progressiveFieldRequirement
+      ? progressiveFieldRequirement
+      : KODI::VIDEO::MakeResolvedVideoFieldProcessingRequirement(
+            picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
+            fieldDeinterlaceIntent, wantsDoublePass, picture.identity, exactFramePtsTicks);
+  if (!resolvedFieldRequirement || !executionScanMode ||
+      !resolvedFieldRequirement->IsStructurallyValidFor(picture.identity,
+                                                        *executionScanMode) ||
+      (resolvedFieldRequirement->deinterlace ==
+           KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
+       !resolvedFieldRequirement->HasCompleteRequiredFieldFacts()))
+  {
+    qualifiedExecutionRejected = true;
+    submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                  RendererSubmissionDisposition::CALLER_RETAINED};
+  }
+  else
+  {
+    fieldRequirement = *resolvedFieldRequirement;
+    submittingFrame.fieldRequirement = fieldRequirement;
+    if (qualifiedExecution)
+    {
+      if (auto* process = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(
+              &qualifiedExecution->value))
+        process->fieldRequirement = fieldRequirement;
+      else if (auto* direct = std::get_if<
+                   KODI::VIDEO::DirectVideoExecutionAuthorization>(
+                   &qualifiedExecution->value))
+        direct->fieldRequirement = fieldRequirement;
+    }
+  }
+
+  if (qualifiedExecution && !qualifiedExecutionRejected)
+  {
+    if (auto* direct = std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(
+            &qualifiedExecution->value))
+      direct->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
+    else if (auto* process = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(
+                 &qualifiedExecution->value))
+      process->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
+
+    const auto* process = qualifiedExecution->ProcessRequest();
+    if (!qualifiedExecution->IsGenerationQualified() ||
+        (process && !KODI::VIDEO::ValidateVideoColorRenderRequestTransportFieldAware(
+                        *process, submittingFrame.handle, submittingFrame.identity)))
+    {
+      if (const auto* direct = qualifiedExecution->DirectAuthorization())
+      {
+        CLog::LogF(LOGDEBUG,
+                   "COLOR-POLICY direct transport rejected before admission handle={} "
+                   "identityValid={} handleValid={} sourceValid={} outputValid={} "
+                   "policy={}/{}/{} generations={}/{}/{}/{}",
+                   direct->handle.ToString(), direct->identity.IsValid(),
+                   direct->handle.HasGeneration(), direct->source.IsStructurallyValid(),
+                   KODI::VIDEO::IsVideoColorOutputStateValid(direct->desiredOutput),
+                   static_cast<int>(direct->disposition), static_cast<int>(direct->execution),
+                   static_cast<int>(direct->safeFallbackExecution), direct->rendererGeneration,
+                   direct->rendererExecutionGeneration, direct->displayGeneration,
+                   direct->settingsGeneration);
+      }
+      qualifiedExecutionRejected = true;
+      submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                    RendererSubmissionDisposition::CALLER_RETAINED};
+    }
+  }
+
+  std::optional<KODI::VIDEO::OutputImageDescriptionContract> outputImageDescription;
+  if (submittingFrame.colorPolicy.outputEnvironment &&
+      submittingFrame.colorPolicy.outputEnvironment->range)
+  {
+    outputImageDescription = KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
+        submittingFrame.colorPolicy.desiredOutput,
+        *submittingFrame.colorPolicy.outputEnvironment->range);
+  }
+
+  const auto preparationDomain = KODI::VIDEO::ExpectedVideoGuiDomainContract(
+      submittingFrame.colorPolicy.desiredOutput.encoding,
+      submittingFrame.colorPolicy.desiredOutput.mode);
+  std::optional<KODI::WINDOWING::RuntimeOutputRequest> currentApplicationRequest;
+  if (preparationDomain)
+  {
+    const auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
+        CApplicationPresentationPolicy>();
+    currentApplicationRequest =
+        applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
+  }
+  const bool nativeSdrVideoRequest = preparationDomain &&
+                                     !preparationDomain->imageDescriptionResourceRequired &&
+                                     currentApplicationRequest &&
+                                     currentApplicationRequest->IsValid() &&
+                                     currentApplicationRequest->domain ==
+                                         KODI::WINDOWING::RuntimeOutputDomain::SDR &&
+                                     currentApplicationRequest->participants ==
+                                         KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
+  const bool pqVideoRequest =
+      preparationDomain && preparationDomain->imageDescriptionResourceRequired;
+  if (!qualifiedExecutionRejected && qualifiedExecution &&
+      (pqVideoRequest || nativeSdrVideoRequest) &&
+      qualifiedExecution->Identity() &&
+      qualifiedExecution->Identity()->epoch == submittingFrame.identity.epoch &&
+      qualifiedExecution->Identity()->sequence == submittingFrame.identity.sequence &&
+      qualifiedExecution->Identity()->timelineGeneration ==
+          submittingFrame.identity.timelineGeneration)
+  {
+    const auto* processRequest = qualifiedExecution->ProcessRequest();
+    if (processRequest && processRequest->outputProcessingIntent)
+    {
+      const auto applicationPolicy =
+          CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
+      currentApplicationRequest = applicationPolicy ? applicationPolicy->CurrentRequest()
+                                                    : std::nullopt;
+      if (!m_lastVideoOutputPreparationRequest ||
+          !m_lastVideoOutputPreparationRequest->outputProcessingIntent ||
+          *m_lastVideoOutputPreparationRequest->outputProcessingIntent !=
+              *processRequest->outputProcessingIntent ||
+          m_lastVideoOutputPreparationRequest->intentGeneration !=
+              processRequest->outputProcessingIntent->preparationIntentGeneration ||
+          !currentApplicationRequest ||
+          *currentApplicationRequest !=
+              processRequest->outputProcessingIntent->applicationRequest)
+      {
+        qualifiedExecutionRejected = true;
+        submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                      RendererSubmissionDisposition::CALLER_RETAINED};
+      }
+    }
+    else
+    {
+      KODI::VIDEO::VideoOutputPreparationRequest preparation;
+      preparation.sourceIdentity = submittingFrame.identity;
+      preparation.rendererLifecycleGeneration = submissionLifecycleGeneration;
+      preparation.rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
+      preparation.rendererPolicyGeneration = submittingFrame.colorPolicy.rendererGeneration;
+      preparation.displayPolicyGeneration = submittingFrame.colorPolicy.displayGeneration;
+      preparation.settingsPolicyGeneration = submittingFrame.colorPolicy.settingsGeneration;
+      preparation.desiredOutputState = submittingFrame.colorPolicy.desiredOutput;
+      preparation.desiredEncoding = submittingFrame.colorPolicy.desiredOutput.encoding;
+      preparation.desiredMode = submittingFrame.colorPolicy.desiredOutput.mode;
+      preparation.outputImageDescription = outputImageDescription;
+      if (currentApplicationRequest && currentApplicationRequest->IsValid())
+        preparation.applicationOutputRequest = currentApplicationRequest;
+
+      // A changed or unqualified preparation request is urgent. A source-only
+      // successor can be deferred only after the exact mailbox accepts it.
+      preparationRequiresImmediateOwner = true;
+      bool routinePreparationSuccessor = false;
+      if (!m_lastVideoOutputPreparationRequest ||
+          !preparation.SameIntent(*m_lastVideoOutputPreparationRequest))
+      {
+        if (m_videoOutputPreparationIntentGeneration !=
+            std::numeric_limits<uint64_t>::max())
+        {
+          ++m_videoOutputPreparationIntentGeneration;
+          if (m_videoOutputPreparationIntentGeneration == 0)
+            ++m_videoOutputPreparationIntentGeneration;
+          preparation.intentGeneration = m_videoOutputPreparationIntentGeneration;
+          m_lastVideoOutputPreparationRequest = preparation;
+        }
+      }
+      else
+      {
+        preparation.intentGeneration =
+            m_lastVideoOutputPreparationRequest->intentGeneration;
+        routinePreparationSuccessor = IsRoutineSdrPreparationSuccessor(
+            *m_lastVideoOutputPreparationRequest, preparation);
+      }
+
+      // SameIntent identifies the reusable output-preparation environment, not the exact
+      // source tuple that is eligible to consume it. Keep the authoritative request bound
+      // to this picture even when its environment reuses the same preparation generation.
+      if (preparation.IsValid())
+        m_lastVideoOutputPreparationRequest = preparation;
+
+      auto* const winSystem = CServiceBroker::GetWinSystem();
+      if (preparation.IsValid() && winSystem)
+      {
+        preparationRequestAccepted =
+            winSystem->OnVideoOutputPreparationRequested(preparation);
+        if (preparationRequestAccepted)
+        {
+          queuedPreparationRequest = preparation;
+          preparationRequiresImmediateOwner = !routinePreparationSuccessor;
+        }
+      }
+    }
+  }
+
+  // Direct-compatible PQ sources do not carry an output-processing intent. Supply the
+  // current exact application request only for the pending-runtime classifier; it grants no
+  // execution authority and the renderer still requires the staged candidate to carry the
+  // identical VIDEO_GUI request.
+  if (preparationDomain && preparationDomain->imageDescriptionResourceRequired &&
+      !currentApplicationRequest)
+  {
+    const auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
+        CApplicationPresentationPolicy>();
+    currentApplicationRequest =
+        applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
+  }
+
+  if (!qualifiedExecutionRejected)
+  {
+    signalSubmissionCalled = true;
+    signalSubmission = renderer->SubmitColorOutputSignalForRuntimeRequest(
+        submittingFrame.colorPolicy.desiredOutput,
+        outputImageDescription ? &*outputImageDescription : nullptr,
+        currentApplicationRequest ? &*currentApplicationRequest : nullptr);
+  }
+  const bool signalAccepted =
+      signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
+  const bool legacyDirectCompatibility =
+      directColorTransport &&
+      signalSubmission ==
+          KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
+  if (!qualifiedExecutionRejected && (signalAccepted || legacyDirectCompatibility))
+  {
+    const bool supportedVideoGuiCandidateOutput =
+        KODI::VIDEO::ExpectedVideoGuiDomainContract(
+            submittingFrame.colorPolicy.desiredOutput.encoding,
+            submittingFrame.colorPolicy.desiredOutput.mode)
+            .has_value();
+    const auto candidateScopeAtAdmission = supportedVideoGuiCandidateOutput
+                                               ? m_outputPreparationAuthority.CandidateScope()
+                                               : std::nullopt;
+    qualifiedExecutionAdmission = renderer->AdmitQualifiedExecution(*qualifiedExecution);
+    const auto& admission = *qualifiedExecutionAdmission;
+    const auto* executionIdentity = qualifiedExecution->Identity();
+    const auto* executionHandle = qualifiedExecution->Handle();
+    const bool exactAdmission = admission.IsAccepted() && executionIdentity && executionHandle &&
+                                admission.identity.epoch == executionIdentity->epoch &&
+                                admission.identity.sequence == executionIdentity->sequence &&
+                                admission.identity.timelineGeneration ==
+                                    executionIdentity->timelineGeneration &&
+                                admission.handle == *executionHandle &&
+                                admission.rendererGeneration ==
+                                    (qualifiedExecution->DirectAuthorization()
+                                         ? qualifiedExecution->DirectAuthorization()->rendererGeneration
+                                         : qualifiedExecution->ProcessRequest()->rendererGeneration) &&
+                                admission.rendererExecutionGeneration ==
+                                    qualifiedExecution->RendererExecutionGeneration();
+    if (!exactAdmission)
+    {
+      static const bool bobAdmissionDiagnosticEnabled = [] {
+        const char* const value = std::getenv("KODI_VULKAN_BOB_ADMISSION_DIAGNOSTIC");
+        return value && std::string_view{value} == "1";
+      }();
+      static std::atomic_flag loggedQualifiedAdmissionFailure = ATOMIC_FLAG_INIT;
+      if (bobAdmissionDiagnosticEnabled &&
+          !loggedQualifiedAdmissionFailure.test_and_set(std::memory_order_relaxed))
+      {
+        const auto* const direct = qualifiedExecution->DirectAuthorization();
+        const auto* const process = qualifiedExecution->ProcessRequest();
+        CLog::Log(
+            LOGERROR,
+            "RENDER-MANAGER-QUALIFIED-ADMISSION result=REJECTED source={}:{}:{} "
+            "handle={} admissionAccepted={} admissionDisposition={} admissionRejection={} "
+            "identityPresent={} identityMatch={} handlePresent={} handleMatch={} "
+            "rendererGeneration={}/{} rendererExecutionGeneration={}/{} "
+            "outputBindingPresent={} outputBindingValid={} fieldIntent={} fieldPair={} "
+            "fieldSequenceAvailability={} fieldTimestampAvailability={} outputEnvironment={}:{}",
+            picture.identity.epoch, picture.identity.sequence,
+            picture.identity.timelineGeneration, reservation.handle.ToString(),
+            admission.IsAccepted(), static_cast<int>(admission.disposition),
+            static_cast<int>(admission.rejection), executionIdentity != nullptr,
+            executionIdentity && executionIdentity->epoch == admission.identity.epoch &&
+                executionIdentity->sequence == admission.identity.sequence &&
+                executionIdentity->timelineGeneration ==
+                    admission.identity.timelineGeneration,
+            executionHandle != nullptr,
+            executionHandle && *executionHandle == admission.handle,
+            admission.rendererGeneration,
+            direct ? direct->rendererGeneration
+                   : process ? process->rendererGeneration : 0,
+            admission.rendererExecutionGeneration,
+            qualifiedExecution->RendererExecutionGeneration(),
+            admission.outputBinding.has_value(),
+            admission.outputBinding && admission.outputBinding->IsValid(),
+            static_cast<int>(fieldRequirement.deinterlace), fieldRequirement.fieldPairRequired,
+            static_cast<int>(fieldRequirement.fieldSequenceAvailability),
+            static_cast<int>(fieldRequirement.fieldTimestampAvailability),
+            direct && direct->outputEnvironment
+                ? direct->outputEnvironment->Identity().displayGeneration
+                : process && process->outputEnvironment
+                      ? process->outputEnvironment->Identity().displayGeneration
+                      : 0,
+            direct && direct->outputEnvironment
+                ? direct->outputEnvironment->Identity().settingsGeneration
+                : process && process->outputEnvironment
+                      ? process->outputEnvironment->Identity().settingsGeneration
+                      : 0);
+      }
+      const auto* const direct = qualifiedExecution->DirectAuthorization();
+      const auto* const mismatch = admission.outputEnvironmentMismatch
+                                       ? &*admission.outputEnvironmentMismatch
+                                       : nullptr;
+      if (admission.rejection ==
+              KODI::VIDEO::RendererQualifiedExecutionRejection::
+                  OUTPUT_ENVIRONMENT_IDENTITY_MISMATCH &&
+          direct && mismatch && currentApplicationRequest)
+      {
+        const auto winSystem = CServiceBroker::GetWinSystem();
+        runtimeTransitionPending =
+            winSystem && winSystem->IsPendingVideoOutputEnvironmentTransition(
+                             direct->ToRenderRequest(), *mismatch,
+                             *currentApplicationRequest);
+      }
+      graphOperationBusy =
+          admission.rejection ==
+          KODI::VIDEO::RendererQualifiedExecutionRejection::GRAPH_OPERATION_BUSY;
+      qualifiedExecutionRejected = true;
+      if (graphOperationBusy)
+      {
+        logVd5Admission("defer", "GRAPH_OPERATION_BUSY", signalAccepted ||
+                            legacyDirectCompatibility,
+                        false);
+        submission = {RendererSubmissionStatus::OPERATION_BUSY,
+                      RendererSubmissionDisposition::CALLER_RETAINED};
+      }
+      else if (runtimeTransitionPending)
+      {
+        logVd5Admission("defer", "EXACT_OUTPUT_ENVIRONMENT_TRANSITION_PENDING",
+                        signalAccepted || legacyDirectCompatibility, false);
+        submission = {RendererSubmissionStatus::RETRY_LATER,
+                      RendererSubmissionDisposition::CALLER_RETAINED};
+      }
+      else
+      {
+        logVd5Admission("reject", "QUALIFIED_EXECUTION_ADMISSION_REJECTED",
+                        signalAccepted || legacyDirectCompatibility, false);
+        submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                      RendererSubmissionDisposition::CALLER_RETAINED};
+      }
+    }
+    else
+    {
+      bool workTicketIssued = false;
+      const bool ticketRequired = admission.outputBinding.has_value();
+      if (ticketRequired && admission.outputBinding->IsValid() && qualifiedExecution)
+      {
+        std::unique_lock presentationLock(m_presentlock);
+        if (m_nextVideoWorkTicketIdentity != std::numeric_limits<uint64_t>::max() &&
+            handle.index > 0 && handle.index < m_QueueSize &&
+            m_slots[handle.index].state == RenderSlotState::SUBMITTING &&
+            m_slots[handle.index].presentation &&
+            m_slots[handle.index].presentation->handle == handle &&
+            m_slots[handle.index].presentation->identity == submittingFrame.identity &&
+            !m_slots[handle.index].presentation->workTicket)
+        {
+          const auto timelineGeneration = m_dvdClock.GetTimelineGeneration();
+          KODI::VIDEO::VideoPresentationWorkTicket ticket;
+          ticket.identity = {m_videoWorkTicketAuthorityGeneration,
+                             ++m_nextVideoWorkTicketIdentity};
+          ticket.source = submittingFrame.identity;
+          ticket.handle = handle;
+          ticket.timelineGeneration = timelineGeneration;
+          ticket.schedulerLifecycleGeneration = m_schedulerLifecycleGeneration;
+          ticket.rendererLifecycleGeneration = submissionLifecycleGeneration;
+          ticket.rendererExecutionGeneration = admission.rendererExecutionGeneration;
+          ticket.runtimeOwnerIdentity = admission.outputBinding->owner.value;
+          ticket.runtimeGeneration = admission.outputBinding->runtimeGeneration;
+          ticket.executionContextGeneration =
+              admission.outputBinding->executionContextGeneration;
+          ticket.presentationTargetGeneration =
+              admission.outputBinding->presentationGeneration.value;
+          ticket.presentationTargetIdentity = admission.outputBinding->presentationIdentity;
+          ticket.outputPolicyAuthorityIdentity =
+              admission.outputBinding->outputPolicy.authorityIdentity;
+          ticket.outputPolicyGeneration = admission.outputBinding->outputPolicy.generation;
+          ticket.rendererPolicyGeneration = submittingFrame.colorPolicy.rendererGeneration;
+          ticket.displayPolicyGeneration = submittingFrame.colorPolicy.displayGeneration;
+          ticket.settingsPolicyGeneration = submittingFrame.colorPolicy.settingsGeneration;
+          if (ticket.IsValid() && ticket.timelineGeneration == timelineGeneration &&
+              ticket.source.timelineGeneration == timelineGeneration)
+          {
+            submittingFrame.workTicket = ticket;
+            m_slots[handle.index].presentation = submittingFrame;
+            qualifiedExecution->contributors.presentationWorkTicket = ticket;
+            workTicketIssued = true;
+          }
+        }
+      }
+
+      if (ticketRequired && !workTicketIssued)
+      {
+        qualifiedExecutionRejected = true;
+        submission = {RendererSubmissionStatus::STALE_HANDLE,
+                      RendererSubmissionDisposition::CALLER_RETAINED};
+      }
+
+      if (supportedVideoGuiCandidateOutput && candidateScopeAtAdmission &&
+          admission.outputBinding &&
+          candidateScopeAtAdmission->sourceIdentity.epoch == submittingFrame.identity.epoch &&
+          candidateScopeAtAdmission->sourceIdentity.timelineGeneration ==
+              submittingFrame.identity.timelineGeneration &&
+          candidateScopeAtAdmission->sourceIdentity.sequence <=
+              submittingFrame.identity.sequence)
+      {
+        KODI::VIDEO::CandidateFrameExecutionAuthorization authorization{
+            *candidateScopeAtAdmission,
+            *admission.outputBinding,
+            submittingFrame.identity,
+            submittingFrame.handle,
+            submissionLifecycleGeneration,
+            admission.rendererGeneration,
+            admission.rendererExecutionGeneration,
+            submittingFrame.colorPolicy.outputProcessingIntent};
+        if (authorization.IsValid())
+          candidateFrameExecutionAuthorization = std::move(authorization);
+      }
+      if (!ticketRequired || workTicketIssued)
+      {
+        logVd5Admission("submit", "none", true, true);
+        submitVideoPictureCalled = true;
+        PublishSourceLifetimeAuthorityLocked(
+            renderer,
+            {submittingFrame.identity.epoch, m_dvdClock.GetTimelineGeneration()},
+            "FRAME_SUBMIT",
+            "DECODED_PICTURE");
+        recordSubmissionStage(
+            6, submittingFrame.workTicket ?
+                   submittingFrame.workTicket->identity.authorityGeneration : 0,
+            submittingFrame.workTicket ? submittingFrame.workTicket->identity.value : 0);
+        submission = renderer->SubmitVideoPicture(
+            picture, handle, *qualifiedExecution, std::move(*qualifiedExecutionAdmission));
+        recordSubmissionStage(
+            7, submittingFrame.workTicket ?
+                   submittingFrame.workTicket->identity.authorityGeneration : 0,
+            submittingFrame.workTicket ? submittingFrame.workTicket->identity.value : 0);
+        // Submission can overlap a seek. Refresh from the clock after the
+        // backend call as well, so a timeline invalidation that occurred
+        // while work was being accepted revokes later completion publication
+        // even before presentation selection catches up.
+        PublishSourceLifetimeAuthorityLocked(
+            renderer,
+            {submittingFrame.identity.epoch, m_dvdClock.GetTimelineGeneration()},
+            "FRAME_SUBMIT",
+            "POST_SUBMIT_REFRESH");
+      }
+    }
+  }
+  else if (!qualifiedExecutionRejected)
+  {
+    const auto* const executionIdentity =
+        qualifiedExecution ? qualifiedExecution->Identity() : nullptr;
+    const bool exactPendingVideoGuiRequest =
+        currentApplicationRequest && currentApplicationRequest->IsValid() &&
+        ((submittingFrame.colorPolicy.desiredOutput.encoding ==
+              KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+          currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR) ||
+         (submittingFrame.colorPolicy.desiredOutput.encoding ==
+              KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+          currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR)) &&
+        currentApplicationRequest->participants ==
+            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+        KODI::VIDEO::ExpectedVideoGuiDomainContract(
+            submittingFrame.colorPolicy.desiredOutput.encoding,
+            submittingFrame.colorPolicy.desiredOutput.mode)
+            .has_value() &&
+        KODI::VIDEO::IsVideoColorOutputStateValid(
+            submittingFrame.colorPolicy.desiredOutput);
+    const bool exactQueuedPreparation =
+        preparationRequestAccepted && queuedPreparationRequest &&
+        queuedPreparationRequest->IsValid() &&
+        queuedPreparationRequest->sourceIdentity == submittingFrame.identity &&
+        queuedPreparationRequest->rendererLifecycleGeneration ==
+            submissionLifecycleGeneration &&
+        queuedPreparationRequest->rendererExecutionGeneration ==
+            renderer->GetRendererExecutionGeneration() &&
+        queuedPreparationRequest->rendererPolicyGeneration ==
+            submittingFrame.colorPolicy.rendererGeneration &&
+        queuedPreparationRequest->displayPolicyGeneration ==
+            submittingFrame.colorPolicy.displayGeneration &&
+        queuedPreparationRequest->settingsPolicyGeneration ==
+            submittingFrame.colorPolicy.settingsGeneration &&
+        queuedPreparationRequest->desiredEncoding ==
+            submittingFrame.colorPolicy.desiredOutput.encoding &&
+        queuedPreparationRequest->desiredMode ==
+            submittingFrame.colorPolicy.desiredOutput.mode &&
+        queuedPreparationRequest->applicationOutputRequest == currentApplicationRequest &&
+        outputImageDescription && queuedPreparationRequest->outputImageDescription &&
+        KODI::VIDEO::HasSameOutputImageDescriptionContract(
+            *queuedPreparationRequest->outputImageDescription, *outputImageDescription) &&
+        m_lastVideoOutputPreparationRequest == queuedPreparationRequest &&
+        currentApplicationRequest && currentApplicationRequest->IsValid() &&
+        currentApplicationRequest->participants ==
+            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
+        ((submittingFrame.colorPolicy.desiredOutput.encoding ==
+              KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
+          currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR) ||
+         (submittingFrame.colorPolicy.desiredOutput.encoding ==
+              KODI::VIDEO::OutputEncoding::SDR_BT709 &&
+          currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR));
+    const auto applicationPolicy =
+        CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
+    const bool applicationRequestStillCurrent =
+        applicationPolicy && applicationPolicy->CurrentRequest() == currentApplicationRequest;
+    runtimeTransitionPending =
+        !qualifiedExecutionRejected &&
+        signalSubmission ==
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::MATCHING_RUNTIME_PENDING &&
+        exactPendingVideoGuiRequest &&
+        qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
+        executionIdentity && *executionIdentity == submittingFrame.identity;
+    runtimePreparationPending =
+        !qualifiedExecutionRejected && signalSubmission ==
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED &&
+        exactPendingVideoGuiRequest && exactQueuedPreparation && applicationRequestStillCurrent &&
+        qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
+        executionIdentity && *executionIdentity == submittingFrame.identity;
+    // The application policy can still describe the predecessor content while the window
+    // system owner has not consumed this picture's exact source requirement. This occurs
+    // during video-output replacement as well as GUI-only startup: for example, an HDR
+    // VIDEO_GUI request can remain current while the first SDR picture publishes its
+    // requirement. Retain only that exact picture/publication and generation tuple while
+    // the sampled request is still current and the policy content has not caught up. This
+    // grants no execution or presentation authority; the retry re-enters normal admission
+    // after the owner advances the output request.
+    // m_lastRuntimeContentRequirementPublication is guarded by m_rendererLifecycleMutex,
+    // which this scope holds. Do not query the window-system mailbox here: its owner takes
+    // its mailbox mutex before m_rendererLifecycleMutex.
+    const auto& contentRequirementPublication = m_lastRuntimeContentRequirementPublication;
+    const bool exactContentRequirementPublication =
+        contentRequirementPublication && contentRequirementPublication->IsValid() &&
+        contentRequirementPublication->sourceEpoch == submittingFrame.identity.epoch &&
+        contentRequirementPublication->sourceSequence == submittingFrame.identity.sequence &&
+        contentRequirementPublication->timelineGeneration ==
+            submittingFrame.identity.timelineGeneration &&
+        contentRequirementPublication->rendererLifecycleGeneration ==
+            submissionLifecycleGeneration &&
+        contentRequirementPublication->rendererExecutionGeneration ==
+            renderer->GetRendererExecutionGeneration() &&
+        contentRequirementPublication->rendererPolicyGeneration ==
+            submittingFrame.colorPolicy.rendererGeneration &&
+        contentRequirementPublication->displayPolicyGeneration ==
+            submittingFrame.colorPolicy.displayGeneration &&
+        contentRequirementPublication->settingsPolicyGeneration ==
+            submittingFrame.colorPolicy.settingsGeneration;
+    const bool applicationRequestAwaitsContentRequirement =
+        currentApplicationRequest && currentApplicationRequest->IsValid() &&
+        contentRequirementPublication && applicationRequestStillCurrent &&
+        applicationPolicy &&
+        applicationPolicy->GetContentRequirement() !=
+            contentRequirementPublication->requirement;
+    const bool contentRequirementPending =
+        !qualifiedExecutionRejected && signalSubmission ==
+            KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED &&
+        exactContentRequirementPublication && applicationRequestAwaitsContentRequirement &&
+        KODI::VIDEO::ExpectedVideoGuiDomainContract(
+            submittingFrame.colorPolicy.desiredOutput.encoding,
+            submittingFrame.colorPolicy.desiredOutput.mode)
+            .has_value() &&
+        KODI::VIDEO::IsVideoColorOutputStateValid(
+            submittingFrame.colorPolicy.desiredOutput);
+    if (contentRequirementPending)
+    {
+      CLog::LogF(LOGDEBUG,
+                 "RUNTIME-PREPARATION-RETAIN reason=CONTENT_REQUIREMENT_UNCONSUMED "
+                 "frame={}:{}:{} publication={} applicationRequest={}",
+                 submittingFrame.identity.epoch, submittingFrame.identity.sequence,
+                 submittingFrame.identity.timelineGeneration,
+                 contentRequirementPublication->publicationGeneration,
+                 currentApplicationRequest->generation);
+      runtimePreparationPending = true;
+    }
+    if (runtimePreparationPending)
+    {
+      logVd5Admission("defer",
+                      contentRequirementPending ? "CONTENT_REQUIREMENT_UNCONSUMED"
+                                                : "EXACT_OUTPUT_PREPARATION_QUEUED",
+                      true, false);
+      submission = {RendererSubmissionStatus::RETRY_LATER,
+                    RendererSubmissionDisposition::CALLER_RETAINED};
+    }
+    else if (runtimeTransitionPending)
+    {
+      logVd5Admission("defer", "MATCHING_OUTPUT_RUNTIME_PENDING", true, false);
+      submission = {RendererSubmissionStatus::RETRY_LATER,
+                    RendererSubmissionDisposition::CALLER_RETAINED};
+    }
+    else
+    {
+      logVd5Admission("reject",
+                      qualifiedExecutionRejected ? "QUALIFIED_EXECUTION_REJECTED"
+                      : !signalAccepted && !legacyDirectCompatibility
+                          ? "OUTPUT_SIGNAL_REJECTED"
+                          : "QUALIFIED_EXECUTION_UNAVAILABLE",
+                      signalAccepted || legacyDirectCompatibility, false);
+      submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
+                    RendererSubmissionDisposition::CALLER_RETAINED};
+    }
+  }
+}
+
 CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
     const VideoPicture& picture,
     volatile std::atomic_bool& bStop,
@@ -15068,12 +15739,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   const auto recordSubmissionStage = [&](uint16_t stage,
                                         uint64_t ticketAuthority = 0,
                                         uint64_t ticketValue = 0) noexcept {
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::RENDER_MANAGER,
-        KODI::UTILS::FlightEvent::STATE, stage, 31,
-        {picture.identity.epoch, picture.identity.sequence,
-         picture.identity.timelineGeneration, static_cast<uint64_t>(reservation.handle.index),
-         reservation.handle.generation, ticketAuthority, ticketValue, 0, 0, 0, 0, 0});
+    RecordPictureSubmissionStage(picture, reservation, stage, ticketAuthority, ticketValue);
   };
   recordSubmissionStage(1);
   std::unique_lock lock(m_presentlock);
@@ -15112,15 +15778,8 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
   const auto logVd5Admission = [&](const char* result, const char* reason,
                                    bool outputQualified, bool executionQualified)
   {
-    if (!picture.vulkanDecodedPicture || vd5AdmissionLogged)
-      return;
-    vd5AdmissionLogged = true;
-    KODI_VIDEO_DIAGNOSTIC_LOGF(
-        LOGINFO,
-        "VULKAN-DECODE-RM-ADMISSION frame={}:{}:{} handle={} carrier=true outputQualified={} "
-        "executionQualified={} result={} reason={}",
-        picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration,
-        reservation.handle.ToString(), outputQualified, executionQualified, result, reason);
+    LogVulkanDecodeAdmission(picture, reservation, vd5AdmissionLogged, result, reason,
+                             outputQualified, executionQualified);
   };
 
   const auto rejectSubmission =
@@ -15558,599 +16217,34 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
 
     if (renderer)
     {
-      wantsDoublePass = renderer->WantsDoublePass();
-
-      const auto resolvedFieldRequirement = progressiveFieldRequirement
-          ? progressiveFieldRequirement
-          : KODI::VIDEO::MakeResolvedVideoFieldProcessingRequirement(
-                picture.sourceScanState, picture.executionScanState, picture.sourceTemporalState,
-                fieldDeinterlaceIntent, wantsDoublePass, picture.identity, exactFramePtsTicks);
-      if (!resolvedFieldRequirement || !executionScanMode ||
-          !resolvedFieldRequirement->IsStructurallyValidFor(picture.identity,
-                                                            *executionScanMode) ||
-          (resolvedFieldRequirement->deinterlace ==
-               KODI::VIDEO::VideoScanDeinterlaceIntent::RENDER_BOB &&
-           !resolvedFieldRequirement->HasCompleteRequiredFieldFacts()))
-      {
-        qualifiedExecutionRejected = true;
-        submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                      RendererSubmissionDisposition::CALLER_RETAINED};
-      }
-      else
-      {
-        fieldRequirement = *resolvedFieldRequirement;
-        submittingFrame.fieldRequirement = fieldRequirement;
-        if (qualifiedExecution)
-        {
-          if (auto* process = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(
-                  &qualifiedExecution->value))
-            process->fieldRequirement = fieldRequirement;
-          else if (auto* direct = std::get_if<
-                       KODI::VIDEO::DirectVideoExecutionAuthorization>(
-                       &qualifiedExecution->value))
-            direct->fieldRequirement = fieldRequirement;
-        }
-      }
-
-      if (qualifiedExecution && !qualifiedExecutionRejected)
-      {
-        if (auto* direct = std::get_if<KODI::VIDEO::DirectVideoExecutionAuthorization>(
-                &qualifiedExecution->value))
-          direct->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
-        else if (auto* process = std::get_if<KODI::VIDEO::VideoColorRenderRequest>(
-                     &qualifiedExecution->value))
-          process->rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
-
-        const auto* process = qualifiedExecution->ProcessRequest();
-        if (!qualifiedExecution->IsGenerationQualified() ||
-            (process && !KODI::VIDEO::ValidateVideoColorRenderRequestTransportFieldAware(
-                            *process, submittingFrame.handle, submittingFrame.identity)))
-        {
-          if (const auto* direct = qualifiedExecution->DirectAuthorization())
-          {
-            CLog::LogF(LOGDEBUG,
-                       "COLOR-POLICY direct transport rejected before admission handle={} "
-                       "identityValid={} handleValid={} sourceValid={} outputValid={} "
-                       "policy={}/{}/{} generations={}/{}/{}/{}",
-                       direct->handle.ToString(), direct->identity.IsValid(),
-                       direct->handle.HasGeneration(), direct->source.IsStructurallyValid(),
-                       KODI::VIDEO::IsVideoColorOutputStateValid(direct->desiredOutput),
-                       static_cast<int>(direct->disposition), static_cast<int>(direct->execution),
-                       static_cast<int>(direct->safeFallbackExecution), direct->rendererGeneration,
-                       direct->rendererExecutionGeneration, direct->displayGeneration,
-                       direct->settingsGeneration);
-          }
-          qualifiedExecutionRejected = true;
-          submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                        RendererSubmissionDisposition::CALLER_RETAINED};
-        }
-      }
-
-      std::optional<KODI::VIDEO::OutputImageDescriptionContract> outputImageDescription;
-      if (submittingFrame.colorPolicy.outputEnvironment &&
-          submittingFrame.colorPolicy.outputEnvironment->range)
-      {
-        outputImageDescription = KODI::VIDEO::BuildOutputImageDescriptionPreparationContract(
-            submittingFrame.colorPolicy.desiredOutput,
-            *submittingFrame.colorPolicy.outputEnvironment->range);
-      }
-
-      const auto preparationDomain = KODI::VIDEO::ExpectedVideoGuiDomainContract(
-          submittingFrame.colorPolicy.desiredOutput.encoding,
-          submittingFrame.colorPolicy.desiredOutput.mode);
-      std::optional<KODI::WINDOWING::RuntimeOutputRequest> currentApplicationRequest;
-      if (preparationDomain)
-      {
-        const auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
-            CApplicationPresentationPolicy>();
-        currentApplicationRequest =
-            applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
-      }
-      const bool nativeSdrVideoRequest = preparationDomain &&
-                                         !preparationDomain->imageDescriptionResourceRequired &&
-                                         currentApplicationRequest &&
-                                         currentApplicationRequest->IsValid() &&
-                                         currentApplicationRequest->domain ==
-                                             KODI::WINDOWING::RuntimeOutputDomain::SDR &&
-                                         currentApplicationRequest->participants ==
-                                             KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI;
-      const bool pqVideoRequest =
-          preparationDomain && preparationDomain->imageDescriptionResourceRequired;
-      if (!qualifiedExecutionRejected && qualifiedExecution &&
-          (pqVideoRequest || nativeSdrVideoRequest) &&
-          qualifiedExecution->Identity() &&
-          qualifiedExecution->Identity()->epoch == submittingFrame.identity.epoch &&
-          qualifiedExecution->Identity()->sequence == submittingFrame.identity.sequence &&
-          qualifiedExecution->Identity()->timelineGeneration ==
-              submittingFrame.identity.timelineGeneration)
-      {
-        const auto* processRequest = qualifiedExecution->ProcessRequest();
-        if (processRequest && processRequest->outputProcessingIntent)
-        {
-          const auto applicationPolicy =
-              CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
-          currentApplicationRequest = applicationPolicy ? applicationPolicy->CurrentRequest()
-                                                        : std::nullopt;
-          if (!m_lastVideoOutputPreparationRequest ||
-              !m_lastVideoOutputPreparationRequest->outputProcessingIntent ||
-              *m_lastVideoOutputPreparationRequest->outputProcessingIntent !=
-                  *processRequest->outputProcessingIntent ||
-              m_lastVideoOutputPreparationRequest->intentGeneration !=
-                  processRequest->outputProcessingIntent->preparationIntentGeneration ||
-              !currentApplicationRequest ||
-              *currentApplicationRequest !=
-                  processRequest->outputProcessingIntent->applicationRequest)
-          {
-            qualifiedExecutionRejected = true;
-            submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                          RendererSubmissionDisposition::CALLER_RETAINED};
-          }
-        }
-        else
-        {
-          KODI::VIDEO::VideoOutputPreparationRequest preparation;
-          preparation.sourceIdentity = submittingFrame.identity;
-          preparation.rendererLifecycleGeneration = submissionLifecycleGeneration;
-          preparation.rendererExecutionGeneration = renderer->GetRendererExecutionGeneration();
-          preparation.rendererPolicyGeneration = submittingFrame.colorPolicy.rendererGeneration;
-          preparation.displayPolicyGeneration = submittingFrame.colorPolicy.displayGeneration;
-          preparation.settingsPolicyGeneration = submittingFrame.colorPolicy.settingsGeneration;
-          preparation.desiredOutputState = submittingFrame.colorPolicy.desiredOutput;
-          preparation.desiredEncoding = submittingFrame.colorPolicy.desiredOutput.encoding;
-          preparation.desiredMode = submittingFrame.colorPolicy.desiredOutput.mode;
-          preparation.outputImageDescription = outputImageDescription;
-          if (currentApplicationRequest && currentApplicationRequest->IsValid())
-            preparation.applicationOutputRequest = currentApplicationRequest;
-
-          // A changed or unqualified preparation request is urgent. A source-only
-          // successor can be deferred only after the exact mailbox accepts it.
-          preparationRequiresImmediateOwner = true;
-          bool routinePreparationSuccessor = false;
-          if (!m_lastVideoOutputPreparationRequest ||
-              !preparation.SameIntent(*m_lastVideoOutputPreparationRequest))
-          {
-            if (m_videoOutputPreparationIntentGeneration !=
-                std::numeric_limits<uint64_t>::max())
-            {
-              ++m_videoOutputPreparationIntentGeneration;
-              if (m_videoOutputPreparationIntentGeneration == 0)
-                ++m_videoOutputPreparationIntentGeneration;
-              preparation.intentGeneration = m_videoOutputPreparationIntentGeneration;
-              m_lastVideoOutputPreparationRequest = preparation;
-            }
-          }
-          else
-          {
-            preparation.intentGeneration =
-                m_lastVideoOutputPreparationRequest->intentGeneration;
-            routinePreparationSuccessor = IsRoutineSdrPreparationSuccessor(
-                *m_lastVideoOutputPreparationRequest, preparation);
-          }
-
-          // SameIntent identifies the reusable output-preparation environment, not the exact
-          // source tuple that is eligible to consume it. Keep the authoritative request bound
-          // to this picture even when its environment reuses the same preparation generation.
-          if (preparation.IsValid())
-            m_lastVideoOutputPreparationRequest = preparation;
-
-          auto* const winSystem = CServiceBroker::GetWinSystem();
-          if (preparation.IsValid() && winSystem)
-          {
-            preparationRequestAccepted =
-                winSystem->OnVideoOutputPreparationRequested(preparation);
-            if (preparationRequestAccepted)
-            {
-              queuedPreparationRequest = preparation;
-              preparationRequiresImmediateOwner = !routinePreparationSuccessor;
-            }
-          }
-        }
-      }
-
-      // Direct-compatible PQ sources do not carry an output-processing intent. Supply the
-      // current exact application request only for the pending-runtime classifier; it grants no
-      // execution authority and the renderer still requires the staged candidate to carry the
-      // identical VIDEO_GUI request.
-      if (preparationDomain && preparationDomain->imageDescriptionResourceRequired &&
-          !currentApplicationRequest)
-      {
-        const auto applicationPolicy = CServiceBroker::GetAppComponents().GetComponent<
-            CApplicationPresentationPolicy>();
-        currentApplicationRequest =
-            applicationPolicy ? applicationPolicy->CurrentRequest() : std::nullopt;
-      }
-
-      if (!qualifiedExecutionRejected)
-      {
-        signalSubmissionCalled = true;
-        signalSubmission = renderer->SubmitColorOutputSignalForRuntimeRequest(
-            submittingFrame.colorPolicy.desiredOutput,
-            outputImageDescription ? &*outputImageDescription : nullptr,
-            currentApplicationRequest ? &*currentApplicationRequest : nullptr);
-      }
-      const bool signalAccepted =
-          signalSubmission == KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED;
-      const bool legacyDirectCompatibility =
-          directColorTransport &&
-          signalSubmission ==
-              KODI::VIDEO::ColorOutputSignalSubmissionStatus::UNSUPPORTED_COMPATIBILITY_PATH;
-      if (!qualifiedExecutionRejected && (signalAccepted || legacyDirectCompatibility))
-      {
-        const bool supportedVideoGuiCandidateOutput =
-            KODI::VIDEO::ExpectedVideoGuiDomainContract(
-                submittingFrame.colorPolicy.desiredOutput.encoding,
-                submittingFrame.colorPolicy.desiredOutput.mode)
-                .has_value();
-        const auto candidateScopeAtAdmission = supportedVideoGuiCandidateOutput
-                                                   ? m_outputPreparationAuthority.CandidateScope()
-                                                   : std::nullopt;
-        qualifiedExecutionAdmission = renderer->AdmitQualifiedExecution(*qualifiedExecution);
-        const auto& admission = *qualifiedExecutionAdmission;
-        const auto* executionIdentity = qualifiedExecution->Identity();
-        const auto* executionHandle = qualifiedExecution->Handle();
-        const bool exactAdmission = admission.IsAccepted() && executionIdentity && executionHandle &&
-                                    admission.identity.epoch == executionIdentity->epoch &&
-                                    admission.identity.sequence == executionIdentity->sequence &&
-                                    admission.identity.timelineGeneration ==
-                                        executionIdentity->timelineGeneration &&
-                                    admission.handle == *executionHandle &&
-                                    admission.rendererGeneration ==
-                                        (qualifiedExecution->DirectAuthorization()
-                                             ? qualifiedExecution->DirectAuthorization()->rendererGeneration
-                                             : qualifiedExecution->ProcessRequest()->rendererGeneration) &&
-                                    admission.rendererExecutionGeneration ==
-                                        qualifiedExecution->RendererExecutionGeneration();
-        if (!exactAdmission)
-        {
-          static const bool bobAdmissionDiagnosticEnabled = [] {
-            const char* const value = std::getenv("KODI_VULKAN_BOB_ADMISSION_DIAGNOSTIC");
-            return value && std::string_view{value} == "1";
-          }();
-          static std::atomic_flag loggedQualifiedAdmissionFailure = ATOMIC_FLAG_INIT;
-          if (bobAdmissionDiagnosticEnabled &&
-              !loggedQualifiedAdmissionFailure.test_and_set(std::memory_order_relaxed))
-          {
-            const auto* const direct = qualifiedExecution->DirectAuthorization();
-            const auto* const process = qualifiedExecution->ProcessRequest();
-            CLog::Log(
-                LOGERROR,
-                "RENDER-MANAGER-QUALIFIED-ADMISSION result=REJECTED source={}:{}:{} "
-                "handle={} admissionAccepted={} admissionDisposition={} admissionRejection={} "
-                "identityPresent={} identityMatch={} handlePresent={} handleMatch={} "
-                "rendererGeneration={}/{} rendererExecutionGeneration={}/{} "
-                "outputBindingPresent={} outputBindingValid={} fieldIntent={} fieldPair={} "
-                "fieldSequenceAvailability={} fieldTimestampAvailability={} outputEnvironment={}:{}",
-                picture.identity.epoch, picture.identity.sequence,
-                picture.identity.timelineGeneration, reservation.handle.ToString(),
-                admission.IsAccepted(), static_cast<int>(admission.disposition),
-                static_cast<int>(admission.rejection), executionIdentity != nullptr,
-                executionIdentity && executionIdentity->epoch == admission.identity.epoch &&
-                    executionIdentity->sequence == admission.identity.sequence &&
-                    executionIdentity->timelineGeneration ==
-                        admission.identity.timelineGeneration,
-                executionHandle != nullptr,
-                executionHandle && *executionHandle == admission.handle,
-                admission.rendererGeneration,
-                direct ? direct->rendererGeneration
-                       : process ? process->rendererGeneration : 0,
-                admission.rendererExecutionGeneration,
-                qualifiedExecution->RendererExecutionGeneration(),
-                admission.outputBinding.has_value(),
-                admission.outputBinding && admission.outputBinding->IsValid(),
-                static_cast<int>(fieldRequirement.deinterlace), fieldRequirement.fieldPairRequired,
-                static_cast<int>(fieldRequirement.fieldSequenceAvailability),
-                static_cast<int>(fieldRequirement.fieldTimestampAvailability),
-                direct && direct->outputEnvironment
-                    ? direct->outputEnvironment->Identity().displayGeneration
-                    : process && process->outputEnvironment
-                          ? process->outputEnvironment->Identity().displayGeneration
-                          : 0,
-                direct && direct->outputEnvironment
-                    ? direct->outputEnvironment->Identity().settingsGeneration
-                    : process && process->outputEnvironment
-                          ? process->outputEnvironment->Identity().settingsGeneration
-                          : 0);
-          }
-          const auto* const direct = qualifiedExecution->DirectAuthorization();
-          const auto* const mismatch = admission.outputEnvironmentMismatch
-                                           ? &*admission.outputEnvironmentMismatch
-                                           : nullptr;
-          if (admission.rejection ==
-                  KODI::VIDEO::RendererQualifiedExecutionRejection::
-                      OUTPUT_ENVIRONMENT_IDENTITY_MISMATCH &&
-              direct && mismatch && currentApplicationRequest)
-          {
-            const auto winSystem = CServiceBroker::GetWinSystem();
-            runtimeTransitionPending =
-                winSystem && winSystem->IsPendingVideoOutputEnvironmentTransition(
-                                 direct->ToRenderRequest(), *mismatch,
-                                 *currentApplicationRequest);
-          }
-          graphOperationBusy =
-              admission.rejection ==
-              KODI::VIDEO::RendererQualifiedExecutionRejection::GRAPH_OPERATION_BUSY;
-          qualifiedExecutionRejected = true;
-          if (graphOperationBusy)
-          {
-            logVd5Admission("defer", "GRAPH_OPERATION_BUSY", signalAccepted ||
-                                legacyDirectCompatibility,
-                            false);
-            submission = {RendererSubmissionStatus::OPERATION_BUSY,
-                          RendererSubmissionDisposition::CALLER_RETAINED};
-          }
-          else if (runtimeTransitionPending)
-          {
-            logVd5Admission("defer", "EXACT_OUTPUT_ENVIRONMENT_TRANSITION_PENDING",
-                            signalAccepted || legacyDirectCompatibility, false);
-            submission = {RendererSubmissionStatus::RETRY_LATER,
-                          RendererSubmissionDisposition::CALLER_RETAINED};
-          }
-          else
-          {
-            logVd5Admission("reject", "QUALIFIED_EXECUTION_ADMISSION_REJECTED",
-                            signalAccepted || legacyDirectCompatibility, false);
-            submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                          RendererSubmissionDisposition::CALLER_RETAINED};
-          }
-        }
-        else
-        {
-          bool workTicketIssued = false;
-          const bool ticketRequired = admission.outputBinding.has_value();
-          if (ticketRequired && admission.outputBinding->IsValid() && qualifiedExecution)
-          {
-            std::unique_lock presentationLock(m_presentlock);
-            if (m_nextVideoWorkTicketIdentity != std::numeric_limits<uint64_t>::max() &&
-                handle.index > 0 && handle.index < m_QueueSize &&
-                m_slots[handle.index].state == RenderSlotState::SUBMITTING &&
-                m_slots[handle.index].presentation &&
-                m_slots[handle.index].presentation->handle == handle &&
-                m_slots[handle.index].presentation->identity == submittingFrame.identity &&
-                !m_slots[handle.index].presentation->workTicket)
-            {
-              const auto timelineGeneration = m_dvdClock.GetTimelineGeneration();
-              KODI::VIDEO::VideoPresentationWorkTicket ticket;
-              ticket.identity = {m_videoWorkTicketAuthorityGeneration,
-                                 ++m_nextVideoWorkTicketIdentity};
-              ticket.source = submittingFrame.identity;
-              ticket.handle = handle;
-              ticket.timelineGeneration = timelineGeneration;
-              ticket.schedulerLifecycleGeneration = m_schedulerLifecycleGeneration;
-              ticket.rendererLifecycleGeneration = submissionLifecycleGeneration;
-              ticket.rendererExecutionGeneration = admission.rendererExecutionGeneration;
-              ticket.runtimeOwnerIdentity = admission.outputBinding->owner.value;
-              ticket.runtimeGeneration = admission.outputBinding->runtimeGeneration;
-              ticket.executionContextGeneration =
-                  admission.outputBinding->executionContextGeneration;
-              ticket.presentationTargetGeneration =
-                  admission.outputBinding->presentationGeneration.value;
-              ticket.presentationTargetIdentity = admission.outputBinding->presentationIdentity;
-              ticket.outputPolicyAuthorityIdentity =
-                  admission.outputBinding->outputPolicy.authorityIdentity;
-              ticket.outputPolicyGeneration = admission.outputBinding->outputPolicy.generation;
-              ticket.rendererPolicyGeneration = submittingFrame.colorPolicy.rendererGeneration;
-              ticket.displayPolicyGeneration = submittingFrame.colorPolicy.displayGeneration;
-              ticket.settingsPolicyGeneration = submittingFrame.colorPolicy.settingsGeneration;
-              if (ticket.IsValid() && ticket.timelineGeneration == timelineGeneration &&
-                  ticket.source.timelineGeneration == timelineGeneration)
-              {
-                submittingFrame.workTicket = ticket;
-                m_slots[handle.index].presentation = submittingFrame;
-                qualifiedExecution->contributors.presentationWorkTicket = ticket;
-                workTicketIssued = true;
-              }
-            }
-          }
-
-          if (ticketRequired && !workTicketIssued)
-          {
-            qualifiedExecutionRejected = true;
-            submission = {RendererSubmissionStatus::STALE_HANDLE,
-                          RendererSubmissionDisposition::CALLER_RETAINED};
-          }
-
-          if (supportedVideoGuiCandidateOutput && candidateScopeAtAdmission &&
-              admission.outputBinding &&
-              candidateScopeAtAdmission->sourceIdentity.epoch == submittingFrame.identity.epoch &&
-              candidateScopeAtAdmission->sourceIdentity.timelineGeneration ==
-                  submittingFrame.identity.timelineGeneration &&
-              candidateScopeAtAdmission->sourceIdentity.sequence <=
-                  submittingFrame.identity.sequence)
-          {
-            KODI::VIDEO::CandidateFrameExecutionAuthorization authorization{
-                *candidateScopeAtAdmission,
-                *admission.outputBinding,
-                submittingFrame.identity,
-                submittingFrame.handle,
-                submissionLifecycleGeneration,
-                admission.rendererGeneration,
-                admission.rendererExecutionGeneration,
-                submittingFrame.colorPolicy.outputProcessingIntent};
-            if (authorization.IsValid())
-              candidateFrameExecutionAuthorization = std::move(authorization);
-          }
-          if (!ticketRequired || workTicketIssued)
-          {
-            logVd5Admission("submit", "none", true, true);
-            submitVideoPictureCalled = true;
-            PublishSourceLifetimeAuthorityLocked(
-                renderer,
-                {submittingFrame.identity.epoch, m_dvdClock.GetTimelineGeneration()},
-                "FRAME_SUBMIT",
-                "DECODED_PICTURE");
-            recordSubmissionStage(
-                6, submittingFrame.workTicket ?
-                       submittingFrame.workTicket->identity.authorityGeneration : 0,
-                submittingFrame.workTicket ? submittingFrame.workTicket->identity.value : 0);
-            submission = renderer->SubmitVideoPicture(
-                picture, handle, *qualifiedExecution, std::move(*qualifiedExecutionAdmission));
-            recordSubmissionStage(
-                7, submittingFrame.workTicket ?
-                       submittingFrame.workTicket->identity.authorityGeneration : 0,
-                submittingFrame.workTicket ? submittingFrame.workTicket->identity.value : 0);
-            // Submission can overlap a seek. Refresh from the clock after the
-            // backend call as well, so a timeline invalidation that occurred
-            // while work was being accepted revokes later completion publication
-            // even before presentation selection catches up.
-            PublishSourceLifetimeAuthorityLocked(
-                renderer,
-                {submittingFrame.identity.epoch, m_dvdClock.GetTimelineGeneration()},
-                "FRAME_SUBMIT",
-                "POST_SUBMIT_REFRESH");
-          }
-        }
-      }
-      else if (!qualifiedExecutionRejected)
-      {
-        const auto* const executionIdentity =
-            qualifiedExecution ? qualifiedExecution->Identity() : nullptr;
-        const bool exactPendingVideoGuiRequest =
-            currentApplicationRequest && currentApplicationRequest->IsValid() &&
-            ((submittingFrame.colorPolicy.desiredOutput.encoding ==
-                  KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
-              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR) ||
-             (submittingFrame.colorPolicy.desiredOutput.encoding ==
-                  KODI::VIDEO::OutputEncoding::SDR_BT709 &&
-              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR)) &&
-            currentApplicationRequest->participants ==
-                KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
-            KODI::VIDEO::ExpectedVideoGuiDomainContract(
-                submittingFrame.colorPolicy.desiredOutput.encoding,
-                submittingFrame.colorPolicy.desiredOutput.mode)
-                .has_value() &&
-            KODI::VIDEO::IsVideoColorOutputStateValid(
-                submittingFrame.colorPolicy.desiredOutput);
-        const bool exactQueuedPreparation =
-            preparationRequestAccepted && queuedPreparationRequest &&
-            queuedPreparationRequest->IsValid() &&
-            queuedPreparationRequest->sourceIdentity == submittingFrame.identity &&
-            queuedPreparationRequest->rendererLifecycleGeneration ==
-                submissionLifecycleGeneration &&
-            queuedPreparationRequest->rendererExecutionGeneration ==
-                renderer->GetRendererExecutionGeneration() &&
-            queuedPreparationRequest->rendererPolicyGeneration ==
-                submittingFrame.colorPolicy.rendererGeneration &&
-            queuedPreparationRequest->displayPolicyGeneration ==
-                submittingFrame.colorPolicy.displayGeneration &&
-            queuedPreparationRequest->settingsPolicyGeneration ==
-                submittingFrame.colorPolicy.settingsGeneration &&
-            queuedPreparationRequest->desiredEncoding ==
-                submittingFrame.colorPolicy.desiredOutput.encoding &&
-            queuedPreparationRequest->desiredMode ==
-                submittingFrame.colorPolicy.desiredOutput.mode &&
-            queuedPreparationRequest->applicationOutputRequest == currentApplicationRequest &&
-            outputImageDescription && queuedPreparationRequest->outputImageDescription &&
-            KODI::VIDEO::HasSameOutputImageDescriptionContract(
-                *queuedPreparationRequest->outputImageDescription, *outputImageDescription) &&
-            m_lastVideoOutputPreparationRequest == queuedPreparationRequest &&
-            currentApplicationRequest && currentApplicationRequest->IsValid() &&
-            currentApplicationRequest->participants ==
-                KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI &&
-            ((submittingFrame.colorPolicy.desiredOutput.encoding ==
-                  KODI::VIDEO::OutputEncoding::PQ_BT2020 &&
-              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::HDR) ||
-             (submittingFrame.colorPolicy.desiredOutput.encoding ==
-                  KODI::VIDEO::OutputEncoding::SDR_BT709 &&
-              currentApplicationRequest->domain == KODI::WINDOWING::RuntimeOutputDomain::SDR));
-        const auto applicationPolicy =
-            CServiceBroker::GetAppComponents().GetComponent<CApplicationPresentationPolicy>();
-        const bool applicationRequestStillCurrent =
-            applicationPolicy && applicationPolicy->CurrentRequest() == currentApplicationRequest;
-        runtimeTransitionPending =
-            !qualifiedExecutionRejected &&
-            signalSubmission ==
-                KODI::VIDEO::ColorOutputSignalSubmissionStatus::MATCHING_RUNTIME_PENDING &&
-            exactPendingVideoGuiRequest &&
-            qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
-            executionIdentity && *executionIdentity == submittingFrame.identity;
-        runtimePreparationPending =
-            !qualifiedExecutionRejected && signalSubmission ==
-                KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED &&
-            exactPendingVideoGuiRequest && exactQueuedPreparation && applicationRequestStillCurrent &&
-            qualifiedExecution && qualifiedExecution->IsGenerationQualified() &&
-            executionIdentity && *executionIdentity == submittingFrame.identity;
-        // The application policy can still describe the predecessor content while the window
-        // system owner has not consumed this picture's exact source requirement. This occurs
-        // during video-output replacement as well as GUI-only startup: for example, an HDR
-        // VIDEO_GUI request can remain current while the first SDR picture publishes its
-        // requirement. Retain only that exact picture/publication and generation tuple while
-        // the sampled request is still current and the policy content has not caught up. This
-        // grants no execution or presentation authority; the retry re-enters normal admission
-        // after the owner advances the output request.
-        // m_lastRuntimeContentRequirementPublication is guarded by m_rendererLifecycleMutex,
-        // which this scope holds. Do not query the window-system mailbox here: its owner takes
-        // its mailbox mutex before m_rendererLifecycleMutex.
-        const auto& contentRequirementPublication = m_lastRuntimeContentRequirementPublication;
-        const bool exactContentRequirementPublication =
-            contentRequirementPublication && contentRequirementPublication->IsValid() &&
-            contentRequirementPublication->sourceEpoch == submittingFrame.identity.epoch &&
-            contentRequirementPublication->sourceSequence == submittingFrame.identity.sequence &&
-            contentRequirementPublication->timelineGeneration ==
-                submittingFrame.identity.timelineGeneration &&
-            contentRequirementPublication->rendererLifecycleGeneration ==
-                submissionLifecycleGeneration &&
-            contentRequirementPublication->rendererExecutionGeneration ==
-                renderer->GetRendererExecutionGeneration() &&
-            contentRequirementPublication->rendererPolicyGeneration ==
-                submittingFrame.colorPolicy.rendererGeneration &&
-            contentRequirementPublication->displayPolicyGeneration ==
-                submittingFrame.colorPolicy.displayGeneration &&
-            contentRequirementPublication->settingsPolicyGeneration ==
-                submittingFrame.colorPolicy.settingsGeneration;
-        const bool applicationRequestAwaitsContentRequirement =
-            currentApplicationRequest && currentApplicationRequest->IsValid() &&
-            contentRequirementPublication && applicationRequestStillCurrent &&
-            applicationPolicy &&
-            applicationPolicy->GetContentRequirement() !=
-                contentRequirementPublication->requirement;
-        const bool contentRequirementPending =
-            !qualifiedExecutionRejected && signalSubmission ==
-                KODI::VIDEO::ColorOutputSignalSubmissionStatus::REJECTED &&
-            exactContentRequirementPublication && applicationRequestAwaitsContentRequirement &&
-            KODI::VIDEO::ExpectedVideoGuiDomainContract(
-                submittingFrame.colorPolicy.desiredOutput.encoding,
-                submittingFrame.colorPolicy.desiredOutput.mode)
-                .has_value() &&
-            KODI::VIDEO::IsVideoColorOutputStateValid(
-                submittingFrame.colorPolicy.desiredOutput);
-        if (contentRequirementPending)
-        {
-          CLog::LogF(LOGDEBUG,
-                     "RUNTIME-PREPARATION-RETAIN reason=CONTENT_REQUIREMENT_UNCONSUMED "
-                     "frame={}:{}:{} publication={} applicationRequest={}",
-                     submittingFrame.identity.epoch, submittingFrame.identity.sequence,
-                     submittingFrame.identity.timelineGeneration,
-                     contentRequirementPublication->publicationGeneration,
-                     currentApplicationRequest->generation);
-          runtimePreparationPending = true;
-        }
-        if (runtimePreparationPending)
-        {
-          logVd5Admission("defer",
-                          contentRequirementPending ? "CONTENT_REQUIREMENT_UNCONSUMED"
-                                                    : "EXACT_OUTPUT_PREPARATION_QUEUED",
-                          true, false);
-          submission = {RendererSubmissionStatus::RETRY_LATER,
-                        RendererSubmissionDisposition::CALLER_RETAINED};
-        }
-        else if (runtimeTransitionPending)
-        {
-          logVd5Admission("defer", "MATCHING_OUTPUT_RUNTIME_PENDING", true, false);
-          submission = {RendererSubmissionStatus::RETRY_LATER,
-                        RendererSubmissionDisposition::CALLER_RETAINED};
-        }
-        else
-        {
-          logVd5Admission("reject",
-                          qualifiedExecutionRejected ? "QUALIFIED_EXECUTION_REJECTED"
-                          : !signalAccepted && !legacyDirectCompatibility
-                              ? "OUTPUT_SIGNAL_REJECTED"
-                              : "QUALIFIED_EXECUTION_UNAVAILABLE",
-                          signalAccepted || legacyDirectCompatibility, false);
-          submission = {RendererSubmissionStatus::UNSUPPORTED_RESOURCE,
-                        RendererSubmissionDisposition::CALLER_RETAINED};
-        }
-      }
+      PictureRendererSubmission submissionIn{&picture,
+                                              &reservation,
+                                              &executionScanMode,
+                                              directColorTransport,
+                                              submissionLifecycleGeneration,
+                                              handle,
+                                              fieldDeinterlaceIntent,
+                                              &exactFramePtsTicks,
+                                              &progressiveFieldRequirement,
+                                              &vd5AdmissionLogged,
+                                              &signalSubmissionCalled,
+                                              &signalSubmission,
+                                              &submitVideoPictureCalled,
+                                              &qualifiedExecutionAdmission,
+                                              &candidateFrameExecutionAuthorization,
+                                              &submission,
+                                              &qualifiedExecutionRejected,
+                                              &graphOperationBusy,
+                                              &runtimePreparationPending,
+                                              &runtimeTransitionPending,
+                                              &queuedPreparationRequest,
+                                              &preparationRequestAccepted,
+                                              &preparationRequiresImmediateOwner,
+                                              &fieldRequirement,
+                                              &submittingFrame,
+                                              &qualifiedExecution,
+                                              &wantsDoublePass};
+      SubmitPictureToRendererLocked(renderer, submissionIn);
     }
     else
     {

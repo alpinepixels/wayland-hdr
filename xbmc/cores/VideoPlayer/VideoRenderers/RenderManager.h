@@ -862,6 +862,16 @@ public:
 
 protected:
   struct PresentationFrame;
+  // AddVideoPicture phases (request in RenderManagerPictureSubmission.h).
+  struct PictureRendererSubmission;
+  void RecordPictureSubmissionStage(const VideoPicture& picture,
+                                    const PresentationReservation& reservation, uint16_t stage,
+                                    uint64_t ticketAuthority, uint64_t ticketValue) noexcept;
+  void LogVulkanDecodeAdmission(const VideoPicture& picture,
+                                const PresentationReservation& reservation, bool& vd5AdmissionLogged,
+                                const char* result, const char* reason, bool outputQualified,
+                                bool executionQualified);
+  void SubmitPictureToRendererLocked(CBaseRenderer* renderer, const PictureRendererSubmission& in);
 
   enum class SchedulerApplicationResult
   {
