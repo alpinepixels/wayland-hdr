@@ -51,6 +51,7 @@ class CServiceManager;
 class CSettingsComponent;
 class CSplash;
 class CWinSystemBase;
+struct OwnerPresentationDeadlines;
 namespace KODI::APPLICATION
 {
 struct OwnerRenderPassOpportunity;
@@ -464,6 +465,25 @@ private:
   auto WaitOnOwnerPort(const OwnerWaitScope& scope, const OwnerPortWait& wait);
   [[nodiscard]] bool IsOwnerGuiActive(OwnerWaitScope& scope);
   auto WaitForOwnerWork(OwnerWaitScope& scope, const OwnerWorkWait& wait);
+  // Native owner wait helpers and continuations.
+  struct NativeOwnerWait;
+  struct OwnerWaitTrace;
+  struct OwnerFeedbackContinuation;
+  struct OwnerPreparationContinuation;
+  [[nodiscard]] bool HasQuietNativeMediaGui(OwnerWaitScope& scope);
+  [[nodiscard]] bool IsQuietNativeMediaWait(OwnerWaitScope& scope);
+  [[nodiscard]] std::chrono::steady_clock::time_point BoundNativeOwnerWait(
+      const OwnerWaitScope& scope, const OwnerPresentationDeadlines& current,
+      std::chrono::steady_clock::time_point bounded, std::chrono::steady_clock::time_point boundNow);
+  void TraceNativeOwnerWait(const OwnerWaitScope& scope, const OwnerPresentationDeadlines& current,
+                            const OwnerWaitTrace& trace);
+  bool ContinueOwnerReleaseAdmission(OwnerWaitScope& scope, NativeOwnerWait& native);
+  void ContinueOwnerFeedback(OwnerWaitScope& scope, NativeOwnerWait& native,
+                             const OwnerFeedbackContinuation& request);
+  bool ContinueOwnerQueuedPreparation(OwnerWaitScope& scope, NativeOwnerWait& native,
+                                      const OwnerPreparationContinuation& request);
+  bool ContinueOwnerPqCallback(OwnerWaitScope& scope, NativeOwnerWait& native);
+  bool ContinueOwnerDirectCallback(OwnerWaitScope& scope, NativeOwnerWait& native);
   bool CanMaintainFullscreenGuiProcessing(CApplicationPlayer& appPlayer);
   bool CanMaintainIdleHomeGuiProcessing(const CApplicationPlayer& appPlayer) const;
   void RetireGraphicsSessionAuthority();

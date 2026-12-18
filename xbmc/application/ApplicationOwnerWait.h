@@ -17,6 +17,8 @@
 #include "application/ApplicationWakeSignal.h"
 #include "windowing/WinSystem.h"
 
+#include "network/EventServer.h"
+
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -35,6 +37,9 @@ struct CApplication::OwnerWaitScope
   RenderPassOpportunity* pass{};
   //! currentGuiActive() memo for this pass; owner servicing resets it.
   std::optional<bool> guiActiveObservation;
+  std::optional<std::chrono::steady_clock::time_point> maintenanceDeadline;
+  std::optional<std::chrono::steady_clock::time_point> displayAdaptationPollDeadline;
+  uint64_t pendingFrameCallbackIdentity{};
 };
 
 struct CApplication::OwnerPortWait
@@ -57,4 +62,52 @@ struct CApplication::OwnerWorkWait
   OwnerPresentationWaitDeferrals presentationDeferrals{};
   bool* callbackDeferred{};
   uint64_t carriedCallbackIdentity{};
+};
+
+//! One native owner wait: its deadlines, deferrals, initial wake result and release witness.
+//! `current` is the wait's live deadline observation, which continuations refresh.
+struct CApplication::NativeOwnerWait
+{
+  OwnerPresentationDeadlines* current{};
+  bool exactExecution{};
+  KODI::APPLICATION::NativeOwnerWaitCause waitCause{};
+  std::optional<std::chrono::steady_clock::time_point> deadline;
+  EVENTSERVER::CEventServer* eventServer{};
+  std::chrono::steady_clock::time_point until;
+  const OwnerPresentationWaitDeferrals* presentationDeferrals{};
+  bool deferQueueTail{};
+  bool deferPlayerCacheLevel{};
+  bool exactReleaseWait{};
+  const std::optional<CApplicationWakeSignal::NativeMediaWaitHints>* reconciled{};
+  const char* releaseWaitBlocker{};
+  uint64_t releaseWaitIdentity{};
+  bool callbackDeferred{};
+  const CApplicationWakeSignal::WaitResult* result{};
+};
+
+struct CApplication::OwnerWaitTrace
+{
+  std::chrono::steady_clock::time_point bound;
+  std::chrono::steady_clock::time_point base;
+  KODI::APPLICATION::NativeOwnerWaitCause cause{};
+  bool execution{};
+  uint64_t callbackIdentity{};
+};
+
+struct CApplication::OwnerFeedbackContinuation
+{
+  const CApplicationWakeSignal::WaitResult* feedbackResult{};
+  std::chrono::steady_clock::time_point feedbackUntil;
+  bool feedbackDeferQueueTail{};
+  bool feedbackDeferPlayerCacheLevel{};
+  bool feedbackCallbackDeferred{};
+  const std::optional<CApplicationWakeSignal::NativeMediaWaitHints>* feedbackHints{};
+  const OwnerPresentationWaitDeferrals* feedbackDeferrals{};
+};
+
+struct CApplication::OwnerPreparationContinuation
+{
+  const CApplicationWakeSignal::WaitResult* preparationResult{};
+  const std::optional<CApplicationWakeSignal::NativeMediaWaitHints>* preparationHints{};
+  uint64_t callbackMarker{};
 };
