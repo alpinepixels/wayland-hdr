@@ -46,6 +46,7 @@ list(APPEND SOURCES CRenderSystemVulkan.cpp VulkanRuntimeBundle.cpp VulkanRuntim
                     VulkanRuntimeCompositionGraph.cpp)
 list(APPEND SOURCES VulkanNativeRuntimeBuilder.cpp)
 list(APPEND SOURCES ${CMAKE_SOURCE_DIR}/xbmc/windowing/wayland/WinSystemWaylandVulkan.cpp)
+list(APPEND SOURCES ${CMAKE_SOURCE_DIR}/xbmc/windowing/wayland/WinSystemWaylandVulkanPresentDiagnostics.cpp)
 list(APPEND SOURCES VulkanVideoRenderer.cpp)
 list(APPEND SOURCES VulkanColorOperations.cpp)
 list(APPEND SOURCES VulkanRuntimeSdrOutputGraph.cpp)

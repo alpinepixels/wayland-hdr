@@ -1,5 +1,6 @@
 #include "utils/RenderEligibilityDiagnostics.h"
 #include "WinSystemWaylandVulkan.h"
+#include "WinSystemWaylandVulkanPresentDiagnostics.h"
 
 #include "GamescopeHdrPolicyBridge.h"
 #include "ImageDescriptionPreparationWayland.h"
@@ -10109,46 +10110,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       ? KODI::UTILS::FlightRecorderMonotonicNowNs() : 0;
   uint64_t progressionCallsThisOpportunity{};
   if (genericSdrDiagnostics)
-  {
-    const auto opportunityTargets = GetPresentationTargetAuthority().Snapshot();
-    const auto* const opportunityExecution = m_runtimeController
-                                                 ? m_runtimeController->CurrentExecutionRuntime()
-                                                 : nullptr;
-    const auto surface = GetPresentationSurfaceIdentity();
-    const auto callbackGeneration = FrameCallbackTraceGeneration();
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        1, static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                     PRESENT_RENDER_OWNER_ENTRY),
-        {presentOpportunityIdentity, presentOpportunityStartNs,
-         KODI::UTILS::CurrentFlightApplicationIteration(), static_cast<uint64_t>(rendered),
-         static_cast<uint64_t>(videoLayer), callbackGeneration,
-         static_cast<uint64_t>(HasFrameCallbackTraceRequest()),
-         m_runtimeController ? static_cast<uint64_t>(m_runtimeController->CurrentState()) + 1 : 0,
-         opportunityExecution ? opportunityExecution->OwnerInstanceIdentity().value : 0,
-         opportunityExecution ? opportunityExecution->Generation() : 0,
-         opportunityTargets.active ? opportunityTargets.active->generation.value : 0,
-         opportunityTargets.preparing ? opportunityTargets.preparing->generation.value : 0});
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        1, 327,
-        {presentOpportunityIdentity, surface ? surface->generation : 0,
-         opportunityTargets.active ? opportunityTargets.active->identity.drawable.value : 0,
-         opportunityExecution && opportunityExecution->WaylandTarget() &&
-                 opportunityExecution->WaylandTarget()->Target().IsReady()
-             ? opportunityExecution->WaylandTarget()->Target().Identity().swapchainGeneration
-             : 0,
-         static_cast<uint64_t>(m_runtimeController && m_runtimeController->ActivationPhase()),
-         static_cast<uint64_t>(m_runtimeController && m_runtimeController->StagedExecutionRuntime()),
-         static_cast<uint64_t>(m_pqSurfaceActivation.HasTransition()),
-         static_cast<uint64_t>(m_runtimeController &&
-                              m_runtimeController->PendingFirstPresentationAuthority()),
-         static_cast<uint64_t>(m_runtimeController &&
-                              m_runtimeController->FirstPresentationPromotionConsumed()),
-         static_cast<uint64_t>(opportunityTargets.active.has_value()),
-         static_cast<uint64_t>(opportunityTargets.preparing.has_value()),
-         OutstandingNativePresentationFeedbackCount()});
-  }
+    RecordPresentRenderOwnerEntry(rendered, videoLayer, presentOpportunityIdentity,
+                                  presentOpportunityStartNs);
   KODI::UTILS::FlightDiagnosticSpan presentRenderSpan(
       KODI::UTILS::FlightGuiPathReason::PRESENT_RENDER,
       {rendered, videoLayer, static_cast<uint64_t>(m_pqSurfaceActivation.Phase()),
@@ -10261,21 +10224,9 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
            static_cast<uint64_t>(callbackIndependentFirstPresentation)});
   }
   if (KODI::UTILS::FlightRecorderIsEnabled())
-  {
-    const auto callbackSurface = GetPresentationSurfaceIdentity();
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT,
-        frameCallbackReady ? KODI::UTILS::FlightEvent::COMPLETE
-                           : KODI::UTILS::FlightEvent::DEFER,
-        static_cast<uint16_t>(frameCallbackReady),
-        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                  FRAME_CALLBACK_PRESENTATION_GATE),
-        {presentOpportunityIdentity, completedFrameCallbackGeneration,
-         KODI::UTILS::CurrentFlightApplicationIteration(),
-         static_cast<uint64_t>(HasFrameCallbackTraceRequest()),
-         static_cast<uint64_t>(frameCallbackReady),
-         callbackSurface ? callbackSurface->generation : 0, 0, 0, 0, 0, 0});
-  }
+    RecordPresentRenderFrameCallbackGate(presentOpportunityIdentity,
+                                         completedFrameCallbackGeneration,
+                                         frameCallbackReady);
 
   KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO, "VULKAN-FRAME-DISPATCH WAYLAND_PRESENT_RENDER rendered={} videoLayer={}",
             rendered, videoLayer);
@@ -10634,142 +10585,15 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   progressSteadyStateGuiOnlyPq();
 
   if (genericSdrDiagnostics)
-  {
-    const auto opportunityTargets = GetPresentationTargetAuthority().Snapshot();
-    const auto* const opportunityExecution = m_runtimeController
-                                                 ? m_runtimeController->CurrentExecutionRuntime()
-                                                 : nullptr;
-    const auto committed = opportunityTargets.active && m_runtimeController
-        ? m_runtimeController->FindCommittedRuntimeForPresentationTarget(
-              opportunityTargets.active->generation, opportunityTargets.active->identity)
-        : nullptr;
-    uint64_t selectionFlags{};
-    const auto flag = [&selectionFlags](unsigned bit, bool value) {
-      if (value)
-        selectionFlags |= uint64_t{1} << bit;
-    };
-    flag(0, m_runtimeController && m_runtimeController->CurrentState() ==
-                VulkanRuntimeGenerationState::State::ACTIVE);
-    flag(1, m_runtimeController && m_runtimeController->IsActive());
-    flag(2, m_runtimeController && m_runtimeController->ActivationPhase().has_value());
-    flag(3, m_runtimeController && m_runtimeController->StagedExecutionRuntime());
-    flag(4, m_pqSurfaceActivation.HasTransition());
-    flag(5, m_runtimeController && m_runtimeController->PendingFirstPresentationAuthority());
-    flag(6, m_runtimeController && m_runtimeController->FirstPresentationPromotionConsumed());
-    flag(7, opportunityTargets.active.has_value());
-    flag(8, opportunityTargets.preparing.has_value());
-    flag(9, opportunityTargets.active && opportunityTargets.active->lifecycle ==
-                KODI::VIDEO::PresentationTargetLifecycle::ACTIVE);
-    flag(10, committed != nullptr);
-    flag(11, committed && committed == opportunityExecution);
-    flag(12, runtime != nullptr);
-    flag(13, runtime && runtime->IsActive());
-    flag(14, runtime && runtime->IsVideoOnlyDiagnosticActive());
-    flag(15, runtime && runtime->IsVideoFrameExpected());
-    flag(16, runtime && presentationTarget &&
-                 runtime->OutputPresentationTargetGeneration() == presentationTarget->generation.value);
-    flag(17, runtime && presentationTarget &&
-                 runtime->OutputPresentationTargetIdentity() == presentationTarget->identity);
-    flag(18, firstCandidatePresentation);
-    flag(19, presentationTarget.has_value());
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        static_cast<uint16_t>(runtime != nullptr),
-        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                  PRESENT_RENDER_RUNTIME_SELECTION),
-        {presentOpportunityIdentity, static_cast<uint64_t>(selectionFlags),
-         m_runtimeController ? static_cast<uint64_t>(m_runtimeController->CurrentState()) + 1 : 0,
-         opportunityExecution ? opportunityExecution->OwnerInstanceIdentity().value : 0,
-         opportunityExecution ? opportunityExecution->Generation() : 0,
-         committed ? committed->OwnerInstanceIdentity().value : 0,
-         committed ? committed->Generation() : 0,
-         runtime ? runtime->OwnerInstanceIdentity().value : 0,
-         runtime ? runtime->Generation() : 0,
-         presentationTarget ? presentationTarget->generation.value : 0,
-         presentationTarget ? presentationTarget->identity.drawable.value : 0,
-         static_cast<uint64_t>(firstCandidatePresentation)});
-  }
+    RecordPresentRenderRuntimeSelection(presentOpportunityIdentity, runtime, presentationTarget,
+                                        firstCandidatePresentation);
 
   // First-presentation authority seals the candidate/target qualification. Source advancement
   // does not revoke it: the actual output is selected and sealed by the presentation permit.
   // Record missing recovery only when the candidate/target authority itself has been revoked.
   if (KODI::UTILS::FlightRecorderIsEnabled() && m_claimedFirstPresentationAuthority &&
       m_runtimeController)
-  {
-    const auto& sealed = *m_claimedFirstPresentationAuthority;
-    const auto* const candidate = m_runtimeController->CurrentExecutionRuntime();
-    const auto* const replacement = candidate && candidate->PqPresentationGraph()
-                                        ? candidate->PqPresentationGraph()->ReadyOutput()
-                                        : nullptr;
-    const auto current = m_renderManager ? m_renderManager->GetVideoPresentationInfo()
-                                         : KODI::VIDEO::VideoPresentationInfo{};
-    const bool authorityCurrent =
-        m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(sealed);
-    const auto sealedVideo = sealed.videoOutputActivationAuthority
-                                 ? std::optional{sealed.videoOutputActivationAuthority
-                                                     ->candidatePreparation
-                                                     .composedVideoSourceIdentity}
-                                 : std::nullopt;
-    const auto replacementVideo = replacement ? replacement->videoSourceIdentity : std::nullopt;
-    const auto replacementTicket = replacement ? replacement->workTicket : std::nullopt;
-    const bool sourceAdvanced = sealedVideo && current.IsCurrent() &&
-                                current.identity != *sealedVideo;
-    const bool outputMismatch = sealedVideo && replacementVideo &&
-                                *replacementVideo != *sealedVideo;
-    const std::array<uint64_t, 8> recoveryKey{
-        sealed.feedbackProvenanceIdentity,
-        current.IsCurrent() ? current.identity.epoch : 0,
-        current.IsCurrent() ? current.identity.sequence : 0,
-        current.IsCurrent() ? current.identity.timelineGeneration : 0,
-        current.workTicket ? current.workTicket->identity.authorityGeneration : 0,
-        current.workTicket ? current.workTicket->identity.value : 0,
-        replacement ? replacement->publicationGeneration : 0,
-        static_cast<uint64_t>(authorityCurrent)};
-    const bool recoveryStateChanged = recoveryKey != m_lastFirstPresentRecoveryDiagnosticKey;
-    if (recoveryStateChanged && !authorityCurrent)
-    {
-      m_lastFirstPresentRecoveryDiagnosticKey = recoveryKey;
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::REJECT,
-        1, 292,
-        {sealed.feedbackProvenanceIdentity, sealed.candidateRuntime.owner.value,
-         sealed.candidateRuntime.runtimeGeneration, sealed.candidateTarget.generation.value,
-         sealed.candidateTarget.identity.drawable.value,
-         sealedVideo ? sealedVideo->epoch : 0,
-         sealedVideo ? sealedVideo->sequence : 0,
-         sealedVideo ? sealedVideo->timelineGeneration : 0,
-         sealed.videoOutputActivationAuthority
-             ? sealed.videoOutputActivationAuthority->candidatePreparation.correlation
-                   .coordinatorLifetimeIdentity.value
-             : sealed.reservation.correlation.coordinatorLifetimeIdentity.value,
-         sealed.videoOutputActivationAuthority
-             ? sealed.videoOutputActivationAuthority->candidatePreparation.correlation
-                   .transitionGeneration
-             : sealed.reservation.correlation.transitionGeneration,
-         static_cast<uint64_t>(m_runtimeController->ActivationPhase().value_or(
-             static_cast<VulkanRuntimeGenerationController::ActivationTransactionPhase>(255))),
-         static_cast<uint64_t>(authorityCurrent)});
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::DEFER,
-        1, 293,
-        {sealed.feedbackProvenanceIdentity,
-         replacementVideo ? replacementVideo->epoch : 0,
-         replacementVideo ? replacementVideo->sequence : 0,
-         replacementVideo ? replacementVideo->timelineGeneration : 0,
-         replacementTicket ? replacementTicket->identity.authorityGeneration : 0,
-         replacementTicket ? replacementTicket->identity.value : 0,
-         current.IsCurrent() ? current.identity.epoch : 0,
-         current.IsCurrent() ? current.identity.sequence : 0,
-         current.IsCurrent() ? current.identity.timelineGeneration : 0,
-         current.workTicket ? current.workTicket->identity.authorityGeneration : 0,
-         current.workTicket ? current.workTicket->identity.value : 0,
-         // Candidate rebindingLegal=0, candidate bindingSealed=1, and
-         // result=NO_RECOVERY_EDGE_AVAILABLE for revoked target authority only.
-         uint64_t{0} | (uint64_t{1} << 1U) |
-             (static_cast<uint64_t>(replacement && (sourceAdvanced || outputMismatch)) << 2U) |
-             (uint64_t{1} << 3U) | (static_cast<uint64_t>(!sealedVideo) << 4U)});
-    }
-  }
+    RecordPresentRenderFirstPresentRecovery();
 
   // A completion discovered by PublishCurrentVideoFrame(), or an exact completed
   // CURRENT T already published before this owner opportunity, can make
@@ -10811,89 +10635,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   if (genericSdrDiagnostics && runtime && m_renderManager &&
       GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
       runtime->IsVideoFrameExpected() && !runtime->PqOutputContract())
-  {
-    const auto current = m_renderManager->GetVideoPresentationInfo();
-    const bool ticketPresent = current.workTicket.has_value();
-    const bool ticketValid = current.IsCurrent() && ticketPresent &&
-        m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket);
-    auto* const videoGraph = runtime->VideoGraph();
-    const bool exactT = videoGraph && videoGraph->ObserveExactCurrent(current).has_value();
-    const bool exactGeometry = current.geometryPublication &&
-        current.geometryPublication->IsStructurallyValid() &&
-        current.geometryPublication->frame == current.identity;
-    auto* const gui = runtime->GuiGraph();
-    const auto* const output = runtime->OutputGraph();
-    const auto* const coordinator = runtime->FrameCoordinator();
-    const bool hasCurrentPublication = output && output->Publication().Current().has_value();
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE, 1,
-        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                  VIDEO_GUI_OWNER_SOURCE_SNAPSHOT),
-        {presentOpportunityIdentity, KODI::UTILS::CurrentFlightApplicationIteration(),
-         current.identity.epoch, current.identity.sequence, current.identity.timelineGeneration,
-         ticketPresent ? current.workTicket->identity.value : 0,
-         static_cast<uint64_t>(current.IsCurrent()), static_cast<uint64_t>(ticketPresent),
-         static_cast<uint64_t>(ticketValid), static_cast<uint64_t>(exactT),
-         static_cast<uint64_t>(exactGeometry), runtime->OwnerInstanceIdentity().value});
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE, 1,
-        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                  VIDEO_GUI_OWNER_CAPACITY_SNAPSHOT),
-        {presentOpportunityIdentity, runtime->Generation(),
-         runtime->OutputPresentationTargetGeneration(),
-         videoGuiCoordinatorStateAtOwnerEntry,
-         coordinator ? static_cast<uint64_t>(coordinator->State()) + 1 : 0,
-         0 /* retired split composition state */,
-         0, // retired physical composition capacity (historical recorder field)
-         0, // retired split SDR executor state
-         output ? static_cast<uint64_t>(output->Targets().HasFreeTarget()) : 0,
-         0, // retired split SDR result
-         0, // retired split SDR lease
-         hasCurrentPublication ? output->Publication().ReaderCount() : 0});
-    const auto guiContent = gui ? gui->Targets().CurrentContentIdentity() : std::nullopt;
-    const auto guiFrameState = gui ? static_cast<uint64_t>(gui->Frame().State()) + 1 : 0;
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE, 1,
-        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                  VIDEO_GUI_OWNER_GENERATION_SNAPSHOT),
-        {presentOpportunityIdentity, runtime->OutputTransformGeneration(),
-         runtime->RealizationGeneration(), guiFrameState,
-         static_cast<uint64_t>(gui && gui->Targets().HasDefinedContent()),
-         static_cast<uint64_t>(guiContent.has_value()),
-         guiContent ? guiContent->contentGeneration : 0,
-         guiContent ? guiContent->target.poolGeneration : 0,
-         guiContent ? guiContent->target.slot : 0,
-         guiContent ? guiContent->target.slotGeneration : 0,
-         guiContent ? guiContent->target.targetGeneration : 0,
-         static_cast<uint64_t>(hasCurrentPublication)});
-    const auto activeTargets = GetPresentationTargetAuthority().Snapshot();
-    const bool exactCommittedRuntime = m_runtimeController &&
-        runtime == m_runtimeController->CurrentExecutionRuntime();
-    const bool activeTargetExact = activeTargets.active && !activeTargets.preparing &&
-        activeTargets.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
-        runtime->OutputPresentationTargetGeneration() == activeTargets.active->generation.value &&
-        runtime->OutputPresentationTargetIdentity() == activeTargets.active->identity;
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE, 1,
-        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                  VIDEO_GUI_OWNER_AUTHORITY_SNAPSHOT),
-        {presentOpportunityIdentity,
-         static_cast<uint64_t>(exactCommittedRuntime), static_cast<uint64_t>(runtime->IsActive()),
-         static_cast<uint64_t>(runtime->IsVideoFrameExpected()),
-         static_cast<uint64_t>(!runtime->PqOutputContract()),
-         static_cast<uint64_t>(m_runtimeController && m_runtimeController->IsActive() &&
-                               m_runtimeController->CurrentState() ==
-                                   VulkanRuntimeGenerationState::State::ACTIVE),
-         static_cast<uint64_t>(m_runtimeController && !m_runtimeController->ActivationPhase()),
-         static_cast<uint64_t>(m_runtimeController &&
-                               !m_runtimeController->StagedExecutionRuntime()),
-         static_cast<uint64_t>(m_runtimeController &&
-                               !m_runtimeController->PendingFirstPresentationAuthority()),
-         static_cast<uint64_t>(m_runtimeController &&
-                               m_runtimeController->FirstPresentationPromotionConsumed()),
-         static_cast<uint64_t>(activeTargetExact),
-         static_cast<uint64_t>(!m_pqSurfaceActivation.HasTransition())});
-  }
+    RecordPresentRenderVideoGuiOwnerSnapshot(presentOpportunityIdentity, runtime,
+                                             videoGuiCoordinatorStateAtOwnerEntry);
   const bool currentTReadyForLateContinuation = reconciledCurrentT || exactCurrentTPublished;
   if (currentTReadyForLateContinuation && !firstCandidatePresentation && runtime &&
       steadyStateVideoRuntime() == runtime && presentation.active && presentationTarget &&
@@ -11176,128 +10919,24 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // reconciliation and the extra owner progression actually occurred.
   if (KODI::UTILS::FlightRecorderIsEnabled())
   {
-    if (!lateTCurrent)
-      lateTCurrent = m_renderManager ? m_renderManager->GetVideoPresentationInfo()
-                                     : KODI::VIDEO::VideoPresentationInfo{};
-    const auto& current = *lateTCurrent;
-    const auto ticket = current.workTicket;
-    // Complete the observational predicate mask even when reconciliation returned false. These
-    // read-only authority snapshots answer whether the already-existing continuation's other
-    // guards would pass; they never invoke ProgressNativeFrameWork or alter the real branch.
-    if (current.IsCurrent() && ticket && !lateTTicketValidationEvaluated && m_renderManager)
-    {
-      lateTTicketValidationEvaluated = true;
-      lateTTicketWasValid = m_renderManager->ValidateVideoPresentationWorkTicket(*ticket);
-    }
-    if (current.IsCurrent() && runtime && !lateTPresentedSourceEvaluated)
-    {
-      lateTPresentedSourceEvaluated = true;
-      lateTPresentedSource = runtime->PresentedVideoSourceIdentity();
-      lateTPresentedSourceWasPresent = lateTPresentedSource.has_value();
-      lateTPresentedSourceMatched = lateTPresentedSource &&
-                                    *lateTPresentedSource == current.identity;
-    }
-    const auto source = current.IsCurrent() ? current.identity
-                         : ticket       ? ticket->source
-                                        : current.identity;
-    if (source.IsPresentationAdmissible())
-    {
-      constexpr uint64_t allPredicates = (uint64_t{1} << 28) - 1;
-      uint64_t passed{};
-      const auto set = [&passed](unsigned bit, bool value) {
-        if (value)
-          passed |= uint64_t{1} << bit;
-      };
-
-      auto* controller = m_runtimeController.get();
-      const bool controllerActive =
-          controller && controller->CurrentState() ==
-                            VulkanRuntimeGenerationState::State::ACTIVE;
-      const bool controllerExecuting = controller && controller->IsActive();
-      const bool noActivation = controller && !controller->ActivationPhase();
-      const bool noStagedSuccessor = controller && !controller->StagedExecutionRuntime();
-      const bool noSurfaceTransition = !m_pqSurfaceActivation.HasTransition();
-      const bool noPendingFpa = controller && !controller->PendingFirstPresentationAuthority();
-      const bool promotionConsumed = controller && controller->FirstPresentationPromotionConsumed();
-      const auto targets = GetPresentationTargetAuthority().Snapshot();
-      const bool activeTarget = targets.active.has_value();
-      const bool activeTargetLifecycle = activeTarget &&
-          targets.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE;
-      const bool noPreparingTarget = !targets.preparing;
-      auto* const committed = activeTarget
-          ? controller->FindCommittedRuntimeForPresentationTarget(
-                targets.active->generation, targets.active->identity)
-          : nullptr;
-      const bool exactExecutionRuntime = committed && controller &&
-          committed == controller->CurrentExecutionRuntime();
-      const bool runtimeActive = runtime && runtime->IsActive();
-      const bool videoOnly = runtime && runtime->IsVideoOnlyDiagnosticActive();
-      const bool videoExpected = runtime && runtime->IsVideoFrameExpected();
-      const bool targetGenerationMatches = runtime && activeTarget &&
-          runtime->OutputPresentationTargetGeneration() == targets.active->generation.value;
-      const bool targetIdentityMatches = runtime && activeTarget &&
-          runtime->OutputPresentationTargetIdentity() == targets.active->identity;
-      // `current` is the exact snapshot observed for this diagnostic, whether it was
-      // captured by the continuation branch or fetched for observation alone.
-      const bool currentValid = current.IsCurrent();
-      const bool ticketPresent = ticket.has_value();
-      const bool ticketValidationKnown = lateTTicketValidationEvaluated;
-      const bool ticketValid = ticketValidationKnown && lateTTicketWasValid;
-      const auto presentedSource = lateTPresentedSource;
-      const bool presentedSourceMatches = lateTPresentedSourceMatched;
-      set(0, currentTReadyForLateContinuation);
-      set(1, !firstCandidatePresentation);
-      set(2, runtime != nullptr);
-      set(3, controllerActive);
-      set(4, controllerExecuting);
-      set(5, noActivation);
-      set(6, noStagedSuccessor);
-      set(7, noSurfaceTransition);
-      set(8, noPendingFpa);
-      set(9, promotionConsumed);
-      set(10, activeTarget);
-      set(11, activeTargetLifecycle);
-      set(12, noPreparingTarget);
-      set(13, exactExecutionRuntime);
-      set(14, runtimeActive);
-      set(15, videoOnly);
-      set(16, videoExpected);
-      set(17, targetGenerationMatches);
-      set(18, targetIdentityMatches);
-      set(19, currentValid);
-      set(20, ticketPresent);
-      set(21, ticketValid);
-      set(22, lateTCurrent ? lateTPresentedSourceWasPresent : presentedSource.has_value());
-      set(23, presentedSourceMatches);
-      set(24, runtime && committed == runtime);
-      set(25, m_renderManager != nullptr);
-      set(26, presentation.active && presentationTarget && !presentation.preparing &&
-                  presentation.active->lifecycle ==
-                      KODI::VIDEO::PresentationTargetLifecycle::ACTIVE &&
-                  presentationTarget->generation == presentation.active->generation &&
-                  presentationTarget->identity == presentation.active->identity);
-      set(27, lateTRuntimeBeforePublish && lateTRuntimeBeforePublish == runtime);
-      uint64_t unknown{};
-      if (!ticketValidationKnown)
-        unknown |= uint64_t{1} << 21;
-      if (!lateTPresentedSourceEvaluated)
-        unknown |= (uint64_t{1} << 22) | (uint64_t{1} << 23);
-      const uint64_t failed = allPredicates & ~(passed | unknown);
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::VIDEO_DIAGNOSTIC,
-          KODI::UTILS::FlightEvent::STATE,
-          lateTContinuationInvoked ? 1 : 0,
-          static_cast<uint16_t>(KODI::UTILS::FlightVideoProgressReason::
-                                    PRESENT_RENDER_CONTINUATION),
-          {source.epoch, source.sequence, source.timelineGeneration,
-           ticket ? ticket->identity.authorityGeneration : 0,
-           ticket ? ticket->identity.value : 0, passed, failed, unknown,
-           runtime ? runtime->OwnerInstanceIdentity().value : 0,
-           runtime ? runtime->Generation() : 0, producerReconciliationAttempted,
-           static_cast<uint64_t>(reconciledCurrentT) |
-               (static_cast<uint64_t>(lateTRuntimeBeforePublish != nullptr) << 1) |
-               (static_cast<uint64_t>(lateTContinuationInvoked) << 2)});
-    }
+    PresentRenderLateTDiagnosticFacts lateTFacts;
+    lateTFacts.lateTCurrent = lateTCurrent;
+    lateTFacts.lateTTicketValidationEvaluated = lateTTicketValidationEvaluated;
+    lateTFacts.lateTTicketWasValid = lateTTicketWasValid;
+    lateTFacts.lateTPresentedSourceEvaluated = lateTPresentedSourceEvaluated;
+    lateTFacts.lateTPresentedSource = lateTPresentedSource;
+    lateTFacts.lateTPresentedSourceWasPresent = lateTPresentedSourceWasPresent;
+    lateTFacts.lateTPresentedSourceMatched = lateTPresentedSourceMatched;
+    lateTFacts.currentTReadyForLateContinuation = currentTReadyForLateContinuation;
+    lateTFacts.firstCandidatePresentation = firstCandidatePresentation;
+    lateTFacts.runtime = runtime;
+    lateTFacts.presentation = &presentation;
+    lateTFacts.presentationTarget = &presentationTarget;
+    lateTFacts.lateTRuntimeBeforePublish = lateTRuntimeBeforePublish;
+    lateTFacts.lateTContinuationInvoked = lateTContinuationInvoked;
+    lateTFacts.producerReconciliationAttempted = producerReconciliationAttempted;
+    lateTFacts.reconciledCurrentT = reconciledCurrentT;
+    RecordPresentRenderLateTContinuation(std::move(lateTFacts));
   }
 
   // Output terminalization belongs to the runtime that owns execution, which can
@@ -11580,37 +11219,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // buffer-less commit to the never-shown surface may never be delivered, which would close the
   // gate for good and stall startup before the first frame.
   if (KODI::UTILS::FlightRecorderIsEnabled() && (pqSelected || firstCandidatePresentation))
-  {
-    const auto descriptionOwner = runtime
-                                      ? runtime->CandidateImageDescription()
-                                      : decltype(runtime->CandidateImageDescription()){};
-    const auto description = descriptionOwner
-                                ? std::optional{descriptionOwner->GetSnapshot()}
-                                : std::nullopt;
-    const auto* const target = runtime && runtime->WaylandTarget() &&
-                                       runtime->WaylandTarget()->Target().IsReady()
-                                   ? &runtime->WaylandTarget()->Target().Identity()
-                                   : nullptr;
-    const auto policy = runtime ? runtime->OutputPolicy() : std::nullopt;
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        static_cast<uint16_t>(pqReadiness), 122,
-        {runtime ? runtime->OwnerInstanceIdentity().value : 0,
-         runtime ? runtime->Generation() : 0,
-         presentationTarget ? presentationTarget->generation.value : 0,
-         target ? target->surface.generation : 0,
-         target ? target->drawable.value : 0,
-         target ? target->swapchainGeneration : 0,
-         policy ? policy->authorityIdentity : 0, policy ? policy->generation : 0,
-         description ? static_cast<uint64_t>(description->attachmentState) : 0,
-         description ? description->identity.capabilityGeneration : 0,
-         static_cast<uint64_t>(m_runtimeController &&
-                               m_runtimeController->PendingFirstPresentationAuthority()),
-         static_cast<uint64_t>(m_pqSurfaceActivation.Phase()) |
-             (static_cast<uint64_t>(runtime && runtime->IsActive()) << 8U) |
-             (static_cast<uint64_t>(m_runtimeRecipeUpdatePending) << 9U) |
-             (static_cast<uint64_t>(firstCandidatePresentation) << 10U)});
-  }
+    RecordPresentRenderPqReadiness(runtime, presentationTarget, pqReadiness,
+                                   firstCandidatePresentation);
   // A settled ordinary SDR publication cannot create a native presentation opportunity.
   // Keep this certificate owner-local; no recorder facts or inferred feedback IDs grant it.
   // All other paths retain their existing feedback, callback and progression contracts.
@@ -11987,31 +11597,19 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 
   if (steadyStateIdlePass && KODI::UTILS::FlightRecorderIsEnabled())
   {
-    const auto appIteration = KODI::UTILS::CurrentFlightApplicationIteration();
-    const auto runtimeOwner = runtime ? runtime->OwnerInstanceIdentity().value : 0;
-    const auto runtimeGeneration = runtime ? runtime->Generation() : 0;
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::GUI_APPLICATION,
-        videoAdmissionIdle ? KODI::UTILS::FlightEvent::ADMIT : KODI::UTILS::FlightEvent::REJECT,
-        videoAdmissionIdle ? 1 : 0,
-        static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_SCHEDULER_ELIGIBILITY),
-        {KODI::UTILS::NextFlightDiagnosticIdentity(), appIteration, runtimeOwner,
-         runtimeGeneration, probe.EvaluatedMask(), probe.PassedMask(),
-         probe.FirstFailedPredicate(), presentationFeedbackId, progressionCallsThisOpportunity,
-         producerObservationStatus,
-         producerFactsObserved ? producerWorkIdentity.workGeneration : 0,
-         producerFactsObserved ? producerWorkIdentity.sourceSequence : 0});
-    if (producerFactsObserved)
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::GUI_APPLICATION, KODI::UTILS::FlightEvent::STATE,
-          producerObservationStatus,
-          static_cast<uint16_t>(KODI::UTILS::FlightGuiPathReason::APPLICATION_SCHEDULER_ELIGIBILITY),
-          {appIteration, runtimeOwner, runtimeGeneration, producerWorkIdentity.sourceEpoch,
-           producerWorkIdentity.sourceSequence, producerWorkIdentity.timelineGeneration,
-           producerPendingTicketAuthority, producerPendingTicketValue,
-           producerWorkIdentity.workGeneration, producerFactFlags,
-           producerWorkIdentity.executionContextGeneration,
-           producerWorkIdentity.targetGeneration});
+    PresentRenderEligibilityDiagnosticFacts eligibilityFacts;
+    eligibilityFacts.runtime = runtime;
+    eligibilityFacts.videoAdmissionIdle = videoAdmissionIdle;
+    eligibilityFacts.probe = &probe;
+    eligibilityFacts.presentationFeedbackId = presentationFeedbackId;
+    eligibilityFacts.progressionCallsThisOpportunity = progressionCallsThisOpportunity;
+    eligibilityFacts.producerObservationStatus = producerObservationStatus;
+    eligibilityFacts.producerFactsObserved = producerFactsObserved;
+    eligibilityFacts.producerWorkIdentity = producerWorkIdentity;
+    eligibilityFacts.producerFactFlags = producerFactFlags;
+    eligibilityFacts.producerPendingTicketAuthority = producerPendingTicketAuthority;
+    eligibilityFacts.producerPendingTicketValue = producerPendingTicketValue;
+    RecordPresentRenderSchedulerEligibility(eligibilityFacts);
   }
 
   // A reserved feedback ID is not an issued request. Only replace the historical
@@ -12200,47 +11798,18 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   FinishFramePresentation();
   if (genericSdrDiagnostics)
   {
-    const uint64_t outputOwner = runtime ? runtime->OwnerInstanceIdentity().value : 0;
-    const uint64_t outputRuntime = runtime ? runtime->Generation() : 0;
-    const auto* const sdrOutput = runtime ? runtime->OutputGraph() : nullptr;
-    const auto* const sdrCoordinator = runtime && runtime->PresentationGraph()
-                                           ? &runtime->PresentationGraph()->Coordinator()
-                                           : nullptr;
-    const uint16_t route = !runtime ? 1 : !presentationTarget ? 2
-                           : runtime->PqOutputContract() ? 3
-                           : !sdrOutput ? 4
-                           : !sdrOutput->Publication().Current().has_value() ? 5 : 6;
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        route, 320,
-        {presentOpportunityIdentity, KODI::UTILS::CurrentFlightApplicationIteration(),
-         outputOwner, outputRuntime, static_cast<uint64_t>(runtime != nullptr),
-         static_cast<uint64_t>(presentationTarget.has_value()),
-         static_cast<uint64_t>(runtime && runtime->PqOutputContract().has_value()),
-         static_cast<uint64_t>(sdrOutput != nullptr),
-         static_cast<uint64_t>(sdrOutput && sdrOutput->Publication().Current().has_value()),
-         static_cast<uint64_t>(sdrCoordinator != nullptr),
-         static_cast<uint64_t>(sdrCoordinator && sdrCoordinator->IsPending()),
-         static_cast<uint64_t>(HasFrameCallbackTraceRequest()) |
-             (static_cast<uint64_t>(rendered) << 1U) |
-             (static_cast<uint64_t>(videoLayer) << 2U)});
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        static_cast<uint16_t>(disposition), 297,
-        {presentOpportunityIdentity,
-         presentOpportunityStartNs,
-         KODI::UTILS::CurrentFlightApplicationIteration(),
-         outputOwner,
-         outputRuntime,
-         target.surface.generation,
-         target.drawable.value,
-         targetGeneration,
-         presentationFeedbackId,
-         FrameCallbackTraceGeneration(),
-         OutstandingNativePresentationFeedbackCount(),
-         static_cast<uint64_t>(HasFrameCallbackTraceRequest()) |
-             (static_cast<uint64_t>(rendered) << 1U) |
-             (static_cast<uint64_t>(videoLayer) << 2U)});
+    PresentRenderCloseoutDiagnosticFacts closeoutFacts;
+    closeoutFacts.runtime = runtime;
+    closeoutFacts.presentationTarget = &presentationTarget;
+    closeoutFacts.rendered = rendered;
+    closeoutFacts.videoLayer = videoLayer;
+    closeoutFacts.disposition = disposition;
+    closeoutFacts.presentOpportunityIdentity = presentOpportunityIdentity;
+    closeoutFacts.presentOpportunityStartNs = presentOpportunityStartNs;
+    closeoutFacts.target = &target;
+    closeoutFacts.targetGeneration = targetGeneration;
+    closeoutFacts.presentationFeedbackId = presentationFeedbackId;
+    RecordPresentRenderCloseout(closeoutFacts);
   }
   presentRenderSpan.SetResult(static_cast<uint16_t>(disposition));
   presentRenderSpan.SetFact(4, runtime ? runtime->OwnerInstanceIdentity().value : 0);
@@ -12275,143 +11844,19 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   }
   if (genericSdrDiagnostics)
   {
-    uint64_t pendingFlags{};
-    if (m_runtimeRecipeUpdatePending)
-      pendingFlags |= uint64_t{1} << 0;
-    if (m_runtimeController && m_runtimeController->StagedExecutionRuntime())
-      pendingFlags |= uint64_t{1} << 1;
-    if (runtime && runtime->PqPresentationGraph() && runtime->PqPresentationGraph()->IsPending())
-      pendingFlags |= uint64_t{1} << 2;
-    if (HasFrameCallbackTraceRequest())
-      pendingFlags |= uint64_t{1} << 3;
-    if (presentationFeedbackId != 0 && !presentationFeedbackCancelledForCallbackRetry)
-      pendingFlags |= uint64_t{1} << 4;
-    if (postTargets.retiring)
-      pendingFlags |= uint64_t{1} << 5;
-    if (m_runtimeController && m_runtimeController->PendingFirstPresentationAuthority())
-      pendingFlags |= uint64_t{1} << 6;
-    if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT)
-      pendingFlags |= uint64_t{1} << 7;
-    uint16_t firstBlocker{};
-    uint16_t nextEdge{};
-    if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::DEFER_SURFACE_COMMIT)
-    {
-      firstBlocker = 1; // exact surface-commit defer decision is recorded separately as reason 117
-      nextEdge = HasFrameCallbackTraceRequest() ? 1 : 2;
-    }
-    else if (pqReadiness == PqFrameReadiness::WAITING)
-    {
-      firstBlocker = 2;
-      nextEdge = 3;
-    }
-    else if (m_runtimeRecipeUpdatePending)
-    {
-      firstBlocker = 3;
-      nextEdge = 4;
-    }
-    else if (pendingFlags & (uint64_t{1} << 5))
-    {
-      firstBlocker = 4;
-      nextEdge = 5;
-    }
-    else if (retryAfterFrameCallback)
-    {
-      firstBlocker = 6; // exact callback completion schedules the next acquire opportunity
-      nextEdge = 1;
-    }
-    else if (pendingFlags & (uint64_t{1} << 3))
-    {
-      firstBlocker = 5;
-      nextEdge = 1;
-    }
-    const auto* const gui = runtime ? runtime->GuiGraph() : nullptr;
-    const auto* const outputGraph = runtime ? runtime->OutputGraph() : nullptr;
-    const auto* const presenter = runtime && runtime->PresentationGraph()
-                                      ? &runtime->PresentationGraph()->Coordinator()
-                                      : nullptr;
-    const auto* const currentSdr = outputGraph && outputGraph->Publication().Current()
-                                       ? &*outputGraph->Publication().Current() : nullptr;
-    const auto& lastSdr = runtime ? runtime->LastPresentedOutputForDiagnostics()
-                                  : std::optional<KODI::RENDERING::VULKAN::VulkanOutputTargetHandle>{};
-    const auto& currentHandle = currentSdr
-                                    ? currentSdr->view.handle
-                                    : KODI::RENDERING::VULKAN::VulkanOutputTargetHandle{};
-    const auto& lastHandle = lastSdr
-                                 ? *lastSdr
-                                 : KODI::RENDERING::VULKAN::VulkanOutputTargetHandle{};
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        static_cast<uint16_t>(currentSdr != nullptr),
-        static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                  PRESENT_RENDER_OUTPUT_OWNER_SNAPSHOT),
-        {presentOpportunityIdentity, static_cast<uint64_t>(currentSdr != nullptr),
-         currentHandle.poolGeneration, currentHandle.slot, currentHandle.slotGeneration,
-         currentHandle.targetGeneration, currentHandle.imageGeneration,
-         static_cast<uint64_t>(lastSdr.has_value()), lastHandle.poolGeneration,
-         lastHandle.slot, lastHandle.slotGeneration, lastHandle.targetGeneration});
-    const auto postOwnerTargets = GetPresentationTargetAuthority().Snapshot();
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        1, static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                     PRESENT_RENDER_STOP_DEPENDENCIES),
-        {presentOpportunityIdentity, FrameCallbackTraceGeneration(),
-         static_cast<uint64_t>(HasFrameCallbackTraceRequest()),
-         OutstandingNativePresentationFeedbackCount(),
-         runtime && runtime->FrameCoordinator()
-             ? static_cast<uint64_t>(runtime->FrameCoordinator()->State()) + 1 : 0,
-         0, // retired split SDR executor state
-         static_cast<uint64_t>(currentSdr != nullptr),
-         static_cast<uint64_t>(m_runtimeRecipeUpdatePending),
-         postOwnerTargets.active ? postOwnerTargets.active->generation.value : 0,
-         postOwnerTargets.preparing ? postOwnerTargets.preparing->generation.value : 0,
-         presenter ? static_cast<uint64_t>(presenter->IsPending()) : 0,
-         static_cast<uint64_t>(disposition)});
-    uint64_t stopFlags{};
-    stopFlags |= static_cast<uint64_t>(HasFrameCallbackTraceRequest()) << 0U;
-    stopFlags |= static_cast<uint64_t>(OutstandingNativePresentationFeedbackCount() != 0) << 1U;
-    stopFlags |= static_cast<uint64_t>(disposition ==
-        VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED) << 2U;
-    stopFlags |= static_cast<uint64_t>(pqReadiness == PqFrameReadiness::WAITING) << 3U;
-    stopFlags |= static_cast<uint64_t>(m_runtimeRecipeUpdatePending) << 4U;
-    const uint16_t stopReason = disposition ==
-            VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED ? 1
-        : disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::FAILED ? 2
-        : pqReadiness == PqFrameReadiness::WAITING ? 3
-        : !runtime ? 4
-        : !presentationTarget ? 5
-        : HasFrameCallbackTraceRequest() ? 6
-        : 0;
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::WAYLAND_PRESENT, KODI::UTILS::FlightEvent::STATE,
-        stopReason, static_cast<uint16_t>(KODI::UTILS::FlightGenericSdrPresentReason::
-                                              PRESENT_RENDER_OWNER_STOP),
-        {presentOpportunityIdentity, KODI::UTILS::CurrentFlightApplicationIteration(),
-         progressionCallsThisOpportunity,
-         static_cast<uint64_t>(disposition ==
-             VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED),
-         stopFlags, runtime ? runtime->OwnerInstanceIdentity().value : 0,
-         runtime ? runtime->Generation() : 0,
-         runtime && runtime->FrameCoordinator()
-             ? static_cast<uint64_t>(runtime->FrameCoordinator()->State()) + 1 : 0,
-         gui ? static_cast<uint64_t>(gui->Frame().State()) + 1 : 0,
-         0 /* retired split composition state */,
-         0, // retired split SDR executor state
-         presenter ? static_cast<uint64_t>(presenter->IsPending()) : 0});
-    if (pendingFlags != 0)
-    {
-      KODI::UTILS::RecordFlightEvent(
-          KODI::UTILS::FlightComponent::GUI_OUTPUT_LIFECYCLE,
-          KODI::UTILS::FlightEvent::DEFER, firstBlocker,
-          static_cast<uint16_t>(KODI::UTILS::FlightGuiOutputReason::BLOCKED_WORK),
-          {KODI::UTILS::NextFlightDiagnosticIdentity(),
-           KODI::UTILS::CurrentFlightApplicationIteration(),
-           runtime ? runtime->OwnerInstanceIdentity().value : 0,
-           runtime ? runtime->Generation() : 0,
-           postTargets.active ? postTargets.active->generation.value : 0,
-           postTargets.preparing ? postTargets.preparing->generation.value : 0,
-           pendingFlags, static_cast<uint64_t>(pqReadiness), static_cast<uint64_t>(disposition),
-           FrameCallbackTraceGeneration(), presentationFeedbackId, nextEdge});
-    }
+    PresentRenderOwnerStopDiagnosticFacts stopFacts;
+    stopFacts.runtime = runtime;
+    stopFacts.presentationTarget = &presentationTarget;
+    stopFacts.presentationFeedbackId = presentationFeedbackId;
+    stopFacts.presentationFeedbackCancelledForCallbackRetry =
+        presentationFeedbackCancelledForCallbackRetry;
+    stopFacts.postTargets = &postTargets;
+    stopFacts.disposition = disposition;
+    stopFacts.pqReadiness = pqReadiness;
+    stopFacts.retryAfterFrameCallback = retryAfterFrameCallback;
+    stopFacts.presentOpportunityIdentity = presentOpportunityIdentity;
+    stopFacts.progressionCallsThisOpportunity = progressionCallsThisOpportunity;
+    RecordPresentRenderOwnerStop(stopFacts);
   }
 }
 

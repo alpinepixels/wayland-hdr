@@ -967,6 +967,35 @@ private:
       bool armNativeFrameCallback, bool rendered, bool videoLayer, uint64_t newCallbackIdentity);
   [[nodiscard]] NativePresentationAttemptResult AttemptNativePresentation(
       const NativePresentationAttemptInput& input);
+  // PresentRender recorder diagnostics (WinSystemWaylandVulkanPresentDiagnostics.cpp).
+  // Observation only; PresentRender owns the guards and the call order.
+  struct PresentRenderLateTDiagnosticFacts;
+  struct PresentRenderEligibilityDiagnosticFacts;
+  struct PresentRenderCloseoutDiagnosticFacts;
+  struct PresentRenderOwnerStopDiagnosticFacts;
+  void RecordPresentRenderOwnerEntry(bool rendered, bool videoLayer,
+                                     uint64_t presentOpportunityIdentity,
+                                     uint64_t presentOpportunityStartNs);
+  void RecordPresentRenderFrameCallbackGate(uint64_t presentOpportunityIdentity,
+                                            uint64_t completedFrameCallbackGeneration,
+                                            bool frameCallbackReady);
+  void RecordPresentRenderRuntimeSelection(
+      uint64_t presentOpportunityIdentity, KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      const std::optional<KODI::VIDEO::PresentationTargetInstance>& presentationTarget,
+      bool firstCandidatePresentation);
+  void RecordPresentRenderFirstPresentRecovery();
+  void RecordPresentRenderVideoGuiOwnerSnapshot(
+      uint64_t presentOpportunityIdentity, KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      uint64_t videoGuiCoordinatorStateAtOwnerEntry);
+  void RecordPresentRenderLateTContinuation(PresentRenderLateTDiagnosticFacts facts);
+  void RecordPresentRenderPqReadiness(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
+      const std::optional<KODI::VIDEO::PresentationTargetInstance>& presentationTarget,
+      PqFrameReadiness pqReadiness, bool firstCandidatePresentation);
+  void RecordPresentRenderSchedulerEligibility(
+      const PresentRenderEligibilityDiagnosticFacts& facts);
+  void RecordPresentRenderCloseout(const PresentRenderCloseoutDiagnosticFacts& facts);
+  void RecordPresentRenderOwnerStop(const PresentRenderOwnerStopDiagnosticFacts& facts);
 
   std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
   [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
