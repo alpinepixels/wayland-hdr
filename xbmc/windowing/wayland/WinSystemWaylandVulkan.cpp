@@ -4831,14 +4831,38 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
       selectionQualification = SelectionQualification::QUALIFIED;
       return true;
     }
+    bool liveTargetChanged = false;
+    auto committedTiming = timing;
     if (!CommitOwnerEarlyVideoSelection(runtime, *timing, selectionQualification,
-                                        selectionDeadlineFailure, std::nullopt))
-      return refuse("deferred_head_commit");
+                                        selectionDeadlineFailure, std::nullopt,
+                                        &liveTargetChanged))
+    {
+      // The witness was sampled before a refresh step that has since passed (for
+      // example, a callback delivered just after the vblank). The scheduler, not the
+      // owner, re-evaluates once against the live target with this exact witness, as
+      // the retained-composition recovery does; a due head is selected there instead.
+      if (selectionDeadlineFailure !=
+              KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::TARGET_CHANGED_OR_STALE ||
+          !liveTargetChanged ||
+          !m_renderManager->ProgressOwnerReadyVideoSelection(&*ticket, timing->next, &*timing))
+        return refuse("deferred_head_commit");
+      const auto fresh = m_renderManager->ObserveEarlyVideoSelectionWindow(ticket->source);
+      const auto refreshed = runtime.VideoGraph()->ObserveProducerState();
+      if (!fresh || fresh->next != timing->next ||
+          fresh->observationGeneration == timing->observationGeneration ||
+          refreshed.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED ||
+          !refreshed.facts || !refreshed.facts->HasOnlyDeferredSelectionHead(fresh->next) ||
+          !CommitOwnerEarlyVideoSelection(runtime, *fresh, selectionQualification,
+                                          selectionDeadlineFailure, std::nullopt))
+        return refuse("deferred_head_recommit");
+      committedTiming = fresh;
+    }
     KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
         "VULKAN-FRAME-DISPATCH OWNER_SELECTION_DEFERRED_HEAD_DEADLINE iteration={} "
-        "ticket={} observation={}",
+        "ticket={} observation={} refreshed={}",
         KODI::UTILS::CurrentFlightApplicationIteration(),
-        facts.deferredJoinedTicket->identity.value, timing->observationGeneration);
+        facts.deferredJoinedTicket->identity.value, committedTiming->observationGeneration,
+        committedTiming != timing);
     return true;
   }
   // The scheduler, not the producer, identifies the head. Before a witness

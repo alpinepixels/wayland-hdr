@@ -2266,6 +2266,12 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
           !displayAdaptationPollDeadline &&
           waitCause == KODI::APPLICATION::NativeOwnerWaitCause::EXACT_DEADLINE &&
           pass.idleAwaitingRelease && current.presentationRelease == until;
+      // A release held by the compatibility pass itself (the direct write's latched
+      // image) reaches this wait without a projected owner deadline, although the wait
+      // is exactly that release. Record it, so the admission continuation below can
+      // match the same release instead of refusing it as release_before_service.
+      if (exactReleaseWait && !pass.ownerDeadline)
+        pass.ownerDeadline = current.presentationRelease;
       const auto reconciled = GetComponent<CApplicationPlayer>()->UsesNativeOwnerMediaExecution()
                                   ? std::optional{CApplicationWakeSignal::NativeMediaWaitHints::
                                                       FromServicedGenerations(
