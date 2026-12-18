@@ -1693,7 +1693,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     {
       m_retainedJoinedOutputs[staged.handle.index] = RetainedJoinedOutput{
           *ticket, render.work, joined->outputHandle, outputOwner, false};
-      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGINFO,
           "VULKAN-G3-PRODUCER route={} ticket={} target={} format={} recovery={} "
           "processedAllocationAttempted=false execution={}",
           wsi ? "JOINED_WSI" : "JOINED", ticket->identity.value, joinedTargetGeneration,
@@ -1758,7 +1759,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
   KODI::UTILS::FlightVideoSpan targetReserveSpan{
       KODI::UTILS::FlightVideoStage::TARGET_RECLAIM_AND_RESERVE, traceIdentity};
   if (ticket)
-    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGINFO,
         "VULKAN-G3-PRODUCER route=RAW ticket={} processedAllocationAttempted=true",
         ticket->identity.value);
   auto targetReservation = m_targetPool->Reserve(

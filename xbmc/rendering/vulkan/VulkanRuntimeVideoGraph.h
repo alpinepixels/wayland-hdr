@@ -224,6 +224,21 @@ public:
              !outstandingPreparationResource;
     }
 
+    //! The direct joined producer holds the exact scheduler head as an admitted,
+    //! never-attempted CPU source. It has no GPU marker, read, resource or
+    //! transaction, so it supplies no timing; it certifies only that waiting for
+    //! the scheduler's own selection witness hides no producer obligation. The
+    //! source stays owned until selection makes it CURRENT.
+    [[nodiscard]] bool HasOnlyDeferredSelectionHead(RenderFrameHandle next) const noexcept
+    {
+      return next.HasGeneration() && deferredJoinedTicket && deferredJoinedTicket->IsValid() &&
+             deferredJoinedTicket->handle == next && !deferredJoinedAttempted &&
+             !deferredJoinedRetiring && !joinedSubmission && !joinedReadyTicket &&
+             !pendingWorkTicket && !preparedCandidateTicket && !producerTransactionActive &&
+             !pendingSubmission && !pendingBobOperation && !preparedRead &&
+             !outstandingReadOwnership && !outstandingPreparationResource;
+    }
+
     //! With a retained candidate, the queued head must be that candidate.
     [[nodiscard]] bool HasAcceptedQueuedSelectionInput(RenderFrameHandle next) const noexcept
     {

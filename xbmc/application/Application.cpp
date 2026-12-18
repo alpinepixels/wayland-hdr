@@ -2881,7 +2881,69 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
           continueQueuedPreparation(preparationResult, hints, marker);
         return true;
       };
-      if (!continuePqCallback() && !continueQueuedPreparation(result, reconciled))
+      // Direct-presentation counterpart of continuePqCallback. The delivered callback
+      // is the only obligation between the native present and the scheduler's next
+      // selection deadline: settle it on the owner, then wait for that exact deadline
+      // instead of a frame pass. Same preconditions and wake generation as above.
+      const auto continueDirectCallback = [&]() -> bool {
+        using Cause = KODI::APPLICATION::NativeOwnerWaitCause;
+        if (!reconciled || callbackDeferred || !result.notified || result.closedAtReturn ||
+            m_bStop || !pass.frameCallbackPending || !pendingFrameCallbackIdentity ||
+            waitCause != Cause::CALLBACK || exactExecution || deferQueueTail ||
+            deferPlayerCacheLevel || presentationDeferrals.frameCallbackIdentity ||
+            displayAdaptationPollDeadline || std::chrono::steady_clock::now() >= until)
+          return false;
+        auto& work = appWakePort->WorkAvailable();
+        guiActiveObservation.reset();
+        if (!hasQuietNativeMediaGui() || (eventServer && eventServer->Running() &&
+                                          eventServer->HasPendingInput()) ||
+            !work.CanContinueNativeMediaWaitAfterCallback(
+                wakeGeneration, false, *reconciled, pendingFrameCallbackIdentity))
+          return false;
+        const auto serviced =
+            currentWinSystem->ProgressOwnerDirectCallbackSelection(pendingFrameCallbackIdentity);
+        if (serviced == OwnerDirectCallbackSelection::NOT_SERVICED)
+          return false;
+        // The callback is consumed. Anything short of the exact committed deadline
+        // returns to ordinary dispatch, never a retry or another continuation.
+        if (serviced != OwnerDirectCallbackSelection::DEADLINE_COMMITTED || m_bStop ||
+            work.IsClosed())
+          return true;
+        current = currentWinSystem->GetOwnerPresentationDeadlines();
+        guiActiveObservation.reset();
+        const auto resumedAt = std::chrono::steady_clock::now();
+        const auto projected = KODI::APPLICATION::DescribeOwnerDeadlineWait(
+            current, resumedAt, hasQuietNativeMediaGui());
+        if (!projected || !projected->idleAwaitingVideoSelection ||
+            projected->idleAwaitingRelease ||
+            (eventServer && eventServer->Running() && eventServer->HasPendingInput()))
+          return true;
+        Cause selectionCause{};
+        const auto selectionBound = KODI::APPLICATION::NativeOwnerWaitDeadline(
+            *projected, current, resumedAt, false, &selectionCause);
+        if (!selectionBound || selectionCause != Cause::EXACT_DEADLINE)
+          return true;
+        // A new obligation: re-apply every independent bound to its own deadline.
+        const auto resumedUntil = boundNativeWait(*selectionBound, resumedAt);
+        if (resumedUntil <= resumedAt)
+          return true;
+        auto hints = *reconciled;
+        hints.servicedCallbackIdentity = pendingFrameCallbackIdentity;
+        pass = *projected;
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+            "VULKAN-FRAME-DISPATCH OWNER_DIRECT_CALLBACK_CONTINUATION iteration={} callback={} waitMs={:.3f}",
+            appIteration, pendingFrameCallbackIdentity,
+            std::chrono::duration<float, std::milli>(resumedUntil - resumedAt).count());
+        traceNativeWait(resumedUntil, *selectionBound, selectionCause, false,
+                        pendingFrameCallbackIdentity);
+        static_cast<void>(waitForWork(
+            wakeGeneration, resumedUntil,
+            std::chrono::duration<float, std::milli>(resumedUntil - resumedAt).count(),
+            false, false, hints, {}, nullptr, pendingFrameCallbackIdentity));
+        return true;
+      };
+      if (!continuePqCallback() && !continueDirectCallback() &&
+          !continueQueuedPreparation(result, reconciled))
         continueFeedback(result, until, deferQueueTail, deferPlayerCacheLevel, callbackDeferred,
                          reconciled, presentationDeferrals);
       if (!m_bStop && std::chrono::steady_clock::now() - now > 17ms)

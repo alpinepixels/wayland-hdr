@@ -568,6 +568,10 @@ public:
   //! True means the existing transaction was serviced, not that every dependency is settled.
   [[nodiscard]] bool ReconcileCompletedNativePresentationCopy(
       const VulkanCompletionToken& completion) noexcept;
+  //! Settle an already submitted PQ presentation exactly as ordinary native frame progress
+  //! does, for an owner continuation that services its delivered callback without a frame
+  //! pass. Grants nothing. True only when the graph was pending and is no longer pending.
+  [[nodiscard]] bool ReconcileSubmittedPqPresentation() noexcept;
   //! The encoding-specific presentation graph must exist and have no pending native
   //! transaction before owner-side ordinary frame reconciliation. No WSI authority granted.
   [[nodiscard]] bool CanReconcileOwnerFramePresentation() const noexcept;

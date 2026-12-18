@@ -937,6 +937,15 @@ void VulkanRuntimeBundle::ReconcilePendingSdrPresentation(
     m_frameCoordinator->ProgressFirstCandidateSdrCancellation();
 }
 
+bool VulkanRuntimeBundle::ReconcileSubmittedPqPresentation() noexcept
+{
+  if (!IsActive() || !m_nativeReady || m_videoGraphDetachPending || !m_pqOutputContract ||
+      !m_native.pqPresentation || !m_native.pqPresentation->IsPending())
+    return false;
+  ReconcilePendingPqPresentation();
+  return !m_native.pqPresentation->IsPending();
+}
+
 void VulkanRuntimeBundle::ReconcilePendingPqPresentation() noexcept
 {
   const auto status = m_native.pqPresentation->Reconcile();
@@ -5287,8 +5296,12 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
 
 bool VulkanRuntimeBundle::CanRouteNativeGui() const noexcept
 {
-  const char* requested = std::getenv("KODI_VULKAN_F15_DIRECT_GUI");
-  if (!requested || std::string_view{requested} != "1" || m_nativeGuiRouteDisabled ||
+  // Launch configuration, read once (getenv walks the environment every pass).
+  static const bool requested = [] {
+    const char* value = std::getenv("KODI_VULKAN_F15_DIRECT_GUI");
+    return value && std::string_view{value} == "1";
+  }();
+  if (!requested || m_nativeGuiRouteDisabled ||
       !IsActive() || !m_nativeReady || m_videoFrameExpected || m_videoGraphDetachPending ||
       m_unsubmittedPresentationRevoked || !m_native.gui || !m_native.composition ||
       !m_native.wayland || !m_native.wayland->Target().IsReady() || !m_frameCoordinator ||
@@ -5677,7 +5690,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
                                       : VulkanNativePresentationDisposition::FAILED;
       if (submitted)
         result.submittedVideoWorkTicket = ready->ticket;
-      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
           "VULKAN-F15-DIRECT phase=NATIVE ticket={} swapchain={} index={} serial={} feedback={} result={} domain=PQ",
           ready->ticket.identity.value, ready->acquired.swapchainGeneration, ready->acquired.index,
           ready->acquired.acquireSerial, presentationFeedbackId, static_cast<int>(status));
@@ -5924,7 +5938,8 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
                                     : VulkanNativePresentationDisposition::FAILED;
     if (submitted)
       result.submittedVideoWorkTicket = ready->ticket;
-    KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+        KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
         "VULKAN-F15-DIRECT phase=NATIVE ticket={} swapchain={} index={} serial={} feedback={} result={}",
         ready->ticket.identity.value, ready->acquired.swapchainGeneration, ready->acquired.index,
         ready->acquired.acquireSerial, presentationFeedbackId, static_cast<int>(receipt.result));

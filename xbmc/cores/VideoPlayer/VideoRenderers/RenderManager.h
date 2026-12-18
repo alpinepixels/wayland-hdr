@@ -428,8 +428,9 @@ public:
   using EarlyVideoSelectionWindow = KODI::VIDEO::EarlyVideoSelectionWindow;
   [[nodiscard]] std::optional<EarlyVideoSelectionWindow> ConsumeEarlyVideoSelectionWindow(
       const VideoPictureIdentity& presentedSource);
+  //! blocker, when given, names the first rejecting gate (diagnostic only).
   [[nodiscard]] std::optional<EarlyVideoSelectionWindow> ObserveEarlyVideoSelectionWindow(
-      const VideoPictureIdentity& presentedSource) const;
+      const VideoPictureIdentity& presentedSource, const char** blocker = nullptr) const;
   [[nodiscard]] bool CommitOwnerVideoSelectionWindow(const EarlyVideoSelectionWindow& observed);
   void CancelOwnerVideoSelectionWindow(const EarlyVideoSelectionWindow& observed) noexcept;
   [[nodiscard]] bool IsEarlyVideoSelectionWindowCurrent(

@@ -1081,7 +1081,14 @@ RendererSubmissionCapacity VulkanVideoRenderer::GetSubmissionCapacityForOutput(
     const KODI::VIDEO::VideoOutputColorState& output) const
 {
   using namespace KODI::VIDEO;
-  if (output.encoding == OutputEncoding::SDR_BT709 && output.mode == VideoOutputMode::SDR)
+  // The joined producer owns one deferred source/transaction/receipt for SDR and native PQ
+  // alike. Report that exact occupancy for both, so the decoder parks on the existing
+  // capacity wait (released by NotifyBackendCapacityChanged at receipt transfer, terminal
+  // containment or pre-issue fallback) instead of reserving a slot only to be refused.
+  const bool joinedOutput =
+      (output.encoding == OutputEncoding::SDR_BT709 && output.mode == VideoOutputMode::SDR) ||
+      (output.encoding == OutputEncoding::PQ_BT2020 && output.mode == VideoOutputMode::HDR_PQ);
+  if (joinedOutput)
   {
     if (m_executionAuthority)
     {
@@ -1706,7 +1713,8 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
     deferredAdmission = render.status == LibplaceboOperationStatus::SUCCESS;
     ordinary = render.status == LibplaceboOperationStatus::UNSUPPORTED;
     if (deferredAdmission)
-      KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+      KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+          KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGINFO,
           "VULKAN-G3-ADMISSION deferred=true ticket={} source={}:{}:{}",
           execution.contributors.presentationWorkTicket->identity.value,
           picture.identity.epoch, picture.identity.sequence, picture.identity.timelineGeneration);

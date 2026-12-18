@@ -166,6 +166,17 @@ enum class OwnerCompatibilityWork
   VIDEO_SCHEDULER,
 };
 
+//! Owner continuation of a delivered direct-presentation frame callback.
+//! SERVICED: the callback (and its submitted presentation) were settled but no new
+//! selection deadline exists, so ordinary dispatch must run. DEADLINE_COMMITTED: the
+//! scheduler's own next selection deadline is current and may be waited for directly.
+enum class OwnerDirectCallbackSelection
+{
+  NOT_SERVICED,
+  SERVICED,
+  DEADLINE_COMMITTED,
+};
+
 //! A current native scheduling obligation. The retry classifications are reserved
 //! for exact independently owned work whose absolute timing is not yet available.
 enum class OwnerVideoRetry
@@ -509,6 +520,13 @@ public:
   [[nodiscard]] virtual uint64_t ProgressOwnerPqCallbackQueuedPreparation(uint64_t)
   {
     return 0;
+  }
+
+  //! Direct-presentation counterpart of the PQ callback continuation: settle one exact
+  //! delivered callback and its submitted presentation, then reobserve the scheduler.
+  [[nodiscard]] virtual OwnerDirectCallbackSelection ProgressOwnerDirectCallbackSelection(uint64_t)
+  {
+    return OwnerDirectCallbackSelection::NOT_SERVICED;
   }
 
   //! Owner-local queued preparation completion probe. A live ordinary feedback

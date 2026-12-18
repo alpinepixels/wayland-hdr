@@ -58,6 +58,7 @@
 #include "utils/FlightRecorder.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
+#include "windowing/ProspectiveNativeColourQualificationCache.h"
 #include "windowing/WinSystem.h"
 #include <algorithm>
 #include <array>
@@ -7921,7 +7922,8 @@ CRenderManager::ConsumeEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
 }
 
 std::optional<CRenderManager::EarlyVideoSelectionWindow>
-CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& presentedSource) const
+CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& presentedSource,
+                                                 const char** rejectedBy) const
 {
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
@@ -7930,6 +7932,10 @@ CRenderManager::ObserveEarlyVideoSelectionWindow(const VideoPictureIdentity& pre
   if (!observed || observed->presentedSource != presentedSource ||
       !IsEarlyVideoSelectionWindowCurrentLocked(*observed, &blocker))
   {
+    if (rejectedBy)
+      *rejectedBy = !observed ? "no_witness"
+                  : observed->presentedSource != presentedSource ? "presented_source"
+                  : blocker ? blocker : "frontier";
     if (KODI::UTILS::CAUSAL::Enabled())
       KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
           "VULKAN-FRAME-DISPATCH OWNER_SELECTION_WITNESS_REJECT iteration={} stored={} "
@@ -14204,7 +14210,12 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
                               ? winSystem->GetQualifiedPhysicalDisplaySnapshot()
                               : nullptr;
     const auto scan = KODI::VIDEO::ResolveExecutionSourceScanMode(picture.executionScanState);
-    if (physical && CanQualifyProspectiveNativeColour(backend, *physical) && scan)
+    // The backend publishes immutable display facts. A retained decoded picture can
+    // revisit this path every millisecond; do not revalidate the entire catalogue
+    // until the exact publication or backend facts change. The live renderer and
+    // playback authority checks below still run for every prospective evaluation.
+    thread_local ProspectiveNativeColourQualificationCache qualification;
+    if (qualification.Qualifies(backend, physical) && scan)
     {
       std::scoped_lock lock(m_rendererLifecycleMutex, m_statelock, m_presentlock);
       const auto currentPolicy = m_colorPolicySnapshotOwner.GetPublished();

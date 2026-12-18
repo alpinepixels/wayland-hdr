@@ -5076,6 +5076,20 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_FALSE(state.facts->producerTransactionActive);
     EXPECT_FALSE(state.facts->HasAcceptedSelectionTimingSubmission());
     EXPECT_FALSE(state.facts->HasOnlySelectionInputs(false));
+    // The unissued source certifies only the exact scheduler head it holds.
+    EXPECT_TRUE(state.facts->HasOnlyDeferredSelectionHead(ticket.handle));
+    EXPECT_FALSE(state.facts->HasOnlyDeferredSelectionHead(
+        RenderFrameHandle{ticket.handle.index, ticket.handle.generation + 1}));
+    EXPECT_FALSE(state.facts->HasOnlyDeferredSelectionHead(RenderFrameHandle{}));
+    auto attempted = *state.facts;
+    attempted.deferredJoinedAttempted = true;
+    EXPECT_FALSE(attempted.HasOnlyDeferredSelectionHead(ticket.handle));
+    auto retiring = *state.facts;
+    retiring.deferredJoinedRetiring = true;
+    EXPECT_FALSE(retiring.HasOnlyDeferredSelectionHead(ticket.handle));
+    auto active = *state.facts;
+    active.producerTransactionActive = true;
+    EXPECT_FALSE(active.HasOnlyDeferredSelectionHead(ticket.handle));
     EXPECT_EQ(graph->ReconcileJoinedPreparation(ticket).status,
               RendererCompletionReconcileStatus::CPU_BUSY);
     KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;
@@ -5095,6 +5109,13 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   unrelatedOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
   EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(unrelatedOutput),
             RendererSubmissionCapacity::UNKNOWN);
+  // The joined producer serves native PQ through the same single deferred owner. A decoder
+  // targeting PQ must observe the same exact occupancy, never reserve a slot to be refused.
+  auto joinedPqOutput = color.desiredOutput;
+  joinedPqOutput.encoding = KODI::VIDEO::OutputEncoding::PQ_BT2020;
+  joinedPqOutput.mode = KODI::VIDEO::VideoOutputMode::HDR_PQ;
+  EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(joinedPqOutput),
+            RendererSubmissionCapacity::BLOCKED);
   EXPECT_EQ(capacityRenderer.GetSubmissionCapacity(), RendererSubmissionCapacity::UNKNOWN);
   EXPECT_FALSE(graph->CanRetireBackend());
   EXPECT_EQ(graph->ReconcilePendingSubmission().status, RendererCompletionReconcileStatus::PENDING);
@@ -5123,8 +5144,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(graph->TryReleaseBuffer(ticket.handle), RendererReleaseStatus::RELEASED);
   EXPECT_FALSE(graph->HasOutstandingOwnership());
   EXPECT_FALSE(graph->ObserveProducerState().facts->deferredJoinedTicket);
+  EXPECT_FALSE(graph->ObserveProducerState().facts->HasOnlyDeferredSelectionHead(ticket.handle));
   EXPECT_FALSE(graph->JoinedSubmissionBlocksCapacity());
   EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(color.desiredOutput),
+            RendererSubmissionCapacity::UNKNOWN);
+  EXPECT_EQ(capacityRenderer.GetSubmissionCapacityForOutput(joinedPqOutput),
             RendererSubmissionCapacity::UNKNOWN);
   // A legitimate new scheduler generation can progress after the old source is released.
   auto nextColor = color;

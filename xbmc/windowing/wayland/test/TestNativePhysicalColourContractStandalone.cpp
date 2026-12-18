@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "../../DisplayAdaptation.h"
+#include "../../ProspectiveNativeColourQualificationCache.h"
 
 #include <cstdlib>
 #include <iostream>
@@ -72,6 +73,60 @@ PhysicalDisplayModeIntent Intent(const QualifiedPhysicalDisplaySnapshot& snapsho
 int main()
 {
   auto snapshot = MakeSnapshot();
+  // Repeated evaluation on the same immutable publication must preserve the
+  // original predicate, and a new publication must be requalified independently.
+  {
+    ProspectiveNativeColourQualificationCache cache;
+    PhysicalDisplayAdaptationBackendStatus backend{true, true, true, true, true, false, true};
+    auto published = std::make_shared<const QualifiedPhysicalDisplaySnapshot>(snapshot);
+    CHECK(CanQualifyProspectiveNativeColour(backend, *published));
+    CHECK(cache.Qualifies(backend, published));
+    for (int i = 0; i < 100; ++i)
+      CHECK(cache.Qualifies(backend, published));
+
+    // Busy / disabled mutation slots must not revoke read-only prospective evidence.
+    backend.transactionOutstanding = true;
+    backend.colourRequestsPermitted = false;
+    CHECK(cache.Qualifies(backend, published));
+    backend.supported = false;
+    CHECK(!cache.Qualifies(backend, published));
+    backend.supported = true;
+    CHECK(cache.Qualifies(backend, published));
+
+    auto invalid = snapshot;
+    invalid.inventory.modes.push_back(invalid.inventory.modes.front());
+    // The catalogue and observation identities are unchanged but the object is not.
+    auto duplicate = std::make_shared<const QualifiedPhysicalDisplaySnapshot>(invalid);
+    CHECK(!CanQualifyProspectiveNativeColour(backend, *duplicate));
+    CHECK(!cache.Qualifies(backend, duplicate));
+    CHECK(!cache.Qualifies(backend, duplicate));
+    CHECK(cache.Qualifies(backend, published));
+
+    invalid = snapshot;
+    invalid.currentObservation->state = DisplayQualificationState::STALE;
+    CHECK(!cache.Qualifies(backend,
+                          std::make_shared<const QualifiedPhysicalDisplaySnapshot>(invalid)));
+    invalid = snapshot;
+    invalid.capabilities.nativeColourModeObservation = false;
+    CHECK(!cache.Qualifies(backend,
+                          std::make_shared<const QualifiedPhysicalDisplaySnapshot>(invalid)));
+    invalid = snapshot;
+    invalid.currentObservation.reset();
+    CHECK(!cache.Qualifies(backend,
+                          std::make_shared<const QualifiedPhysicalDisplaySnapshot>(invalid)));
+    CHECK(!cache.Qualifies(backend, {}));
+    CHECK(cache.Qualifies(backend, published));
+
+    // Both the exact original publication and a replacement with changed identity
+    // are accepted when independently qualified.
+    auto changed = snapshot;
+    ++changed.currentObservation->identity.generation;
+    auto replacement = std::make_shared<const QualifiedPhysicalDisplaySnapshot>(changed);
+    CHECK(cache.Qualifies(backend, replacement));
+    CHECK(cache.Qualifies(backend, published));
+    CHECK(!cache.Qualifies({}, published));
+    CHECK(cache.Qualifies(backend, published));
+  }
   const auto baseline = *snapshot.currentObservation;
   CHECK(snapshot.HasQualifiedCurrentMode());
   CHECK(HasPhysicalConfigurationEvidence(baseline, scope));

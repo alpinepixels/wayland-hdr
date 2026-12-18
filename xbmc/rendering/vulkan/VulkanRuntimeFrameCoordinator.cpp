@@ -1204,7 +1204,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
               snapshot, std::move(preparedInput), *content, std::nullopt, std::nullopt,
               DirectJoinedPreparation{directTarget, directCompletion, target, std::nullopt,
                   false, render.status != LibplaceboOperationStatus::SUCCESS}});
-          KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
+          KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+              KODI::UTILS::VideoDiagnosticCategory::PRESENTATION, LOGINFO,
               "VULKAN-F15-DIRECT phase=WRITE ticket={} swapchain={} index={} serial={} status={}",
               snapshot.workTicket.identity.value, acquired.swapchainGeneration, acquired.index,
               acquired.acquireSerial, static_cast<int>(render.status));

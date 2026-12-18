@@ -203,6 +203,8 @@ public:
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked(bool afterDispatch = false) override;
   [[nodiscard]] bool ProgressOwnerQueuedPreparationForFeedbackWait() override;
   [[nodiscard]] uint64_t ProgressOwnerPqCallbackQueuedPreparation(uint64_t callbackIdentity) override;
+  [[nodiscard]] OwnerDirectCallbackSelection ProgressOwnerDirectCallbackSelection(
+      uint64_t callbackIdentity) override;
   [[nodiscard]] uint64_t ObserveOwnerQueuedPreparationFeedback(uint64_t marker,
                                                                bool settled) override;
   [[nodiscard]] uint64_t ObserveOwnerVideoCallbackWait() override;
@@ -946,6 +948,10 @@ private:
     int64_t targetVblankNs;
     bool pq;
     std::chrono::steady_clock::time_point deadline;
+    //! F15 direct write: the exact acquired WSI image held for the latch. A direct image has
+    //! no pool publication, so output.target stays empty and this serial (never zero for a
+    //! real acquire) plus output.completion identify it. Zero for pool-backed outputs.
+    uint64_t directAcquireSerial{};
 
     bool operator==(const OwnerPresentationRelease&) const = default;
   };
@@ -999,6 +1005,11 @@ private:
       std::optional<KODI::VIDEO::VideoPresentationWorkTicket> pendingProducerHead = std::nullopt,
       bool* liveTargetChanged = nullptr);
   bool ProgressOwnerVideoSelectionAt(std::chrono::steady_clock::time_point now);
+  //! F15 direct PQ writes the joined frame straight into the WSI image, so the runtime holds
+  //! no presented composition frame. While the direct producer holds the queued head, the
+  //! RenderManager's native submission frontier is the existing owner of what is on screen.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  ObserveDirectPresentedVideoTicket(KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const;
   bool AdmitOwnerSelectionWithPendingProducer(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime,
       const std::optional<KODI::VIDEO::EarlyVideoSelectionWindow>& timing,
