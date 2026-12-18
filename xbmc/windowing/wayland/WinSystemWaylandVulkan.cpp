@@ -1,6 +1,7 @@
 #include "utils/RenderEligibilityDiagnostics.h"
 #include "WinSystemWaylandVulkan.h"
 #include "WinSystemWaylandVulkanPresentDiagnostics.h"
+#include "WinSystemWaylandVulkanPresentPhases.h"
 
 #include "GamescopeHdrPolicyBridge.h"
 #include "ImageDescriptionPreparationWayland.h"
@@ -10246,6 +10247,341 @@ void CWinSystemWaylandVulkan::ProgressPresentRenderSteadyStateGuiOnlyPq(
   }
 }
 
+// First-candidate SDR readiness: the exact candidate-owned publication, adopting an exactly
+// matching completed ordinary output first when that is legal.
+bool CWinSystemWaylandVulkan::ResolvePresentRenderFirstCandidateSdrOutput(
+    const PresentRenderFirstCandidateSdrInput& input)
+{
+  const auto& firstCandidateSdrBinding = *input.firstCandidateSdrBinding;
+  auto* const runtime = input.runtime;
+  const auto& presentationTarget = *input.presentationTarget;
+  const auto& presentation = *input.presentation;
+  const auto& firstAuthority = m_claimedFirstPresentationAuthority;
+  if (!firstCandidateSdrBinding)
+    return true;
+  if (!firstCandidateSdrBinding->IsValid() || !runtime || !runtime->FrameCoordinator() ||
+      !presentationTarget || !presentation.preparing || !firstAuthority ||
+      !m_runtimeController ||
+      firstCandidateSdrBinding->runtime.owner != runtime->OwnerInstanceIdentity() ||
+      firstCandidateSdrBinding->runtime.runtimeGeneration != runtime->Generation() ||
+      firstCandidateSdrBinding->target.generation != presentationTarget->generation ||
+      firstCandidateSdrBinding->target.identity != presentationTarget->identity ||
+      presentation.preparing->generation != presentationTarget->generation ||
+      presentation.preparing->identity != presentationTarget->identity ||
+      presentation.preparing->lifecycle !=
+          KODI::VIDEO::PresentationTargetLifecycle::PREPARING ||
+      runtime->OutputPresentationTargetGeneration() != presentationTarget->generation.value ||
+      runtime->OutputPresentationTargetIdentity() != presentationTarget->identity ||
+      !m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*firstAuthority))
+    return false;
+
+  const VulkanFirstCandidateSdrBinding authorityBinding{
+      firstAuthority->hostTicket.value, firstAuthority->feedbackProvenanceIdentity,
+      firstAuthority->candidateRuntime, firstAuthority->candidateTarget};
+  if (authorityBinding != *firstCandidateSdrBinding)
+    return false;
+
+  // Readiness is the candidate-owned publication, never a potentially adoptable generic
+  // mailbox entry. If an exact completed ordinary output is eligible, transfer it now and
+  // check the transfer result before any first-presentation feedback or callback is admitted.
+  if (!runtime->IsFirstCandidateGuiOnlySdrOutputReady(*firstCandidateSdrBinding))
+  {
+    if (!runtime->CanAdoptPublishedFirstCandidateGuiOnlySdr(*firstCandidateSdrBinding) ||
+        !runtime->AdoptPublishedFirstCandidateGuiOnlySdr(*firstCandidateSdrBinding))
+      return false;
+  }
+  return runtime->IsFirstCandidateGuiOnlySdrOutputReady(*firstCandidateSdrBinding);
+}
+
+// Settled ordinary SDR GUI: the ACTIVE runtime/target already shows the current GUI, so this
+// pass has no native presentation opportunity.
+bool CWinSystemWaylandVulkan::IsPresentRenderOrdinaryGuiSettled(
+    const PresentRenderSettledGuiInput& input)
+{
+  const bool frameCallbackReady = input.frameCallbackReady;
+  const bool rendered = input.rendered;
+  const bool videoLayer = input.videoLayer;
+  const bool firstCandidatePresentation = input.firstCandidatePresentation;
+  const bool pqSelected = input.pqSelected;
+  auto* const runtime = input.runtime;
+  const bool sdrPresentationAttemptedDuringProgression = input.sdrPresentationAttemptedDuringProgression;
+  const bool retryFirstCandidateAfterFrameCallback = input.retryFirstCandidateAfterFrameCallback;
+  const auto& presentation = *input.presentation;
+  const auto& presentationTarget = *input.presentationTarget;
+  if (!frameCallbackReady || rendered || videoLayer || firstCandidatePresentation ||
+      pqSelected || !runtime || sdrPresentationAttemptedDuringProgression ||
+      retryFirstCandidateAfterFrameCallback || !m_runtimeController ||
+      m_runtimeRecipeUpdatePending || m_runtimeController->ActivationPhase() ||
+      m_runtimeController->IsFirstPresentationPending() ||
+      m_runtimeController->StagedExecutionRuntime() ||
+      m_runtimeController->PendingFirstPresentationAuthority() ||
+      !m_runtimeController->FirstPresentationPromotionConsumed() ||
+      m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
+      !m_runtimeController->IsActive() ||
+      m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
+      runtime != m_runtimeController->CurrentExecutionRuntime() ||
+      m_pqSurfaceActivation.HasTransition() ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
+      !presentation.active || presentation.preparing || presentation.retiring ||
+      !presentationTarget ||
+      presentation.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
+      presentationTarget->identity != presentation.active->identity ||
+      presentationTarget->generation != presentation.active->generation ||
+      runtime->OutputPresentationTargetIdentity() != presentation.active->identity ||
+      runtime->OutputPresentationTargetGeneration() != presentation.active->generation.value ||
+      runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
+      OutstandingNativePresentationFeedbackCount() != 0 || HasFrameCallbackTraceRequest())
+    return false;
+
+  const auto surface = GetPresentationSurfaceIdentity();
+  const auto geometry = GetPresentationGeometry();
+  if (!surface || *surface != presentation.active->identity.surface ||
+      !geometry || !geometry->drawableGeneration ||
+      *geometry->drawableGeneration != presentation.active->identity.drawable ||
+      HasOpenVulkanSdrReservation(*surface))
+    return false;
+
+  return IsOrdinaryGuiPresentationSettled(*runtime);
+}
+
+// Producer-wait certificate for a steady-state pass that submitted nothing. Every predicate is
+// recorded in the probe; producer facts are captured for the eligibility record.
+bool CWinSystemWaylandVulkan::ObservePresentRenderVideoAdmissionIdle(
+    const PresentRenderVideoAdmissionInput& input, PresentRenderVideoAdmissionObservation& observation)
+{
+  const bool steadyStateIdlePass = input.steadyStateIdlePass;
+  auto* const runtime = input.runtime;
+  const bool rendered = input.rendered;
+  const bool videoLayer = input.videoLayer;
+  const bool latchWindowHeld = input.latchWindowHeld;
+  const uint64_t presentationFeedbackId = input.presentationFeedbackId;
+  const uint64_t progressionCallsThisOpportunity = input.progressionCallsThisOpportunity;
+  auto& probe = observation.probe;
+  uint64_t& producerObservationStatus = observation.producerObservationStatus;
+  auto& producerWorkIdentity = observation.producerWorkIdentity;
+  bool& producerFactsObserved = observation.producerFactsObserved;
+  uint64_t& producerFactFlags = observation.producerFactFlags;
+  uint64_t& producerPendingTicketAuthority = observation.producerPendingTicketAuthority;
+  uint64_t& producerPendingTicketValue = observation.producerPendingTicketValue;
+  using Predicate = KODI::UTILS::FlightProducerWaitPredicate;
+  if (!probe.Check(steadyStateIdlePass, "not-steady-idle", Predicate::STEADY_STATE_RUNTIME) ||
+      !probe.Check(!runtime->HasPresentedVideoFrame(), "video-already-presented",
+                   Predicate::VIDEO_NOT_ALREADY_PRESENTED) ||
+      !probe.Check(!rendered, "rendered-this-pass", Predicate::NO_GUI_RENDER) ||
+      !probe.Check(videoLayer, "no-video-layer", Predicate::VIDEO_LAYER) ||
+      !probe.Check(!latchWindowHeld, "latch-held", Predicate::NO_RELEASE_LATCH) ||
+      !probe.Check(presentationFeedbackId == 0, "feedback-pending",
+                   Predicate::NO_PRESENTATION_FEEDBACK_PENDING) ||
+      !probe.Check(progressionCallsThisOpportunity == 0, "progression-performed",
+                   Predicate::NO_PROGRESSION_PERFORMED) ||
+      !probe.Check(m_renderManager != nullptr, "no-render-manager",
+                   Predicate::RENDER_MANAGER_PRESENT) ||
+      !probe.Check(ObserveSteadyStateNormalVideoGuiRuntime() == runtime, "runtime-mismatch",
+                   Predicate::QUALIFIED_RUNTIME_MATCH) ||
+      !probe.Check(m_renderManager->CanWaitForVideoProducer(), "scheduler-refused",
+                   Predicate::SCHEDULER_PERMITS_WAIT))
+    return false;
+
+  const auto targets = GetPresentationTargetAuthority().Snapshot();
+  if (!probe.Check(!targets.preparing, "target-preparing", Predicate::NO_TARGET_PREPARING) ||
+      !probe.Check(!targets.retiring, "target-retiring", Predicate::NO_TARGET_RETIRING))
+    return false;
+
+  const auto producer = runtime->VideoGraph()->ObserveProducerState();
+  producerObservationStatus = static_cast<uint64_t>(producer.status);
+  if (!probe.Check(
+          producer.status ==
+              KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED,
+          "producer-observation-unavailable", Predicate::PRODUCER_OBSERVATION_ACQUIRED) ||
+      !probe.Check(producer.facts.has_value(), "producer-facts-unavailable",
+                   Predicate::PRODUCER_FACTS_AVAILABLE))
+    return false;
+
+  const auto& facts = *producer.facts;
+  if (KODI::UTILS::FlightRecorderIsEnabled())
+  {
+    producerFactsObserved = true;
+    producerWorkIdentity = facts.flightIdentity;
+    producerFactFlags = static_cast<uint64_t>(facts.producerTransactionActive) |
+                        (static_cast<uint64_t>(facts.outstandingPreparationResource) << 1) |
+                        (static_cast<uint64_t>(facts.pendingSubmission) << 2) |
+                        (static_cast<uint64_t>(facts.pendingBobOperation) << 3) |
+                        (static_cast<uint64_t>(facts.preparedRead) << 4) |
+                        (static_cast<uint64_t>(facts.outstandingReadOwnership) << 5) |
+                        (static_cast<uint64_t>(facts.pendingWorkTicket.has_value()) << 6) |
+                        (static_cast<uint64_t>(facts.preparedCandidateTicket.has_value()) << 7);
+    if (facts.pendingWorkTicket)
+    {
+      producerPendingTicketAuthority = facts.pendingWorkTicket->identity.authorityGeneration;
+      producerPendingTicketValue = facts.pendingWorkTicket->identity.value;
+    }
+  }
+  if (!probe.Check(!facts.producerTransactionActive, "producer-transaction",
+                   Predicate::NO_PRODUCER_TRANSACTION) ||
+      !probe.Check(!facts.pendingSubmission, "pending-submission",
+                   Predicate::NO_PENDING_SUBMISSION) ||
+      !probe.Check(!facts.pendingBobOperation, "pending-bob", Predicate::NO_PENDING_BOB) ||
+      !probe.Check(!facts.preparedRead, "prepared-read", Predicate::NO_PREPARED_READ) ||
+      !probe.Check(!facts.pendingWorkTicket, "pending-work-ticket",
+                   Predicate::NO_PENDING_WORK_TICKET) ||
+      !probe.Check(!facts.preparedCandidateTicket, "prepared-candidate",
+                   Predicate::NO_PREPARED_CANDIDATE_TICKET) ||
+      !probe.Check(!facts.outstandingReadOwnership, "read-ownership",
+                   Predicate::NO_OUTSTANDING_READ_OWNERSHIP) ||
+      !probe.Check(!facts.outstandingPreparationResource, "preparation-resource",
+                   Predicate::NO_OUTSTANDING_PREPARATION_RESOURCE))
+    return false;
+
+  const auto* coordinator = runtime->FrameCoordinator();
+  if (!probe.Check(coordinator != nullptr, "no-coordinator", Predicate::COORDINATOR_PRESENT) ||
+      !probe.Check(coordinator->State() ==
+                       KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::COMPLETE,
+                   "coordinator-incomplete", Predicate::COORDINATOR_COMPLETE) ||
+      !probe.Check(!coordinator->HasQueuedVideoGuiTransaction(), "queued-composition",
+                   Predicate::NO_QUEUED_VIDEO_GUI_TRANSACTION))
+    return false;
+
+  return probe.Check(static_cast<bool>(runtime->Foundation()), "no-foundation",
+                     Predicate::FOUNDATION_PRESENT) &&
+         probe.Check(runtime->IsSharedFoundationQuiescent(), "foundation-busy",
+                     Predicate::FOUNDATION_QUIESCENT) &&
+         probe.Check(runtime->ObserveOutstandingOwnership().Empty(), "outstanding-ownership",
+                     Predicate::NO_OUTSTANDING_OWNERSHIP) &&
+         probe.Check(!runtime->OutputGraph()->Publication().Current().has_value(),
+                     "output-publication-present", Predicate::NO_OUTPUT_PUBLICATION);
+}
+
+// Early video selection for a steady-state pass: qualifies (and commits, through the existing
+// selection owners) the exact EARLY witness, reporting the qualification it reached.
+bool CWinSystemWaylandVulkan::QualifyPresentRenderEarlyVideoSelection(
+    const PresentRenderEarlySelectionInput& input,
+    KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
+    KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure)
+{
+  using SelectionQualification = KODI::UTILS::FlightVideoSelectionWaitQualification;
+  const bool steadyStateIdlePass = input.steadyStateIdlePass;
+  const bool rendered = input.rendered;
+  const bool videoLayer = input.videoLayer;
+  const bool frameCallbackReady = input.frameCallbackReady;
+  const bool latchWindowHeld = input.latchWindowHeld;
+  const bool sdrCompositionInFlight = input.sdrCompositionInFlight;
+  const bool sdrPresentationAttemptedDuringProgression = input.sdrPresentationAttemptedDuringProgression;
+  auto* const runtime = input.runtime;
+  const auto& presentation = *input.presentation;
+  const auto pqReadiness = input.pqReadiness;
+  if (!steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
+      latchWindowHeld || sdrCompositionInFlight ||
+      sdrPresentationAttemptedDuringProgression || !m_renderManager ||
+      ObserveSteadyStateNormalVideoGuiRuntime() != runtime || m_runtimeRecipeUpdatePending ||
+      presentation.preparing || presentation.retiring ||
+      (m_latchWindowTarget && !m_latchWindowTarget->submitted))
+    return false;
+
+  // Only an issued request is a feedback obligation. The reservation's
+  // presence or absence is irrelevant to the early-selection certificate.
+  selectionQualification = SelectionQualification::COMPOSITOR_WORK_PENDING;
+  if (OutstandingNativePresentationFeedbackCount() != 0 || HasFrameCallbackTraceRequest())
+    return false;
+
+  selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
+  const auto source = runtime->PresentedVideoSourceIdentity();
+  if (!source)
+    return false;
+  const auto timing = m_renderManager->ObserveEarlyVideoSelectionWindow(*source);
+  if (!timing)
+    return false;
+  // Preserve the original absolute deadline for an already committed witness.
+  // Unrelated owner notifications must not re-sample and slide its selection time.
+  if (m_ownerVideoSelectionDeadline &&
+      m_ownerVideoSelectionDeadline->manager == m_renderManager &&
+      m_ownerVideoSelectionDeadline->observation.witness.observationGeneration ==
+          timing->observationGeneration &&
+      IsOwnerVideoSelectionRuntimeCurrent())
+  {
+    selectionQualification = SelectionQualification::QUALIFIED;
+    return true;
+  }
+  selectionQualification = SelectionQualification::COORDINATOR_OR_FOUNDATION_BUSY;
+  const auto* coordinator = runtime->FrameCoordinator();
+  const auto* lifecycle = runtime->WaylandTarget()
+                              ? runtime->WaylandTarget()->Target().Lifecycle() : nullptr;
+  if (!coordinator || !lifecycle || !runtime->PresentationGraph() ||
+      coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
+      coordinator->HasQueuedVideoGuiTransaction() ||
+      coordinator->HasPendingVideoGraphAttachment() ||
+      runtime->PresentationGraph()->Coordinator().IsPending() ||
+      !runtime->IsSharedFoundationQuiescent())
+    return false;
+
+  selectionQualification = SelectionQualification::OUTSTANDING_OWNERSHIP;
+  const auto ownership = runtime->ObserveOutstandingOwnership();
+  if (ownership.composition || ownership.output ||
+      (ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()) ||
+      (ownership.gui && !runtime->GuiGraph()->Targets().CurrentContentIdentity()))
+    return false;
+  if (ownership.video)
+  {
+    if (pqReadiness == PqFrameReadiness::NOT_PQ &&
+        AdmitOwnerSelectionWithPendingProducer(*runtime, timing, selectionQualification,
+                                                selectionDeadlineFailure))
+      return true;
+    // All unqualified ownership retains its original compatibility path.
+    if (KODI::UTILS::FlightRecorderIsEnabled())
+    {
+      const auto producer = runtime->VideoGraph()->ObserveProducerState();
+      if (producer.facts)
+      {
+        const auto& facts = *producer.facts;
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+            "VULKAN-FRAME-DISPATCH OWNER_SELECTION_OWNERSHIP_WAIT iteration={} "
+            "candidate={} pendingTicket={} transaction={} submission={} bob={} "
+            "preparedRead={} readOwned={} resourceOwned={} accepted={}",
+            KODI::UTILS::CurrentFlightApplicationIteration(),
+            facts.preparedCandidateTicket.has_value(), facts.pendingWorkTicket.has_value(),
+            facts.producerTransactionActive, facts.pendingSubmission, facts.pendingBobOperation,
+            facts.preparedRead, facts.outstandingReadOwnership,
+            facts.outstandingPreparationResource, facts.pendingSubmissionAccepted);
+      }
+    }
+    return false;
+  }
+  selectionQualification = SelectionQualification::PRODUCER_BUSY;
+  const auto producer = runtime->VideoGraph()->ObserveProducerState();
+  if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED ||
+      !producer.facts)
+    return false;
+
+  // Compatibility closeout can reconcile the queued producer after the
+  // independent wait observation rejected its earlier active ownership.
+  // Admit the same exact completed candidate as ObserveOwnerVideoWait,
+  // rather than polling a reserved (but unissued) feedback identity.
+  const auto& facts = *producer.facts;
+  const auto ticket = runtime->PresentedVideoWorkTicket();
+  const bool qualifiedPreparedCandidate =
+      facts.preparedCandidateTicket && GetGfxContext().IsFullScreenVideo() &&
+      pqReadiness == PqFrameReadiness::NOT_PQ && !runtime->PqOutputContract() &&
+      runtime->OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
+      ticket && runtime->HasCurrentOwnerVideoComposition() &&
+      m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, facts.preparedCandidateTicket) ==
+          CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY;
+  if (!facts.HasOnlySelectionInputs(qualifiedPreparedCandidate))
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_PRODUCER_WAIT iteration={} "
+        "candidate={} qualified={} pendingTicket={} transaction={} submission={} bob={} "
+        "preparedRead={} readOwned={} resourceOwned={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(),
+        facts.preparedCandidateTicket.has_value(), qualifiedPreparedCandidate,
+        facts.pendingWorkTicket.has_value(), facts.producerTransactionActive,
+        facts.pendingSubmission, facts.pendingBobOperation, facts.preparedRead,
+        facts.outstandingReadOwnership, facts.outstandingPreparationResource);
+    return false;
+  }
+
+  return CommitOwnerEarlyVideoSelection(*runtime, *timing, selectionQualification,
+                                        selectionDeadlineFailure);
+}
+
 void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
 {
   // Every exit that does not reach the steady-state report below leaves the pass non-idle.
@@ -11189,42 +11525,13 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A feedback object is meaningful only when this exact candidate already owns a completed
   // output. A coordinator status is not a substitute for the candidate-scoped publication:
   // PENDING, FAILED and STALE all remain fail-closed until that exact output exists.
-  const bool firstCandidateSdrOutputReady = [&]() {
-    if (!firstCandidateSdrBinding)
-      return true;
-    if (!firstCandidateSdrBinding->IsValid() || !runtime || !runtime->FrameCoordinator() ||
-        !presentationTarget || !presentation.preparing || !firstAuthority ||
-        !m_runtimeController ||
-        firstCandidateSdrBinding->runtime.owner != runtime->OwnerInstanceIdentity() ||
-        firstCandidateSdrBinding->runtime.runtimeGeneration != runtime->Generation() ||
-        firstCandidateSdrBinding->target.generation != presentationTarget->generation ||
-        firstCandidateSdrBinding->target.identity != presentationTarget->identity ||
-        presentation.preparing->generation != presentationTarget->generation ||
-        presentation.preparing->identity != presentationTarget->identity ||
-        presentation.preparing->lifecycle !=
-            KODI::VIDEO::PresentationTargetLifecycle::PREPARING ||
-        runtime->OutputPresentationTargetGeneration() != presentationTarget->generation.value ||
-        runtime->OutputPresentationTargetIdentity() != presentationTarget->identity ||
-        !m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*firstAuthority))
-      return false;
-
-    const VulkanFirstCandidateSdrBinding authorityBinding{
-        firstAuthority->hostTicket.value, firstAuthority->feedbackProvenanceIdentity,
-        firstAuthority->candidateRuntime, firstAuthority->candidateTarget};
-    if (authorityBinding != *firstCandidateSdrBinding)
-      return false;
-
-    // Readiness is the candidate-owned publication, never a potentially adoptable generic
-    // mailbox entry. If an exact completed ordinary output is eligible, transfer it now and
-    // check the transfer result before any first-presentation feedback or callback is admitted.
-    if (!runtime->IsFirstCandidateGuiOnlySdrOutputReady(*firstCandidateSdrBinding))
-    {
-      if (!runtime->CanAdoptPublishedFirstCandidateGuiOnlySdr(*firstCandidateSdrBinding) ||
-          !runtime->AdoptPublishedFirstCandidateGuiOnlySdr(*firstCandidateSdrBinding))
-        return false;
-    }
-    return runtime->IsFirstCandidateGuiOnlySdrOutputReady(*firstCandidateSdrBinding);
-  }();
+  PresentRenderFirstCandidateSdrInput firstCandidateSdrInput;
+  firstCandidateSdrInput.runtime = runtime;
+  firstCandidateSdrInput.presentation = &presentation;
+  firstCandidateSdrInput.presentationTarget = &presentationTarget;
+  firstCandidateSdrInput.firstCandidateSdrBinding = &firstCandidateSdrBinding;
+  const bool firstCandidateSdrOutputReady =
+      ResolvePresentRenderFirstCandidateSdrOutput(firstCandidateSdrInput);
   const bool frameCallbackCanBeArmed = runtime && presentationTarget &&
                                        (!m_prepareFramePresentationForTesting ||
                                         m_armFrameCallbackForTesting ||
@@ -11242,42 +11549,19 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   // A settled ordinary SDR publication cannot create a native presentation opportunity.
   // Keep this certificate owner-local; no recorder facts or inferred feedback IDs grant it.
   // All other paths retain their existing feedback, callback and progression contracts.
-  const bool settledOrdinaryGui = [&]() {
-    if (!frameCallbackReady || rendered || videoLayer || firstCandidatePresentation ||
-        pqSelected || !runtime || sdrPresentationAttemptedDuringProgression ||
-        retryFirstCandidateAfterFrameCallback || !m_runtimeController ||
-        m_runtimeRecipeUpdatePending || m_runtimeController->ActivationPhase() ||
-        m_runtimeController->IsFirstPresentationPending() ||
-        m_runtimeController->StagedExecutionRuntime() ||
-        m_runtimeController->PendingFirstPresentationAuthority() ||
-        !m_runtimeController->FirstPresentationPromotionConsumed() ||
-        m_runtimeController->CurrentState() != VulkanRuntimeGenerationState::State::ACTIVE ||
-        !m_runtimeController->IsActive() ||
-        m_runtimeController->LatestRequestedGeneration() != m_runtimeController->AdmittedGeneration() ||
-        runtime != m_runtimeController->CurrentExecutionRuntime() ||
-        m_pqSurfaceActivation.HasTransition() ||
-        GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL ||
-        !presentation.active || presentation.preparing || presentation.retiring ||
-        !presentationTarget ||
-        presentation.active->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::ACTIVE ||
-        presentationTarget->identity != presentation.active->identity ||
-        presentationTarget->generation != presentation.active->generation ||
-        runtime->OutputPresentationTargetIdentity() != presentation.active->identity ||
-        runtime->OutputPresentationTargetGeneration() != presentation.active->generation.value ||
-        runtime->OutputTransform().surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::SDR ||
-        OutstandingNativePresentationFeedbackCount() != 0 || HasFrameCallbackTraceRequest())
-      return false;
-
-    const auto surface = GetPresentationSurfaceIdentity();
-    const auto geometry = GetPresentationGeometry();
-    if (!surface || *surface != presentation.active->identity.surface ||
-        !geometry || !geometry->drawableGeneration ||
-        *geometry->drawableGeneration != presentation.active->identity.drawable ||
-        HasOpenVulkanSdrReservation(*surface))
-      return false;
-
-    return IsOrdinaryGuiPresentationSettled(*runtime);
-  }();
+  PresentRenderSettledGuiInput settledGuiInput;
+  settledGuiInput.frameCallbackReady = frameCallbackReady;
+  settledGuiInput.rendered = rendered;
+  settledGuiInput.videoLayer = videoLayer;
+  settledGuiInput.firstCandidatePresentation = firstCandidatePresentation;
+  settledGuiInput.pqSelected = pqSelected;
+  settledGuiInput.runtime = runtime;
+  settledGuiInput.sdrPresentationAttemptedDuringProgression =
+      sdrPresentationAttemptedDuringProgression;
+  settledGuiInput.retryFirstCandidateAfterFrameCallback = retryFirstCandidateAfterFrameCallback;
+  settledGuiInput.presentation = &presentation;
+  settledGuiInput.presentationTarget = &presentationTarget;
+  const bool settledOrdinaryGui = IsPresentRenderOrdinaryGuiSettled(settledGuiInput);
 
   if (!runtime)
   {
@@ -11514,121 +11798,35 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       runtime->FrameCoordinator()->ObservePendingFrameExecutionCompletion().has_value();
   // A missing video publication alone is not a producer-wait certificate.
   // Require an empty scheduler and exclude all independently owned runtime work.
-  KODI::UTILS::RenderEligibilityProbe probe;
-  uint64_t producerObservationStatus = 0;
-  KODI::UTILS::FlightVideoWorkIdentity producerWorkIdentity{};
-  bool producerFactsObserved = false;
-  uint64_t producerFactFlags = 0;
-  uint64_t producerPendingTicketAuthority = 0;
-  uint64_t producerPendingTicketValue = 0;
-  const bool videoAdmissionIdle = [&]()
-  {
-    using Predicate = KODI::UTILS::FlightProducerWaitPredicate;
-    if (!probe.Check(steadyStateIdlePass, "not-steady-idle", Predicate::STEADY_STATE_RUNTIME) ||
-        !probe.Check(!runtime->HasPresentedVideoFrame(), "video-already-presented",
-                     Predicate::VIDEO_NOT_ALREADY_PRESENTED) ||
-        !probe.Check(!rendered, "rendered-this-pass", Predicate::NO_GUI_RENDER) ||
-        !probe.Check(videoLayer, "no-video-layer", Predicate::VIDEO_LAYER) ||
-        !probe.Check(!latchWindowHeld, "latch-held", Predicate::NO_RELEASE_LATCH) ||
-        !probe.Check(presentationFeedbackId == 0, "feedback-pending",
-                     Predicate::NO_PRESENTATION_FEEDBACK_PENDING) ||
-        !probe.Check(progressionCallsThisOpportunity == 0, "progression-performed",
-                     Predicate::NO_PROGRESSION_PERFORMED) ||
-        !probe.Check(m_renderManager != nullptr, "no-render-manager",
-                     Predicate::RENDER_MANAGER_PRESENT) ||
-        !probe.Check(ObserveSteadyStateNormalVideoGuiRuntime() == runtime, "runtime-mismatch",
-                     Predicate::QUALIFIED_RUNTIME_MATCH) ||
-        !probe.Check(m_renderManager->CanWaitForVideoProducer(), "scheduler-refused",
-                     Predicate::SCHEDULER_PERMITS_WAIT))
-      return false;
-
-    const auto targets = GetPresentationTargetAuthority().Snapshot();
-    if (!probe.Check(!targets.preparing, "target-preparing", Predicate::NO_TARGET_PREPARING) ||
-        !probe.Check(!targets.retiring, "target-retiring", Predicate::NO_TARGET_RETIRING))
-      return false;
-
-    const auto producer = runtime->VideoGraph()->ObserveProducerState();
-    producerObservationStatus = static_cast<uint64_t>(producer.status);
-    if (!probe.Check(
-            producer.status ==
-                KODI::RENDERING::VULKAN::VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED,
-            "producer-observation-unavailable", Predicate::PRODUCER_OBSERVATION_ACQUIRED) ||
-        !probe.Check(producer.facts.has_value(), "producer-facts-unavailable",
-                     Predicate::PRODUCER_FACTS_AVAILABLE))
-      return false;
-
-    const auto& facts = *producer.facts;
-    if (KODI::UTILS::FlightRecorderIsEnabled())
-    {
-      producerFactsObserved = true;
-      producerWorkIdentity = facts.flightIdentity;
-      producerFactFlags = static_cast<uint64_t>(facts.producerTransactionActive) |
-                          (static_cast<uint64_t>(facts.outstandingPreparationResource) << 1) |
-                          (static_cast<uint64_t>(facts.pendingSubmission) << 2) |
-                          (static_cast<uint64_t>(facts.pendingBobOperation) << 3) |
-                          (static_cast<uint64_t>(facts.preparedRead) << 4) |
-                          (static_cast<uint64_t>(facts.outstandingReadOwnership) << 5) |
-                          (static_cast<uint64_t>(facts.pendingWorkTicket.has_value()) << 6) |
-                          (static_cast<uint64_t>(facts.preparedCandidateTicket.has_value()) << 7);
-      if (facts.pendingWorkTicket)
-      {
-        producerPendingTicketAuthority = facts.pendingWorkTicket->identity.authorityGeneration;
-        producerPendingTicketValue = facts.pendingWorkTicket->identity.value;
-      }
-    }
-    if (!probe.Check(!facts.producerTransactionActive, "producer-transaction",
-                     Predicate::NO_PRODUCER_TRANSACTION) ||
-        !probe.Check(!facts.pendingSubmission, "pending-submission",
-                     Predicate::NO_PENDING_SUBMISSION) ||
-        !probe.Check(!facts.pendingBobOperation, "pending-bob", Predicate::NO_PENDING_BOB) ||
-        !probe.Check(!facts.preparedRead, "prepared-read", Predicate::NO_PREPARED_READ) ||
-        !probe.Check(!facts.pendingWorkTicket, "pending-work-ticket",
-                     Predicate::NO_PENDING_WORK_TICKET) ||
-        !probe.Check(!facts.preparedCandidateTicket, "prepared-candidate",
-                     Predicate::NO_PREPARED_CANDIDATE_TICKET) ||
-        !probe.Check(!facts.outstandingReadOwnership, "read-ownership",
-                     Predicate::NO_OUTSTANDING_READ_OWNERSHIP) ||
-        !probe.Check(!facts.outstandingPreparationResource, "preparation-resource",
-                     Predicate::NO_OUTSTANDING_PREPARATION_RESOURCE))
-      return false;
-
-    const auto* coordinator = runtime->FrameCoordinator();
-    if (!probe.Check(coordinator != nullptr, "no-coordinator", Predicate::COORDINATOR_PRESENT) ||
-        !probe.Check(coordinator->State() ==
-                         KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::COMPLETE,
-                     "coordinator-incomplete", Predicate::COORDINATOR_COMPLETE) ||
-        !probe.Check(!coordinator->HasQueuedVideoGuiTransaction(), "queued-composition",
-                     Predicate::NO_QUEUED_VIDEO_GUI_TRANSACTION))
-      return false;
-
-    return probe.Check(static_cast<bool>(runtime->Foundation()), "no-foundation",
-                       Predicate::FOUNDATION_PRESENT) &&
-           probe.Check(runtime->IsSharedFoundationQuiescent(), "foundation-busy",
-                       Predicate::FOUNDATION_QUIESCENT) &&
-           probe.Check(runtime->ObserveOutstandingOwnership().Empty(), "outstanding-ownership",
-                       Predicate::NO_OUTSTANDING_OWNERSHIP) &&
-           probe.Check(!runtime->OutputGraph()->Publication().Current().has_value(),
-                       "output-publication-present", Predicate::NO_OUTPUT_PUBLICATION);
-  }();
+  PresentRenderVideoAdmissionInput admissionInput;
+  admissionInput.steadyStateIdlePass = steadyStateIdlePass;
+  admissionInput.runtime = runtime;
+  admissionInput.rendered = rendered;
+  admissionInput.videoLayer = videoLayer;
+  admissionInput.latchWindowHeld = latchWindowHeld;
+  admissionInput.presentationFeedbackId = presentationFeedbackId;
+  admissionInput.progressionCallsThisOpportunity = progressionCallsThisOpportunity;
+  PresentRenderVideoAdmissionObservation admission;
+  const bool videoAdmissionIdle = ObservePresentRenderVideoAdmissionIdle(admissionInput, admission);
 
   static thread_local KODI::UTILS::RenderEligibilityCounters
       runtimeEligibility{"producer-runtime"};
-  runtimeEligibility.Record(probe.Reason());
+  runtimeEligibility.Record(admission.probe.Reason());
 
   if (steadyStateIdlePass && KODI::UTILS::FlightRecorderIsEnabled())
   {
     PresentRenderEligibilityDiagnosticFacts eligibilityFacts;
     eligibilityFacts.runtime = runtime;
     eligibilityFacts.videoAdmissionIdle = videoAdmissionIdle;
-    eligibilityFacts.probe = &probe;
+    eligibilityFacts.probe = &admission.probe;
     eligibilityFacts.presentationFeedbackId = presentationFeedbackId;
     eligibilityFacts.progressionCallsThisOpportunity = progressionCallsThisOpportunity;
-    eligibilityFacts.producerObservationStatus = producerObservationStatus;
-    eligibilityFacts.producerFactsObserved = producerFactsObserved;
-    eligibilityFacts.producerWorkIdentity = producerWorkIdentity;
-    eligibilityFacts.producerFactFlags = producerFactFlags;
-    eligibilityFacts.producerPendingTicketAuthority = producerPendingTicketAuthority;
-    eligibilityFacts.producerPendingTicketValue = producerPendingTicketValue;
+    eligibilityFacts.producerObservationStatus = admission.producerObservationStatus;
+    eligibilityFacts.producerFactsObserved = admission.producerFactsObserved;
+    eligibilityFacts.producerWorkIdentity = admission.producerWorkIdentity;
+    eligibilityFacts.producerFactFlags = admission.producerFactFlags;
+    eligibilityFacts.producerPendingTicketAuthority = admission.producerPendingTicketAuthority;
+    eligibilityFacts.producerPendingTicketValue = admission.producerPendingTicketValue;
     RecordPresentRenderSchedulerEligibility(eligibilityFacts);
   }
 
@@ -11639,120 +11837,20 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   SelectionQualification selectionQualification = SelectionQualification::NOT_ELIGIBLE_PASS;
   auto selectionDeadlineFailure =
       KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure::NONE;
-  const bool earlyVideoSelectionIdle = [&]()
-  {
-    if (!steadyStateIdlePass || rendered || !videoLayer || !frameCallbackReady ||
-        latchWindowHeld || sdrCompositionInFlight ||
-        sdrPresentationAttemptedDuringProgression || !m_renderManager ||
-        ObserveSteadyStateNormalVideoGuiRuntime() != runtime || m_runtimeRecipeUpdatePending ||
-        presentation.preparing || presentation.retiring ||
-        (m_latchWindowTarget && !m_latchWindowTarget->submitted))
-      return false;
-
-    // Only an issued request is a feedback obligation. The reservation's
-    // presence or absence is irrelevant to the early-selection certificate.
-    selectionQualification = SelectionQualification::COMPOSITOR_WORK_PENDING;
-    if (OutstandingNativePresentationFeedbackCount() != 0 || HasFrameCallbackTraceRequest())
-      return false;
-
-    selectionQualification = SelectionQualification::NO_EXACT_EARLY_SELECTION;
-    const auto source = runtime->PresentedVideoSourceIdentity();
-    if (!source)
-      return false;
-    const auto timing = m_renderManager->ObserveEarlyVideoSelectionWindow(*source);
-    if (!timing)
-      return false;
-    // Preserve the original absolute deadline for an already committed witness.
-    // Unrelated owner notifications must not re-sample and slide its selection time.
-    if (m_ownerVideoSelectionDeadline &&
-        m_ownerVideoSelectionDeadline->manager == m_renderManager &&
-        m_ownerVideoSelectionDeadline->observation.witness.observationGeneration ==
-            timing->observationGeneration &&
-        IsOwnerVideoSelectionRuntimeCurrent())
-    {
-      selectionQualification = SelectionQualification::QUALIFIED;
-      return true;
-    }
-    selectionQualification = SelectionQualification::COORDINATOR_OR_FOUNDATION_BUSY;
-    const auto* coordinator = runtime->FrameCoordinator();
-    const auto* lifecycle = runtime->WaylandTarget()
-                                ? runtime->WaylandTarget()->Target().Lifecycle() : nullptr;
-    if (!coordinator || !lifecycle || !runtime->PresentationGraph() ||
-        coordinator->State() != VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
-        coordinator->HasQueuedVideoGuiTransaction() ||
-        coordinator->HasPendingVideoGraphAttachment() ||
-        runtime->PresentationGraph()->Coordinator().IsPending() ||
-        !runtime->IsSharedFoundationQuiescent())
-      return false;
-
-    selectionQualification = SelectionQualification::OUTSTANDING_OWNERSHIP;
-    const auto ownership = runtime->ObserveOutstandingOwnership();
-    if (ownership.composition || ownership.output ||
-        (ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()) ||
-        (ownership.gui && !runtime->GuiGraph()->Targets().CurrentContentIdentity()))
-      return false;
-    if (ownership.video)
-    {
-      if (pqReadiness == PqFrameReadiness::NOT_PQ &&
-          AdmitOwnerSelectionWithPendingProducer(*runtime, timing, selectionQualification,
-                                                  selectionDeadlineFailure))
-        return true;
-      // All unqualified ownership retains its original compatibility path.
-      if (KODI::UTILS::FlightRecorderIsEnabled())
-      {
-        const auto producer = runtime->VideoGraph()->ObserveProducerState();
-        if (producer.facts)
-        {
-          const auto& facts = *producer.facts;
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "VULKAN-FRAME-DISPATCH OWNER_SELECTION_OWNERSHIP_WAIT iteration={} "
-              "candidate={} pendingTicket={} transaction={} submission={} bob={} "
-              "preparedRead={} readOwned={} resourceOwned={} accepted={}",
-              KODI::UTILS::CurrentFlightApplicationIteration(),
-              facts.preparedCandidateTicket.has_value(), facts.pendingWorkTicket.has_value(),
-              facts.producerTransactionActive, facts.pendingSubmission, facts.pendingBobOperation,
-              facts.preparedRead, facts.outstandingReadOwnership,
-              facts.outstandingPreparationResource, facts.pendingSubmissionAccepted);
-        }
-      }
-      return false;
-    }
-    selectionQualification = SelectionQualification::PRODUCER_BUSY;
-    const auto producer = runtime->VideoGraph()->ObserveProducerState();
-    if (producer.status != VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED ||
-        !producer.facts)
-      return false;
-
-    // Compatibility closeout can reconcile the queued producer after the
-    // independent wait observation rejected its earlier active ownership.
-    // Admit the same exact completed candidate as ObserveOwnerVideoWait,
-    // rather than polling a reserved (but unissued) feedback identity.
-    const auto& facts = *producer.facts;
-    const auto ticket = runtime->PresentedVideoWorkTicket();
-    const bool qualifiedPreparedCandidate =
-        facts.preparedCandidateTicket && GetGfxContext().IsFullScreenVideo() &&
-        pqReadiness == PqFrameReadiness::NOT_PQ && !runtime->PqOutputContract() &&
-        runtime->OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR &&
-        ticket && runtime->HasCurrentOwnerVideoComposition() &&
-        m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, facts.preparedCandidateTicket) ==
-            CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY;
-    if (!facts.HasOnlySelectionInputs(qualifiedPreparedCandidate))
-    {
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "VULKAN-FRAME-DISPATCH OWNER_SELECTION_PRODUCER_WAIT iteration={} "
-          "candidate={} qualified={} pendingTicket={} transaction={} submission={} bob={} "
-          "preparedRead={} readOwned={} resourceOwned={}",
-          KODI::UTILS::CurrentFlightApplicationIteration(),
-          facts.preparedCandidateTicket.has_value(), qualifiedPreparedCandidate,
-          facts.pendingWorkTicket.has_value(), facts.producerTransactionActive,
-          facts.pendingSubmission, facts.pendingBobOperation, facts.preparedRead,
-          facts.outstandingReadOwnership, facts.outstandingPreparationResource);
-      return false;
-    }
-
-    return CommitOwnerEarlyVideoSelection(*runtime, *timing, selectionQualification,
-                                          selectionDeadlineFailure);
-  }();
+  PresentRenderEarlySelectionInput earlySelectionInput;
+  earlySelectionInput.steadyStateIdlePass = steadyStateIdlePass;
+  earlySelectionInput.rendered = rendered;
+  earlySelectionInput.videoLayer = videoLayer;
+  earlySelectionInput.frameCallbackReady = frameCallbackReady;
+  earlySelectionInput.latchWindowHeld = latchWindowHeld;
+  earlySelectionInput.sdrCompositionInFlight = sdrCompositionInFlight;
+  earlySelectionInput.sdrPresentationAttemptedDuringProgression =
+      sdrPresentationAttemptedDuringProgression;
+  earlySelectionInput.runtime = runtime;
+  earlySelectionInput.presentation = &presentation;
+  earlySelectionInput.pqReadiness = pqReadiness;
+  const bool earlyVideoSelectionIdle = QualifyPresentRenderEarlyVideoSelection(
+      earlySelectionInput, selectionQualification, selectionDeadlineFailure);
   if (steadyStateIdlePass && videoLayer && !rendered &&
       KODI::UTILS::FlightRecorderIsEnabled())
     KODI::UTILS::RecordFlightEvent(

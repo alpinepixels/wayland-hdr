@@ -1006,6 +1006,22 @@ private:
   void ProgressPresentRenderSteadyStateGuiOnlyPq(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime, bool firstCandidatePresentation,
       uint64_t presentOpportunityIdentity);
+  // PresentRender readiness phases (inputs in WinSystemWaylandVulkanPresentPhases.h).
+  struct PresentRenderFirstCandidateSdrInput;
+  struct PresentRenderSettledGuiInput;
+  struct PresentRenderVideoAdmissionInput;
+  struct PresentRenderVideoAdmissionObservation;
+  struct PresentRenderEarlySelectionInput;
+  [[nodiscard]] bool ResolvePresentRenderFirstCandidateSdrOutput(
+      const PresentRenderFirstCandidateSdrInput& input);
+  [[nodiscard]] bool IsPresentRenderOrdinaryGuiSettled(const PresentRenderSettledGuiInput& input);
+  [[nodiscard]] bool ObservePresentRenderVideoAdmissionIdle(
+      const PresentRenderVideoAdmissionInput& input,
+      PresentRenderVideoAdmissionObservation& observation);
+  [[nodiscard]] bool QualifyPresentRenderEarlyVideoSelection(
+      const PresentRenderEarlySelectionInput& input,
+      KODI::UTILS::FlightVideoSelectionWaitQualification& selectionQualification,
+      KODI::WINDOWING::WAYLAND::EarlyVideoSelectionDelayFailure& selectionDeadlineFailure);
 
   std::optional<OwnerPresentationRelease> m_ownerPresentationRelease;
   [[nodiscard]] bool IsOwnerPresentationReleaseCurrent() const noexcept;
