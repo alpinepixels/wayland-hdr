@@ -4712,7 +4712,8 @@ CWinSystemWaylandVulkan::ObserveDirectPresentedVideoTicket(VulkanRuntimeBundle& 
   // Only when no composition frame exists to name CURRENT, and only for the exact
   // direct producer state. CURRENT must be the natively submitted frontier; the
   // scheduler revalidates the same ticket under its own locks at commit and wake.
-  if (!m_renderManager || runtime.HasPresentedVideoFrame() || !runtime.PqOutputContract() ||
+  if (!m_renderManager || runtime.HasPresentedVideoFrame() ||
+      (!runtime.PqOutputContract() && !IsDirectLinearSdrRoute(runtime)) ||
       !runtime.IsVideoFrameExpected() || !runtime.VideoGraph())
     return std::nullopt;
   const auto producer = runtime.VideoGraph()->ObserveProducerState();
@@ -4772,6 +4773,11 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
       runtime.VideoGraph();
   if ((!pqContinuation && !sdrContinuation) || runtime.IsVideoOnlyDiagnosticActive())
     return refuse("output_mode");
+  // Direct linear SDR defers its queued head exactly as direct PQ does, so it may use the
+  // same phase-qualified witness for that head and nothing broader.
+  const bool directSdrContinuation =
+      timing && sdrContinuation && IsDirectLinearSdrRoute(runtime);
+  const bool directContinuation = pqContinuation || directSdrContinuation;
   // Direct PQ has no presented composition frame; its CURRENT is the native
   // submission frontier, and only the deferred direct head below may use it.
   const auto directPresented = ObserveDirectPresentedVideoTicket(runtime);
@@ -4787,7 +4793,8 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
     return refuse("callback_or_feedback");
   if ((m_latchWindowTarget && !m_latchWindowTarget->submitted) || !runtime.VideoGraph())
     return refuse("latch_or_graph");
-  if (directPresented && (!timing || !pqContinuation || retainedQueued || existingSelectionOnly))
+  if (directPresented &&
+      (!timing || !directContinuation || retainedQueued || existingSelectionOnly))
     return refuse("direct_scope");
   if (!directPresented && !runtime.HasCurrentOwnerVideoComposition(retainedQueued))
     return refuse("current_composition");
@@ -4806,7 +4813,7 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
   // the scheduler's own witness deadline; without this the owner had no deadline and
   // re-ran an empty compatibility pass on the 2 ms output fallback until selection.
   const bool deferredDirectHead =
-      pqContinuation && timing && !retainedQueued && !existingSelectionOnly &&
+      directContinuation && timing && !retainedQueued && !existingSelectionOnly &&
       producer.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
       producer.facts && producer.facts->HasOnlyDeferredSelectionHead(timing->next);
   if (directPresented && !deferredDirectHead)
@@ -4819,7 +4826,7 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
   if (deferredDirectHead)
   {
     if (m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, facts.deferredJoinedTicket,
-                                                        false, timing->next) !=
+                                                        directSdrContinuation, timing->next) !=
         Step::SELECTION_READY)
       return refuse("deferred_head_order");
     if (IsOwnerVideoSelectionRuntimeCurrent() &&
@@ -6088,6 +6095,15 @@ bool CWinSystemWaylandVulkan::CanContinueQueuedVideoPreparationOnPq(
              KODI::VIDEO::OutputSurfaceEncoding::PQ &&
          runtime.VideoGraph() && runtime.FrameCoordinator() && runtime.CompositionGraph() &&
          runtime.PqOutputGraph() && runtime.PqPresentationGraph();
+}
+
+bool CWinSystemWaylandVulkan::IsDirectLinearSdrRoute(VulkanRuntimeBundle& runtime) const noexcept
+{
+  // The same SDR chain the direct preparation service writes through. Only the deferred
+  // head held by that service makes this route relevant to selection timing.
+  return !runtime.PqOutputContract() && RuntimeUsesLinearSdrDescription(runtime) &&
+         runtime.IsVideoFrameExpected() && runtime.OutputGraph() && !runtime.PqOutputGraph() &&
+         runtime.PresentationGraph() && runtime.VideoGraph();
 }
 
 std::optional<VulkanGpuCompletionDependency>

@@ -774,6 +774,10 @@ private:
   [[nodiscard]] bool CanServiceSteadyStateOwnerRuntime() noexcept;
   [[nodiscard]] bool CanContinueQueuedVideoPreparationOnPq(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
+  //! Direct linear SDR: like direct PQ, the producer holds the queued head as a deferred
+  //! CPU source and no presented composition frame names CURRENT.
+  [[nodiscard]] bool IsDirectLinearSdrRoute(
+      KODI::RENDERING::VULKAN::VulkanRuntimeBundle& runtime) const noexcept;
   [[nodiscard]] KODI::RENDERING::VULKAN::VulkanRuntimeBundle*
   ObserveOwnerPqFeedbackWaitRuntime();
   [[nodiscard]] OwnerPresentationWaitDeferrals ObserveOwnerIndependentPqFeedbackWait(
