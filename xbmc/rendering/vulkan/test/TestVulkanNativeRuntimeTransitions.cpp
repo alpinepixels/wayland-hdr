@@ -26984,6 +26984,26 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                 << "A must not already have reached completed presentation output before B";
           }
 
+          const bool holdLateAPqCompletion =
+              qualifyAsyncRetainedDueOutput && continuousFrameCount != 0;
+          if (holdLateAPqCompletion)
+          {
+            // Issue A's VIDEO_GUI composition and dependent PQ command through the ordinary
+            // owner lifecycle, but withhold its GPU completion until after B's FrameMove. This
+            // makes A an authentic late completion rather than finished-but-unsubmitted work.
+            state.autoComplete = false;
+            ASSERT_TRUE(runOwnerFrame({.drawSchedulerVideo = true,
+                                       .completePriorTimeline = false}))
+                << "A's held PQ issue must use the ordinary application owner lifecycle";
+            auto* const heldAExecutor = FindPqExecutorForTicket(
+                *mutablePqVideoCandidate->PqOutputGraph(), issue.ticket);
+            ASSERT_NE(heldAExecutor, nullptr)
+                << "A's admitted VIDEO_GUI transaction must reach its fused PQ executor";
+            ASSERT_GT(heldAExecutor->CompletionToken().timelineValue, state.completedValue);
+            ASSERT_FALSE(CTestVulkanNativeTransportAccess::SubmittedPermitFor(
+                renderManager, issue.source, issue.ticket));
+          }
+
           if (qualifySupersededAOutputThenProgressB)
           {
             // A's VIDEO_GUI composition and dependent PQ command are issued in one owner pass.
@@ -30689,6 +30709,42 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                              << static_cast<int>(aProgressState) << " pqProgressed="
                              << aPqProgressed;
           }
+          if (qualifyAsyncRetainedDueOutput && continuousFrameCount != 0)
+          {
+            // Continuous playback keeps B on the rational cadence. Advance the running clock
+            // to B's frame so B is ordinarily DUE while A's output is still in flight: A is
+            // late, not dropped. The scheduler must retain it as the output-pending past.
+            deterministicClockFrameIndex = 2;
+            deterministicPlaybackTime.SetAtFrame(deterministicClockFrameIndex,
+                                                  static_cast<int64_t>(clock.GetFrequency()));
+            const auto advancedClock = clock.GetTimingSnapshot(false);
+            ASSERT_FALSE(advancedClock.paused);
+            ASSERT_DOUBLE_EQ(advancedClock.playbackSpeed, 1.0);
+            ASSERT_NEAR(advancedClock.mediaTime, frameB.pts, 1.0);
+            // The premise of this scenario: A's own PQ GPU work is still outstanding when B
+            // becomes due. A completed-but-unsubmitted A would not qualify a late completion.
+            auto* const lateAExecutor =
+                FindPqExecutorForTicket(*mutablePqVideoCandidate->PqOutputGraph(), issue.ticket);
+            const auto aSubmittedAtB = CTestVulkanNativeTransportAccess::SubmittedPermitFor(
+                renderManager, issue.source, issue.ticket);
+            EXPECT_NE(lateAExecutor, nullptr)
+                << "A's exact PQ output must still be in flight when B becomes due";
+            if (lateAExecutor)
+            {
+              EXPECT_GT(lateAExecutor->CompletionToken().timelineValue, state.completedValue)
+                  << "A's PQ GPU completion must not have been observed before B is due";
+            }
+            EXPECT_FALSE(aSubmittedAtB) << "A must not reach native submission before B is due";
+            GTEST_LOG_(INFO) << "LATE_A_CLOCK_AT_B source=" << frameB.identity.epoch << ':'
+                             << frameB.identity.sequence << ':'
+                             << frameB.identity.timelineGeneration << " Apts=" << issue.pts
+                             << " Bpts=" << frameB.pts << " media=" << advancedClock.mediaTime
+                             << " aPqInFlight=" << (lateAExecutor != nullptr) << " aCompletion="
+                             << (lateAExecutor ? lateAExecutor->CompletionToken().timelineValue
+                                               : 0)
+                             << " completedTimeline=" << state.completedValue
+                             << " aSubmitted=" << static_cast<bool>(aSubmittedAtB);
+          }
           const auto preparedTicketBeforeFrameMove =
               mutablePqVideoCandidate->VideoGraph()->PreparedCandidateTicket();
           GTEST_LOG_(INFO) << "H4_PRE_FRAMEMOVE prepared="
@@ -30705,6 +30761,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                              futureBPreparationSnapshot->workTicket))
                                    : -1);
           renderManager.FrameMove();
+          if (holdLateAPqCompletion)
+          {
+            // B is now selected and A retained. Release ordinary GPU completion; A's late
+            // output is observed by the next owner passes like any other completion.
+            state.autoComplete = true;
+          }
           const auto currentB = renderManager.GetVideoPresentationInfo();
           ASSERT_TRUE(currentB.valid);
           ASSERT_TRUE(currentB.current);
@@ -35993,6 +36055,27 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   });
 }
 
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+     ContinuousSchedulerPqPlaybackPresentsLateOutputPendingFrameAndRecovers)
+{
+  // A's PQ output is still in flight when B becomes due on the playback clock. A is retained
+  // as the output-pending past rather than dropped, is natively submitted late and in order,
+  // and continuous playback then presents every later source with distinct native authority.
+    RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .frameOrdering = {
+          .qualifyDistinctSourceOrdering = true,
+          .qualifyAsyncRetainedDueOutput = true,
+      },
+      .executionProgress = {
+          .continuousFrameCount = 6,
+      },
+  });
+}
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
      TimelineReplacementRetainsSubmittedAUntilExactWsiReleaseAndPresentsB)
