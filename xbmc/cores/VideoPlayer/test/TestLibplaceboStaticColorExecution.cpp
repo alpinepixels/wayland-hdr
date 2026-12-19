@@ -2517,8 +2517,23 @@ TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
                 expectedLinear[c] = static_cast<float>(expected);
                 extended += expected > 1.0;
               }
+              // Both storages bound the logical PQ signal interval. Native linear HDR then
+              // stores absolute linear BT.2020 normalised to the PQ peak (1.0 = 10000 cd/m2),
+              // matching its ext_linear description; PQ storage encodes the same interval.
+              constexpr double pqPeakInReferenceWhite = 10000.0 / 203.0;
+              const bool linearHdrStorage = transfer == PL_COLOR_TRC_LINEAR;
+              for (auto& component : expectedLinear)
+              {
+                component = static_cast<float>(
+                    std::clamp(static_cast<double>(component), 0.0, pqPeakInReferenceWhite));
+                if (linearHdrStorage)
+                  component = static_cast<float>(static_cast<double>(component) / pqPeakInReferenceWhite);
+              }
               if (transfer == PL_COLOR_TRC_PQ)
                 pl_color_delinearize(&encodedPqColor, expectedLinear.data());
+              // The FP32 allowance scales with the stored representation.
+              const double allowance =
+                  linearHdrStorage ? 0.00001 / pqPeakInReferenceWhite : 0.00001;
               for (size_t c = 0; c < expectedLinear.size(); ++c)
               {
                 const double expected = expectedLinear[c];
@@ -2527,7 +2542,7 @@ TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
                 // One binary16 ULP (toward zero or nearest) plus a small FP32 allowance.
                 const double ulp = expected == 0.0 ? std::ldexp(1.0, -24) :
                     std::max(std::ldexp(1.0, -24), std::ldexp(1.0, std::ilogb(std::abs(expected)) - 10));
-                if (!std::isfinite(got) || !std::isfinite(expected) || error > ulp + 0.00001)
+                if (!std::isfinite(got) || !std::isfinite(expected) || error > ulp + allowance)
                   ++bad;
                 maxError = std::max(maxError, error);
               }
