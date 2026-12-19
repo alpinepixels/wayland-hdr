@@ -1577,7 +1577,11 @@ std::vector<float> Q4NativeSdrFixture()
     {
       float value{};
       if (y < 4)
-        value = 0.5F; // constant grey exposes the spatial dither phase
+        // Constant grey exposes the spatial dither phase. 0x38bb is chosen so that, in both
+        // FULL and LIMITED range, every one of the four dither phases lands at least 0.124
+        // code values from a rounding boundary. An exact per-phase match then checks the
+        // phase pattern itself, not single-precision rounding of a near-boundary sample.
+        value = 0.59130859375F;
       else if (y < 10)
         value = 0.02F * static_cast<float>(x) / static_cast<float>(WIDTH - 1);
       else if (y < 17)
@@ -2232,9 +2236,22 @@ TEST(LibplaceboHdrSdrPixelQualification,
   const float q3HalfMax = *std::max_element(q3Half.begin(), q3Half.end(), [](uint16_t a, uint16_t b)
                                             { return Q4HalfToFloat(a) < Q4HalfToFloat(b); });
   const float q3HalfMaxValue = Q4HalfToFloat(q3HalfMax);
-  EXPECT_EQ(countOverOneRgb(q3Pixels), 78U);
-  EXPECT_NEAR(q3Max, 1.000967F, 0.000002F);
-  EXPECT_NEAR(q3HalfMaxValue, 1.0009765625F, 0.000001F);
+  // Q3's production output depends on the installed libplacebo's tone and gamut mapping, so
+  // it is recorded in the execution metadata rather than fingerprinted here. Clip coverage
+  // is owned by Q4's own native fixture, which always carries above-white and below-black
+  // components independently of Q3.
+  const auto countBelowZeroRgb = [](const std::vector<float>& pixels)
+  {
+    uint64_t count{};
+    for (std::size_t offset = 0; offset < pixels.size(); offset += 4)
+      for (std::size_t channel = 0; channel < 3; ++channel)
+        count += pixels[offset + channel] < 0.0F ? 1U : 0U;
+    return count;
+  };
+  EXPECT_GT(countOverOneRgb(nativePixels), 0U)
+      << "the native fixture must exercise high clipping";
+  EXPECT_GT(countBelowZeroRgb(nativePixels), 0U)
+      << "the native fixture must exercise low clipping";
 
   pl_log log = pl_log_create(PL_API_VER, nullptr);
   ASSERT_NE(log, nullptr);
