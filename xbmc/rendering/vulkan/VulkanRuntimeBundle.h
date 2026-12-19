@@ -532,6 +532,11 @@ public:
   //! Acquired/contained/unsubmitted work is not an accepted copy dependency.
   [[nodiscard]] std::optional<VulkanCompletionToken>
   ObserveSubmittedNativePresentationCopyCompletion() const noexcept;
+  //! The exact accepted direct-route handoff matching \p completion, with its presentation
+  //! generation. The GPU-completion wake observes the command's undecorated marker; the direct
+  //! route has no copy, so this is its settlement counterpart of the copy token above.
+  [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedNativeDirectHandoffCompletion(
+      const VulkanCompletionToken& completion) const noexcept;
   //! Translate the earliest accepted runtime command into its exact current SDR
   //! WSI copy token. The command token has no presentation-generation decoration.
   [[nodiscard]] std::optional<VulkanCompletionToken> ObserveSubmittedSdrCopyForExecutionCompletion(

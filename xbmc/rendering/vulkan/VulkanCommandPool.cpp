@@ -454,91 +454,12 @@ VulkanCommandSubmitStatus VulkanCommandPool::Submit(
     VulkanCompletionToken& token,
     VulkanGpuCompletionDependency& acceptedSubmission) noexcept
 {
-  token = {};
-  acceptedSubmission = {};
-  if (identity != m_identity || completion.ExecutionContext() != m_identity ||
-      completion.QueueAuthority() != m_queueAuthority || completion.QueueCoordinate() != m_queue)
-    return VulkanCommandSubmitStatus::INVALID_EXECUTION_DOMAIN;
-  auto* slot = Find(recording);
-  if (slot == nullptr || slot->state != VulkanCommandSlotState::EXECUTABLE)
-    return VulkanCommandSubmitStatus::INVALID_COMMAND;
-  const auto queue = m_queueAuthority ? m_queueAuthority->Queue(m_queue) : std::nullopt;
-  auto lock = m_queueAuthority ? m_queueAuthority->Acquire(m_queue)
-                               : std::optional<VulkanQueueLock>{};
-  if (!queue || !lock || !lock->IsHeld())
-    return VulkanCommandSubmitStatus::QUEUE_NOT_REGISTERED;
-
-  VkSubmitInfo submitInfo{};
-  submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  submitInfo.commandBufferCount = 1;
-  submitInfo.pCommandBuffers = &slot->commandBuffer;
-  m_lastSubmitAttempted = true;
-  const uint64_t submitSequence = KODI::UTILS::FlightRecorderIsEnabled()
-                                      ? m_queueAuthority->NextSubmissionSequence(m_queue)
-                                      : 0;
-  const VkResult result = m_api.queueSubmit(*queue, 1, &submitInfo, VK_NULL_HANDLE);
-  m_lastSubmitResult = result;
-  TraceSubmission(result, submitSequence, *queue, recording, m_queue, 0, 0, 0);
-  KODI::UTILS::RecordFlightEvent(
-      KODI::UTILS::FlightComponent::VULKAN_COMMAND,
-      result == VK_SUCCESS ? KODI::UTILS::FlightEvent::SUBMIT
-                           : KODI::UTILS::FlightEvent::REJECT,
-      static_cast<uint16_t>(result), 0,
-      {recording.instance.value, slot->origin.ownerIdentity, slot->origin.runtimeGeneration,
-       identity.contextGeneration, recording.slot, m_queue.family, 0, 0});
-  if (result != VK_SUCCESS)
-  {
-    TraceCommandStage(result, submitSequence, *queue, recording, slot->stage, m_queue, 0, 0);
-    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
-    slot->failure = {VulkanCommandShutdownFailurePhase::COMMAND_SUBMISSION,
-                     QueueSubmitFailureProvesNotSubmitted(result)
-                         ? VulkanCommandSubmissionDisposition::NOT_SUBMITTED
-                         : VulkanCommandSubmissionDisposition::UNKNOWN,
-                     result};
-    return result == VK_ERROR_DEVICE_LOST ? VulkanCommandSubmitStatus::DEVICE_LOST
-                                          : VulkanCommandSubmitStatus::QUEUE_SUBMIT_FAILED;
-  }
-  lock.reset();
-  m_completionAuthority = &completion;
-
-  uint64_t markerSequence{};
-  const auto markerStatus = completion.IssueMarker(token, &markerSequence);
-  TraceCommandStage(VK_SUCCESS, submitSequence, *queue, recording, slot->stage, m_queue,
-                    token.timelineValue, markerSequence);
-  if (KODI::UTILS::FlightRecorderIsEnabled())
-    KODI::UTILS::RecordFlightEvent(
-        KODI::UTILS::FlightComponent::VULKAN_SUBMISSION,
-        markerStatus == VulkanCompletionIssueStatus::SUCCESS
-            ? KODI::UTILS::FlightEvent::TRANSFER
-            : KODI::UTILS::FlightEvent::REJECT,
-        static_cast<uint16_t>(markerStatus),
-        static_cast<uint16_t>(KODI::UTILS::FlightVulkanSubmitReason::COMMAND_MARKER_BINDING),
-        {submitSequence, markerSequence, recording.instance.value,
-         HandleValue(token.semaphore), token.timelineValue, HandleValue(*queue),
-         m_queue.family, m_queue.index, identity.contextGeneration,
-         slot->origin.ownerIdentity, slot->origin.runtimeGeneration, 0});
-  if (markerStatus != VulkanCompletionIssueStatus::SUCCESS)
-  {
-    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
-    slot->failure = {VulkanCommandShutdownFailurePhase::POST_SUBMISSION_MARKER,
-                     VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS, markerStatus};
-    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
-  }
-  slot->completion = token;
-  slot->state = VulkanCommandSlotState::SUBMITTED_PENDING;
-  const auto dependency = completion.AcceptedSubmissionDependency(token);
-  if (!dependency)
-  {
-    slot->state = VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE;
-    slot->failure = {VulkanCommandShutdownFailurePhase::POST_SUBMISSION_MARKER,
-                     VulkanCommandSubmissionDisposition::SUBMITTED, VK_SUCCESS};
-    return VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
-  }
-  m_pendingCompletionSlots.push_back(recording.slot);
-  acceptedSubmission = *dependency;
-  TraceAcceptedCommand(token, slot->instance, slot->origin, slot->stage,
-                       KODI::UTILS::FlightEvent::SUBMIT);
-  return VulkanCommandSubmitStatus::SUCCESS;
+  // A command without external dependencies is the empty synchronization case.
+  // Its completion marker is reserved before issue and signalled by the same
+  // queue submission under one queue-lock span, so the token belongs to exactly
+  // this command and nothing can be submitted between the two.
+  return Submit(recording, identity, completion, VulkanCommandSubmitSynchronization{}, token,
+                acceptedSubmission);
 }
 
 VulkanCommandSubmitStatus VulkanCommandPool::Submit(

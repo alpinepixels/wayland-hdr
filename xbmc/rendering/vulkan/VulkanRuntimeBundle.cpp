@@ -979,6 +979,35 @@ VulkanRuntimeBundle::ObserveSubmittedNativePresentationCopyCompletion() const no
   return token && token->IsValid() ? token : std::nullopt;
 }
 
+std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveSubmittedNativeDirectHandoffCompletion(
+    const VulkanCompletionToken& completion) const noexcept
+{
+  if (!completion.IsValid() || !IsActive() || !m_nativeReady || m_videoGraphDetachPending ||
+      m_unsubmittedPresentationRevoked ||
+      GetVulkanVideoDiagnosticMode() != VulkanVideoDiagnosticMode::NORMAL)
+    return std::nullopt;
+
+  std::optional<VulkanCompletionToken> handoff;
+  if (m_pqOutputContract)
+  {
+    const auto* const token =
+        m_native.pqPresentation ? m_native.pqPresentation->SubmittedDirectHandoffCompletionToken()
+                                : nullptr;
+    if (token)
+      handoff = *token;
+  }
+  else if (m_native.presentation)
+    handoff = m_native.presentation->Coordinator().ObserveSubmittedDirectHandoffCompletion();
+  if (!handoff || !handoff->IsValid())
+    return std::nullopt;
+
+  // Accept the exact decorated token, or the command's own marker with only the
+  // WSI generation decoration projected away. Nothing else settles this handoff.
+  auto marker = *handoff;
+  marker.presentationGeneration = 0;
+  return *handoff == completion || marker == completion ? handoff : std::nullopt;
+}
+
 std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveSubmittedSdrCopyForExecutionCompletion(
     const VulkanCompletionToken& completion) const noexcept
 {
@@ -1149,14 +1178,19 @@ VulkanRuntimeBundle::ReserveOwnerPendingPqPresentationIdentity(
 bool VulkanRuntimeBundle::ReconcileCompletedNativePresentationCopy(
     const VulkanCompletionToken& completion) noexcept
 {
-  // Only the same independently observable submitted copy may settle here.
-  // A deferred acquire, cancelled request or contained issue is not a copy.
-  if (!completion.IsValid() ||
-      ObserveSubmittedNativePresentationCopyCompletion() != std::optional{completion})
+  // Only the same independently observable submitted copy, or on the direct route
+  // the exact submitted handoff, may settle here. A deferred acquire, cancelled
+  // request or contained issue is neither.
+  if (!completion.IsValid())
     return false;
+  const auto settled =
+      ObserveSubmittedNativePresentationCopyCompletion() == std::optional{completion}
+          ? std::optional{completion}
+          : ObserveSubmittedNativeDirectHandoffCompletion(completion);
   const auto* const foundation = Foundation();
   const auto* const authority = foundation ? foundation->CompletionIfPresent() : nullptr;
-  if (!authority || authority->Poll(completion) != VulkanCompletionPollStatus::COMPLETE)
+  if (!settled || !authority ||
+      authority->Poll(*settled) != VulkanCompletionPollStatus::COMPLETE)
     return false;
 
   // Copy settlement does not grant fresh presentation authority or WSI release.

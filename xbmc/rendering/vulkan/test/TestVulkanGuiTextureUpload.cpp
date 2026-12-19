@@ -310,6 +310,9 @@ TEST_F(VulkanGuiTextureUploadTest, FailedSubmissionCannotPublish)
 {
   auto upload = MakeUpload();
   ASSERT_EQ(upload->Initialize(), VulkanGuiTextureUploadStatus::SUCCESS);
+  // The completion marker is reserved before issue, so it needs a valid timeline
+  // window; the failure under test is the command submission itself.
+  state.command.counter = 0;
   state.command.submitResult = VK_ERROR_DEVICE_LOST;
   EXPECT_EQ(upload->Begin(), VulkanGuiTextureUploadStatus::SUBMISSION_FAILED);
   EXPECT_EQ(upload->State(), VulkanGuiTextureUploadState::CONTAINED);

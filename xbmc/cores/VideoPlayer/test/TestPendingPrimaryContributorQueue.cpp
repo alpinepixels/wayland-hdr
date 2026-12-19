@@ -18,12 +18,14 @@ void PopulatePrimary(VideoPicture& picture, uint64_t sequence, uint64_t timeline
   picture.identity = {2, sequence, timeline};
 }
 
-SecondaryVideoContributorFrame MakeContributor(uint64_t sequence, uint64_t timeline)
+SecondaryVideoContributorFrame MakeContributor(uint64_t sequence,
+                                               uint64_t timeline,
+                                               uint32_t decoderEpoch = 2)
 {
   OwnedSecondaryVideoContributorFrame frame{av_frame_alloc()};
   EXPECT_NE(frame, nullptr);
   auto result = SecondaryVideoContributorFrame::Create({sequence, timeline}, std::move(frame),
-                                                        {}, std::nullopt, 2);
+                                                        {}, std::nullopt, decoderEpoch);
   EXPECT_TRUE(result.IsCreated());
   return std::move(*result.contributor);
 }
@@ -538,4 +540,42 @@ TEST(TestPendingPrimaryContributorQueue, TerminalSecondaryReleasesHeadsInFifoOrd
   EXPECT_EQ(queue.CompleteOldest(mailbox, completed, std::nullopt,
                                  LayeredRecoveryState::CONVERGED, true),
             PendingPrimaryContributorQueue::CompleteResult::EMPTY);
+}
+
+TEST(TestPendingPrimaryContributorQueue, ContributorFromAnotherDecoderEpochIsNeverAssociated)
+{
+  SecondaryVideoContributorMailbox mailbox{3};
+  PendingPrimaryContributorQueue queue{3, 3};
+  VideoPicture completed;
+  VideoPicture primary5;
+  VideoPicture primary6;
+  PopulatePrimary(primary5, 5, 3);
+  PopulatePrimary(primary6, 6, 3);
+  ASSERT_EQ(queue.Retain(primary5, true),
+            PendingPrimaryContributorQueue::RetainResult::RETAINED);
+  ASSERT_EQ(queue.Retain(primary6, true),
+            PendingPrimaryContributorQueue::RetainResult::RETAINED);
+
+  // Same packet identities, decoded under another epoch: both are discarded,
+  // for the head and for the later retained primary alike.
+  ASSERT_EQ(mailbox.Offer(MakeContributor(5, 3, 7)),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  ASSERT_EQ(mailbox.Offer(MakeContributor(6, 3, 7)),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed),
+            PendingPrimaryContributorQueue::CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR);
+  EXPECT_EQ(mailbox.Size(), 0U);
+  EXPECT_EQ(queue.Size(), 2U);
+
+  // The primaries' own contributors still complete them in order.
+  Offer(mailbox, 5, 3);
+  Offer(mailbox, 6, 3);
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed),
+            PendingPrimaryContributorQueue::CompleteResult::COMPLETED);
+  EXPECT_EQ(completed.sourceContributorIdentity, SourceContributorIdentity({5, 3}));
+  ASSERT_TRUE(completed.enhancementContributor);
+  EXPECT_EQ(completed.enhancementContributor->GetFacts().decoderEpoch, 2U);
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed),
+            PendingPrimaryContributorQueue::CompleteResult::COMPLETED);
+  EXPECT_EQ(completed.sourceContributorIdentity, SourceContributorIdentity({6, 3}));
 }

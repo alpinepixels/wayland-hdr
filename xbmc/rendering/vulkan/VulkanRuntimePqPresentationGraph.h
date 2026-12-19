@@ -253,6 +253,17 @@ public:
                  ? &m_pendingCopy->presentationCompletion : nullptr;
     return m_executor ? &m_executor->CompletionToken() : nullptr;
   }
+  //! Exact accepted handoff of a direct-written swapchain image (writer wait, render-finished
+  //! signal). It settles only through Reconcile() and grants no presentation authority.
+  [[nodiscard]] const VulkanCompletionToken* SubmittedDirectHandoffCompletionToken() const noexcept
+  {
+    return m_directExecutor &&
+                   m_directExecutor->Status() == VulkanWaylandPresentationStatus::PENDING &&
+                   !m_directExecutor->IsWaitingForPresentRelease() &&
+                   m_directExecutor->CompletionToken().IsValid()
+               ? &m_directExecutor->CompletionToken()
+               : nullptr;
+  }
   [[nodiscard]] bool CanPresent(bool acceptedVideoAcquire = false) const noexcept;
   [[nodiscard]] const GraphicsExecutionContextIdentity& ExecutionContext() const noexcept
   {

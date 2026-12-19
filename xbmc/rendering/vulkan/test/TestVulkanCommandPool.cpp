@@ -389,9 +389,13 @@ TEST_F(VulkanCommandPoolTest, SubmitUsesAuthorityAndRetainsToken)
   EXPECT_EQ(pool->Submit(recording, Identity(), *completion), VulkanCommandSubmitStatus::SUCCESS);
   EXPECT_EQ(command.submitted, Buffer0);
   EXPECT_EQ(pool->State(0), VulkanCommandSlotState::SUBMITTED_PENDING);
-  EXPECT_EQ(completionState.submitCalls, 1);
+  // The completion marker is signalled by the command's own submission: no
+  // second queue submission can fall between the command and its token.
+  EXPECT_EQ(command.submitCalls, 1);
+  EXPECT_EQ(completionState.submitCalls, 0);
   EXPECT_EQ(command.waitCount, 0);
-  EXPECT_EQ(command.signalSemaphores.size(), 0U);
+  ASSERT_EQ(command.signalSemaphores.size(), 1U);
+  EXPECT_EQ(command.signalSemaphores[0], Semaphore);
 }
 
 TEST_F(VulkanCommandPoolTest, ForeignQueueAuthorityCannotAllocateSharedMarker)
@@ -816,8 +820,10 @@ TEST_F(VulkanCommandPoolTest, PreSubmitDeviceLossDoesNotClaimCommandWasSubmitted
   EXPECT_TRUE(pool->IsQuiescent());
 }
 
-TEST_F(VulkanCommandPoolTest, PostSubmitMarkerFailureIsTerminalAndNeverQuiescent)
+TEST_F(VulkanCommandPoolTest, UnsynchronizedSubmitReservesItsMarkerBeforeIssue)
 {
+  // A marker failure is now found before the command is issued, so the command is
+  // never left executing without completion evidence.
   completionState.queryResult = VK_ERROR_UNKNOWN;
   auto pool = Make(1);
   ASSERT_EQ(pool->Initialize(), VulkanCommandPoolCreateStatus::SUCCESS);
@@ -826,22 +832,22 @@ TEST_F(VulkanCommandPoolTest, PostSubmitMarkerFailureIsTerminalAndNeverQuiescent
   ASSERT_EQ(pool->End(recording, Identity()), VulkanCommandEndStatus::SUCCESS);
   EXPECT_EQ(pool->Submit(recording, Identity(), *completion),
             VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED);
-  EXPECT_EQ(command.submitCalls, 1);
+  EXPECT_EQ(command.submitCalls, 0);
+  EXPECT_EQ(completionState.submitCalls, 0);
 
   const auto observation = pool->ObserveShutdown();
-  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE);
+  ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::PROGRESSABLE);
   ASSERT_EQ(observation.obligations.size(), 1U);
   const auto& obligation = observation.obligations[0];
-  EXPECT_EQ(obligation.action, VulkanCommandShutdownAction::TERMINAL_FAILURE);
-  EXPECT_EQ(obligation.failure.phase, VulkanCommandShutdownFailurePhase::POST_SUBMISSION_MARKER);
-  EXPECT_EQ(obligation.failure.submission, VulkanCommandSubmissionDisposition::SUBMITTED);
+  EXPECT_EQ(obligation.action, VulkanCommandShutdownAction::DISCARD_UNSUBMITTED_FAILURE);
+  EXPECT_EQ(obligation.failure.phase, VulkanCommandShutdownFailurePhase::MARKER_RESERVATION);
+  EXPECT_EQ(obligation.failure.submission, VulkanCommandSubmissionDisposition::NOT_SUBMITTED);
   EXPECT_EQ(obligation.failure.markerStatus,
             VulkanCompletionIssueStatus::TIMELINE_QUERY_FAILED);
   EXPECT_EQ(pool->ResolveShutdownObligation(obligation, 0),
-            VulkanCommandShutdownResolveStatus::TERMINAL_FAILURE);
-  EXPECT_FALSE(pool->IsQuiescent());
-  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::SUBMITTED_EVIDENCE_UNAVAILABLE);
-  EXPECT_FALSE(pool->IsQuiescent());
+            VulkanCommandShutdownResolveStatus::RESOLVED);
+  EXPECT_EQ(pool->State(recording.slot), VulkanCommandSlotState::FREE);
+  EXPECT_TRUE(pool->IsQuiescent());
 }
 
 TEST_F(VulkanCommandPoolTest, QueueSubmitFailureRetainsExactPerSlotResult)

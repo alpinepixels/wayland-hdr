@@ -363,7 +363,7 @@ TEST_F(VulkanOffscreenTargetTest, SubmitMakesPendingWithoutCommitting)
   EXPECT_EQ(target.State(), VulkanOffscreenTargetState::TRANSITION_PENDING);
   EXPECT_EQ(target.Image()->Layout(), VK_IMAGE_LAYOUT_UNDEFINED);
   EXPECT_EQ(g_state->commandSubmitCalls, 1);
-  EXPECT_EQ(g_state->markerSubmitCalls, 1);
+  EXPECT_EQ(g_state->markerSubmitCalls, 0);
 }
 
 TEST_F(VulkanOffscreenTargetTest, PendingPollDoesNotCommit)
@@ -529,7 +529,9 @@ TEST_F(VulkanOffscreenTargetTest, SubmissionFailureContainsAndAbandonsImage)
 
 TEST_F(VulkanOffscreenTargetTest, MarkerFailureContainsAndDoesNotDestroyNativeImage)
 {
-  state.markerSubmitResult = VK_ERROR_DEVICE_LOST;
+  // The marker is reserved before the transition is issued; a failed reservation
+  // still contains the target without destroying the native image.
+  state.counterResult = VK_ERROR_DEVICE_LOST;
   VulkanOffscreenTarget target(MakeImage(), *pool, *completion, Identity(), BarrierApi());
   VulkanOffscreenTransaction transaction;
   EXPECT_EQ(target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction),
@@ -568,5 +570,5 @@ TEST_F(VulkanOffscreenTargetTest, NoDirectQueueOrCompletionObjectsAreCreated)
   ASSERT_EQ(target.BeginTransition(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, transaction),
             VulkanOffscreenTransitionStatus::SUCCESS);
   EXPECT_EQ(g_state->commandSubmitCalls, 1);
-  EXPECT_EQ(g_state->markerSubmitCalls, 1);
+  EXPECT_EQ(g_state->markerSubmitCalls, 0);
 }

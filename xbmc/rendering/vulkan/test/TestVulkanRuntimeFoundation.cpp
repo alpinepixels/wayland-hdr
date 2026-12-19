@@ -57,6 +57,7 @@ struct FakeState
   uint64_t counter{};
   int waitIdleCalls{};
   int queueSubmitCalls{};
+  VkResult queueSubmitResult{VK_SUCCESS};
   int markerSubmitCalls{};
   int abandonedItems{};
   bool deviceAlive{true}, queryAlive{false}, trackTimestampDeviceLifetime{false};
@@ -141,7 +142,7 @@ VKAPI_ATTR VkResult VKAPI_CALL SubmitCommand(VkQueue queue,
   EXPECT_EQ(queue, Queue);
   EXPECT_EQ(count, 1U);
   ++g_state->queueSubmitCalls;
-  return VK_SUCCESS;
+  return g_state->queueSubmitResult;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice,
@@ -287,17 +288,21 @@ FoundationFixture MakeFoundation(FakeState& state, std::size_t commandCapacity =
   return fixture;
 }
 
-bool SubmitAndLoseMarker(VulkanRuntimeFoundation& foundation,
-                         const GraphicsExecutionContextIdentity& identity,
-                         std::size_t slot)
+//! Leave a command whose issue is uncertain: the queue reports an ambiguous error
+//! for the one submission that carries both the command and its completion marker.
+bool SubmitWithUncertainIssue(VulkanRuntimeFoundation& foundation,
+                              const GraphicsExecutionContextIdentity& identity,
+                              std::size_t slot)
 {
   VulkanCommandRecording recording;
   if (foundation.Commands().Begin(recording, identity) != VulkanCommandBeginStatus::SUCCESS ||
       recording.slot != slot ||
       foundation.Commands().End(recording, identity) != VulkanCommandEndStatus::SUCCESS)
     return false;
-  return foundation.Commands().Submit(recording, identity, foundation.Completion()) ==
-         VulkanCommandSubmitStatus::COMPLETION_MARKER_FAILED;
+  g_state->queueSubmitResult = VK_ERROR_UNKNOWN;
+  const auto status = foundation.Commands().Submit(recording, identity, foundation.Completion());
+  g_state->queueSubmitResult = VK_SUCCESS;
+  return status == VulkanCommandSubmitStatus::QUEUE_SUBMIT_FAILED;
 }
 } // namespace
 
@@ -396,10 +401,9 @@ TEST(VulkanRuntimeFoundationTest, HealthyShutdownUsesExactResolutionWithoutDevic
 TEST(VulkanRuntimeFoundationTest, TerminalAuthorityDestroysInOrderWithoutFakingQuiescence)
 {
   FakeState state;
-  state.queryResult = VK_ERROR_UNKNOWN;
   g_state = &state;
   auto fixture = MakeFoundation(state);
-  ASSERT_TRUE(SubmitAndLoseMarker(*fixture.foundation, fixture.identity, 0));
+  ASSERT_TRUE(SubmitWithUncertainIssue(*fixture.foundation, fixture.identity, 0));
   ASSERT_EQ(state.queueSubmitCalls, 1);
   ASSERT_EQ(state.markerSubmitCalls, 0);
   ASSERT_EQ(fixture.foundation->Commands().State(0),
@@ -496,11 +500,10 @@ TEST(VulkanRuntimeFoundationTest, TerminalDeviceLossBypassesHostReadiness)
 TEST(VulkanRuntimeFoundationTest, DeviceLostAuthorityPreservesTerminalFailureProvenance)
 {
   FakeState state;
-  state.queryResult = VK_ERROR_UNKNOWN;
   state.waitIdleResult = VK_ERROR_DEVICE_LOST;
   g_state = &state;
   auto fixture = MakeFoundation(state);
-  ASSERT_TRUE(SubmitAndLoseMarker(*fixture.foundation, fixture.identity, 0));
+  ASSERT_TRUE(SubmitWithUncertainIssue(*fixture.foundation, fixture.identity, 0));
   ASSERT_TRUE(fixture.foundation->Retirement().RetainWithoutCompletion(
       std::make_unique<RetirementProbe>(state)));
   auto attempt = fixture.foundation->Device().EstablishTerminalTeardownAuthority();
@@ -546,8 +549,7 @@ TEST(VulkanRuntimeFoundationTest, MixedSlotsResolveHealthyObligationsBeforeTermi
   ASSERT_EQ(fixture.foundation->Commands().State(pendingSlot.slot),
             VulkanCommandSlotState::SUBMITTED_PENDING);
 
-  state.queryResult = VK_ERROR_UNKNOWN;
-  ASSERT_TRUE(SubmitAndLoseMarker(*fixture.foundation, fixture.identity, 3));
+  ASSERT_TRUE(SubmitWithUncertainIssue(*fixture.foundation, fixture.identity, 3));
 
   const auto observation = fixture.foundation->ObserveShutdown();
   ASSERT_EQ(observation.status, VulkanCommandShutdownObservationStatus::TERMINAL_FAILURE);

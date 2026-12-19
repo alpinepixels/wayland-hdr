@@ -1394,6 +1394,11 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     ASSERT_TRUE(lifecycle.Record(acquired.index)->completion.IsValid());
     EXPECT_GT(lifecycle.Record(acquired.index)->completion.timelineValue,
               writerCompletion.Token().timelineValue);
+    // The direct route has no copy token; its exact submitted handoff is what the
+    // GPU-completion wake settles.
+    const auto* const handoff = graph->SubmittedDirectHandoffCompletionToken();
+    ASSERT_NE(handoff, nullptr);
+    EXPECT_EQ(*handoff, lifecycle.Record(acquired.index)->completion);
     EXPECT_TRUE(swapchain.HasActiveDirectWrappers());
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     auto settled = graph->Reconcile();
@@ -1408,6 +1413,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     EXPECT_TRUE(graph->CanAcceptDirect());
     EXPECT_FALSE(graph->SubmittedRpuEvidence());
     EXPECT_FALSE(swapchain.HasActiveDirectWrappers());
+    EXPECT_EQ(graph->SubmittedDirectHandoffCompletionToken(), nullptr);
     ASSERT_FALSE(lifecycle.Record(acquired.index)->completion.IsValid());
     EXPECT_FALSE(outputGraph->HasOutstandingOwnership());
     ::testing::Test::RecordProperty("f15_hdr_direct_pq_graph_exclusive", 1);

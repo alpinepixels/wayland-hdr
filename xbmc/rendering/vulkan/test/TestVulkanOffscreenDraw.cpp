@@ -121,7 +121,7 @@ TEST_F(VulkanOffscreenDrawTest, ProductionSuccessPendingCompleteAndExactCommands
   EXPECT_EQ(draw->State(), VulkanOffscreenDrawState::READY);
 }
 
-TEST_F(VulkanOffscreenDrawTest, MarkerFailureContainsAndAbandonsResources)
+TEST_F(VulkanOffscreenDrawTest, UncertainSubmissionContainsAndAbandonsResources)
 {
   VulkanQueueAuthority queues(Identity(), {{{3, 0}, Queue}});
   VulkanCommandPool pool(Device, queues, Identity(), {3, 0}, 2, CommandApi());
@@ -129,7 +129,9 @@ TEST_F(VulkanOffscreenDrawTest, MarkerFailureContainsAndAbandonsResources)
   VulkanCompletionAuthority completion(Device, queues, Identity(), {3, 0}, UINT64_MAX, CompletionApi());
   ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
   auto draw = MakeDraw(pool, completion);
-  state.markerResult = VK_ERROR_DEVICE_LOST;
+  // The marker is part of the command submission; an ambiguous queue error
+  // leaves the issue uncertain and must contain.
+  state.submitResult = VK_ERROR_DEVICE_LOST;
   VulkanOffscreenDrawTransaction transaction;
   EXPECT_EQ(draw->Draw(transaction), VulkanOffscreenDrawStatus::SUBMISSION_FAILED);
   EXPECT_EQ(draw->State(), VulkanOffscreenDrawState::CONTAINED);
@@ -271,7 +273,9 @@ TEST_F(VulkanOffscreenDrawTest, ContainedTargetCannotBePublished)
   VulkanCompletionAuthority completion(Device, queues, Identity(), {3, 0}, UINT64_MAX, CompletionApi());
   ASSERT_EQ(completion.Initialize(), VulkanCompletionCreateStatus::SUCCESS);
   auto draw = MakeDraw(pool, completion);
-  state.markerResult = VK_ERROR_DEVICE_LOST;
+  // The marker is part of the command submission; an ambiguous queue error
+  // leaves the issue uncertain and must contain.
+  state.submitResult = VK_ERROR_DEVICE_LOST;
   VulkanOffscreenDrawTransaction transaction;
   EXPECT_EQ(draw->Draw(transaction), VulkanOffscreenDrawStatus::SUBMISSION_FAILED);
   EXPECT_EQ(draw->State(), VulkanOffscreenDrawState::CONTAINED);

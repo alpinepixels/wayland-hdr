@@ -3414,8 +3414,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
   if (requiresExactEnhancement)
   {
     auto enhancement = TakeSecondaryContributor(picture->sourceContributorIdentity);
+    // The epoch is part of exactness: a contributor decoded under another decoder
+    // epoch is stale and is discarded rather than paired with this picture.
     const bool exactAssociation = enhancement &&
-                                  enhancement->GetIdentity() == picture->sourceContributorIdentity;
+                                  enhancement->GetIdentity() == picture->sourceContributorIdentity &&
+                                  enhancement->GetFacts().decoderEpoch == picture->identity.epoch;
     KODI_VIDEO_DIAGNOSTIC_LOG(
         LOGDEBUG,
         "PLAYBACK-FEL association readiness stage=codec-output primarySequence={} "

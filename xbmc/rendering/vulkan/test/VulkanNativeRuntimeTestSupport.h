@@ -2207,15 +2207,16 @@ VulkanGuiOffscreenDrawNativeApi NativeGuiDrawApi()
       pendingConsume == VulkanGuiConsumerStatus::RECORDED &&
       pendingEnd == VulkanGuiFrameStatus::SUCCESS)
   {
-    if (state.submissions.size() != uploadSubmissionsBefore + 3)
+    if (state.submissions.size() != uploadSubmissionsBefore + 2)
     {
-      ADD_FAILURE() << "pending-dependent GUI frame must submit upload, marker and draw";
+      ADD_FAILURE() << "pending-dependent GUI frame must submit the upload and the draw, "
+                       "each signalling its own completion marker";
       return false;
     }
     const auto& upload = state.submissions[uploadSubmissionsBefore];
-    const auto& marker = state.submissions[uploadSubmissionsBefore + 1];
-    const auto& draw = state.submissions[uploadSubmissionsBefore + 2];
-    if (upload.commandBufferCount != 1 || marker.commandBufferCount != 0 ||
+    const auto& marker = upload;
+    const auto& draw = state.submissions[uploadSubmissionsBefore + 1];
+    if (upload.commandBufferCount != 1 ||
         marker.signalValues.size() != 1 || marker.signalSemaphores.size() != 1 ||
         marker.signalValues[0] == 0 || draw.commandBufferCount != 1 ||
         draw.waitValues.size() != 1 || draw.waitSemaphores.size() != 1 ||

@@ -3882,7 +3882,9 @@ TEST_F(VulkanGuiOffscreenDrawTest, InvalidReinstallPreservesCallerOwnership)
 
 TEST_F(VulkanGuiOffscreenDrawTest, SubmissionUncertaintyContainsPendingOwnership)
 {
-  state->command.markerResult = VK_ERROR_DEVICE_LOST;
+  // The completion marker travels in the command's own submission, so the
+  // uncertain outcome is an ambiguous queue error on that submission.
+  state->command.submitResult = VK_ERROR_DEVICE_LOST;
   VulkanGuiDrawRequest request;
   VulkanGuiOffscreenDrawTransaction transaction;
   EXPECT_EQ(draw->Draw(request, Lease(binding), transaction),
@@ -3980,7 +3982,7 @@ TEST_F(VulkanGuiOffscreenDrawTest, PreIssueRejectionReleasesSuppliedLease)
 
 TEST_F(VulkanGuiOffscreenDrawTest, ContainmentRetainsSuppliedBindingLease)
 {
-  state->command.markerResult = VK_ERROR_DEVICE_LOST;
+  state->command.submitResult = VK_ERROR_DEVICE_LOST;
   VulkanGuiDrawRequest request;
   VulkanGuiOffscreenDrawTransaction transaction;
   auto owner = binding;

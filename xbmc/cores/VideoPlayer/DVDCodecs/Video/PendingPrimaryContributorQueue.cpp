@@ -54,6 +54,11 @@ PendingPrimaryContributorQueue::CompleteResult PendingPrimaryContributorQueue::C
       pending.picture.Reset();
       continue;
     }
+    // Retained primaries always belong to the current decoder epoch (an epoch
+    // change invalidates this queue), so a contributor decoded under another
+    // epoch is the stale one. Discard it; the primary keeps waiting for its own.
+    if (enhancement->GetFacts().decoderEpoch != pending.picture.identity.epoch)
+      continue;
 
     pending.picture.enhancementContributor =
         std::make_shared<SecondaryVideoContributorFrame>(std::move(*enhancement));
@@ -72,6 +77,10 @@ PendingPrimaryContributorQueue::CompleteResult PendingPrimaryContributorQueue::C
   if (oldest.requiresExactContributor && !oldest.picture.enhancementContributor)
   {
     auto enhancement = mailbox.TakeExact(identity);
+    // A contributor from another decoder epoch is never this primary's layer.
+    if (enhancement && enhancement->IsValid() &&
+        enhancement->GetFacts().decoderEpoch != oldest.picture.identity.epoch)
+      enhancement.reset();
     if (!enhancement)
     {
       const bool unresolvedNonRecoverable =

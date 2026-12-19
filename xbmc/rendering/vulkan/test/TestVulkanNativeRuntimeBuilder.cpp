@@ -696,7 +696,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, FusedContainmentUsesExactAcceptedMarker)
   EXPECT_EQ(reused->Set(), descriptorSet);
 }
 
-TEST_F(VulkanNativeRuntimeBuilderTest, FusedMarkerFailureContainsGuiAndDescriptor)
+TEST_F(VulkanNativeRuntimeBuilderTest, FusedUncertainSubmissionContainsGuiAndDescriptor)
 {
   for (const bool olderReader : {false, true})
   {
@@ -720,7 +720,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest, FusedMarkerFailureContainsGuiAndDescripto
     const auto submissionsBefore = fused.SubmissionCount();
     const auto drawsBefore = state.fusedOutputDrawCalls;
     state.autoComplete = false;
-    // A distinct, older read must not be used as evidence for the new unmarked command.
+    // The fused command's completion marker is part of its own submission, so a
+    // command without completion evidence is one whose issue is uncertain.
+    // A distinct, older read must not be used as evidence for that command.
     auto earlierValue = state.completedValue;
     if (olderReader)
     {
@@ -733,12 +735,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest, FusedMarkerFailureContainsGuiAndDescripto
       ASSERT_GT(olderToken.timelineValue, state.completedValue);
       earlierValue = olderToken.timelineValue;
     }
-    state.nextTimelineMarkerSubmitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
+    state.nextCommandSubmitResult = VK_ERROR_UNKNOWN;
 
     EXPECT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
               VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED);
-    EXPECT_FALSE(state.nextTimelineMarkerSubmitResult.has_value());
-    EXPECT_EQ(fused.SubmissionCount(), submissionsBefore + 1);
+    EXPECT_FALSE(state.nextCommandSubmitResult.has_value());
+    EXPECT_EQ(fused.SubmissionCount(), submissionsBefore);
     EXPECT_EQ(state.fusedOutputDrawCalls, drawsBefore + 1);
     EXPECT_EQ(fused.State(), VulkanFusedOutputExecutorStatus::CONTAINED);
     EXPECT_FALSE(fused.CompletionToken().IsValid());
@@ -754,7 +756,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, FusedMarkerFailureContainsGuiAndDescripto
     EXPECT_EQ(state.draw.imageDestroy, destroyedBefore);
     EXPECT_EQ(coordinator->Advance(GuiOnlyFrameInput(bundle)),
               VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED);
-    EXPECT_EQ(fused.SubmissionCount(), submissionsBefore + 1);
+    EXPECT_EQ(fused.SubmissionCount(), submissionsBefore);
     EXPECT_EQ(state.presents, 0U);
   }
 }
@@ -1353,9 +1355,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainsExactAcceptedCom
   ASSERT_TRUE(consumer.IsValid());
   ASSERT_LT(state.completedValue, consumer.timelineValue);
   const TEST::NativeGraphSubmission* fusedSubmission{};
-  const TEST::NativeGraphSubmission* completionSubmission{};
   size_t fusedSubmissions{};
-  size_t completionSubmissions{};
+  size_t completionOnlySubmissions{};
   for (size_t index = before; index < state.submissions.size(); ++index)
   {
     const auto& candidate = state.submissions[index];
@@ -1366,24 +1367,19 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OwnerProgressiveSdrChainsExactAcceptedCom
     }
     if (candidate.commandBufferCount == 0 &&
         candidate.signalValues == std::vector<uint64_t>{consumer.timelineValue})
-    {
-      completionSubmission = &candidate;
-      ++completionSubmissions;
-    }
+      ++completionOnlySubmissions;
   }
   ASSERT_EQ(fusedSubmissions, 1U);
   ASSERT_NE(fusedSubmission, nullptr);
-  ASSERT_EQ(completionSubmissions, 1U);
-  ASSERT_NE(completionSubmission, nullptr);
+  // The fused command signals its own completion; no separate marker follows it.
+  EXPECT_EQ(completionOnlySubmissions, 0U);
   const auto& submission = *fusedSubmission;
   EXPECT_EQ(submission.commandBufferCount, 1U);
   EXPECT_TRUE(submission.waitValues.empty());
   EXPECT_TRUE(submission.waitSemaphores.empty());
   EXPECT_TRUE(submission.waitStages.empty());
-  EXPECT_TRUE(submission.signalValues.empty());
-  EXPECT_TRUE(completionSubmission->waitValues.empty());
-  EXPECT_EQ(completionSubmission->signalValues, std::vector<uint64_t>{consumer.timelineValue});
-  EXPECT_EQ(completionSubmission->signalSemaphores, std::vector<VkSemaphore>{consumer.semaphore});
+  EXPECT_EQ(submission.signalValues, std::vector<uint64_t>{consumer.timelineValue});
+  EXPECT_EQ(submission.signalSemaphores, std::vector<VkSemaphore>{consumer.semaphore});
   const auto observed = bundle.ObservePendingExecutionCompletion();
   ASSERT_TRUE(observed);
   EXPECT_EQ(observed->Token(), consumer);
@@ -6820,8 +6816,8 @@ static void VerifyOwnerVideoPqBoundedTransactions(bool exactFreshPqOnly)
     ASSERT_TRUE(bundle.ProgressOwnerVideoComposition(tickets[1], sourceB, true, true));
   ASSERT_NE(executorB, nullptr);
   ASSERT_EQ(executorB->State(), VulkanFusedOutputExecutorStatus::PENDING);
-  EXPECT_EQ(state.submissions.size(), submitsBeforeRejectedB + 2U)
-      << "the accepted fused transaction submits its command and exact completion marker";
+  EXPECT_EQ(state.submissions.size(), submitsBeforeRejectedB + 1U)
+      << "the accepted fused transaction submits its command with its exact completion marker";
   const auto completionB = executorB->CompletionToken();
   const auto handleB = executorB->OutputHandle();
   ASSERT_TRUE(completionA.IsValid());
