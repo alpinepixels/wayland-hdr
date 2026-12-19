@@ -52,6 +52,8 @@ std::string_view DeviceSelectionStatus(VulkanDeviceSelectionStatus status)
       return "SUCCESS_EXPECTED_MATCH";
     case VulkanDeviceSelectionStatus::SUCCESS_SINGLE_PROVEN_DEVICE:
       return "SUCCESS_SINGLE_PROVEN_DEVICE";
+    case VulkanDeviceSelectionStatus::SUCCESS_OFFLOAD_FIRST_PROVEN:
+      return "SUCCESS_OFFLOAD_FIRST_PROVEN";
     case VulkanDeviceSelectionStatus::NO_PHYSICAL_DEVICES:
       return "NO_PHYSICAL_DEVICES";
     case VulkanDeviceSelectionStatus::EXPECTED_IDENTITY_INVALID:
@@ -80,10 +82,18 @@ std::string_view DeviceStatus(VulkanDeviceStatus status)
       return "NO_GRAPHICS_QUEUE";
     case VulkanDeviceStatus::NO_WAYLAND_PRESENT_QUEUE:
       return "NO_WAYLAND_PRESENT_QUEUE";
+    case VulkanDeviceStatus::PHYSICAL_DEVICE_API_VERSION_UNSUPPORTED:
+      return "PHYSICAL_DEVICE_API_VERSION_UNSUPPORTED";
     case VulkanDeviceStatus::REQUIRED_DEVICE_EXTENSION_MISSING:
       return "REQUIRED_DEVICE_EXTENSION_MISSING";
     case VulkanDeviceStatus::REQUIRED_DEVICE_FEATURE_MISSING:
       return "REQUIRED_DEVICE_FEATURE_MISSING";
+    case VulkanDeviceStatus::DYNAMIC_RENDERING_EXTENSION_MISSING:
+      return "DYNAMIC_RENDERING_EXTENSION_MISSING";
+    case VulkanDeviceStatus::DYNAMIC_RENDERING_FEATURE_MISSING:
+      return "DYNAMIC_RENDERING_FEATURE_MISSING";
+    case VulkanDeviceStatus::DYNAMIC_RENDERING_FUNCTION_MISSING:
+      return "DYNAMIC_RENDERING_FUNCTION_MISSING";
     case VulkanDeviceStatus::DEVICE_CREATION_FAILED:
       return "DEVICE_CREATION_FAILED";
     case VulkanDeviceStatus::QUEUE_ACQUISITION_FAILED:

@@ -25740,7 +25740,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       std::optional<VideoPictureIdentity> heldCurrentOutputSource;
       std::optional<KODI::RENDERING::VULKAN::VulkanOutputTargetHandle>
           heldCurrentOutputHandle;
-      uint64_t heldCurrentOutputPublicationGeneration{};
       std::optional<VulkanCompletionToken> outstandingAOutputCompletion;
       std::optional<KODI::RENDERING::VULKAN::VulkanOutputTargetHandle> outstandingAOutputHandle;
       std::optional<VideoPresentationWorkTicket> preadmittedBWorkTicket;
@@ -30957,7 +30956,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               heldCurrentOutputTicket = publishedA->workTicket;
               heldCurrentOutputSource = publishedA->videoSourceIdentity;
               heldCurrentOutputHandle = publishedA->view.handle;
-              heldCurrentOutputPublicationGeneration = publishedA->publicationGeneration;
               ASSERT_TRUE(heldCurrentOutputTicket);
               ASSERT_TRUE(heldCurrentOutputSource);
               ASSERT_TRUE(heldCurrentOutputHandle->IsValid());
