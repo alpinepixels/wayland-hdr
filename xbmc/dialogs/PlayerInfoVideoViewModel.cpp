@@ -442,10 +442,9 @@ std::string NativeOutputStorage(const VideoPresentationInfo& presentation)
     case VideoNativeOutputStorage::A2R10G10B10_UNORM: return "A2R10G10B10 UNORM";
     case VideoNativeOutputStorage::RGBA16_UNORM: return "RGBA16 UNORM";
     case VideoNativeOutputStorage::RGBA16_FLOAT:
-      // The logical PQ output stored natively as absolute extended-linear BT.2020.
-      return *presentation.realizedOutput->encoding == OutputSurfaceEncoding::PQ
-                 ? "RGBA16 FP16 • linear"
-                 : "RGBA16 FP16";
+      // FP16 output storage is always extended-linear light here: BT.2020 absolute for the
+      // logical PQ output, BT.709 relative to reference white for SDR.
+      return "RGBA16 FP16 • linear";
   }
   return {};
 }

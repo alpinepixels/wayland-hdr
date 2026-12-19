@@ -92,6 +92,24 @@
 
 using namespace KODI::RENDERING::VULKAN;
 
+namespace
+{
+//! Output colour format preference for one logical domain. The environment variable is a
+//! testing override ("1" selects linear FP16, any other value the standard format); otherwise
+//! the user setting decides. Auto and Linear FP16 both request linear FP16, which still falls
+//! back to the standard format whenever the runtime cannot realize it. Without a settings
+//! component (unit tests, early startup) the standard format is kept.
+bool PrefersLinearFp16Output(const char* environmentOverride, const char* settingId)
+{
+  if (const char* requested = std::getenv(environmentOverride))
+    return std::string_view{requested} == "1";
+  constexpr int STANDARD_FORMAT = 2;
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  return settings && settings->GetInt(settingId) != STANDARD_FORMAT;
+}
+} // namespace
+
 namespace KODI::WINDOWING::WAYLAND
 {
 namespace
@@ -19465,8 +19483,8 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
   // authority for this runtime's first commit; nothing here mutates the surface.
   const auto selectLinearSdr = [&](const char* stage)
   {
-    const char* requested = std::getenv("KODI_VULKAN_LINEAR_FP16");
-    if (!requested || std::string_view{requested} != "1")
+    if (!PrefersLinearFp16Output("KODI_VULKAN_LINEAR_FP16",
+                                 CSettings::SETTING_VIDEOSCREEN_VULKANSDROUTPUTFORMAT))
       return;
     const auto fallback = [&](const char* reason)
     {
@@ -19669,8 +19687,8 @@ CWinSystemWaylandVulkan::BuildOutputRealizationInput(
       // candidate on packed ST 2084 storage and reports why. Unavailability is a lawful fallback.
       const auto selectLinearHdr = [&]() -> bool
       {
-        const char* requested = std::getenv("KODI_VULKAN_LINEAR_FP16_HDR");
-        if (!requested || std::string_view{requested} != "1")
+        if (!PrefersLinearFp16Output("KODI_VULKAN_LINEAR_FP16_HDR",
+                                     CSettings::SETTING_VIDEOSCREEN_VULKANHDROUTPUTFORMAT))
           return false;
         const auto fallback = [&](const char* reason)
         {

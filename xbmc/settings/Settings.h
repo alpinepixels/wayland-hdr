@@ -404,6 +404,10 @@ public:
   static constexpr auto SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE = "videoscreen.guipeakluminance";
   static constexpr auto SETTING_VIDEOSCREEN_GUIOUTPUTMODE = "videoscreen.guioutputmode";
   static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND = "videoscreen.rendererbackend";
+  static constexpr auto SETTING_VIDEOSCREEN_VULKANSDROUTPUTFORMAT =
+      "videoscreen.vulkansdroutputformat";
+  static constexpr auto SETTING_VIDEOSCREEN_VULKANHDROUTPUTFORMAT =
+      "videoscreen.vulkanhdroutputformat";
   static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND_ACTIVE =
       "videoscreen.rendererbackend.active";
   static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND_RESTART =

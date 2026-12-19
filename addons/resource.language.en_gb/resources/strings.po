@@ -25790,6 +25790,41 @@ msgctxt "#40928"
 msgid "This renderer preference conflicts with the saved Vulkan Video decoder. Choose Auto, VAAPI, or Software first."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#40929"
+msgid "SDR output colour format"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40930"
+msgid "HDR output colour format"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40931"
+msgid "Linear FP16"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40932"
+msgid "8-bit"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40933"
+msgid "Packed 10-bit PQ"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40934"
+msgid "The format of the picture Kodi hands to the compositor for SDR video and menus (Vulkan renderer only). It changes how the picture is stored, not how it looks.[CR][Linear FP16] 16 bits per channel, linear light. Usually the least GPU work, because nothing has to be encoded for the screen.[CR][8-bit] The traditional format. Uses less memory, but adds an encoding step and has fewer shades.[CR][Auto] Currently Linear FP16, falling back to 8-bit if this display or compositor can't take it.[CR]Applies from the next playback start or SDR/HDR switch. Media Info shows the format actually in use."
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40935"
+msgid "The format of the picture Kodi hands to the compositor for HDR video (Vulkan renderer only). It changes how the picture is stored, not how it looks.[CR][Linear FP16] 16 bits per channel, linear light. Usually the least GPU work and the most precise, but uses more memory bandwidth.[CR][Packed 10-bit PQ] The HDR signal format itself, 10 bits per channel. Least memory, but adds an encoding step.[CR][Auto] Currently Linear FP16, falling back to Packed 10-bit PQ if this display or compositor can't take it.[CR]Applies from the next playback start or SDR/HDR switch. Media Info shows the format actually in use."
+msgstr ""
+
 # 39912 to 39949 are reserved for language formatting
 
 #empty strings from id 39950 to 39999
