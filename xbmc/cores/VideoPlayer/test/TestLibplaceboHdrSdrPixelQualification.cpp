@@ -347,14 +347,44 @@ public:
   }
 };
 
-// The OpenGL target provider admits only FP16 RGBA targets (the readback hook below then
-// selects a 32-bit host-readable texture). The request must name its format explicitly.
+// The OpenGL target provider admits only FP16 RGBA targets, so the request names that format
+// and the readback hook keeps the provider's own format query. Pixels are compared at the
+// precision production actually renders.
 constexpr auto kTargetFormat = LibplaceboRenderTargetFormat::FLOAT_RGBA_16;
 
-pl_fmt FindReadbackFormat(pl_gpu gpu, pl_fmt_type type, int components, int, int,
-                          pl_fmt_caps caps)
+pl_fmt FindReadbackFormat(pl_gpu gpu, pl_fmt_type type, int components, int minDepth,
+                          int hostBits, pl_fmt_caps caps)
 {
-  return pl_find_fmt(gpu, type, components, 32, 32, caps);
+  return pl_find_fmt(gpu, type, components, minDepth, hostBits, caps);
+}
+
+float HalfToFloat(uint16_t half)
+{
+  const uint32_t sign = static_cast<uint32_t>(half & 0x8000U) << 16U;
+  const uint32_t exponent = (half >> 10U) & 0x1fU;
+  uint32_t mantissa = half & 0x3ffU;
+  uint32_t bits{};
+  if (exponent == 0)
+  {
+    if (mantissa == 0)
+      bits = sign;
+    else
+    {
+      int shift = 0;
+      while ((mantissa & 0x400U) == 0)
+      {
+        mantissa <<= 1U;
+        ++shift;
+      }
+      mantissa &= 0x3ffU;
+      bits = sign | (static_cast<uint32_t>(113 - shift) << 23U) | (mantissa << 13U);
+    }
+  }
+  else if (exponent == 0x1fU)
+    bits = sign | 0x7f800000U | (mantissa << 13U);
+  else
+    bits = sign | ((exponent + 112U) << 23U) | (mantissa << 13U);
+  return std::bit_cast<float>(bits);
 }
 
 pl_tex CreateHostReadableTexture(pl_gpu gpu, const pl_tex_params* requested)
@@ -382,16 +412,18 @@ std::vector<float> ReadTarget(LibplaceboRenderTargetResource& target, pl_gpu gpu
   pl_tex texture = borrow->View().texture;
   const auto& params = texture->params;
   if (!params.host_readable || params.format->num_components != 4 ||
-      params.format->component_depth[0] != 32)
+      params.format->type != PL_FMT_FLOAT || params.format->component_depth[0] != 16)
     return {};
-  std::vector<float> pixels(static_cast<std::size_t>(WIDTH) * HEIGHT * 4);
+  std::vector<uint16_t> halfPixels(static_cast<std::size_t>(WIDTH) * HEIGHT * 4);
   pl_tex_transfer_params transfer{};
   transfer.tex = texture;
   transfer.rc = {0, 0, 0, static_cast<int>(WIDTH), static_cast<int>(HEIGHT), 1};
-  transfer.row_pitch = static_cast<std::size_t>(WIDTH) * 4 * sizeof(float);
-  transfer.ptr = pixels.data();
+  transfer.row_pitch = static_cast<std::size_t>(WIDTH) * 4 * sizeof(uint16_t);
+  transfer.ptr = halfPixels.data();
   if (!pl_tex_download(gpu, &transfer))
     return {};
+  std::vector<float> pixels(halfPixels.size());
+  std::transform(halfPixels.begin(), halfPixels.end(), pixels.begin(), HalfToFloat);
   return pixels;
 }
 

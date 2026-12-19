@@ -42,7 +42,9 @@ LibplaceboRenderTargetResult COpenGLLibplaceboRenderTargetProvider::Create(
   if (!descriptor)
     return {LibplaceboRenderTargetStatus::UNAVAILABLE, {}};
   const pl_fmt format =
-      m_api.findFormat(backend.gpu, PL_FMT_FLOAT, 4, 16, 32,
+      // Exactly the admitted FLOAT_RGBA_16 contract: 16-bit float host components. A wider
+      // format would fail the target's own texture-compatibility check.
+      m_api.findFormat(backend.gpu, PL_FMT_FLOAT, 4, 16, 16,
                        static_cast<pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE));
   if (!format)
     return {LibplaceboRenderTargetStatus::UNSUPPORTED, {}};

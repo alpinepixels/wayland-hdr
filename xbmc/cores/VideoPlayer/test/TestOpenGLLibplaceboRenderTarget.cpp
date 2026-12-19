@@ -54,7 +54,7 @@ pl_fmt FindFormat(pl_gpu gpu,
                   enum pl_fmt_type type,
                   int components,
                   int minDepth,
-                  int maxDepth,
+                  int hostBits,
                   enum pl_fmt_caps caps)
 {
   g_observation.events.emplace_back(TargetEvent::FIND_FORMAT);
@@ -62,7 +62,7 @@ pl_fmt FindFormat(pl_gpu gpu,
   EXPECT_EQ(type, PL_FMT_FLOAT);
   EXPECT_EQ(components, 4);
   EXPECT_EQ(minDepth, 16);
-  EXPECT_EQ(maxDepth, 32);
+  EXPECT_EQ(hostBits, 16);
   EXPECT_TRUE(caps & PL_FMT_CAP_RENDERABLE);
   EXPECT_TRUE(caps & PL_FMT_CAP_SAMPLEABLE);
   return g_observation.formatAvailable ? reinterpret_cast<pl_fmt>(&g_format) : nullptr;
