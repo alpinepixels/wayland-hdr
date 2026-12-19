@@ -2457,7 +2457,9 @@ TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
       auto plain = builder.Build(request, field, hdr);
       ASSERT_TRUE(plain.IsSuccess());
       if (hdr)
+      {
         ASSERT_TRUE(plain.prepared->BindHdr10ContainmentExecution({request.identity, 19, 29}));
+      }
       std::array<float, count> ref{};
       std::array<uint16_t, count> base{}, actual{};
       Evidence refEvidence{}, baseEvidence{};
@@ -2481,7 +2483,9 @@ TEST_F(LibplaceboStaticColorExecutionTest, PhysicalG3LinearComposition)
           ASSERT_TRUE(built.IsSuccess());
           auto prepared = std::move(*built.prepared);
           if (hdr)
+          {
             ASSERT_TRUE(prepared.BindHdr10ContainmentExecution({request.identity, 19, 29}));
+          }
           Evidence e{};
           ASSERT_TRUE(render(input, output, prepared.Params(), e, actual.data()));
           EXPECT_EQ(prepared.LinearCompositionHookStatus(), LibplaceboCompositionHookStatus::APPLIED);

@@ -347,6 +347,10 @@ public:
   }
 };
 
+// The OpenGL target provider admits only FP16 RGBA targets (the readback hook below then
+// selects a 32-bit host-readable texture). The request must name its format explicitly.
+constexpr auto kTargetFormat = LibplaceboRenderTargetFormat::FLOAT_RGBA_16;
+
 pl_fmt FindReadbackFormat(pl_gpu gpu, pl_fmt_type type, int components, int, int,
                           pl_fmt_caps caps)
 {
@@ -651,12 +655,12 @@ TEST(LibplaceboHdrSdrPixelQualification,
   COpenGLLibplaceboRenderTargetProvider targetProvider{
       {FindReadbackFormat, CreateHostReadableTexture, DestroyTexture}};
   const auto& context = backend.executionContext;
-  auto output1Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-  auto output2Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-  auto referenceResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-  auto kodiParamsResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-  auto decodeOnlyResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-  auto reinhardControlResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
+  auto output1Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+  auto output2Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+  auto referenceResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+  auto kodiParamsResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+  auto decodeOnlyResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+  auto reinhardControlResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
   ASSERT_EQ(output1Result.status, LibplaceboRenderTargetStatus::SUCCESS);
   ASSERT_EQ(output2Result.status, LibplaceboRenderTargetStatus::SUCCESS);
   ASSERT_EQ(referenceResult.status, LibplaceboRenderTargetStatus::SUCCESS);
@@ -891,9 +895,9 @@ TEST(LibplaceboHdrSdrPixelQualification,
                         .reinhard_contrast,
                     contrast);
 
-    auto candidateA1Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-    auto candidateA2Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-    auto candidateRefResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
+    auto candidateA1Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+    auto candidateA2Result = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+    auto candidateRefResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
     ASSERT_EQ(candidateA1Result.status, LibplaceboRenderTargetStatus::SUCCESS);
     ASSERT_EQ(candidateA2Result.status, LibplaceboRenderTargetStatus::SUCCESS);
     ASSERT_EQ(candidateRefResult.status, LibplaceboRenderTargetStatus::SUCCESS);
@@ -1130,8 +1134,8 @@ TEST(LibplaceboHdrSdrPixelQualification,
       ASSERT_TRUE(sourceBuild.IsSuccess()) << sourceBuild.rejectionPredicate;
       const pl_frame& sourceFrame = sourceBuild.prepared->Frames().front().Frame();
 
-      auto productionTargetResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
-      auto referenceTargetResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT});
+      auto productionTargetResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
+      auto referenceTargetResult = targetProvider.Create(backend, {context, WIDTH, HEIGHT, kTargetFormat});
       ASSERT_EQ(productionTargetResult.status, LibplaceboRenderTargetStatus::SUCCESS);
       ASSERT_EQ(referenceTargetResult.status, LibplaceboRenderTargetStatus::SUCCESS);
       auto productionTarget = std::move(productionTargetResult.target);

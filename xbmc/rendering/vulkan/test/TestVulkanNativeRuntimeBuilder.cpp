@@ -2120,7 +2120,9 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(fusedB.State(), VulkanFusedOutputExecutorStatus::IDLE);
   EXPECT_EQ(coordinator->PendingFusedTransactionCount(), 0U);
   if (scenario != 0)
+  {
     EXPECT_FALSE(videoPublication.HasOutstandingReadOwnership());
+  }
   EXPECT_FALSE(fused.HasVideoLease());
   EXPECT_FALSE(fused.HasGuiLease());
   EXPECT_FALSE(fused.HasOutputLease());
@@ -6083,8 +6085,10 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     EXPECT_EQ(graph.Reconcile(), VulkanRuntimePqPresentationGraphStatus::PENDING);
     state.completedValue = accepted.Consumer().Token().timelineValue;
     if (releaseBeforeCopySettlement)
+    {
       ASSERT_EQ(lifecycle.ProgressExactPresentRelease(swapchain, operation.identity),
                 VulkanWaylandFrameStatus::SUCCESS);
+    }
     ASSERT_EQ(graph.Reconcile(), VulkanRuntimePqPresentationGraphStatus::COMPLETE);
     EXPECT_FALSE(graph.IsPending());
     EXPECT_FALSE(graph.HasOutstandingOwnership());
@@ -6699,7 +6703,9 @@ static void VerifyOwnerVideoPqBoundedTransactions(bool exactFreshPqOnly)
   state.nextCommandSubmitResult = VK_ERROR_OUT_OF_HOST_MEMORY;
   const auto submitsBeforeRejectedB = state.submissions.size();
   if (exactFreshPqOnly)
+  {
     ASSERT_TRUE(coordinator->CanAcceptFreshOwnerPqSecondTransaction(inputs[1]));
+  }
   EXPECT_FALSE(bundle.ProgressOwnerVideoComposition(tickets[1], sourceB, false, false,
                                                     exactFreshPqOnly));
   EXPECT_FALSE(state.nextCommandSubmitResult);
@@ -6761,7 +6767,9 @@ static void VerifyOwnerVideoPqBoundedTransactions(bool exactFreshPqOnly)
   const auto submissionCount = state.submissions.size();
   EXPECT_FALSE(coordinator->CanAcceptTransactionInput(inputs[2]));
   if (exactFreshPqOnly)
+  {
     EXPECT_FALSE(coordinator->CanAcceptFreshOwnerPqSecondTransaction(inputs[2]));
+  }
   EXPECT_EQ(coordinator->ProgressAccepted(inputs[2]),
             VulkanRuntimeFrameCoordinatorStatus::PENDING);
   EXPECT_EQ(coordinator->PendingFusedTransactionCount(), 2U);

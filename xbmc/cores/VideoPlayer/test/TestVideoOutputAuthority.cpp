@@ -1457,7 +1457,9 @@ TEST(TestVideoOutputAuthority, PresentedGuiReplacementRetiresCorrelatedSdrGuiGra
     for (const auto& binding : retiredBindings)
     {
       if (binding.requirement.HasToken())
+      {
         EXPECT_EQ(binding.lifecycle, OutputOwnerBindingLifecycle::RETIRING);
+      }
     }
     EXPECT_EQ(service.CompleteOwnerResourceRetirement(
                   old->ownerIdentity, OutputResourceKind::SURFACE, *old->resources.surface,

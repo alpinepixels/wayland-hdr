@@ -750,7 +750,9 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   ASSERT_TRUE(guiLease);
   CLibplaceboRenderCore core;
   if (!importPicture)
+  {
     ASSERT_TRUE(core.Initialize(snapshot));
+  }
   VulkanLibplaceboCompletionProvider completions{gpu, foundation.Completion(), context, domain, 2};
   VulkanWaylandAcquiredImage acquired;
   const auto acquireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -1039,8 +1041,10 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     const GuiCompositionColorDomain guiDomain{GuiColorModel::RGB, GuiColorPrimaries::BT709,
         GuiColorTransfer::LINEAR, GuiColorDomainQualification::QUALIFIED};
     if (retireBeforeReconcile)
+    {
       ASSERT_EQ(producer.RetireRendererFrame(ticket.handle, RendererRetirementReason::SHUTDOWN),
                 RendererRetirementNotificationStatus::ACCEPTED);
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     auto completion = producer.Reconcile(picture.identity,
         VideoSourceLifetimeIdentity::FromPicture(picture.identity), guiDomain);
@@ -1053,8 +1057,10 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     }
     ASSERT_EQ(completion.status, RendererCompletionReconcileStatus::SUCCESS);
     if (revokeBeforePresent && !retireBeforeReconcile)
+    {
       ASSERT_EQ(producer.RetireRendererFrame(ticket.handle, RendererRetirementReason::SHUTDOWN),
                 RendererRetirementNotificationStatus::ACCEPTED);
+    }
     auto foreign = identity;
     ++foreign.acquireSerial;
     EXPECT_FALSE(producer.TakeDirectJoinedCompletion(ticket, foreign));
@@ -1236,7 +1242,9 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     output.directOutput = VideoPresentationDirectOutputIdentity{swapchain.SurfaceGeneration(),
         acquired.swapchainGeneration, acquired.index, acquired.imageGeneration, acquired.acquireSerial};
     if (importedReceipt)
+    {
       ASSERT_EQ(output.directOutput, importedReceipt->directOutput);
+    }
     ASSERT_TRUE(permit.IsValid());
     VideoPresentationPermitCallbacks callbacks{};
     callbacks.context = &permits;
@@ -3883,7 +3891,9 @@ TEST(VulkanLibplaceboCompositionHost,
     ASSERT_TRUE(pqQualified) << "format=" << format << " linearHdr=" << linearHdr
                              << " status=" << static_cast<int>(pqQualification.status);
     if (pq)
+    {
       EXPECT_EQ(receipt->signalEnvelope.provenance, LinearSignalEnvelopeProvenance::EXPLICITLY_BOUNDED);
+    }
 
     {
       static_cast<void>(gui->Targets().Poll());
@@ -3964,7 +3974,9 @@ TEST(VulkanLibplaceboCompositionHost,
         EXPECT_TRUE(published->ExactPresentationOutputIdentity());
         EXPECT_EQ(published->view.image, image);
         if (linearHdr)
+        {
           EXPECT_EQ(published->view.format, VK_FORMAT_R16G16B16A16_SFLOAT);
+        }
         if (dynamicHdr)
           ++dynamicHdrPublications;
         else if (linearHdr)
@@ -4177,7 +4189,9 @@ TEST(VulkanLibplaceboCompositionHost,
     }
     ASSERT_TRUE(retired);
     if (linearGraph)
+    {
       EXPECT_FALSE(linearGraph->HasOutstandingOwnership());
+    }
     linearGraph.reset();
     linearComposition.reset();
     gui.reset();

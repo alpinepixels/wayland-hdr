@@ -380,7 +380,9 @@ TEST_F(VulkanLibplaceboCompletionProviderTest, AcceptedDependenciesRemainDistinc
     const auto complete = provider.CompletionToken(reservations[i - 1]);
     EXPECT_EQ(complete.has_value(), i <= 2);
     if (complete)
+    {
       EXPECT_EQ(*complete, dependency->Token());
+    }
   }
   ASSERT_EQ(provider.RemoveTerminal(reservations.front()), RendererCompletionProviderStatus::SUCCESS);
   EXPECT_FALSE(provider.AcceptedCompletionDependency(reservations.front()));

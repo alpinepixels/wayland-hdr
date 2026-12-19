@@ -20250,8 +20250,10 @@ TEST(TestRenderManagerSchedulerBoundary, NativeSubmittedPastHandsOffRetentionWit
                                : VideoPresentationIssueResult::ACCEPTED;
         manager.FinishVideoPresentationIssue(*permitA, issue, {1, 1, 1, 1, 1});
         if (scenario == Scenario::DISCARDED_BEFORE_SELECTION)
+        {
           ASSERT_TRUE(manager.ObserveVideoPresentationFeedback(
               5186, VideoPresentationFeedbackOutcome::DISCARDED));
+        }
       }
       ticks += static_cast<int64_t>(clock.GetFrequency() * 0.04);
       auto frameC = Access::MakeFrame(3, 188, clock.GetTimingSnapshot().mediaTime);
@@ -22564,7 +22566,9 @@ TEST(TestRenderManagerResources, ProspectiveBackendCapacityWakeReservesOnlyAfter
   EXPECT_EQ(outcome.result, CRenderManager::BufferWaitResult::AVAILABLE);
   EXPECT_TRUE(outcome.reservation.IsValid());
   if (outcome.reservation.IsValid())
+  {
     EXPECT_TRUE(manager.CancelPresentation(outcome.reservation));
+  }
   EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
 }
 

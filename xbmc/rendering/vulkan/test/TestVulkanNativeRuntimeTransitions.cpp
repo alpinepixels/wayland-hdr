@@ -2471,7 +2471,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         {
           CompleteTimeline(state);
           if (system.BeginRender())
+          {
             ASSERT_TRUE(system.EndRender());
+          }
         }
         ASSERT_TRUE(d2Runtime->HasCompletedPqOutputForPresentation());
         constexpr uint64_t feedbackId = 7142;
@@ -27295,11 +27297,13 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                            ->LastFusedOutputJoinFailureForDiagnostics();
               }
               if (!startupAAlreadyAccepted)
+              {
                 ASSERT_TRUE(coordinatorState ==
                                 VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE ||
                             coordinatorState == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
                     << "the exact pre-existing GUI transaction did not consume its completion; state="
                     << static_cast<int>(coordinatorState);
+              }
             }
           }
           if (coordinatorState == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE &&
@@ -31882,9 +31886,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                   << "the exact terminal disposition retires the predecessor publication; its "
                      "target cannot remain the single-current mailbox owner";
               if (predecessorHandle)
+              {
                 EXPECT_EQ(mutablePqVideoCandidate->PqOutputGraph()->Targets().State(
                               predecessorHandle->slot),
                           VulkanOutputTargetState::FREE);
+              }
             }
             EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(issue.ticket),
                       qualifyClockedLatePqRevocation ? VideoPresentationWorkTicketState::TERMINAL
