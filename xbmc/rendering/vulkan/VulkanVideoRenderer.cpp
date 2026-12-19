@@ -723,7 +723,9 @@ VulkanVideoRenderer::AdmitQualifiedExecution(
     const auto logSdrBobAdmissionFailure =
         [&](uint8_t predicateId, const char* predicate,
             const KODI::VIDEO::RendererOutputExecutionBinding* binding = nullptr) {
-          if (!activeSdrBobRuntime)
+          // Opt-in one-shot predicate report for the active SDR direct routes (bob and
+          // progressive); the admission result itself is unchanged.
+          if (!activeSdrBobRuntime && !activeSdrProgressiveRuntime)
             return;
           static const bool enabled = [] {
             const char* const value = std::getenv("KODI_VULKAN_BOB_ADMISSION_DIAGNOSTIC");
