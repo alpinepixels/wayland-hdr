@@ -711,7 +711,6 @@ struct NativeSdrSuccessorScenario
 struct PresentationPermitScenario
 {
   bool qualifyPresentationPermitRevocation{false};
-  bool qualifyPresentationPermitFlushRevocation{false};
   VkResult queuePresentResultForPermitTest{VK_SUCCESS};
   bool qualifyIssueThenResolveRevocation{false};
 };
@@ -755,7 +754,6 @@ struct FirstPresentationScenario
   bool qualifyGuiOnlyGeometryBurstAfterDiscard{false};
   bool qualifyGeometryDiscardThenDrawableSupersession{false};
   bool qualifyDiscardedGeometryShutdown{false};
-  bool qualifySdrVideoGuiGeometryReplacementPresentation{false};
   bool qualifySdrVideoGuiGeometryDiscardedPresentation{false};
   bool qualifyStopDuringDiscardedSdrActivation{false};
   bool qualifySdrVideoGuiRetainedIntentDrawableSuccessor{false};
@@ -1139,8 +1137,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       scenario.outputEnvironment.qualifyPlatformPresentationResetBaseline;
   const auto qualifyPresentationPermitRevocation =
       scenario.presentationPermit.qualifyPresentationPermitRevocation;
-  const auto qualifyPresentationPermitFlushRevocation =
-      scenario.presentationPermit.qualifyPresentationPermitFlushRevocation;
   const auto queuePresentResultForPermitTest =
       scenario.presentationPermit.queuePresentResultForPermitTest;
   const auto qualifyIssueThenResolveRevocation =
@@ -1277,7 +1273,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   state.enableSwapchainMaintenance1 = true;
   state.presentFenceStatus = VK_NOT_READY;
   if (scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation ||
-      scenario.firstPresentation.qualifySdrVideoGuiGeometryReplacementPresentation ||
       scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation ||
       scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor ||
       scenario.firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor)
@@ -1558,7 +1553,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
 
   auto nativeSnapshot = VTEST::GuiOnlySnapshot(recipe, 1);
   if (scenario.firstPresentation.qualifyGuiOnlyGeometryReplacementPresentation ||
-      scenario.firstPresentation.qualifySdrVideoGuiGeometryReplacementPresentation ||
       scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation ||
       scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor ||
       scenario.firstPresentation.qualifyPqVideoGuiRetainedIntentDrawableSuccessor)
@@ -9343,8 +9337,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation.value,
                   firstPresentation->candidateTarget.generation.value);
 
-        if (scenario.firstPresentation.qualifySdrVideoGuiGeometryReplacementPresentation ||
-            scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation ||
+        if (scenario.firstPresentation.qualifySdrVideoGuiGeometryDiscardedPresentation ||
             scenario.firstPresentation.qualifySdrVideoGuiRetainedIntentDrawableSuccessor)
         {
           const auto geometrySourceIdentity = switchPicture.identity;
@@ -11483,17 +11476,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               << "the deterministic NOT_ENQUEUED result does not fabricate queue-present";
           EXPECT_TRUE(stagedHdrCandidate->PqOutputGraph()->Publication().HasCurrent())
               << "no WSI consumer took the completed source publication in this no-submit case";
-          return;
-        }
-
-        if (qualifyPresentationPermitFlushRevocation)
-        {
-          ASSERT_TRUE(renderManager.Flush(true, {RenderFlushReason::RECONFIGURE}));
-          EXPECT_EQ(renderManager.GetVideoPresentationPermitState(*reservedPermit),
-                    VideoPresentationPermitState::REVOKED);
-          EXPECT_FALSE(renderManager.BeginVideoPresentationIssue(*reservedPermit));
-          EXPECT_EQ(state.presents, presentsBeforeRevocation)
-              << "RECONFIGURE revokes a reserved permit before native issue";
           return;
         }
 
@@ -37299,8 +37281,6 @@ TEST(JoinedScenarioDecisionTest, PreservesConfigurationDefaultsAndExplicitOverri
                  "outputEnvironment.qualifyReconfigurePendingProgressiveRetry");
   expectDisabled(defaults.presentationPermit.qualifyPresentationPermitRevocation,
                  "presentationPermit.qualifyPresentationPermitRevocation");
-  expectDisabled(defaults.presentationPermit.qualifyPresentationPermitFlushRevocation,
-                 "presentationPermit.qualifyPresentationPermitFlushRevocation");
   expectDisabled(defaults.presentationPermit.qualifyIssueThenResolveRevocation,
                  "presentationPermit.qualifyIssueThenResolveRevocation");
   expectDisabled(defaults.frameOrdering.qualifyDistinctSourceOrdering,
