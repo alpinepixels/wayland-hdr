@@ -3922,8 +3922,6 @@ DEBUG_INFO_VIDEO CLinuxRendererGL::GetDebugInfo(int idx)
   if (idx < 0 || idx >= NUM_BUFFERS)
     return info;
 
-  const auto& picture = m_buffers[idx];
-
   return info;
 }
 
