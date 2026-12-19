@@ -3598,29 +3598,13 @@ void CRenderManager::RetireStarvedSupersededPastAfterNativeIssueLocked(
                   }))
     return;
 
-  const auto feedbackId = accepted->second.permit.feedbackId;
-  const bool previouslyPresented =
-      m_slots[past->handle.index].physicallyPresentedTicket == past->workTicket;
   const auto predecessor = *past;
   // The frontier also exhausts an already-presented predecessor's eligibility.
   // Ordinary scheduler progression can retire such a PAST without a successor
   // feedback event. The native image has its own release authority; do not
   // equate input retirement with native image release or successor presentation.
   // All exact issue, lease and backend retirement checks above still apply.
-  const bool retired = RetirePresentationFrame(predecessor,
-                                                RendererRetirementReason::PRESENTATION_SUPERSEDED);
-  if (previouslyPresented)
-  {
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-SW04 PRESENTED_PAST_NATIVE_RETIRE feedback={} pastTicket={} currentTicket={} retired={}",
-        feedbackId, a.identity.value, b.identity.value, retired);
-  }
-  else
-  {
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-SW03 NATIVE_FRONTIER_PAST_RETIRE feedback={} pastTicket={} currentTicket={} retired={}",
-        feedbackId, a.identity.value, b.identity.value, retired);
-  }
+  RetirePresentationFrame(predecessor, RendererRetirementReason::PRESENTATION_SUPERSEDED);
 }
 
 bool CRenderManager::ObserveVideoPresentationFeedback(
@@ -3719,12 +3703,6 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
     {
       const auto frontier = *m_videoNativeSubmissionFrontier;
       RetireStarvedSupersededPastAfterNativeIssueLocked(frontier);
-      if (m_slots[permit.handle.index].state == RenderSlotState::RETIRING)
-      {
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-SW05 PAST_FEEDBACK_NATIVE_RETIRE feedback={} pastTicket={} currentTicket={}",
-            feedbackId, permit.workTicket.identity.value, frontier.identity.value);
-      }
     }
 
     // A two-picture pool can be left with only CURRENT and PAST after the
@@ -3796,13 +3774,7 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
             IsOrderedPresentationWorkLineage(a, b))
         {
           const auto predecessor = *past;
-          const bool retired = RetirePresentationFrame(
-              predecessor, RendererRetirementReason::PRESENTATION_SUPERSEDED);
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "G2-SW01 PRESENTED_PAST_RETIRE feedback={} pastTicket={} currentTicket={} "
-              "retired={} proof={}",
-              feedbackId, a.identity.value, b.identity.value, retired,
-              presentedPair ? "presented_pair" : "native_frontier_superseded");
+          RetirePresentationFrame(predecessor, RendererRetirementReason::PRESENTATION_SUPERSEDED);
         }
       }
     }
@@ -8317,16 +8289,7 @@ bool CRenderManager::ProgressOwnerReadyVideoSelection(
   const auto hold = backend ? backend->GetOwnerVideoSelectionHold(this) : std::nullopt;
   std::unique_lock stateLock(m_statelock);
   std::unique_lock presentationLock(m_presentlock);
-  const auto reject = [&](const char* reason) {
-    if (requireSubmittedSlotPressure)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-04H SLOT_MANAGER reason={} ticket={} step={} queued={} free={} retiring={} past={} current={} head={}",
-          reason, expectedSubmitted ? expectedSubmitted->identity.value : 0,
-          static_cast<int>(m_presentstep), m_queued.size(), CountSlots(RenderSlotState::FREE),
-          m_ownerRetirementHandles.size(), m_past.ToString(), m_current.ToString(),
-          m_queued.empty() ? std::string{"none"} : m_queued.front().ToString());
-    return false;
-  };
+  const auto reject = [](const char*) { return false; };
   std::optional<RenderFrameHandle> pressureHead;
   const auto ready = [this, expectedSubmitted, expectedHead, expectedTiming,
                       requireSubmittedSlotPressure, &pressureHead, &hold, &reject] {
@@ -17658,7 +17621,7 @@ std::optional<CRenderManager::SchedulerApplicationResult> CRenderManager::Retire
       }
     }
   }
-  // G2-SW07b: age is necessary, not sufficient. Transfer the existing PAST
+  // Age is necessary, not sufficient. Transfer the existing PAST
   // slot only to the exact CURRENT with a completed, presentable publication.
   // Producer completion alone permits repeated handoffs before native issue.
   // Do not revoke live issue authority or bypass final output checks.
@@ -17736,18 +17699,6 @@ std::optional<CRenderManager::SchedulerApplicationResult> CRenderManager::Retire
               VideoPresentationEligibilityState::ELIGIBLE;
       if (presentable)
         preservedPastForOutput = false;
-      if (KODI::UTILS::CAUSAL::Enabled())
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-SW07B RETAINED_PAST_HANDOFF result={} past={}:{}:{} pastTicket={} "
-            "successor={}:{}:{} successorTicket={} ageMs={:.3f} periodMs={:.3f} "
-            "expiryMs={:.3f} outputPublication={}",
-            presentable ? "presentable_handoff" : "successor_not_presentable",
-            past.identity.epoch, past.identity.sequence, past.identity.timelineGeneration,
-            past.workTicket->identity.value, previous.identity.epoch, previous.identity.sequence,
-            previous.identity.timelineGeneration, previous.workTicket->identity.value,
-            (mediaNow - past.pts) / 1000.0, period / 1000.0,
-            2.0 * std::max(period, next->pts - previous.pts) / 1000.0,
-            output ? output->publicationGeneration : 0);
     }
   }
   if (!preservedPastForOutput &&
@@ -19118,23 +19069,6 @@ void CRenderManager::PrepareNextRender()
       headBlocker = "ticket_authority_not_current";
   }
   const bool exactHead = !headBlocker;
-  if (KODI::UTILS::CAUSAL::Enabled())
-  {
-    // Observe the queued head under the existing presentation lock, even when
-    // the queue has multiple pictures. This is not a new admission decision.
-    const auto* observedHead = preparedHead ? preparedHead :
-        FindSlotPresentationLocked(m_queued.front(), RenderSlotState::QUEUED);
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-SW06B-R3 SCHEDULER_HEAD result={} source={}:{}:{} ticket={} queue={} "
-        "head={} iteration={}",
-        headBlocker ? headBlocker : "backend_requested",
-        observedHead ? observedHead->identity.epoch : 0,
-        observedHead ? observedHead->identity.sequence : 0,
-        observedHead ? observedHead->identity.timelineGeneration : 0,
-        observedHead && observedHead->workTicket ? observedHead->workTicket->identity.value : 0,
-        m_queued.size(), m_queued.front().ToString(),
-        KODI::UTILS::CurrentFlightApplicationIteration());
-  }
   const auto selectionTiming = exactHead
       ? winSystem->GetFrameSelectionTimingForHead(this, *preparedHead->workTicket)
       : winSystem->GetFrameSelectionTiming();

@@ -1019,10 +1019,6 @@ private:
   void LogVideoGeometryRejection(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime, const KODI::VIDEO::VideoPresentationInfo& presentation,
       KODI::UTILS::FlightVideoFrameResolutionReason videoFrameResolutionReason);
-  void TraceRetainedVideoRoutes(
-      const char* phase, bool bridgeAccepted, KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime,
-      const std::optional<VideoPictureIdentity>& previousRuntimeSource,
-      const std::optional<VideoPictureIdentity>& selectedSource);
   // PublishCurrentVideoFrame phases.
   void AdoptCurrentProducerTarget(
       KODI::RENDERING::VULKAN::VulkanRuntimeBundle* runtime, const KODI::VIDEO::VideoPresentationInfo& presentation,

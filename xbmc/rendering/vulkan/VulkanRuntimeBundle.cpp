@@ -1090,19 +1090,7 @@ std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveOwnerPendingSdr
 std::optional<VulkanCompletionToken> VulkanRuntimeBundle::ObserveOwnerPendingPqOutput(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
 {
-  const auto rejected = [&](unsigned index, const char* reason) {
-    static thread_local uint64_t counts[6]{};
-    const auto count = ++counts[index];
-    if ((count & (count - 1)) == 0)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-PENDING-RUNTIME reason={} count={} ticket={} exactFrame={} pqPublication={} graphPending={} acquirePending={} releasePending={} activePermit={} readyOutput={}",
-          reason, count, ticket.identity.value, HasPresentedVideoFrameExact(ticket.source, ticket),
-          m_native.pqOutput && m_native.pqOutput->Publication().Current().has_value(),
-          m_native.pqPresentation && m_native.pqPresentation->IsPending(),
-          m_native.pqPresentation && m_native.pqPresentation->HasPendingAcquire(),
-          m_native.pqPresentation && m_native.pqPresentation->IsWaitingForPresentRelease(),
-          m_native.pqPresentation && static_cast<bool>(m_native.pqPresentation->ActivePermit()),
-          m_native.pqPresentation && static_cast<bool>(m_native.pqPresentation->ReadyOutput()));
+  const auto rejected = [](unsigned, const char*) {
     return std::optional<VulkanCompletionToken>{};
   };
   if (!IsActive() || !m_nativeReady || !m_videoFrameExpected || !m_native.video ||
@@ -3040,10 +3028,6 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
     {
       if (!m_frameCoordinator->CanAcceptFreshOwnerPqSecondTransaction(input))
       {
-        if (KODI::UTILS::FlightRecorderIsEnabled())
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "G2-04J PQ_SECOND_LANE result=not_qualified ticket={} pending={}",
-              ticket.identity.value, m_frameCoordinator->PendingFusedTransactionCount());
         return false;
       }
     }
@@ -3060,12 +3044,6 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
       const auto dependency = m_frameCoordinator->ObservePendingFusedExecutionDependency(ticket);
       const bool submitted = status == VulkanRuntimeFrameCoordinatorStatus::PENDING &&
                              dependency.has_value();
-      if (KODI::UTILS::FlightRecorderIsEnabled())
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-04J PQ_SECOND_LANE result={} ticket={} pending={} status={} completion={}",
-            submitted ? "submitted" : "no_new_submission", ticket.identity.value,
-            m_frameCoordinator->PendingFusedTransactionCount(), static_cast<int>(status),
-            dependency ? dependency->Token().timelineValue : 0);
       return submitted;
     };
 
@@ -3096,23 +3074,11 @@ bool VulkanRuntimeBundle::ProgressOwnerVideoComposition(
           copy && copy->presentationGeneration == SwapchainGeneration();
       if (!independent)
       {
-        if (KODI::UTILS::FlightRecorderIsEnabled())
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "G2-04C PQ_OVERLAP result=permit_not_independent ticket={} priorTicket={} copy={}",
-              ticket.identity.value, permit->workTicketIdentity.value,
-              copy ? copy->timelineValue : 0);
         return false;
       }
       // The permit and copy remain graph-owned. No WSI issue, completion wait,
       // scheduler release or GUI change is authorised by this admission.
-      const auto priorTicket = permit->workTicketIdentity.value;
-      const bool submitted = progressFresh();
-      if (KODI::UTILS::FlightRecorderIsEnabled())
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-04C PQ_OVERLAP result={} ticket={} priorTicket={} copy={}",
-            submitted ? "submitted" : "not_submitted",
-            ticket.identity.value, priorTicket, copy->timelineValue);
-      return submitted;
+      return progressFresh();
     }
     return progressFresh();
   }

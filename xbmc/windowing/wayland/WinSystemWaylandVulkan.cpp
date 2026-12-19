@@ -1453,7 +1453,7 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       // A miss is ambiguous when earlier feedback was still pending at submission,
       // or when it would carry history across a new timing environment. A catch can
       // still establish an upper bound. Do not turn queued work into a latch lead.
-      const bool usable = m_presentationLatchEstimator.Observe(
+      m_presentationLatchEstimator.Observe(
           submittedNs, presentedNs, refreshNs, !changed && !feedback.earlierFeedbackPending);
       // The existing 250 ms selection-grid freshness horizon bounds prediction.
       // The qualified pipeline floor is an alternative to the latch estimate,
@@ -1462,16 +1462,6 @@ void CWinSystemWaylandVulkan::HandleNativePresentationFeedback(
       constexpr int64_t maximumPredictionNs = 250'000'000;
       const int64_t leadNs = m_presentationLatchEstimator
                                  .PlanningLeadNs(refreshNs, maximumPredictionNs).value_or(0);
-      if (KODI::UTILS::CAUSAL::Enabled())
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-SW12C PIPELINE_TIMING feedback={} latencyNs={} refreshNs={} "
-            "earlierPending={} changed={} latchUsable={} latchLeadNs={} "
-            "pipelineSamples={} pipelineFloorNs={} planningLeadNs={}",
-            feedback.feedbackId, presentedNs - submittedNs, refreshNs,
-            feedback.earlierFeedbackPending, changed, usable,
-            m_presentationLatchEstimator.RequiredLeadNs(refreshNs).value_or(0),
-            m_presentationLatchEstimator.PipelineSamples(),
-            m_presentationLatchEstimator.PipelineFloorNs().value_or(0), leadNs);
       m_presentationTiming = {{presentedNs, refreshNs}, feedback.presentationClockId,
                               surfaceGeneration, leadNs};
       if (changed || std::abs(leadNs - m_presentationLatchLoggedLeadNs) >= 250'000)
@@ -4107,16 +4097,7 @@ bool CWinSystemWaylandVulkan::IsOwnerPendingOutputReleaseCurrent() const noexcep
   const auto* runtime = RuntimeBundle();
   if (!m_ownerPendingOutputRelease)
     return false;
-  const auto rejected = [&](unsigned index, const char* reason) {
-    static thread_local uint64_t counts[5]{};
-    const auto count = ++counts[index];
-    if ((count & (count - 1)) == 0)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-RELEASE-INVALID reason={} count={} ticket={} callback={} blocked={} transition={}",
-          reason, count, m_ownerPendingOutputRelease->ticket.identity.value,
-          HasFrameCallbackTraceRequest(), IsVideoOutputPresentationBlocked(), HasPendingOutputTransition());
-    return false;
-  };
+  const auto rejected = [](unsigned, const char*) { return false; };
   if (!runtime || !m_renderManager || !m_latchWindowTarget ||
       m_latchWindowTarget->submitted || !m_runtimeController ||
       m_runtimeController->CurrentExecutionRuntime() != runtime ||
@@ -4173,20 +4154,7 @@ bool CWinSystemWaylandVulkan::AdmitOwnerPendingOutputRelease()
     return true;
   m_ownerPendingOutputRelease.reset();
   auto* runtime = RuntimeBundle();
-  // Bounded diagnostic observations; do not change admission or ownership.
-  const auto rejected = [&](unsigned index, const char* reason) {
-    static thread_local uint64_t counts[12]{};
-    const auto count = ++counts[index];
-    if ((count & (count - 1)) == 0)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-PENDING-ADMISSION reason={} count={} latch={} submitted={} sampled={} deferred={} learnedNs={}",
-          reason, count, m_latchWindowTarget.has_value(),
-          m_latchWindowTarget && m_latchWindowTarget->submitted,
-          m_latchWindowTarget && m_latchWindowTarget->preparationSampled,
-          m_latchWindowTarget && m_latchWindowTarget->preparationObservationDeferred,
-          m_selectionPreparationNs.load(std::memory_order_acquire));
-    return false;
-  };
+  const auto rejected = [](unsigned, const char*) { return false; };
   if (!runtime || !m_renderManager || !m_latchWindowTarget)
     return rejected(0, "no_runtime_manager_or_latch");
   if (m_latchWindowTarget->submitted || m_latchWindowTarget->preparationSampled ||
@@ -4263,17 +4231,9 @@ bool CWinSystemWaylandVulkan::AdmitOwnerPendingOutputRelease()
             copy->presentationGeneration == runtime->SwapchainGeneration() &&
             copy->executionContext == candidate->executionContext)
         {
-          const auto priorTicket = prior.workTicketIdentity.value;
-          if (runtime->ReconcileCompletedNativePresentationCopy(*copy))
-          {
-            // True means the exact copy was serviced, not that the graph or WSI
-            // is necessarily free. Re-run the unmodified observer below.
-            if (KODI::UTILS::FlightRecorderIsEnabled())
-              KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-                  "G2-04M COPY_BEFORE_ADMISSION ticket={} priorTicket={} copy={} candidate={} graphPending={} activePermit={}",
-                  ticket->identity.value, priorTicket, copy->timelineValue, candidate->timelineValue,
-                  graph->IsPending(), static_cast<bool>(graph->ActivePermit()));
-          }
+          // True means the exact copy was serviced, not that the graph or WSI
+          // is necessarily free. Re-run the unmodified observer below.
+          static_cast<void>(runtime->ReconcileCompletedNativePresentationCopy(*copy));
         }
       }
     }
@@ -4311,14 +4271,6 @@ bool CWinSystemWaylandVulkan::AdmitOwnerPendingOutputRelease()
       ++m_nextOwnerPendingOutputReleaseIdentity};
   if (IsOwnerPendingOutputReleaseCurrent())
   {
-    if (!preparationLearned)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-PENDING-COLD-DUE ticket={} source={}", ticket->identity.value,
-          ticket->source.sequence);
-    if (retained && KODI::UTILS::FlightRecorderIsEnabled())
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-04K RETAINED_PQ result=release_admitted ticket={} source={} current={}",
-          ticket->identity.value, ticket->source.sequence, current.identity.sequence);
     return true;
   }
   m_ownerPendingOutputRelease.reset();
@@ -5589,14 +5541,7 @@ bool CWinSystemWaylandVulkan::HasExactPreparedSelectionHead(
   // Read only owner-local facts. The caller may hold the render-manager
   // presentation lock; never call ObserveCompletedQueuedVideoGui here (it
   // validates the snapshot under the manager's state/presentation locks).
-  const auto reject = [&head](const char* reason) {
-    if (KODI::UTILS::CAUSAL::Enabled())
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-SW06B-R3 EXACT_PREPARED_REJECT source={}:{}:{} ticket={} reason={} iteration={}",
-          head.source.epoch, head.source.sequence, head.source.timelineGeneration,
-          head.identity.value, reason, KODI::UTILS::CurrentFlightApplicationIteration());
-    return false;
-  };
+  const auto reject = [](const char*) { return false; };
   if (std::this_thread::get_id() != m_runtimeOwnerThread)
     return reject("not_owner_thread");
   if (!head.IsValid())
@@ -5682,15 +5627,8 @@ CWinSystemWaylandVulkan::ObserveExactPresentableVideoOutputForRetentionHandoff(
     const CRenderManager* manager,
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
 {
-  const auto reject = [&ticket](const char* reason)
-      -> std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> {
-    if (KODI::UTILS::CAUSAL::Enabled())
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-SW07B OUTPUT_QUALIFICATION source={}:{}:{} ticket={} reason={}",
-          ticket.source.epoch, ticket.source.sequence, ticket.source.timelineGeneration,
-          ticket.identity.value, reason);
-    return std::nullopt;
-  };
+  const auto reject = [](const char*)
+      -> std::optional<KODI::VIDEO::VideoPresentationOutputIdentity> { return std::nullopt; };
   // The scheduler owns its presentation lock. Observe only owner-local state
   // and the exact completed PQ publication. Never progress the graph, acquire
   // an image, or acquire RenderManager state from this boundary.
@@ -5778,20 +5716,6 @@ CWinSystemBase::FrameSelectionTiming CWinSystemWaylandVulkan::GetFrameSelectionT
     blocker = "exact_prepared_rejected";
   const bool qualified = !blocker;
   const auto timing = GetQualifiedFrameSelectionTiming(qualified);
-  if (KODI::UTILS::CAUSAL::Enabled())
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-SW06B-R3 BACKEND_HEAD result={} source={}:{}:{} ticket={} "
-        "anchored={} refreshNs={} targetNs={} marginNs={} iteration={}",
-        blocker ? blocker : (timing.preparedHeadMarginNs > 0 ? "qualified" : "no_anchored_target"),
-        head.source.epoch, head.source.sequence, head.source.timelineGeneration,
-        head.identity.value, timing.anchored, timing.refreshNs, timing.targetVblankNs,
-        timing.preparedHeadMarginNs, KODI::UTILS::CurrentFlightApplicationIteration());
-  if (timing.preparedHeadMarginNs > 0 && KODI::UTILS::CAUSAL::Enabled())
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-SW06B-R2 PREPARED_HEAD_TIMING source={}:{}:{} ticket={} marginNs={} targetNs={} legacyMarginNs={}",
-        head.source.epoch, head.source.sequence, head.source.timelineGeneration,
-        head.identity.value, timing.preparedHeadMarginNs, timing.targetVblankNs,
-        SelectionSubmitMarginNs(timing.refreshNs));
   return timing;
 }
 
@@ -5912,16 +5836,12 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
     {
       auto& latch = *m_latchWindowTarget;
       const int64_t original = latch.targetVblankNs;
-      int64_t proposed = 0;
       double mediaDueUs = 0.0;
-      int64_t observedReadyNs = nowNs;
-      const char* result = "selection_lineage";
       if (latch.retimeTicket == std::optional{*readyTicket} && latch.retimePlaybackGeneration != 0 &&
           latch.retimeClockId == presentationTiming.clockId &&
           latch.retimeSurfaceGeneration == presentationTiming.surfaceGeneration &&
           latch.retimeRefreshNs == refreshNs)
       {
-        result = "committed_or_transition";
         const auto* graph = sampleRuntime->PqPresentationGraph();
         if (m_renderManager && graph && !graph->ActivePermit() && !graph->IsPending() &&
             !graph->HasPendingAcquire() && !graph->IsWaitingForPresentRelease() &&
@@ -5941,7 +5861,6 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
             GetGfxContext().IsFullScreenVideo() &&
             GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL)
         {
-          result = "media_authority";
           const auto media = m_renderManager->ObserveUnissuedVideoTiming(*readyTicket, refreshNs);
           timespec readyAt{};
           if (media && media->playbackGeneration == latch.retimePlaybackGeneration &&
@@ -5950,28 +5869,17 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
           {
             const int64_t readyNs = static_cast<int64_t>(readyAt.tv_sec) * 1'000'000'000 +
                                     readyAt.tv_nsec;
-            observedReadyNs = readyNs;
             mediaDueUs = media->mediaDueInUs;
-            result = "no_earlier_due_grid";
             const auto earlier = KODI::WINDOWING::WAYLAND::ComputeEarliestReadyVideoTargetNs(
                 presentationTiming.sample, readyNs, original, presentationTiming.learnedLeadNs,
                 SELECTION_SUBMIT_MARGIN_NS, MAXIMUM_SAMPLE_AGE_NS, mediaDueUs);
             if (earlier)
             {
-              proposed = *earlier;
               latch.targetVblankNs = *earlier;
-              result = "advanced";
             }
           }
         }
       }
-      if (KODI::UTILS::CAUSAL::Enabled())
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-SW12B READY_RETIME source={}:{}:{} ticket={} result={} oldTargetNs={} "
-            "proposedNs={} targetNs={} mediaDueUs={} readyNs={} refreshNs={} adopted={}",
-            source.epoch, source.sequence, source.timelineGeneration, readyTicket->identity.value,
-            result, original, proposed, latch.targetVblankNs, mediaDueUs, observedReadyNs, refreshNs,
-            exactAdoption && adoptedTicket == std::optional{*readyTicket});
     }
     if (sampleNs > 0 && sampleNs <= 4 * refreshNs)
     {
@@ -5983,38 +5891,8 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
         const int64_t before = m_adoptedSelectionPreparationNs.load(std::memory_order_relaxed);
         const int64_t after = KODI::WINDOWING::WAYLAND::UpdatePreparationEstimateNs(before, sampleNs);
         m_adoptedSelectionPreparationNs.store(after, std::memory_order_release);
-        if (KODI::UTILS::CAUSAL::Enabled())
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "G2-SW06B-R2 ADOPTED_SAMPLE source={}:{}:{} ticket={} sampleNs={} learnedBeforeNs={} learnedAfterNs={}",
-              source.epoch, source.sequence, source.timelineGeneration,
-              adoptedTicket->identity.value, sampleNs, before, after);
       }
     }
-    // Distinguish a missing estimator sample from a rejected slow sample.
-    static thread_local uint64_t sampleCounts[2]{};
-    const bool accepted = sampleNs > 0 && sampleNs <= 4 * refreshNs;
-    const auto count = ++sampleCounts[accepted ? 0 : 1];
-    if (KODI::UTILS::CAUSAL::Enabled())
-    {
-      const auto* runtime = RuntimeBundle();
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-SW06B PREPARATION_SAMPLE source={}:{}:{} selectedNs={} readyNs={} "
-          "targetNs={} clockId={} refreshNs={} accepted={} count={} sampleNs={} "
-          "learnedBeforeNs={} learnedAfterNs={} owner={} runtime={} iteration={} pq={}",
-          source.epoch, source.sequence, source.timelineGeneration,
-          m_latchWindowTarget->selectedNs, nowNs, m_latchWindowTarget->targetVblankNs,
-          static_cast<int>(clockId), refreshNs, accepted, count, sampleNs, learnedNs,
-          m_selectionPreparationNs.load(std::memory_order_acquire),
-          runtime ? runtime->OwnerInstanceIdentity().value : 0,
-          runtime ? runtime->Generation() : 0,
-          KODI::UTILS::CurrentFlightApplicationIteration(),
-          runtime && runtime->PqOutputContract().has_value());
-    }
-    if ((count & (count - 1)) == 0)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-PREPARATION-SAMPLE accepted={} count={} source={} sampleNs={} refreshNs={} learnedNs={}",
-          accepted, count, source.sequence, sampleNs, refreshNs,
-          m_selectionPreparationNs.load(std::memory_order_acquire));
   }
   if (nowNs - presentedNs > MAXIMUM_SAMPLE_AGE_NS)
     return false;
@@ -6023,16 +5901,6 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
       SELECTION_SUBMIT_MARGIN_NS);
   // Record the same timing snapshot used for the release. Do not use the learned
   // preparation duration here: it includes work prior to release eligibility.
-  if (releaseNs < m_latchWindowTarget->targetVblankNs - refreshNs + 200'000 &&
-      m_latchWindowTarget->holds == 0)
-  {
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-SW06A LATCH_RELEASE_ADVANCED source={}:{}:{} targetNs={} releaseNs={} "
-        "refreshNs={} learnedLeadNs={} submitReserveNs={}",
-        source.epoch, source.sequence, source.timelineGeneration,
-        m_latchWindowTarget->targetVblankNs, releaseNs, refreshNs,
-        presentationTiming.learnedLeadNs, SELECTION_SUBMIT_MARGIN_NS);
-  }
   // Past the release, or a target too far ahead to be a current selection: submit now. Selection
   // plans targets its submit margin ahead, and the margin follows the learned preparation time,
   // which lags a drop in that time (closing the OSD shortens VIDEO_GUI preparation). Allow for
@@ -6046,20 +5914,10 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
     // Preserve the original absolute release, not a new delay or fake hold.
     // The scheduler will dispatch it as due; ordinary completion stays armed.
     m_latchWindowReleaseDeadline = monotonicBeforeSample + std::chrono::nanoseconds(releaseNs - nowNs);
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-PENDING-DUE source={} releaseDeltaNs={}", source.sequence, releaseNs - nowNs);
     return true;
   }
   if (nowNs >= releaseNs || releaseNs - nowNs > SelectionSubmitMarginNs(refreshNs) + 2 * refreshNs)
   {
-    static thread_local uint64_t counts[2]{};
-    const unsigned index = nowNs >= releaseNs ? 0 : 1;
-    const auto count = ++counts[index];
-    if ((count & (count - 1)) == 0)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-LATCH-REJECT reason={} count={} source={} releaseDeltaNs={} refreshNs={} learnedNs={}",
-          index == 0 ? "deadline_due" : "target_too_far", count, source.sequence,
-          releaseNs - nowNs, refreshNs, m_selectionPreparationNs.load(std::memory_order_acquire));
     return false;
   }
   ++m_latchWindowTarget->holds;
@@ -7148,26 +7006,6 @@ bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked(bool afterDispat
         m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket) ==
             CRenderManager::OwnerSubmittedVideoStep::UNQUALIFIED)
     {
-      // Instrument only the unresolved simultaneous PQ obligation. Do not
-      // change the owner wait contract until both consumers are qualified.
-      if (runtime->PqOutputContract() && KODI::UTILS::FlightRecorderIsEnabled())
-      {
-        static thread_local uint64_t count{};
-        ++count;
-        if ((count & (count - 1)) == 0)
-        {
-          const auto* const pq = runtime->PqPresentationGraph();
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "G2-04C PQ_WAIT_REJECT count={} afterDispatch={} fusedMarker={} coordinator={} "
-              "queued={} ticket={} graphPending={} acquirePending={} releasePending={} "
-              "activePermit={} readyOutput={}",
-              count, afterDispatch, pending ? pending->timelineValue : 0,
-              static_cast<int>(coordinator->State()), coordinator->HasQueuedVideoGuiTransaction(),
-              ticket ? ticket->identity.value : 0, pq && pq->IsPending(),
-              pq && pq->HasPendingAcquire(), pq && pq->IsWaitingForPresentRelease(),
-              pq && static_cast<bool>(pq->ActivePermit()), pq && pq->ReadyOutput());
-        }
-      }
       return false;
     }
     pending = runtime->ObserveSubmittedNativePresentationCopyCompletion();
@@ -7232,9 +7070,6 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(
       if (next && RegisterOwnerExecutionCompletion(*foundation, *next,
                                                     CServiceBroker::GetAppPort()))
       {
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-SW12D3 NEXT_GPU_WAKE head={} next={}",
-            exact->timelineValue, next->Token().timelineValue);
         return;
       }
     }
@@ -7267,15 +7102,6 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(
       // This frame will not provide an unbiased preparation sample. A missed
       // release restores sampling, and periodic frames retain the ordinary observer.
       m_latchWindowTarget->preparationObservationDeferred = true;
-      if (KODI::UTILS::CAUSAL::Enabled())
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-SW06B PREPARATION_DEFER source={}:{}:{} selectedNs={} ticket={} "
-            "marker={} deadlineNs={} iteration={}",
-            held.ticket.source.epoch, held.ticket.source.sequence,
-            held.ticket.source.timelineGeneration, m_latchWindowTarget->selectedNs,
-            held.ticket.identity.value, exact->timelineValue,
-            KODI::UTILS::CAUSAL::Ns(held.deadline),
-            KODI::UTILS::CurrentFlightApplicationIteration());
     }
     foundation->CancelCompletionObservation();
     return;
@@ -7301,10 +7127,6 @@ void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(
       held.observationDeferred = false;
       m_latchWindowTarget->preparationObservationDeferred = false;
     }
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-PENDING-ARM retainedTicket={} releaseMarker={} observerMarker={} producerSelected={} producerActive={}",
-        held.ticket.identity.value, held.completion.timelineValue, exact->timelineValue,
-        producerSelected, producerMayBeActive);
     static_cast<void>(RegisterOwnerExecutionCompletion(*foundation, *dependency,
                                                        CServiceBroker::GetAppPort()));
     return;
@@ -7393,16 +7215,10 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion(bool* selectedPub
                   current.workTicket != selectedBefore->workTicket ||
                   !m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket))
               {
-                KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-                    "G2-OWNER-HANDOFF-REJECT ticket={} reason=current_transport_changed",
-                    selectedBefore->workTicket->identity.value);
                 return false;
               }
               if (!runtime->VideoGraph()->ObserveExactCurrentSource(current))
               {
-                KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-                    "G2-OWNER-HANDOFF-REJECT ticket={} reason=exact_current_T_unavailable",
-                    current.workTicket->identity.value);
                 return false;
               }
               return ProgressOwnerSelectedVideoPublicationForTicket(&*current.workTicket);
@@ -7410,13 +7226,6 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion(bool* selectedPub
             [&] { m_renderManager->NotifyWaitForBuffer(); });
         if (selectedPublished)
           *selectedPublished = published;
-        if (handoffScope)
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "G2-OWNER-HANDOFF marker={} ticket={} eligible={} published={}",
-              token.timelineValue,
-              selectedBefore && selectedBefore->workTicket
-                  ? selectedBefore->workTicket->identity.value : 0,
-              eligible, published);
       }
     }
     // The application's existing GPU_COMPLETION dispatcher still services queued
@@ -7446,15 +7255,11 @@ bool CWinSystemWaylandVulkan::ProgressOwnerExecutionCompletion(bool* selectedPub
             runtime->RealizationGeneration()) == std::optional{token} &&
         authority->Poll(token) == VulkanCompletionPollStatus::COMPLETE)
     {
-      const auto ticket = coordinator->QueuedVideoGuiWorkTicket();
       const auto status = runtime->FrameCoordinator()->ProgressQueuedVideoGuiPreparation(
           *m_renderManager);
       if (status == VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_COMPLETE ||
           status == VulkanRuntimeFrameCoordinatorStatus::COMPLETE)
         m_idleExactCompletionWake.MarkCompleted(token);
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-SW09D QUEUED_PREPARATION_COMPLETION marker={} ticket={} status={}",
-          token.timelineValue, ticket ? ticket->identity.value : 0, static_cast<int>(status));
       // Settlement is not selection, native issue, or permission to suppress
       // independent owner obligations. Preserve the application's fallback.
       return false;
@@ -10840,14 +10645,11 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
             state.facts->pendingWorkTicket == current.workTicket;
         const auto dependency = exactPending ? graph->ObservePendingProducerCompletion()
                                              : std::nullopt;
-        const char* result = exactPending ? "dependency_unavailable" : "pending_ticket_unavailable";
         if (dependency)
         {
           const auto& token = dependency->Token();
-          result = "completion_not_ready";
           if (completion->Poll(token) == VulkanCompletionPollStatus::COMPLETE)
           {
-            result = "reconcile_rejected";
             // This existing graph entry revalidates the dependency and the
             // CURRENT ticket under its operation claim. The observations above
             // are only eligibility hints and grant no graph authority.
@@ -10855,7 +10657,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
             {
               m_observedProducerCompletion = token;
               RecordGpuDependency(token, 0, KODI::UTILS::FlightEvent::TRANSFER, 6);
-              result = "reconciled_not_published";
               const auto stillCurrent = m_renderManager->GetVideoPresentationInfo();
               if (ObserveSteadyStateVideoRuntime(false) == normalPqRuntimeBeforePublish &&
                   stillCurrent.IsCurrent() && stillCurrent.identity == current.identity &&
@@ -10866,8 +10667,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                 PublishCurrentVideoFrame(nullptr, false, &*current.workTicket);
                 latePqPublished = normalPqRuntimeBeforePublish->HasPresentedVideoFrameExact(
                     current.identity, *current.workTicket);
-                if (latePqPublished)
-                  result = "published";
               }
               // Reconciliation released producer ownership even if publication
               // was rejected. Never lose the decoder capacity notification.
@@ -10875,10 +10674,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
             }
           }
         }
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-04B NORMAL_PQ_LATE_RECONCILE result={} opportunity={} source={}:{}:{} ticket={}",
-            result, presentOpportunityIdentity, current.identity.epoch, current.identity.sequence,
-            current.identity.timelineGeneration, current.workTicket->identity.value);
       }
     }
     if (lateTRuntimeBeforePublish)
@@ -11083,7 +10878,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
     const auto current = m_renderManager->GetVideoPresentationInfo();
     const auto* const coordinator = runtime->FrameCoordinator();
     const auto surface = GetPresentationSurfaceIdentity();
-    const char* result = "scope";
     if (ObserveSteadyStateVideoRuntime(false) == runtime &&
         GetVulkanVideoDiagnosticMode() == VulkanVideoDiagnosticMode::NORMAL &&
         !IsFrameOpen() && CanUseSteadyStateGuiRuntime() &&
@@ -11104,7 +10898,6 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
         presentation.active->generation == presentationTarget->generation &&
         presentation.active->identity == presentationTarget->identity)
     {
-      result = "current_or_ticket";
       if (current.IsCurrent() && current.workTicket && !current.selectedFieldSample &&
           current.fieldRequirement.sourceScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
           current.fieldRequirement.executionScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
@@ -11115,11 +10908,9 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
            m_latchWindowTarget->source == current.identity) &&
           m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket))
       {
-        result = "exact_publication";
         if (runtime->HasPresentedVideoFrameExact(current.identity, *current.workTicket) &&
             runtime->VideoGraph()->ObserveExactCurrentSource(current))
         {
-          result = "coordinator_busy";
           if (coordinator &&
               (coordinator->State() ==
                    KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::COMPLETE ||
@@ -11127,24 +10918,17 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
                     KODI::RENDERING::VULKAN::VulkanRuntimeFrameCoordinatorStatus::PENDING &&
                 coordinator->PendingFusedTransactionCount() == 1)))
           {
-            result = "no_fresh_admission";
             const auto revalidated = m_renderManager->GetVideoPresentationInfo();
             if (revalidated.IsCurrent() && revalidated.identity == current.identity &&
                 revalidated.workTicket == current.workTicket &&
                 m_renderManager->ValidateVideoPresentationWorkTicket(*current.workTicket) &&
-                ObserveSteadyStateVideoRuntime(false) == runtime &&
-                runtime->ProgressOwnerVideoComposition(*current.workTicket, current.identity,
-                                                       false, false, true))
-              result = "submitted";
+                ObserveSteadyStateVideoRuntime(false) == runtime)
+              static_cast<void>(runtime->ProgressOwnerVideoComposition(
+                  *current.workTicket, current.identity, false, false, true));
           }
         }
       }
     }
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-04A NORMAL_PQ_LATE_CURRENT result={} opportunity={} source={}:{}:{} ticket={}",
-        result, presentOpportunityIdentity, current.identity.epoch, current.identity.sequence,
-        current.identity.timelineGeneration,
-        current.workTicket ? current.workTicket->identity.value : 0);
   }
 
   // NORMAL's successful VIDEO_GUI path is canonically ticketless. When its exact source T is
@@ -11743,13 +11527,7 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED &&
       attempt.submittedVideoWorkTicket && m_renderManager)
   {
-    const bool advanced = m_renderManager->ProgressOwnerSubmittedVideoStep(
-        *attempt.submittedVideoWorkTicket);
-    if (runtime && runtime->PqOutputContract())
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-04H SLOT_ROUTE route=compatibility_pq ticket={} source={} disposition={} advanced={}",
-          attempt.submittedVideoWorkTicket->identity.value,
-          attempt.submittedVideoWorkTicket->source.sequence, static_cast<int>(disposition), advanced);
+    m_renderManager->ProgressOwnerSubmittedVideoStep(*attempt.submittedVideoWorkTicket);
   }
   const bool exactSteadyStateNativeCallback = closeout.exactSteadyStateNativeCallback;
   const bool retryAfterFrameCallback = closeout.retryAfterFrameCallback;
@@ -13836,10 +13614,6 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
     const auto held = *m_ownerPendingOutputRelease;
     if (acceptedAcquireOnly || std::chrono::steady_clock::now() < held.deadline)
       return false;
-    if (held.pq)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-PENDING-RELEASE-ENTER ticket={} marker={}", held.ticket.identity.value,
-          held.completion.timelineValue);
     m_ownerPendingOutputRelease.reset();
     auto* runtime = RuntimeBundle();
     const auto status = CanUseSteadyStateGuiRuntime() && !HasPendingOwnerRuntimeRequests() &&
@@ -13942,12 +13716,8 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
   // the RenderManager still owns slot pressure, exact head and clock policy.
   const auto progressSubmittedSlotPressure = [&](const KODI::VIDEO::VideoPresentationWorkTicket& ticket)
   {
-    const auto blocked = [&](const auto& value, const char* reason) {
+    const auto blocked = [](const auto& value, const char*) {
       const bool condition = static_cast<bool>(value);
-      if (condition)
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-04H SLOT_WAYLAND reason={} ticket={} source={}",
-            reason, ticket.identity.value, ticket.source.sequence);
       return condition;
     };
     const char* guiBlocker = nullptr;
@@ -13957,9 +13727,6 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
         blocked(!CanServiceSteadyStateOwnerRuntime(), "steady_state_owner") ||
         blocked(!CanUseSteadyStateGuiRuntime(&guiBlocker), "steady_state_gui"))
     {
-      if (guiBlocker)
-        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-            "G2-04H SLOT_GUI reason={} ticket={}", guiBlocker, ticket.identity.value);
       return;
     }
     if (blocked(runtime != RuntimeBundle(), "runtime_changed") ||
@@ -14005,32 +13772,19 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
                 KODI::VIDEO::VideoPresentationPermitState::SUBMITTED &&
             copy && copy->presentationGeneration == runtime->SwapchainGeneration() &&
             copy->executionContext == runtime->VideoGraph()->ExecutionContext();
-        const bool settled = exactCopy && runtime->ReconcileCompletedNativePresentationCopy(*copy);
-        const bool exclusive = coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(*head);
-        if (KODI::UTILS::CAUSAL::Enabled())
-          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-              "G2-SW06B-R4 PRE_SELECTION_COPY source={}:{}:{} ticket={} priorTicket={} "
-              "marker={} exactCopy={} settled={} exclusive={} iteration={}",
-              head->source.epoch, head->source.sequence, head->source.timelineGeneration,
-              head->identity.value, ticket.identity.value, copy ? copy->timelineValue : 0,
-              exactCopy, settled, exclusive, KODI::UTILS::CurrentFlightApplicationIteration());
+        if (exactCopy)
+          static_cast<void>(runtime->ReconcileCompletedNativePresentationCopy(*copy));
       }
     }
     // Preserve the existing selection transaction even if settlement refused.
     // It revalidates the frontier, actual head, timing and slot pressure itself.
     if (!m_renderManager->ProgressOwnerReadyVideoSelection(&ticket, std::nullopt, nullptr, true))
     {
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-04H SLOT_WAYLAND reason=manager_rejected ticket={} source={}",
-          ticket.identity.value, ticket.source.sequence);
       return;
     }
     const auto selected = m_renderManager->GetVideoPresentationInfo();
     const bool changed = selected.IsCurrent() && selected.workTicket &&
                          selected.workTicket != std::optional{ticket};
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-04G SUBMITTED_SLOT_SELECTION ticket={} source={} changed={} selected={}",
-        ticket.identity.value, ticket.source.sequence, changed, selected.identity.sequence);
     if (changed)
     {
       // Same bounded publication/flip continuation as ordinary owner selection.
@@ -14151,17 +13905,9 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
         ticket.identity.value, binding->producer.Token().timelineValue,
         identity->publicationGeneration, feedback, pendingAcquire.has_value(),
         static_cast<int>(closeout.disposition));
-    if (!currentTicket && KODI::UTILS::FlightRecorderIsEnabled())
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-04K RETAINED_PQ result=native_attempt ticket={} source={} disposition={}",
-          ticket.identity.value, ticket.source.sequence, static_cast<int>(closeout.disposition));
     ArmOwnerExecutionCompletion();
     CRenderSystemVulkan::PresentRender(false, true);
     FinishFramePresentation();
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-04I SLOT_ROUTE route=dependent_pq ticket={} source={} disposition={} advanced={} pressure_ready={}",
-        ticket.identity.value, ticket.source.sequence, static_cast<int>(closeout.disposition),
-        advancedSubmittedStep, submittedSlotPressureReady);
     if (submittedSlotPressureReady)
       progressSubmittedSlotPressure(ticket);
     return true;
@@ -14441,12 +14187,6 @@ bool CWinSystemWaylandVulkan::ProgressOwnerPresentationRelease(bool acceptedAcqu
          attempt.presentationFeedbackId, static_cast<uint64_t>(attempt.latchWindowHeld)});
   CRenderSystemVulkan::PresentRender(false, true);
   FinishFramePresentation();
-  if (pq && attempt.submittedVideoWorkTicket)
-    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-        "G2-04I SLOT_ROUTE route=completed_pq ticket={} source={} disposition={} advanced={} pressure_ready={}",
-        attempt.submittedVideoWorkTicket->identity.value,
-        attempt.submittedVideoWorkTicket->source.sequence, static_cast<int>(closeout.disposition),
-        advancedSubmittedStep, submittedSlotPressureReady);
   if (submittedSlotPressureReady && attempt.submittedVideoWorkTicket)
     progressSubmittedSlotPressure(*attempt.submittedVideoWorkTicket);
   return true; // An attempt was serviced, not a claim of physical presentation.
@@ -15108,12 +14848,7 @@ bool CWinSystemWaylandVulkan::ProgressOwnerSelectedVideoPublication() noexcept
 bool CWinSystemWaylandVulkan::ProgressOwnerSelectedVideoPublicationForTicket(
     const KODI::VIDEO::VideoPresentationWorkTicket* expectedTicket) noexcept
 {
-  const auto rejected = [&](const char* reason) {
-    if (expectedTicket)
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-OWNER-HANDOFF-REJECT ticket={} reason={}", expectedTicket->identity.value, reason);
-    return false;
-  };
+  const auto rejected = [](const char*) { return false; };
   if (!CheckRuntimeOwnerThread() || IsFrameOpen() || !m_renderManager ||
       !CanServiceSteadyStateOwnerRuntime() || m_pendingVideoGraphDetach ||
       m_runtimeRecipeUpdatePending || m_runtimeController->PendingFirstPresentationAuthority() ||
@@ -15548,15 +15283,6 @@ CWinSystemWaylandVulkan::ResolveVideoFrameForRuntime(
       sourcePresentation.rendererCapabilities.rendererExecutionGeneration, owner.Generation(),
       targetIdentity, {targetGeneration}, {outputExtent.width, outputExtent.height}, resource,
       sourcePresentation.workTicket, fieldOperation, candidateAuthorization);
-  if (resolved && promotedCandidateFrame)
-  {
-    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
-        "G2-SW02 PROMOTED_CANDIDATE_FRAME source={}:{}:{} ticket={} owner={} target={}",
-        resolved->source.epoch, resolved->source.sequence, resolved->source.timelineGeneration,
-        sourcePresentation.workTicket->identity.value, owner.OwnerInstanceIdentity().value,
-        owner.OutputPresentationTargetGeneration());
-  }
   if (resolved && candidateAuthorization &&
       owner.NeedsCandidateFirstVideoInputRetention())
   {
@@ -16031,17 +15757,6 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
 
   if (ownerSelectedTicket)
     AdoptCurrentProducerTarget(runtime, presentation, adoptedCurrentTarget);
-  else if (retainedPredecessorSelected && adoptedCurrentTarget && presentation.workTicket)
-  {
-    const auto& adopted = *adoptedCurrentTarget;
-    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
-        KODI::UTILS::VideoDiagnosticCategory::VIDEO, LOGDEBUG,
-        "G2-SW08D CURRENT_TARGET_ADOPTED_BEFORE_RETAINED_SELECTION "
-        "source={}:{}:{} ticket={} retained={}:{}:{} retainedTicket={}",
-        adopted.source.epoch, adopted.source.sequence, adopted.source.timelineGeneration,
-        adopted.identity.value, presentation.identity.epoch, presentation.identity.sequence,
-        presentation.identity.timelineGeneration, presentation.workTicket->identity.value);
-  }
   auto videoFrameResolutionReason =
       KODI::UTILS::FlightVideoFrameResolutionReason::RESOLVED;
 
@@ -16224,27 +15939,8 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
       : videoFrame ? std::optional{videoFrame->source} : std::nullopt;
   const bool sameDirectLatch = directSelected && m_latchWindowTarget &&
       m_latchWindowTarget->source == presentation.identity;
-  // G2-SW08a: observe retained-route ownership at an existing owner transition.
-  // This is diagnostic only. A busy claim, absent narrow observation, or changed
-  // bridge is not a terminal presentation certificate. Do not retire anything.
   if (!sameDirectLatch && (previousRuntimeSource != selectedSource || directSelected))
   {
-    TraceRetainedVideoRoutes(
-        "before_bridge", false, runtime, previousRuntimeSource, selectedSource);
-    if (KODI::UTILS::CAUSAL::Enabled() && m_latchWindowTarget &&
-        !m_latchWindowTarget->preparationSampled)
-    {
-      const auto& prior = *m_latchWindowTarget;
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-SW06B PREPARATION_UNSAMPLED source={}:{}:{} selectedNs={} targetNs={} "
-          "submitted={} deferred={} next={}:{}:{} iteration={}",
-          prior.source.epoch, prior.source.sequence, prior.source.timelineGeneration,
-          prior.selectedNs, prior.targetVblankNs, prior.submitted,
-          prior.preparationObservationDeferred, selectedSource ? selectedSource->epoch : 0,
-          selectedSource ? selectedSource->sequence : 0,
-          selectedSource ? selectedSource->timelineGeneration : 0,
-          KODI::UTILS::CurrentFlightApplicationIteration());
-    }
     ClearReleaseDeadline(m_ownerPresentationRelease, KODI::UTILS::FlightEvent::REVOKE);
     m_ownerPendingOutputRelease.reset();
     // The vblank this selection targeted belongs to the newly selected frame. A retained near-due
@@ -16292,28 +15988,6 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
       const auto& publication = runtime->PqOutputGraph()->Publication().Current();
       if (publication)
         occupied = &*publication;
-    }
-    if (KODI::UTILS::CAUSAL::Enabled() && m_latchWindowTarget && selectedSource)
-    {
-      const auto* graph = runtime->PqPresentationGraph();
-      const auto& latch = *m_latchWindowTarget;
-      KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
-          "G2-SW06B PREPARATION_SELECT source={}:{}:{} selectedNs={} targetNs={} "
-          "owner={} runtime={} ticket={} iteration={} producerPublished={} "
-          "coordinatorState={} pqPending={} pqAcquire={} pqRelease={} priorPermitTicket={} "
-          "priorPermitFeedback={} occupiedTicket={} occupiedMarker={}",
-          latch.source.epoch, latch.source.sequence, latch.source.timelineGeneration,
-          latch.selectedNs, latch.targetVblankNs, runtime->OwnerInstanceIdentity().value,
-          runtime->Generation(),
-          videoFrame && videoFrame->workTicket ? videoFrame->workTicket->identity.value : 0,
-          KODI::UTILS::CurrentFlightApplicationIteration(), selectedTarget.has_value(),
-          runtime->FrameCoordinator() ? static_cast<int>(runtime->FrameCoordinator()->State()) : -1,
-          graph && graph->IsPending(), graph && graph->HasPendingAcquire(),
-          graph && graph->IsWaitingForPresentRelease(),
-          graph && graph->ActivePermit() ? graph->ActivePermit()->workTicket.identity.value : 0,
-          graph && graph->ActivePermit() ? graph->ActivePermit()->feedbackId : 0,
-          occupied && occupied->workTicket ? occupied->workTicket->identity.value : 0,
-          occupied ? occupied->completion.timelineValue : 0);
     }
     const auto retainedDisposition = m_renderManager->GetRetainedVideoPresentationInfo();
     KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -16381,8 +16055,6 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
         !m_latchWindowTarget->submitted && !m_latchWindowTarget->preparationSampled)
       m_latchWindowTarget->adoptedPreparationTicket = selectedVideoFrame->workTicket;
   }
-  TraceRetainedVideoRoutes(
-      "after_bridge", frameAccepted, runtime, previousRuntimeSource, selectedSource);
   if (resolvedGeometry)
   {
     const uint8_t disposition = !placement ? 3 : frameAccepted ? 1 : 2;
@@ -20587,12 +20259,6 @@ bool CWinSystemWaylandVulkan::EnsureReplacementPresentationTarget(
                      after.preparing && after.preparing->identity == expected &&
                      after.preparing->lifecycle == PresentationTargetLifecycle::PREPARING &&
                      after.preparing->useAdmission == PresentationTargetUseAdmission::CLOSED;
-  CLog::Log(LOGINFO,
-            "G2-GUI-GEOMETRY-NOMINATION result={} predecessorDrawable={} latestDrawable={} "
-            "preparingGeneration={}",
-            exact ? "READY" : "WAITING", targets.active->identity.drawable.value,
-            snapshot.drawableGeneration.value,
-            after.preparing ? after.preparing->generation.value : 0);
   return exact;
 }
 
@@ -20616,8 +20282,6 @@ bool CWinSystemWaylandVulkan::RetryDiscardedGuiGeometrySupersession(
   // predecessor identity and the preparing target before changing authority.
   const auto result = PublishGuiPresentationTarget(snapshot.surfaceIdentity,
                                                    snapshot.drawableGeneration, true);
-  CLog::Log(LOGINFO, "G2-GUI-DISCARDED-NOMINATION drawable={} result={}",
-            snapshot.drawableGeneration.value, static_cast<int>(result));
   return result == KODI::VIDEO::PresentationTargetCoordinatorResult::ACCEPTED;
 }
 
