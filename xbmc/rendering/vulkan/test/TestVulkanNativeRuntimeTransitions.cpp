@@ -26095,6 +26095,10 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             // owner thread. FrameMove selects the next source, but it does not perform that
             // native renderer-retirement service. Keep A's real WSI/feedback ownership pending
             // while one ordinary owner iteration drains only exact, completed frame retirements.
+            // A was submitted but not yet presented when B became due, so the scheduler retains
+            // it as the output-pending PRESENT_PAST. B's native submission has since advanced
+            // the frontier past A: A can no longer be issued, but its slot stays held until its
+            // own feedback or the next scheduler decision retires it.
             ASSERT_TRUE(issues[0].wsiOwner);
             ASSERT_TRUE(issues[0].wsi.IsValid());
             ASSERT_EQ(renderManager.GetVideoPresentationPermitState(issues[0].permit),
@@ -26116,7 +26120,17 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             ASSERT_NE(initialSlot, beforeRetirement.end());
             ASSERT_NE(aSlot, beforeRetirement.end());
             ASSERT_TRUE(initialSlot->retiring && initialSlot->retirementNotificationPending);
-            ASSERT_TRUE(aSlot->retiring && aSlot->retirementNotificationPending);
+            ASSERT_TRUE(aSlot->previous);
+            ASSERT_FALSE(aSlot->retiring);
+            EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(issues[0].ticket),
+                      VideoPresentationWorkTicketState::VALID)
+                << "A's retained output-pending ticket is not revoked by B's selection";
+            const auto aDisposition = renderManager.GetVideoPresentationOutputDisposition(
+                issues[0].ticket, issues[0].permit.output);
+            EXPECT_EQ(aDisposition.state, VideoPresentationEligibilityState::PERMANENTLY_INELIGIBLE);
+            EXPECT_EQ(aDisposition.reason,
+                      VideoPresentationEligibilityReason::OUTPUT_FRONTIER_REJECTED)
+                << "B's native submission supersedes A's output without revoking A's slot";
             const auto initialHandle = initialSlot->handle;
             const auto aHandle = aSlot->handle;
             const unsigned int presentsBeforeOwnerRetirement = state.presents;
