@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <initializer_list>
 #include <iterator>
 #include <vector>
 
@@ -48,12 +49,59 @@ OwnedFFmpegVideoPacket MakePacket(SourceContributorIdentity identity)
   return packet;
 }
 
-#if defined(AV_HAVE_LAYERED_VIDEO_RECOVERY)
-OwnedFFmpegVideoPacket MakeRecoveryPacket(
-    SourceContributorIdentity identity,
-    uint32_t decoderEpoch,
-    AVLayeredVideoRecoveryQualification qualification,
-    uint8_t firstVclNalType)
+struct HevcNal
+{
+  uint8_t type;
+  uint8_t layerId{0};
+};
+
+std::vector<uint8_t> HevcNalBytes(HevcNal nal)
+{
+  // Two-byte NAL header (forbidden_zero_bit 0, temporal id plus one = 1) and
+  // one payload byte.
+  return {static_cast<uint8_t>((nal.type << 1) | (nal.layerId >> 5)),
+          static_cast<uint8_t>(((nal.layerId & 0x1f) << 3) | 0x01), 0xaf};
+}
+
+std::vector<uint8_t> LengthPrefixedAccessUnit(std::initializer_list<HevcNal> nals)
+{
+  std::vector<uint8_t> bytes;
+  for (const auto nal : nals)
+  {
+    const auto payload = HevcNalBytes(nal);
+    bytes.insert(bytes.end(), {0, 0, 0, static_cast<uint8_t>(payload.size())});
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+  }
+  return bytes;
+}
+
+std::vector<uint8_t> AnnexBAccessUnit(std::initializer_list<HevcNal> nals)
+{
+  std::vector<uint8_t> bytes;
+  for (const auto nal : nals)
+  {
+    const auto payload = HevcNalBytes(nal);
+    bytes.insert(bytes.end(), {0, 0, 0, 1});
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+  }
+  return bytes;
+}
+
+// HEVC table 7-1 NAL unit types used below.
+constexpr uint8_t kTrailN = 0;
+constexpr uint8_t kTrailR = 1;
+constexpr uint8_t kRaslN = 8;
+constexpr uint8_t kIdrWRadl = 19;
+constexpr uint8_t kIdrNLp = 20;
+constexpr uint8_t kCra = 21;
+constexpr uint8_t kVps = 32;
+constexpr uint8_t kSps = 33;
+constexpr uint8_t kPps = 34;
+
+/*! A filtered enhancement-layer packet as dovi_split emits it. */
+OwnedFFmpegVideoPacket MakeEnhancementPacket(SourceContributorIdentity identity,
+                                             uint32_t decoderEpoch,
+                                             const std::vector<uint8_t>& accessUnit)
 {
   auto packet = MakePacket(identity);
   if (!packet)
@@ -64,20 +112,11 @@ OwnedFFmpegVideoPacket MakeRecoveryPacket(
   if (provenance)
     const_cast<FFmpegVideoPacketProvenance*>(provenance)->decoderEpoch = decoderEpoch;
 
-  auto* recovery = reinterpret_cast<AVLayeredVideoRecovery*>(av_packet_new_side_data(
-      packet.get(), AV_PKT_DATA_LAYERED_VIDEO_RECOVERY, sizeof(AVLayeredVideoRecovery)));
-  EXPECT_NE(recovery, nullptr);
-  if (recovery)
-  {
-    recovery->version = AV_LAYERED_VIDEO_RECOVERY_VERSION;
-    recovery->layer = AV_LAYERED_VIDEO_RECOVERY_LAYER_ENHANCEMENT;
-    recovery->qualification = qualification;
-    recovery->first_vcl_nal_unit_type = firstVclNalType;
-    std::fill(std::begin(recovery->reserved), std::end(recovery->reserved), 0);
-  }
+  if (av_grow_packet(packet.get(), static_cast<int>(accessUnit.size()) - packet->size) < 0)
+    return nullptr;
+  std::copy(accessUnit.begin(), accessUnit.end(), packet->data);
   return packet;
 }
-#endif
 
 struct FakeFfmpegState
 {
@@ -239,6 +278,14 @@ public:
     decoder.m_operations.bsfFlush = FakeBsfFlush;
     decoder.m_operations.codecFlush = FakeCodecFlush;
     return true;
+  }
+
+  static void ConfigureEnhancementLayer(FFmpegSecondaryContributorDecoder& decoder,
+                                        int nalLengthSize,
+                                        bool configurationUsable)
+  {
+    decoder.m_enhancementNalLengthSize = nalLengthSize;
+    decoder.m_enhancementConfigurationUsable = configurationUsable;
   }
 
   static void RecordLayeredRecovery(FFmpegSecondaryContributorDecoder& decoder,
@@ -664,25 +711,21 @@ TEST(TestFFmpegSecondaryContributorDecoder, ResetInvalidatesPendingContributor)
 }
 
 TEST(TestFFmpegSecondaryContributorDecoder,
-     FilteredPacketRecoverySideDataSurvivesExactIdentityTransportAndInvalidates)
+     FilteredPacketRecoveryFactSurvivesExactIdentityTransportAndInvalidates)
 {
-#if !defined(AV_HAVE_LAYERED_VIDEO_RECOVERY)
-  GTEST_SKIP() << "FFmpeg layered recovery packet API is unavailable";
-#else
   SecondaryVideoContributorMailbox mailbox{4};
   FFmpegSecondaryContributorDecoder decoder{mailbox};
+  FFmpegSecondaryContributorDecoderTestAccess::ConfigureEnhancementLayer(decoder, 4, true);
   decoder.SetActiveDecoderEpoch(2);
   const SourceContributorIdentity identity{219, 4};
-  auto packet = MakeRecoveryPacket(identity, 2,
-                                   AV_LAYERED_VIDEO_RECOVERY_NOT_RECOVERY_ELIGIBLE,
-                                   0 /* HEVC TRAIL_N */);
+  auto packet = MakeEnhancementPacket(identity, 2, LengthPrefixedAccessUnit({{kTrailN}}));
   ASSERT_TRUE(packet);
   FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *packet);
 
   const auto fact = decoder.GetLayeredRecoveryFact(identity, 2);
   ASSERT_TRUE(fact.has_value());
   EXPECT_EQ(fact->qualification, LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE);
-  EXPECT_EQ(fact->firstVclNalType, 0U);
+  EXPECT_EQ(fact->firstVclNalType, kTrailN);
   ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame(identity, 0, 2)),
             FFmpegSecondaryContributorDecoderStatus::READY);
   // The decoded contributor is stronger than the fact for association, but
@@ -693,22 +736,107 @@ TEST(TestFFmpegSecondaryContributorDecoder,
   EXPECT_FALSE(decoder.GetLayeredRecoveryFact(identity, 2).has_value());
 
   decoder.SetActiveDecoderEpoch(3);
-  auto current = MakeRecoveryPacket({220, 5}, 3,
-                                    AV_LAYERED_VIDEO_RECOVERY_RECOVERY_ELIGIBLE,
-                                    19 /* HEVC IDR_W_RADL */);
+  auto current = MakeEnhancementPacket({220, 5}, 3, LengthPrefixedAccessUnit({{kIdrWRadl}}));
   ASSERT_TRUE(current);
   FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *current);
   EXPECT_TRUE(decoder.GetLayeredRecoveryFact({220, 5}, 3).has_value());
   decoder.SetActiveDecoderEpoch(4);
   EXPECT_FALSE(decoder.GetLayeredRecoveryFact({220, 5}, 3).has_value());
 
-  auto timelineBound = MakeRecoveryPacket({221, 5}, 4,
-                                          AV_LAYERED_VIDEO_RECOVERY_NOT_RECOVERY_ELIGIBLE,
-                                          0 /* HEVC TRAIL_N */);
+  auto timelineBound = MakeEnhancementPacket({221, 5}, 4, LengthPrefixedAccessUnit({{kTrailN}}));
   ASSERT_TRUE(timelineBound);
   FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *timelineBound);
   EXPECT_TRUE(decoder.GetLayeredRecoveryFact({221, 5}, 4).has_value());
   decoder.SetActiveTimeline(6);
   EXPECT_FALSE(decoder.GetLayeredRecoveryFact({221, 5}, 4).has_value());
-#endif
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder,
+     EnhancementRecoveryIsClassifiedFromTheFilteredPacketFirstVclNal)
+{
+  struct Case
+  {
+    const char* name;
+    std::vector<uint8_t> accessUnit;
+    bool configurationUsable;
+    LayeredRecoveryQualification qualification;
+    uint8_t firstVclNalType;
+  };
+  const Case cases[] = {
+      {"IDR after parameter sets", LengthPrefixedAccessUnit({{kVps}, {kSps}, {kPps}, {kIdrWRadl}}),
+       true, LayeredRecoveryQualification::RECOVERY_ELIGIBLE, kIdrWRadl},
+      {"IDR_N_LP", LengthPrefixedAccessUnit({{kIdrNLp}}), true,
+       LayeredRecoveryQualification::RECOVERY_ELIGIBLE, kIdrNLp},
+      {"IDR without EL configuration", LengthPrefixedAccessUnit({{kIdrWRadl}}), false,
+       LayeredRecoveryQualification::UNKNOWN, kIdrWRadl},
+      {"CRA", LengthPrefixedAccessUnit({{kCra}}), true, LayeredRecoveryQualification::UNKNOWN,
+       kCra},
+      {"TRAIL_R", LengthPrefixedAccessUnit({{kTrailR}}), true,
+       LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE, kTrailR},
+      {"RASL_N", LengthPrefixedAccessUnit({{kRaslN}}), true,
+       LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE, kRaslN},
+      {"first VCL decides", LengthPrefixedAccessUnit({{kTrailR}, {kIdrWRadl}}), true,
+       LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE, kTrailR},
+      {"no VCL NAL", LengthPrefixedAccessUnit({{kSps}, {kPps}}), true,
+       LayeredRecoveryQualification::UNKNOWN, 0xff},
+      {"truncated length prefix", {0, 0, 0, 9, 0x26, 0x01}, true,
+       LayeredRecoveryQualification::UNKNOWN, 0xff},
+  };
+
+  uint64_t sequence = 300;
+  for (const auto& testCase : cases)
+  {
+    SCOPED_TRACE(testCase.name);
+    SecondaryVideoContributorMailbox mailbox{7};
+    FFmpegSecondaryContributorDecoder decoder{mailbox};
+    FFmpegSecondaryContributorDecoderTestAccess::ConfigureEnhancementLayer(
+        decoder, 4, testCase.configurationUsable);
+    decoder.SetActiveDecoderEpoch(1);
+    const SourceContributorIdentity identity{++sequence, 7};
+    auto packet = MakeEnhancementPacket(identity, 1, testCase.accessUnit);
+    ASSERT_TRUE(packet);
+    FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *packet);
+
+    const auto fact = decoder.GetLayeredRecoveryFact(identity, 1);
+    ASSERT_TRUE(fact.has_value());
+    EXPECT_EQ(fact->qualification, testCase.qualification);
+    EXPECT_EQ(fact->firstVclNalType, testCase.firstVclNalType);
+  }
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, EnhancementRecoveryReadsAnnexBFilteredPackets)
+{
+  SecondaryVideoContributorMailbox mailbox{8};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  FFmpegSecondaryContributorDecoderTestAccess::ConfigureEnhancementLayer(decoder, 0, true);
+  decoder.SetActiveDecoderEpoch(1);
+  auto packet =
+      MakeEnhancementPacket({400, 8}, 1, AnnexBAccessUnit({{kVps}, {kSps}, {kIdrWRadl, 1}}));
+  ASSERT_TRUE(packet);
+  FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *packet);
+
+  const auto fact = decoder.GetLayeredRecoveryFact({400, 8}, 1);
+  ASSERT_TRUE(fact.has_value());
+  EXPECT_EQ(fact->qualification, LayeredRecoveryQualification::RECOVERY_ELIGIBLE);
+  EXPECT_EQ(fact->firstVclNalType, kIdrWRadl);
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, EnhancementConfigurationDeclaresNalLengthSize)
+{
+  std::vector<uint8_t> record(23, 0);
+  record[0] = 1;
+  record[21] = 0xfc | 0x03;
+  EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), record.size()), 4);
+  record[21] = 0xfc | 0x01;
+  EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), record.size()), 2);
+  EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), 22), 0);
+  record[0] = 0;
+  EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), record.size()), 0);
+  EXPECT_EQ(HevcConfigurationNalLengthSize(nullptr, 0), 0);
+
+  const auto layered = LengthPrefixedAccessUnit({{kIdrWRadl, 1}});
+  const auto firstVcl = FindFirstHevcVcl(layered.data(), layered.size(), 4);
+  ASSERT_TRUE(firstVcl.has_value());
+  EXPECT_EQ(firstVcl->nalType, kIdrWRadl);
+  EXPECT_EQ(firstVcl->layerId, 1);
 }

@@ -247,6 +247,8 @@ private:
 
   SecondaryVideoContributorMailbox& m_mailbox;
   AVBSFContext* m_splitter{nullptr};
+  int m_enhancementNalLengthSize{0};
+  bool m_enhancementConfigurationUsable{false};
   AVCodecContext* m_decoder{nullptr};
   AVRational m_timeBase{0, 1};
   int m_lastOutputFormat{AV_PIX_FMT_NONE};

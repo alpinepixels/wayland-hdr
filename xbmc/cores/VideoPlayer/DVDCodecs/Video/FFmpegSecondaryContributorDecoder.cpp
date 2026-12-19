@@ -35,67 +35,20 @@ namespace
 }
 
 void LogSecondaryPacketNals(const AVPacket& packet,
-                            const AVBSFContext& splitter,
+                            int nalLengthSize,
                             const SourceContributorIdentity& identity)
 {
   if (!PackedP7PacketDiagnosticsEnabled())
     return;
 
-  const AVCodecParameters* parameters = splitter.par_out;
-  const int nalLengthSize = parameters && parameters->extradata &&
-                                    parameters->extradata_size >= 22 &&
-                                    parameters->extradata[0] == 1
-                                ? (parameters->extradata[21] & 0x03) + 1
-                                : 0;
-  const uint8_t* cursor = packet.data;
-  const uint8_t* const end = packet.data + packet.size;
-  int firstVclType = -1;
-  int firstVclLayer = -1;
-  while (cursor && cursor < end && firstVclType < 0)
-  {
-    int payloadSize = 0;
-    if (nalLengthSize > 0)
-    {
-      if (end - cursor < nalLengthSize)
-        break;
-      for (int index = 0; index < nalLengthSize; ++index)
-        payloadSize = (payloadSize << 8) | cursor[index];
-      cursor += nalLengthSize;
-      if (payloadSize < 2 || end - cursor < payloadSize)
-        break;
-    }
-    else
-    {
-      const uint8_t* start = cursor;
-      while (start + 3 < end &&
-             !(start[0] == 0 && start[1] == 0 &&
-               (start[2] == 1 || (start + 3 < end && start[2] == 0 && start[3] == 1))))
-        ++start;
-      if (start + 3 >= end)
-        break;
-      cursor = start + (start[2] == 1 ? 3 : 4);
-      const uint8_t* next = cursor;
-      while (next + 3 < end &&
-             !(next[0] == 0 && next[1] == 0 &&
-               (next[2] == 1 || (next + 3 < end && next[2] == 0 && next[3] == 1))))
-        ++next;
-      payloadSize = static_cast<int>(next - cursor);
-    }
-    if (payloadSize >= 2)
-    {
-      const int nalType = (cursor[0] >> 1) & 0x3f;
-      if (nalType <= 31)
-      {
-        firstVclType = nalType;
-        firstVclLayer = ((cursor[0] & 0x01) << 5) | ((cursor[1] >> 3) & 0x1f);
-      }
-    }
-    cursor += payloadSize;
-  }
+  const auto firstVcl =
+      FindFirstHevcVcl(packet.data, packet.size > 0 ? static_cast<size_t>(packet.size) : 0,
+                       nalLengthSize);
   KODI_VIDEO_DIAGNOSTIC_LOG(
       LOGDEBUG, "PLAYBACK-P7 secondary-au identity={}:{} size={} firstVclType={} firstVclLayer={}",
-      identity.packetSequence, identity.timelineGeneration, packet.size, firstVclType,
-      firstVclLayer);
+      identity.packetSequence, identity.timelineGeneration, packet.size,
+      firstVcl ? static_cast<int>(firstVcl->nalType) : -1,
+      firstVcl ? static_cast<int>(firstVcl->layerId) : -1);
 }
 } // unnamed namespace
 
@@ -169,31 +122,16 @@ LayeredRecoveryFact FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact
   LayeredRecoveryFact fact{provenance.contributor, provenance.decoderEpoch,
                             LayeredRecoveryQualification::UNKNOWN, 0xff};
 
-#if defined(AV_HAVE_LAYERED_VIDEO_RECOVERY)
-  size_t sideDataSize = 0;
-  const auto* recovery = reinterpret_cast<const AVLayeredVideoRecovery*>(
-      av_packet_get_side_data(&packet, AV_PKT_DATA_LAYERED_VIDEO_RECOVERY, &sideDataSize));
-  if (recovery && sideDataSize == sizeof(*recovery) &&
-      recovery->version == AV_LAYERED_VIDEO_RECOVERY_VERSION &&
-      recovery->layer == AV_LAYERED_VIDEO_RECOVERY_LAYER_ENHANCEMENT)
+  // The splitter output carries only enhancement-layer NAL units, so its first
+  // VCL NAL unit is the enhancement picture this access unit decodes.
+  if (const auto firstVcl = FindFirstHevcVcl(
+          packet.data, packet.size > 0 ? static_cast<size_t>(packet.size) : 0,
+          m_enhancementNalLengthSize))
   {
-    fact.firstVclNalType = recovery->first_vcl_nal_unit_type;
-    switch (recovery->qualification)
-    {
-      case AV_LAYERED_VIDEO_RECOVERY_UNKNOWN:
-        fact.qualification = LayeredRecoveryQualification::UNKNOWN;
-        break;
-      case AV_LAYERED_VIDEO_RECOVERY_NOT_RECOVERY_ELIGIBLE:
-        fact.qualification = LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE;
-        break;
-      case AV_LAYERED_VIDEO_RECOVERY_RECOVERY_ELIGIBLE:
-        fact.qualification = LayeredRecoveryQualification::RECOVERY_ELIGIBLE;
-        break;
-      default:
-        break;
-    }
+    fact.firstVclNalType = firstVcl->nalType;
+    fact.qualification =
+        ClassifyEnhancementLayerRecovery(firstVcl->nalType, m_enhancementConfigurationUsable);
   }
-#endif
 
   m_layeredRecoveryFacts.insert_or_assign(fact.identity, fact);
   KODI_VIDEO_DIAGNOSTIC_LOG(
@@ -345,6 +283,19 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Initi
     av_bsf_free(&m_splitter);
     return FFmpegSecondaryContributorDecoderStatus::INITIALIZATION_FAILED;
   }
+
+  // dovi_split gives the enhancement decoder the stream's enhancement-layer
+  // configuration record when the source carries one. Without it, an IDR is
+  // not proven to restart the enhancement decoder on its own.
+  const AVPacketSideData* enhancementConfiguration = av_packet_side_data_get(
+      input.coded_side_data, input.nb_coded_side_data, AV_PKT_DATA_HEVC_CONF);
+  m_enhancementConfigurationUsable =
+      enhancementConfiguration && enhancementConfiguration->size >= 23;
+  m_enhancementNalLengthSize = HevcConfigurationNalLengthSize(
+      m_splitter->par_out->extradata,
+      m_splitter->par_out->extradata_size > 0
+          ? static_cast<size_t>(m_splitter->par_out->extradata_size)
+          : 0);
 
   const AVCodec* codec = avcodec_find_decoder(AV_CODEC_ID_HEVC);
   if (!codec || !(m_decoder = avcodec_alloc_context3(codec)) ||
@@ -526,7 +477,7 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Drain
       return FailClosed(FFmpegSecondaryContributorDecoderStatus::STALE_TIMELINE);
     }
 
-    LogSecondaryPacketNals(*packet, *m_splitter, provenance->contributor);
+    LogSecondaryPacketNals(*packet, m_enhancementNalLengthSize, provenance->contributor);
     const LayeredRecoveryFact fact = RecordLayeredRecoveryFact(*packet, *provenance);
 
     // The splitter copies the access unit's packet properties, so this is the
