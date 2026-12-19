@@ -105,10 +105,12 @@ if(CORE_SYSTEM_NAME STREQUAL linux AND ENABLE_STATIC_LIBS)
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanInstance.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboBackend.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanLibplaceboSubmitTrace.cpp
+                 ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanOwnedImage.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/utils/FlightRecorder.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueAuthority.cpp
                  ${CMAKE_SOURCE_DIR}/xbmc/rendering/vulkan/VulkanQueueSelection.cpp)
-  target_include_directories(vulkan-libplacebo-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc)
+  target_include_directories(vulkan-libplacebo-host-qualification PRIVATE ${CMAKE_SOURCE_DIR}/xbmc
+                             ${FFMPEG_INCLUDE_DIRS})
   target_compile_definitions(vulkan-libplacebo-host-qualification PRIVATE
                              KODI_VULKAN_HOST_QUALIFICATION)
   target_link_libraries(vulkan-libplacebo-host-qualification PRIVATE
