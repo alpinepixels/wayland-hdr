@@ -2448,7 +2448,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   if (m_secondaryContributorDecoder && (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) &&
       m_packedP7InputAdmissions.Size() == 0)
   {
-    if (ReleasePendingPrimariesAtEnd(pVideoPicture) == VC_PICTURE)
+    if (ReleasePendingPrimariesAtEnd(pVideoPicture, false) == VC_PICTURE)
       return VC_PICTURE;
   }
 
@@ -2492,25 +2492,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   if (m_primaryP7FilterFailed)
     return VC_ERROR;
   if (m_eof)
-  {
-    if (m_secondaryContributorDecoder && m_pendingPrimaryContributors.HasPending())
-    {
-      if (ReleasePendingPrimariesAtEnd(pVideoPicture) == VC_PICTURE)
-        return VC_PICTURE;
-      if (m_pendingPrimaryContributors.HasPending())
-      {
-        // Every source AU has been consumed and both decoders have ended, yet
-        // the head's exact contributor is neither associated nor producible.
-        CLog::Log(LOGWARNING,
-                  "PLAYBACK-FEL end of stream with unresolved retained primaries "
-                  "fifoDepth={} mailboxDepth={} secondaryEnded={}",
-                  m_pendingPrimaryContributors.Size(),
-                  m_secondaryContributorMailbox ? m_secondaryContributorMailbox->Size() : 0,
-                  m_secondaryContributorDecoder->HasStreamEnded());
-      }
-    }
-    return VC_EOF;
-  }
+    return ReturnEndOfStream(pVideoPicture);
 
   // handle hw accelerators first, they may have frames ready
   if (m_pHardware)
@@ -2627,7 +2609,9 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       {
         m_eof = true;
         CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::GetPicture - eof hw accel");
-        return VC_EOF;
+        // Retained primaries are released before the end is reported: the
+        // player's drain stops at VC_EOF.
+        return ReturnEndOfStream(pVideoPicture);
       }
     }
     else if (m_pFilterGraph && !m_filterEof)
@@ -2644,14 +2628,18 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
       {
         m_eof = true;
         CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::GetPicture - eof filter");
-        return VC_EOF;
+        // Retained primaries are released before the end is reported: the
+        // player's drain stops at VC_EOF.
+        return ReturnEndOfStream(pVideoPicture);
       }
     }
     else
     {
       m_eof = true;
       CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg::GetPicture - eof");
-      return VC_EOF;
+      // Retained primaries are released before the end is reported: the
+      // player's drain stops at VC_EOF.
+      return ReturnEndOfStream(pVideoPicture);
     }
   }
   else if (ret == AVERROR(EAGAIN))
@@ -2769,6 +2757,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     }
     else
     {
+      // This primary never reaches the retained FIFO, so the enhancement picture
+      // decoded for it can never pair. Withdraw it rather than let it occupy the
+      // bounded mailbox ahead of pictures that will be presented.
+      if (m_secondaryContributorMailbox && m_secondaryContributorProductionEnabled)
+      {
+        if (const auto* provenance = GetFFmpegVideoPacketProvenance(m_pDecodedFrame->opaque_ref))
+          m_secondaryContributorMailbox->Withdraw(provenance->contributor);
+      }
       av_frame_unref(m_pDecodedFrame);
       return VC_BUFFER;
     }
@@ -3332,12 +3328,13 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
 }
 
 CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleasePendingPrimariesAtEnd(
-    VideoPicture* picture)
+    VideoPicture* picture, bool primaryEnded)
 {
   while (m_pendingPrimaryContributors.HasPending())
   {
     const std::size_t pendingBefore = m_pendingPrimaryContributors.Size();
     const std::size_t mailboxBefore = m_secondaryContributorMailbox->Size();
+    const uint64_t deliveredBefore = m_secondaryContributorDecoder->ContributorsDelivered();
     const bool terminalBefore = m_secondaryContributorDecoder->IsTerminal();
     if (!IsEnhancementDecodeUnavailable())
     {
@@ -3350,12 +3347,35 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleasePendingPrimariesAtEnd(
     const VCReturn released = ReleaseCompletedPendingPrimary(picture);
     if (released == VC_PICTURE)
       return VC_PICTURE;
-    // Stop only when neither decoder output, association nor FIFO
-    // resolution advanced. Every enhancement picture passes each step once.
-    if (m_pendingPrimaryContributors.Size() >= pendingBefore &&
-        m_secondaryContributorMailbox->Size() == mailboxBefore &&
-        m_secondaryContributorDecoder->IsTerminal() == terminalBefore)
-      return VC_BUFFER;
+    // Progress is any FIFO resolution, association, decoder delivery or terminal
+    // transition. A retry can consume one mailbox entry and deliver another, so
+    // depth alone is not a progress measure. Each enhancement picture is
+    // delivered and associated at most once, so this loop is finite.
+    const bool progressed =
+        m_pendingPrimaryContributors.Size() < pendingBefore ||
+        m_secondaryContributorMailbox->Size() != mailboxBefore ||
+        m_secondaryContributorDecoder->ContributorsDelivered() != deliveredBefore ||
+        m_secondaryContributorDecoder->IsTerminal() != terminalBefore;
+    if (progressed)
+      continue;
+
+    // Once the primary decoder has ended no further primary can be retained,
+    // and the association pass just run has taken every contributor that
+    // pairs with a retained primary. What remains can never pair; holding it
+    // would keep the secondary decoder blocked on a full mailbox.
+    if (primaryEnded && m_secondaryContributorMailbox->HasPendingContributor())
+    {
+      std::size_t discarded = 0;
+      while (m_secondaryContributorMailbox->Take())
+        ++discarded;
+      CLog::Log(LOGDEBUG,
+                "PLAYBACK-FEL end of stream discarded={} enhancement pictures without a base "
+                "picture fifoDepth={}",
+                discarded, m_pendingPrimaryContributors.Size());
+      static_cast<void>(m_secondaryContributorDecoder->RetryPendingContributor());
+      continue;
+    }
+    return VC_BUFFER;
   }
 
   // An empty FIFO still ends enhancement input, so the secondary decoder's
@@ -3363,6 +3383,27 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleasePendingPrimariesAtEnd(
   if (!IsEnhancementDecodeUnavailable())
     static_cast<void>(m_secondaryContributorDecoder->FinishStream());
   return VC_NONE;
+}
+
+CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReturnEndOfStream(VideoPicture* picture)
+{
+  if (m_secondaryContributorDecoder && m_pendingPrimaryContributors.HasPending())
+  {
+    if (ReleasePendingPrimariesAtEnd(picture, true) == VC_PICTURE)
+      return VC_PICTURE;
+    if (m_pendingPrimaryContributors.HasPending())
+    {
+      // Both decoders have ended and unpairable output was discarded, yet the
+      // head can be neither completed nor resolved by any release rule.
+      CLog::Log(LOGWARNING,
+                "PLAYBACK-FEL end of stream with unresolved retained primaries "
+                "fifoDepth={} mailboxDepth={} secondaryEnded={}",
+                m_pendingPrimaryContributors.Size(),
+                m_secondaryContributorMailbox ? m_secondaryContributorMailbox->Size() : 0,
+                m_secondaryContributorDecoder->HasStreamEnded());
+    }
+  }
+  return VC_EOF;
 }
 
 bool CDVDVideoCodecFFmpeg::IsEnhancementDecodeUnavailable() const noexcept
@@ -4174,6 +4215,13 @@ void CDVDVideoCodecFFmpeg::SetCodecControl(int flags)
     }
     else
       m_requestSkipDeint = false;
+
+    // A layered source decodes its enhancement independently and pairs it with
+    // every primary picture. A primary discarded inside libavcodec is never seen
+    // here, so its enhancement picture could never pair and would hold the bounded
+    // mailbox. Late frames are still dropped after association (DVP_FLAG_DROPPED).
+    if (bDrop && m_secondaryContributorDecoder && m_secondaryContributorProductionEnabled)
+      bDrop = false;
 
     if (bDrop)
     {

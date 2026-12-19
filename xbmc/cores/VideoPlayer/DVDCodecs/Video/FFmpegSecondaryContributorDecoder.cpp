@@ -679,6 +679,7 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Admit
   switch (offered)
   {
     case SecondaryVideoContributorMailboxOfferResult::ACCEPTED:
+      ++m_contributorsDelivered;
       return FFmpegSecondaryContributorDecoderStatus::READY;
     case SecondaryVideoContributorMailboxOfferResult::OCCUPIED:
       m_pendingContributor.emplace(std::move(*contributor.contributor));
@@ -713,6 +714,7 @@ FFmpegSecondaryContributorDecoder::DeliverPendingContributor() noexcept
   const auto offered = m_mailbox.Offer(std::move(*m_pendingContributor));
   if (offered == SecondaryVideoContributorMailboxOfferResult::ACCEPTED)
   {
+    ++m_contributorsDelivered;
     CLog::Log(LOGDEBUG,
               "ENHANCED-CONTRIBUTOR output-backpressure-resume identity={}:{} "
               "mailboxDepth={} mailboxCapacity={} pendingDepth=0 action=DELIVERED",

@@ -235,3 +235,49 @@ TEST(TestSecondaryVideoContributor, ExactTakeToleratesSecondaryDecodeReordering)
   EXPECT_EQ(first->GetIdentity(), SourceContributorIdentity({106, 14}));
   EXPECT_FALSE(mailbox.HasPendingContributor());
 }
+
+TEST(TestSecondaryVideoContributor, WithdrawnPrimaryRetiresItsContributorNowOrOnArrival)
+{
+  ReleaseProbe pending;
+  ReleaseProbe late;
+  ReleaseProbe other;
+  SecondaryVideoContributorMailbox mailbox{9};
+  mailbox.SetMaximumDepth(1);
+  ASSERT_EQ(mailbox.Offer(MakeContributor(pending, {201, 9})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+
+  // Already pending: retired at once, freeing the bounded slot.
+  mailbox.Withdraw({201, 9});
+  EXPECT_EQ(mailbox.Size(), 0U);
+  EXPECT_TRUE(pending.released);
+
+  // Not yet decoded: the later offer is accepted without occupying the mailbox,
+  // and the contributor is released immediately.
+  mailbox.Withdraw({202, 9});
+  ASSERT_EQ(mailbox.Offer(MakeContributor(late, {202, 9})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_EQ(mailbox.Size(), 0U);
+  EXPECT_TRUE(late.released);
+  EXPECT_FALSE(mailbox.HasExact({202, 9}));
+
+  // A withdrawal is consumed once and never affects other identities.
+  ASSERT_EQ(mailbox.Offer(MakeContributor(other, {203, 9})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_TRUE(mailbox.HasExact({203, 9}));
+  EXPECT_FALSE(other.released);
+}
+
+TEST(TestSecondaryVideoContributor, WithdrawalIsScopedToTheActiveTimeline)
+{
+  ReleaseProbe probe;
+  SecondaryVideoContributorMailbox mailbox{9};
+  mailbox.Withdraw({301, 9});
+  mailbox.Withdraw({302, 8});
+  ASSERT_EQ(mailbox.SetActiveTimelineGeneration(10),
+            SecondaryVideoContributorMailboxTimelineResult::APPLIED);
+  // The new timeline starts with no withdrawals.
+  ASSERT_EQ(mailbox.Offer(MakeContributor(probe, {301, 10})),
+            SecondaryVideoContributorMailboxOfferResult::ACCEPTED);
+  EXPECT_TRUE(mailbox.HasExact({301, 10}));
+  EXPECT_FALSE(probe.released);
+}

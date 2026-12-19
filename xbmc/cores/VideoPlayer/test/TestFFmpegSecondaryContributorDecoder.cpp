@@ -939,3 +939,24 @@ TEST(TestFFmpegSecondaryContributorDecoder, FailureWhileFinishingIsTerminal)
 
   g_fakeFfmpegState = nullptr;
 }
+
+TEST(TestFFmpegSecondaryContributorDecoder, DeliveryCountAdvancesOnlyWhenTheMailboxAccepts)
+{
+  SecondaryVideoContributorMailbox mailbox{34};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  EXPECT_EQ(decoder.ContributorsDelivered(), 0U);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({680, 34}, 0)),
+            FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_EQ(decoder.ContributorsDelivered(), 1U);
+  ASSERT_EQ(decoder.AdmitDecodedFrame(MakeFrame({681, 34}, 1)),
+            FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  EXPECT_EQ(decoder.ContributorsDelivered(), 1U);
+
+  // Consuming one entry and delivering the held one leaves the depth unchanged,
+  // but the count records the progress.
+  ASSERT_TRUE(mailbox.TakeExact({680, 34}).has_value());
+  EXPECT_EQ(decoder.RetryPendingContributor(), FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_EQ(mailbox.Size(), 1U);
+  EXPECT_EQ(decoder.ContributorsDelivered(), 2U);
+}

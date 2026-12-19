@@ -16,6 +16,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <vector>
 
 extern "C"
 {
@@ -193,6 +194,11 @@ public:
   [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeExact(
       const SourceContributorIdentity& primaryIdentity);
   [[nodiscard]] bool HasExact(const SourceContributorIdentity& primaryIdentity) const noexcept;
+  //! The primary picture for this identity was discarded and will never be released,
+  //! so its contributor can never pair. Retire it now if pending, otherwise when it is
+  //! offered; the offer is then accepted and the contributor released at once.
+  //! Withdrawals are scoped to the active timeline.
+  void Withdraw(const SourceContributorIdentity& primaryIdentity);
   [[nodiscard]] SecondaryVideoContributorMailboxTimelineResult SetActiveTimelineGeneration(
       uint64_t timelineGeneration);
 
@@ -207,4 +213,5 @@ private:
   uint64_t m_activeTimelineGeneration{0};
   std::size_t m_maximumDepth{0};
   std::deque<SecondaryVideoContributorFrame> m_pending;
+  std::vector<SourceContributorIdentity> m_withdrawn;
 };

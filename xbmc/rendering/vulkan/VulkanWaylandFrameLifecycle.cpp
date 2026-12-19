@@ -423,6 +423,7 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::SubmitDirectWriteHandoff(
     const VulkanGpuCompletionDependency& writerCompletion,
     VulkanCommandPool& commands,
     VulkanCompletionAuthority& completion,
+    const VulkanCommandOrigin& origin,
     VulkanCommandRecording& recording,
     VulkanCompletionToken& token) noexcept
 {
@@ -450,7 +451,7 @@ VulkanWaylandFrameStatus VulkanWaylandFrameLifecycle::SubmitDirectWriteHandoff(
       completion.Device() != swapchain.Device() ||
       commands.QueueCoordinate() != completion.QueueCoordinate())
     return VulkanWaylandFrameStatus::INVALID_STATE;
-  if (commands.Begin(recording, m_executionContext) != VulkanCommandBeginStatus::SUCCESS)
+  if (commands.Begin(recording, m_executionContext, origin) != VulkanCommandBeginStatus::SUCCESS)
     return VulkanWaylandFrameStatus::NOT_READY;
   if (commands.End(recording, m_executionContext) != VulkanCommandEndStatus::SUCCESS)
   {

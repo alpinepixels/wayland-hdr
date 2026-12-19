@@ -88,6 +88,7 @@ struct VulkanWaylandDirectWriteTarget
 };
 
 class VulkanCommandPool;
+struct VulkanCommandOrigin;
 struct VulkanCommandRecording;
 
 //! Owns the nonblocking application/presentation state of one swapchain generation.
@@ -164,11 +165,13 @@ public:
   //! without consuming a second ownership-return semaphore. Retain the wrapper until
   //! exact completion and wrapper readiness are observed; WSI retains the timeline.
   //! Failure after submission attempt stays contained, never falls back to copying.
+  //! The command carries the presenting runtime's origin, so it is visible to the
+  //! runtime's exact completion observation like any other runtime command.
   [[nodiscard]] VulkanWaylandFrameStatus SubmitDirectWriteHandoff(
       VulkanWaylandSwapchain& swapchain, const VulkanWaylandAcquiredImage& acquired,
       const VulkanGpuCompletionDependency& writerCompletion, VulkanCommandPool& commands,
-      VulkanCompletionAuthority& completion, VulkanCommandRecording& recording,
-      VulkanCompletionToken& token) noexcept;
+      VulkanCompletionAuthority& completion, const VulkanCommandOrigin& origin,
+      VulkanCommandRecording& recording, VulkanCompletionToken& token) noexcept;
   //! A native GUI command may have issued without a usable ownership marker.
   //! Preserve the exact acquisition for terminal teardown, never release or present it.
   void ContainUncertainNativeGuiSubmission(const VulkanWaylandAcquiredImage& acquired) noexcept;

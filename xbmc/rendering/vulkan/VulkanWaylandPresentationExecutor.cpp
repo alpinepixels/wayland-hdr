@@ -770,7 +770,7 @@ VulkanWaylandPresentationStatus VulkanWaylandPresentationExecutor::ExecuteDirect
   m_acquired = acquired;
   m_directCommandComplete = false;
   const auto handoff = m_lifecycle->SubmitDirectWriteHandoff(*m_swapchain, acquired,
-      writerCompletion, *m_commandPool, *m_completion, m_recording, m_token);
+      writerCompletion, *m_commandPool, *m_completion, m_commandOrigin, m_recording, m_token);
   if (handoff != VulkanWaylandFrameStatus::SUCCESS)
   {
     // A capacity miss before command issue leaves the exact claim retryable. After an

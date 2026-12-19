@@ -968,7 +968,7 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectClaimRequiresRenderableExactReady
   VulkanCommandRecording recording;
   VulkanCompletionToken returned;
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, VulkanGpuCompletionDependency{},
-      commands, completion, recording, returned), VulkanWaylandFrameStatus::INVALID_STATE);
+      commands, completion, VulkanCommandOrigin{}, recording, returned), VulkanWaylandFrameStatus::INVALID_STATE);
   EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteClaimed);
 }
 
@@ -1057,7 +1057,7 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectHandoffRejectsUnrelatedAndPreclai
   const auto reject = [&](const VulkanGpuCompletionDependency& proof)
   {
     EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, proof,
-        commands, completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+        commands, completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
     EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteClaimed);
     EXPECT_FALSE(lifecycle.Record(acquired.index)->directHandoffAttempted);
     EXPECT_FALSE(recording.IsValid());
@@ -1118,19 +1118,19 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectProducerClaimRejectsForeignIdenti
   VulkanCommandRecording recording;
   VulkanCompletionToken token;
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
-      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+      completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
   ASSERT_TRUE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
                                                             wait, marker));
   EXPECT_FALSE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
                                                              wait, substitute));
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, substitute, commands,
-      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+      completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
   lifecycle.ContainDirectWrite(swapchain, target, completion, wait);
   EXPECT_TRUE(lifecycle.Record(acquired.index)->directWriteContained);
   EXPECT_FALSE(lifecycle.MatchesDirectWriteTarget(swapchain, target, completion, wait));
   EXPECT_FALSE(lifecycle.CanCancelExactUnsubmittedAcquire(acquired));
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
-      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+      completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
   EXPECT_FALSE(recording.IsValid());
   EXPECT_FALSE(token.IsValid());
 }
@@ -1211,7 +1211,7 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectWithdrawalAndHandoffRequireExactP
   VulkanCompletionToken token;
   // A syntactically valid marker alone cannot bypass the joined adapter's receipt.
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
-      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+      completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
   EXPECT_FALSE(lifecycle.AcceptDirectWriteProducerCompletion(swapchain, target, completion,
                                                              wait, marker));
   ASSERT_TRUE(lifecycle.BeginDirectWriteProducer(swapchain, target, completion, wait));
@@ -1336,7 +1336,7 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectFailedReturnedWriteSettlesFromOwn
   VulkanCommandRecording recording;
   VulkanCompletionToken token;
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
-      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+      completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
   const auto releases = releaseImageCalls;
   const auto presents = nativePresentCalls;
   EXPECT_EQ(lifecycle.ReleaseCompletedDirectWrite(swapchain, target, completion),
@@ -1409,7 +1409,7 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectFailedHandoffEndLeavesExactWriteR
   VulkanCompletionToken token;
   const auto before = completion.LastAllocatedValue();
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
-      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+      completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
   EXPECT_FALSE(recording.IsValid());
   EXPECT_FALSE(token.IsValid());
   EXPECT_TRUE(commands.IsQuiescent());
@@ -1479,7 +1479,7 @@ TEST(TestVulkanWaylandFrameLifecycle, F15DirectUnknownHandoffSubmitRequiresTermi
   VulkanCommandRecording recording;
   VulkanCompletionToken token;
   EXPECT_EQ(lifecycle.SubmitDirectWriteHandoff(swapchain, acquired, marker, commands,
-      completion, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
+      completion, VulkanCommandOrigin{}, recording, token), VulkanWaylandFrameStatus::INVALID_STATE);
   EXPECT_TRUE(lifecycle.RequiresTerminalDirectWriteTeardown());
   EXPECT_TRUE(lifecycle.Record(acquired.index)->directHandoffAttempted);
   EXPECT_TRUE(lifecycle.HasOutstandingPresentationOwnership());

@@ -101,7 +101,10 @@ public:
       VideoPicture* picture);
   //! Release retained primaries once enhancement input has ended. Never
   //! waits: a head whose enhancement can no longer arrive is resolved.
-  [[nodiscard]] CDVDVideoCodec::VCReturn ReleasePendingPrimariesAtEnd(VideoPicture* picture);
+  [[nodiscard]] CDVDVideoCodec::VCReturn ReleasePendingPrimariesAtEnd(VideoPicture* picture,
+                                                                      bool primaryEnded);
+  //! Report end of stream only after retained primaries have been released.
+  [[nodiscard]] CDVDVideoCodec::VCReturn ReturnEndOfStream(VideoPicture* picture);
   //! \return true when the secondary decoder has failed closed for this
   //! stream; the first observation is reported and ends secondary input.
   bool ObserveSecondaryContributorFailure();

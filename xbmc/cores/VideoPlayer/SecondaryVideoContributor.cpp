@@ -63,6 +63,15 @@ SecondaryVideoContributorMailboxOfferResult SecondaryVideoContributorMailbox::Of
     return SecondaryVideoContributorMailboxOfferResult::INVALID_CONTRIBUTOR;
   if (contributor.GetIdentity().timelineGeneration != m_activeTimelineGeneration)
     return SecondaryVideoContributorMailboxOfferResult::STALE_TIMELINE;
+  if (const auto withdrawn =
+          std::find(m_withdrawn.begin(), m_withdrawn.end(), contributor.GetIdentity());
+      withdrawn != m_withdrawn.end())
+  {
+    // Its primary was discarded: the mailbox takes ownership and releases it.
+    m_withdrawn.erase(withdrawn);
+    SecondaryVideoContributorFrame retired{std::move(contributor)};
+    return SecondaryVideoContributorMailboxOfferResult::ACCEPTED;
+  }
   if (m_maximumDepth != 0 && m_pending.size() >= m_maximumDepth)
     return SecondaryVideoContributorMailboxOfferResult::OCCUPIED;
 
@@ -97,6 +106,23 @@ std::optional<SecondaryVideoContributorFrame> SecondaryVideoContributorMailbox::
   return exact;
 }
 
+void SecondaryVideoContributorMailbox::Withdraw(const SourceContributorIdentity& primaryIdentity)
+{
+  if (!primaryIdentity.IsValid() ||
+      primaryIdentity.timelineGeneration != m_activeTimelineGeneration)
+    return;
+  const auto pending =
+      std::find_if(m_pending.begin(), m_pending.end(), [&primaryIdentity](const auto& candidate)
+                   { return candidate.GetIdentity() == primaryIdentity; });
+  if (pending != m_pending.end())
+  {
+    m_pending.erase(pending);
+    return;
+  }
+  if (std::find(m_withdrawn.begin(), m_withdrawn.end(), primaryIdentity) == m_withdrawn.end())
+    m_withdrawn.push_back(primaryIdentity);
+}
+
 bool SecondaryVideoContributorMailbox::HasExact(
     const SourceContributorIdentity& primaryIdentity) const noexcept
 {
@@ -113,5 +139,6 @@ SecondaryVideoContributorMailbox::SetActiveTimelineGeneration(uint64_t timelineG
 
   m_activeTimelineGeneration = timelineGeneration;
   m_pending.clear();
+  m_withdrawn.clear();
   return SecondaryVideoContributorMailboxTimelineResult::APPLIED;
 }

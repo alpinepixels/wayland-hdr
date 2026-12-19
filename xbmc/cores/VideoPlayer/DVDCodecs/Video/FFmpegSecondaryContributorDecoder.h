@@ -179,6 +179,9 @@ public:
   [[nodiscard]] bool HasFailedClosed() const noexcept { return m_failedClosed; }
   //! No further enhancement picture will be produced for the current stream.
   [[nodiscard]] bool IsTerminal() const noexcept { return m_failedClosed || m_streamEnded; }
+  //! Monotonic count of decoded contributors the mailbox has accepted. A change
+  //! proves output progress even when the mailbox depth is unchanged.
+  [[nodiscard]] uint64_t ContributorsDelivered() const noexcept { return m_contributorsDelivered; }
   [[nodiscard]] bool HasPendingDecodedContributor() const noexcept
   {
     return m_pendingContributor.has_value();
@@ -279,6 +282,7 @@ private:
   bool m_splitterEndSignalled{false};
   bool m_decoderEndSignalled{false};
   bool m_streamEnded{false};
+  uint64_t m_contributorsDelivered{0};
   std::optional<SecondaryVideoContributorFrame> m_pendingContributor;
   LayeredRecoveryState m_layeredRecoveryState{LayeredRecoveryState::UNRESOLVED};
   std::map<SourceContributorIdentity, LayeredRecoveryFact, SourceContributorIdentityLess>
