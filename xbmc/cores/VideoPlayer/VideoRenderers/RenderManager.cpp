@@ -2103,7 +2103,12 @@ CRenderManager::ObserveUnsubmittedRetainedVideoPredecessorLocked(
     return std::nullopt;
   const auto* past = FindSlotPresentationLocked(m_past, RenderSlotState::PRESENT_PAST);
   const auto* current = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  // Only a predecessor retained because its own output is still pending owns a
+  // continuation. A near-due retention bridges to the successor's draw; it must
+  // not hold the runtime's input while the successor is admitted.
   if (!past || !current || past->identity != source || !past->workTicket ||
+      past->presentationEligibilityReason !=
+          VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING ||
       !current->identity.IsPresentationAdmissible() ||
       current->identity.epoch != source.epoch ||
       current->identity.timelineGeneration != source.timelineGeneration ||
@@ -13468,10 +13473,12 @@ void CRenderManager::RetirePastAfterCompatibilityPassLocked()
 
   // Compatibility rendering can finish a logical PRESENT_FRAME step without
   // producing or submitting a native output. A ticketed predecessor retained
-  // for asynchronous presentation must not lose authority at that boundary.
-  // Ordinary synchronous draws and all obsolete predecessors keep their
-  // existing retirement path.
-  if (m_acceptingPresentations && !m_ownershipInvariantFailed &&
+  // because its own output is still pending must not lose authority at that
+  // boundary. A near-due retention only bridges until the successor is drawn,
+  // so it ends here, as do ordinary synchronous draws and obsolete predecessors.
+  if (past.presentationEligibilityReason ==
+          KODI::VIDEO::VideoPresentationEligibilityReason::SCHEDULER_RETAINED_OUTPUT_PENDING &&
+      m_acceptingPresentations && !m_ownershipInvariantFailed &&
       !m_admissionClosurePendingRevocation &&
       m_schedulerLifecycle == KODI::VIDEO::PresentationLifecycleState::RUNNING &&
       past.presentMethod == PRESENT_METHOD_SINGLE &&
