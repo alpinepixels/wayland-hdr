@@ -1236,8 +1236,8 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
       // on a renderer that explicitly advertises residual execution. Exact BL
       // + EL contributor/resource qualification remains a later per-picture
       // boundary; neither timestamps nor source topology can substitute for it.
-      if (CanExecuteProfile7Fel(source, renderer) && IsImportable(renderer, scanMode) &&
-          CanUseColorProcessor(settings))
+      if (input.enhancementLayerDecodable && CanExecuteProfile7Fel(source, renderer) &&
+          IsImportable(renderer, scanMode) && CanUseColorProcessor(settings))
       {
         VideoProcessingColorState processing{ProcessingPath::COLOR_PROCESSOR,
                                              DolbyVisionReshapeMode::REQUIRED,
@@ -1257,7 +1257,8 @@ static VideoColorPolicyResult ResolveVideoColorPolicyRoute(
 
       // The residual remains mandatory for complete Dolby Vision
       // reconstruction. It does not invalidate an independently proven
-      // HDR10 base-layer presentation.
+      // HDR10 base-layer presentation, which is also the route when the
+      // decoder could not decode the enhancement layer.
       return ResolveBaseLayer(source, renderer, display, settings, scanMode,
                               DolbyVisionReshapeMode::NONE, PolicyReason::DV_BASE_LAYER_FALLBACK);
 

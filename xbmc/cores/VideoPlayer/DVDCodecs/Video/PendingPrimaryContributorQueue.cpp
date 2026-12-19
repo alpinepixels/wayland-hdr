@@ -29,7 +29,8 @@ PendingPrimaryContributorQueue::CompleteResult PendingPrimaryContributorQueue::C
     SecondaryVideoContributorMailbox& mailbox,
     VideoPicture& completed,
     const std::optional<LayeredRecoveryFact>& recoveryFact,
-    LayeredRecoveryState layeredRecoveryState)
+    LayeredRecoveryState layeredRecoveryState,
+    bool secondaryTerminal)
 {
   if (m_pending.empty())
     return CompleteResult::EMPTY;
@@ -86,6 +87,16 @@ PendingPrimaryContributorQueue::CompleteResult PendingPrimaryContributorQueue::C
         oldest.picture.Reset();
         m_pending.pop_front();
         return CompleteResult::SECONDARY_RECOVERY_UNAVAILABLE;
+      }
+      if (secondaryTerminal)
+      {
+        // Every contributor the secondary decoder will ever produce has
+        // already been offered and associated above, so this head's cannot
+        // arrive. Waiting would strand it and everything behind it.
+        completed.CopyRef(oldest.picture);
+        oldest.picture.Reset();
+        m_pending.pop_front();
+        return CompleteResult::SECONDARY_TERMINAL;
       }
       return CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR;
     }

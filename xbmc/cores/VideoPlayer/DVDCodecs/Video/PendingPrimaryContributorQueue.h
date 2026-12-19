@@ -45,6 +45,10 @@ public:
     COMPLETED,
     STALE_PRIMARY_DISCARDED,
     SECONDARY_RECOVERY_UNAVAILABLE,
+    //! The secondary decoder will produce nothing more for this stream, so
+    //! the head's exact contributor can never arrive. The head is released
+    //! without it; the caller decides whether it is presented or retired.
+    SECONDARY_TERMINAL,
   };
 
   explicit PendingPrimaryContributorQueue(uint64_t activeTimelineGeneration = 0,
@@ -66,7 +70,8 @@ public:
                                               const std::optional<LayeredRecoveryFact>& recoveryFact =
                                                   std::nullopt,
                                               LayeredRecoveryState layeredRecoveryState =
-                                                  LayeredRecoveryState::CONVERGED);
+                                                  LayeredRecoveryState::CONVERGED,
+                                              bool secondaryTerminal = false);
   [[nodiscard]] std::vector<SourceContributorIdentity> Invalidate(
       uint64_t activeTimelineGeneration);
 

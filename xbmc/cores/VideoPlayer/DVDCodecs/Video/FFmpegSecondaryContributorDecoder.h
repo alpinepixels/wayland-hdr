@@ -163,6 +163,22 @@ public:
   void Reset(uint64_t activeTimelineGeneration) noexcept;
   [[nodiscard]] std::optional<SecondaryVideoContributorFrame> TakeContributor();
   [[nodiscard]] FFmpegSecondaryContributorDecoderStatus RetryPendingContributor() noexcept;
+  /*! \brief Signal end of enhancement input and drain the decoder to its end.
+   *
+   * Resumable: output backpressure returns OUTPUT_BACKPRESSURED and a later
+   * call continues from the same point. Once the decoder has reported its end
+   * every decoded enhancement picture has been offered to the mailbox. A
+   * lifecycle Reset() or timeline change starts a new stream.
+   */
+  [[nodiscard]] FFmpegSecondaryContributorDecoderStatus FinishStream() noexcept;
+  //! True once end of input has been signalled for the current stream.
+  [[nodiscard]] bool HasInputEnded() const noexcept { return m_splitterEndSignalled; }
+  //! True once every decoded enhancement picture of the stream has been offered.
+  [[nodiscard]] bool HasStreamEnded() const noexcept { return m_streamEnded; }
+  //! True after a decoder failure until the next lifecycle reset.
+  [[nodiscard]] bool HasFailedClosed() const noexcept { return m_failedClosed; }
+  //! No further enhancement picture will be produced for the current stream.
+  [[nodiscard]] bool IsTerminal() const noexcept { return m_failedClosed || m_streamEnded; }
   [[nodiscard]] bool HasPendingDecodedContributor() const noexcept
   {
     return m_pendingContributor.has_value();
@@ -238,6 +254,7 @@ private:
       const AVPacket& packet,
       const FFmpegVideoPacketProvenance& provenance);
   void InvalidateLayeredRecoveryFacts() noexcept;
+  void ClearEndOfStream() noexcept;
   //! \return false when already delivered associations can no longer be
   //! trusted and the caller must fail closed.
   [[nodiscard]] bool AcceptDisplayAssociationOutcome(LayeredDisplayAssociation::Outcome outcome,
@@ -259,6 +276,9 @@ private:
   FfmpegOperations m_operations;
   bool m_bsfInputPending{false};
   bool m_failedClosed{false};
+  bool m_splitterEndSignalled{false};
+  bool m_decoderEndSignalled{false};
+  bool m_streamEnded{false};
   std::optional<SecondaryVideoContributorFrame> m_pendingContributor;
   LayeredRecoveryState m_layeredRecoveryState{LayeredRecoveryState::UNRESOLVED};
   std::map<SourceContributorIdentity, LayeredRecoveryFact, SourceContributorIdentityLess>

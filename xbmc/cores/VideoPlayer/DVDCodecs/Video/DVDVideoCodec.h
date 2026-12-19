@@ -80,6 +80,10 @@ public:
   // decoded secondary AVFrame lifetime; it grants neither presentation nor
   // renderer-resource ownership and is never selected by timestamp.
   std::shared_ptr<const SecondaryVideoContributorFrame> enhancementContributor;
+  // Decoder fact: the enhancement layer this source requires could not be
+  // decoded for this picture, so only its base layer is available. Source
+  // truth (sourceColorState) is unchanged by it.
+  bool enhancementDecodeUnavailable{false};
   KODI::VIDEO::VideoSourceColorState sourceColorState;
   KODI::VIDEO::VideoSourceCodedFormat sourceCodedFormat;
   KODI::VIDEO::VideoSourceScanState sourceScanState;

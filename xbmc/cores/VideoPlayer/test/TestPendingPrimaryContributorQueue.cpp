@@ -492,3 +492,50 @@ TEST(TestPendingPrimaryContributorQueue, UnknownOrBlaFactRemainsFailClosed)
   EXPECT_EQ(queue.CompleteOldest(mailbox, completed, bla, LayeredRecoveryState::UNRESOLVED),
             PendingPrimaryContributorQueue::CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR);
 }
+
+TEST(TestPendingPrimaryContributorQueue, TerminalSecondaryReleasesHeadsInFifoOrder)
+{
+  SecondaryVideoContributorMailbox mailbox{3};
+  PendingPrimaryContributorQueue queue{3, 3};
+  VideoPicture completed;
+  VideoPicture primary5;
+  VideoPicture primary6;
+  VideoPicture primary7;
+  PopulatePrimary(primary5, 5, 3);
+  PopulatePrimary(primary6, 6, 3);
+  PopulatePrimary(primary7, 7, 3);
+  ASSERT_EQ(queue.Retain(primary5, true),
+            PendingPrimaryContributorQueue::RetainResult::RETAINED);
+  ASSERT_EQ(queue.Retain(primary6, true),
+            PendingPrimaryContributorQueue::RetainResult::RETAINED);
+  ASSERT_EQ(queue.Retain(primary7, true),
+            PendingPrimaryContributorQueue::RetainResult::RETAINED);
+  Offer(mailbox, 6, 3);
+
+  // While the secondary decoder can still produce, the head waits.
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed),
+            PendingPrimaryContributorQueue::CompleteResult::WAITING_FOR_EXACT_CONTRIBUTOR);
+
+  // Once it is terminal the head is released without its contributor, and an
+  // associated later picture still completes in order behind it.
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed, std::nullopt,
+                                 LayeredRecoveryState::CONVERGED, true),
+            PendingPrimaryContributorQueue::CompleteResult::SECONDARY_TERMINAL);
+  EXPECT_EQ(completed.sourceContributorIdentity, SourceContributorIdentity({5, 3}));
+  EXPECT_FALSE(completed.enhancementContributor);
+
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed, std::nullopt,
+                                 LayeredRecoveryState::CONVERGED, true),
+            PendingPrimaryContributorQueue::CompleteResult::COMPLETED);
+  EXPECT_EQ(completed.sourceContributorIdentity, SourceContributorIdentity({6, 3}));
+  ASSERT_TRUE(completed.enhancementContributor);
+
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed, std::nullopt,
+                                 LayeredRecoveryState::CONVERGED, true),
+            PendingPrimaryContributorQueue::CompleteResult::SECONDARY_TERMINAL);
+  EXPECT_EQ(completed.sourceContributorIdentity, SourceContributorIdentity({7, 3}));
+  EXPECT_FALSE(queue.HasPending());
+  EXPECT_EQ(queue.CompleteOldest(mailbox, completed, std::nullopt,
+                                 LayeredRecoveryState::CONVERGED, true),
+            PendingPrimaryContributorQueue::CompleteResult::EMPTY);
+}

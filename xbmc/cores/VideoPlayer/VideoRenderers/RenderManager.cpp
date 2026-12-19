@@ -2357,6 +2357,7 @@ void CRenderManager::ProgressProcessingReexecution()
   picture.identity = current->identity;
   picture.sourceColorState = current->sourceColorState;
   picture.executionScanState = current->executionScanState;
+  picture.enhancementDecodeUnavailable = current->enhancementDecodeUnavailable;
   const auto resolved = ResolveColorPolicy(picture);
   if (!IsProcessingPreferenceOnlyChange(current->colorPolicy, resolved) ||
       resolved.rendererGeneration != current->workTicket->rendererPolicyGeneration ||
@@ -14298,9 +14299,9 @@ KODI::VIDEO::VideoColorPolicyResult CRenderManager::ResolveColorPolicy(
     return policy;
   }
 
-  auto policy = KODI::VIDEO::ResolveVideoColorPolicy({picture.sourceColorState, *scanMode},
-                                                       snapshots.renderer, snapshots.display,
-                                                       snapshots.settings);
+  auto policy = KODI::VIDEO::ResolveVideoColorPolicy(
+      {picture.sourceColorState, *scanMode, !picture.enhancementDecodeUnavailable},
+      snapshots.renderer, snapshots.display, snapshots.settings);
   recordPolicyDecision(policy);
   if (snapshots.hasOutputEnvironment)
     policy.outputEnvironment = snapshots.outputEnvironment;
@@ -16045,6 +16046,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
        picture.lightMetadata},
       picture.sourceCodedFormat);
   submittingFrame.decoderRoute = picture.decoderRoute;
+  submittingFrame.enhancementDecodeUnavailable = picture.enhancementDecodeUnavailable;
   submittingFrame.fieldRequirement = fieldRequirement;
   m_slots[index].presentation = submittingFrame;
 
@@ -16341,6 +16343,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       // Reconstructed retirement records must keep the original picture fact.
       // The rejected submission cannot acquire a newer decoder's identity.
       retainedFrame.decoderRoute = submittingFrame.decoderRoute;
+      retainedFrame.enhancementDecodeUnavailable = submittingFrame.enhancementDecodeUnavailable;
       if (TransitionSlotToRetiring(
               retainedFrame, RenderSlotState::SUBMITTING,
               RenderSlotTransitionReason::SUBMISSION_CANCELLATION,
@@ -16545,6 +16548,7 @@ CRenderManager::PictureSubmissionOutcome CRenderManager::AddVideoPicture(
       submittingFrame.qualifiedResources, submittingFrame.captureSourceMetadata,
       submittingFrame.sourceCodedFormat);
   queuedFrame.decoderRoute = submittingFrame.decoderRoute;
+  queuedFrame.enhancementDecodeUnavailable = submittingFrame.enhancementDecodeUnavailable;
   queuedFrame.fieldRequirement = submittingFrame.fieldRequirement;
   // The work ticket was minted after renderer admission, while the slot was SUBMITTING.
   // Preserve that exact authority when the accepted submission becomes QUEUED; otherwise the

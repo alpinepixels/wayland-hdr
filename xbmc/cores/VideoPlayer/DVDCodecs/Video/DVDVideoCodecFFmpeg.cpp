@@ -1863,7 +1863,9 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
   if (!packet.pData)
     return true;
 
-  if (m_eof)
+  // Input after the end of a stream starts a new one. Enhancement input ends
+  // at the same drain point as primary input.
+  if (m_eof || (m_secondaryContributorDecoder && m_secondaryContributorDecoder->HasInputEnded()))
   {
     Reset();
   }
@@ -1949,7 +1951,9 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
     // A newly admitted AU must never acquire secondary-decoder ownership ahead
     // of an older admission whose exact enhancement branch is still unsent.
     // OldestSecondary() is the sole scheduling authority for secondary input.
-    if (m_secondaryContributorProductionEnabled &&
+    // A failure can surface on any decoder call, including mailbox retries.
+    static_cast<void>(ObserveSecondaryContributorFailure());
+    if (m_secondaryContributorProductionEnabled && !IsEnhancementDecodeUnavailable() &&
         !m_secondaryContributorDecoder->HasPendingDecodedContributor())
     {
       if (auto* pendingSecondary = m_packedP7InputAdmissions.OldestSecondary();
@@ -1967,14 +1971,16 @@ bool CDVDVideoCodecFFmpeg::AddData(const DemuxPacket& packet)
         }
 
         if (!SubmitPackedP7Secondary(*pendingSecondary) &&
-            !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+            !m_secondaryContributorDecoder->HasPendingDecodedContributor() &&
+            !ObserveSecondaryContributorFailure())
         {
           return false;
         }
       }
     }
 
-    if (!admission->secondaryConsumed && !m_secondaryContributorProductionEnabled)
+    if (!admission->secondaryConsumed &&
+        (!m_secondaryContributorProductionEnabled || IsEnhancementDecodeUnavailable()))
       admission->secondaryConsumed = true;
 
     const bool secondaryConsumed = admission->secondaryConsumed;
@@ -2409,7 +2415,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   {
     ConfigurePendingPrimaryCapacity();
     ConfigurePackedP7InputAdmissionCapacity();
-
+    // A failure can surface on any decoder call, including mailbox retries.
+    static_cast<void>(ObserveSecondaryContributorFailure());
   }
 
   VCReturn pendingResult = ReleaseCompletedPendingPrimary(pVideoPicture);
@@ -2421,16 +2428,28 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
   // fill the retained-primary FIFO while waiting for its exact software EL,
   // then prevent the only branch capable of satisfying that dependency from
   // advancing.
-  if (m_secondaryContributorDecoder &&
+  if (m_secondaryContributorDecoder && !IsEnhancementDecodeUnavailable() &&
       !m_secondaryContributorDecoder->HasPendingDecodedContributor())
   {
     if (auto* pendingSecondary = m_packedP7InputAdmissions.OldestSecondary();
         pendingSecondary && !SubmitPackedP7Secondary(*pendingSecondary) &&
-        !m_secondaryContributorDecoder->HasPendingDecodedContributor())
+        !m_secondaryContributorDecoder->HasPendingDecodedContributor() &&
+        !ObserveSecondaryContributorFailure())
     {
       return VC_ERROR;
     }
     m_packedP7InputAdmissions.PruneCompleted();
+  }
+
+  // A drain with every packed source AU consumed is the end of enhancement
+  // input, the same point at which the primary decoder is sent its end. The
+  // retained FIFO is then resolved here: the player's drain stops at the
+  // first VC_BUFFER, so waiting would strand every retained primary.
+  if (m_secondaryContributorDecoder && (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) &&
+      m_packedP7InputAdmissions.Size() == 0)
+  {
+    if (ReleasePendingPrimariesAtEnd(pVideoPicture) == VC_PICTURE)
+      return VC_PICTURE;
   }
 
   // Secondary progress above may have materialized the exact contributor for
@@ -2474,6 +2493,22 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::GetPicture(VideoPicture* pVideoPi
     return VC_ERROR;
   if (m_eof)
   {
+    if (m_secondaryContributorDecoder && m_pendingPrimaryContributors.HasPending())
+    {
+      if (ReleasePendingPrimariesAtEnd(pVideoPicture) == VC_PICTURE)
+        return VC_PICTURE;
+      if (m_pendingPrimaryContributors.HasPending())
+      {
+        // Every source AU has been consumed and both decoders have ended, yet
+        // the head's exact contributor is neither associated nor producible.
+        CLog::Log(LOGWARNING,
+                  "PLAYBACK-FEL end of stream with unresolved retained primaries "
+                  "fifoDepth={} mailboxDepth={} secondaryEnded={}",
+                  m_pendingPrimaryContributors.Size(),
+                  m_secondaryContributorMailbox ? m_secondaryContributorMailbox->Size() : 0,
+                  m_secondaryContributorDecoder->HasStreamEnded());
+      }
+    }
     return VC_EOF;
   }
 
@@ -3002,7 +3037,7 @@ std::optional<SecondaryVideoContributorFrame> CDVDVideoCodecFFmpeg::TakeSecondar
 bool CDVDVideoCodecFFmpeg::RequiresExactEnhancementContributor(
     const VideoPicture& picture) const
 {
-  return m_secondaryContributorMailbox &&
+  return m_secondaryContributorMailbox && !picture.enhancementDecodeUnavailable &&
          picture.sourceColorState.classification ==
              KODI::VIDEO::VideoSourceClassification::DOLBY_VISION_PROFILE_7 &&
          picture.sourceColorState.dolbyVision &&
@@ -3194,9 +3229,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
     const LayeredRecoveryState recoveryState =
         m_secondaryContributorDecoder ? m_secondaryContributorDecoder->GetLayeredRecoveryState()
                                       : LayeredRecoveryState::CONVERGED;
+    const bool secondaryTerminal =
+        m_secondaryContributorDecoder && m_secondaryContributorDecoder->IsTerminal();
     const auto mailboxDepth = m_secondaryContributorMailbox->Size();
     const auto result = m_pendingPrimaryContributors.CompleteOldest(
-        *m_secondaryContributorMailbox, *picture, recoveryFact, recoveryState);
+        *m_secondaryContributorMailbox, *picture, recoveryFact, recoveryState, secondaryTerminal);
     const bool mailboxContributorConsumed =
       m_secondaryContributorMailbox->Size() < mailboxDepth;
 
@@ -3243,6 +3280,32 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
         KODI_VIDEO_DIAGNOSTIC_LOG(
             LOGWARNING, "PLAYBACK-FEL primary pending invalidated reason=STALE_PENDING_PRIMARY");
         return VC_BUFFER;
+      case PendingPrimaryContributorQueue::CompleteResult::SECONDARY_TERMINAL:
+        if (m_secondaryContributorDecoder && head && headEpoch)
+          m_secondaryContributorDecoder->ForgetLayeredRecoveryFact(*head, *headEpoch);
+        if (IsEnhancementDecodeUnavailable())
+        {
+          // The enhancement decoder failed: the base layer is presented and
+          // the colour policy routes it without the residual.
+          picture->enhancementDecodeUnavailable = true;
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                                    "PLAYBACK-FEL decoded primary released sequence={} "
+                                    "timeline={} reason=ENHANCEMENT_DECODE_UNAVAILABLE fifoDepth={}",
+                                    head ? head->packetSequence : 0,
+                                    head ? head->timelineGeneration : 0,
+                                    m_pendingPrimaryContributors.Size());
+          m_secondaryInputsSincePending = 0;
+          return VC_PICTURE;
+        }
+        // The enhancement stream ended without this picture's layer. Retire
+        // it and keep FIFO order by evaluating the next head.
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                                  "PLAYBACK-FEL decoded primary released sequence={} timeline={} "
+                                  "reason=SECONDARY_STREAM_ENDED action=RETIRE",
+                                  head ? head->packetSequence : 0,
+                                  head ? head->timelineGeneration : 0);
+        picture->Reset();
+        continue;
       case PendingPrimaryContributorQueue::CompleteResult::COMPLETED:
         break;
     }
@@ -3268,6 +3331,68 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleaseCompletedPendingPrimary(
   return VC_PICTURE;
 }
 
+CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::ReleasePendingPrimariesAtEnd(
+    VideoPicture* picture)
+{
+  while (m_pendingPrimaryContributors.HasPending())
+  {
+    const std::size_t pendingBefore = m_pendingPrimaryContributors.Size();
+    const std::size_t mailboxBefore = m_secondaryContributorMailbox->Size();
+    const bool terminalBefore = m_secondaryContributorDecoder->IsTerminal();
+    if (!IsEnhancementDecodeUnavailable())
+    {
+      const auto finished = m_secondaryContributorDecoder->FinishStream();
+      if (finished != FFmpegSecondaryContributorDecoderStatus::READY &&
+          finished != FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED)
+        static_cast<void>(ObserveSecondaryContributorFailure());
+    }
+
+    const VCReturn released = ReleaseCompletedPendingPrimary(picture);
+    if (released == VC_PICTURE)
+      return VC_PICTURE;
+    // Stop only when neither decoder output, association nor FIFO
+    // resolution advanced. Every enhancement picture passes each step once.
+    if (m_pendingPrimaryContributors.Size() >= pendingBefore &&
+        m_secondaryContributorMailbox->Size() == mailboxBefore &&
+        m_secondaryContributorDecoder->IsTerminal() == terminalBefore)
+      return VC_BUFFER;
+  }
+
+  // An empty FIFO still ends enhancement input, so the secondary decoder's
+  // remaining output is released with the stream.
+  if (!IsEnhancementDecodeUnavailable())
+    static_cast<void>(m_secondaryContributorDecoder->FinishStream());
+  return VC_NONE;
+}
+
+bool CDVDVideoCodecFFmpeg::IsEnhancementDecodeUnavailable() const noexcept
+{
+  return m_secondaryContributorDecoder && m_secondaryContributorDecoder->HasFailedClosed();
+}
+
+bool CDVDVideoCodecFFmpeg::ObserveSecondaryContributorFailure()
+{
+  if (!IsEnhancementDecodeUnavailable())
+  {
+    // A lifecycle reset cleared the failure; a later one is reported again.
+    m_enhancementDecodeFailureReported = false;
+    return false;
+  }
+  if (m_enhancementDecodeFailureReported)
+    return true;
+
+  m_enhancementDecodeFailureReported = true;
+  // No enhancement picture follows until the next lifecycle reset, so every
+  // admitted source AU becomes primary-only rather than awaiting it.
+  m_packedP7InputAdmissions.MarkAllSecondaryConsumed();
+  m_packedP7InputAdmissions.PruneCompleted();
+  CLog::Log(LOGWARNING,
+            "PLAYBACK-FEL enhancement layer decode failed; presenting the Dolby Vision base "
+            "layer until the next seek or stream change (retained primaries={})",
+            m_pendingPrimaryContributors.Size());
+  return true;
+}
+
 CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
     VideoPicture* picture)
 {
@@ -3276,6 +3401,9 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecFFmpeg::FinalizePictureForOutput(
 
   if (!picture->sourceContributorIdentity.IsValid())
     return AllowsPrimaryOnlyPicturePublication(m_hints) ? VC_PICTURE : VC_ERROR;
+
+  if (RequiresExactEnhancementContributor(*picture) && IsEnhancementDecodeUnavailable())
+    picture->enhancementDecodeUnavailable = true;
 
   const bool requiresExactEnhancement = RequiresExactEnhancementContributor(*picture);
   const auto recoveryFact =

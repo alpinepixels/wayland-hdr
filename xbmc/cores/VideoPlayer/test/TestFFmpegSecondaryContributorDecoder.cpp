@@ -137,6 +137,8 @@ struct FakeFfmpegState
   std::deque<int> decoderReceiveResults;
   std::deque<AVFrame*> decoderFrames;
   bool produceFrameOnSuccessfulSend{false};
+  bool splitterEnded{false};
+  bool decoderEnded{false};
   int splitterFlushCount{0};
   int decoderFlushCount{0};
 };
@@ -146,6 +148,11 @@ FakeFfmpegState* g_fakeFfmpegState{nullptr};
 int FakeBsfSendPacket(AVBSFContext*, AVPacket* packet)
 {
   ++g_fakeFfmpegState->splitterSendCount;
+  if (!packet)
+  {
+    g_fakeFfmpegState->splitterEnded = true;
+    return 0;
+  }
   if (!g_fakeFfmpegState->splitterSendResults.empty())
   {
     const int result = g_fakeFfmpegState->splitterSendResults.front();
@@ -178,7 +185,7 @@ int FakeBsfSendPacket(AVBSFContext*, AVPacket* packet)
 int FakeBsfReceivePacket(AVBSFContext*, AVPacket* packet)
 {
   if (g_fakeFfmpegState->splitterOutputs.empty())
-    return AVERROR(EAGAIN);
+    return g_fakeFfmpegState->splitterEnded ? AVERROR_EOF : AVERROR(EAGAIN);
 
   AVPacket* output = g_fakeFfmpegState->splitterOutputs.front();
   g_fakeFfmpegState->splitterOutputs.pop_front();
@@ -190,6 +197,11 @@ int FakeBsfReceivePacket(AVBSFContext*, AVPacket* packet)
 int FakeCodecSendPacket(AVCodecContext*, const AVPacket* packet)
 {
   g_fakeFfmpegState->decoderPackets.emplace_back(packet);
+  if (!packet)
+  {
+    g_fakeFfmpegState->decoderEnded = true;
+    return 0;
+  }
   int result = 0;
   if (!g_fakeFfmpegState->decoderSendResults.empty())
   {
@@ -231,7 +243,7 @@ int FakeCodecReceiveFrame(AVCodecContext*, AVFrame* frame)
     av_frame_free(&decoded);
     return 0;
   }
-  return AVERROR(EAGAIN);
+  return g_fakeFfmpegState->decoderEnded ? AVERROR_EOF : AVERROR(EAGAIN);
 }
 
 void FakeBsfFlush(AVBSFContext*)
@@ -839,4 +851,91 @@ TEST(TestFFmpegSecondaryContributorDecoder, EnhancementConfigurationDeclaresNalL
   ASSERT_TRUE(firstVcl.has_value());
   EXPECT_EQ(firstVcl->nalType, kIdrWRadl);
   EXPECT_EQ(firstVcl->layerId, 1);
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, FinishStreamDrainsHeldOutputThenReportsEnd)
+{
+  SecondaryVideoContributorMailbox mailbox{29};
+  mailbox.SetMaximumDepth(1);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+
+  FakeFfmpegState state;
+  // Two decoded pictures the decoder only returns once its input ends.
+  state.decoderFrames.emplace_back(MakeFrame({670, 29}, 0).release());
+  state.decoderFrames.emplace_back(MakeFrame({671, 29}, 1).release());
+  g_fakeFfmpegState = &state;
+
+  // The mailbox holds one picture, so the end is not reached yet.
+  EXPECT_EQ(decoder.FinishStream(), FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED);
+  EXPECT_TRUE(decoder.HasInputEnded());
+  EXPECT_FALSE(decoder.HasStreamEnded());
+  EXPECT_FALSE(decoder.IsTerminal());
+  ASSERT_TRUE(state.splitterEnded);
+  ASSERT_TRUE(state.decoderEnded);
+
+  ASSERT_TRUE(mailbox.TakeExact({670, 29}).has_value());
+  EXPECT_EQ(decoder.FinishStream(), FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_TRUE(decoder.HasStreamEnded());
+  EXPECT_TRUE(decoder.IsTerminal());
+  EXPECT_FALSE(decoder.HasFailedClosed());
+  EXPECT_TRUE(mailbox.HasExact({671, 29}));
+  // The end is signalled once to each stage, and a repeat is a no-op.
+  EXPECT_EQ(state.splitterSendCount, 1);
+  EXPECT_EQ(state.decoderPackets.size(), 1U);
+  EXPECT_EQ(decoder.FinishStream(), FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_EQ(state.decoderPackets.size(), 1U);
+
+  // Input after the end belongs to the next stream, which a reset starts.
+  EXPECT_EQ(decoder.Submit(MakePacket({672, 29})),
+            FFmpegSecondaryContributorDecoderStatus::INVALID_PACKET);
+  decoder.Reset(30);
+  EXPECT_FALSE(decoder.HasInputEnded());
+  EXPECT_FALSE(decoder.IsTerminal());
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, NeedingInputIsNotTheEndOfTheStream)
+{
+  SecondaryVideoContributorMailbox mailbox{31};
+  mailbox.SetMaximumDepth(2);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+
+  FakeFfmpegState state;
+  state.decoderReceiveResults = {AVERROR(EAGAIN), AVERROR_EOF};
+  g_fakeFfmpegState = &state;
+
+  EXPECT_EQ(decoder.RetryPendingContributor(), FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_FALSE(decoder.HasStreamEnded());
+  // An end report the codec was never asked for does not end the stream.
+  EXPECT_EQ(decoder.RetryPendingContributor(), FFmpegSecondaryContributorDecoderStatus::READY);
+  EXPECT_FALSE(decoder.HasStreamEnded());
+  EXPECT_FALSE(decoder.IsTerminal());
+
+  g_fakeFfmpegState = nullptr;
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, FailureWhileFinishingIsTerminal)
+{
+  SecondaryVideoContributorMailbox mailbox{32};
+  mailbox.SetMaximumDepth(2);
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+
+  FakeFfmpegState state;
+  state.decoderReceiveResults = {AVERROR(EINVAL)};
+  g_fakeFfmpegState = &state;
+
+  EXPECT_EQ(decoder.FinishStream(), FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+  EXPECT_TRUE(decoder.HasFailedClosed());
+  EXPECT_FALSE(decoder.HasStreamEnded());
+  EXPECT_TRUE(decoder.IsTerminal());
+  EXPECT_EQ(decoder.FinishStream(), FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+
+  decoder.Reset(33);
+  EXPECT_FALSE(decoder.IsTerminal());
+
+  g_fakeFfmpegState = nullptr;
 }

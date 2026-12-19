@@ -533,6 +533,9 @@ struct VideoColorPolicyInput
 {
   const VideoSourceColorState& source;
   SourceScanMode scanMode{SourceScanMode::PROGRESSIVE};
+  //! False when the decoder could not decode a required enhancement layer for
+  //! this picture. The source still declares it; the route cannot use it.
+  bool enhancementLayerDecodable{true};
 };
 
 struct DisplayColorCapabilities

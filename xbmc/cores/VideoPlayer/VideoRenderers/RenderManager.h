@@ -1254,6 +1254,8 @@ protected:
     VideoPictureIdentity identity;
     uint64_t sourcePacketSequence{0};
     KODI::VIDEO::VideoDecoderRoute decoderRoute{KODI::VIDEO::VideoDecoderRoute::UNKNOWN};
+    // The decoder's per-picture fact that a required enhancement layer was undecodable.
+    bool enhancementDecodeUnavailable{false};
     RenderFrameHandle handle;
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> workTicket;
     // A PRESENT_CURRENT slot may hold one issued successor ticket for re-executing the same

@@ -390,6 +390,10 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Submi
     return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
   if (!m_splitter || !m_decoder || !packet)
     return FFmpegSecondaryContributorDecoderStatus::INVALID_PACKET;
+  // Input after the end of the stream belongs to a new stream, which starts
+  // only with a lifecycle reset.
+  if (m_splitterEndSignalled)
+    return FFmpegSecondaryContributorDecoderStatus::INVALID_PACKET;
   const auto* provenance = GetFFmpegVideoPacketProvenance(packet->opaque_ref);
   if (!provenance)
     return FFmpegSecondaryContributorDecoderStatus::INVALID_PACKET;
@@ -523,7 +527,15 @@ FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::Drain
       return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
 
     const int received = m_operations.codecReceiveFrame(m_decoder, frame.get());
-    if (received == AVERROR(EAGAIN) || received == AVERROR_EOF)
+    if (received == AVERROR_EOF)
+    {
+      // Only the decoder's own end report proves that no decoded picture
+      // remains. EAGAIN means more input is needed and is never an end.
+      if (m_decoderEndSignalled)
+        m_streamEnded = true;
+      return FFmpegSecondaryContributorDecoderStatus::READY;
+    }
+    if (received == AVERROR(EAGAIN))
       return FFmpegSecondaryContributorDecoderStatus::READY;
     if (received < 0)
       return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
@@ -732,6 +744,73 @@ FFmpegSecondaryContributorDecoder::RetryPendingContributor() noexcept
   return DrainDecodedFrames();
 }
 
+FFmpegSecondaryContributorDecoderStatus FFmpegSecondaryContributorDecoder::FinishStream() noexcept
+{
+  if (m_failedClosed)
+    return FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR;
+  if (m_streamEnded)
+    return FFmpegSecondaryContributorDecoderStatus::READY;
+  if (!m_splitter || !m_decoder)
+    return FFmpegSecondaryContributorDecoderStatus::INVALID_PACKET;
+
+  const auto delivered = DeliverPendingContributor();
+  if (delivered != FFmpegSecondaryContributorDecoderStatus::READY)
+    return delivered == FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED
+               ? delivered
+               : FailClosed(delivered);
+
+  // Every filtered packet the splitter already holds reaches the decoder
+  // before the splitter is told that its input has ended.
+  auto drained = Drain();
+  if (drained != FFmpegSecondaryContributorDecoderStatus::READY)
+    return drained;
+
+  if (!m_splitterEndSignalled)
+  {
+    const int sent = m_operations.bsfSendPacket(m_splitter, nullptr);
+    if (sent < 0 && sent != AVERROR_EOF)
+      return FailClosed(FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+    m_splitterEndSignalled = true;
+    m_bsfInputPending = true;
+    drained = Drain();
+    if (drained != FFmpegSecondaryContributorDecoderStatus::READY)
+      return drained;
+  }
+
+  if (!m_decoderEndSignalled)
+  {
+    // A decoder that is still full drains its decoded output first; the
+    // end signal is retried on the next call.
+    for (;;)
+    {
+      const int sent = m_operations.codecSendPacket(m_decoder, nullptr);
+      if (sent >= 0 || sent == AVERROR_EOF)
+        break;
+      if (sent != AVERROR(EAGAIN))
+        return FailClosed(FFmpegSecondaryContributorDecoderStatus::DECODER_ERROR);
+      const auto output = DrainDecodedFrames();
+      if (output == FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED)
+        return output;
+      if (output != FFmpegSecondaryContributorDecoderStatus::READY)
+        return FailClosed(output);
+    }
+    m_decoderEndSignalled = true;
+  }
+
+  const auto output = DrainDecodedFrames();
+  if (output == FFmpegSecondaryContributorDecoderStatus::READY ||
+      output == FFmpegSecondaryContributorDecoderStatus::OUTPUT_BACKPRESSURED)
+    return output;
+  return FailClosed(output);
+}
+
+void FFmpegSecondaryContributorDecoder::ClearEndOfStream() noexcept
+{
+  m_splitterEndSignalled = false;
+  m_decoderEndSignalled = false;
+  m_streamEnded = false;
+}
+
 std::optional<SecondaryVideoContributorFrame>
 FFmpegSecondaryContributorDecoder::TakeContributor()
 {
@@ -748,6 +827,7 @@ void FFmpegSecondaryContributorDecoder::Reset(uint64_t activeTimelineGeneration)
   m_inputsSinceReset = 0;
   m_bsfInputPending = false;
   m_failedClosed = false;
+  ClearEndOfStream();
   InvalidateLayeredRecoveryFacts();
   m_displayAssociation.Restart();
   const uint64_t invalidationTimeline = activeTimelineGeneration != 0
@@ -772,6 +852,7 @@ void FFmpegSecondaryContributorDecoder::SetActiveTimeline(uint64_t activeTimelin
   m_inputsSinceReset = 0;
   m_bsfInputPending = false;
   m_failedClosed = false;
+  ClearEndOfStream();
   InvalidateLayeredRecoveryFacts();
   m_displayAssociation.Restart();
   static_cast<void>(m_mailbox.SetActiveTimelineGeneration(activeTimelineGeneration));

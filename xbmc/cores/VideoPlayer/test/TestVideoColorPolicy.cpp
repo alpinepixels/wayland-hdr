@@ -1574,6 +1574,30 @@ TEST(TestVideoColorPolicy, Profile7ResidualUsesQualifiedFelOnlyWhenRendererAdver
   EXPECT_EQ(fallback.processing.dynamicMetadata, DynamicMetadataMode::NONE);
 }
 
+TEST(TestVideoColorPolicy, Profile7UndecodableEnhancementLayerFallsBackToBaseLayer)
+{
+  auto source = WithRequiredProfile7FelNlq(Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7));
+  source.dolbyVision->enhancementLayerPresent = true;
+  ASSERT_TRUE(source.IsStructurallyValid());
+  auto renderer = Renderer();
+  renderer.dolbyVision = DolbyVisionProcessingCapability::RESIDUAL_FEL;
+
+  // The source still declares its residual; only the decoder fact differs.
+  const auto result = ResolveVideoColorPolicy({source, SourceScanMode::PROGRESSIVE, false},
+                                              renderer, HdrDisplay(), Settings());
+  EXPECT_EQ(result.disposition, PolicyDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.execution, ColorExecutionDisposition::SAFE_FALLBACK);
+  EXPECT_EQ(result.reason, PolicyReason::DV_BASE_LAYER_FALLBACK);
+  EXPECT_EQ(result.desiredOutput.encoding, OutputEncoding::PQ_BT2020);
+  EXPECT_EQ(result.processing.dolbyVisionReshape, DolbyVisionReshapeMode::NONE);
+
+  // Without a proven base layer there is nothing safe to present.
+  source.dolbyVision->baseLayerCompatibility = DolbyVisionBaseLayerCompatibility::UNPROVEN;
+  const auto rejected = ResolveVideoColorPolicy({source, SourceScanMode::PROGRESSIVE, false},
+                                                renderer, HdrDisplay(), Settings());
+  EXPECT_EQ(rejected.reason, PolicyReason::DV_RESIDUAL_REQUIRED);
+}
+
 TEST(TestVideoColorPolicy, Profile7MelUsesQualifiedSingleLayerReshape)
 {
   auto source = Source(VideoSourceClassification::DOLBY_VISION_PROFILE_7);

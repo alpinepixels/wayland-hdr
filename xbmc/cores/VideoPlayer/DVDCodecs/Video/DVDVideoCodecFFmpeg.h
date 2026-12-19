@@ -99,6 +99,13 @@ public:
   [[nodiscard]] CDVDVideoCodec::VCReturn FinalizePictureForOutput(VideoPicture* picture);
   [[nodiscard]] CDVDVideoCodec::VCReturn ReleaseCompletedPendingPrimary(
       VideoPicture* picture);
+  //! Release retained primaries once enhancement input has ended. Never
+  //! waits: a head whose enhancement can no longer arrive is resolved.
+  [[nodiscard]] CDVDVideoCodec::VCReturn ReleasePendingPrimariesAtEnd(VideoPicture* picture);
+  //! \return true when the secondary decoder has failed closed for this
+  //! stream; the first observation is reported and ends secondary input.
+  bool ObserveSecondaryContributorFailure();
+  [[nodiscard]] bool IsEnhancementDecodeUnavailable() const noexcept;
   void InvalidatePendingPrimaryContributors(
       uint64_t activeTimelineGeneration,
       KODI::VIDEO::VideoLifecycleTransitionReason reason);
@@ -154,6 +161,7 @@ protected:
   PendingPrimaryContributorQueue m_pendingPrimaryContributors;
   std::optional<FFmpegSecondaryContributorDecoderStatus> m_secondaryContributorFailure;
   bool m_secondaryContributorAssociationLogged{false};
+  bool m_enhancementDecodeFailureReported{false};
   uint64_t m_secondaryInputsSincePending{0};
   bool m_primaryDrainDeferredLogged{false};
   bool m_primaryP7FilterFailed{false};
