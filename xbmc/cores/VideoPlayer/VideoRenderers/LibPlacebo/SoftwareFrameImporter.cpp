@@ -889,6 +889,8 @@ LibplaceboOperationStatus CSoftwareFrameImporter::Retire(LibplaceboImportedResou
 LibplaceboOperationStatus CSoftwareFrameImporter::DrainReusableTextures(
     const LibplaceboBackendSnapshot& backend)
 {
+  if (m_reusableTextures.empty())
+    return LibplaceboOperationStatus::SUCCESS;
   if (!backend.IsReady())
     return LibplaceboOperationStatus::STALE_CONTEXT;
 

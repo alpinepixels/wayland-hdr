@@ -297,6 +297,12 @@ public:
   //! Owner-thread retirement observation. A false result keeps this graph and its
   //! producer/backend alive for the existing detach retry.
   [[nodiscard]] bool CanRetireBackend() const noexcept;
+  //! Owner-thread retirement step. Succeeds only when CanRetireBackend() holds and the
+  //! idle plane textures the software importer keeps between frames have been destroyed
+  //! against this graph's backend. Those textures have no implicit destruction path, so
+  //! this must run before the graph is reset. A false result keeps the graph alive for
+  //! the caller's existing retry.
+  [[nodiscard]] bool RetireBackendResources() noexcept;
   //! Terminal device-loss route. Retains the graph/backend owner while invalidating
   //! every wrapped native allocation under the exact device-loss authority.
   [[nodiscard]] bool AbandonLibplaceboImagesForDeviceLoss(

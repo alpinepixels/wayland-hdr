@@ -4932,6 +4932,83 @@ TEST_F(VulkanNativeRuntimeBuilderTest, PqReplacementDrainsMailboxAndAcquireIndep
   EXPECT_EQ(state.presents, 1U);
 }
 
+namespace
+{
+class DrainRecordingSoftwareImporter final : public KODI::VIDEO::LIBPLACEBO::ILibplaceboFrameImporter
+{
+public:
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind Kind() const override
+  {
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImporterKind::SOFTWARE;
+  }
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission CanImport(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest&) const override
+  {
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportAdmission::INVALID_REQUEST;
+  }
+  KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportResult Import(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboFrameImportRequest&) override
+  {
+    return {KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::INVALID_REQUEST, std::nullopt};
+  }
+  KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus Retire(
+      KODI::VIDEO::LIBPLACEBO::LibplaceboImportedResourceBundle&,
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot&) override
+  {
+    return KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+  }
+  KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus DrainReusableTextures(
+      const KODI::VIDEO::LIBPLACEBO::LibplaceboBackendSnapshot& backend) override
+  {
+    ++drains;
+    lastBackendReady = backend.IsReady();
+    return drainResult;
+  }
+
+  int drains{};
+  bool lastBackendReady{};
+  KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus drainResult{
+      KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS};
+};
+} // namespace
+
+TEST_F(VulkanNativeRuntimeBuilderTest, VideoGraphRetirementDrainsSoftwareImporterPool)
+{
+  TEST::NativeGraphState state;
+  auto runtimeResult = TEST::BuildGuiOnlyRuntime(state);
+  ASSERT_TRUE(runtimeResult.Succeeded());
+  auto& runtime = *runtimeResult.bundle;
+  ASSERT_TRUE(runtime.CommitPresentation(nullptr).Succeeded());
+  ASSERT_TRUE(runtime.Activate());
+
+  VideoGraphAttachState attachState;
+  struct AttachStateReset
+  {
+    ~AttachStateReset() { g_videoGraphAttachState = nullptr; }
+  } attachStateReset;
+  g_videoGraphAttachState = &attachState;
+  auto graphRequest = VideoGraphAttachRequest();
+  graphRequest.targetPoolCapacity = 2;
+  auto [graphStatus, graph] = VulkanRuntimeVideoGraph::Create(
+      {*runtime.Foundation(), std::move(graphRequest), runtime.Generation(), runtime.OutputPolicy()});
+  ASSERT_EQ(graphStatus, VulkanRuntimeVideoGraphStatus::SUCCESS);
+  ASSERT_NE(graph, nullptr);
+  auto importerOwner = std::make_unique<DrainRecordingSoftwareImporter>();
+  auto* const importer = importerOwner.get();
+  TEST::VulkanRuntimeVideoGraphTestAccess::SetSoftwareImporter(*graph, std::move(importerOwner));
+  ASSERT_TRUE(graph->CanRetireBackend());
+
+  // A pool that cannot be drained keeps the graph alive for the owner's retry.
+  importer->drainResult = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::STALE_CONTEXT;
+  EXPECT_FALSE(graph->RetireBackendResources());
+  EXPECT_EQ(importer->drains, 1);
+
+  importer->drainResult = KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+  EXPECT_TRUE(graph->RetireBackendResources());
+  EXPECT_EQ(importer->drains, 2);
+  EXPECT_TRUE(importer->lastBackendReady);
+}
+
 TEST_F(VulkanNativeRuntimeBuilderTest,
      DeferredJoinedSourceRetainsExactTicketUntilSchedulerRetirement)
 {

@@ -567,6 +567,30 @@ TEST_F(SoftwareFrameImporterTest, ReusesOnlyAfterImporterRetirement)
   EXPECT_EQ(g_upload.destroyCalls, 1);
 }
 
+TEST_F(SoftwareFrameImporterTest, DrainOfEmptyPoolNeedsNoBackend)
+{
+  CSoftwareFrameImporter importer{1, UploadApi()};
+  EXPECT_EQ(importer.DrainReusableTextures(LibplaceboBackendSnapshot{}),
+            LibplaceboOperationStatus::SUCCESS);
+
+  PictureFixture fixture;
+  fixture.Configure(AV_PIX_FMT_GRAY8);
+  auto imported = importer.Import(Request(fixture.picture));
+  ASSERT_EQ(imported.status, LibplaceboOperationStatus::SUCCESS);
+  ASSERT_TRUE(imported.imported);
+  ASSERT_EQ(importer.Retire(*imported.imported, Backend()), LibplaceboOperationStatus::SUCCESS);
+  ASSERT_EQ(importer.ReusableTextureCount(), 1U);
+
+  // A pooled texture is only destroyed against a ready backend.
+  EXPECT_EQ(importer.DrainReusableTextures(LibplaceboBackendSnapshot{}),
+            LibplaceboOperationStatus::STALE_CONTEXT);
+  EXPECT_EQ(importer.ReusableTextureCount(), 1U);
+  EXPECT_EQ(g_upload.destroyCalls, 0);
+  ASSERT_EQ(importer.DrainReusableTextures(Backend()), LibplaceboOperationStatus::SUCCESS);
+  EXPECT_EQ(importer.ReusableTextureCount(), 0U);
+  EXPECT_EQ(g_upload.destroyCalls, 1);
+}
+
 TEST_F(SoftwareFrameImporterTest, ExactYuvPlaneAllocationClassesAreReused)
 {
   CSoftwareFrameImporter importer{2, UploadApi()};

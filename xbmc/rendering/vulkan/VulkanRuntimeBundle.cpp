@@ -2639,7 +2639,7 @@ bool VulkanRuntimeBundle::DetachVideoGraph() noexcept
   // The producer's exact libplacebo wrappers may retain host-side image-view
   // references after GPU completion. Keep the graph/coordinator owned until
   // each exact released texture reports destruction-ready.
-  if (!graph->CanRetireBackend())
+  if (!graph->RetireBackendResources())
     return false;
   if (m_frameCoordinator && m_frameCoordinator->HasPendingVideoGraphAttachment())
   {
@@ -6295,7 +6295,13 @@ bool VulkanRuntimeBundle::FinalizeForTerminalShutdown(
   if (authority.Disposition() == VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN &&
       m_native.video && !m_native.video->AbandonLibplaceboImagesForDeviceLoss(authority))
     return false;
-  if (m_native.video && !m_native.video->CanRetireBackend())
+  // After proven device loss this path issues no libplacebo operation, so the
+  // graph's idle importer textures are left to the backend's own teardown.
+  const bool deviceLost =
+      authority.Disposition() == VulkanTerminalDeviceTeardownDisposition::DEVICE_LOST_PROVEN;
+  if (m_native.video &&
+      !(deviceLost ? m_native.video->CanRetireBackend()
+                   : m_native.video->RetireBackendResources()))
     return false;
 
   // Drop borrowers first. Their destructors may contain submitted work, but the exact terminal
@@ -6354,7 +6360,7 @@ bool VulkanRuntimeBundle::BeginRetire() noexcept
     // wrapper host readiness. A busy pl_tex keeps the runtime owner intact for
     // its next normal retirement progression; it cannot reopen admission.
     m_native.video->SetAcceptingNewWork(false);
-    if (!m_native.video->CanRetireBackend())
+    if (!m_native.video->RetireBackendResources())
       return false;
   }
   m_state = VulkanRuntimeState::RETIRING;

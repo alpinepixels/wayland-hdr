@@ -299,6 +299,21 @@ bool VulkanRuntimeVideoGraph::CanRetireBackend() const noexcept
          !m_producer->JoinedReadyTicket() && m_producer->CanShutdownBackend();
 }
 
+bool VulkanRuntimeVideoGraph::RetireBackendResources() noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer)
+    return false;
+  if (m_deferredJoinedSource || !m_retainedJoinedSources.empty() ||
+      m_producer->JoinedReadyTicket() || !m_producer->CanShutdownBackend())
+    return false;
+  // Every imported frame has retired, so the pool holds only idle textures, and no new
+  // frame can be imported once the caller has stopped accepting work.
+  return !m_softwareImporter ||
+         m_softwareImporter->DrainReusableTextures(m_producer->Backend().Snapshot()) ==
+             KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus::SUCCESS;
+}
+
 bool VulkanRuntimeVideoGraph::AbandonLibplaceboImagesForDeviceLoss(
     const VulkanTerminalDeviceTeardownAuthority& authority) noexcept
 {
