@@ -37440,7 +37440,9 @@ public:
     else
       ::unsetenv("KODI_VULKAN_LINEAR_FP16");
   }
-  void Disable() { ::unsetenv("KODI_VULKAN_LINEAR_FP16"); }
+  // An unset variable defers to the SDR output colour format setting, whose Auto selects
+  // linear FP16. Disabling must therefore request the standard format explicitly.
+  void Disable() { ::setenv("KODI_VULKAN_LINEAR_FP16", "0", 1); }
 
 private:
   std::optional<std::string> m_previous;
