@@ -67,12 +67,7 @@ bool CImageLoader::DoWork()
   {
     // direct route - load the image
     auto start = std::chrono::steady_clock::now();
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-    const char* recoveryProbe = std::getenv("KODI_ARTWORK_RECOVERY_PROBE");
-    const bool diagnostic = recoveryProbe && std::strcmp(recoveryProbe, "1") == 0;
-#else
     constexpr bool diagnostic = false;
-#endif
     const char* encodedOwnership = std::getenv("KODI_ARTWORK_ENCODED_OWNERSHIP");
     const char* singleDecode = std::getenv("KODI_ARTWORK_SINGLE_DECODE");
     const bool retainWithoutProbe = (!encodedOwnership || std::strcmp(encodedOwnership, "1") == 0) &&

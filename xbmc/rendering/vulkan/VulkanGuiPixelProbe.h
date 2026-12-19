@@ -77,44 +77,6 @@ struct VulkanGuiPixelProbeResult
   bool submissionAttempted{};
 };
 
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-[[nodiscard]] float VulkanGuiBinary16ToFloat(uint16_t bits) noexcept;
-[[nodiscard]] bool VulkanGuiPixelProbeEnabled() noexcept;
-class VulkanGuiPixelProbe final : public VulkanDeferredRetirementItem
-{
-public:
-  VulkanGuiPixelProbe() = default;
-  ~VulkanGuiPixelProbe() override;
-  VulkanGuiPixelProbe(const VulkanGuiPixelProbe&) = delete;
-  VulkanGuiPixelProbe& operator=(const VulkanGuiPixelProbe&) = delete;
-
-  [[nodiscard]] VulkanGuiPixelProbeResult Read(VulkanOffscreenTarget& target,
-                                               VulkanCommandPool& commands,
-                                               VulkanCompletionAuthority& completion,
-                                               const GraphicsExecutionContextIdentity& identity,
-                                               uint32_t x,
-                                               uint32_t y,
-                                               uint64_t timeoutNanoseconds,
-                                               VulkanGuiPixelProbeNativeApi api = {}) noexcept;
-  [[nodiscard]] VulkanGuiPixelProbeResult Poll(
-      VulkanOffscreenTarget& target,
-      VulkanCommandPool& commands,
-      const GraphicsExecutionContextIdentity& identity) noexcept;
-  void AbandonForDeviceTeardown() noexcept override;
-
-private:
-  void Reset() noexcept;
-  VkDevice m_device{};
-  VkBuffer m_buffer{};
-  VkDeviceMemory m_memory{};
-  VkDeviceSize m_allocationSize{};
-  bool m_coherent{};
-  VulkanOffscreenTransaction m_transaction;
-  VulkanCompletionToken m_token;
-  VulkanGuiPixelProbeNativeApi m_api;
-  [[nodiscard]] VulkanGuiPixelProbeResult ReadMapped(VulkanOffscreenTarget& target) noexcept;
-};
-#else
 [[nodiscard]] inline bool VulkanGuiPixelProbeEnabled() noexcept
 {
   return false;
@@ -142,5 +104,4 @@ public:
   }
   void AbandonForDeviceTeardown() noexcept override {}
 };
-#endif
 } // namespace KODI::RENDERING::VULKAN

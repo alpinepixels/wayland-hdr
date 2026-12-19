@@ -173,12 +173,7 @@ AcquireCanonicalVulkanLease(std::string& error)
 
 [[nodiscard]] bool PackedP7PacketDiagnosticsEnabled()
 {
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-  static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_PACKET_NALS") != nullptr;
-  return enabled;
-#else
   return false;
-#endif
 }
 
 [[nodiscard]] int HvccNalLengthSize(const AVCodecParameters* parameters)
@@ -1299,12 +1294,7 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo& hints, CDVDCodecOptions& options
   }
   m_secondaryContributorProductionEnabled = false;
   const bool primaryOnly = IsPrimaryOnlyDecodeIntent(hints);
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-  m_diagnosticP7SoftwarePrimary = ShouldForcePackedP7SoftwarePrimary(
-      hints, std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr);
-#else
   m_diagnosticP7SoftwarePrimary = false;
-#endif
   const bool codecRequiresSoftware = (hints.codecOptions & CODEC_FORCE_SOFTWARE) != 0 ||
                                      m_diagnosticP7SoftwarePrimary;
   // Format negotiation and decode-failure handling read the same per-instance answer.

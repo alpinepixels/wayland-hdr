@@ -26,12 +26,7 @@ namespace
 {
 [[nodiscard]] bool PackedP7PacketDiagnosticsEnabled()
 {
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-  static const bool enabled = std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_PACKET_NALS") != nullptr;
-  return enabled;
-#else
   return false;
-#endif
 }
 
 void LogSecondaryPacketNals(const AVPacket& packet,

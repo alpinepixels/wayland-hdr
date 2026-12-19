@@ -45,9 +45,6 @@ if(CORE_SYSTEM_NAME STREQUAL linux)
   list(APPEND SOURCES TestVulkanGuiGeometryBuffer.cpp TestVulkanGuiGeometryArena.cpp TestVulkanGuiPipelineSet.cpp
        TestVulkanGuiOffscreenDraw.cpp TestVulkanGuiTextureSourceSnapshot.cpp
        TestVulkanGuiTextureResolver.cpp TestVulkanGuiWorkingTarget.cpp)
-  if(ENABLE_VULKAN_QUALIFICATION)
-    list(APPEND SOURCES TestVulkanGuiPixelProbe.cpp)
-  endif()
   list(APPEND SOURCES TestVulkanGuiTargetPool.cpp)
   list(APPEND SOURCES TestVulkanCompositionTargetPool.cpp)
   list(APPEND SOURCES TestVulkanGuiLiveTextureAssociation.cpp)

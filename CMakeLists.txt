@@ -5,16 +5,6 @@ endif()
 
 project(kodi LANGUAGES CXX C ASM)
 
-option(ENABLE_VULKAN_QUALIFICATION
-       "Build Vulkan-only qualification probes and fault injection (not for production)" OFF)
-
-if(ENABLE_VULKAN_QUALIFICATION)
-  # VulkanGuiPixelProbe has a different implementation in qualification builds.
-  # Keep that definition uniform for every Kodi translation unit that includes
-  # its public header, including test and helper targets in nested directories.
-  add_compile_definitions(KODI_VULKAN_QUALIFICATION_BUILD=1)
-endif()
-
 if(POLICY CMP0069)
   set(CMAKE_POLICY_DEFAULT_CMP0069 NEW)
   cmake_policy(SET CMP0069 NEW)

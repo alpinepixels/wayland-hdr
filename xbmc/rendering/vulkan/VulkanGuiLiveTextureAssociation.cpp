@@ -191,17 +191,7 @@ public:
       };
       if (pending())
       {
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-        // Opt-in qualification: inject one terminal demand failure per process.
-        static std::atomic_bool injected{false};
-        const char* inject = std::getenv("KODI_ARTWORK_RECOVERY_FAIL_ONCE");
-        const bool fail = m_demand && inject && std::strcmp(inject, "1") == 0 &&
-                          !injected.exchange(true, std::memory_order_relaxed);
-        if (fail)
-          CLog::Log(LOGINFO, "ARTWORK_RELOAD op=injected_failure id={}", id);
-#else
         constexpr bool fail = false;
-#endif
         auto recovered = fail ? nullptr : CTexture::RecoverEncodedArtwork(m_owner);
         const auto pixels = m_snapshot->Pixels();
         const auto extent = m_snapshot->Extent();
@@ -318,55 +308,9 @@ RecoveryAdmission SubmitArtworkRecoveryProbe(VulkanGuiArtworkRecoveryRequest& re
 std::shared_ptr<VulkanGuiArtworkRecoveryRequest> PrepareArtworkRecoveryProbe(
     const CTexture& texture, const std::shared_ptr<const VulkanGuiTextureSourceSnapshot>& snapshot)
 {
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-  const char* enabled = std::getenv("KODI_ARTWORK_ASYNC_RECOVERY_PROBE");
-  if (!enabled || std::strcmp(enabled, "1") != 0 || !snapshot->HasEncodedRecovery())
-    return {};
-  auto owner = texture.AcquireEncodedArtworkRecovery();
-  if (!owner || !snapshot->HasValidMetadata() ||
-      snapshot->ExpectedPixelBytes() > VulkanGuiArtworkRecoveryBudget::MAX_BYTES)
-    return {};
-  auto observation = texture.RecoveryObservationToken();
-  if (observation.expired())
-    return {};
-  auto completion = std::make_shared<VulkanGuiArtworkRecoveryCompletion>(std::move(observation));
-  auto request = std::make_shared<VulkanGuiArtworkRecoveryRequest>(
-      VulkanGuiArtworkRecoveryRequest{std::move(owner), snapshot, std::move(completion)});
-  const char* encodedOnly = std::getenv("KODI_ARTWORK_ENCODED_ONLY_RECAPTURE_PROBE");
-  if (encodedOnly && std::strcmp(encodedOnly, "1") == 0)
-  {
-    auto captured = CaptureVulkanGuiTextureSourceSnapshot(texture, true);
-    const auto& recaptured = captured.snapshot;
-    if (captured.status != VulkanGuiTextureSourceSnapshotStatus::SUCCESS ||
-        recaptured.HasDecodedPixels() || !recaptured.HasEncodedRecovery() ||
-        !recaptured.HasValidMetadata() ||
-        recaptured.ExpectedPixelBytes() != snapshot->ExpectedPixelBytes() ||
-        recaptured.Format() != snapshot->Format() ||
-        recaptured.Extent().width != snapshot->Extent().width ||
-        recaptured.Extent().height != snapshot->Extent().height ||
-        recaptured.SamplingPolicy() != snapshot->SamplingPolicy() ||
-        !(recaptured.SourceColorDomain() == snapshot->SourceColorDomain()))
-    {
-      CLog::Log(LOGINFO, "ARTWORK_ENCODED_ONLY_RECAPTURE op=rejected id={}",
-                snapshot->Identity());
-      return {};
-    }
-    // Preserve the original resolver identity, not the temporary recapture identity.
-    auto authenticated = snapshot->AuthenticatedMetadata();
-    if (!authenticated)
-      return {};
-    request->decodeSource = std::make_shared<const VulkanGuiTextureSourceSnapshot>(
-        std::move(*authenticated));
-    CLog::Log(LOGINFO, "ARTWORK_ENCODED_ONLY_RECAPTURE op=capture id={} recapture={} bytes={}",
-              snapshot->Identity(), request->decodeSource->Identity(),
-              request->decodeSource->ExpectedPixelBytes());
-  }
-  return request;
-#else
   static_cast<void>(texture);
   static_cast<void>(snapshot);
   return {};
-#endif
 }
 
 const char* SnapshotStatusName(VulkanGuiTextureSourceSnapshotStatus status) noexcept
@@ -629,28 +573,6 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveDemand(
   DrainRecovery(entry);
   // Qualification-only forced misses exercise owner/worker/upload recovery after an exact GPU
   // eviction. Normal builds cannot activate this path through the environment.
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-  // Do not revoke the source, evict other entries, or break a live draw lease.
-  // One forced miss per source and at most twelve per association lifetime.
-  static const bool forceMiss = [] {
-    const char* value = std::getenv("KODI_ARTWORK_DEMAND_FORCE_MISS");
-    return value && std::strcmp(value, "1") == 0;
-  }();
-  if (forceMiss && m_recoveryAdmissionOpen && entry.demandRecovery &&
-      !entry.snapshot->HasDecodedPixels() && !entry.recovery &&
-      !entry.qualificationMissIssued && m_qualificationMisses < 12 &&
-      m_resolver->EvictForRecoveryQualification(entry.snapshot->Identity()))
-  {
-    entry.qualificationMissIssued = true;
-    ++m_qualificationMisses;
-    try
-    {
-      CLog::Log(LOGINFO, "ARTWORK_DEMAND_RECOVERY op=forced_miss id={} ordinal={}",
-                entry.snapshot->Identity(), m_qualificationMisses);
-    }
-    catch (...) {}
-  }
-#endif
   const auto resolve = [&]() {
     return allowPendingDependency ? m_resolver->ResolveForDraw(entry.snapshot)
                                   : m_resolver->Resolve(entry.snapshot);
@@ -941,12 +863,7 @@ VulkanGuiTextureResolveResult VulkanGuiLiveTextureAssociation::ResolveInternal(
       const auto admission = SubmitArtworkRecoveryProbe(*request);
       if (admission == RecoveryAdmission::SUBMITTED)
       {
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-        const char* uploadProbe = std::getenv("KODI_ARTWORK_RECOVERED_UPLOAD_PROBE");
-        request->uploadProbe = uploadProbe && std::strcmp(uploadProbe, "1") == 0;
-#else
         request->uploadProbe = false;
-#endif
         entry.recovery = std::move(request);
       }
       else if (admission == RecoveryAdmission::DEFERRED &&

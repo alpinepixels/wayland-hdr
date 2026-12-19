@@ -161,10 +161,6 @@ list(APPEND HEADERS VulkanCompletedVideoTarget.h VulkanCompletedVideoTargetPubli
                     VulkanLibplaceboProducerBundle.h VulkanRuntimeVideoGraphProvider.h
                     VulkanOperationOrderGate.h)
 
-if(ENABLE_VULKAN_QUALIFICATION)
-  list(APPEND SOURCES VulkanGuiPixelProbe.cpp)
-endif()
-
 core_add_library(rendering_vulkan)
 
 if(CORE_SYSTEM_NAME STREQUAL linux)

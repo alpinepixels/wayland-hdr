@@ -25,12 +25,7 @@ struct OpenGLRenderTransaction
 
 bool DiagnosticGpuFinishEnabled()
 {
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-  const char* value = std::getenv("KODI_STAGE5_DIAGNOSTIC_GL_FINISH");
-  return value != nullptr && std::string_view{value} == "1";
-#else
   return false;
-#endif
 }
 
 bool Prepare(void*, void** transaction)

@@ -206,13 +206,7 @@ std::unique_ptr<CDVDVideoCodec> CDVDFactoryCodec::CreateVideoCodec(CDVDStreamInf
       return nullptr;
     }
 
-#if defined(KODI_VULKAN_QUALIFICATION_BUILD)
-    const bool diagnosticP7SoftwarePrimary =
-        CDVDVideoCodecFFmpeg::ShouldForcePackedP7SoftwarePrimary(
-            hint, std::getenv("KODI_STAGE5_DIAGNOSTIC_P7_SOFTWARE_PRIMARY") != nullptr);
-#else
     constexpr bool diagnosticP7SoftwarePrimary = false;
-#endif
     const auto committedSession = graphicsAuthority ? graphicsAuthority->Snapshot() : std::nullopt;
     if (!committedSession || !CServiceBroker::GetWinSystem() ||
         !IsGraphicsSessionConsistentWithWindowSystem(*CServiceBroker::GetWinSystem(),
