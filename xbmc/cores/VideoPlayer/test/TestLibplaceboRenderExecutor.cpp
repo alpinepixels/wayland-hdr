@@ -1194,7 +1194,7 @@ TEST(LibplaceboRenderExecutorTest, CompositionRejectsForeignDestinationBeforeWor
   const auto result = executor.ExecutePrimary(
       scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
       scene.request.identity, scene.resources.primary, QualifiedVideoExecution::Process(scene.request),
-      {}, nullptr, nullptr, &composition);
+      {}, nullptr, &composition);
   EXPECT_EQ(result.status, LibplaceboOperationStatus::INVALID_REQUEST);
   EXPECT_EQ(result.rejectionPredicate, "COMPOSITION_DESTINATION_MISMATCH");
   EXPECT_EQ(g_render.renders, 0U);
@@ -1216,7 +1216,7 @@ TEST(LibplaceboRenderExecutorTest, CompositionRejectsUnadmittedGuiBeforeRender)
   const auto result = executor.ExecutePrimary(
       scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
       scene.request.identity, scene.resources.primary, QualifiedVideoExecution::Process(scene.request),
-      {}, nullptr, nullptr, &composition);
+      {}, nullptr, &composition);
   EXPECT_EQ(result.status, LibplaceboOperationStatus::INVALID_REQUEST);
   EXPECT_EQ(result.rejectionPredicate, "COMPOSITION_EXECUTION_NOT_EXACT");
   EXPECT_EQ(g_render.compositionAdmissions, 1U);
@@ -1239,7 +1239,7 @@ TEST(LibplaceboRenderExecutorTest, MissingCompositionHookRetainsIssuedCompletion
   const auto result = executor.ExecutePrimary(
       scene.backend, scene.core, completion, scene.slots, *scene.target, scene.slot,
       scene.request.identity, scene.resources.primary, QualifiedVideoExecution::Process(scene.request),
-      {}, nullptr, nullptr, &composition);
+      {}, nullptr, &composition);
   EXPECT_EQ(g_render.compositionAdmissions, 1U);
   EXPECT_EQ(g_render.renders, 1U);
   EXPECT_EQ(g_render.executionFinalizes, 1U);

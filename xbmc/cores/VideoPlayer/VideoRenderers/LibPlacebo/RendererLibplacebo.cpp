@@ -102,7 +102,6 @@ using KODI::VIDEO::LIBPLACEBO::CLibplaceboGpuStageFenceTrace;
 using KODI::VIDEO::LIBPLACEBO::CVaapiDmaBufExportAdapter;
 using KODI::VIDEO::LIBPLACEBO::CWaylandOpenGLLibplaceboContextAdapter;
 using KODI::VIDEO::LIBPLACEBO::CreateOpenGLLibplaceboBackendBundle;
-using KODI::VIDEO::LIBPLACEBO::CreateOpenGLLibplaceboFelQ1ExecutionApi;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetRequest;
 using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetStatus;
 using KODI::VIDEO::LIBPLACEBO::CLibplaceboPresentationLayoutOwner;
@@ -1957,12 +1956,10 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
     if (residualFel)
       LogStage5VisibleTarget(graph, "before-realization", handle);
 
-    static const auto felQ1ExecutionApi = CreateOpenGLLibplaceboFelQ1ExecutionApi();
-
     const auto render = graph.executor->ExecutePrimary(
         *graph.backend, *graph.core, *graph.completionProvider, *graph.slots,
         target, slot, staged->picture->identity, staged->primary, execution,
-        fieldRealization, graph.gpuStageFences.get(), &felQ1ExecutionApi);
+        fieldRealization, graph.gpuStageFences.get());
 
     KODI::VIDEO::FelVideoCapture::GetInstance().ObserveRenderResult(
         staged->picture->identity, target.Descriptor().identity.targetGeneration,
@@ -2169,7 +2166,6 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
           // exact lifetime borrow for the GPU issue below.
         }
 
-        static const auto felQ1ExecutionApi = CreateOpenGLLibplaceboFelQ1ExecutionApi();
         const auto render =
             graph.executor->ExecutePrimary(
                 *graph.backend,
@@ -2182,8 +2178,7 @@ StandaloneTargetRealizationResult RealizeStandaloneTarget(
                 retainedSnapshot->resources.primary,
                 execution,
                 fieldRealization,
-                graph.gpuStageFences.get(),
-                &felQ1ExecutionApi);
+                graph.gpuStageFences.get());
 
         KODI::VIDEO::FelVideoCapture::GetInstance().ObserveRenderResult(
             *retainedIdentity, target.Descriptor().identity.targetGeneration,

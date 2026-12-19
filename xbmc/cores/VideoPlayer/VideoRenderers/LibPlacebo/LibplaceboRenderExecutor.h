@@ -4,10 +4,11 @@
 #include "LibplaceboCompletion.h"
 #include "LibplaceboRenderCore.h"
 #include "LibplaceboRenderParamsBuilder.h"
-#include "LibplaceboFelQ1Diagnostic.h"
 #include "LibplaceboRenderWork.h"
 #include "LibplaceboSourceFrameBuilder.h"
 #include "LibplaceboTargetFrameBuilder.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/SourceContributorIdentity.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 
 namespace KODI::VIDEO::LIBPLACEBO
 {
@@ -41,7 +42,6 @@ public:
       const KODI::VIDEO::QualifiedVideoExecution& execution,
       RendererFieldRealizationIdentity fieldRealization = {},
       CLibplaceboGpuStageFenceTrace* gpuStageFences = nullptr,
-      const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi = nullptr,
       // Only a joined owner may provide this input; it must retain the GUI access and
       // selected destination through accepted completion and route-specific publication.
       const LibplaceboLinearCompositionRequest* composition = nullptr);

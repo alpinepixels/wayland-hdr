@@ -1635,7 +1635,7 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
         render = m_executor->ExecutePrimary(*m_backend, *m_core, *m_completionProvider, *m_slots,
                                             *target, staged.handle, picture.identity,
                                             resources.primary, executionWithImportedLayout, field,
-                                            nullptr, nullptr, &composition);
+                                            nullptr, &composition);
         m_core->SetExecutionApi({});
         // AttachAfterIssue is synchronous. Never let its call-scoped receipt escape.
         render.postRenderReceipt.reset();

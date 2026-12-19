@@ -34,16 +34,6 @@ std::string g_lastParamsDiagnosticKey;
 std::string g_lastTargetDiagnosticKey;
 std::optional<KODI::UTILS::Hdr10ContainmentConfigurationKey>
     g_lastHdr10ContainmentConfigDiagnosticKey;
-std::atomic_flag g_felQ1DiagnosticConsumed = ATOMIC_FLAG_INIT;
-
-const LibplaceboFelQ1Selection& FelQ1Selection()
-{
-  static const LibplaceboFelQ1Selection selection = []
-  {
-    return MakeLibplaceboFelQ1Selection(nullptr, nullptr);
-  }();
-  return selection;
-}
 
 bool ShouldEmitImageQualityDiagnostic(std::string& lastKey, const std::string& key)
 {
@@ -242,7 +232,6 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
     const KODI::VIDEO::QualifiedVideoExecution& execution,
     RendererFieldRealizationIdentity fieldRealization,
     CLibplaceboGpuStageFenceTrace* gpuStageFences,
-    const LibplaceboFelQ1ExecutionApi* felQ1ExecutionApi,
     const LibplaceboLinearCompositionRequest* composition)
 {
   const auto* color = execution.ProcessRequest();
@@ -1160,45 +1149,6 @@ LibplaceboRenderResult CLibplaceboRenderExecutor::ExecutePrimary(
         qualifiedTarget.peakLuminanceNits.value_or(0.0F),
         static_cast<int>(qualifiedTarget.luminanceSource));
   }
-  if (felQ1ExecutionApi && residualFel && color && execution.contributors.enhancement)
-  {
-    const auto& selection = FelQ1Selection();
-    const bool selected = selection.enabled &&
-                          (selection.firstQualified ||
-                           FelQ1SelectionMatches(selection.source.c_str(), presentation));
-    if (selected &&
-        !g_felQ1DiagnosticConsumed.test_and_set(std::memory_order_acq_rel))
-    {
-      const auto& contributor = *execution.contributors.enhancement;
-      const auto& outputTarget = target.Descriptor();
-      const auto* const targetTexture = effectiveTargetFrame.planes[0].texture;
-      LibplaceboFelQ1Identity diagnosticIdentity{
-          presentation,
-          execution.contributors.primary,
-          contributor.identity,
-          contributor.decoderEpoch,
-          execution.contributors.presentationWorkTicket
-              ? execution.contributors.presentationWorkTicket->runtimeGeneration
-              : 0,
-          color->rendererExecutionGeneration,
-          outputTarget.identity.targetGeneration,
-          reservation.work.workGeneration};
-      const auto diagnostic = RunLibplaceboFelQ1(
-          snapshot.log, snapshot.gpu, sourceFrame.Frame(), effectiveTargetFrame,
-          targetTexture ? targetTexture->params.format : nullptr, outputTarget.width,
-          outputTarget.height, *color, fieldRealization,
-          params.prepared->Hdr10ContainmentEnabled(), diagnosticIdentity,
-          color->source.dynamicMetadata.dolbyVisionRpu.payload, *felQ1ExecutionApi);
-      const bool wroteResult = WriteLibplaceboFelQ1Result(selection.resultPath, diagnostic);
-      KODI_VIDEO_DIAGNOSTIC_LOGF(
-          diagnostic.status == LibplaceboFelQ1Status::SUCCESS ? LOGINFO : LOGERROR,
-          "FEL-Q1 status={} picture={}:{}:{} rpuSha256={} conclusion={} resultFileWritten={}",
-          LibplaceboFelQ1StatusName(diagnostic.status), presentation.epoch, presentation.sequence,
-          presentation.timelineGeneration, diagnostic.rpuSha256, diagnostic.conclusion,
-          wroteResult);
-    }
-  }
-
   auto result = core.ExecuteRenderRequest({std::move(authority), &sourceFrame.Frame(),
                                            &targetFrame.prepared->Frame(), renderParamsAddress,
                                            lease, nullptr,
