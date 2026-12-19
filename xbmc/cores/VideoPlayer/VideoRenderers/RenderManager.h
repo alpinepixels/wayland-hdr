@@ -346,7 +346,6 @@ public:
   RequestPresentationTargetRealizationRetirement(
       const KODI::VIDEO::PresentationTargetGeneration& targetGeneration,
       const KODI::VIDEO::PresentationTargetIdentity& targetIdentity);
-  void FrameWait(std::chrono::milliseconds duration);
   void Render(bool clear, DWORD flags = 0, DWORD alpha = 255, bool gui = true);
 
   RESOLUTION GetResolution();

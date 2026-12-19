@@ -7549,7 +7549,9 @@ void CRenderManager::ProgressOwnerVideoConfiguration()
   m_ownerConfigurationWaitingForRetirement.store(false, std::memory_order_release);
 
   UpdateLatencyTweak();
-  FrameWait(50ms);
+  // No timed wait for the first picture here: this runs on the application owner, and the
+  // first picture can only be presented after this same owner stages its video runtime. The
+  // decoder's submission wakes the owner (VIDEO_ADMISSION) when it is ready.
   UpdateResolution();
   {
     std::unique_lock stateLock(m_statelock);
@@ -8711,14 +8713,6 @@ void CRenderManager::ShowVideo(bool enable)
   m_showVideo = enable;
 }
 
-void CRenderManager::FrameWait(std::chrono::milliseconds duration)
-{
-  XbmcThreads::EndTime<> timeout{duration};
-  std::unique_lock lock(m_presentlock);
-  while (m_presentstep == PRESENT_IDLE && !timeout.IsTimePast())
-    m_presentevent.wait(lock, timeout.GetTimeLeft());
-}
-
 bool CRenderManager::IsPresenting()
 {
   if (!IsConfigured())
@@ -8955,7 +8949,9 @@ void CRenderManager::FrameMove()
       }
       UpdateLatencyTweak();
       firstFrame = true;
-      FrameWait(50ms);
+      // No timed wait for the first picture here: this runs on the application owner, and the
+      // first picture can only be presented after this same owner stages its video runtime. The
+      // decoder's submission wakes the owner (VIDEO_ADMISSION) when it is ready.
     }
 
     CheckEnableClockSync();
