@@ -1049,7 +1049,6 @@ private:
   [[nodiscard]] bool ResolvePresentRenderFirstCandidateSdrOutput(
       const PresentRenderFirstCandidateSdrInput& input);
   [[nodiscard]] bool IsPresentRenderOrdinaryGuiSettled(const PresentRenderSettledGuiInput& input);
-  [[nodiscard]] bool IsPresentRenderLinearSdrVideoIdle(const PresentRenderSettledGuiInput& input);
   [[nodiscard]] bool ObservePresentRenderVideoAdmissionIdle(
       const PresentRenderVideoAdmissionInput& input,
       PresentRenderVideoAdmissionObservation& observation);
