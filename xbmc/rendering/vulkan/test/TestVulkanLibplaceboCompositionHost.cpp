@@ -1362,6 +1362,23 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     ASSERT_TRUE(graph->HasOutstandingOwnership());
     EXPECT_FALSE(graph->HasPendingAcquire());
     EXPECT_FALSE(graph->CanAcceptDirect());
+    auto successor = nativeTicket;
+    ++successor.identity.value;
+    ++successor.source.sequence;
+    ++successor.handle.generation;
+    ASSERT_TRUE(successor.IsValid());
+    EXPECT_EQ(graph->SubmittedPredecessorForDirectPreparation(successor),
+              std::optional{nativeTicket});
+    EXPECT_FALSE(graph->SubmittedPredecessorForDirectPreparation(nativeTicket));
+    auto foreignSuccessor = successor;
+    ++foreignSuccessor.runtimeGeneration;
+    EXPECT_FALSE(graph->SubmittedPredecessorForDirectPreparation(foreignSuccessor));
+    foreignSuccessor = successor;
+    ++foreignSuccessor.source.epoch;
+    EXPECT_FALSE(graph->SubmittedPredecessorForDirectPreparation(foreignSuccessor));
+    foreignSuccessor = successor;
+    ++foreignSuccessor.settingsPolicyGeneration;
+    EXPECT_FALSE(graph->SubmittedPredecessorForDirectPreparation(foreignSuccessor));
     EXPECT_FALSE(graph->ReadyOutput());
     EXPECT_FALSE(graph->SubmittedOutput());
     const auto evidence = graph->SubmittedRpuEvidence();
@@ -1398,6 +1415,7 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     EXPECT_FALSE(graph->IsPending());
     EXPECT_FALSE(graph->HasOutstandingOwnership());
     EXPECT_TRUE(graph->CanAcceptDirect());
+    EXPECT_FALSE(graph->SubmittedPredecessorForDirectPreparation(successor));
     EXPECT_FALSE(graph->SubmittedRpuEvidence());
     EXPECT_FALSE(swapchain.HasActiveDirectWrappers());
     ASSERT_FALSE(lifecycle.Record(acquired.index)->completion.IsValid());

@@ -15089,13 +15089,50 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
         return;
       }
     }
-    const bool direct = directCandidate && exactCurrent &&
-        (directPq ? runtime->PqPresentationGraph()->CanAcceptDirect()
-                  : !runtime->PresentationGraph()->Coordinator().IsPending()) &&
+    const bool selectedDirectCandidate = directCandidate && exactCurrent &&
         currentTransport.fieldRequirement.sourceScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
         currentTransport.fieldRequirement.executionScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
         currentTransport.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::NONE &&
         !currentTransport.selectedFieldSample;
+    if (selectedDirectCandidate && directPq)
+    {
+      auto* graph = runtime->PqPresentationGraph();
+      if (const auto predecessor = graph->SubmittedPredecessorForDirectPreparation(ticket))
+      {
+        // The owner already has a submitted native transaction, not an acquire
+        // or an unissued permit. Offer its ordinary nonblocking settlement before
+        // choosing a destination for the exact unissued CURRENT source.
+        static_cast<void>(runtime->ReconcileSubmittedPqPresentation());
+        const bool stillOwned =
+            graph->SubmittedPredecessorForDirectPreparation(ticket) == predecessor;
+        if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+                KODI::UTILS::VideoDiagnosticCategory::RUNTIME))
+        {
+          // Diagnostic deduplication only; never consulted for admission.
+          static thread_local std::optional<KODI::VIDEO::VideoPresentationWorkTicket> lastTicket;
+          static thread_local bool lastPending{};
+          if (lastTicket != std::optional{ticket} || lastPending != stillOwned)
+          {
+            lastTicket = ticket;
+            lastPending = stillOwned;
+            KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                "VULKAN-F15-DIRECT phase=PREDECESSOR ticket={} predecessor={} owner={} "
+                "runtimeGeneration={} targetGeneration={} pending={}",
+                ticket.identity.value, predecessor->identity.value, ticket.runtimeOwnerIdentity,
+                ticket.runtimeGeneration, ticket.presentationTargetGeneration, stillOwned);
+          }
+        }
+        // Do not consume this source into a pool just because the earlier native
+        // transaction has not settled. GPU completion and the ordinary native
+        // progress path still own settlement; no new image, lease or wait is
+        // acquired here. Revocation and unqualified destinations retain fallback.
+        if (stillOwned)
+          return;
+      }
+    }
+    const bool direct = selectedDirectCandidate &&
+        (directPq ? runtime->PqPresentationGraph()->CanAcceptDirect()
+                  : !runtime->PresentationGraph()->Coordinator().IsPending());
     // The latch governs native presentation, not direct GPU preparation.
     const auto status = runtime->FrameCoordinator()->PrepareDeferredJoinedVideoGui(
         *m_renderManager, *snapshot, joinedInput, retiredJoinedOutput, activeTarget,

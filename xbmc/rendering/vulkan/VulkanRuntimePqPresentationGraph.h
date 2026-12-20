@@ -67,6 +67,11 @@ public:
   //! The same presentation owner can consume a qualified direct linear HDR write instead
   //! of a completed pool publication. No first-candidate or copy transaction may coexist.
   [[nodiscard]] bool CanAcceptDirect() const noexcept;
+  //! Observe only an accepted, earlier native video submission in the successor's
+  //! exact lineage. No permit, completion or resource release is inferred.
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  SubmittedPredecessorForDirectPreparation(
+      const KODI::VIDEO::VideoPresentationWorkTicket& successor) const noexcept;
   [[nodiscard]] VulkanRuntimePqPresentationGraphStatus PresentDirect(
       const VulkanWaylandAcquiredImage& acquired,
       const VulkanGpuCompletionDependency& writerCompletion,
