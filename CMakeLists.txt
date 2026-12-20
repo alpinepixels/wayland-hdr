@@ -475,11 +475,9 @@ function(add_external_runtime_rpath target)
       list(APPEND _runtime_library_dirs "${FFMPEG_PATH}/lib")
     endif()
 
-    if(TARGET ${APP_NAME_LC}::LibPlacebo)
-      # FindLibPlacebo exposes this pkg-config result. It remains tied to the
-      # selected dependency rather than assuming a prefix or lib/lib64 layout.
-      list(APPEND _runtime_library_dirs ${libplacebo_LIBRARY_DIRS})
-    endif()
+    get_property(_libplacebo_runtime_dirs GLOBAL
+                 PROPERTY KODI_LIBPLACEBO_RUNTIME_LIBRARY_DIRS)
+    list(APPEND _runtime_library_dirs ${_libplacebo_runtime_dirs})
 
     list(REMOVE_DUPLICATES _runtime_library_dirs)
     if(NOT _runtime_library_dirs)
@@ -521,7 +519,8 @@ if(NOT CORE_SYSTEM_NAME STREQUAL android)
   endif()
   add_executable(${APP_NAME_LC} ${CORE_MAIN_SOURCE} "${RESOURCES}" ${OTHER_FILES})
   set_target_properties(${APP_NAME_LC} PROPERTIES ENABLE_EXPORTS ON)
-  add_external_runtime_rpath(${APP_NAME_LC})
+  cmake_language(DEFER CALL add_external_runtime_rpath
+                 "${APP_NAME_LC}")
 else()
   set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,--no-undefined")
   add_library(${APP_NAME_LC} SHARED ${CORE_MAIN_SOURCE} "${RESOURCES}" ${OTHER_FILES})
@@ -691,7 +690,8 @@ if(HOST_CAN_EXECUTE_TARGET AND ENABLE_TESTING)
       target_compile_definitions(${APP_NAME_LC}-test PRIVATE KODI_TEST_HAVE_NVML_HEADER=1)
     endif()
   endif()
-  add_external_runtime_rpath(${APP_NAME_LC}-test)
+  cmake_language(DEFER CALL add_external_runtime_rpath
+                 "${APP_NAME_LC}-test")
 
   add_dependencies(${APP_NAME_LC}-test LIBRARY::Gtest)
 

@@ -89,6 +89,9 @@ else()
 endif()
 
 if(TARGET ${_lp_target})
+  # Publish the selected runtime directories across directory scopes.
+  set_property(GLOBAL PROPERTY KODI_LIBPLACEBO_RUNTIME_LIBRARY_DIRS
+               "${libplacebo_LIBRARY_DIRS}")
   add_library(${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME}
               ALIAS ${_lp_target})
 
