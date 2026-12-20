@@ -88,6 +88,8 @@ struct VulkanBackendCreationResult
   VulkanInstanceStatus status{VulkanInstanceStatus::INSTANCE_CREATION_FAILED};
   std::unique_ptr<VulkanInstance> instance;
   VulkanDeviceSelectionResult deviceSelection;
+  //! Every physical device enumerated, for reporting. Handles belong to the instance above.
+  std::vector<VulkanPhysicalDeviceCandidate> candidates;
   uint32_t apiVersion{};
   std::string diagnostic;
 

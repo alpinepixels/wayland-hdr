@@ -23,6 +23,7 @@
 #include "input/keyboard/KeyboardLayoutManager.h"
 #include "network/WakeOnAccess.h"
 #include "network/upnp/UPnPSettings.h"
+#include "rendering/GraphicsRenderDeviceInventory.h"
 #include "rendering/GraphicsSessionAuthority.h"
 
 #include <mutex>
@@ -69,6 +70,41 @@ namespace
 std::string SettingLabel(int id)
 {
   return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(id);
+}
+
+//! Auto plus every usable GPU the renderer found this session, labelled with its kind and
+//! whether it drives the display or is in use. A saved choice that is not present now stays
+//! listed as not found rather than being silently replaced.
+void FillVulkanRenderDevices(const std::shared_ptr<const CSetting>& /*setting*/,
+                             StringSettingOptions& list,
+                             std::string& current)
+{
+  using namespace KODI::RENDERING;
+  list.emplace_back(SettingLabel(16316), "auto");
+  bool currentListed = current == "auto";
+  for (const auto& device : CGraphicsRenderDeviceInventory::Snapshot())
+  {
+    std::vector<std::string> facts;
+    if (device.kind == GraphicsRenderDeviceKind::INTEGRATED)
+      facts.emplace_back(SettingLabel(40938));
+    else if (device.kind == GraphicsRenderDeviceKind::DISCRETE)
+      facts.emplace_back(SettingLabel(40939));
+    if (device.drivesDisplay)
+      facts.emplace_back(SettingLabel(40940));
+    if (device.inUse)
+      facts.emplace_back(SettingLabel(40941));
+    std::string label = device.name;
+    if (!facts.empty())
+      label += " (" + StringUtils::Join(facts, ", ") + ")";
+    const std::string key = MakeGraphicsRenderDeviceKey(device.model);
+    if (std::any_of(list.begin(), list.end(),
+                    [&key](const StringSettingOption& option) { return option.value == key; }))
+      continue; // identical models share one entry; the first found is used
+    currentListed = currentListed || key == current;
+    list.emplace_back(label, key);
+  }
+  if (!currentListed && ParseGraphicsRenderDeviceKey(current))
+    list.emplace_back(StringUtils::Format(SettingLabel(40942), current), current);
 }
 
 void FillGraphicsRendererPreferences(const std::shared_ptr<const CSetting>& /*setting*/,
@@ -534,6 +570,8 @@ void CSettings::InitializeOptionFillers()
   GetSettingsManager()->RegisterSettingOptionsFiller("rendermethods", CBaseRenderer::SettingOptionsRenderMethodsFiller);
   GetSettingsManager()->RegisterSettingOptionsFiller("graphicsrendererpreferences",
                                                        FillGraphicsRendererPreferences);
+  GetSettingsManager()->RegisterSettingOptionsFiller("vulkanrenderdevices",
+                                                       FillVulkanRenderDevices);
   GetSettingsManager()->RegisterSettingOptionsFiller("integrateddecoderpreferences",
                                                        FillIntegratedDecoderPreferences);
   GetSettingsManager()->RegisterSettingOptionsFiller("modes", CDisplaySettings::SettingOptionsModesFiller);

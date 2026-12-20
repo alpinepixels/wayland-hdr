@@ -19,6 +19,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "cores/VideoPlayer/VideoRenderers/RendererQualifiedExecution.h"
 #include "messaging/ApplicationMessenger.h"
+#include "rendering/GraphicsRenderDeviceInventory.h"
 #include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 #include "rendering/vulkan/VulkanOutputTransformContract.h"
 #include "rendering/vulkan/VulkanRuntimeVideoGraph.h"
@@ -107,6 +108,38 @@ bool PrefersLinearFp16Output(const char* environmentOverride, const char* settin
   const auto settingsComponent = CServiceBroker::GetSettingsComponent();
   const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
   return settings && settings->GetInt(settingId) != STANDARD_FORMAT;
+}
+
+//! The user's rendering-GPU choice as this session's render device, resolved once per process:
+//! like DRI_PRIME, a change applies from the next start, so every runtime this session builds
+//! requires the same GPU. The chosen model is found by enumerating the GPUs once. "auto", no
+//! settings component, or a model that is not present leaves the choice to the compositor and
+//! any offload request.
+std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity> UserSelectedRenderDevice()
+{
+  static const auto resolved = []() -> std::optional<KODI::RENDERING::GraphicsPhysicalDeviceIdentity>
+  {
+    const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+    const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+    if (!settings)
+      return std::nullopt;
+    const auto model = KODI::RENDERING::ParseGraphicsRenderDeviceKey(
+        settings->GetString(CSettings::SETTING_VIDEOSCREEN_VULKANRENDERDEVICE));
+    if (!model)
+      return std::nullopt;
+    // Enumeration only: no device is created and the instance is released on return.
+    const auto probe = CreateVulkanBackendFoundation(SystemVulkanNativeApi(), std::nullopt,
+                                                     VulkanDevicePlacement::OFFLOAD);
+    const auto identity = probe.status == VulkanInstanceStatus::SUCCESS
+                              ? FindProvenModelIdentity(probe.candidates, *model)
+                              : std::nullopt;
+    if (!identity)
+      CLog::Log(LOGWARNING,
+                "Vulkan: the chosen rendering GPU {} was not found; using Auto",
+                KODI::RENDERING::MakeGraphicsRenderDeviceKey(*model));
+    return identity;
+  }();
+  return resolved;
 }
 } // namespace
 
@@ -340,6 +373,14 @@ std::optional<VulkanNativeRuntimeAdmissionFacts> BuildNativeCoreAdmissionFacts(
       std::getenv("DRI_PRIME"), std::getenv("__NV_PRIME_RENDER_OFFLOAD"));
   facts.foundation.expectedIdentity =
       RequiredRenderDeviceIdentity(facts.foundation.placement, snapshot.graphicsDeviceIdentity);
+  // A GPU chosen in Settings is the render requirement for every runtime this session builds,
+  // so reuse and successor checks compare against the same device.
+  if (const auto chosen = UserSelectedRenderDevice())
+  {
+    facts.foundation.placement = VulkanDevicePlacement::USER_SELECTED;
+    facts.foundation.expectedIdentity = *chosen;
+  }
+  facts.foundation.compositorIdentity = snapshot.graphicsDeviceIdentity;
   facts.foundation.display = snapshot.display;
   facts.foundation.commandCapacity = 32;
   facts.surface = snapshot.surface;

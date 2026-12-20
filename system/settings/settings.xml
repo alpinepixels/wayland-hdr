@@ -93,6 +93,23 @@
             <dependency type="visible" on="property" name="integratedwaylandrendering">true</dependency>
           </dependencies>
         </setting>
+        <setting id="videoscreen.vulkanrenderdevice" type="string" label="40936" help="40937">
+          <requirement>
+            <and>
+              <condition>HAVE_WAYLAND</condition>
+              <condition>HAVE_LIBPLACEBO</condition>
+            </and>
+          </requirement>
+          <level>2</level>
+          <default>auto</default>
+          <constraints>
+            <options>vulkanrenderdevices</options>
+          </constraints>
+          <control type="list" format="string" />
+          <dependencies>
+            <dependency type="visible" on="property" name="integratedwaylandrendering">true</dependency>
+          </dependencies>
+        </setting>
       </group>
       <group id="1" label="14230">
         <setting id="videoplayer.autoplaynextitem" type="list[integer]" label="13433" help="36152">

@@ -4,6 +4,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace KODI::RENDERING::VULKAN
 {
@@ -75,7 +76,8 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
   if (input.display == nullptr || input.commandCapacity == 0)
     return {VulkanRuntimeFoundationStatus::INVALID_INPUT, nullptr};
 
-  auto backend = CreateVulkanBackendFoundation(input.instanceApi, input.expectedIdentity, input.placement);
+  auto backend = CreateVulkanBackendFoundation(input.instanceApi, input.expectedIdentity,
+                                               input.placement);
   if (!backend.Succeeded())
   {
     CLog::Log(LOGERROR,
@@ -93,6 +95,28 @@ VulkanRuntimeFoundation::Create(const VulkanRuntimeFoundationInput& input)
             VulkanDevicePlacementName(input.placement),
             input.expectedIdentity ? std::to_string(input.expectedIdentity->value) : "none",
             static_cast<int>(backend.deviceSelection.status));
+
+  // Publish the usable GPUs this session found, for the rendering-GPU setting.
+  std::vector<GraphicsRenderDeviceInfo> inventory;
+  for (const auto& candidate : backend.candidates)
+  {
+    if (!candidate.IsProven())
+      continue;
+    GraphicsRenderDeviceInfo info;
+    info.model = {candidate.vendorId, candidate.deviceId};
+    info.name = candidate.deviceName;
+    info.kind = candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+                    ? GraphicsRenderDeviceKind::INTEGRATED
+                : candidate.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+                    ? GraphicsRenderDeviceKind::DISCRETE
+                    : GraphicsRenderDeviceKind::OTHER;
+    info.drivesDisplay =
+        input.compositorIdentity && candidate.canonicalIdentity == *input.compositorIdentity;
+    info.inUse = candidate.canonicalIdentity ==
+                 backend.deviceSelection.selected->canonicalIdentity;
+    inventory.push_back(std::move(info));
+  }
+  CGraphicsRenderDeviceInventory::Publish(std::move(inventory));
 
   const auto identity = GraphicsExecutionContextIdentity{
       GraphicsBackendType::VULKAN, backend.deviceSelection.selected->canonicalIdentity, 0};

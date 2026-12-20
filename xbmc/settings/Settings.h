@@ -408,6 +408,7 @@ public:
       "videoscreen.vulkansdroutputformat";
   static constexpr auto SETTING_VIDEOSCREEN_VULKANHDROUTPUTFORMAT =
       "videoscreen.vulkanhdroutputformat";
+  static constexpr auto SETTING_VIDEOSCREEN_VULKANRENDERDEVICE = "videoscreen.vulkanrenderdevice";
   static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND_ACTIVE =
       "videoscreen.rendererbackend.active";
   static constexpr auto SETTING_VIDEOSCREEN_RENDERERBACKEND_RESTART =

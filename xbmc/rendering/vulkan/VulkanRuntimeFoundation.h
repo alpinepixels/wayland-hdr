@@ -40,6 +40,8 @@ struct VulkanRuntimeFoundationInput
   VulkanDeviceNativeApi deviceApi;
   std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity;
   VulkanDevicePlacement placement{VulkanDevicePlacement::FOLLOW_COMPOSITOR};
+  //! The GPU the compositor reported for this window, for reporting which GPU drives the display.
+  std::optional<GraphicsPhysicalDeviceIdentity> compositorIdentity;
   wl_display* display{};
   std::size_t commandCapacity{32};
   VulkanCompletionApi completionApi;

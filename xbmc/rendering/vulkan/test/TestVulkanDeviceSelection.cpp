@@ -164,4 +164,67 @@ TEST(VulkanDeviceSelection, FollowingTheCompositorIgnoresEnumerationOrder)
   ASSERT_TRUE(result.Succeeded());
   EXPECT_EQ(result.selected->canonicalIdentity, GraphicsPhysicalDeviceIdentity{11});
 }
+VulkanPhysicalDeviceCandidate ModelCandidate(uint64_t identity,
+                                             uintptr_t handle,
+                                             uint32_t vendor,
+                                             uint32_t device)
+{
+  auto candidate = Candidate(identity, handle);
+  candidate.vendorId = vendor;
+  candidate.deviceId = device;
+  return candidate;
+}
+
+TEST(VulkanDeviceSelection, ChosenModelResolvesToItsDeviceRegardlessOfDisplayGpu)
+{
+  const std::vector<VulkanPhysicalDeviceCandidate> candidates{
+      ModelCandidate(11, 1, 0x8086, 0x3e92), ModelCandidate(22, 2, 0x1002, 0x747e)};
+  const auto chosen = FindProvenModelIdentity(candidates, {0x1002, 0x747e});
+  ASSERT_TRUE(chosen);
+  EXPECT_EQ(*chosen, GraphicsPhysicalDeviceIdentity{22});
+
+  // The resolved identity is the render requirement, so selection takes it even though the
+  // other GPU drives the display and comes first in enumeration order.
+  const auto result =
+      SelectPhysicalDevice(candidates, chosen, VulkanDevicePlacement::USER_SELECTED);
+  ASSERT_TRUE(result.Succeeded());
+  EXPECT_EQ(result.status, VulkanDeviceSelectionStatus::SUCCESS_EXPECTED_MATCH);
+  EXPECT_EQ(result.selected->canonicalIdentity, GraphicsPhysicalDeviceIdentity{22});
+}
+
+TEST(VulkanDeviceSelection, IdenticalChosenModelsUseTheFirstFound)
+{
+  const auto chosen = FindProvenModelIdentity(
+      {ModelCandidate(33, 3, 0x10de, 0x2684), ModelCandidate(44, 4, 0x10de, 0x2684)},
+      {0x10de, 0x2684});
+  ASSERT_TRUE(chosen);
+  EXPECT_EQ(*chosen, GraphicsPhysicalDeviceIdentity{33});
+}
+
+TEST(VulkanDeviceSelection, MissingOrUnusableChosenModelDoesNotResolve)
+{
+  auto unusable = ModelCandidate(22, 2, 0x1002, 0x747e);
+  unusable.hasRender = false;
+  EXPECT_FALSE(FindProvenModelIdentity({ModelCandidate(11, 1, 0x8086, 0x3e92), unusable},
+                                       {0x1002, 0x747e}));
+  EXPECT_FALSE(FindProvenModelIdentity({ModelCandidate(11, 1, 0x8086, 0x3e92)},
+                                       {0x10de, 0x2684}));
+  EXPECT_FALSE(FindProvenModelIdentity({ModelCandidate(11, 1, 0x8086, 0x3e92)}, {}));
+  EXPECT_STREQ(VulkanDevicePlacementName(VulkanDevicePlacement::USER_SELECTED), "USER_SELECTED");
+}
+
+TEST(VulkanDeviceSelection, RenderDeviceKeyRoundTripsAndRejectsOtherValues)
+{
+  const GraphicsRenderDeviceModel model{0x1002, 0x747e};
+  EXPECT_EQ(MakeGraphicsRenderDeviceKey(model), "1002:747e");
+  EXPECT_EQ(ParseGraphicsRenderDeviceKey("1002:747e"), std::optional{model});
+  EXPECT_EQ(ParseGraphicsRenderDeviceKey("1002:747E"), std::optional{model});
+  EXPECT_FALSE(ParseGraphicsRenderDeviceKey("auto"));
+  EXPECT_FALSE(ParseGraphicsRenderDeviceKey(""));
+  EXPECT_FALSE(ParseGraphicsRenderDeviceKey("1002:"));
+  EXPECT_FALSE(ParseGraphicsRenderDeviceKey(":747e"));
+  EXPECT_FALSE(ParseGraphicsRenderDeviceKey("0000:747e"));
+  EXPECT_FALSE(ParseGraphicsRenderDeviceKey("10g2:747e"));
+  EXPECT_FALSE(ParseGraphicsRenderDeviceKey("100000000:1"));
+}
 } // namespace

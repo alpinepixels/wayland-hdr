@@ -6,6 +6,7 @@
 #pragma once
 
 #include "rendering/GraphicsPhysicalDeviceIdentity.h"
+#include "rendering/GraphicsRenderDeviceInventory.h"
 
 #include <optional>
 #include <string>
@@ -35,10 +36,13 @@ enum class VulkanDeviceSelectionStatus
 //           render requirement; the loader/layers express the user's choice through enumeration
 //           order, so the first DRM-proven device wins. The WSI copies frames to the compositor's
 //           GPU (PRIME), so presentation still works.
+//  USER_SELECTED: the user chose a GPU model in Settings. That GPU is the render requirement,
+//           whether or not it drives the display; the WSI copies across GPUs as for OFFLOAD.
 enum class VulkanDevicePlacement
 {
   FOLLOW_COMPOSITOR,
   OFFLOAD,
+  USER_SELECTED,
 };
 
 [[nodiscard]] const char* VulkanDevicePlacementName(VulkanDevicePlacement placement) noexcept;
@@ -63,6 +67,12 @@ struct VulkanPhysicalDeviceCandidate
   std::string deviceName;
   uint32_t vendorId{};
   uint32_t deviceId{};
+  VkPhysicalDeviceType deviceType{VK_PHYSICAL_DEVICE_TYPE_OTHER};
+
+  [[nodiscard]] bool IsProven() const noexcept
+  {
+    return drmExtensionAdvertised && hasRender && canonicalIdentity.IsValid();
+  }
 };
 
 struct VulkanDeviceSelectionResult
@@ -77,5 +87,12 @@ struct VulkanDeviceSelectionResult
     const std::vector<VulkanPhysicalDeviceCandidate>& candidates,
     std::optional<GraphicsPhysicalDeviceIdentity> expectedIdentity,
     VulkanDevicePlacement placement = VulkanDevicePlacement::FOLLOW_COMPOSITOR);
+
+// The device identity of the first usable GPU of this model, in enumeration order. Identical
+// models are not distinguished. Used to turn the user's rendering-GPU choice into the render
+// device requirement for this session.
+[[nodiscard]] std::optional<GraphicsPhysicalDeviceIdentity> FindProvenModelIdentity(
+    const std::vector<VulkanPhysicalDeviceCandidate>& candidates,
+    GraphicsRenderDeviceModel model) noexcept;
 
 } // namespace KODI::RENDERING::VULKAN

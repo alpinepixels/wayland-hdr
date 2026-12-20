@@ -25825,6 +25825,41 @@ msgctxt "#40935"
 msgid "The format of the picture Kodi hands to the compositor for HDR video (Vulkan renderer only). It changes how the picture is stored, not how it looks.[CR][Linear FP16] 16 bits per channel, linear light. Usually the least GPU work and the most precise, but uses more memory bandwidth.[CR][Packed 10-bit PQ] The HDR signal format itself, 10 bits per channel. Least memory, but adds an encoding step.[CR][Auto] Currently Linear FP16, falling back to Packed 10-bit PQ if this display or compositor can't take it.[CR]Applies from the next playback start or SDR/HDR switch. Media Info shows the format actually in use."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#40936"
+msgid "Rendering GPU"
+msgstr ""
+
+#: system/settings/settings.xml
+msgctxt "#40937"
+msgid "Which GPU Kodi uses to decode and render video and menus (Vulkan renderer only). The picture is always shown through the GPU your display is connected to; when the two differ, each frame is copied across (PRIME offload).[CR][Auto] Use the GPU that drives the display, unless Kodi was started with GPU offload (DRI_PRIME or prime-run).[CR]Choosing a more powerful GPU can help when the display is connected to an integrated GPU. GPUs are listed by model, so the choice stays valid whichever slot or port a GPU uses; with two identical GPUs, the first one found is used.[CR]Takes effect the next time Kodi starts. If the chosen GPU is not found, Kodi uses Auto and notes it in the log."
+msgstr ""
+
+#: xbmc/settings/Settings.cpp
+msgctxt "#40938"
+msgid "Integrated"
+msgstr ""
+
+#: xbmc/settings/Settings.cpp
+msgctxt "#40939"
+msgid "Discrete"
+msgstr ""
+
+#: xbmc/settings/Settings.cpp
+msgctxt "#40940"
+msgid "drives the display"
+msgstr ""
+
+#: xbmc/settings/Settings.cpp
+msgctxt "#40941"
+msgid "in use"
+msgstr ""
+
+#: xbmc/settings/Settings.cpp
+msgctxt "#40942"
+msgid "%s (not found)"
+msgstr ""
+
 # 39912 to 39949 are reserved for language formatting
 
 #empty strings from id 39950 to 39999

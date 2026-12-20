@@ -19,6 +19,8 @@ const char* VulkanDevicePlacementName(VulkanDevicePlacement placement) noexcept
       return "FOLLOW_COMPOSITOR";
     case VulkanDevicePlacement::OFFLOAD:
       return "OFFLOAD";
+    case VulkanDevicePlacement::USER_SELECTED:
+      return "USER_SELECTED";
   }
   return "UNKNOWN";
 }
@@ -63,8 +65,7 @@ VulkanDeviceSelectionResult SelectPhysicalDevice(
   std::vector<const VulkanPhysicalDeviceCandidate*> proven;
   for (const auto& candidate : candidates)
   {
-    if (candidate.drmExtensionAdvertised && candidate.hasRender &&
-        candidate.canonicalIdentity.IsValid())
+    if (candidate.IsProven())
       proven.push_back(&candidate);
   }
 
@@ -114,6 +115,21 @@ VulkanDeviceSelectionResult SelectPhysicalDevice(
   result.selected = *proven.front();
   result.status = VulkanDeviceSelectionStatus::SUCCESS_SINGLE_PROVEN_DEVICE;
   return result;
+}
+
+std::optional<GraphicsPhysicalDeviceIdentity> FindProvenModelIdentity(
+    const std::vector<VulkanPhysicalDeviceCandidate>& candidates,
+    GraphicsRenderDeviceModel model) noexcept
+{
+  if (!model.IsValid())
+    return std::nullopt;
+  const auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+    return candidate.IsProven() && candidate.vendorId == model.vendorId &&
+           candidate.deviceId == model.deviceId;
+  });
+  if (found == candidates.end())
+    return std::nullopt;
+  return found->canonicalIdentity;
 }
 
 } // namespace KODI::RENDERING::VULKAN

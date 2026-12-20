@@ -252,7 +252,8 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
     properties = properties2.properties;
 
     VulkanPhysicalDeviceCandidate candidate{device, properties.apiVersion, {}, false, false, properties.deviceName,
-                                            properties.vendorID, properties.deviceID};
+                                            properties.vendorID, properties.deviceID,
+                                            properties.deviceType};
     candidate.drmExtensionAdvertised = HasDeviceExtension(
         api.enumerateDeviceExtensionProperties, device, VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME);
     if (candidate.drmExtensionAdvertised)
@@ -272,6 +273,7 @@ VulkanBackendCreationResult CreateVulkanBackendFoundation(
   }
 
   result.deviceSelection = SelectPhysicalDevice(candidates, expectedIdentity, placement);
+  result.candidates = std::move(candidates);
   result.status = VulkanInstanceStatus::SUCCESS;
   return result;
 }
