@@ -379,7 +379,12 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
         m_lastPts = pts;
         m_currentBuffer->timestamp = pts;
         m_currentBuffer->pkt_start_offset = m_currentBuffer->pkt->nb_samples;
+      }
 
+      // A bounded PCM call may fill more than one allocation. Each fresh
+      // working buffer owns a distinct slice, even after copied becomes nonzero.
+      if (!copied || (!waitForBuffer && m_format.m_dataFormat != AE_FMT_RAW))
+      {
         // A6_AUDIO_SUBMISSION_HANDLE
         //
         // Allocate transport identity exactly when this working buffer first
@@ -427,10 +432,15 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
                   ? extData->presentationDurationMs
                   : 0.0;
 
+          const bool boundedPcm = !waitForBuffer && m_format.m_dataFormat != AE_FMT_RAW;
+          const bool validPcmOffset =
+              extData && extData->presentationSourceOffset == offset &&
+              offset <= extData->presentationSourceFrames &&
+              copied <= extData->presentationSourceFrames - offset;
           m_currentBuffer->audioPresentationSourceOffset =
-              extData
-                  ? extData->presentationSourceOffset
-                  : 0;
+              extData ? (boundedPcm && validPcmOffset ? offset + copied
+                                                      : extData->presentationSourceOffset)
+                      : 0;
 
           m_currentBuffer->audioPresentationSourceFrames =
               extData
@@ -448,12 +458,11 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
           // RAW still requires this strict whole-submission rule because
           // encoded bytes have no linear time meaning.
           //
-          // PCM also uses the strict rule for now. Its frames do have linear
-          // time meaning, but split-source projection is deliberately deferred
-          // until the processing-provenance transform is explicit.
+          // Keep this whole-source witness strict for both formats. The PCM
+          // slice has a separate interval qualification below.
           m_currentBuffer->audioPresentationSourceComplete =
               extData &&
-              extData->presentationSourceOffset == 0 &&
+              m_currentBuffer->audioPresentationSourceOffset == 0 &&
               extData->presentationSourceFrames > 0 &&
               static_cast<unsigned int>(minFrames) ==
                   extData->presentationSourceFrames;
@@ -466,8 +475,11 @@ IAEStream::DataResult CActiveAEStream::AddDataInternal(
           if (m_format.m_dataFormat != AE_FMT_RAW)
           {
             const bool pcmIntervalSeeded =
-                m_currentBuffer->
-                    SeedPcmPresentationIntervalFromSubmission();
+                boundedPcm
+                    ? validPcmOffset && m_currentBuffer->pkt->nb_samples == 0 &&
+                          m_currentBuffer->SeedPcmPresentationIntervalFromOwnedSlice(
+                              m_currentBuffer->pkt->config.sample_rate)
+                    : m_currentBuffer->SeedPcmPresentationIntervalFromSubmission();
 
             // Temporary A6.6 runtime qualification. Keep through the first
             // source-lineage post-fix playback.
