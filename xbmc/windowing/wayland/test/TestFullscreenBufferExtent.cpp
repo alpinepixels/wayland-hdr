@@ -58,3 +58,27 @@ TEST(TestWaylandFullscreenBufferExtent, StateOnlyAndFullscreenChangesDoNotRequir
   EXPECT_FALSE(NeedsWindowedResize(true, true, {2560, 1440}, {1920, 1080},
                                   {3840, 2160}, {2880, 1620}));
 }
+
+TEST(TestWaylandFullscreenBufferExtent, NewlyAvailableFullscreenModeReconcilesOldGuiExtent)
+{
+  EXPECT_TRUE(NeedsFullscreenModeReconciliation(true, true, true, {1920, 1080},
+                                                {3840, 2160}, {1920, 1080}, {3840, 2160}));
+  EXPECT_TRUE(NeedsFullscreenModeReconciliation(true, true, true, {3840, 2160},
+                                                {3840, 2160}, {1920, 1080}, {3840, 2160}));
+  EXPECT_TRUE(NeedsFullscreenModeReconciliation(true, true, false, {3840, 2160},
+                                                {1920, 1080}, {3840, 2160}, {1920, 1080}));
+}
+
+TEST(TestWaylandFullscreenBufferExtent, FullscreenReconciliationRequiresExactObservedMode)
+{
+  EXPECT_FALSE(NeedsFullscreenModeReconciliation(true, true, true, {1920, 1080},
+                                                 {3840, 2160}, {1920, 1080}, {0, 0}));
+  EXPECT_FALSE(NeedsFullscreenModeReconciliation(true, true, true, {1920, 1080},
+                                                 {3840, 2160}, {1920, 1080}, {1920, 1080}));
+  EXPECT_FALSE(NeedsFullscreenModeReconciliation(true, true, true, {1920, 1080},
+                                                 {3840, 2160}, {3840, 2160}, {3840, 2160}));
+  EXPECT_FALSE(NeedsFullscreenModeReconciliation(true, true, false, {3840, 2160},
+                                                 {3840, 2160}, {1920, 1080}, {3840, 2160}));
+  EXPECT_FALSE(NeedsFullscreenModeReconciliation(false, true, true, {1920, 1080},
+                                                 {3840, 2160}, {1920, 1080}, {3840, 2160}));
+}

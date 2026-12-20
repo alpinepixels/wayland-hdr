@@ -50,6 +50,22 @@ inline bool NeedsWindowedResize(bool wasFullscreen,
          (oldLogical != newLogical || oldDrawable != newDrawable);
 }
 
+//! A fullscreen drawable matching an observed physical mode also needs the application
+//! to adopt that mode if its GUI layout still uses the old extent. A newly available
+//! physical observation can arrive after the drawable itself has already changed.
+inline bool NeedsFullscreenModeReconciliation(bool wasFullscreen,
+                                              bool fullscreen,
+                                              bool physicalModeBecameAvailable,
+                                              CSizeInt oldDrawable,
+                                              CSizeInt newDrawable,
+                                              CSizeInt guiExtent,
+                                              CSizeInt physicalExtent)
+{
+  return wasFullscreen && fullscreen && newDrawable.Width() > 0 && newDrawable.Height() > 0 &&
+         physicalExtent == newDrawable && guiExtent != newDrawable &&
+         (oldDrawable != newDrawable || physicalModeBecameAvailable);
+}
+
 //! Buffer extent for a fullscreen surface on an output with the given native mode.
 //!
 //! The fractional-scale rule (logical extent x scale, rounded) only approximates the output's

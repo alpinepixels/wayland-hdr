@@ -12511,6 +12511,34 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_FALSE(pqSuccessorRecipe.outputTransitionCorrelation)
             << "the predecessor's completed correlation is history; successor promotion must "
                "allocate and bind its own transition correlation";
+        if (scenario.firstPresentation.qualifyPqVideoGuiDrawableSuccessorReverse)
+        {
+          // The native configure may be observed before the video owner refreshes the
+          // committed drawable intent. Model that owner pass with the old ACTIVE target,
+          // then supply the exact new recipe and require normal successor presentation.
+          auto staleRecipe = pqSuccessorRecipe;
+          staleRecipe.videoOutputPreparationIntent->presentationTargetGeneration =
+              beforeGeometry.active->generation;
+          staleRecipe.videoOutputPreparationIntent->presentationTargetIdentity =
+              beforeGeometry.active->identity;
+          ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(
+              system, staleRecipe));
+          ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                           CanPrepareDesiredRecipeBesideCurrentRuntime(system));
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system),
+                    VulkanRuntimeGenerationProgress::WAITING);
+          EXPECT_STREQ(WaylandVulkanOutputRealizationTestAccess::
+                           RuntimeControllerLastProgressFailureReason(system),
+                       "AWAITING_FRESH_DRAWABLE_VIDEO_PREPARATION");
+          ASSERT_EQ(stagedHdrCandidate->State(), VulkanRuntimeState::ACTIVE);
+          EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system));
+          const auto heldTargets = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(heldTargets.active);
+          EXPECT_EQ(heldTargets.active->generation, afterGeometry.active->generation);
+          EXPECT_EQ(heldTargets.active->identity, afterGeometry.active->identity);
+          ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(
+              system, pqSuccessorRecipe));
+        }
         ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareDesiredRecipeBesideCurrentRuntime(
             system))
             << "the exact PQ geometry-only replacement must remain beside its still-authorized "

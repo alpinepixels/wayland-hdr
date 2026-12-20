@@ -59,6 +59,7 @@
 #include "utils/TimeUtils.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
+#include "windowing/GraphicContext.h"
 #include "windowing/PhysicalDisplayModeProjection.h"
 #include "windowing/linux/OSScreenSaverFreedesktop.h"
 
@@ -2433,10 +2434,26 @@ void CWinSystemWayland::SetResolutionInternal(CSizeInt size,
       WinSystemWaylandProtocol::NeedsWindowedResize(
           m_bFullScreen, fullScreen, m_surfaceSize, sizes.surfaceSize, m_bufferSize,
           sizes.bufferSize);
-  if (action == DisplayTransitionAction::MODE_CHANGE || windowedResize)
+  // Physical authority may first become available after startup, including in the
+  // configure that changes the fullscreen drawable. In that case the transition
+  // classifier correctly does not claim a physical mode change, but the GUI still
+  // needs to adopt the exact observed mode instead of drawing in its old coordinates.
+  const bool fullscreenModeReconciliation =
+      gui && gui->GetWindowManager().Initialized() && currentPhysicalMode &&
+      WinSystemWaylandProtocol::NeedsFullscreenModeReconciliation(
+          m_bFullScreen, fullScreen,
+          transition.physicalMode == ObservationTransition::BECAME_AVAILABLE,
+          m_bufferSize, sizes.bufferSize,
+          {GetGfxContext().GetWidth(), GetGfxContext().GetHeight()},
+          currentPhysicalMode->pixelExtent);
+  if (action == DisplayTransitionAction::MODE_CHANGE || windowedResize ||
+      fullscreenModeReconciliation)
   {
-    if (action == DisplayTransitionAction::MODE_CHANGE)
+    if (action == DisplayTransitionAction::MODE_CHANGE || fullscreenModeReconciliation)
       m_nextPhysicalDisplayMode = currentPhysicalMode;
+    if (fullscreenModeReconciliation)
+      CLog::LogF(LOGDEBUG, "Reconciling fullscreen GUI extent with observed mode {}x{}",
+                 sizes.bufferSize.Width(), sizes.bufferSize.Height());
     RESOLUTION res{RES_INVALID};
     if (fullScreen && currentPhysicalMode)
     {
