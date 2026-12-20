@@ -1349,6 +1349,13 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressDirec
     if (transfer.disposition == Receipt::BUSY)
       return Status::PENDING;
     direct.producerSettled = true;
+    // The writer's GUI read carries the writer's own completion token, now settled. Retire it
+    // here, as the fused executor does after its producer settles: this is the one settlement
+    // point shared by presented and discarded direct writes, and nothing else on the direct
+    // route polls the GUI pool. A contained pool means the read's completion failed; the
+    // write is then not presented.
+    if (m_gui && m_gui->Targets().Poll() == VulkanGuiTargetPoolStatus::CONTAINED)
+      direct.discard = true;
     const auto* record = lifecycle.Record(acquired.index);
     if (!direct.discard && transfer.disposition == Receipt::ACCEPTED && transfer.receipt &&
         transfer.receipt->directOutput == std::optional{identity} &&
@@ -1376,6 +1383,11 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::ProgressDirec
   const auto release = lifecycle.ReleaseCompletedDirectWrite(swapchain, direct.target, *direct.completion);
   if (release != VulkanWaylandFrameStatus::SUCCESS)
     return Status::PENDING;
+  // Release proved the exact writer complete. A writer that had not completed when the
+  // producer settled leaves its GUI read pending; retire it before this transaction, its
+  // only owner on the direct route, is reset.
+  if (m_gui)
+    static_cast<void>(m_gui->Targets().Poll());
   KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
       "VULKAN-F15-DIRECT phase=RELEASE ticket={} swapchain={} index={} serial={}",
       ticket.identity.value, acquired.swapchainGeneration, acquired.index, acquired.acquireSerial);
