@@ -176,6 +176,7 @@
 #include "windowing/WinSystem.h"
 #include "windowing/WindowSystemFactory.h"
 #if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+#include "platform/linux/AnvVideoDecodeStartup.h"
 #include "rendering/gl/RenderSystemGL.h"
 #include "rendering/vulkan/VulkanDevice.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
@@ -857,6 +858,19 @@ bool CApplication::CreateGUI()
     lifecycle = {};
     CLog::Log(LOGINFO, "RENDERER-STARTUP candidate={} backend={} attempt=INITIALIZE",
               candidate.windowingSystem, backendName(candidate.backend));
+    // ANV reads its video options before device/queue enumeration. Make the capability
+    // available at the first native Vulkan startup so live decoder preference changes do
+    // not require a separate process environment. Decoder selection remains independent.
+    using namespace KODI::PLATFORM::LINUX;
+    const auto anvDecode = PrepareAnvVideoDecodeStartup(
+        candidate.backend == RenderBackend::VULKAN, std::getenv("ANV_DEBUG"),
+        [] { return HasIntelDrmRenderNode(); },
+        [] { return ::setenv("ANV_DEBUG", "video-decode", 0) == 0; });
+    if (anvDecode == AnvVideoDecodeStartupResult::ENABLED)
+      CLog::Log(LOGINFO, "Vulkan Video: enabled ANV decoder capability for this process");
+    else if (anvDecode == AnvVideoDecodeStartupResult::FAILED)
+      CLog::Log(LOGWARNING, "Vulkan Video: unable to configure ANV decoder capability");
+
     m_pWinSystem = KODI::WINDOWING::CWindowSystemFactory::CreateWindowSystem(
         candidate.windowingSystem, [&candidate, &acceptsBackend](CWinSystemBase& system)
         { return acceptsBackend(candidate.backend, system); });

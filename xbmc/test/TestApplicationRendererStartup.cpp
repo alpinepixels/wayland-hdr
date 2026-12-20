@@ -5,6 +5,7 @@
 
 #include "application/ApplicationRendererSelection.h"
 #include "application/ApplicationPresentationPolicy.h"
+#include "platform/linux/AnvVideoDecodeStartup.h"
 #include "cores/VideoPlayer/VideoOutputAuthority.h"
 #include "rendering/gl/RenderSystemGL.h"
 #include "windowing/WindowSystemFactory.h"
@@ -698,4 +699,69 @@ TEST(TestApplicationRendererStartup, TerminalApplicationFailureDoesNotTryAnother
       [](const auto&) { return true; });
   EXPECT_EQ(result.status, RendererStartupExecutionStatus::TERMINAL_FAILURE);
   EXPECT_EQ(attempted, (std::vector<RenderBackend>{RenderBackend::VULKAN}));
+}
+
+TEST(TestApplicationRendererStartup, AnvDecodeStartupOnlyEnablesForVulkanWithIntelRenderNode)
+{
+  using namespace KODI::PLATFORM::LINUX;
+  int probes = 0;
+  int writes = 0;
+  const auto intel = [&]
+  {
+    ++probes;
+    return true;
+  };
+  const auto other = [&]
+  {
+    ++probes;
+    return false;
+  };
+  const auto enable = [&]
+  {
+    ++writes;
+    return true;
+  };
+
+  EXPECT_EQ(PrepareAnvVideoDecodeStartup(false, nullptr, intel, enable),
+            AnvVideoDecodeStartupResult::NOT_APPLICABLE);
+  EXPECT_EQ(probes, 0);
+  EXPECT_EQ(PrepareAnvVideoDecodeStartup(true, nullptr, other, enable),
+            AnvVideoDecodeStartupResult::NOT_APPLICABLE);
+  EXPECT_EQ(writes, 0);
+  EXPECT_EQ(PrepareAnvVideoDecodeStartup(true, nullptr, intel, enable),
+            AnvVideoDecodeStartupResult::ENABLED);
+  EXPECT_EQ(probes, 2);
+  EXPECT_EQ(writes, 1);
+}
+
+TEST(TestApplicationRendererStartup, AnvDecodeStartupPreservesExplicitEnvironment)
+{
+  using namespace KODI::PLATFORM::LINUX;
+  const auto mustNotRun = []
+  {
+    ADD_FAILURE();
+    return true;
+  };
+  for (const char* value : {"", "video-decode", "video-encode", "no-sparse"})
+    EXPECT_EQ(PrepareAnvVideoDecodeStartup(true, value, mustNotRun, mustNotRun),
+              AnvVideoDecodeStartupResult::EXTERNAL_CONFIGURATION);
+}
+
+TEST(TestApplicationRendererStartup, AnvDecodeStartupReportsEnvironmentWriteFailure)
+{
+  using namespace KODI::PLATFORM::LINUX;
+  EXPECT_EQ(PrepareAnvVideoDecodeStartup(true, nullptr, [] { return true; },
+                                        [] { return false; }),
+            AnvVideoDecodeStartupResult::FAILED);
+}
+
+TEST(TestApplicationRendererStartup, AnvDecodeStartupAcceptsOnlyRenderNodeNames)
+{
+  using KODI::PLATFORM::LINUX::IsDrmRenderNode;
+  EXPECT_TRUE(IsDrmRenderNode("renderD128"));
+  EXPECT_TRUE(IsDrmRenderNode("renderD129"));
+  EXPECT_FALSE(IsDrmRenderNode("card0"));
+  EXPECT_FALSE(IsDrmRenderNode("card0-DP-1"));
+  EXPECT_FALSE(IsDrmRenderNode("renderD"));
+  EXPECT_FALSE(IsDrmRenderNode("renderD128-extra"));
 }
