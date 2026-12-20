@@ -9738,19 +9738,12 @@ bool CWinSystemWaylandVulkan::BeginOwnerGuiPublication(bool videoExpected)
   if (runtime->IsVideoFrameExpected() != videoExpected || runtime->IsVideoOnlyDiagnosticActive())
     return false;
 
-  // Experimental producer backpressure is scoped to an already committed native
-  // linear SDR or HDR GUI. A live callback for that exact target can refuse native issue;
-  // recording another retained image before that gate opens runs ahead of demand.
-  // Return to the existing compatibility gate (not a synthetic permission or
-  // wait). Dirty regions and explicit publication requests remain unconsumed.
-  // Launch configuration, read once (getenv walks the environment every pass).
-  static const bool backpressureEnabled = [] {
-    const char* backpressure = std::getenv("KODI_VULKAN_F16_GUI_BACKPRESSURE");
-    const char* directGui = std::getenv("KODI_VULKAN_F15_DIRECT_GUI");
-    return backpressure && std::string_view{backpressure} == "1" && directGui &&
-           std::string_view{directGui} == "1";
-  }();
-  if (!videoExpected && backpressureEnabled &&
+  // Producer backpressure is part of the direct native GUI route and is scoped to an
+  // already committed native linear SDR or HDR GUI. A live callback for that exact target
+  // can refuse native issue; recording another retained image before that gate opens runs
+  // ahead of demand. Return to the existing compatibility gate (not a synthetic permission
+  // or wait). Dirty regions and explicit publication requests remain unconsumed.
+  if (!videoExpected && VulkanRuntimeBundle::IsNativeGuiRouteRequested() &&
       (runtime->PqOutputContract() || RuntimeUsesLinearSdrDescription(*runtime)) &&
       !m_renderManager && !m_pendingVideoGraphDetach && !m_pendingArmedCandidateOwnerWake &&
       !HasPendingOutputTransition() && !HasPendingOwnerRuntimeRequests() &&

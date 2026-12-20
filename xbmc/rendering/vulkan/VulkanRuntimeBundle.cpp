@@ -5294,14 +5294,19 @@ VulkanRuntimeBundle::PresentCompletedOutputForPresentationTarget(
                                      beforeNativePresent, beforePqNativePresent, *owner);
 }
 
-bool VulkanRuntimeBundle::CanRouteNativeGui() const noexcept
+bool VulkanRuntimeBundle::IsNativeGuiRouteRequested() noexcept
 {
   // Launch configuration, read once (getenv walks the environment every pass).
   static const bool requested = [] {
     const char* value = std::getenv("KODI_VULKAN_F15_DIRECT_GUI");
     return value && std::string_view{value} == "1";
   }();
-  if (!requested || m_nativeGuiRouteDisabled ||
+  return requested;
+}
+
+bool VulkanRuntimeBundle::CanRouteNativeGui() const noexcept
+{
+  if (!IsNativeGuiRouteRequested() || m_nativeGuiRouteDisabled ||
       !IsActive() || !m_nativeReady || m_videoFrameExpected || m_videoGraphDetachPending ||
       m_unsubmittedPresentationRevoked || !m_native.gui || !m_native.composition ||
       !m_native.wayland || !m_native.wayland->Target().IsReady() || !m_frameCoordinator ||

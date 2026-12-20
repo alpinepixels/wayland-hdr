@@ -1427,6 +1427,9 @@ private:
   };
   [[nodiscard]] VulkanRuntimeFrameInput MakeRuntimeFrameInput() const;
   [[nodiscard]] bool CanRouteNativeGui() const noexcept;
+  //! Launch configuration for the direct native GUI route (KODI_VULKAN_F15_DIRECT_GUI=1),
+  //! read once. Its GUI recording backpressure is part of that route, not a separate option.
+  [[nodiscard]] static bool IsNativeGuiRouteRequested() noexcept;
   [[nodiscard]] VulkanNativeFrameProgressResult PresentOrdinaryNativeGui(
       uint64_t feedbackId, uint64_t diagnosticOpportunityIdentity,
       const std::function<bool(const VulkanWaylandPresentOperationIdentity&)>& beforeNativePresent,
