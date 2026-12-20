@@ -29868,16 +29868,24 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto postCompletionBaseline =
                   system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
               ASSERT_TRUE(postCompletionBaseline)
-                  << "the surviving owner must adopt the exact physical baseline after producer "
-                     "completion, before graph detachment removes the structural graph marker";
+                  << "the surviving owner must retain the exact physical output after producer "
+                     "completion, until the qualified GUI successor replaces it";
               ASSERT_TRUE(postCompletionBaseline->targetUse);
               EXPECT_EQ(postCompletionBaseline->targetUse->targetGeneration,
                         stopPhysicalBeforeDetach.active->generation);
               EXPECT_EQ(postCompletionBaseline->targetUse->targetIdentity,
                         stopPhysicalBeforeDetach.active->identity);
-              EXPECT_EQ(postCompletionBaseline->contracts.participants,
-                        OutputParticipantComposition::GUI_ONLY);
-              EXPECT_FALSE(postCompletionBaseline->contracts.videoRenderTargetRequired);
+              // The shutdown invalidation revokes video execution but preserves the
+              // committed physical output until its GUI successor is presented.
+              ASSERT_TRUE(preDetachCoordinatorActive);
+              EXPECT_EQ(postCompletionBaseline->ownerIdentity,
+                        preDetachCoordinatorActive->ownerIdentity);
+              EXPECT_EQ(postCompletionBaseline->outputGeneration,
+                        preDetachCoordinatorActive->outputGeneration);
+              EXPECT_TRUE(KODI::VIDEO::HasSameVideoOutputContracts(
+                  postCompletionBaseline->contracts, preDetachCoordinatorActive->contracts));
+              EXPECT_EQ(postCompletionBaseline->resources, preDetachCoordinatorActive->resources);
+              EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
               cancelledRuntimeTarget = std::pair{
                   PresentationTargetGeneration{
                       mutablePqVideoCandidate->OutputPresentationTargetGeneration()},
@@ -30111,10 +30119,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    KODI::VIDEO::PresentationTargetUseCorrelation{
                        stopPhysicalBeforeDetach.active->generation,
                        stopPhysicalBeforeDetach.active->identity}));
-              EXPECT_EQ(terminalBaselineCoordinator->contracts.participants,
-                        OutputParticipantComposition::GUI_ONLY);
-              EXPECT_FALSE(terminalBaselineCoordinator->contracts.videoRenderTargetRequired)
-                  << "a retained VideoGraph cannot recreate VIDEO_GUI producer authority";
+              EXPECT_EQ(terminalBaselineCoordinator->ownerIdentity,
+                        preDetachCoordinatorActive->ownerIdentity);
+              EXPECT_EQ(terminalBaselineCoordinator->outputGeneration,
+                        preDetachCoordinatorActive->outputGeneration);
+              EXPECT_EQ(terminalBaselineCoordinator->resources, preDetachCoordinatorActive->resources);
+              EXPECT_TRUE(KODI::VIDEO::HasSameVideoOutputContracts(
+                  terminalBaselineCoordinator->contracts, preDetachCoordinatorActive->contracts));
+              EXPECT_FALSE(renderManager.GetVideoPresentationInfo().IsCurrent())
+                  << "retaining physical output cannot reauthorize a video producer";
+              EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
               ASSERT_NE(stopBaselineOwner, nullptr);
               if (stopBaselineOwner->VideoGraph())
               {
@@ -30728,6 +30742,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(promotedSuccessor.active->identity,
                         stopSuccessorAuthority->candidateTarget.identity)
                   << "only matching PRESENTED feedback may promote the GUI successor";
+
+              const auto promotedOutput =
+                  system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
+              ASSERT_TRUE(promotedOutput);
+              ASSERT_TRUE(promotedOutput->targetUse);
+              EXPECT_EQ(promotedOutput->targetUse->targetGeneration,
+                        promotedSuccessor.active->generation);
+              EXPECT_EQ(promotedOutput->targetUse->targetIdentity,
+                        promotedSuccessor.active->identity);
+              EXPECT_EQ(promotedOutput->contracts.participants,
+                        OutputParticipantComposition::GUI_ONLY);
+              EXPECT_FALSE(promotedOutput->contracts.videoRenderTargetRequired);
+              EXPECT_NE(promotedOutput->ownerIdentity, preDetachCoordinatorActive->ownerIdentity);
 
               if (qualifyStablePromotedGuiRuntime)
               {

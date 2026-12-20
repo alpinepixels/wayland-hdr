@@ -21821,9 +21821,18 @@ CRenderManager::PrepareRendererFlushLocked(
   }
 
   const auto* const winSystem = CServiceBroker::GetWinSystem();
+  // Renderer shutdown closes video admission, not the application-owned physical output.
+  // Keep a still-active platform drawable available to the GUI-only successor, just as
+  // FinishTerminalOutputDetach does. Discarding its coordinator here would make the later
+  // requalification unable to recover the committed HDR predecessor.
+  const auto targets = m_presentationTargetAuthority.Snapshot();
+  const bool preservePlatformOutput =
+      winSystem && winSystem->UsesPlatformPresentationActivation() &&
+      (request.reason == RenderFlushReason::RECONFIGURE ||
+       (request.reason == RenderFlushReason::SHUTDOWN && targets.active &&
+        targets.active->AdmitsNewUse()));
   const auto outputAuthorityInvalidationMode =
-      request.reason == RenderFlushReason::RECONFIGURE && winSystem &&
-              winSystem->UsesPlatformPresentationActivation()
+      preservePlatformOutput
           ? KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT
           : KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR;
   auto revocation = BeginAuthorityRevocationLocked({event, scopes}, false,
