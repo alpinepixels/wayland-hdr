@@ -80,6 +80,7 @@ enum class PlayerInfoVideoField
   FEL_VERIFICATION,
   RPU_PROCESSING,
   NATIVE_OUTPUT_STORAGE,
+  RENDER_DEVICE,
 };
 
 enum class PlayerInfoVideoValueState

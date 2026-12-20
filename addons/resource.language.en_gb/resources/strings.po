@@ -25860,6 +25860,12 @@ msgctxt "#40942"
 msgid "%s (not found)"
 msgstr ""
 
+#: xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
+#. Rendering GPU, then the GPU driving the display that frames are copied to.
+msgctxt "#40943"
+msgid "%s, shown through %s"
+msgstr ""
+
 # 39912 to 39949 are reserved for language formatting
 
 #empty strings from id 39950 to 39999

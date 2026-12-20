@@ -21,6 +21,7 @@
 #include "guilib/WindowIDs.h"
 #include "input/actions/Action.h"
 #include "input/actions/ActionIDs.h"
+#include "rendering/GraphicsRenderDeviceInventory.h"
 #include "resources/LocalizeStrings.h"
 #include "resources/ResourcesComponent.h"
 #include "utils/GpuTelemetryService.h"
@@ -183,6 +184,46 @@ void AddFelRow(std::vector<PlayerInfoVideoSectionModel>& sections,
   found->rows.push_back({field, PlayerInfoVideoValueState::VALUE, std::move(value)});
 }
 
+//! The GPU this session renders on, from the renderer's own device inventory, placed after the
+//! Renderer row. When another GPU drives the display the frames are copied across (PRIME), and
+//! the value names both. No row when the renderer has published no device (OpenGL).
+void AppendRenderDeviceRow(PlayerInfoVideoViewModel& view)
+{
+  using namespace KODI::RENDERING;
+  const auto devices = CGraphicsRenderDeviceInventory::Snapshot();
+  const auto inUse = std::find_if(devices.begin(), devices.end(),
+                                  [](const auto& device) { return device.inUse; });
+  if (inUse == devices.end())
+    return;
+
+  std::string value = inUse->name;
+  if (!inUse->drivesDisplay)
+  {
+    const auto display = std::find_if(devices.begin(), devices.end(),
+                                      [](const auto& device) { return device.drivesDisplay; });
+    if (display != devices.end())
+      value = StringUtils::Format(
+          CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(40943), inUse->name,
+          display->name);
+  }
+
+  auto section = std::find_if(view.technical.begin(), view.technical.end(), [](const auto& item) {
+    return item.section == PlayerInfoVideoSection::VIDEO_PROCESSING;
+  });
+  if (section == view.technical.end())
+  {
+    view.technical.push_back({PlayerInfoVideoSection::VIDEO_PROCESSING, {}});
+    section = std::prev(view.technical.end());
+  }
+  auto& rows = section->rows;
+  const auto renderer = std::find_if(rows.begin(), rows.end(), [](const auto& row) {
+    return row.field == PlayerInfoVideoField::RENDERER;
+  });
+  rows.insert(renderer == rows.end() ? rows.begin() : std::next(renderer),
+              {PlayerInfoVideoField::RENDER_DEVICE, PlayerInfoVideoValueState::VALUE,
+               std::move(value)});
+}
+
 void AppendFelCaptureRows(PlayerInfoVideoViewModel& view,
                           const KODI::VIDEO::FelCaptureSnapshot* capture)
 {
@@ -261,6 +302,8 @@ std::optional<int> VideoFieldLabel(PlayerInfoVideoField field)
       return 39294;
     case PlayerInfoVideoField::RENDERER:
       return 39219;
+    case PlayerInfoVideoField::RENDER_DEVICE:
+      return 40936;
     case PlayerInfoVideoField::PROCESSING:
       return 39220;
     case PlayerInfoVideoField::TONE_MAPPING:
@@ -615,6 +658,7 @@ void CGUIDialogPlayerProcessInfo::DoProcess(unsigned int currentTime,
   }
 
   RefreshVideoState(presentation);
+  AppendRenderDeviceRow(m_videoRefresh.viewModel);
   if (felSource)
   {
     const bool sameAuthority = m_felCaptureAuthority &&
