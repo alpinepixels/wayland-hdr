@@ -9,7 +9,9 @@
 
 #include "SourceContributorIdentity.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 
 /*! \brief Authoritative random-access qualification for one filtered layer AU.
  *
@@ -106,6 +108,90 @@ struct LayeredRecoveryFact
     return identity.IsValid() && identity == contributor && decoderEpoch == epoch;
   }
 };
+
+// Stock FFmpeg does not export layer-specific recovery side data. Inspect only the
+// already split enhancement access unit, using the splitter's output framing.
+// Never infer enhancement random access from the packed packet's keyframe flag.
+[[nodiscard]] inline LayeredRecoveryFact ClassifyFilteredHevcRecovery(
+    SourceContributorIdentity identity,
+    uint32_t decoderEpoch,
+    std::span<const uint8_t> bytes,
+    unsigned int nalLengthSize) noexcept
+{
+  LayeredRecoveryFact fact{identity, decoderEpoch, LayeredRecoveryQualification::UNKNOWN, 0xff};
+  if (nalLengthSize > 4 || bytes.empty())
+    return fact;
+
+  uint8_t firstVcl = 0xff;
+  const auto inspect = [&firstVcl](std::span<const uint8_t> nal) {
+    if (nal.size() < 2 || (nal[0] & 0x80) != 0 || (nal[1] & 7) == 0)
+      return false;
+    const uint8_t type = (nal[0] >> 1) & 0x3f;
+    if (type <= 31)
+    {
+      if (nal.size() < 3)
+        return false;
+      if (firstVcl == 0xff)
+        firstVcl = type;
+    }
+    return true;
+  };
+
+  if (nalLengthSize != 0)
+  {
+    while (!bytes.empty())
+    {
+      if (bytes.size() < nalLengthSize)
+        return fact;
+      uint32_t length = 0;
+      for (unsigned int i = 0; i < nalLengthSize; ++i)
+        length = (length << 8) | bytes[i];
+      bytes = bytes.subspan(nalLengthSize);
+      if (length > bytes.size() || !inspect(bytes.first(length)))
+        return fact;
+      bytes = bytes.subspan(length);
+    }
+  }
+  else
+  {
+    // Search for Annex B start codes without treating a partial final prefix as
+    // a NAL. A four-byte prefix is a zero byte followed by the three-byte code.
+    const auto findStart = [](std::span<const uint8_t> data) {
+      for (std::size_t i = 0; i + 2 < data.size(); ++i)
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
+          return i;
+      return data.size();
+    };
+    const std::size_t initial = findStart(bytes);
+    if (initial == bytes.size())
+      return fact;
+    for (std::size_t i = 0; i < initial; ++i)
+      if (bytes[i] != 0)
+        return fact;
+    bytes = bytes.subspan(initial + 3);
+    for (;;)
+    {
+      const std::size_t next = findStart(bytes);
+      auto nal = bytes.first(next);
+      while (!nal.empty() && nal.back() == 0)
+        nal = nal.first(nal.size() - 1);
+      if (!inspect(nal))
+        return fact;
+      if (next == bytes.size())
+        break;
+      bytes = bytes.subspan(next + 3);
+    }
+  }
+
+  fact.firstVclNalType = firstVcl;
+  // Match the existing recovery contract for non-IRAP VCL. Without the
+  // splitter's EL-configuration witness, even an IDR remains UNKNOWN; exact
+  // decoded output and the existing CRA/non-leading state transitions still
+  // govern recovery. Malformed/no-VCL input never authorizes a retirement.
+  if (firstVcl < 16)
+    fact.qualification = LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE;
+  return fact;
+}
 
 [[nodiscard]] constexpr LayeredRecoveryState AdvanceLayeredRecoveryState(
     LayeredRecoveryState state,

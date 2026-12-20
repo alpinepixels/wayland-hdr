@@ -193,6 +193,22 @@ LayeredRecoveryFact FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact
         break;
     }
   }
+#else
+  if (m_splitter && m_splitter->par_out && packet.data && packet.size > 0)
+  {
+    const auto& parameters = *m_splitter->par_out;
+    const bool hvcc = parameters.extradata && parameters.extradata_size > 0 &&
+                      parameters.extradata[0] == 1;
+    // The output, not the packed source, defines the NAL length size.
+    // An incomplete configuration record supplies no framing authority.
+    if (!hvcc || parameters.extradata_size >= 23)
+    {
+      const unsigned int nalLengthSize = hvcc ? (parameters.extradata[21] & 3) + 1 : 0;
+      fact = ClassifyFilteredHevcRecovery(
+          provenance.contributor, provenance.decoderEpoch,
+          {packet.data, static_cast<std::size_t>(packet.size)}, nalLengthSize);
+    }
+  }
 #endif
 
   m_layeredRecoveryFacts.insert_or_assign(fact.identity, fact);

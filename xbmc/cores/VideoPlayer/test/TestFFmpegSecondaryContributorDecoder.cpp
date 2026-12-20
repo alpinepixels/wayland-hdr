@@ -14,6 +14,11 @@
 #include <iterator>
 #include <vector>
 
+extern "C"
+{
+#include <libavutil/mem.h>
+}
+
 namespace
 {
 OwnedSecondaryVideoContributorFrame MakeFrame(SourceContributorIdentity identity,
@@ -238,6 +243,18 @@ public:
     decoder.m_operations.codecReceiveFrame = FakeCodecReceiveFrame;
     decoder.m_operations.bsfFlush = FakeBsfFlush;
     decoder.m_operations.codecFlush = FakeCodecFlush;
+    return true;
+  }
+
+  static bool SetFilteredHvccFraming(FFmpegSecondaryContributorDecoder& decoder)
+  {
+    auto* parameters = decoder.m_splitter->par_out;
+    parameters->extradata = static_cast<uint8_t*>(av_mallocz(23 + AV_INPUT_BUFFER_PADDING_SIZE));
+    if (!parameters->extradata)
+      return false;
+    parameters->extradata_size = 23;
+    parameters->extradata[0] = 1;
+    parameters->extradata[21] = 3;
     return true;
   }
 
@@ -710,5 +727,34 @@ TEST(TestFFmpegSecondaryContributorDecoder,
   EXPECT_TRUE(decoder.GetLayeredRecoveryFact({221, 5}, 4).has_value());
   decoder.SetActiveTimeline(6);
   EXPECT_FALSE(decoder.GetLayeredRecoveryFact({221, 5}, 4).has_value());
+#endif
+}
+
+
+TEST(TestFFmpegSecondaryContributorDecoder, StockFfmpegUsesFilteredOutputFramingAndExactEpoch)
+{
+#if defined(AV_HAVE_LAYERED_VIDEO_RECOVERY)
+  GTEST_SKIP() << "Stock FFmpeg fallback is not selected";
+#else
+  SecondaryVideoContributorMailbox mailbox{4};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::ConfigureFakeFfmpeg(decoder));
+  ASSERT_TRUE(FFmpegSecondaryContributorDecoderTestAccess::SetFilteredHvccFraming(decoder));
+  decoder.SetActiveDecoderEpoch(1);
+  const SourceContributorIdentity identity{194, 4};
+  auto packet = MakePacket(identity);
+  ASSERT_TRUE(packet);
+  const uint8_t trail[]{0, 0, 0, 3, 2, 1, 0x80};
+  ASSERT_GE(av_grow_packet(packet.get(), sizeof(trail) - 1), 0);
+  std::copy(std::begin(trail), std::end(trail), packet->data);
+  packet->flags |= AV_PKT_FLAG_KEY; // Packed-source key flag is not EL recovery authority.
+  FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *packet);
+  const auto fact = decoder.GetLayeredRecoveryFact(identity, 1);
+  ASSERT_TRUE(fact);
+  EXPECT_EQ(fact->firstVclNalType, 1);
+  EXPECT_EQ(fact->qualification, LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE);
+  EXPECT_FALSE(decoder.GetLayeredRecoveryFact(identity, 2));
+  decoder.SetActiveDecoderEpoch(2);
+  EXPECT_FALSE(decoder.GetLayeredRecoveryFact(identity, 1));
 #endif
 }
