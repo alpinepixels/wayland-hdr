@@ -52,6 +52,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <thread>
@@ -1603,6 +1604,18 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
   };
   for (const auto& feedback : feedbacks)
   {
+    // A known monotonic protocol timestamp orders actual display events. Do not
+    // substitute the source cadence, submission time or callback arrival.
+    uint64_t presentedMonotonicNs{};
+    if (feedback.result == NativePresentationFeedback::Result::PRESENTED &&
+        feedback.presentationClockKnown && feedback.presentationClockId == CLOCK_MONOTONIC &&
+        feedback.timestamp.tv_sec >= 0 && feedback.timestamp.tv_nsec >= 0 &&
+        feedback.timestamp.tv_nsec < 1000000000L &&
+        static_cast<uint64_t>(feedback.timestamp.tv_sec) <=
+            (std::numeric_limits<uint64_t>::max() -
+             static_cast<uint64_t>(feedback.timestamp.tv_nsec)) / 1000000000ULL)
+      presentedMonotonicNs = static_cast<uint64_t>(feedback.timestamp.tv_sec) * 1000000000ULL +
+                             static_cast<uint64_t>(feedback.timestamp.tv_nsec);
     if (feedback.sdrPresentationBinding &&
         feedback.sdrPresentationBinding->settlementOwner ==
             WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET)
@@ -1669,7 +1682,8 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
           feedback.result == NativePresentationFeedback::Result::PRESENTED);
       const bool permitFeedbackMatched =
           m_renderManager && m_renderManager->ObserveVideoPresentationFeedback(
-                                 feedback.feedbackId, permitOutcome(feedback.result));
+                                 feedback.feedbackId, permitOutcome(feedback.result),
+                                 presentedMonotonicNs);
       const auto pqWitness = m_pqRpuFeedbackJoin.Consume(
           feedback.feedbackId, feedback.surfaceIdentityAtSubmission.generation,
           permitFeedbackMatched,
@@ -1749,7 +1763,8 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
     const bool permitFeedbackMatched =
         accepted && m_renderManager &&
         m_renderManager->ObserveVideoPresentationFeedback(feedback.feedbackId,
-                                                          permitOutcome(feedback.result));
+                                                          permitOutcome(feedback.result),
+                                                          presentedMonotonicNs);
     const auto pqWitness = m_pqRpuFeedbackJoin.Consume(
         feedback.feedbackId, feedback.surfaceIdentityAtSubmission.generation,
         permitFeedbackMatched,

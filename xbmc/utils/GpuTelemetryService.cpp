@@ -334,6 +334,26 @@ void GpuTelemetrySamplingService::PublishGuiFrameRate(
                            representedDuration, ++m_frameRateGeneration};
 }
 
+uint64_t GpuTelemetrySamplingService::CaptureVideoPresentationObservation() const noexcept
+{
+  std::lock_guard lock{m_mutex};
+  return !m_shutdown && m_monitoringEnabled && m_playbackSession &&
+                 m_playbackSession->IsAccumulating()
+             ? m_videoObservationInterval
+             : 0;
+}
+
+void GpuTelemetrySamplingService::ObservePresentedVideo(uint64_t interval,
+                                                        const VideoPictureIdentity& picture,
+                                                        uint64_t presentedNs) noexcept
+{
+  std::lock_guard lock{m_mutex};
+  if (interval == 0 || interval != m_videoObservationInterval || m_shutdown ||
+      !m_monitoringEnabled || !m_playbackSession || !m_playbackSession->IsAccumulating())
+    return;
+  m_presentedVideoRate.Observe(picture, presentedNs, ResourcePlaybackSession::Clock::now());
+}
+
 void GpuTelemetrySamplingService::PublishLegacyGpuTemperature(
     double celsius, std::chrono::steady_clock::time_point sampledAt) noexcept
 {
@@ -381,6 +401,8 @@ void GpuTelemetrySamplingService::ResetSessionStatisticsLocked(uint64_t sessionI
 {
   m_statisticsSessionIdentity = sessionIdentity;
   m_guiFrameRateStatistics.Reset();
+  m_presentedVideoRate.Reset();
+  ++m_videoObservationInterval;
   m_memoryUtilisationStatistics.Reset();
   m_cpuUtilisationStatistics.Reset();
   m_cpuTemperatureStatistics.Reset();
@@ -403,6 +425,8 @@ void GpuTelemetrySamplingService::CloseActiveMonitoringIntervalLocked(
       ResourcePlaybackSession::Clock::duration::max() - m_accumulatedMonitoringDuration;
   m_accumulatedMonitoringDuration += elapsed > remaining ? remaining : elapsed;
   m_activeMonitoringSince.reset();
+  ++m_videoObservationInterval;
+  m_presentedVideoRate.Suspend();
 }
 
 void GpuTelemetrySamplingService::PublishResourceStatisticsLocked(
@@ -424,6 +448,7 @@ void GpuTelemetrySamplingService::PublishResourceStatisticsLocked(
   snapshot.gpuTemperatureSource = m_gpuTemperatureStatisticsSource;
   const auto currentAge = std::chrono::seconds(3);
   snapshot.guiFramesPerSecond = m_guiFrameRateStatistics.Snapshot(now, currentAge);
+  snapshot.presentedVideoFramesPerSecond = m_presentedVideoRate.Snapshot(now);
   snapshot.systemMemoryUtilisationPercent = m_memoryUtilisationStatistics.Snapshot(now, currentAge);
   snapshot.cpuUtilisationPercent = m_cpuUtilisationStatistics.Snapshot(now, currentAge);
   snapshot.cpuTemperatureCelsius =
@@ -837,6 +862,16 @@ void GpuTelemetrySamplingService::Run() noexcept
         m_kodiVideoStatistics.InvalidateCurrent();
         m_graphicsClockStatistics.InvalidateCurrent();
         m_memoryClockStatistics.InvalidateCurrent();
+      }
+      if (m_playbackSession && m_playbackSession->IsAccumulating() &&
+          m_presentedVideoRate.Sample(publishAt))
+      {
+        const auto rate = m_presentedVideoRate.Snapshot(publishAt);
+        if (rate.current && rate.average)
+          CLog::Log(LOGDEBUG,
+                    "RESOURCE-VIDEO-FPS session={} now={:.2f} avg={:.2f} samples={}",
+                    m_playbackSession->identity, rate.current->value,
+                    static_cast<double>(*rate.average), rate.validSampleCount);
       }
       PublishResourceStatisticsLocked(publishAt);
       lock.unlock();

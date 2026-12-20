@@ -104,6 +104,8 @@ TEST(TestSystemGUIInfo, RegistersParameterizedResourceStatisticsAndPreservesCpuL
   EXPECT_GT(infoManager.TranslateString("System.ResourceAverage(gputemperature)"), 0);
   EXPECT_GT(infoManager.TranslateString("System.ResourceMaximum(gpupower)"), 0);
   EXPECT_GT(infoManager.TranslateString("System.ResourceGridCurrent(fps)"), 0);
+  EXPECT_GT(infoManager.TranslateString("System.ResourceGridCurrent(videofps)"), 0);
+  EXPECT_GT(infoManager.TranslateString("System.HasResourceStatistic(videofps)"), 0);
   EXPECT_GT(infoManager.TranslateString("System.ResourceGridMinimum(ram)"), 0);
   EXPECT_GT(infoManager.TranslateString("System.ResourceGridAverage(gputemperature)"), 0);
   EXPECT_GT(infoManager.TranslateString("System.ResourceGridMaximum(gpupower)"), 0);

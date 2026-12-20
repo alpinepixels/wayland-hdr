@@ -193,6 +193,8 @@ std::optional<long double> ResourceStatValue(const KODI::UTILS::ResourceTelemetr
   }
   if (StringUtils::EqualsNoCase(metric, "fps"))
     return ResourceStatValue(snapshot.guiFramesPerSecond, info);
+  if (StringUtils::EqualsNoCase(metric, "videofps"))
+    return ResourceStatValue(snapshot.presentedVideoFramesPerSecond, info);
   if (StringUtils::EqualsNoCase(metric, "ram"))
     return ResourceStatValue(snapshot.systemMemoryUtilisationPercent, info);
   if (StringUtils::EqualsNoCase(metric, "cpu"))
@@ -223,6 +225,8 @@ bool HasResourceStat(const KODI::UTILS::ResourceTelemetrySnapshot& snapshot,
   using namespace KODI::UTILS;
   if (StringUtils::EqualsNoCase(metric, "fps"))
     return snapshot.guiFramesPerSecond.HasHistory();
+  if (StringUtils::EqualsNoCase(metric, "videofps"))
+    return snapshot.presentedVideoFramesPerSecond.HasHistory();
   if (StringUtils::EqualsNoCase(metric, "ram"))
     return snapshot.systemMemoryUtilisationPercent.HasHistory();
   if (StringUtils::EqualsNoCase(metric, "cpu"))
@@ -253,6 +257,8 @@ std::string FormatResourceStat(double value, const std::string& metric, bool who
     return StringUtils::Format(wholeUnits ? "{:.0f} W" : "{:.1f} W", value);
   if (StringUtils::EqualsNoCase(metric, "fps"))
     return StringUtils::Format("{:.0f} fps", value);
+  if (StringUtils::EqualsNoCase(metric, "videofps"))
+    return StringUtils::Format("{:.1f} fps", value);
   return StringUtils::Format(wholeUnits ? "{:.0f}%" : "{:.1f}%", value);
 }
 
@@ -355,6 +361,7 @@ bool CSystemGUIInfo::ObserveResourceInformation(const CGUIInfo& info) const
   if (!resourceStatistic && !snapshotLabel)
     return false;
   const bool ordinaryMetric = StringUtils::EqualsNoCase(metric, "fps") ||
+      StringUtils::EqualsNoCase(metric, "videofps") ||
       StringUtils::EqualsNoCase(metric, "ram") || StringUtils::EqualsNoCase(metric, "cpu") ||
       StringUtils::EqualsNoCase(metric, "cputemperature");
   const bool gpuMetric = StringUtils::EqualsNoCase(metric, "gpu") ||
@@ -551,10 +558,19 @@ bool CSystemGUIInfo::GetLabel(std::string& value,
       }
       const auto snapshot = GetResourceTelemetrySnapshot();
       if (!snapshot)
+      {
+        if (IsResourceGridLabel(info.GetInfo()))
+          value = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10006);
         return true;
+      }
       const auto number = ResourceStatValue(*snapshot, info.GetInfo(), info.GetData3());
       if (!number)
       {
+        if (IsResourceGridLabel(info.GetInfo()))
+        {
+          value = CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(10006);
+          return true;
+        }
         if (IsResourceCurrentLabel(info.GetInfo()) &&
             StringUtils::EqualsNoCase(info.GetData3(), "gputemperature"))
         {

@@ -25524,6 +25524,20 @@ msgctxt "#39310"
 msgid "Native output format"
 msgstr ""
 
+# Player Info System grid: confirmed compositor-delivered picture rate
+msgctxt "#39311"
+msgid "Video FPS"
+msgstr ""
+
+# Player Info System grid: Kodi-attributed GPU engines (compact)
+msgctxt "#39312"
+msgid "Kodi graphics"
+msgstr ""
+
+msgctxt "#39313"
+msgid "Kodi video"
+msgstr ""
+
 # Player Info normal presentation row: decode
 msgctxt "#39218"
 msgid "Decode"

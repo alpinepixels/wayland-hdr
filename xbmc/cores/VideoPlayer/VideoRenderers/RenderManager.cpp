@@ -56,6 +56,7 @@
 #include "utils/log.h"
 #include "rendering/RenderSystem.h"
 #include "utils/FlightRecorder.h"
+#include "utils/GpuTelemetryService.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
 #include "windowing/ProspectiveNativeColourQualificationCache.h"
@@ -3155,7 +3156,9 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
   const bool inserted = m_videoPresentationPermits.emplace(
       permit.identity.value,
       VideoPresentationPermitRecord{permit, VideoPresentationPermitState::RESERVED, {},
-                                    retentionToken}).second;
+                                    retentionToken,
+                                    KODI::UTILS::GpuTelemetrySamplingService::GetInstance()
+                                        .CaptureVideoPresentationObservation()}).second;
   if (!inserted)
     return std::nullopt;
   if (retentionToken)
@@ -3618,7 +3621,9 @@ void CRenderManager::RetireStarvedSupersededPastAfterNativeIssueLocked(
 }
 
 bool CRenderManager::ObserveVideoPresentationFeedback(
-    uint64_t feedbackId, KODI::VIDEO::VideoPresentationFeedbackOutcome outcome) noexcept
+    uint64_t feedbackId,
+    KODI::VIDEO::VideoPresentationFeedbackOutcome outcome,
+    uint64_t presentedMonotonicNs) noexcept
 {
   using State = KODI::VIDEO::VideoPresentationPermitState;
   if (feedbackId == 0)
@@ -3665,6 +3670,15 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
       record->second.retentionLease->state =
           KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::CONSUMED;
     const auto permit = record->second.permit;
+    // Telemetry observes the terminal permit without granting any presentation authority.
+    // The interval was captured before native issue; stale playback/seek feedback cannot
+    // enter the current monitoring period.
+    if (outcome == KODI::VIDEO::VideoPresentationFeedbackOutcome::PRESENTED &&
+        record->second.nativeAttempt.IsValid() && presentedMonotonicNs != 0 &&
+        permit.timelineGeneration == m_dvdClock.GetTimelineGeneration() &&
+        record->second.telemetryInterval != 0)
+      KODI::UTILS::GpuTelemetrySamplingService::GetInstance().ObservePresentedVideo(
+          record->second.telemetryInterval, permit.source, presentedMonotonicNs);
     if (permit.handle.index > 0 && permit.handle.index < m_QueueSize)
     {
       auto& slot = m_slots[permit.handle.index];
