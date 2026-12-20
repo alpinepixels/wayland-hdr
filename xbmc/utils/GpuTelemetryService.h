@@ -82,6 +82,11 @@ public:
   [[nodiscard]] bool IsMonitoringEnabled() const noexcept;
   void PublishGuiFrameRate(double framesPerSecond,
                            std::chrono::steady_clock::duration representedDuration) noexcept;
+  // A captured interval token binds feedback to the same active monitoring period.
+  [[nodiscard]] uint64_t CaptureVideoPresentationObservation() const noexcept;
+  void ObservePresentedVideo(uint64_t interval,
+                             const VideoPictureIdentity& picture,
+                             uint64_t presentedNs) noexcept;
   void PublishLegacyGpuTemperature(double celsius,
                                    std::chrono::steady_clock::time_point sampledAt) noexcept;
   void SetGpuTemperatureCommandConfigured(bool configured) noexcept;
@@ -143,6 +148,8 @@ private:
   std::optional<GpuUtilisationSemantics> m_gpuUtilisationSemantics;
   std::optional<uint64_t> m_gpuUtilisationCoverageIdentity;
 
+  uint64_t m_videoObservationInterval{};
+  PresentedVideoRate m_presentedVideoRate;
   TelemetryStatisticsAccumulator<double> m_guiFrameRateStatistics;
   TelemetryStatisticsAccumulator<double> m_memoryUtilisationStatistics;
   TelemetryStatisticsAccumulator<double> m_cpuUtilisationStatistics;

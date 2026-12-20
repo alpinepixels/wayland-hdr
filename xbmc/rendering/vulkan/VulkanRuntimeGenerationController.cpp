@@ -5888,6 +5888,52 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
     return VulkanRuntimeGenerationProgress::WAITING;
   }
 
+  // A configure can publish the replacement drawable before the video owner publishes
+  // its preparation intent for that target. The old intent is not a staging certificate,
+  // but neither is it permission to retire the still-committed physical predecessor.
+  // Leave the runtime ACTIVE until the ordinary preparation owner refreshes the recipe.
+  const auto& drawableIntent = m_recipe.videoOutputPreparationIntent;
+  const bool awaitingFreshDrawableVideoPreparation = [&]() noexcept {
+    const auto& targets = environmentRecoveryTargets;
+    if (!m_recipe.videoRequest || !m_recipe.runtimeOutputRequest ||
+        !m_recipe.runtimeOutputRequest->IsValid() ||
+        m_recipe.runtimeOutputRequest->participants !=
+            KODI::WINDOWING::RuntimeOutputParticipants::VIDEO_GUI ||
+        m_currentRuntime->RuntimeOutputRequestProvenance() != m_recipe.runtimeOutputRequest ||
+        !drawableIntent || !drawableIntent->IsValid() ||
+        m_stagedSuccessor || m_retainedPredecessor ||
+        m_host.HasPendingOutputTransition() || !targets.active || !targets.preparing ||
+        targets.retiring || !targets.active->AdmitsNewUse() ||
+        targets.preparing->lifecycle != KODI::VIDEO::PresentationTargetLifecycle::PREPARING ||
+        targets.preparing->useAdmission != KODI::VIDEO::PresentationTargetUseAdmission::CLOSED ||
+        !targets.active->IsStructurallyValid() || !targets.preparing->IsStructurallyValid() ||
+        targets.preparing->generation.value <= targets.active->generation.value ||
+        targets.active->identity.surface != snapshot.surfaceIdentity ||
+        targets.active->identity.drawable == snapshot.drawableGeneration ||
+        m_currentRuntime->OutputPresentationTargetGeneration() !=
+            targets.active->generation.value ||
+        m_currentRuntime->OutputPresentationTargetIdentity() != targets.active->identity ||
+        !m_host.RuntimeRequiredByPresentationAuthority(*m_currentRuntime) ||
+        (m_recipe.outputTransitionCorrelation &&
+         m_recipe.outputTransitionCorrelation != m_currentRuntime->OutputTransitionProvenance()) ||
+        drawableIntent->presentationTargetGeneration != targets.active->generation ||
+        drawableIntent->presentationTargetIdentity != targets.active->identity)
+      return false;
+
+    auto expectedSuccessor = targets.active->identity;
+    expectedSuccessor.drawable = snapshot.drawableGeneration;
+    return expectedSuccessor == targets.preparing->identity;
+  }();
+  if (awaitingFreshDrawableVideoPreparation)
+  {
+    // WAITING excludes ordinary BeginRender, including the old drawable. Retain
+    // the selected predecessor execution record so the video preparation owner
+    // and the ordinary successor handoff can still progress. Only the qualified
+    // replacement may take that record away.
+    m_lastProgressFailureReason = "AWAITING_FRESH_DRAWABLE_VIDEO_PREPARATION";
+    return VulkanRuntimeGenerationProgress::WAITING;
+  }
+
   if (NativeSnapshotMatchesRuntime(snapshot, *m_currentRuntime) &&
       !publishedEnvironmentSuccessor && activeExecutionRouteCanRender())
   {

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "GpuTelemetry.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/VideoFrameIdentity.h"
 #include "TelemetryStatistics.h"
 
 #include <chrono>
@@ -50,6 +51,75 @@ struct ResourcePlaybackSession
   }
 };
 
+// Counts changes of the source picture in chronological, confirmed compositor feedback.
+// Sampling uses the observer's monotonic clock; the protocol timestamp only orders
+// feedback (including delayed callbacks). The first picture establishes the interval.
+class PresentedVideoRate
+{
+public:
+  using Clock = ResourcePlaybackSession::Clock;
+
+  void Observe(const VideoPictureIdentity& picture,
+               uint64_t presentedNs,
+               Clock::time_point observedAt) noexcept
+  {
+    if (!picture.IsPresentationAdmissible() || presentedNs == 0 ||
+        observedAt == Clock::time_point{} || presentedNs <= m_lastPresentedNs)
+      return;
+
+    m_lastPresentedNs = presentedNs;
+    if (!m_intervalStart ||
+        VideoSourceLifetimeIdentity::FromPicture(picture) !=
+            VideoSourceLifetimeIdentity::FromPicture(m_lastPicture))
+    {
+      m_intervalStart = observedAt;
+      m_pictureChanges = 0;
+      m_lastPicture = picture;
+      m_statistics.InvalidateCurrent();
+      return;
+    }
+
+    if (picture != m_lastPicture)
+    {
+      ++m_pictureChanges;
+      m_lastPicture = picture;
+    }
+  }
+
+  bool Sample(Clock::time_point now) noexcept
+  {
+    if (!m_intervalStart || now - *m_intervalStart < std::chrono::seconds(1))
+      return false;
+    const auto duration = now - *m_intervalStart;
+    const double fps = m_pictureChanges / std::chrono::duration<double>(duration).count();
+    const bool accepted = m_statistics.AddTimeWeighted(fps, now, duration);
+    m_intervalStart = now;
+    m_pictureChanges = 0;
+    return accepted;
+  }
+
+  void Suspend() noexcept
+  {
+    m_intervalStart.reset();
+    m_pictureChanges = 0;
+    m_statistics.InvalidateCurrent();
+  }
+
+  void Reset() noexcept { *this = {}; }
+
+  [[nodiscard]] TelemetryStatisticsSnapshot<double> Snapshot(Clock::time_point now) const
+  {
+    return m_statistics.Snapshot(now, std::chrono::seconds(3));
+  }
+
+private:
+  std::optional<Clock::time_point> m_intervalStart;
+  VideoPictureIdentity m_lastPicture;
+  uint64_t m_lastPresentedNs{};
+  uint64_t m_pictureChanges{};
+  TelemetryStatisticsAccumulator<double> m_statistics;
+};
+
 struct ResourceTelemetrySnapshot
 {
   using Clock = std::chrono::steady_clock;
@@ -66,6 +136,7 @@ struct ResourceTelemetrySnapshot
   ResourceGpuTemperatureSource gpuTemperatureSource{ResourceGpuTemperatureSource::UNAVAILABLE};
 
   TelemetryStatisticsSnapshot<double> guiFramesPerSecond;
+  TelemetryStatisticsSnapshot<double> presentedVideoFramesPerSecond;
   TelemetryStatisticsSnapshot<double> systemMemoryUtilisationPercent;
   TelemetryStatisticsSnapshot<double> cpuUtilisationPercent;
   TelemetryStatisticsSnapshot<double> cpuTemperatureCelsius;

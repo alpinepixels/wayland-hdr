@@ -585,7 +585,8 @@ public:
       const KODI::VIDEO::VideoPresentationNativeAttemptIdentity& attempt) noexcept;
   [[nodiscard]] bool ObserveVideoPresentationFeedback(
       uint64_t feedbackId,
-      KODI::VIDEO::VideoPresentationFeedbackOutcome outcome) noexcept;
+      KODI::VIDEO::VideoPresentationFeedbackOutcome outcome,
+      uint64_t presentedMonotonicNs = 0) noexcept;
   // Exact successful native feedback, scoped to a still-live whole-frame ticket.
   // Native issue, discarded feedback and terminal permit lookup are not proof.
   [[nodiscard]] bool HasPhysicallyPresentedVideoWorkTicket(
@@ -1207,6 +1208,7 @@ protected:
         KODI::VIDEO::VideoPresentationPermitState::RESERVED};
     KODI::VIDEO::VideoPresentationNativeAttemptIdentity nativeAttempt;
     std::shared_ptr<KODI::VIDEO::VideoPresentationOutputRetentionLeaseToken> retentionLease;
+    uint64_t telemetryInterval{};
   };
   std::unordered_map<uint64_t, VideoPresentationPermitRecord> m_videoPresentationPermits;
   // Last exact work ticket whose native issue crossed the accepted boundary. This is distinct

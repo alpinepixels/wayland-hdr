@@ -579,3 +579,59 @@ TEST(TestPendingPrimaryContributorQueue, ContributorFromAnotherDecoderEpochIsNev
             PendingPrimaryContributorQueue::CompleteResult::COMPLETED);
   EXPECT_EQ(completed.sourceContributorIdentity, SourceContributorIdentity({6, 3}));
 }
+
+TEST(TestPendingPrimaryContributorQueue, StockFfmpegFilteredRecoveryRetiresOnlyExactPreAnchorHeads)
+{
+  // Four-byte NAL length, independently filtered EL TRAIL_R.
+  const uint8_t trail[]{0, 0, 0, 3, 2, 1, 0x80};
+  // Annex B CRA; this is not proof that the decoder can recover.
+  const uint8_t cra[]{0, 0, 0, 1, 42, 1, 0x80};
+  SecondaryVideoContributorMailbox mailbox{4};
+  PendingPrimaryContributorQueue queue{4, 16};
+  VideoPicture completed;
+  for (uint64_t sequence = 194; sequence <= 198; ++sequence)
+  {
+    VideoPicture primary;
+    PopulatePrimary(primary, sequence, 4);
+    ASSERT_EQ(queue.Retain(primary, true),
+              PendingPrimaryContributorQueue::RetainResult::RETAINED);
+  }
+  Offer(mailbox, 198, 4);
+  for (uint64_t sequence = 194; sequence < 198; ++sequence)
+  {
+    const auto fact = ClassifyFilteredHevcRecovery({sequence, 4}, 2, trail, 4, false);
+    ASSERT_EQ(fact.qualification, LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE);
+    EXPECT_EQ(queue.CompleteOldest(mailbox, completed, fact, LayeredRecoveryState::UNRESOLVED),
+              PendingPrimaryContributorQueue::CompleteResult::SECONDARY_RECOVERY_UNAVAILABLE);
+  }
+  const auto anchor = ClassifyFilteredHevcRecovery({198, 4}, 2, cra, 0, false);
+  EXPECT_EQ(anchor.qualification, LayeredRecoveryQualification::UNKNOWN);
+  ASSERT_EQ(queue.CompleteOldest(mailbox, completed, anchor, LayeredRecoveryState::UNRESOLVED),
+            PendingPrimaryContributorQueue::CompleteResult::COMPLETED);
+  EXPECT_EQ(completed.sourceContributorIdentity, SourceContributorIdentity({198, 4}));
+  EXPECT_EQ(AdvanceLayeredRecoveryState(LayeredRecoveryState::UNRESOLVED, anchor),
+            LayeredRecoveryState::CRA_LEADING_PICTURES);
+}
+
+TEST(TestPendingPrimaryContributorQueue, StockFfmpegFilteredRecoveryRejectsMalformedAndUnprovenIrap)
+{
+  const uint8_t truncated[]{0, 0, 0, 4, 2, 1, 0x80};
+  const uint8_t trailingCorruption[]{0, 0, 0, 3, 2, 1, 0x80, 0};
+  const uint8_t missingTemporalId[]{0, 0, 1, 2, 0, 0x80};
+  const uint8_t idr[]{0, 0, 1, 38, 1, 0x80};
+  const uint8_t rasl[]{0, 0, 1, 16, 1, 0x80};
+  const uint8_t noVcl[]{0, 0, 1, 64, 1, 0x80};
+  const uint8_t leadingParameterSet[]{0, 3, 64, 1, 0x80, 0, 3, 2, 1, 0x80};
+
+  EXPECT_EQ(ClassifyFilteredHevcRecovery({1, 4}, 2, truncated, 4, false).firstVclNalType, 0xff);
+  EXPECT_EQ(ClassifyFilteredHevcRecovery({1, 4}, 2, trailingCorruption, 4, false).firstVclNalType, 0xff);
+  EXPECT_EQ(ClassifyFilteredHevcRecovery({1, 4}, 2, missingTemporalId, 0, false).firstVclNalType, 0xff);
+  EXPECT_EQ(ClassifyFilteredHevcRecovery({1, 4}, 2, noVcl, 0, false).firstVclNalType, 0xff);
+  const auto idrFact = ClassifyFilteredHevcRecovery({1, 4}, 2, idr, 0, false);
+  EXPECT_EQ(idrFact.firstVclNalType, 19);
+  EXPECT_EQ(idrFact.qualification, LayeredRecoveryQualification::UNKNOWN);
+  const auto raslFact = ClassifyFilteredHevcRecovery({1, 4}, 2, rasl, 0, false);
+  EXPECT_TRUE(IsHevcRaslVcl(raslFact.firstVclNalType));
+  EXPECT_EQ(raslFact.qualification, LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE);
+  EXPECT_EQ(ClassifyFilteredHevcRecovery({1, 4}, 2, leadingParameterSet, 2, false).firstVclNalType, 1);
+}

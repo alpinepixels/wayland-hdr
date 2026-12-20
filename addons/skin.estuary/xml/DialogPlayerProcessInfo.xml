@@ -425,74 +425,129 @@
 				</control>
 				<control type="label">
 					<left>0</left>
-					<top>70</top>
+					<top>65</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$LOCALIZE[31621]</label>
 					<font>font27</font>
 					<textcolor>button_focus</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>System.HasResourceStatistic(fps)</visible>
 				</control>
 				<control type="label">
 					<left>260</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(fps)]</label>
 					<font>font27</font>
 					<textcolor>white</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>System.HasResourceStatistic(fps)</visible>
 				</control>
 				<control type="label">
 					<left>410</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(fps)]</label>
 					<font>font27</font>
 					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>System.HasResourceStatistic(fps)</visible>
 				</control>
 				<control type="label">
 					<left>560</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(fps)]</label>
 					<font>font27</font>
 					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>System.HasResourceStatistic(fps)</visible>
 				</control>
 				<control type="label">
 					<left>710</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(fps)]</label>
 					<font>font27</font>
 					<textcolor>grey</textcolor>
 					<shadowcolor>black</shadowcolor>
-					<visible>System.HasResourceStatistic(fps)</visible>
 				</control>
 				<control type="label">
 					<left>0</left>
-					<top>105</top>
+					<top>95</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
+					<align>left</align>
+					<aligny>center</aligny>
+					<label>$LOCALIZE[39311]</label>
+					<font>font27</font>
+					<textcolor>button_focus</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>260</left>
+					<top>95</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridCurrent(videofps)]</label>
+					<font>font27</font>
+					<textcolor>white</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>410</left>
+					<top>95</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMinimum(videofps)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>560</left>
+					<top>95</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridAverage(videofps)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>710</left>
+					<top>95</top>
+					<width>145</width>
+					<height>30</height>
+					<align>right</align>
+					<aligny>center</aligny>
+					<label>$INFO[System.ResourceGridMaximum(videofps)]</label>
+					<font>font27</font>
+					<textcolor>grey</textcolor>
+					<shadowcolor>black</shadowcolor>
+				</control>
+				<control type="label">
+					<left>0</left>
+					<top>125</top>
+					<width>250</width>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$LOCALIZE[31622]</label>
@@ -503,9 +558,9 @@
 				</control>
 				<control type="label">
 					<left>260</left>
-					<top>105</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(ram)]</label>
@@ -516,9 +571,9 @@
 				</control>
 				<control type="label">
 					<left>410</left>
-					<top>105</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(ram)]</label>
@@ -529,9 +584,9 @@
 				</control>
 				<control type="label">
 					<left>560</left>
-					<top>105</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(ram)]</label>
@@ -542,9 +597,9 @@
 				</control>
 				<control type="label">
 					<left>710</left>
-					<top>105</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(ram)]</label>
@@ -555,9 +610,9 @@
 				</control>
 				<control type="label">
 					<left>0</left>
-					<top>140</top>
+					<top>155</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$LOCALIZE[31623]</label>
@@ -568,9 +623,9 @@
 				</control>
 				<control type="label">
 					<left>260</left>
-					<top>140</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(cpu)]</label>
@@ -581,9 +636,9 @@
 				</control>
 				<control type="label">
 					<left>410</left>
-					<top>140</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(cpu)]</label>
@@ -594,9 +649,9 @@
 				</control>
 				<control type="label">
 					<left>560</left>
-					<top>140</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(cpu)]</label>
@@ -607,9 +662,9 @@
 				</control>
 				<control type="label">
 					<left>710</left>
-					<top>140</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(cpu)]</label>
@@ -620,9 +675,9 @@
 				</control>
 				<control type="label">
 					<left>0</left>
-					<top>175</top>
+					<top>185</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$LOCALIZE[31624]</label>
@@ -633,9 +688,9 @@
 				</control>
 				<control type="label">
 					<left>260</left>
-					<top>175</top>
+					<top>185</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(cputemperature)]</label>
@@ -646,9 +701,9 @@
 				</control>
 				<control type="label">
 					<left>410</left>
-					<top>175</top>
+					<top>185</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(cputemperature)]</label>
@@ -659,9 +714,9 @@
 				</control>
 				<control type="label">
 					<left>560</left>
-					<top>175</top>
+					<top>185</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(cputemperature)]</label>
@@ -672,9 +727,9 @@
 				</control>
 				<control type="label">
 					<left>710</left>
-					<top>175</top>
+					<top>185</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(cputemperature)]</label>
@@ -733,9 +788,9 @@
 				</control>
 				<control type="label">
 					<left>930</left>
-					<top>70</top>
+					<top>65</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.GpuUsageLabel]</label>
@@ -746,9 +801,9 @@
 				</control>
 				<control type="label">
 					<left>1190</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(gpu)]</label>
@@ -759,9 +814,9 @@
 				</control>
 				<control type="label">
 					<left>1340</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(gpu)]</label>
@@ -772,9 +827,9 @@
 				</control>
 				<control type="label">
 					<left>1490</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(gpu)]</label>
@@ -785,9 +840,9 @@
 				</control>
 				<control type="label">
 					<left>1640</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(gpu)]</label>
@@ -798,12 +853,12 @@
 				</control>
 				<control type="label">
 					<left>930</left>
-					<top>70</top>
+					<top>65</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
-					<label>$LOCALIZE[39297]</label>
+					<label>$LOCALIZE[39312]</label>
 					<font>font12</font>
 					<textcolor>button_focus</textcolor>
 					<shadowcolor>black</shadowcolor>
@@ -811,9 +866,9 @@
 				</control>
 				<control type="label">
 					<left>1190</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(kodigraphics)]</label>
@@ -824,9 +879,9 @@
 				</control>
 				<control type="label">
 					<left>1340</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(kodigraphics)]</label>
@@ -837,9 +892,9 @@
 				</control>
 				<control type="label">
 					<left>1490</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(kodigraphics)]</label>
@@ -850,9 +905,9 @@
 				</control>
 				<control type="label">
 					<left>1640</left>
-					<top>70</top>
+					<top>65</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(kodigraphics)]</label>
@@ -863,9 +918,9 @@
 				</control>
 				<control type="label">
 					<left>930</left>
-					<top>105</top>
+					<top>95</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$LOCALIZE[31618]</label>
@@ -876,9 +931,9 @@
 				</control>
 				<control type="label">
 					<left>1190</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(gpumemory)]</label>
@@ -889,9 +944,9 @@
 				</control>
 				<control type="label">
 					<left>1340</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(gpumemory)]</label>
@@ -902,9 +957,9 @@
 				</control>
 				<control type="label">
 					<left>1490</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(gpumemory)]</label>
@@ -915,9 +970,9 @@
 				</control>
 				<control type="label">
 					<left>1640</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(gpumemory)]</label>
@@ -928,12 +983,12 @@
 				</control>
 				<control type="label">
 					<left>930</left>
-					<top>105</top>
+					<top>95</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
-					<label>$LOCALIZE[39298]</label>
+					<label>$LOCALIZE[39313]</label>
 					<font>font12</font>
 					<textcolor>button_focus</textcolor>
 					<shadowcolor>black</shadowcolor>
@@ -941,9 +996,9 @@
 				</control>
 				<control type="label">
 					<left>1190</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(kodivideo)]</label>
@@ -954,9 +1009,9 @@
 				</control>
 				<control type="label">
 					<left>1340</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(kodivideo)]</label>
@@ -967,9 +1022,9 @@
 				</control>
 				<control type="label">
 					<left>1490</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(kodivideo)]</label>
@@ -980,9 +1035,9 @@
 				</control>
 				<control type="label">
 					<left>1640</left>
-					<top>105</top>
+					<top>95</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(kodivideo)]</label>
@@ -993,9 +1048,9 @@
 				</control>
 				<control type="label">
 					<left>930</left>
-					<top>140</top>
+					<top>125</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$LOCALIZE[31619]</label>
@@ -1006,9 +1061,9 @@
 				</control>
 				<control type="label">
 					<left>1190</left>
-					<top>140</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(gputemperature)]</label>
@@ -1019,9 +1074,9 @@
 				</control>
 				<control type="label">
 					<left>1340</left>
-					<top>140</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(gputemperature)]</label>
@@ -1032,9 +1087,9 @@
 				</control>
 				<control type="label">
 					<left>1490</left>
-					<top>140</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(gputemperature)]</label>
@@ -1045,9 +1100,9 @@
 				</control>
 				<control type="label">
 					<left>1640</left>
-					<top>140</top>
+					<top>125</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(gputemperature)]</label>
@@ -1058,9 +1113,9 @@
 				</control>
 				<control type="label">
 					<left>930</left>
-					<top>175</top>
+					<top>155</top>
 					<width>250</width>
-					<height>35</height>
+					<height>30</height>
 					<align>left</align>
 					<aligny>center</aligny>
 					<label>$LOCALIZE[31620]</label>
@@ -1071,9 +1126,9 @@
 				</control>
 				<control type="label">
 					<left>1190</left>
-					<top>175</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridCurrent(gpupower)]</label>
@@ -1084,9 +1139,9 @@
 				</control>
 				<control type="label">
 					<left>1340</left>
-					<top>175</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMinimum(gpupower)]</label>
@@ -1097,9 +1152,9 @@
 				</control>
 				<control type="label">
 					<left>1490</left>
-					<top>175</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridAverage(gpupower)]</label>
@@ -1110,9 +1165,9 @@
 				</control>
 				<control type="label">
 					<left>1640</left>
-					<top>175</top>
+					<top>155</top>
 					<width>145</width>
-					<height>35</height>
+					<height>30</height>
 					<align>right</align>
 					<aligny>center</aligny>
 					<label>$INFO[System.ResourceGridMaximum(gpupower)]</label>

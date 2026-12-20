@@ -57,6 +57,7 @@
 #include "utils/log.h"
 #include "rendering/RenderSystem.h"
 #include "utils/FlightRecorder.h"
+#include "utils/GpuTelemetryService.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/GuiSdrPeakLuminance.h"
 #include "windowing/ProspectiveNativeColourQualificationCache.h"
@@ -3162,7 +3163,9 @@ std::optional<KODI::VIDEO::VideoPresentationPermit> CRenderManager::ReserveVideo
   const bool inserted = m_videoPresentationPermits.emplace(
       permit.identity.value,
       VideoPresentationPermitRecord{permit, VideoPresentationPermitState::RESERVED, {},
-                                    retentionToken}).second;
+                                    retentionToken,
+                                    KODI::UTILS::GpuTelemetrySamplingService::GetInstance()
+                                        .CaptureVideoPresentationObservation()}).second;
   if (!inserted)
     return std::nullopt;
   if (retentionToken)
@@ -3609,7 +3612,9 @@ void CRenderManager::RetireStarvedSupersededPastAfterNativeIssueLocked(
 }
 
 bool CRenderManager::ObserveVideoPresentationFeedback(
-    uint64_t feedbackId, KODI::VIDEO::VideoPresentationFeedbackOutcome outcome) noexcept
+    uint64_t feedbackId,
+    KODI::VIDEO::VideoPresentationFeedbackOutcome outcome,
+    uint64_t presentedMonotonicNs) noexcept
 {
   using State = KODI::VIDEO::VideoPresentationPermitState;
   if (feedbackId == 0)
@@ -3656,6 +3661,15 @@ bool CRenderManager::ObserveVideoPresentationFeedback(
       record->second.retentionLease->state =
           KODI::VIDEO::VideoPresentationOutputRetentionLeaseState::CONSUMED;
     const auto permit = record->second.permit;
+    // Telemetry observes the terminal permit without granting any presentation authority.
+    // The interval was captured before native issue; stale playback/seek feedback cannot
+    // enter the current monitoring period.
+    if (outcome == KODI::VIDEO::VideoPresentationFeedbackOutcome::PRESENTED &&
+        record->second.nativeAttempt.IsValid() && presentedMonotonicNs != 0 &&
+        permit.timelineGeneration == m_dvdClock.GetTimelineGeneration() &&
+        record->second.telemetryInterval != 0)
+      KODI::UTILS::GpuTelemetrySamplingService::GetInstance().ObservePresentedVideo(
+          record->second.telemetryInterval, permit.source, presentedMonotonicNs);
     if (permit.handle.index > 0 && permit.handle.index < m_QueueSize)
     {
       auto& slot = m_slots[permit.handle.index];
@@ -21893,9 +21907,18 @@ CRenderManager::PrepareRendererFlushLocked(
   }
 
   const auto* const winSystem = CServiceBroker::GetWinSystem();
+  // Renderer shutdown closes video admission, not the application-owned physical output.
+  // Keep a still-active platform drawable available to the GUI-only successor, just as
+  // FinishTerminalOutputDetach does. Discarding its coordinator here would make the later
+  // requalification unable to recover the committed HDR predecessor.
+  const auto targets = m_presentationTargetAuthority.Snapshot();
+  const bool preservePlatformOutput =
+      winSystem && winSystem->UsesPlatformPresentationActivation() &&
+      (request.reason == RenderFlushReason::RECONFIGURE ||
+       (request.reason == RenderFlushReason::SHUTDOWN && targets.active &&
+        targets.active->AdmitsNewUse()));
   const auto outputAuthorityInvalidationMode =
-      request.reason == RenderFlushReason::RECONFIGURE && winSystem &&
-              winSystem->UsesPlatformPresentationActivation()
+      preservePlatformOutput
           ? KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT
           : KODI::VIDEO::CurrentOutputInvalidationMode::DISCARD_COORDINATOR;
   auto revocation = BeginAuthorityRevocationLocked({event, scopes}, false,

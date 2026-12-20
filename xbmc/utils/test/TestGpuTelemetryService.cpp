@@ -429,3 +429,64 @@ TEST(TestGpuTelemetryService, CurrentStatisticDeadlineTracksExactValidityTransit
             at + 3s + Clock::duration{1});
   EXPECT_FALSE(TelemetryCurrentTransitionDeadline(stat, at + 3s + Clock::duration{1}, 3s));
 }
+
+TEST(TestGpuTelemetryService, PresentedVideoRateCountsPictureChangesAndStalls)
+{
+  using namespace std::chrono_literals;
+  using KODI::UTILS::PresentedVideoRate;
+  PresentedVideoRate rate;
+  const auto start = PresentedVideoRate::Clock::time_point{} + 10s;
+  EXPECT_FALSE(rate.Snapshot(start).HasHistory());
+  rate.Observe({1, 1, 1}, 100, start);
+  for (uint64_t i = 1; i <= 24; ++i)
+  {
+    const auto at = start + i * 40ms;
+    rate.Observe({1, i + 1, 1}, 100 + 2 * i, at);
+    rate.Observe({1, i + 1, 1}, 101 + 2 * i, at);
+  }
+  // An older callback and a missing timestamp cannot add pictures.
+  rate.Observe({1, 99, 1}, 100, start + 1s);
+  rate.Observe({1, 100, 1}, 0, start + 1s);
+  rate.Sample(start + 1s);
+  ASSERT_TRUE(rate.Snapshot(start + 1s).current);
+  EXPECT_DOUBLE_EQ(rate.Snapshot(start + 1s).current->value, 24.0);
+  rate.Sample(start + 2s);
+  const auto stalled = rate.Snapshot(start + 2s);
+  ASSERT_TRUE(stalled.current);
+  EXPECT_DOUBLE_EQ(stalled.current->value, 0.0);
+  EXPECT_DOUBLE_EQ(*stalled.average, 12.0);
+  rate.Suspend();
+  rate.Sample(start + 20s);
+  EXPECT_FALSE(rate.Snapshot(start + 20s).current);
+  EXPECT_EQ(rate.Snapshot(start + 20s).validSampleCount, 2u);
+  rate.Observe({1, 80, 2}, 300, start + 20s);
+  rate.Observe({1, 81, 2}, 301, start + 20s + 40ms);
+  rate.Sample(start + 21s);
+  EXPECT_DOUBLE_EQ(rate.Snapshot(start + 21s).current->value, 1.0);
+  rate.Reset();
+  EXPECT_FALSE(rate.Snapshot(start + 21s).HasHistory());
+}
+
+TEST(TestGpuTelemetryService, PresentedVideoObservationTokenExpiresAcrossActivityAndSession)
+{
+  GpuTelemetryStore store;
+  GpuTelemetrySamplingService service{store, [](const auto&) { return std::nullopt; }};
+  EXPECT_EQ(service.CaptureVideoPresentationObservation(), 0u);
+  ASSERT_TRUE(service.StartPlaybackSession());
+  const auto first = service.CaptureVideoPresentationObservation();
+  EXPECT_NE(first, 0u);
+  service.SetPlaybackActivity(ResourcePlaybackActivity::PAUSED);
+  EXPECT_EQ(service.CaptureVideoPresentationObservation(), 0u);
+  service.SetPlaybackActivity(ResourcePlaybackActivity::PLAYING);
+  const auto resumed = service.CaptureVideoPresentationObservation();
+  EXPECT_NE(resumed, first);
+  service.SetMonitoringEnabled(false);
+  EXPECT_EQ(service.CaptureVideoPresentationObservation(), 0u);
+  service.SetMonitoringEnabled(true);
+  EXPECT_NE(service.CaptureVideoPresentationObservation(), resumed);
+  const auto beforeStop = service.CaptureVideoPresentationObservation();
+  service.StopPlaybackSession();
+  ASSERT_TRUE(service.StartPlaybackSession());
+  EXPECT_NE(service.CaptureVideoPresentationObservation(), beforeStop);
+  service.StopPlaybackSession();
+}

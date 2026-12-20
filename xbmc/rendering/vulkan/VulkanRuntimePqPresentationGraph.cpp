@@ -958,6 +958,61 @@ bool VulkanRuntimePqPresentationGraph::CanAcceptDirect() const noexcept
          swapchain->AcquiredImageReleaseEnabled() && swapchain->HostObservableAcquireEnabled();
 }
 
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+VulkanRuntimePqPresentationGraph::SubmittedPredecessorForDirectPreparation(
+    const KODI::VIDEO::VideoPresentationWorkTicket& successor) const noexcept
+{
+  using KODI::VIDEO::VideoPresentationWorkTicket;
+  if (!successor.IsValid() || !m_wayland || !IsPending() || HasPendingAcquire() ||
+      m_pendingCopyBusy || m_firstCandidateVideoOutput || m_firstCandidateVideoOutputIdentity)
+    return std::nullopt;
+
+  std::optional<VideoPresentationWorkTicket> predecessor;
+  if (m_directExecutor)
+  {
+    const auto* output = m_directExecutor->SubmittedDirectVideoOutput();
+    if (output && m_submittedDirectRpuEvidence && m_submittedDirectRpuEvidence->IsValid() &&
+        m_submittedDirectRpuEvidence->directOutput == std::optional{*output})
+      predecessor = m_submittedDirectRpuEvidence->workTicket;
+  }
+  else if (m_pendingCopy)
+  {
+    // An attempted issue alone is not an enqueued presentation. The existing
+    // WSI record must still name the same acquisition and accepted GPU copy.
+    const auto& copy = *m_pendingCopy;
+    const auto* lifecycle = m_wayland->Target().Lifecycle();
+    const auto* record = lifecycle ? lifecycle->Record(copy.acquired.index) : nullptr;
+    if (copy.status == VulkanPendingPqNativeCopyStatus::SUBMITTED &&
+        copy.nativeIssueAttempted && copy.permit && copy.permit->IsValid() &&
+        copy.accepted.IsValid() && copy.presentationCompletion.IsValid() &&
+        !copy.permit->output.fieldOutputOperation && copy.acquired.IsValid() &&
+        record && record->swapchainGeneration == copy.acquired.swapchainGeneration &&
+        record->imageGeneration == copy.acquired.imageGeneration &&
+        record->acquireSerial == copy.acquired.acquireSerial &&
+        record->completion == copy.presentationCompletion &&
+        record->presentOperation &&
+        record->presentOperation->enqueue == VulkanWaylandPresentEnqueueDisposition::ENQUEUED)
+      predecessor = copy.permit->workTicket;
+  }
+  else if (const auto evidence = SubmittedRpuEvidence();
+           evidence && evidence->IsValid() && !evidence->fieldOutputOperation)
+    predecessor = evidence->workTicket;
+
+  if (!predecessor || !predecessor->IsValid() ||
+      predecessor->identity.value >= successor.identity.value ||
+      predecessor->source.epoch != successor.source.epoch ||
+      predecessor->source.sequence >= successor.source.sequence)
+    return std::nullopt;
+
+  // Match every execution, scheduler, target and policy generation. Only the
+  // per-picture identity and slot incarnation may advance.
+  auto lineage = successor;
+  lineage.identity.value = predecessor->identity.value;
+  lineage.source = predecessor->source;
+  lineage.handle = predecessor->handle;
+  return lineage == *predecessor ? predecessor : std::nullopt;
+}
+
 VulkanRuntimePqPresentationGraphStatus VulkanRuntimePqPresentationGraph::PresentDirect(
     const VulkanWaylandAcquiredImage& acquired,
     const VulkanGpuCompletionDependency& writerCompletion,

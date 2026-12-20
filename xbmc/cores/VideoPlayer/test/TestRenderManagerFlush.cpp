@@ -1530,7 +1530,9 @@ public:
     return manager.m_outputAuthority.m_coordinator.GetActive().has_value();
   }
 
-  static KODI::VIDEO::OutputCoordinatorResult AdoptSdrGuiBaseline(CRenderManager& manager)
+  static KODI::VIDEO::OutputCoordinatorResult AdoptSdrGuiBaseline(
+      CRenderManager& manager,
+      std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> exactTarget = std::nullopt)
   {
     using namespace KODI::VIDEO;
     OutputResourceTokens resources;
@@ -1564,7 +1566,7 @@ public:
     contracts.outputHeight = 1080;
     contracts.executionContextGeneration = 1;
     return manager.m_outputAuthority.m_coordinator.AdoptExistingOutputBaseline(
-        targetUse, contracts, resources);
+        exactTarget.value_or(targetUse), contracts, resources);
   }
 
   static std::optional<KODI::VIDEO::VideoPresentationWorkTicket> NativeSubmissionFrontier(
@@ -12048,7 +12050,7 @@ TEST(TestRenderManagerFlush, FrameRevocationTransactionsUseExactEventsAndScopes)
   EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
 }
 
-TEST(TestRenderManagerFlush, VulkanTimelineFlushRequalifiesOutputAndShutdownAloneDiscards)
+TEST(TestRenderManagerFlush, VulkanTimelineFlushRequalifiesOutputAndShutdownWithoutTargetDiscards)
 {
   using KODI::VIDEO::CurrentOutputInvalidationMode;
 
@@ -12088,7 +12090,11 @@ TEST(TestRenderManagerFlush, VulkanTimelineFlushRequalifiesOutputAndShutdownAlon
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputMailboxEvent(timelineManager));
 
   CDVDClock shutdownClock;
-  CRenderManager shutdownManager(shutdownClock, nullptr);
+  KODI::VIDEO::PresentationTargetAuthority shutdownPresentation;
+  KODI::VIDEO::VideoColorPolicyAuthority shutdownColorPolicy;
+  KODI::VIDEO::VideoOutputPreparationAuthority shutdownOutputPreparation;
+  CRenderManager shutdownManager(shutdownClock, nullptr, shutdownPresentation,
+                                 shutdownColorPolicy, shutdownOutputPreparation);
   CTestRenderManagerFlushAccess::ConfigurePool(shutdownManager, 3);
   ASSERT_TRUE(CTestRenderManagerFlushAccess::PublishColorSnapshots(shutdownManager, snapshots)
                   .outputEnvironment.HasAuthoritativeGuiFacts());
@@ -12106,6 +12112,41 @@ TEST(TestRenderManagerFlush, VulkanTimelineFlushRequalifiesOutputAndShutdownAlon
   EXPECT_EQ(shutdownEvent->type, KODI::VIDEO::CurrentOutputMailboxEventType::INVALIDATION);
   EXPECT_EQ(shutdownEvent->invalidationMode, CurrentOutputInvalidationMode::DISCARD_COORDINATOR);
   EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputMailboxEvent(shutdownManager));
+}
+
+TEST(TestRenderManagerFlush, VulkanShutdownPreservesCommittedPlatformOutputForGuiSuccessor)
+{
+  using namespace KODI::VIDEO;
+
+  CRecordingOutputCommandWinSystem winSystem;
+  winSystem.platformPresentationActivation = true;
+  CScopedWinSystemRegistration registeredWinSystem(&winSystem);
+
+  CDVDClock clock;
+  PresentationTargetAuthority presentation;
+  VideoColorPolicyAuthority colorPolicy;
+  VideoOutputPreparationAuthority outputPreparation;
+  CRenderManager manager(clock, nullptr, presentation, colorPolicy, outputPreparation);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const auto identity = CTestRenderManagerFlushAccess::Target();
+  const auto generation = CTestRenderManagerFlushAccess::ActivateTarget(manager, identity);
+  ASSERT_TRUE(generation.IsValid());
+  ASSERT_EQ(CTestRenderManagerFlushAccess::AdoptSdrGuiBaseline(
+                manager, PresentationTargetUseCorrelation{generation, identity}).code,
+            OutputCoordinatorResultCode::ADOPTED_BASELINE);
+
+  const auto shutdown = CTestRenderManagerFlushAccess::PrepareRendererFlushAndCaptureMailboxEvent(
+      manager, RenderFlushReason::SHUTDOWN);
+  ASSERT_TRUE(shutdown.execution);
+  ASSERT_TRUE(shutdown.event);
+  EXPECT_EQ(shutdown.event->type, CurrentOutputMailboxEventType::INVALIDATION);
+  EXPECT_EQ(shutdown.event->invalidationMode,
+            CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT);
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AuthorityHasActive(manager));
+  EXPECT_TRUE(CTestRenderManagerFlushAccess::AuthorityRequiresRequalification(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AuthorityCurrentCommand(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::OutputMailboxEvent(manager));
+  EXPECT_FALSE(CTestRenderManagerFlushAccess::AdmissionOpen(manager));
 }
 
 TEST(TestRenderManagerPolicyInputRevocation, DirectReconfigureAndShutdownPathsReturnTypedResults)

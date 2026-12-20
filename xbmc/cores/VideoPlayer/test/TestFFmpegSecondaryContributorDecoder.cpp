@@ -841,7 +841,7 @@ TEST(TestFFmpegSecondaryContributorDecoder, EnhancementConfigurationDeclaresNalL
   EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), record.size()), 4);
   record[21] = 0xfc | 0x01;
   EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), record.size()), 2);
-  EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), 22), 0);
+  EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), 22), -1);
   record[0] = 0;
   EXPECT_EQ(HevcConfigurationNalLengthSize(record.data(), record.size()), 0);
   EXPECT_EQ(HevcConfigurationNalLengthSize(nullptr, 0), 0);
@@ -959,4 +959,28 @@ TEST(TestFFmpegSecondaryContributorDecoder, DeliveryCountAdvancesOnlyWhenTheMail
   EXPECT_EQ(decoder.RetryPendingContributor(), FFmpegSecondaryContributorDecoderStatus::READY);
   EXPECT_EQ(mailbox.Size(), 1U);
   EXPECT_EQ(decoder.ContributorsDelivered(), 2U);
+}
+
+TEST(TestFFmpegSecondaryContributorDecoder, StockFfmpegUsesFilteredOutputFramingAndExactEpoch)
+{
+  SecondaryVideoContributorMailbox mailbox{4};
+  FFmpegSecondaryContributorDecoder decoder{mailbox};
+  std::vector<uint8_t> configuration(23, 0);
+  configuration[0] = 1;
+  configuration[21] = 3;
+  FFmpegSecondaryContributorDecoderTestAccess::ConfigureEnhancementLayer(
+      decoder, HevcConfigurationNalLengthSize(configuration.data(), configuration.size()), false);
+  decoder.SetActiveDecoderEpoch(1);
+  const SourceContributorIdentity identity{194, 4};
+  auto packet = MakeEnhancementPacket(identity, 1, LengthPrefixedAccessUnit({{kTrailR}}));
+  ASSERT_TRUE(packet);
+  packet->flags |= AV_PKT_FLAG_KEY; // Packed-source key flag is not EL recovery authority.
+  FFmpegSecondaryContributorDecoderTestAccess::RecordLayeredRecovery(decoder, *packet);
+  const auto fact = decoder.GetLayeredRecoveryFact(identity, 1);
+  ASSERT_TRUE(fact);
+  EXPECT_EQ(fact->firstVclNalType, kTrailR);
+  EXPECT_EQ(fact->qualification, LayeredRecoveryQualification::NOT_RECOVERY_ELIGIBLE);
+  EXPECT_FALSE(decoder.GetLayeredRecoveryFact(identity, 2));
+  decoder.SetActiveDecoderEpoch(2);
+  EXPECT_FALSE(decoder.GetLayeredRecoveryFact(identity, 1));
 }

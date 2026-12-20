@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 /*! \brief Authoritative random-access qualification for one filtered layer AU.
  *
@@ -82,14 +83,16 @@ enum class LayeredRecoveryState : uint8_t
 /*! \brief NAL length size declared by an HEVC decoder configuration record.
  *
  * This is the rule FFmpeg's dovi_split filter applies to its output
- * configuration. A record shorter than 23 bytes, or one that is not an hvcC
- * record, means the filtered packets are Annex B, reported as 0.
+ * configuration. A non-hvcC record means Annex B (0). An incomplete hvcC record
+ * provides no framing authority (-1).
  */
 [[nodiscard]] constexpr int HevcConfigurationNalLengthSize(const uint8_t* data,
                                                            size_t size) noexcept
 {
-  if (!data || size < 23 || data[0] != 1)
+  if (!data || size == 0 || data[0] != 1)
     return 0;
+  if (size < 23)
+    return -1;
   return (data[21] & 0x03) + 1;
 }
 
@@ -104,63 +107,80 @@ struct HevcFirstVcl
  *
  * \param nalLengthSize Length-prefix size of the payload, or 0 for Annex B.
  * \return The first NAL unit whose type is in the VCL range (0-31), or no
- *         value if the payload holds no complete VCL NAL unit or its length
- *         prefixes are malformed.
+ *         value if the payload holds no complete VCL NAL unit or the access
+ *         unit has malformed framing or NAL headers.
  */
 [[nodiscard]] inline std::optional<HevcFirstVcl> FindFirstHevcVcl(const uint8_t* data,
                                                                   size_t size,
                                                                   int nalLengthSize) noexcept
 {
-  if (!data || nalLengthSize < 0 || nalLengthSize > 4)
+  if (!data || size == 0 || nalLengthSize < 0 || nalLengthSize > 4)
     return std::nullopt;
 
-  const auto isStartCode = [](const uint8_t* at, const uint8_t* end) noexcept
+  std::span<const uint8_t> bytes{data, size};
+  std::optional<HevcFirstVcl> firstVcl;
+  const auto inspect = [&firstVcl](std::span<const uint8_t> nal)
   {
-    return end - at >= 3 && at[0] == 0 && at[1] == 0 &&
-           (at[2] == 1 || (end - at >= 4 && at[2] == 0 && at[3] == 1));
+    if (nal.size() < 2 || (nal[0] & 0x80) != 0 || (nal[1] & 7) == 0)
+      return false;
+    const uint8_t type = (nal[0] >> 1) & 0x3f;
+    if (type <= 31)
+    {
+      if (nal.size() < 3)
+        return false;
+      if (!firstVcl)
+        firstVcl = HevcFirstVcl{type, static_cast<uint8_t>(((nal[0] & 1) << 5) |
+                                                         ((nal[1] >> 3) & 0x1f))};
+    }
+    return true;
   };
 
-  const uint8_t* cursor = data;
-  const uint8_t* const end = data + size;
-  while (cursor < end)
+  // Validate the entire access unit before returning its first VCL witness.
+  if (nalLengthSize != 0)
   {
-    size_t payloadSize = 0;
-    if (nalLengthSize > 0)
+    while (!bytes.empty())
     {
-      if (static_cast<size_t>(end - cursor) < static_cast<size_t>(nalLengthSize))
+      if (bytes.size() < static_cast<size_t>(nalLengthSize))
         return std::nullopt;
-      for (int index = 0; index < nalLengthSize; ++index)
-        payloadSize = (payloadSize << 8) | cursor[index];
-      cursor += nalLengthSize;
-      if (static_cast<size_t>(end - cursor) < payloadSize)
+      uint32_t length = 0;
+      for (int i = 0; i < nalLengthSize; ++i)
+        length = (length << 8) | bytes[i];
+      bytes = bytes.subspan(nalLengthSize);
+      if (length > bytes.size() || !inspect(bytes.first(length)))
         return std::nullopt;
+      bytes = bytes.subspan(length);
     }
-    else
-    {
-      while (cursor < end && !isStartCode(cursor, end))
-        ++cursor;
-      if (cursor == end)
-        return std::nullopt;
-      cursor += cursor[2] == 1 ? 3 : 4;
-      const uint8_t* next = cursor;
-      while (next < end && !isStartCode(next, end))
-        ++next;
-      payloadSize = static_cast<size_t>(next - cursor);
-    }
-
-    if (payloadSize >= 2)
-    {
-      const uint8_t nalType = (cursor[0] >> 1) & 0x3f;
-      if (nalType <= 31)
-      {
-        return HevcFirstVcl{nalType,
-                            static_cast<uint8_t>(((cursor[0] & 0x01) << 5) |
-                                                 ((cursor[1] >> 3) & 0x1f))};
-      }
-    }
-    cursor += payloadSize;
   }
-  return std::nullopt;
+  else
+  {
+    const auto findStart = [](std::span<const uint8_t> data)
+    {
+      for (size_t i = 0; i + 2 < data.size(); ++i)
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
+          return i;
+      return data.size();
+    };
+    const size_t initial = findStart(bytes);
+    if (initial == bytes.size())
+      return std::nullopt;
+    for (size_t i = 0; i < initial; ++i)
+      if (bytes[i] != 0)
+        return std::nullopt;
+    bytes = bytes.subspan(initial + 3);
+    for (;;)
+    {
+      const size_t next = findStart(bytes);
+      auto nal = bytes.first(next);
+      while (!nal.empty() && nal.back() == 0)
+        nal = nal.first(nal.size() - 1);
+      if (!inspect(nal))
+        return std::nullopt;
+      if (next == bytes.size())
+        break;
+      bytes = bytes.subspan(next + 3);
+    }
+  }
+  return firstVcl;
 }
 
 /*! \brief Random-access qualification of one filtered enhancement-layer AU.
@@ -217,6 +237,23 @@ struct LayeredRecoveryFact
     return identity.IsValid() && identity == contributor && decoderEpoch == epoch;
   }
 };
+
+// Stock FFmpeg supplies the split enhancement AU, not a layer-recovery flag.
+[[nodiscard]] inline LayeredRecoveryFact ClassifyFilteredHevcRecovery(
+    SourceContributorIdentity identity,
+    uint32_t decoderEpoch,
+    std::span<const uint8_t> bytes,
+    int nalLengthSize,
+    bool configurationUsable) noexcept
+{
+  LayeredRecoveryFact fact{identity, decoderEpoch, LayeredRecoveryQualification::UNKNOWN, 0xff};
+  if (const auto firstVcl = FindFirstHevcVcl(bytes.data(), bytes.size(), nalLengthSize))
+  {
+    fact.firstVclNalType = firstVcl->nalType;
+    fact.qualification = ClassifyEnhancementLayerRecovery(firstVcl->nalType, configurationUsable);
+  }
+  return fact;
+}
 
 [[nodiscard]] constexpr LayeredRecoveryState AdvanceLayeredRecoveryState(
     LayeredRecoveryState state,

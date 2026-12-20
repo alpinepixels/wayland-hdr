@@ -7,7 +7,8 @@ set(SOURCES AppParamParserLinux.cpp
             SysfsPath.cpp
             TimeUtils.cpp)
 
-set(HEADERS AppParamParserLinux.h
+set(HEADERS AnvVideoDecodeStartup.h
+            AppParamParserLinux.h
             CPUInfoLinux.h
             GPUInfoLinux.h
             OptionalsReg.h

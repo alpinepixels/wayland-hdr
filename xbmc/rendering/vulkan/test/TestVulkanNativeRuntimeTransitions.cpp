@@ -12051,6 +12051,34 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         EXPECT_FALSE(pqSuccessorRecipe.outputTransitionCorrelation)
             << "the predecessor's completed correlation is history; successor promotion must "
                "allocate and bind its own transition correlation";
+        if (scenario.firstPresentation.qualifyPqVideoGuiDrawableSuccessorReverse)
+        {
+          // The native configure may be observed before the video owner refreshes the
+          // committed drawable intent. Model that owner pass with the old ACTIVE target,
+          // then supply the exact new recipe and require normal successor presentation.
+          auto staleRecipe = pqSuccessorRecipe;
+          staleRecipe.videoOutputPreparationIntent->presentationTargetGeneration =
+              beforeGeometry.active->generation;
+          staleRecipe.videoOutputPreparationIntent->presentationTargetIdentity =
+              beforeGeometry.active->identity;
+          ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(
+              system, staleRecipe));
+          ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::
+                           CanPrepareDesiredRecipeBesideCurrentRuntime(system));
+          EXPECT_EQ(WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system),
+                    VulkanRuntimeGenerationProgress::WAITING);
+          EXPECT_STREQ(WaylandVulkanOutputRealizationTestAccess::
+                           RuntimeControllerLastProgressFailureReason(system),
+                       "AWAITING_FRESH_DRAWABLE_VIDEO_PREPARATION");
+          ASSERT_EQ(stagedHdrCandidate->State(), VulkanRuntimeState::ACTIVE);
+          EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::StagedCandidate(system));
+          const auto heldTargets = system.GetPresentationTargetAuthority().Snapshot();
+          ASSERT_TRUE(heldTargets.active);
+          EXPECT_EQ(heldTargets.active->generation, afterGeometry.active->generation);
+          EXPECT_EQ(heldTargets.active->identity, afterGeometry.active->identity);
+          ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::SetRuntimeRecipe(
+              system, pqSuccessorRecipe));
+        }
         ASSERT_TRUE(WaylandVulkanOutputRealizationTestAccess::CanPrepareDesiredRecipeBesideCurrentRuntime(
             system))
             << "the exact PQ geometry-only replacement must remain beside its still-authorized "
@@ -27543,6 +27571,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               ASSERT_TRUE(stopPhysicalBeforeDetach.active);
               EXPECT_FALSE(renderManager.TerminalVideoProducerHandoffQualification())
                   << "live RenderManager authority cannot seed a terminal producer handoff";
+              const auto preDetachCoordinatorActive =
+                  system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
+              ASSERT_TRUE(preDetachCoordinatorActive);
               auto* const stopBaselineOwner =
                   WaylandVulkanOutputRealizationTestAccess::ResolveCommittedPresentationOwner(
                       system, stopPhysicalBeforeDetach.active->generation,
@@ -27636,16 +27667,24 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto postCompletionBaseline =
                   system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
               ASSERT_TRUE(postCompletionBaseline)
-                  << "the surviving owner must adopt the exact physical baseline after producer "
-                     "completion, before graph detachment removes the structural graph marker";
+                  << "the surviving owner must retain the exact physical output after producer "
+                     "completion, until the qualified GUI successor replaces it";
               ASSERT_TRUE(postCompletionBaseline->targetUse);
               EXPECT_EQ(postCompletionBaseline->targetUse->targetGeneration,
                         stopPhysicalBeforeDetach.active->generation);
               EXPECT_EQ(postCompletionBaseline->targetUse->targetIdentity,
                         stopPhysicalBeforeDetach.active->identity);
-              EXPECT_EQ(postCompletionBaseline->contracts.participants,
-                        OutputParticipantComposition::GUI_ONLY);
-              EXPECT_FALSE(postCompletionBaseline->contracts.videoRenderTargetRequired);
+              // The shutdown invalidation revokes video execution but preserves the
+              // committed physical output until its GUI successor is presented.
+              ASSERT_TRUE(preDetachCoordinatorActive);
+              EXPECT_EQ(postCompletionBaseline->ownerIdentity,
+                        preDetachCoordinatorActive->ownerIdentity);
+              EXPECT_EQ(postCompletionBaseline->outputGeneration,
+                        preDetachCoordinatorActive->outputGeneration);
+              EXPECT_TRUE(KODI::VIDEO::HasSameVideoOutputContracts(
+                  postCompletionBaseline->contracts, preDetachCoordinatorActive->contracts));
+              EXPECT_EQ(postCompletionBaseline->resources, preDetachCoordinatorActive->resources);
+              EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
               cancelledRuntimeTarget = std::pair{
                   PresentationTargetGeneration{
                       mutablePqVideoCandidate->OutputPresentationTargetGeneration()},
@@ -27823,10 +27862,16 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                    KODI::VIDEO::PresentationTargetUseCorrelation{
                        stopPhysicalBeforeDetach.active->generation,
                        stopPhysicalBeforeDetach.active->identity}));
-              EXPECT_EQ(terminalBaselineCoordinator->contracts.participants,
-                        OutputParticipantComposition::GUI_ONLY);
-              EXPECT_FALSE(terminalBaselineCoordinator->contracts.videoRenderTargetRequired)
-                  << "a retained VideoGraph cannot recreate VIDEO_GUI producer authority";
+              EXPECT_EQ(terminalBaselineCoordinator->ownerIdentity,
+                        preDetachCoordinatorActive->ownerIdentity);
+              EXPECT_EQ(terminalBaselineCoordinator->outputGeneration,
+                        preDetachCoordinatorActive->outputGeneration);
+              EXPECT_EQ(terminalBaselineCoordinator->resources, preDetachCoordinatorActive->resources);
+              EXPECT_TRUE(KODI::VIDEO::HasSameVideoOutputContracts(
+                  terminalBaselineCoordinator->contracts, preDetachCoordinatorActive->contracts));
+              EXPECT_FALSE(renderManager.GetVideoPresentationInfo().IsCurrent())
+                  << "retaining physical output cannot reauthorize a video producer";
+              EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::RenderManagerAttached(system));
               ASSERT_NE(stopBaselineOwner, nullptr);
               if (stopBaselineOwner->VideoGraph())
               {
@@ -28059,6 +28104,19 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               EXPECT_EQ(promotedSuccessor.active->identity,
                         stopSuccessorAuthority->candidateTarget.identity)
                   << "only matching PRESENTED feedback may promote the GUI successor";
+
+              const auto promotedOutput =
+                  system.GetVideoOutputTransitionService().Authority().Coordinator().GetActive();
+              ASSERT_TRUE(promotedOutput);
+              ASSERT_TRUE(promotedOutput->targetUse);
+              EXPECT_EQ(promotedOutput->targetUse->targetGeneration,
+                        promotedSuccessor.active->generation);
+              EXPECT_EQ(promotedOutput->targetUse->targetIdentity,
+                        promotedSuccessor.active->identity);
+              EXPECT_EQ(promotedOutput->contracts.participants,
+                        OutputParticipantComposition::GUI_ONLY);
+              EXPECT_FALSE(promotedOutput->contracts.videoRenderTargetRequired);
+              EXPECT_NE(promotedOutput->ownerIdentity, preDetachCoordinatorActive->ownerIdentity);
 
               if (qualifyStablePromotedGuiRuntime)
               {

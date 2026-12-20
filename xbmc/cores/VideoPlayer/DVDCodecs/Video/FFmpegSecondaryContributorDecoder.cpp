@@ -114,19 +114,13 @@ LayeredRecoveryFact FFmpegSecondaryContributorDecoder::RecordLayeredRecoveryFact
     const AVPacket& packet,
     const FFmpegVideoPacketProvenance& provenance)
 {
-  LayeredRecoveryFact fact{provenance.contributor, provenance.decoderEpoch,
-                            LayeredRecoveryQualification::UNKNOWN, 0xff};
-
-  // The splitter output carries only enhancement-layer NAL units, so its first
-  // VCL NAL unit is the enhancement picture this access unit decodes.
-  if (const auto firstVcl = FindFirstHevcVcl(
-          packet.data, packet.size > 0 ? static_cast<size_t>(packet.size) : 0,
-          m_enhancementNalLengthSize))
-  {
-    fact.firstVclNalType = firstVcl->nalType;
-    fact.qualification =
-        ClassifyEnhancementLayerRecovery(firstVcl->nalType, m_enhancementConfigurationUsable);
-  }
+  // The split enhancement AU and its output framing are the recovery evidence.
+  const auto bytes = packet.data && packet.size > 0
+                         ? std::span<const uint8_t>{packet.data, static_cast<size_t>(packet.size)}
+                         : std::span<const uint8_t>{};
+  const auto fact = ClassifyFilteredHevcRecovery(
+      provenance.contributor, provenance.decoderEpoch, bytes, m_enhancementNalLengthSize,
+      m_enhancementConfigurationUsable);
 
   m_layeredRecoveryFacts.insert_or_assign(fact.identity, fact);
   KODI_VIDEO_DIAGNOSTIC_LOG(

@@ -55,6 +55,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <functional>
 #include <limits>
 #include <thread>
@@ -1654,6 +1655,18 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
   };
   for (const auto& feedback : feedbacks)
   {
+    // A known monotonic protocol timestamp orders actual display events. Do not
+    // substitute the source cadence, submission time or callback arrival.
+    uint64_t presentedMonotonicNs{};
+    if (feedback.result == NativePresentationFeedback::Result::PRESENTED &&
+        feedback.presentationClockKnown && feedback.presentationClockId == CLOCK_MONOTONIC &&
+        feedback.timestamp.tv_sec >= 0 && feedback.timestamp.tv_nsec >= 0 &&
+        feedback.timestamp.tv_nsec < 1000000000L &&
+        static_cast<uint64_t>(feedback.timestamp.tv_sec) <=
+            (std::numeric_limits<uint64_t>::max() -
+             static_cast<uint64_t>(feedback.timestamp.tv_nsec)) / 1000000000ULL)
+      presentedMonotonicNs = static_cast<uint64_t>(feedback.timestamp.tv_sec) * 1000000000ULL +
+                             static_cast<uint64_t>(feedback.timestamp.tv_nsec);
     if (feedback.sdrPresentationBinding &&
         feedback.sdrPresentationBinding->settlementOwner ==
             WaylandSdrPresentationSettlementOwner::RUNTIME_DESCRIPTION_UNSET)
@@ -1720,7 +1733,8 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
           feedback.result == NativePresentationFeedback::Result::PRESENTED);
       const bool permitFeedbackMatched =
           m_renderManager && m_renderManager->ObserveVideoPresentationFeedback(
-                                 feedback.feedbackId, permitOutcome(feedback.result));
+                                 feedback.feedbackId, permitOutcome(feedback.result),
+                                 presentedMonotonicNs);
       const auto pqWitness = m_pqRpuFeedbackJoin.Consume(
           feedback.feedbackId, feedback.surfaceIdentityAtSubmission.generation,
           permitFeedbackMatched,
@@ -1800,7 +1814,8 @@ bool CWinSystemWaylandVulkan::ConsumeNativePresentationFeedback() noexcept
     const bool permitFeedbackMatched =
         accepted && m_renderManager &&
         m_renderManager->ObserveVideoPresentationFeedback(feedback.feedbackId,
-                                                          permitOutcome(feedback.result));
+                                                          permitOutcome(feedback.result),
+                                                          presentedMonotonicNs);
     const auto pqWitness = m_pqRpuFeedbackJoin.Consume(
         feedback.feedbackId, feedback.surfaceIdentityAtSubmission.generation,
         permitFeedbackMatched,
@@ -14445,13 +14460,50 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
         return;
       }
     }
-    const bool direct = directCandidate && exactCurrent &&
-        (directPq ? runtime->PqPresentationGraph()->CanAcceptDirect()
-                  : !runtime->PresentationGraph()->Coordinator().IsPending()) &&
+    const bool selectedDirectCandidate = directCandidate && exactCurrent &&
         currentTransport.fieldRequirement.sourceScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
         currentTransport.fieldRequirement.executionScan.scan == KODI::VIDEO::VideoSourceScanType::PROGRESSIVE &&
         currentTransport.fieldRequirement.deinterlace == KODI::VIDEO::VideoScanDeinterlaceIntent::NONE &&
         !currentTransport.selectedFieldSample;
+    if (selectedDirectCandidate && directPq)
+    {
+      auto* graph = runtime->PqPresentationGraph();
+      if (const auto predecessor = graph->SubmittedPredecessorForDirectPreparation(ticket))
+      {
+        // The owner already has a submitted native transaction, not an acquire
+        // or an unissued permit. Offer its ordinary nonblocking settlement before
+        // choosing a destination for the exact unissued CURRENT source.
+        static_cast<void>(runtime->ReconcileSubmittedPqPresentation());
+        const bool stillOwned =
+            graph->SubmittedPredecessorForDirectPreparation(ticket) == predecessor;
+        if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+                KODI::UTILS::VideoDiagnosticCategory::RUNTIME))
+        {
+          // Diagnostic deduplication only; never consulted for admission.
+          static thread_local std::optional<KODI::VIDEO::VideoPresentationWorkTicket> lastTicket;
+          static thread_local bool lastPending{};
+          if (lastTicket != std::optional{ticket} || lastPending != stillOwned)
+          {
+            lastTicket = ticket;
+            lastPending = stillOwned;
+            KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+                "VULKAN-F15-DIRECT phase=PREDECESSOR ticket={} predecessor={} owner={} "
+                "runtimeGeneration={} targetGeneration={} pending={}",
+                ticket.identity.value, predecessor->identity.value, ticket.runtimeOwnerIdentity,
+                ticket.runtimeGeneration, ticket.presentationTargetGeneration, stillOwned);
+          }
+        }
+        // Do not consume this source into a pool just because the earlier native
+        // transaction has not settled. GPU completion and the ordinary native
+        // progress path still own settlement; no new image, lease or wait is
+        // acquired here. Revocation and unqualified destinations retain fallback.
+        if (stillOwned)
+          return;
+      }
+    }
+    const bool direct = selectedDirectCandidate &&
+        (directPq ? runtime->PqPresentationGraph()->CanAcceptDirect()
+                  : !runtime->PresentationGraph()->Coordinator().IsPending());
     // The latch governs native presentation, not direct GPU preparation.
     const auto status = runtime->FrameCoordinator()->PrepareDeferredJoinedVideoGui(
         *m_renderManager, *snapshot, joinedInput, retiredJoinedOutput, activeTarget,

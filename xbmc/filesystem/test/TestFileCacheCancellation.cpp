@@ -757,10 +757,13 @@ TEST(TestFileCacheCancellation, SeekRetryUsesPhysicalSeekIdentity)
   state->sourceData.resize(state->sourceLength, 'S');
   state->sourceSeekable = true;
   state->transientSeekFailures = 1;
+  // Start with an empty cache at EOF so read-ahead cannot turn this into
+  // a logical cache seek. Both attempts must originate at the source.
+  state->openPosition = state->sourceLength;
 
   auto cache = MakeCache(state, false);
   ASSERT_TRUE(cache->Open(CURL("n4://seek-retry-identity")));
-  ASSERT_TRUE(WaitForReadCount(state, 1));
+  ASSERT_TRUE(WaitForReadExitCount(state, 1));
   ASSERT_EQ(seekPosition, cache->Seek(seekPosition, SEEK_SET));
 
   {

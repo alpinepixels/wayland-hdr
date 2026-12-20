@@ -1083,6 +1083,11 @@ public:
     m_streamPort =
         std::make_unique<CActiveAEDataProtocol>("stream", &m_inMsgEvent, outputEvent);
 
+    return QueueSourceBufferForTest();
+  }
+
+  bool QueueSourceBufferForTest()
+  {
     auto* buffer = m_inputBuffers->GetFreeBuffer();
     if (!buffer)
       return false;
@@ -1091,6 +1096,19 @@ public:
         CActiveAEDataProtocol::STREAMBUFFER, &buffer, sizeof(CSampleBuffer*));
     IncFreeBuffers();
     return true;
+  }
+
+  CSampleBuffer* TakeSourceBufferForTest()
+  {
+    Message* message{};
+    if (!m_streamPort->ReceiveOutMessage(&message))
+      return nullptr;
+
+    CSampleBuffer* buffer{};
+    if (message->signal == CActiveAEDataProtocol::STREAMSAMPLE)
+      buffer = reinterpret_cast<MsgStreamSample*>(message->data)->buffer;
+    message->Release();
+    return buffer;
   }
 
   std::shared_ptr<AudioSubmissionAuthority> SubmissionAuthorityForTest() const
@@ -1178,6 +1196,112 @@ TEST(TestActiveAESinkPassthrough, SourceDescriptorIsStampedAtFreshOrdinal)
   EXPECT_EQ(source->coverage.firstOrdinal, 1U);
   EXPECT_EQ(source->coverage.lastOrdinal, 1U);
   EXPECT_EQ(source->descriptor, *descriptor);
+}
+
+TEST(TestActiveAESinkPassthrough, PcmBoundedEac3SlicesRetainExactPresentation)
+{
+  for (const bool sameCall : {false, true})
+  {
+    SCOPED_TRACE(sameCall);
+    CTestActiveAE activeAE;
+    CEvent outputEvent;
+    CTestSyncStream stream(PcmPoolFormat(1200), &activeAE);
+    ASSERT_TRUE(stream.PrepareForSourceHandoff(&outputEvent));
+    if (sameCall)
+      ASSERT_TRUE(stream.QueueSourceBufferForTest());
+
+    auto descriptor = std::make_shared<const KODI::AUDIO::AudioSourceDescriptor>(
+        KODI::AUDIO::AudioSourceDescriptor{
+            {9, 17}, 1, std::nullopt, 2, std::nullopt, 48000, 32, std::nullopt});
+    IAEStream::ExtData ext;
+    ext.sourceDescriptor = descriptor;
+    ext.hasPresentationPts = true;
+    ext.presentationPtsMs = 1000.0;
+    ext.presentationDurationMs = 32.0;
+    ext.presentationSourceFrames = 1536;
+    std::array<float, 1536 * 2> samples{};
+    const uint8_t* data[] = {reinterpret_cast<const uint8_t*>(samples.data())};
+
+    const auto result = stream.TryAddData(data, 0, 1536, &ext);
+    EXPECT_EQ(result.frames, sameCall ? 1536U : 1200U);
+    EXPECT_EQ(result.status, sameCall ? IAEStream::DataStatus::ACCEPTED
+                                     : IAEStream::DataStatus::WOULD_BLOCK);
+    if (!sameCall)
+    {
+      ASSERT_TRUE(stream.QueueSourceBufferForTest());
+      ext.presentationSourceOffset = 1200;
+      const auto tail = stream.TryAddData(data, 1200, 336, &ext);
+      EXPECT_EQ(tail.status, IAEStream::DataStatus::ACCEPTED);
+      EXPECT_EQ(tail.frames, 336U);
+    }
+
+    auto* first = stream.TakeSourceBufferForTest();
+    auto* second = stream.TakeSourceBufferForTest();
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_TRUE(first->HasExactPcmPresentationInterval());
+    ASSERT_TRUE(second->HasExactPcmPresentationInterval());
+    EXPECT_FALSE(first->audioPresentationSourceComplete);
+    EXPECT_FALSE(second->audioPresentationSourceComplete);
+    EXPECT_EQ(first->audioPresentationSourceOffset, 0U);
+    EXPECT_EQ(second->audioPresentationSourceOffset, 1200U);
+    EXPECT_EQ(first->pkt->nb_samples, 1200);
+    EXPECT_EQ(second->pkt->nb_samples, 336);
+    EXPECT_EQ(second->audioSourceOrdinal, first->audioSourceOrdinal + 1);
+    EXPECT_NE(first->audioSubmissionSequence, second->audioSubmissionSequence);
+    EXPECT_DOUBLE_EQ(first->pcmPresentationStartPtsMs, 1000.0);
+    EXPECT_DOUBLE_EQ(first->pcmPresentationEndPtsMs, 1025.0);
+    EXPECT_DOUBLE_EQ(second->pcmPresentationStartPtsMs, 1025.0);
+    EXPECT_DOUBLE_EQ(second->pcmPresentationEndPtsMs, 1032.0);
+    const auto source = stream.SubmissionAuthorityForTest()->ResolveSource(
+        {1, 1, first->audioSourceOrdinal, second->audioSourceOrdinal});
+    ASSERT_TRUE(source);
+    EXPECT_EQ(source->descriptor, *descriptor);
+
+    ActiveAE::PcmTransformPresentationState state;
+    ASSERT_TRUE(state.Ingest(*first, 25.0, 1.0, 1.0));
+    ASSERT_TRUE(state.Ingest(*second, 7.0, 1.0, 1.0));
+    EXPECT_DOUBLE_EQ(state.SourceIntervalForTest().pcmPresentationEndPtsMs, 1032.0);
+    EXPECT_DOUBLE_EQ(state.PendingExpectedPhysicalMsForTest(), 32.0);
+    EXPECT_FALSE(state.IsTainted());
+    first->Return();
+    second->Return();
+  }
+}
+
+TEST(TestActiveAESinkPassthrough, PcmOwnedSliceRejectsInvalidGeometry)
+{
+  ActiveAE::CSampleBuffer sample{};
+  sample.audioSubmissionAuthority = std::make_shared<ActiveAE::AudioSubmissionAuthority>();
+  sample.audioSubmissionStreamId = 1;
+  sample.audioSubmissionGeneration = 1;
+  sample.audioSubmissionSequence = 1;
+  sample.audioSourceOrdinal = 1;
+  sample.audioSubmissionClass = 1;
+  sample.audioPresentationHasPts = true;
+  sample.audioPresentationStartPtsMs = 1000.0;
+  sample.audioPresentationDurationMs = 32.0;
+  sample.audioPresentationSourceFrames = 1536;
+  sample.audioPresentationSourceOffset = 1200;
+  sample.audioPresentationOwnedFrames = 336;
+  EXPECT_FALSE(sample.SeedPcmPresentationIntervalFromSubmission());
+  ASSERT_TRUE(sample.SeedPcmPresentationIntervalFromOwnedSlice(48000));
+  EXPECT_DOUBLE_EQ(sample.pcmPresentationStartPtsMs, 1025.0);
+  EXPECT_DOUBLE_EQ(sample.pcmPresentationEndPtsMs, 1032.0);
+  sample.audioPresentationOwnedFrames = 337;
+  EXPECT_FALSE(sample.SeedPcmPresentationIntervalFromOwnedSlice(48000));
+  EXPECT_FALSE(sample.HasExactPcmPresentationInterval());
+  sample.audioPresentationOwnedFrames = 336;
+  EXPECT_FALSE(sample.SeedPcmPresentationIntervalFromOwnedSlice(0));
+  EXPECT_FALSE(sample.SeedPcmPresentationIntervalFromOwnedSlice(44100));
+  sample.audioPresentationHasPts = false;
+  EXPECT_FALSE(sample.SeedPcmPresentationIntervalFromOwnedSlice(48000));
+  sample.audioPresentationHasPts = true;
+  sample.audioSubmissionClass = 0;
+  EXPECT_FALSE(sample.SeedPcmPresentationIntervalFromOwnedSlice(48000));
+  sample.audioSubmissionClass = 1;
+  sample.audioSubmissionAuthority->generation.store(2);
+  EXPECT_FALSE(sample.SeedPcmPresentationIntervalFromOwnedSlice(48000));
 }
 
 TEST(TestActiveAESinkPassthrough, FirstGeneratedStreamUsesNonZeroSourceDomain)

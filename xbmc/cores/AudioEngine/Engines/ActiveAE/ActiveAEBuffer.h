@@ -313,6 +313,54 @@ public:
 
   bool SeedPcmPresentationIntervalFromSubmission()
   {
+    if (!audioPresentationSourceComplete)
+    {
+      ClearPcmPresentationInterval();
+      return false;
+    }
+
+    return SeedPcmPresentationInterval(audioPresentationStartPtsMs,
+                                       audioPresentationStartPtsMs + audioPresentationDurationMs);
+  }
+
+  // Only decoded PCM with independently known frame geometry can project a
+  // bounded ownership slice of a logical source. RAW counts are encoded bytes.
+  bool HasPcmSourceSliceGeometry(unsigned int sampleRate) const
+  {
+    if (sampleRate == 0 || audioPresentationSourceFrames == 0 ||
+        audioPresentationOwnedFrames == 0 ||
+        audioPresentationSourceOffset >= audioPresentationSourceFrames ||
+        audioPresentationOwnedFrames >
+            audioPresentationSourceFrames - audioPresentationSourceOffset ||
+        !std::isfinite(audioPresentationDurationMs))
+      return false;
+
+    const double sourceDuration =
+        1000.0 * audioPresentationSourceFrames / sampleRate;
+    return std::abs(audioPresentationDurationMs - sourceDuration) <= 0.000001;
+  }
+
+  bool SeedPcmPresentationIntervalFromOwnedSlice(unsigned int sampleRate)
+  {
+    if (!HasPcmSourceSliceGeometry(sampleRate) || !audioSubmissionAuthority ||
+        audioSubmissionAuthority->generation.load(std::memory_order_acquire) !=
+            audioSubmissionGeneration)
+    {
+      ClearPcmPresentationInterval();
+      return false;
+    }
+
+    const double start = audioPresentationStartPtsMs +
+                         1000.0 * audioPresentationSourceOffset / sampleRate;
+    const double end = audioPresentationStartPtsMs +
+                       1000.0 * (audioPresentationSourceOffset + audioPresentationOwnedFrames) /
+                           sampleRate;
+    return SeedPcmPresentationInterval(start, end);
+  }
+
+private:
+  bool SeedPcmPresentationInterval(double start, double end)
+  {
     ClearPcmPresentationInterval();
 
     if (audioSubmissionClass != 1 ||
@@ -321,8 +369,7 @@ public:
         audioSubmissionSequence == 0 ||
         audioSourceOrdinal == 0 ||
         !audioPresentationHasPts ||
-        !audioPresentationSourceComplete ||
-        audioPresentationDurationMs <= 0.0)
+        !std::isfinite(start) || !std::isfinite(end) || end <= start)
     {
       return false;
     }
@@ -344,16 +391,13 @@ public:
     pcmPresentationLastSourceOrdinal =
         audioSourceOrdinal;
 
-    pcmPresentationStartPtsMs =
-        audioPresentationStartPtsMs;
-
-    pcmPresentationEndPtsMs =
-        audioPresentationStartPtsMs +
-        audioPresentationDurationMs;
+    pcmPresentationStartPtsMs = start;
+    pcmPresentationEndPtsMs = end;
 
     return true;
   }
 
+public:
   bool CopyExactPcmPresentationIntervalFrom(
       const CSampleBuffer& source)
   {
@@ -730,15 +774,14 @@ public:
     const bool exactDirectSourceGeometry =
         m_allInputsDirectSource &&
         input.pcmPresentationIntervalState == 1 &&
-        input.audioPresentationSourceComplete &&
-        input.audioPresentationSourceFrames != 0 &&
-        input.audioPresentationSourceFrames ==
-            input.audioPresentationOwnedFrames &&
         input.pkt &&
         input.pkt->nb_samples > 0 &&
-        input.audioPresentationSourceFrames ==
+        input.audioPresentationOwnedFrames ==
             static_cast<unsigned int>(input.pkt->nb_samples) &&
-        input.pkt->config.sample_rate > 0;
+        input.pkt->config.sample_rate > 0 &&
+        ((input.audioPresentationSourceComplete &&
+          input.audioPresentationSourceFrames == input.audioPresentationOwnedFrames) ||
+         input.HasPcmSourceSliceGeometry(input.pkt->config.sample_rate));
 
     if (exactDirectSourceGeometry)
     {
