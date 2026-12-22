@@ -580,6 +580,49 @@ bool VideoOutputPreparationAuthority::PublishRetainedRuntimeMetadata(
   return true;
 }
 
+bool VideoOutputPreparationAuthority::PublishRetainedPqTimelineOutput(
+    VideoRenderTargetPreparationPublication target,
+    OutputImageDescriptionPreparationPublication metadata,
+    const OutputPresentationAuthorization& authorization,
+    const VideoOutputPolicyContract& policy,
+    uint64_t executionContextGeneration,
+    const VideoOutputContracts& committed)
+{
+  std::scoped_lock lock(m_mutex);
+  const auto mask = m_collector.StoredComponentMask();
+  if (!metadata.retainedRuntimeMetadata ||
+      (static_cast<uint8_t>(mask) &
+       (static_cast<uint8_t>(OutputPreparationComponentMask::OUTPUT_METADATA) |
+        static_cast<uint8_t>(OutputPreparationComponentMask::RENDER_TARGET))) ||
+      !authorization.IsValid() || target.identity != authorization.identity ||
+      target.handle != authorization.handle ||
+      target.rendererGeneration != authorization.rendererGeneration ||
+      target.executionContextGeneration != executionContextGeneration ||
+      !committed.videoRenderTargetRequired ||
+      committed.surface.encoding != OutputSurfaceEncoding::PQ ||
+      m_lastRenderTargetPublicationGeneration == std::numeric_limits<uint64_t>::max())
+    return false;
+
+  target.publicationGeneration = m_lastRenderTargetPublicationGeneration + 1;
+  metadata.publicationGeneration = 1;
+  auto recovered = m_collector;
+  if (recovered.PublishRenderTarget(target).status !=
+          OutputPreparationPublicationStatus::PUBLISHED ||
+      recovered.PublishImageDescription(metadata).status !=
+          OutputPreparationPublicationStatus::PUBLISHED)
+    return false;
+  const auto preparation = recovered.Prepare(authorization, policy.desiredOutput,
+                                             executionContextGeneration, policy.outputEnvironment);
+  if (!preparation.IsValid())
+    return false;
+  const auto built = BuildVideoOutputContracts(policy, preparation.preparation);
+  if (!built.IsValid() || !HasSameVideoOutputContracts(built.contracts, committed))
+    return false;
+  m_collector = std::move(recovered);
+  m_lastRenderTargetPublicationGeneration = target.publicationGeneration;
+  return true;
+}
+
 OutputPreparationPublicationResult VideoOutputPreparationAuthority::PublishRenderTarget(
     const VideoRenderTargetPreparationPublication& publication)
 {

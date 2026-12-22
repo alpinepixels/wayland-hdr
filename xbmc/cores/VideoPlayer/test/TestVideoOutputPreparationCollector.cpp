@@ -1985,6 +1985,52 @@ TEST(TestVideoOutputPreparationAuthority, RetainedPqMetadataRequiresCompleteEqui
   EXPECT_EQ(recovered.StoredComponentCount(), 4U);
 }
 
+TEST(TestVideoOutputPreparationAuthority, RetainedPqTimelineTargetRequiresCompleteExactTuple)
+{
+  VideoOutputPreparationAuthority original;
+  ASSERT_EQ(original.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(original.PublishImageDescription(Metadata()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(original.PublishRenderTarget(Target()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(original.PublishGui(Gui()).status, OutputPreparationPublicationStatus::PUBLISHED);
+  const auto priorAuth = Authorization();
+  const VideoOutputPolicyContract policy{PqOutput(), 6, 7, 8, std::nullopt};
+  const auto previous = original.Prepare(priorAuth, policy.desiredOutput, 9);
+  ASSERT_TRUE(previous.IsValid());
+  const auto committed = BuildVideoOutputContracts(policy, previous.preparation);
+  ASSERT_TRUE(committed.IsValid());
+
+  VideoOutputPreparationAuthority recovered;
+  ASSERT_EQ(recovered.PublishSurface(Surface()).status,
+            OutputPreparationPublicationStatus::PUBLISHED);
+  ASSERT_EQ(recovered.PublishGui(Gui()).status, OutputPreparationPublicationStatus::PUBLISHED);
+  auto metadata = Metadata();
+  metadata.retainedRuntimeMetadata = RetainedRuntimeMetadataIdentity{{30}, {{12}, 5}, {19}};
+  auto auth = Authorization(9, 10);
+  auth.identity.timelineGeneration = 5;
+  auto target = Target();
+  target.identity = auth.identity;
+  target.handle = auth.handle;
+  auto wrong = target;
+  wrong.identity.sequence++;
+  EXPECT_FALSE(recovered.PublishRetainedPqTimelineOutput(
+      wrong, metadata, auth, policy, 9, committed.contracts));
+  EXPECT_EQ(recovered.StoredComponentCount(), 2U);
+  auto changed = committed.contracts;
+  ++changed.outputWidth;
+  EXPECT_FALSE(recovered.PublishRetainedPqTimelineOutput(
+      target, metadata, auth, policy, 9, changed));
+  EXPECT_EQ(recovered.StoredComponentCount(), 2U);
+  ASSERT_TRUE(recovered.PublishRetainedPqTimelineOutput(
+      target, metadata, auth, policy, 9, committed.contracts));
+  EXPECT_TRUE(recovered.Prepare(auth, policy.desiredOutput, 9).IsValid());
+  EXPECT_EQ(recovered.StoredComponentCount(), 4U);
+  EXPECT_FALSE(recovered.PublishRetainedPqTimelineOutput(
+      target, metadata, auth, policy, 9, committed.contracts));
+}
+
 TEST(TestVideoOutputPreparationAuthority, EquivalentRepublishAndSingleComponentChangeAreScoped)
 {
   VideoOutputPreparationAuthority authority;

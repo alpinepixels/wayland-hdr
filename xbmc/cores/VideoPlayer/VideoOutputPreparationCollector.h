@@ -715,6 +715,16 @@ public:
       const VideoOutputPolicyContract& policy,
       uint64_t executionContextGeneration,
       const VideoOutputContracts& committed);
+  // Requalify the unchanged active PQ target after a timeline reset, with an exact current
+  // frame ticket and retained physical metadata witness. Commit T and I atomically only if
+  // the complete reconstructed tuple equals the drawable active output contract.
+  [[nodiscard]] bool PublishRetainedPqTimelineOutput(
+      VideoRenderTargetPreparationPublication target,
+      OutputImageDescriptionPreparationPublication metadata,
+      const OutputPresentationAuthorization& authorization,
+      const VideoOutputPolicyContract& policy,
+      uint64_t executionContextGeneration,
+      const VideoOutputContracts& committed);
   [[nodiscard]] OutputPreparationPublicationResult PublishRenderTarget(
       const VideoRenderTargetPreparationPublication& publication);
   // Assigns the next application-lifetime render-target publication generation atomically with

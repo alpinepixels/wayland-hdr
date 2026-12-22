@@ -5666,10 +5666,12 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
       }
     }
 
-    // A seek revokes the collector, not the exact committed PQ description. Seed
-    // the new collector only after its independently collected S/T/G can rebuild
-    // the same complete output contract. The earlier ticket checks established
-    // CURRENT ownership; re-observe the physical target before borrowing I.
+    // A seek revokes the collector, not the exact committed PQ output. Direct
+    // presentation may have no off-screen completed-work T to republish. In that
+    // case requalify the unchanged active target with the exact current ticket,
+    // physical PTA identity and retained metadata resource. The authority
+    // atomically accepts T/I only if the complete S/T/I/G contract matches the
+    // drawable active output; a failed check leaves the collector untouched.
     if (renderedFrame.workTicket && winSystem && !m_outputAdapterPreparation &&
         current->policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
         guiSnapshot.IsValid() && guiSnapshot.facts.preparedResourceGeneration ==
@@ -5684,9 +5686,35 @@ void CRenderManager::PublishOutputPreparationProducerSnapshotsAfterRender(
         const auto metadata = m_outputAuthority.ObserveRetainedPqTimelineMetadata(
             *current, *renderedFrame.workTicket, target);
         const auto* active = m_outputAuthority.Coordinator().GetDrawableActive();
-        if (metadata && active && m_outputPreparationAuthority.PublishRetainedRuntimeMetadata(
+        bool recovered{false};
+        if (metadata && active && active->IsDrawable() && active->targetUse == target &&
+            current->authorization.rendererGeneration ==
+                active->authorization.rendererGeneration &&
+            current->authorization.displayGeneration ==
+                active->authorization.displayGeneration &&
+            current->authorization.settingsGeneration ==
+                active->authorization.settingsGeneration)
+        {
+          const auto& t = active->contracts.target;
+          if (!targetSnapshot.IsValid() && active->contracts.videoRenderTargetRequired)
+          {
+            recovered = m_outputPreparationAuthority.PublishRetainedPqTimelineOutput(
+                VideoRenderTargetPreparationPublication{
+                    0, OutputPreparationAvailability::AVAILABLE, renderedFrame.identity,
+                    renderedFrame.handle, current->authorization.rendererGeneration,
+                    renderedFrame.workTicket->executionContextGeneration, t.encoding, t.range,
+                    t.width, t.height, t.format, OutputPreparationSupport::UNSUPPORTED, false},
                 *metadata, current->authorization, current->policy,
-                renderedFrame.workTicket->executionContextGeneration, active->contracts))
+                renderedFrame.workTicket->executionContextGeneration, active->contracts);
+          }
+          else
+          {
+            recovered = m_outputPreparationAuthority.PublishRetainedRuntimeMetadata(
+                *metadata, current->authorization, current->policy,
+                renderedFrame.workTicket->executionContextGeneration, active->contracts);
+          }
+        }
+        if (recovered)
         {
           // A late ordinary READY callback must not replace the exact retained resource.
           m_lastOutputImageDescriptionPreparationCommand.reset();
