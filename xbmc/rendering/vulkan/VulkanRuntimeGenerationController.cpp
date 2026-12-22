@@ -881,7 +881,8 @@ bool VulkanRuntimeGenerationController::SetRecipe(VulkanNativeRuntimeRecipe reci
           targets.preparing->generation == next.presentationTargetGeneration &&
           targets.preparing->identity == next.presentationTargetIdentity &&
           targets.active->identity.surface == targets.preparing->identity.surface &&
-          targets.active->identity.drawable != targets.preparing->identity.drawable &&
+          (targets.active->identity.drawable != targets.preparing->identity.drawable ||
+           HasExactClosedSameDrawableRecovery(targets)) &&
           targets.active->identity.output == targets.preparing->identity.output &&
           targets.active->identity.formatAlpha == targets.preparing->identity.formatAlpha &&
           latest->drawableGeneration == targets.preparing->identity.drawable &&
@@ -1653,6 +1654,16 @@ VulkanRuntimeGenerationController::CandidateOutputRequestObservation() const noe
       std::nullopt};
 }
 
+bool VulkanRuntimeGenerationController::HasExactClosedSameDrawableRecovery(
+    const KODI::VIDEO::PresentationTargetCoordinatorSnapshot& targets) const noexcept
+{
+  return HasExactClosedSameDrawableRecoveryTargets(targets) && m_currentRuntime &&
+         m_currentRuntime->IsLocallyQuiescent() &&
+         m_currentRuntime->OutputPresentationTargetGeneration() == targets.active->generation.value &&
+         m_currentRuntime->OutputPresentationTargetIdentity() == targets.active->identity &&
+         m_host.RuntimeRequiredByPresentationAuthority(*m_currentRuntime);
+}
+
 bool VulkanRuntimeGenerationController::ArmStagedCandidateForPresentation(
     const VulkanVideoOutputPresentationBinding& binding) noexcept
 {
@@ -1697,7 +1708,8 @@ bool VulkanRuntimeGenerationController::ArmStagedCandidateForPresentation(
         targets.preparing->generation == intent.presentationTargetGeneration &&
         targets.preparing->identity == intent.presentationTargetIdentity &&
         targets.active->identity.surface == targets.preparing->identity.surface &&
-        targets.active->identity.drawable != targets.preparing->identity.drawable &&
+        (targets.active->identity.drawable != targets.preparing->identity.drawable ||
+         HasExactClosedSameDrawableRecovery(targets)) &&
         targets.active->identity.output == targets.preparing->identity.output &&
         targets.active->identity.formatAlpha == targets.preparing->identity.formatAlpha &&
         targets.active->generation.value < targets.preparing->generation.value && latest &&
@@ -2346,7 +2358,8 @@ bool VulkanRuntimeGenerationController::CanBeginUncorrelatedPqGeometryVideoFrame
       targets.preparing->generation == intent.presentationTargetGeneration &&
       targets.preparing->identity == intent.presentationTargetIdentity &&
       targets.active->identity.surface == targets.preparing->identity.surface &&
-      targets.active->identity.drawable != targets.preparing->identity.drawable &&
+      (targets.active->identity.drawable != targets.preparing->identity.drawable ||
+       HasExactClosedSameDrawableRecovery(targets)) &&
       targets.active->identity.output == targets.preparing->identity.output &&
       targets.active->identity.formatAlpha == targets.preparing->identity.formatAlpha &&
       latest && latest->drawableGeneration == targets.preparing->identity.drawable;
@@ -2628,7 +2641,9 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     if (m_pendingFirstPresentationOutcome == FirstPresentationOutcome::PRESENTED)
       return CommitPresentedFirstPresentation();
 
-    if (m_pendingFirstPresentationOutcome == FirstPresentationOutcome::DISCARDED)
+    const bool consumingDiscardedOutcome =
+        m_pendingFirstPresentationOutcome == FirstPresentationOutcome::DISCARDED;
+    if (consumingDiscardedOutcome)
     {
       const uint64_t discardedFeedbackId = m_firstPresentationFeedbackId;
       m_firstPresentationFeedbackId = 0;
@@ -2636,7 +2651,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       m_firstPresentationAttemptState = FirstPresentationAttemptState::DISCARDED;
       KODI_VIDEO_DIAGNOSTIC_LOG(
           LOGINFO,
-          "PRESENTATION_ATTEMPT state=DISCARDED_CONSUMED feedbackId={} retry=ELIGIBLE "
+          "PRESENTATION_ATTEMPT state=DISCARDED_CONSUMED feedbackId={} retry=REVALIDATE "
           "activationAuthority=RETAINED",
           discardedFeedbackId);
     }
@@ -2648,7 +2663,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
     // legitimately be deferred by the very activation being retired.
     const auto activeEnvironment = m_currentRuntime ? m_currentRuntime->OutputEnvironment()
                                                    : std::nullopt;
-    const bool sameDrawableEnvironmentRecovery =
+    const bool sameDrawablePqActivation =
         snapshot && m_pendingFirstPresentationAuthority->videoOutputActivationAuthority &&
         m_pendingFirstPresentationAuthority->videoOutputActivationAuthority->intent.desiredMode ==
             KODI::VIDEO::VideoOutputMode::HDR_PQ &&
@@ -2657,18 +2672,38 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
             snapshot->surfaceIdentity &&
         m_pendingFirstPresentationAuthority->candidateTarget.identity.drawable ==
             snapshot->drawableGeneration && activeEnvironment &&
-        snapshot->outputEnvironmentIdentity.IsValid() &&
-        activeEnvironment->Identity() != snapshot->outputEnvironmentIdentity;
+        snapshot->outputEnvironmentIdentity.IsValid();
+    const bool sameDrawableEnvironmentRecovery =
+        sameDrawablePqActivation && activeEnvironment->Identity() != snapshot->outputEnvironmentIdentity;
+    // A discarded VIDEO_GUI attempt can finish GPU/WSI ownership before physical promotion.
+    // Once its transaction-retained output has been released, retrying the same immutable seal
+    // cannot produce another frame. Recover through the existing exact cancellation/retirement
+    // path, even when the drawable and environment have not changed. The retirement receipt,
+    // not absence of the output alone, must establish that the discarded attempt is terminal.
+    const auto* const activation = m_pendingFirstPresentationAuthority->videoOutputActivationAuthority
+                                      ? &*m_pendingFirstPresentationAuthority->videoOutputActivationAuthority
+                                      : nullptr;
+    const auto* const graph = m_currentRuntime ? m_currentRuntime->PqPresentationGraph() : nullptr;
+    // Consume compositor feedback as its own owner transition. Automatic lost-output
+    // recovery is selected on the next owner progression, after exact output/retirement
+    // state and any queued replacement request can be observed again. Explicit environment,
+    // geometry and terminal-withdrawal recovery retain their existing immediate precedence.
+    const bool sameDrawableDiscardedOutputRecovery =
+        !consumingDiscardedOutcome && sameDrawablePqActivation &&
+        m_firstPresentationAttemptState == FirstPresentationAttemptState::DISCARDED &&
+        activation && activation->candidatePreparation.outputIdentity.retentionLeaseIdentity &&
+        graph && !graph->RetainedFirstCandidateVideoOutput();
     // Stop can revoke the entire colour-policy publication before the terminal
     // RenderManager handoff. The sealed activation and exact withdrawal evidence,
     // not a prospective native realization, authorize its cancellation.
     const bool terminalVideoWithdrawal = NeedsTerminalVideoActivationProgress();
     const bool releaseForFreshPreparation =
-        terminalVideoWithdrawal || sameDrawableEnvironmentRecovery;
+        terminalVideoWithdrawal || sameDrawableEnvironmentRecovery ||
+        sameDrawableDiscardedOutputRecovery;
     if (!m_state.ShutdownRequested() &&
         (terminalVideoWithdrawal ||
          (snapshot && snapshot->drawableGeneration.IsValid() &&
-          (sameDrawableEnvironmentRecovery ||
+          (sameDrawableEnvironmentRecovery || sameDrawableDiscardedOutputRecovery ||
            m_pendingFirstPresentationAuthority->candidateTarget.identity.drawable !=
                snapshot->drawableGeneration))))
     {
@@ -2680,7 +2715,7 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::Progress() no
       }
       if (!terminalVideoWithdrawal &&
           (targets.active->identity.surface != snapshot->surfaceIdentity ||
-           (!sameDrawableEnvironmentRecovery &&
+           (!sameDrawableEnvironmentRecovery && !sameDrawableDiscardedOutputRecovery &&
             targets.active->identity.drawable == snapshot->drawableGeneration)))
       {
         m_lastProgressFailureReason = "FIRST_PRESENTATION_GEOMETRY_TARGET_IDENTITY_MISMATCH";
@@ -4388,6 +4423,13 @@ VulkanRuntimeGenerationController::ProgressDiscardedGeometrySuccessorRetirement(
     m_lastProgressFailureReason = "DISCARDED_GEOMETRY_RUNTIME_QUIESCE_PENDING";
     return Progress::WAITING;
   }
+  // Cancellation retires the sealed first frame, not later accepted scheduler work.
+  // Drain those exact revoked candidate references before testing the lease barrier.
+  // This does not release native ownership or authorize the replacement.
+  if (m_discardedGeometrySuccessorRetirement->videoGui &&
+      m_discardedGeometrySuccessorRetirement->executionRecord->OutstandingLeases() != 0)
+    m_host.RetireRevokedCandidateFrames(discarded);
+
   if (m_discardedGeometrySuccessorRetirement->executionRecord->OutstandingLeases() != 0 ||
       !discarded.ObserveOutstandingOwnership().Empty())
   {
@@ -5877,6 +5919,18 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ProgressActiv
 
   if (awaitingFreshEnvironmentVideoPreparation)
   {
+    // Preserve planning-only source import and processing capabilities across
+    // the environment handoff. The exact retained foundation still supplies
+    // these facts, but the superseded output must not authorize execution.
+    const auto* graph = m_currentRuntime->VideoGraphForExecution();
+    const auto valid = graph ? graph->RuntimeValidityToken() : nullptr;
+    if (graph && valid && valid->load(std::memory_order_acquire))
+      m_executionAuthority->PublishProspectiveColorCapabilities(
+          m_currentRuntime->FoundationDomain(), DescribeVulkanGraphColorCapabilities(*graph),
+          snapshot.physicalDeviceIdentity);
+    else
+      m_executionAuthority->ClearProspectiveColorCapabilities();
+
     // Keep physical backing intact, but do not permit execution against
     // the superseded environment. Fresh source preparation will nominate
     // the successor through the ordinary video preparation owner.
@@ -6532,7 +6586,8 @@ VulkanRuntimeGenerationProgress VulkanRuntimeGenerationController::ContinueActiv
         physicalTargets.preparing->lifecycle !=
             KODI::VIDEO::PresentationTargetLifecycle::PREPARING ||
         physicalTargets.active->identity.surface != physicalTargets.preparing->identity.surface ||
-        physicalTargets.active->identity.drawable == physicalTargets.preparing->identity.drawable ||
+        (physicalTargets.active->identity.drawable == physicalTargets.preparing->identity.drawable &&
+         !HasExactClosedSameDrawableRecovery(physicalTargets)) ||
         physicalTargets.active->identity.output != physicalTargets.preparing->identity.output ||
         physicalTargets.active->identity.formatAlpha !=
             physicalTargets.preparing->identity.formatAlpha ||

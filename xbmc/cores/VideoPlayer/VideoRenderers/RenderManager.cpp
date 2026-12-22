@@ -21938,13 +21938,14 @@ CRenderManager::PrepareRendererFlushLocked(
   // Renderer shutdown closes video admission, not the application-owned physical output.
   // Keep a still-active platform drawable available to the GUI-only successor, just as
   // FinishTerminalOutputDetach does. Discarding its coordinator here would make the later
-  // requalification unable to recover the committed HDR predecessor.
+  // requalification unable to recover the committed HDR predecessor. A CLOSED admission
+  // gate on an ACTIVE predecessor during first presentation does not retire physical ownership.
   const auto targets = m_presentationTargetAuthority.Snapshot();
   const bool preservePlatformOutput =
       winSystem && winSystem->UsesPlatformPresentationActivation() &&
       (request.reason == RenderFlushReason::RECONFIGURE ||
        (request.reason == RenderFlushReason::SHUTDOWN && targets.active &&
-        targets.active->AdmitsNewUse()));
+        targets.active->lifecycle == KODI::VIDEO::PresentationTargetLifecycle::ACTIVE));
   const auto outputAuthorityInvalidationMode =
       preservePlatformOutput
           ? KODI::VIDEO::CurrentOutputInvalidationMode::REQUALIFY_COMMITTED_OUTPUT

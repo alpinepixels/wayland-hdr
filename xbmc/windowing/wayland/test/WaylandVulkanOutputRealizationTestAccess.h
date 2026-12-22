@@ -1847,6 +1847,22 @@ public:
                                system.SelectionSubmitMarginNs(refresh) + refresh) / 1000.0;
   }
 
+  // Supply only expired compositor timing evidence, not a live feedback or render event.
+  static bool SeedExpiredSelectionTimingForTesting(CWinSystemWaylandVulkan& system)
+  {
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+      return false;
+    const int64_t nowNs = static_cast<int64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+    if (nowNs <= 1'000'000'000)
+      return false;
+    std::lock_guard lock(system.m_presentationTimingMutex);
+    system.m_presentationTiming.sample = {nowNs - 1'000'000'000, 16'666'667};
+    system.m_presentationTiming.clockId = CLOCK_MONOTONIC;
+    system.m_selectedTargetVblankNs.store(nowNs - 500'000'000, std::memory_order_relaxed);
+    return true;
+  }
+
   // Fault injection at the timing boundary only: leave the real scheduler
   // witness, feedback, queue and retained composition untouched.
   static void InvalidateSelectionVblankTargetForTesting(CWinSystemWaylandVulkan& system)

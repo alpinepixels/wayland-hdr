@@ -809,6 +809,8 @@ private:
       bool* reconciledCurrentT = nullptr,
       bool recordCurrentTReconciliation = false,
       const KODI::VIDEO::VideoPresentationWorkTicket* ownerSelectedTicket = nullptr) noexcept;
+  void PublishStagedVideoFrame(
+      const KODI::RENDERING::VULKAN::VulkanRuntimeBundle* alreadyServicedRuntime) noexcept;
   enum class OutputPreparationFactsStatus
   {
     READY,

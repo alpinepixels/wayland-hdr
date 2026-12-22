@@ -50,6 +50,21 @@ public:
          owner, owner, lifecycle});
   }
 
+  static void InjectAbandonedMetadataOwner(
+      VideoOutputAuthority& authority,
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity owner,
+      uint64_t resourceGeneration,
+      OutputResourceToken token,
+      OutputOwnerBindingLifecycle lifecycle = OutputOwnerBindingLifecycle::PENDING,
+      OutputActiveOwnerIdentity current = {})
+  {
+    authority.m_ownerBindings.push_back(
+        {correlation, current, OutputResourceKind::METADATA,
+         OutputResourceRequirement::Ready(token), resourceGeneration,
+         owner, owner, lifecycle});
+  }
+
   static OutputOwnerBindingLifecycle BindingLifecycle(const VideoOutputAuthority& authority,
                                                      size_t index = 0)
   {
@@ -5074,6 +5089,57 @@ TEST(TestVideoOutputAuthority, AbandonedGuiOwnerRejectsDuplicateCandidateToken)
   EXPECT_EQ(VideoOutputAuthorityTestAccess::BindingLifecycle(authority),
             OutputOwnerBindingLifecycle::PENDING);
   EXPECT_EQ(VideoOutputAuthorityTestAccess::BindingLifecycle(authority, 1),
+            OutputOwnerBindingLifecycle::PENDING);
+}
+
+TEST(TestVideoOutputAuthority, AbandonedMetadataOwnerCancelsOnlyExactPendingBinding)
+{
+  VideoOutputAuthority authority;
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const OutputResourceToken token{901};
+  VideoOutputAuthorityTestAccess::InjectAbandonedMetadataOwner(
+      authority, correlation, owner, 3, token);
+  EXPECT_NE(authority.CancelAbandonedMetadataCandidateBinding(correlation, owner, 4, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_NE(authority.CancelAbandonedMetadataCandidateBinding(correlation, {15}, 3, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_NE(authority.CancelAbandonedMetadataCandidateBinding(correlation, owner, 3, {902}),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_NE(authority.CancelAbandonedMetadataCandidateBinding({{71}, 13}, owner, 3, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputAuthorityTestAccess::BindingLifecycle(authority),
+            OutputOwnerBindingLifecycle::PENDING);
+  ASSERT_EQ(authority.CancelAbandonedMetadataCandidateBinding(correlation, owner, 3, token),
+            OutputOwnerBindingStatus::BOUND);
+  EXPECT_EQ(VideoOutputAuthorityTestAccess::BindingLifecycle(authority),
+            OutputOwnerBindingLifecycle::TERMINAL);
+}
+
+TEST(TestVideoOutputAuthority, AbandonedMetadataOwnerRejectsActiveRetiringAndDuplicateBindings)
+{
+  const OutputTransitionCorrelation correlation{{71}, 12};
+  const OutputOwnerInstanceIdentity owner{14};
+  const OutputResourceToken token{901};
+  for (const auto lifecycle : {OutputOwnerBindingLifecycle::ACTIVE,
+                               OutputOwnerBindingLifecycle::RETIRING})
+  {
+    VideoOutputAuthority authority;
+    VideoOutputAuthorityTestAccess::InjectAbandonedMetadataOwner(
+        authority, correlation, owner, 3, token, lifecycle, {22});
+    EXPECT_NE(authority.CancelAbandonedMetadataCandidateBinding(correlation, owner, 3, token),
+              OutputOwnerBindingStatus::BOUND);
+    EXPECT_EQ(VideoOutputAuthorityTestAccess::BindingLifecycle(authority), lifecycle);
+  }
+  VideoOutputAuthority duplicate;
+  for (unsigned int i = 0; i < 2; ++i)
+    VideoOutputAuthorityTestAccess::InjectAbandonedMetadataOwner(
+        duplicate, correlation, owner, 3, token);
+  EXPECT_EQ(duplicate.CancelAbandonedMetadataCandidateBinding(correlation, owner, 3, token),
+            OutputOwnerBindingStatus::CONFLICT);
+  EXPECT_EQ(VideoOutputAuthorityTestAccess::BindingLifecycle(duplicate),
+            OutputOwnerBindingLifecycle::PENDING);
+  EXPECT_EQ(VideoOutputAuthorityTestAccess::BindingLifecycle(duplicate, 1),
             OutputOwnerBindingLifecycle::PENDING);
 }
 

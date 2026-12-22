@@ -18,6 +18,27 @@ namespace TEST
 class VulkanRuntimeGenerationControllerTestAccess;
 }
 
+//! Target-role proof for a fresh replacement of a terminalized same-drawable candidate.
+//! The caller must also prove ownership of the quiescent physical predecessor.
+[[nodiscard]] inline bool HasExactClosedSameDrawableRecoveryTargets(
+    const KODI::VIDEO::PresentationTargetCoordinatorSnapshot& targets) noexcept
+{
+  using namespace KODI::VIDEO;
+  return targets.active && targets.preparing && targets.terminal && !targets.retiring &&
+         targets.active->IsStructurallyValid() && targets.preparing->IsStructurallyValid() &&
+         targets.terminal->IsStructurallyValid() &&
+         targets.active->lifecycle == PresentationTargetLifecycle::ACTIVE &&
+         targets.preparing->lifecycle == PresentationTargetLifecycle::PREPARING &&
+         targets.terminal->lifecycle == PresentationTargetLifecycle::TERMINAL &&
+         targets.active->useAdmission == PresentationTargetUseAdmission::CLOSED &&
+         targets.preparing->useAdmission == PresentationTargetUseAdmission::CLOSED &&
+         targets.terminal->useAdmission == PresentationTargetUseAdmission::CLOSED &&
+         targets.active->identity == targets.preparing->identity &&
+         targets.terminal->identity == targets.preparing->identity &&
+         targets.active->generation.value < targets.terminal->generation.value &&
+         targets.terminal->generation.value < targets.preparing->generation.value;
+}
+
 enum class CandidatePublicationReadiness
 {
   READY,
@@ -1598,6 +1619,8 @@ private:
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishInitial(
       const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress BuildAndPublishReplacement() noexcept;
+  [[nodiscard]] bool HasExactClosedSameDrawableRecovery(
+      const KODI::VIDEO::PresentationTargetCoordinatorSnapshot& targets) const noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress ProgressActiveRuntime(
       const VulkanNativeRuntimeSnapshot& snapshot) noexcept;
   [[nodiscard]] VulkanRuntimeGenerationProgress ProgressDiscardedGeometrySuccessorRetirement(

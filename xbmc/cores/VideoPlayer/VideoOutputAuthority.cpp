@@ -1926,6 +1926,57 @@ OutputOwnerBindingStatus VideoOutputAuthority::CancelAbandonedGuiCandidateBindin
   return OutputOwnerBindingStatus::BOUND;
 }
 
+OutputOwnerBindingStatus VideoOutputAuthority::CancelAbandonedMetadataCandidateBinding(
+    OutputTransitionCorrelation correlation,
+    OutputOwnerInstanceIdentity owner,
+    uint64_t resourceGeneration,
+    OutputResourceToken token) noexcept
+{
+  if (!correlation.IsValid() || !owner.IsValid() || resourceGeneration == 0 || !token.IsValid())
+    return OutputOwnerBindingStatus::INVALID;
+
+  auto match = m_ownerBindings.end();
+  for (auto it = m_ownerBindings.begin(); it != m_ownerBindings.end(); ++it)
+  {
+    if (it->correlation != correlation ||
+        it->kind != OutputResourceKind::METADATA ||
+        it->requirement.token != token)
+      continue;
+    if (match != m_ownerBindings.end())
+      return OutputOwnerBindingStatus::CONFLICT;
+    match = it;
+  }
+  if (match == m_ownerBindings.end())
+    return OutputOwnerBindingStatus::STALE_TRANSITION;
+  if (match->lifecycle != OutputOwnerBindingLifecycle::PENDING ||
+      match->currentOwner.IsValid() ||
+      match->ownerInstanceIdentity != owner ||
+      match->creationOwnerInstanceIdentity != owner ||
+      match->ownerResourceGeneration != resourceGeneration ||
+      !match->requirement.HasToken())
+    return OutputOwnerBindingStatus::INVALID;
+
+  // Never cancel a metadata resource still referenced by a current output owner,
+  // pending preparation or physical retirement obligation. The coordinator's
+  // DiscardPreparedRuntimeCandidate clears the pending prepared resources; it
+  // does not by itself complete this separately published metadata token.
+  const auto& active = m_coordinator.GetActive();
+  const auto& pending = m_coordinator.GetPending();
+  if ((active && active->resources.metadata.token == token) ||
+      (pending && pending->preparedResources.metadata.token == token))
+    return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+  for (const auto& retiring : m_coordinator.GetRetiring())
+  {
+    if (retiring.metadata.token == token)
+      return OutputOwnerBindingStatus::WAITING_FOR_OTHER_RESOURCE;
+  }
+
+  match->lifecycle = OutputOwnerBindingLifecycle::TERMINAL;
+  BumpOwnerBindingRevision();
+  TryCompletePresentedGuiSdrPending();
+  return OutputOwnerBindingStatus::BOUND;
+}
+
 OutputOwnerBindingStatus VideoOutputAuthority::MarkOwnerBindingsActive(
     OutputTransitionCorrelation correlation)
 {
@@ -4748,6 +4799,16 @@ OutputOwnerBindingStatus VideoOutputTransitionService::CancelAbandonedGuiCandida
 {
   std::lock_guard lock(m_mutex);
   return m_authority.CancelAbandonedGuiCandidateBinding(correlation, owner, resource, token);
+}
+
+OutputOwnerBindingStatus VideoOutputTransitionService::CancelAbandonedMetadataCandidateBinding(
+    OutputTransitionCorrelation correlation,
+    OutputOwnerInstanceIdentity owner,
+    uint64_t resourceGeneration,
+    OutputResourceToken token) noexcept
+{
+  std::lock_guard lock(m_mutex);
+  return m_authority.CancelAbandonedMetadataCandidateBinding(correlation, owner, resourceGeneration, token);
 }
 
 OutputActivationDeferralResult VideoOutputTransitionService::BeginActivationDeferral(

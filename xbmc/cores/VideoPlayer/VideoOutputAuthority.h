@@ -1020,6 +1020,12 @@ public:
       OutputOwnerInstanceIdentity owner,
       GuiCompositeResourceIdentity resource,
       OutputResourceToken token) noexcept;
+  // The caller must prove the exact never-presented candidate image description is terminal.
+  [[nodiscard]] OutputOwnerBindingStatus CancelAbandonedMetadataCandidateBinding(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity owner,
+      uint64_t resourceGeneration,
+      OutputResourceToken token) noexcept;
   [[nodiscard]] OutputOwnerBindingStatus PrepareOwnerBindingPromotion(
       OutputTransitionCorrelation correlation,
       OutputCoordinatorActivationTicket activation,
@@ -1190,6 +1196,12 @@ public:
       OutputTransitionCorrelation correlation,
       OutputOwnerInstanceIdentity owner,
       GuiCompositeResourceIdentity resource,
+      OutputResourceToken token) noexcept;
+  // The caller must prove the exact never-presented candidate image description is terminal.
+  [[nodiscard]] OutputOwnerBindingStatus CancelAbandonedMetadataCandidateBinding(
+      OutputTransitionCorrelation correlation,
+      OutputOwnerInstanceIdentity owner,
+      uint64_t resourceGeneration,
       OutputResourceToken token) noexcept;
   [[nodiscard]] OutputActivationDeferralResult BeginActivationDeferral(
       OutputTransitionCorrelation correlation);

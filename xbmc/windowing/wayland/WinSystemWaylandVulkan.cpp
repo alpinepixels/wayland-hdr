@@ -5785,7 +5785,7 @@ CWinSystemBase::FrameSelectionTiming CWinSystemWaylandVulkan::GetQualifiedFrameS
   // adjustment. The inherited value is the time since the last PresentRender, which assumes one
   // PresentRender per presented frame. This backend runs several render passes per refresh, so
   // that would make the selection depend on when each pass happened to run. Anchor the selection
-  // to the presented vblank grid instead; fall back only while no recent feedback exists.
+  // to the presented vblank grid instead; use nominal media timing when feedback is stale.
   //
   // The target is the vblank a submission made now can still reach: with FIFO and no commit-time
   // request, that is the first vblank reachable with the effective planning lead.
@@ -5816,8 +5816,13 @@ CWinSystemBase::FrameSelectionTiming CWinSystemWaylandVulkan::GetQualifiedFrameS
               refreshNs, true, *targetVblankNs, preparedHead ? marginNs : 0};
     }
   }
+  // There may be no new PresentRender until the scheduler selects a frame.
+  // Subtracting elapsed time since the last present would cancel the advancing
+  // media clock and can permanently strand the first frame of a successor.
+  // Use nominal, unanchored timing until fresh compositor evidence returns.
+  m_selectedTargetVblankNs.store(0, std::memory_order_relaxed);
   m_frameLatencyRefreshAnchored.store(false, std::memory_order_relaxed);
-  return {CWinSystemWayland::GetFrameLatencyAdjustment(), 0, false};
+  return {};
 }
 
 void CWinSystemWaylandVulkan::UpdateSelectedVideoLatch(
@@ -15453,9 +15458,16 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
   if (!runtime || (!runtime->IsActive() && !exactPqGeometryCandidateBootstrap) ||
       !runtime->HasNativeGraph())
   {
+    // The exact VIDEO_GUI successor can be executable before active execution is published.
+    // In particular, an HDR GUI environment refresh revokes the predecessor's execution record
+    // while preserving its physical PTA lease. Do not strand the candidate's frame bridge
+    // behind that revoked route: its own CURRENT ticket and preparation authority are checked
+    // by PublishStagedVideoFrame. Independent steady-state selection may not use this path.
+    if (!ownerSelectedTicket)
+      PublishStagedVideoFrame(nullptr);
     KODI_VIDEO_DIAGNOSTIC_LOG(LOGINFO,
                               "VULKAN-VIDEO-FRAME-BRIDGE PUBLISH_ATTEMPT available=0 reason={} "
-                              "presentationAvailable=0",
+                              "presentationAvailable=0 route=ACTIVE",
                               !runtime               ? "RUNTIME_UNAVAILABLE"
                               : !runtime->IsActive() ? "RUNTIME_INACTIVE"
                                                      : "NATIVE_GRAPH_UNAVAILABLE");
@@ -16179,77 +16191,94 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
         LOGERROR, "WAYLAND-VULKAN current video frame rejected by runtime generation contract");
   }
 
-  if (auto* staged = m_runtimeController->StagedExecutionRuntime();
-      !ownerSelectedTicket && staged && staged != runtime && staged->HasNativeGraph())
+  if (!ownerSelectedTicket)
+    PublishStagedVideoFrame(runtime);
+}
+
+void CWinSystemWaylandVulkan::PublishStagedVideoFrame(
+    const VulkanRuntimeBundle* alreadyServicedRuntime) noexcept
+{
+  auto* const staged = m_runtimeController->StagedExecutionRuntime();
+  if (!staged || staged == alreadyServicedRuntime || !staged->HasNativeGraph())
+    return;
+
+  const auto player = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+  if (!IsVideoCompositionExpected(m_renderManager->IsConfigured(),
+                                  player && player->IsPlayingVideo()))
   {
-    // A staged VIDEO_GUI runtime has its own producer and target namespace. Do not reuse the
-    // predecessor-oriented `presentation` value above: the active owner may select a retained
-    // near-due source, and its graph cannot adopt a ticket bound to the PREPARING target. The
-    // candidate consumes only a fresh RenderManager CURRENT snapshot whose immutable ticket and
-    // frame authorization bind that exact candidate, runtime, PTA target and output policy.
-    const auto candidatePresentation = m_renderManager->GetVideoPresentationInfo();
-    const auto candidatePreparation = m_runtimeController->StagedPreparationObservation();
-    const auto candidateAuthorization =
-        candidatePresentation.candidateFrameExecutionAuthorization;
-    auto* const candidateVideo = staged->VideoGraph();
-    std::optional<VulkanRuntimeFrameInput::VideoFrame> stagedFrame;
-    if (candidateVideo)
-    {
-      static_cast<void>(candidateVideo->ProgressPreparedRead(*m_renderManager));
-      const auto& ticket = candidatePresentation.workTicket;
-      const bool exactCandidateAdmission = candidatePreparation &&
-          candidatePresentation.IsCurrent() && ticket && candidateAuthorization &&
-          candidateAuthorization->IsValid() &&
-          candidateAuthorization->frameIdentity == candidatePresentation.identity &&
-          candidateAuthorization->frameHandle == candidatePresentation.handle &&
-          ticket->source == candidatePresentation.identity &&
-          ticket->handle == candidatePresentation.handle &&
-          ticket->runtimeOwnerIdentity == staged->OwnerInstanceIdentity().value &&
-          ticket->runtimeGeneration == staged->Generation() &&
-          ticket->presentationTargetGeneration == staged->OutputPresentationTargetGeneration() &&
-          ticket->presentationTargetIdentity == staged->OutputPresentationTargetIdentity() &&
-          m_renderManager->GetVideoPresentationWorkTicketState(*ticket) ==
-              KODI::VIDEO::VideoPresentationWorkTicketState::VALID &&
-          m_renderManager->ValidateVideoPresentationWorkTicket(*ticket) &&
-          IsOutputPreparationCandidateFrameCurrent(*candidateAuthorization) &&
-          (candidatePreparation->intent.desiredEncoding !=
-                   KODI::VIDEO::OutputEncoding::PQ_BT2020 ||
-           IsExactPqGeometryCandidateFrameCurrent(*staged, candidatePreparation->intent));
+    static_cast<void>(staged->SetPresentedVideoFrame(false, std::nullopt));
+    return;
+  }
 
-      if (exactCandidateAdmission)
+  auto videoFrameResolutionReason =
+      KODI::UTILS::FlightVideoFrameResolutionReason::RESOLVED;
+  // A staged VIDEO_GUI runtime has its own producer and target namespace. Do not reuse the
+  // predecessor-oriented presentation snapshot: the active owner may select a retained
+  // near-due source, and its graph cannot adopt a ticket bound to the PREPARING target. The
+  // candidate consumes only a fresh RenderManager CURRENT snapshot whose immutable ticket and
+  // frame authorization bind that exact candidate, runtime, PTA target and output policy.
+  const auto candidatePresentation = m_renderManager->GetVideoPresentationInfo();
+  const auto candidatePreparation = m_runtimeController->StagedPreparationObservation();
+  const auto candidateAuthorization =
+      candidatePresentation.candidateFrameExecutionAuthorization;
+  auto* const candidateVideo = staged->VideoGraph();
+  std::optional<VulkanRuntimeFrameInput::VideoFrame> stagedFrame;
+  if (candidateVideo)
+  {
+    static_cast<void>(candidateVideo->ProgressPreparedRead(*m_renderManager));
+    const auto& ticket = candidatePresentation.workTicket;
+    const bool exactCandidateAdmission = candidatePreparation &&
+        candidatePresentation.IsCurrent() && ticket && candidateAuthorization &&
+        candidateAuthorization->IsValid() &&
+        candidateAuthorization->frameIdentity == candidatePresentation.identity &&
+        candidateAuthorization->frameHandle == candidatePresentation.handle &&
+        ticket->source == candidatePresentation.identity &&
+        ticket->handle == candidatePresentation.handle &&
+        ticket->runtimeOwnerIdentity == staged->OwnerInstanceIdentity().value &&
+        ticket->runtimeGeneration == staged->Generation() &&
+        ticket->presentationTargetGeneration == staged->OutputPresentationTargetGeneration() &&
+        ticket->presentationTargetIdentity == staged->OutputPresentationTargetIdentity() &&
+        m_renderManager->GetVideoPresentationWorkTicketState(*ticket) ==
+            KODI::VIDEO::VideoPresentationWorkTicketState::VALID &&
+        m_renderManager->ValidateVideoPresentationWorkTicket(*ticket) &&
+        IsOutputPreparationCandidateFrameCurrent(*candidateAuthorization) &&
+        (candidatePreparation->intent.desiredEncoding !=
+                 KODI::VIDEO::OutputEncoding::PQ_BT2020 ||
+         IsExactPqGeometryCandidateFrameCurrent(*staged, candidatePreparation->intent));
+
+    if (exactCandidateAdmission)
+    {
+      // Mirror the active selected-source adoption boundary, but only for this exact candidate
+      // ticket. Completion is polled nonblocking. A PREPARED result is adopted only while the
+      // same ticket remains CURRENT and its preparation snapshot still validates; no target is
+      // relabelled or borrowed from the physical predecessor.
+      const auto producerTicket = candidateVideo->PreparationCandidateTicket();
+      if (producerTicket && *producerTicket == *ticket)
       {
-        // Mirror the active selected-source adoption boundary, but only for this exact candidate
-        // ticket. Completion is polled nonblocking. A PREPARED result is adopted only while the
-        // same ticket remains CURRENT and its preparation snapshot still validates; no target is
-        // relabelled or borrowed from the physical predecessor.
-        const auto producerTicket = candidateVideo->PreparationCandidateTicket();
-        if (producerTicket && *producerTicket == *ticket)
+        auto preparedTicket = candidateVideo->PreparedCandidateTicket();
+        if (!preparedTicket || *preparedTicket != *ticket)
         {
-          auto preparedTicket = candidateVideo->PreparedCandidateTicket();
-          if (!preparedTicket || *preparedTicket != *ticket)
-          {
-            static_cast<void>(candidateVideo->ReconcilePendingSubmission());
-            preparedTicket = candidateVideo->PreparedCandidateTicket();
-          }
-          if (preparedTicket && *preparedTicket == *ticket)
-          {
-            const auto snapshot = m_renderManager->GetVideoPresentationPreparationSnapshot(*ticket);
-            if (snapshot && m_renderManager->ValidateVideoPresentationPreparationSnapshot(*snapshot))
-              static_cast<void>(candidateVideo->AdoptPrepared(*m_renderManager, *snapshot));
-          }
+          static_cast<void>(candidateVideo->ReconcilePendingSubmission());
+          preparedTicket = candidateVideo->PreparedCandidateTicket();
         }
-
-        stagedFrame = ResolveVideoFrameForRuntime(candidatePresentation, *staged, candidateAuthorization,
-                                                  presentation, videoFrameResolutionReason,
-                                                  ownerSelectedTicket);
+        if (preparedTicket && *preparedTicket == *ticket)
+        {
+          const auto snapshot = m_renderManager->GetVideoPresentationPreparationSnapshot(*ticket);
+          if (snapshot && m_renderManager->ValidateVideoPresentationPreparationSnapshot(*snapshot))
+            static_cast<void>(candidateVideo->AdoptPrepared(*m_renderManager, *snapshot));
+        }
       }
+
+      stagedFrame = ResolveVideoFrameForRuntime(candidatePresentation, *staged, candidateAuthorization,
+                                                candidatePresentation, videoFrameResolutionReason,
+                                                nullptr);
     }
-    if (!staged->SetPresentedVideoFrame(true, std::move(stagedFrame)))
-    {
-      KODI_VIDEO_DIAGNOSTIC_LOG(
-          LOGERROR,
-          "WAYLAND-VULKAN staged current video frame rejected by candidate generation contract");
-    }
+  }
+  if (!staged->SetPresentedVideoFrame(true, std::move(stagedFrame)))
+  {
+    KODI_VIDEO_DIAGNOSTIC_LOG(
+        LOGERROR,
+        "WAYLAND-VULKAN staged current video frame rejected by candidate generation contract");
   }
 }
 
@@ -21521,7 +21550,18 @@ void CWinSystemWaylandVulkan::RetireRevokedCandidateFrames(
 {
   if (!CheckRuntimeOwnerThread() || !m_renderManager ||
       runtime.State() != VulkanRuntimeState::QUIESCENT ||
-      !runtime.IsLocallyQuiescent() || runtime.PresentationCommitEntered())
+      !runtime.IsLocallyQuiescent())
+    return;
+
+  // A discarded first native submission may have entered presentation commit
+  // without ever becoming the physical owner. Only exact revoked, WSI-terminal
+  // candidates may use this scheduler-only retirement path after that point.
+  if (runtime.PresentationCommitEntered() &&
+      (!runtime.WasUnsubmittedPresentationRevokedFor(
+           {runtime.OutputPresentationTargetGeneration()},
+           runtime.OutputPresentationTargetIdentity()) ||
+       runtime.HasOutstandingPresentationOwnership() ||
+       RuntimeRequiredByPresentationAuthority(runtime)))
     return;
 
   static_cast<void>(m_renderManager->RetireRevokedCandidateFrames(
@@ -25467,6 +25507,55 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
       cancelledAbandonedGui = true;
     }
     if (cancelledAbandonedGui)
+      bindings = getBindings();
+
+    // The discarded, never-activated runtime can also retain a PENDING metadata
+    // token after its own image-description owner completed retirement. Settle only
+    // that exact abandoned binding; do not claim retirement of an ACTIVE resource.
+    bool cancelledAbandonedMetadata = false;
+    for (const auto& binding : bindings)
+    {
+      if (binding.kind != KODI::VIDEO::OutputResourceKind::METADATA ||
+          binding.lifecycle != KODI::VIDEO::OutputOwnerBindingLifecycle::PENDING ||
+          !binding.requirement.HasToken())
+        continue;
+      const auto metadataCorrelation = correlation ? correlation
+                                                   : unarmedCreationRetirement
+                                                         ? binding.correlation
+                                                         : std::nullopt;
+      if (!metadataCorrelation || binding.correlation != metadataCorrelation ||
+          binding.ownerInstanceIdentity != runtime.OwnerInstanceIdentity() ||
+          binding.creationOwnerInstanceIdentity != runtime.OwnerInstanceIdentity() ||
+          binding.currentOwner.IsValid() || !binding.ownerResourceGeneration ||
+          !runtime.UnpresentedCandidateRetirementAuthorized() ||
+          runtime.PresentationCommitEntered() || runtime.HasOutputOwnerBindingsPublished() ||
+          RuntimeRequiredByPresentationAuthority(runtime))
+        continue; // Ordinary binding retirement still rejects unrelated PENDING records.
+      if (runtime.State() != VulkanRuntimeState::QUIESCENT || !runtime.IsLocallyQuiescent() ||
+          !imageDescriptionResourceTerminal(binding))
+      {
+        reportPendingBinding("ABANDONED_METADATA_RETIREMENT_NOT_ADMITTED", &binding);
+        return Progress::PENDING;
+      }
+      const auto cancelled = GetVideoOutputTransitionService()
+                                 .CancelAbandonedMetadataCandidateBinding(
+                                     *metadataCorrelation, runtime.OwnerInstanceIdentity(),
+                                     *binding.ownerResourceGeneration,
+                                     *binding.requirement.token);
+      if (cancelled != KODI::VIDEO::OutputOwnerBindingStatus::BOUND)
+      {
+        reportPendingBinding("ABANDONED_METADATA_BINDING_CANCELLATION_PENDING", &binding);
+        return Progress::PENDING;
+      }
+      KODI_VIDEO_DIAGNOSTIC_LOG(
+          LOGINFO,
+          "VULKAN-CANDIDATE-RETIREMENT metadataCandidateCancellation=TERMINAL "
+          "reason=EXACT_UNPRESENTED_DESCRIPTION_TERMINAL owner={} runtime={} token={}",
+          runtime.OwnerInstanceIdentity().value, runtime.Generation(),
+          binding.requirement.token->generation);
+      cancelledAbandonedMetadata = true;
+    }
+    if (cancelledAbandonedMetadata)
       bindings = getBindings();
 
     for (const auto& binding : bindings)
