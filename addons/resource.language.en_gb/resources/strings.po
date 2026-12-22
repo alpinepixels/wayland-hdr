@@ -23040,7 +23040,7 @@ msgstr ""
 #. Description of setting #36643
 #: system/settings/settings.xml
 msgctxt "#36644"
-msgid "Choose whether Kodi prefers an SDR or HDR output environment for its GUI. Video content that requires HDR can still request HDR output when SDR is selected."
+msgid "Choose whether Kodi displays its interface in SDR (BT.709) or HDR (BT.2020). Selecting HDR keeps the interface in HDR, even during SDR playback. Selecting SDR allows Kodi to switch to HDR for HDR video and return to SDR afterwards. This setting does not change your desktop's HDR mode."
 msgstr ""
 
 #. SDR option for setting #36643
@@ -25538,6 +25538,16 @@ msgctxt "#39313"
 msgid "Kodi video"
 msgstr ""
 
+# Player Info tone mapping status
+msgctxt "#39314"
+msgid "System managed"
+msgstr ""
+
+# Player Info detailed video processing
+msgctxt "#39315"
+msgid "Tone mapping route"
+msgstr ""
+
 # Player Info normal presentation row: decode
 msgctxt "#39218"
 msgid "Decode"
@@ -25737,7 +25747,7 @@ msgid "The active renderer is {0}. The saved renderer preference is {1}. A rende
 msgstr ""
 
 msgctxt "#40911"
-msgid "Decoder choices are checked against the active graphics renderer. A saved renderer preference is for the next startup and applies only after a full Kodi restart. Auto selects a compatible decoder; explicit choices are not substituted."
+msgid "Select which decoder Kodi uses for video playback.[CR][Auto] Select automatically.[CR][Vulkan Video / VAAPI] Hardware decoding using the GPU.[CR][Software] Decoding using the CPU."
 msgstr ""
 
 msgctxt "#40912"
@@ -25753,7 +25763,7 @@ msgid "Saved renderer preference is invalid. Choose Auto, Vulkan (libplacebo), o
 msgstr ""
 
 msgctxt "#40915"
-msgid "Active backend is fixed until Kodi restarts. Auto can fall back only during startup."
+msgid "Choose which graphics API Kodi uses to render its interface and video. Auto prefers Vulkan and falls back to OpenGL if Vulkan cannot start. Changing the renderer requires restarting Kodi. Hardware decoding can be selected separately."
 msgstr ""
 
 msgctxt "#40916"
@@ -25806,12 +25816,12 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40929"
-msgid "SDR output colour format"
+msgid "SDR video output format"
 msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40930"
-msgid "HDR output colour format"
+msgid "HDR video output format"
 msgstr ""
 
 #: system/settings/settings.xml
@@ -25831,12 +25841,12 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40934"
-msgid "The format of the picture Kodi hands to the compositor for SDR video and menus (Vulkan renderer only). It changes how the picture is stored, not how it looks.[CR][Linear FP16] 16 bits per channel, linear light. Usually the least GPU work, because nothing has to be encoded for the screen.[CR][8-bit] The traditional format. Uses less memory, but adds an encoding step and has fewer shades.[CR][Auto] Currently Linear FP16, falling back to 8-bit if this display or compositor can't take it.[CR]Applies from the next playback start or SDR/HDR switch. Media Info shows the format actually in use."
+msgid "Select the colour precision used during SDR video playback.[CR][Linear FP16] 16-bit floating-point colour.[CR][8-bit] Lower memory usage.[CR][Auto] Prefer FP16 where supported."
 msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40935"
-msgid "The format of the picture Kodi hands to the compositor for HDR video (Vulkan renderer only). It changes how the picture is stored, not how it looks.[CR][Linear FP16] 16 bits per channel, linear light. Usually the least GPU work and the most precise, but uses more memory bandwidth.[CR][Packed 10-bit PQ] The HDR signal format itself, 10 bits per channel. Least memory, but adds an encoding step.[CR][Auto] Currently Linear FP16, falling back to Packed 10-bit PQ if this display or compositor can't take it.[CR]Applies from the next playback start or SDR/HDR switch. Media Info shows the format actually in use."
+msgid "Select the colour precision used during HDR video playback.[CR][Linear FP16] 16-bit floating-point colour.[CR][Packed 10-bit PQ] Lower memory usage.[CR][Auto] Prefer FP16 where supported."
 msgstr ""
 
 #: system/settings/settings.xml
@@ -25846,7 +25856,7 @@ msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40937"
-msgid "Which GPU Kodi uses to decode and render video and menus (Vulkan renderer only). The picture is always shown through the GPU your display is connected to; when the two differ, each frame is copied across (PRIME offload).[CR][Auto] Use the GPU that drives the display, unless Kodi was started with GPU offload (DRI_PRIME or prime-run).[CR]Choosing a more powerful GPU can help when the display is connected to an integrated GPU. GPUs are listed by model, so the choice stays valid whichever slot or port a GPU uses; with two identical GPUs, the first one found is used.[CR]Takes effect the next time Kodi starts. If the chosen GPU is not found, Kodi uses Auto and notes it in the log."
+msgid "Select which GPU Kodi uses for rendering. PRIME offload allows you to use a more powerful GPU even when your display is connected to another GPU.[CR][Auto] Select automatically.[CR]Changing this setting requires restarting Kodi."
 msgstr ""
 
 #: xbmc/settings/Settings.cpp
@@ -26540,20 +26550,20 @@ msgstr ""
 #. Native display adaptation
 #: system/settings/settings.xml
 msgctxt "#40805"
-msgid "Automatically enable display HDR"
+msgid "Automatically switch display to HDR"
 msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40806"
-msgid "On supported native display backends, enable physical display HDR for qualified HDR playback and restore the original display configuration when playback ends. This does not control HDR surface output to the compositor."
+msgid "Switch the display to HDR when playing HDR video, where supported. Restore the previous display mode when playback ends."
 msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40807"
-msgid "Switch display to SDR for SDR playback"
+msgid "Automatically switch display to SDR"
 msgstr ""
 
 #: system/settings/settings.xml
 msgctxt "#40808"
-msgid "On supported native display backends, disable HDR for qualified SDR output and restore the original display configuration when playback ends."
+msgid "Switch the display to SDR when playing SDR video, where supported. Restore the previous display mode when playback ends."
 msgstr ""

@@ -23,6 +23,7 @@
 #include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 #include "rendering/vulkan/VulkanOutputTransformContract.h"
 #include "rendering/vulkan/VulkanRuntimeVideoGraph.h"
+#include "rendering/vulkan/VulkanProductionRoutePolicy.h"
 #include "rendering/vulkan/VulkanVideoDiagnosticMode.h"
 #include "rendering/vulkan/VulkanVideoRenderTargetPreparation.h"
 #include "settings/Settings.h"
@@ -1416,6 +1417,10 @@ CWinSystemWaylandVulkan::PublishGuiPresentationTarget(
 
 bool CWinSystemWaylandVulkan::InitWindowSystem()
 {
+  const auto& routes = GetVulkanProductionRoutePreferences();
+  CLog::Log(LOGINFO,
+            "VULKAN-ROUTE-PREFERENCES joined={} joined_hdr={} direct={} renderable={}",
+            routes.joined, routes.joinedHdr, routes.direct, routes.renderable);
   // An unconsumed final-shutdown authority still owns the execution domain. It must never be
   // silently dropped in order to reuse this window-system object.
   if (!m_finalShutdownAuthorities.empty())
@@ -1442,8 +1447,7 @@ bool CWinSystemWaylandVulkan::InitWindowSystem()
   if (!m_outputEnvironmentSettingsCallbackRegistered)
   {
     settings->RegisterCallback(
-        this, {CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE,
-               CSettings::SETTING_VIDEOSCREEN_10BITSURFACES,
+        this, {CSettings::SETTING_VIDEOSCREEN_10BITSURFACES,
                CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE,
                CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE});
     m_outputEnvironmentSettingsCallbackRegistered = true;
@@ -1916,8 +1920,7 @@ void CWinSystemWaylandVulkan::OnSettingChanged(const std::shared_ptr<const CSett
   if (!setting)
     return;
   const auto& id = setting->GetId();
-  if (id == CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE ||
-      id == CSettings::SETTING_VIDEOSCREEN_10BITSURFACES ||
+  if (id == CSettings::SETTING_VIDEOSCREEN_10BITSURFACES ||
       id == CSettings::SETTING_VIDEOSCREEN_USESYSTEMSDRPEAKLUMINANCE ||
       id == CSettings::SETTING_VIDEOSCREEN_GUISDRPEAKLUMINANCE)
     m_outputEnvironmentRefreshRequested.store(true, std::memory_order_release);
@@ -14387,11 +14390,7 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
         ticket.presentationTargetIdentity == targets.active->identity)
       activeTarget = KODI::VIDEO::PresentationTargetUseCorrelation{
           targets.active->generation, targets.active->identity};
-    // Launch configuration, read once (getenv walks the environment every pass).
-    static const bool directOptIn = [] {
-      const char* directRequested = std::getenv("KODI_VULKAN_F15_DIRECT");
-      return directRequested && std::string_view{directRequested} == "1";
-    }();
+    const bool directOptIn = GetVulkanProductionRoutePreferences().direct;
     const auto currentTransport = directOptIn ? m_renderManager->ObserveCurrentPresentationTransport()
                                              : decltype(m_renderManager->ObserveCurrentPresentationTransport()){};
     const auto* swapchain = activeTarget && wayland ? wayland->Target().Swapchain() : nullptr;

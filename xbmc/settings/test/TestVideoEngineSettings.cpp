@@ -262,9 +262,13 @@ TEST(TestVideoEngineSettings, VideoEngineGroupPrecedesOtherPlayerVideoGroups)
   EXPECT_STREQ(firstGroup->Attribute("id"), "6");
   EXPECT_STREQ(firstGroup->Attribute("label"), "40919");
 
-  const std::array<std::string_view, 3> commonSettingOrder{
-      "videoscreen.rendererbackend", "videoscreen.rendererbackend.active",
-      "videoscreen.rendererbackend.restart"};
+  const std::array<std::string_view, 6> commonSettingOrder{
+      "videoscreen.rendererbackend",
+      "videoscreen.rendererbackend.active",
+      "videoscreen.rendererbackend.restart",
+      "videoscreen.vulkanrenderdevice",
+      "videoscreen.vulkansdroutputformat",
+      "videoscreen.vulkanhdroutputformat"};
   auto* commonSetting = firstGroup->FirstChildElement("setting");
   for (const auto id : commonSettingOrder)
   {
@@ -287,15 +291,18 @@ TEST(TestVideoEngineSettings, VideoEngineGroupPrecedesOtherPlayerVideoGroups)
   auto* decoder = platformGroup->FirstChildElement("setting");
   ASSERT_NE(decoder, nullptr);
   ASSERT_STREQ(decoder->Attribute("id"), "videoplayer.decoderbackend");
-  EXPECT_STREQ(decoder->Attribute("before"), "videoscreen.rendererbackend.restart");
+  EXPECT_STREQ(decoder->Attribute("before"), "videoscreen.vulkansdroutputformat");
 
   std::vector<std::string_view> mergedOrder(commonSettingOrder.begin(), commonSettingOrder.end());
-  mergedOrder.insert(mergedOrder.begin() + 2, "videoplayer.decoderbackend");
+  mergedOrder.insert(mergedOrder.begin() + 4, "videoplayer.decoderbackend");
   EXPECT_EQ(mergedOrder,
             (std::vector<std::string_view>{"videoscreen.rendererbackend",
                                            "videoscreen.rendererbackend.active",
+                                           "videoscreen.rendererbackend.restart",
+                                           "videoscreen.vulkanrenderdevice",
                                            "videoplayer.decoderbackend",
-                                           "videoscreen.rendererbackend.restart"}));
+                                           "videoscreen.vulkansdroutputformat",
+                                           "videoscreen.vulkanhdroutputformat"}));
 }
 
 TEST(TestVideoEngineSettings, PopulatedOpenGlDecoderDropdownOmitsVulkanVideo)

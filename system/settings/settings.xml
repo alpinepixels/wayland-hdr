@@ -51,6 +51,23 @@
             </dependency>
           </dependencies>
         </setting>
+        <setting id="videoscreen.vulkanrenderdevice" type="string" label="40936" help="40937">
+          <requirement>
+            <and>
+              <condition>HAVE_WAYLAND</condition>
+              <condition>HAVE_LIBPLACEBO</condition>
+            </and>
+          </requirement>
+          <level>2</level>
+          <default>auto</default>
+          <constraints>
+            <options>vulkanrenderdevices</options>
+          </constraints>
+          <control type="list" format="string" />
+          <dependencies>
+            <dependency type="visible" on="property" name="integratedwaylandvulkan">true</dependency>
+          </dependencies>
+        </setting>
         <setting id="videoscreen.vulkansdroutputformat" type="integer" label="40929" help="40934">
           <requirement>
             <and>
@@ -67,9 +84,9 @@
               <option label="40932">2</option> <!-- Standard -->
             </options>
           </constraints>
-          <control type="spinner" format="string" />
+          <control type="list" format="integer" />
           <dependencies>
-            <dependency type="visible" on="property" name="integratedwaylandrendering">true</dependency>
+            <dependency type="visible" on="property" name="integratedwaylandvulkan">true</dependency>
           </dependencies>
         </setting>
         <setting id="videoscreen.vulkanhdroutputformat" type="integer" label="40930" help="40935">
@@ -88,26 +105,9 @@
               <option label="40933">2</option> <!-- Standard -->
             </options>
           </constraints>
-          <control type="spinner" format="string" />
+          <control type="list" format="integer" />
           <dependencies>
-            <dependency type="visible" on="property" name="integratedwaylandrendering">true</dependency>
-          </dependencies>
-        </setting>
-        <setting id="videoscreen.vulkanrenderdevice" type="string" label="40936" help="40937">
-          <requirement>
-            <and>
-              <condition>HAVE_WAYLAND</condition>
-              <condition>HAVE_LIBPLACEBO</condition>
-            </and>
-          </requirement>
-          <level>2</level>
-          <default>auto</default>
-          <constraints>
-            <options>vulkanrenderdevices</options>
-          </constraints>
-          <control type="list" format="string" />
-          <dependencies>
-            <dependency type="visible" on="property" name="integratedwaylandrendering">true</dependency>
+            <dependency type="visible" on="property" name="integratedwaylandvulkan">true</dependency>
           </dependencies>
         </setting>
       </group>
@@ -169,7 +169,7 @@
           </constraints>
           <control type="list" format="string" />
         </setting>
-        <setting id="videoplayer.automatichdr" type="boolean" label="13436" help="40806">
+        <setting id="videoplayer.automatichdr" type="boolean" label="40805" help="40806">
           <dependencies>
             <dependency type="visible" on="property" name="compositormanagedhdr" />
           </dependencies>

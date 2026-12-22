@@ -179,8 +179,10 @@ KODI::VIDEO::VideoColorPolicySnapshots CWinSystemBase::ResolveVideoColorPolicyEn
   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
   candidate.outputEnvironment.displayQuery = query;
   candidate.outputEnvironment.rangeStatus = OutputEnvironmentFactStatus::AVAILABLE;
+  // Compositor-managed output uses full-range RGB.
+  // The compositor owns the physical display output range.
   candidate.outputEnvironment.range =
-      settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)
+      !compositorManaged && settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)
           ? OutputColorRange::LIMITED
           : OutputColorRange::FULL;
   const auto referenceWhite = KODI::WINDOWING::ResolveGuiSdrPeakLuminance(

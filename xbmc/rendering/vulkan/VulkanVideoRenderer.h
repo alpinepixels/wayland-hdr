@@ -1,5 +1,6 @@
 #pragma once
 
+#include "VulkanProductionRoutePolicy.h"
 #include "VulkanRuntimeExecutionAuthority.h"
 #include "VulkanRuntimeVideoGraph.h"
 #include "cores/VideoPlayer/VideoOutputPreparationProducer.h"
@@ -33,10 +34,13 @@ public:
 
   VulkanVideoRenderer(VulkanRuntimeVideoGraph& graph,
                       std::shared_ptr<std::atomic_bool> runtimeValid,
-                      std::shared_ptr<VulkanRuntimeExecutionAuthority> executionAuthority = {}) noexcept
+                      std::shared_ptr<VulkanRuntimeExecutionAuthority> executionAuthority = {},
+                      VulkanProductionRoutePreferences routePreferences =
+                          GetVulkanProductionRoutePreferences()) noexcept
     : m_graph(&graph),
       m_runtimeValid(std::move(runtimeValid)),
-      m_executionAuthority(std::move(executionAuthority))
+      m_executionAuthority(std::move(executionAuthority)),
+      m_routePreferences(routePreferences)
   {
   }
   ~VulkanVideoRenderer() override = default;
@@ -340,6 +344,7 @@ private:
   VulkanRuntimeVideoGraph* m_graph{};
   std::shared_ptr<std::atomic_bool> m_runtimeValid;
   std::shared_ptr<VulkanRuntimeExecutionAuthority> m_executionAuthority;
+  const VulkanProductionRoutePreferences m_routePreferences;
   std::optional<OutputSignalAcknowledgement> m_outputSignalAcknowledgement;
   std::optional<::VideoSourceLifetimeIdentity> m_sourceLifetime;
   bool m_configured{};

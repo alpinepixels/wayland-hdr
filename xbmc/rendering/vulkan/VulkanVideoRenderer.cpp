@@ -3,6 +3,7 @@
 #include "ServiceBroker.h"
 #include "VulkanColorOperations.h"
 #include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
+#include "VulkanProductionRoutePolicy.h"
 #include "VulkanRuntimeBundle.h"
 #include "VulkanVideoRenderTargetPreparation.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
@@ -1687,14 +1688,8 @@ RendererSubmissionResult VulkanVideoRenderer::SubmitVideoPictureWithClaim(
       KODI::UTILS::FlightVideoStage::RENDERER_GRAPH_SUBMIT, flightIdentity};
   using KODI::VIDEO::LIBPLACEBO::LibplaceboOperationStatus;
   using KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult;
-  static const bool joinedEnabled = [] {
-    const char* value = std::getenv("KODI_VULKAN_G3");
-    return value && std::string_view{value} == "1";
-  }();
-  static const bool joinedPqEnabled = [] {
-    const char* value = std::getenv("KODI_VULKAN_G3_PQ");
-    return value && std::string_view{value} == "1";
-  }();
+  const bool joinedEnabled = m_routePreferences.joined;
+  const bool joinedPqEnabled = m_routePreferences.joinedHdr;
   const bool joinedSdr = color.source.classification == KODI::VIDEO::VideoSourceClassification::SDR &&
                          color.desiredOutput.encoding == KODI::VIDEO::OutputEncoding::SDR_BT709;
   // Every qualified native-PQ source class (HDR10, HDR10+, HLG, Dolby Vision 5/8.1/7 MEL+FEL)

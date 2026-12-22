@@ -542,34 +542,97 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   Add(view.normalOutput, PlayerInfoVideoField::PROCESSING, ProcessingEngine(presentation));
 
   const auto& policy = presentation.colorPolicy;
+  const auto& processing = policy.processing;
+  const auto& colorMap = processing.colorMap;
+  const auto outputEncoding = RealizedOutputEncoding(presentation);
+
+  const bool pqOutput =
+      policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
+      policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
+      outputEncoding == OutputSurfaceEncoding::PQ;
+
+  const bool sdrOutput =
+      policy.desiredOutput.mode == VideoOutputMode::SDR &&
+      policy.desiredOutput.encoding == OutputEncoding::SDR_BT709 &&
+      outputEncoding == OutputSurfaceEncoding::SDR;
+
+  const bool qualifiedProcessing =
+      ((policy.disposition == PolicyDisposition::SUPPORTED &&
+        policy.execution == ColorExecutionDisposition::QUALIFIED &&
+        policy.safeFallbackExecution == SafeFallbackExecution::NONE) ||
+       (policy.disposition == PolicyDisposition::SAFE_FALLBACK &&
+        policy.execution == ColorExecutionDisposition::SAFE_FALLBACK &&
+        policy.safeFallbackExecution == SafeFallbackExecution::QUALIFIED_PROCESSING)) &&
+      processing.path == ProcessingPath::COLOR_PROCESSOR &&
+      !ProcessingEngine(presentation).empty();
+
+  std::string toneMapping;
+
+  // Report configured processing independently of the source HDR format.
+  // Configuration does not establish measured shader execution.
+  if (qualifiedProcessing && pqOutput &&
+      colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION)
+  {
+    if (IsHdr(color.classification) &&
+        processing.toneMap == ToneMapMode::NONE)
+      toneMapping = "Spline";
+    else if (processing.toneMap == ToneMapMode::HLG_TO_PQ)
+      toneMapping = "Spline";
+  }
+  else if (qualifiedProcessing && sdrOutput &&
+           colorMap.mode == VideoColorMapMode::EXPLICIT_TONE_MAP &&
+           (processing.toneMap == ToneMapMode::HDR_TO_SDR ||
+            processing.toneMap == ToneMapMode::HLG_TO_SDR) &&
+           IsVideoToneMapParameterValid(colorMap.toneMapMethod,
+                                       colorMap.toneMapParameter))
+  {
+    switch (colorMap.toneMapMethod)
+    {
+      case VideoToneMapMethod::REINHARD:
+        toneMapping = "Reinhard";
+        break;
+      case VideoToneMapMethod::HABLE:
+        toneMapping = "Hable";
+        break;
+      case VideoToneMapMethod::SPLINE:
+        toneMapping = "Spline";
+        break;
+      case VideoToneMapMethod::BT2390:
+        toneMapping = "BT.2390";
+        break;
+      default:
+        break;
+    }
+  }
+
   const bool toneMappingNotRequired =
-      policy.processing.toneMap == ToneMapMode::NONE &&
+      processing.toneMap == ToneMapMode::NONE &&
       policy.disposition == PolicyDisposition::SUPPORTED &&
       policy.execution == ColorExecutionDisposition::DIRECT &&
+      policy.reason != PolicyReason::COMPOSITOR_TONE_MAPPING &&
       ((color.classification == VideoSourceClassification::SDR &&
         policy.desiredOutput.mode == VideoOutputMode::SDR) ||
        (color.classification == VideoSourceClassification::HDR10 &&
-        policy.desiredOutput.mode == VideoOutputMode::HDR_PQ));
-  const auto outputEncoding = RealizedOutputEncoding(presentation);
-  // A qualified HDR10 policy can configure display-peak adaptation without an
-  // explicit HDR-to-SDR tone map. Report configuration, not measured execution.
-  const bool displayPeakAdaptationConfigured =
-      color.classification == VideoSourceClassification::HDR10 &&
+        policy.desiredOutput.mode == VideoOutputMode::HDR_PQ) ||
+       (color.classification == VideoSourceClassification::HLG &&
+        policy.desiredOutput.mode == VideoOutputMode::HDR_HLG &&
+        outputEncoding == OutputSurfaceEncoding::HLG));
+
+  const bool systemManagedToneMapping =
+      pqOutput &&
       policy.disposition == PolicyDisposition::SUPPORTED &&
-      policy.execution == ColorExecutionDisposition::QUALIFIED &&
-      policy.safeFallbackExecution == SafeFallbackExecution::NONE &&
-      policy.processing.path == ProcessingPath::COLOR_PROCESSOR &&
-      policy.processing.toneMap == ToneMapMode::NONE &&
-      policy.processing.colorMap.mode == VideoColorMapMode::DISPLAY_PEAK_ADAPTATION &&
-      policy.desiredOutput.mode == VideoOutputMode::HDR_PQ &&
-      policy.desiredOutput.encoding == OutputEncoding::PQ_BT2020 &&
-      outputEncoding == OutputSurfaceEncoding::PQ && !ProcessingEngine(presentation).empty();
-  if (displayPeakAdaptationConfigured)
-    Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, "Display peak adaptation · configured");
-  else
+      policy.execution == ColorExecutionDisposition::DIRECT &&
+      policy.reason == PolicyReason::COMPOSITOR_TONE_MAPPING;
+
+  if (!toneMapping.empty())
     Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, {},
-        toneMappingNotRequired ? PlayerInfoVideoValueState::NOT_REQUIRED
-                               : PlayerInfoVideoValueState::UNVERIFIED);
+        PlayerInfoVideoValueState::ACTIVE);
+  else if (systemManagedToneMapping)
+    Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, {},
+        PlayerInfoVideoValueState::SYSTEM_MANAGED);
+  else if (toneMappingNotRequired)
+    Add(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING, {},
+        PlayerInfoVideoValueState::NOT_REQUIRED);
 
   Add(view.normalOutput, PlayerInfoVideoField::VIDEO_OUTPUT,
       outputEncoding ? NormalOutput(*outputEncoding) : std::string{});
@@ -708,6 +771,33 @@ PlayerInfoVideoViewModel BuildPlayerInfoVideoViewModel(const PlayerInfoVideoSnap
   }
 
   std::vector<PlayerInfoVideoRow> processingRows;
+
+  if (!toneMapping.empty())
+  {
+    Add(processingRows, PlayerInfoVideoField::TONE_MAPPING,
+        toneMapping + " · configured");
+
+    const std::string route =
+        processing.toneMap == ToneMapMode::HLG_TO_PQ ? "HLG to PQ"
+        : processing.toneMap == ToneMapMode::HLG_TO_SDR ? "HLG to SDR"
+        : sdrOutput ? "HDR to SDR"
+                    : "HDR to HDR";
+
+    Add(processingRows, PlayerInfoVideoField::TONE_MAPPING_ROUTE, route);
+  }
+  else if (systemManagedToneMapping)
+  {
+    Add(processingRows, PlayerInfoVideoField::TONE_MAPPING,
+        "Compositor · requested");
+    Add(processingRows, PlayerInfoVideoField::TONE_MAPPING_ROUTE,
+        "HDR to SDR");
+  }
+  else if (toneMappingNotRequired)
+  {
+    Add(processingRows, PlayerInfoVideoField::TONE_MAPPING, {},
+        PlayerInfoVideoValueState::NOT_REQUIRED);
+  }
+
   Add(processingRows, PlayerInfoVideoField::RENDERER,
       presentation.rendererCapabilities.activeRenderMethod
           ? Renderer(*presentation.rendererCapabilities.activeRenderMethod)

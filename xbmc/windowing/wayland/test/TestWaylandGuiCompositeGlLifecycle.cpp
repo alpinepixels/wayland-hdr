@@ -1486,22 +1486,41 @@ TEST(TestWaylandGlHdrPolicy, PqSurfacePolicyIgnoresPhysicalSwitchPreferences)
     bool legacy;
     bool hdr;
     bool sdr;
+    bool limited;
     ~SettingsRestore()
     {
       settings->SetBool(CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY, legacy);
       settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR, hdr);
       settings->SetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR, sdr);
+      settings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, limited);
     }
   } restore{settings,
             settings->GetBool(CWinSystemBase::SETTING_WINSYSTEM_IS_HDR_DISPLAY),
             settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICHDR),
-            settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR)};
+            settings->GetBool(CSettings::SETTING_VIDEOPLAYER_AUTOMATICSDR),
+            settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)};
 
   ASSERT_TRUE(system.UsesCompositorManagedHdrOutput());
   DisplayCapabilityQuery query{DisplayCapabilityQueryStatus::AVAILABLE};
   query.capabilities.SetHDR10();
   system.query = query;
+  ASSERT_TRUE(settings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, true));
   const auto initial = system.PublishInitialVideoColorPolicySnapshot();
+  EXPECT_FALSE(system.UseLimitedColor());
+  EXPECT_EQ(initial.outputEnvironment.range, KODI::VIDEO::OutputColorRange::FULL);
+
+  for (const bool limited : {false, true})
+  {
+    ASSERT_TRUE(settings->SetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE, limited));
+    EXPECT_EQ(settings->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE), limited);
+    EXPECT_FALSE(system.UseLimitedColor());
+    const auto environment = system.ResolveVideoColorPolicyEnvironment();
+    EXPECT_EQ(environment.outputEnvironment.range, KODI::VIDEO::OutputColorRange::FULL);
+    const auto refreshed = system.RefreshVideoColorPolicyEnvironment();
+    ASSERT_TRUE(refreshed);
+    EXPECT_EQ(refreshed->outputEnvironment.range, KODI::VIDEO::OutputColorRange::FULL);
+    EXPECT_EQ(refreshed->outputEnvironment.Identity(), initial.outputEnvironment.Identity());
+  }
   ASSERT_TRUE(initial.display.hdrOutputRouteEnabled);
   ASSERT_TRUE(initial.HasValidGenerations());
   for (const bool legacyEnabled : {false, true})

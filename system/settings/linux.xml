@@ -4,7 +4,7 @@
     <category id="videoplayer">
       <group id="6">
         <setting id="videoplayer.decoderbackend" type="string" label="40904" help="40911"
-                 before="videoscreen.rendererbackend.restart">
+                 before="videoscreen.vulkansdroutputformat">
           <requirement>
             <and>
               <condition>HAVE_WAYLAND</condition>

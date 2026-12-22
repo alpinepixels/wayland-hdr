@@ -369,13 +369,12 @@ TEST(TestPlayerInfoVideoViewModel, ColourOutputToneMappingAndScalingRemainIndepe
   const auto* sdrScaling = FindRow(sdrView.normalOutput, PlayerInfoVideoField::SCALING);
   const auto* hdrScaling = FindRow(hdrView.normalOutput, PlayerInfoVideoField::SCALING);
   ASSERT_NE(sdrTone, nullptr);
-  ASSERT_NE(hdrTone, nullptr);
   ASSERT_NE(sdrOutput, nullptr);
   ASSERT_NE(hdrOutput, nullptr);
   ASSERT_NE(sdrScaling, nullptr);
   ASSERT_NE(hdrScaling, nullptr);
   EXPECT_EQ(sdrTone->state, PlayerInfoVideoValueState::NOT_REQUIRED);
-  EXPECT_EQ(hdrTone->state, PlayerInfoVideoValueState::UNVERIFIED);
+  EXPECT_EQ(hdrTone, nullptr);
   EXPECT_EQ(sdrOutput->value, "SDR • BT.709");
   EXPECT_EQ(hdrOutput->value, "PQ • BT.2020");
   EXPECT_EQ(sdrScaling->value, "Upscale");
@@ -736,8 +735,7 @@ TEST(TestPlayerInfoVideoViewModel, ToneAndPeakPolicyDoNotClaimExecution)
   active.colorPolicy.peakDetectionEligible = true;
   const auto activeView = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{active});
   const auto* activeTone = FindRow(activeView.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
-  ASSERT_NE(activeTone, nullptr);
-  EXPECT_EQ(activeTone->state, PlayerInfoVideoValueState::UNVERIFIED);
+  EXPECT_EQ(activeTone, nullptr);
   EXPECT_EQ(FindTechnicalRow(activeView, PlayerInfoVideoSection::VIDEO_PROCESSING,
                              PlayerInfoVideoField::TONE_MAPPING),
             nullptr);
@@ -766,17 +764,16 @@ TEST(TestPlayerInfoVideoViewModel, ToneAndPeakPolicyDoNotClaimExecution)
   const auto unknownView =
       BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{CurrentPresentation()});
   const auto* unknownTone = FindRow(unknownView.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
-  ASSERT_NE(unknownTone, nullptr);
-  EXPECT_EQ(unknownTone->state, PlayerInfoVideoValueState::UNVERIFIED);
+  EXPECT_EQ(unknownTone, nullptr);
 }
 
-TEST(TestPlayerInfoVideoViewModel, Hdr10PeakAdaptationReportsConfigurationNotExecution)
+TEST(TestPlayerInfoVideoViewModel, ToneMappingAcrossHdrFormats)
 {
   auto presentation = CurrentPresentation();
-  presentation.source.color.classification = VideoSourceClassification::HDR10;
   presentation.rendererCapabilities.rendererExecutionGeneration = 7;
   presentation.rendererCapabilities.selectedRendererId = "vulkan-native";
   presentation.realizedOutput = RealizedOutput(OutputSurfaceEncoding::PQ);
+
   auto& policy = presentation.colorPolicy;
   policy.disposition = PolicyDisposition::SUPPORTED;
   policy.execution = ColorExecutionDisposition::QUALIFIED;
@@ -786,36 +783,121 @@ TEST(TestPlayerInfoVideoViewModel, Hdr10PeakAdaptationReportsConfigurationNotExe
   policy.desiredOutput.encoding = OutputEncoding::PQ_BT2020;
 
   const auto expectTone = [](const VideoPresentationInfo& info,
-                             PlayerInfoVideoValueState state, const char* value)
+                             const char* expected)
   {
     const auto view = BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{info});
     const auto* row = FindRow(view.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
+
+    if (!expected)
+    {
+      EXPECT_EQ(row, nullptr);
+      return;
+    }
+
     ASSERT_NE(row, nullptr);
-    EXPECT_EQ(row->state, state);
-    EXPECT_EQ(row->value, value);
+    EXPECT_EQ(row->state, PlayerInfoVideoValueState::ACTIVE);
+    EXPECT_TRUE(row->value.empty());
+
+    const auto* detail =
+        FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                         PlayerInfoVideoField::TONE_MAPPING);
+    ASSERT_NE(detail, nullptr);
+    EXPECT_EQ(detail->value, expected);
+
+    EXPECT_NE(FindTechnicalRow(view, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                               PlayerInfoVideoField::TONE_MAPPING_ROUTE),
+              nullptr);
   };
-  expectTone(presentation, PlayerInfoVideoValueState::VALUE,
-             "Display peak adaptation · configured");
-  SetRendererExecution(presentation, std::nullopt);
-  expectTone(presentation, PlayerInfoVideoValueState::VALUE,
-             "Display peak adaptation · configured");
+
+  for (const auto classification :
+       {VideoSourceClassification::HDR10,
+        VideoSourceClassification::HDR10_PLUS,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_5,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_7,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_8_1,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_8_4,
+        VideoSourceClassification::DOLBY_VISION_PROFILE_10})
+  {
+    presentation.source.color.classification = classification;
+
+    expectTone(presentation, "Spline · configured");
+
+    SetRendererExecution(presentation, std::nullopt);
+    expectTone(presentation, "Spline · configured");
+  }
+
+  auto hlg = presentation;
+  hlg.source.color.classification = VideoSourceClassification::HLG;
+  hlg.colorPolicy.processing.toneMap = ToneMapMode::HLG_TO_PQ;
+  expectTone(hlg, "Spline · configured");
+
+  auto sdr = presentation;
+  sdr.realizedOutput = RealizedOutput(OutputSurfaceEncoding::SDR);
+  sdr.colorPolicy.desiredOutput.mode = VideoOutputMode::SDR;
+  sdr.colorPolicy.desiredOutput.encoding = OutputEncoding::SDR_BT709;
+  sdr.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
+  sdr.colorPolicy.processing.colorMap.mode =
+      VideoColorMapMode::EXPLICIT_TONE_MAP;
+
+  auto& map = sdr.colorPolicy.processing.colorMap;
+
+  map.toneMapMethod = VideoToneMapMethod::BT2390;
+  expectTone(sdr, "BT.2390 · configured");
+
+  map.toneMapMethod = VideoToneMapMethod::SPLINE;
+  expectTone(sdr, "Spline · configured");
+
+  map.toneMapMethod = VideoToneMapMethod::HABLE;
+  expectTone(sdr, "Hable · configured");
+
+  map.toneMapMethod = VideoToneMapMethod::REINHARD;
+  map.toneMapParameter = 0.5;
+  expectTone(sdr, "Reinhard · configured");
+
+  map.toneMapMethod = VideoToneMapMethod::OFF;
+  map.toneMapParameter = 1.0;
+  expectTone(sdr, nullptr);
+
+  auto system = presentation;
+  system.source.color.classification = VideoSourceClassification::HDR10;
+  system.colorPolicy.execution = ColorExecutionDisposition::DIRECT;
+  system.colorPolicy.processing.path = ProcessingPath::DIRECT;
+  system.colorPolicy.reason = PolicyReason::COMPOSITOR_TONE_MAPPING;
+
+  const auto systemView =
+      BuildPlayerInfoVideoViewModel(PlayerInfoVideoSnapshot{system});
+  const auto* systemTone =
+      FindRow(systemView.normalOutput, PlayerInfoVideoField::TONE_MAPPING);
+  ASSERT_NE(systemTone, nullptr);
+  EXPECT_EQ(systemTone->state, PlayerInfoVideoValueState::SYSTEM_MANAGED);
+
+  const auto* systemDetail =
+      FindTechnicalRow(systemView, PlayerInfoVideoSection::VIDEO_PROCESSING,
+                       PlayerInfoVideoField::TONE_MAPPING);
+  ASSERT_NE(systemDetail, nullptr);
+  EXPECT_EQ(systemDetail->value, "Compositor · requested");
 
   auto invalid = presentation;
   invalid.realizedOutput.reset();
-  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  expectTone(invalid, nullptr);
+
   invalid = presentation;
   invalid.realizedOutput = RealizedOutput(OutputSurfaceEncoding::SDR);
-  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  expectTone(invalid, nullptr);
+
   invalid = presentation;
   invalid.colorPolicy.processing.toneMap = ToneMapMode::HDR_TO_SDR;
-  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  expectTone(invalid, nullptr);
+
   invalid = presentation;
   invalid.colorPolicy.disposition = PolicyDisposition::INVALID_INPUT;
-  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  expectTone(invalid, nullptr);
+
   invalid = presentation;
   invalid.rendererExecution->rendererExecutionGeneration = 6;
-  expectTone(invalid, PlayerInfoVideoValueState::UNVERIFIED, "");
+  expectTone(invalid, nullptr);
 }
+
 
 TEST(TestPlayerInfoVideoViewModel, ResolvedChromaLocationIsPublishedInTechnicalSource)
 {

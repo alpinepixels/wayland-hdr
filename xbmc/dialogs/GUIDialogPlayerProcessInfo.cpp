@@ -138,6 +138,8 @@ std::string VideoRowValue(const PlayerInfoVideoRow& row)
       return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(1223);
     case PlayerInfoVideoValueState::NOT_REQUIRED:
       return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39238);
+    case PlayerInfoVideoValueState::SYSTEM_MANAGED:
+      return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39314);
     case PlayerInfoVideoValueState::UNVERIFIED:
       return CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(39292);
   }
@@ -308,6 +310,8 @@ std::optional<int> VideoFieldLabel(PlayerInfoVideoField field)
       return 39220;
     case PlayerInfoVideoField::TONE_MAPPING:
       return 39221;
+    case PlayerInfoVideoField::TONE_MAPPING_ROUTE:
+      return 39315;
     case PlayerInfoVideoField::VIDEO_OUTPUT:
       return 39222;
     case PlayerInfoVideoField::NATIVE_OUTPUT_STORAGE:

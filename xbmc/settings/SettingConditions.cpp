@@ -95,6 +95,24 @@ bool IsIntegratedWaylandRendering(const std::string& /*condition*/,
 #endif
 }
 
+bool IsIntegratedWaylandVulkan(const std::string& /*condition*/,
+                               const std::string& /*value*/,
+                               const SettingConstPtr& /*setting*/)
+{
+#if defined(TARGET_LINUX) && defined(HAVE_WAYLAND) && defined(HAVE_LIBPLACEBO)
+  auto* winSystem = CServiceBroker::GetWinSystem();
+  const auto authority = CServiceBroker::GetGraphicsSessionAuthority();
+  const auto session = authority ? authority->Snapshot() : std::nullopt;
+
+  return winSystem && session && authority->IsCurrent(*session) &&
+         winSystem->GetName() == "wayland-vulkan" &&
+         session->WindowSystem() == winSystem->GetName() &&
+         session->Backend() == RenderBackend::VULKAN;
+#else
+  return false;
+#endif
+}
+
 bool IsNotIntegratedWaylandRendering(const std::string& condition,
                                      const std::string& value,
                                      const SettingConstPtr& setting)
@@ -551,6 +569,7 @@ void CSettingConditions::Initialize()
 
   m_complexConditions.try_emplace("addonhassettings", AddonHasSettings);
   m_complexConditions.try_emplace("integratedwaylandrendering", IsIntegratedWaylandRendering);
+  m_complexConditions.try_emplace("integratedwaylandvulkan", IsIntegratedWaylandVulkan);
   m_complexConditions.try_emplace("notintegratedwaylandrendering",
                                   IsNotIntegratedWaylandRendering);
   m_complexConditions.try_emplace("graphicsrendererrestartrequired",

@@ -1,4 +1,5 @@
 #include "rendering/vulkan/wayland/VulkanRuntimeWaylandTarget.h"
+#include "rendering/vulkan/VulkanProductionRoutePolicy.h"
 #include "rendering/vulkan/wayland/VulkanGamescopePqActivation.h"
 
 #include <algorithm>
@@ -485,17 +486,16 @@ VulkanRuntimeWaylandTargetStatus VulkanRuntimeWaylandTarget::CommitPresentationI
   // F15 transport admission only. The existing linear SDR authority already
   // qualified this candidate's colour description. The swapchain owner resolves
   // the optional usage against the exact device and refreshed surface facts.
-  const char* renderableRequested = std::getenv("KODI_VULKAN_F15_RENDERABLE");
+  const bool renderableRequested = GetVulkanProductionRoutePreferences().renderable;
   request.preferRenderableLinearSdr = linearSdrCommitAuthorized && !gamescope &&
-      request.acquiredImageReleaseEnabled && renderableRequested && std::string_view{renderableRequested} == "1";
+      request.acquiredImageReleaseEnabled && renderableRequested;
   request.preferRenderableLinearHdr = !gamescope && m_pqPresentationPrepared &&
       m_realization.IsLinearHdrStorage() && request.acquiredImageReleaseEnabled &&
-      renderableRequested && std::string_view{renderableRequested} == "1";
+      renderableRequested;
   request.preferRenderablePackedPq = !gamescope && m_pqPresentationPrepared &&
       request.presentationContract.signal == VulkanWaylandPresentationSignal::PQ &&
       request.presentationContract.IsDirectHdrStorage(request.format, request.colorSpace) &&
-      request.acquiredImageReleaseEnabled && renderableRequested &&
-      std::string_view{renderableRequested} == "1";
+      request.acquiredImageReleaseEnabled && renderableRequested;
   request.physicalDevice = m_foundation->Device().PhysicalDevice();
   if (swapchain.Create(request, m_swapchainApi) != VulkanWaylandSwapchainStatus::SUCCESS)
     return VulkanRuntimeWaylandTargetStatus::SWAPCHAIN_FAILED;

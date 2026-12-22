@@ -3944,8 +3944,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   g_videoGraphAttachState = nullptr;
 }
 
-TEST_F(VulkanNativeRuntimeBuilderTest,
-     ActiveSdrExecutionPresentsAndReleasesTwoConsecutiveFrames)
+static void RunActiveSdrExecution(bool joined)
 {
   CScopedRuntimeProgressGuiRegistration guiRegistration;
   KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan progressWinSystem;
@@ -4054,8 +4053,11 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   const VideoPictureIdentity firstSource{4, 233, 1};
   VideoPicture firstPicture;
   populatePicture(firstPicture, firstSource);
-  VulkanVideoRenderer renderer(*bundle.VideoGraph(),
-                               bundle.VideoGraph()->RuntimeValidityToken(), executionAuthority);
+  VulkanVideoRenderer renderer(
+      *bundle.VideoGraph(),
+      bundle.VideoGraph()->RuntimeValidityToken(),
+      executionAuthority,
+      VulkanProductionRoutePreferences{joined, joined, joined, joined});
   ASSERT_TRUE(renderer.Configure(firstPicture, 59.94F, 0));
   const auto rendererCapabilities = renderer.GetColorCapabilities();
   ASSERT_EQ(rendererCapabilities.renderTargetMode,
@@ -4125,6 +4127,67 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
       << "RenderManager returns the original decoded picture to its caller for retry";
   EXPECT_FALSE(renderManager.GetVideoPresentationInfo().valid)
       << "BUSY admission must not publish CURRENT or a work ticket";
+
+  if (joined)
+  {
+    const auto reservation = renderManager.ReservePresentation(firstSource);
+    ASSERT_TRUE(reservation);
+    ASSERT_EQ(renderer.SubmitColorOutputSignal(colorPolicy.desiredOutput),
+              KODI::VIDEO::ColorOutputSignalSubmissionStatus::ACCEPTED);
+
+    volatile std::atomic_bool stop{false};
+    const auto submission = renderManager.AddVideoPicture(
+        firstPicture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
+        CRenderManager::PresentationRequestType::NORMAL, *reservation, colorPolicy);
+
+    ASSERT_EQ(submission.result, CRenderManager::PictureSubmissionResult::ACCEPTED);
+
+    const auto queued = CTestVulkanNativeTransportAccess::InspectQueuedPresentation(
+        renderManager, reservation->handle);
+    ASSERT_TRUE(queued);
+    ASSERT_TRUE(queued->workTicket);
+    EXPECT_FALSE(queued->presentationPermit);
+    EXPECT_EQ(queued->workTicket->source, firstSource);
+    EXPECT_EQ(queued->workTicket->handle, reservation->handle);
+    EXPECT_TRUE(renderManager.ValidateVideoPresentationWorkTicket(*queued->workTicket));
+
+    const auto producerState = bundle.VideoGraph()->ObserveProducerState();
+    ASSERT_TRUE(producerState.facts);
+    EXPECT_EQ(producerState.facts->deferredJoinedTicket, queued->workTicket);
+    EXPECT_EQ(attachState.renderCalls, 0U);
+    EXPECT_EQ(state.presents, 0U);
+    EXPECT_TRUE(bundle.VideoGraph()->JoinedSubmissionBlocksCapacity());
+
+    EXPECT_EQ(renderer.RetireFrame(reservation->handle,
+                                  RendererRetirementReason::SHUTDOWN),
+              RendererRetirementNotificationStatus::ACCEPTED);
+    EXPECT_EQ(renderer.TryReleaseBuffer(reservation->handle),
+              RendererReleaseStatus::RELEASED);
+    EXPECT_FALSE(bundle.VideoGraph()->JoinedSubmissionBlocksCapacity());
+    EXPECT_EQ(attachState.renderCalls, 0U);
+
+    state.autoComplete = true;
+    ASSERT_TRUE(bundle.BeginQuiesce());
+    EXPECT_TRUE(DrainBundle(bundle, state));
+
+    renderer.UnInit();
+    executionAuthority->ClearAll();
+    ASSERT_TRUE(CTestVulkanNativeTransportAccess::ClearCompletedFrameAndDetach(renderManager));
+    renderManagerCleanup.Dismiss();
+
+    ASSERT_TRUE(stagedCandidate->BeginQuiesce());
+    EXPECT_TRUE(DrainBundle(*stagedCandidate, state));
+    ASSERT_TRUE(stagedCandidate->BeginRetire());
+    ASSERT_TRUE(stagedCandidate->FinishRetire());
+    stagedCandidate.reset();
+
+    ASSERT_TRUE(bundle.DetachVideoGraph());
+    ASSERT_TRUE(bundle.BeginRetire());
+    ASSERT_TRUE(bundle.FinishRetire());
+    bundleOwner.reset();
+    g_videoGraphAttachState = nullptr;
+    return;
+  }
 
   auto submitAndPresent = [&](const VideoPictureIdentity& source, const VideoPicture& picture,
                               uint32_t expectedPresentCount, RenderFrameHandle& presentedHandle)
@@ -4612,6 +4675,18 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   ASSERT_TRUE(bundle.FinishRetire());
   bundleOwner.reset();
   g_videoGraphAttachState = nullptr;
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       ActiveSdrExecutionPresentsAndReleasesTwoConsecutiveFrames)
+{
+  RunActiveSdrExecution(false);
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest,
+       ActiveJoinedSdrRetainsExactQueuedSourceAndReleasesBeforeRender)
+{
+  RunActiveSdrExecution(true);
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, PqCompositionCompleteAtQuiesceDrainsWithoutRestart)

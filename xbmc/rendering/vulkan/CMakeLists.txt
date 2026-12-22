@@ -114,6 +114,7 @@ set(HEADERS VulkanDevice.h
             VulkanGuiWorkingTargetContract.h
             VulkanCompositionColor.h
             VulkanCompositionPrimitive.h
+            VulkanProductionRoutePolicy.h
             VulkanVideoDiagnosticMode.h
             VulkanDescriptorNativeApi.h
             VulkanCompositionPipeline.h

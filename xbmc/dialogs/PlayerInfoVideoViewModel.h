@@ -81,6 +81,7 @@ enum class PlayerInfoVideoField
   RPU_PROCESSING,
   NATIVE_OUTPUT_STORAGE,
   RENDER_DEVICE,
+  TONE_MAPPING_ROUTE,
 };
 
 enum class PlayerInfoVideoValueState
@@ -91,6 +92,7 @@ enum class PlayerInfoVideoValueState
   DISABLED,
   NOT_REQUIRED,
   UNVERIFIED,
+  SYSTEM_MANAGED,
 };
 
 struct PlayerInfoVideoRow

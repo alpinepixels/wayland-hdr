@@ -898,7 +898,7 @@ bool CWinSystemWayland::InitWindowSystem()
   CServiceBroker::GetSettingsComponent()
       ->GetSettings()
       ->GetSetting(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE)
-      ->SetVisible(true);
+      ->SetVisible(!UsesCompositorManagedHdrOutput());
 
   m_colorManager = std::make_unique<CColorManager>(
       *m_connection,
@@ -1419,6 +1419,10 @@ std::vector<std::string> CWinSystemWayland::GetConnectedOutputs()
 
 bool CWinSystemWayland::UseLimitedColor()
 {
+  // Ignore legacy output-range preferences on compositor-managed paths.
+  if (UsesCompositorManagedHdrOutput())
+    return false;
+
   return CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOSCREEN_LIMITEDRANGE);
 }
 
