@@ -61,6 +61,35 @@ std::string RendererPreferenceLabel(std::string_view preference)
   return std::string(preference);
 }
 
+void PromptGraphicsRestart(const std::string& message)
+{
+  const auto response = KODI::MESSAGING::HELPERS::ShowYesNoDialogText(
+      CVariant{Localize(40920)}, CVariant{message}, CVariant{Localize(40922)},
+      CVariant{Localize(40923)});
+  if (response == KODI::MESSAGING::HELPERS::DialogResponse::CHOICE_YES)
+    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RESTARTAPP);
+}
+
+void HandleRenderDevicePreferenceUpdate(const std::shared_ptr<const CSetting>& setting)
+{
+  if (!CSettingConditions::Check("integratedwaylandvulkan", "true", setting))
+    return;
+
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  if (!settings)
+    return;
+
+  if (!settings->Save())
+  {
+    KODI::MESSAGING::HELPERS::ShowOKDialogText(
+        CVariant{Localize(40920)}, CVariant{Localize(40945)});
+    return;
+  }
+
+  PromptGraphicsRestart(Localize(40944));
+}
+
 void HandleRendererPreferenceUpdate(std::string_view savedRendererPreference)
 {
   if (!IsIntegratedWaylandRenderingSession())
@@ -115,13 +144,8 @@ void HandleRendererPreferenceUpdate(std::string_view savedRendererPreference)
     return;
   }
 
-  const std::string message = StringUtils::Format(
-      Localize(40921), RendererPreferenceLabel(savedRendererPreference));
-  const auto response = KODI::MESSAGING::HELPERS::ShowYesNoDialogText(
-      CVariant{Localize(40920)}, CVariant{message}, CVariant{Localize(40922)},
-      CVariant{Localize(40923)});
-  if (response == KODI::MESSAGING::HELPERS::DialogResponse::CHOICE_YES)
-    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RESTARTAPP);
+  PromptGraphicsRestart(
+      StringUtils::Format(Localize(40921), RendererPreferenceLabel(savedRendererPreference)));
 }
 
 bool IsPlaying(const std::string& condition,
@@ -169,6 +193,7 @@ void CApplicationSettingsHandling::RegisterSettings()
                                        CSettings::SETTING_VIDEOSCREEN_GUICALIBRATION,
                                        CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE,
                                        CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND,
+                                       CSettings::SETTING_VIDEOSCREEN_VULKANRENDERDEVICE,
                                        CSettings::SETTING_VIDEOSCREEN_TESTPATTERN,
                                        CSettings::SETTING_VIDEOPLAYER_USEMEDIACODEC,
                                        CSettings::SETTING_VIDEOPLAYER_USEMEDIACODECSURFACE,
@@ -236,6 +261,8 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
   if (settingId == CSettings::SETTING_VIDEOSCREEN_RENDERERBACKEND)
     HandleRendererPreferenceUpdate(
         std::static_pointer_cast<const CSettingString>(setting)->GetValue());
+  else if (settingId == CSettings::SETTING_VIDEOSCREEN_VULKANRENDERDEVICE)
+    HandleRenderDevicePreferenceUpdate(setting);
   else if (settingId == CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE)
     ApplyGuiOutputModePreference();
   else if (settingId == CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN)

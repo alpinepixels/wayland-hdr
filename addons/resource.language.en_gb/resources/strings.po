@@ -25887,7 +25887,17 @@ msgstr ""
 #: xbmc/dialogs/GUIDialogPlayerProcessInfo.cpp
 #. Rendering GPU, then the GPU driving the display that frames are copied to.
 msgctxt "#40943"
-msgid "%s, shown through %s"
+msgid "{0}, shown through {1}"
+msgstr ""
+
+#: xbmc/application/ApplicationSettingsHandling.cpp
+msgctxt "#40944"
+msgid "You've changed the rendering GPU preference.\n\nKodi must restart for this change to take effect.\n\nWould you like to restart Kodi now?"
+msgstr ""
+
+#: xbmc/application/ApplicationSettingsHandling.cpp
+msgctxt "#40945"
+msgid "Kodi could not save the rendering GPU preference, so it will not restart. Check that the settings file is writable."
 msgstr ""
 
 # 39912 to 39949 are reserved for language formatting
