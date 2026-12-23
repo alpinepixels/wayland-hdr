@@ -3677,6 +3677,9 @@ bool CApplication::DispatchOwnerGuiPublication()
     m_lastGuiRenderedFrameTime = frameTime;
     m_lastOwnerGuiPublicationWork = guiWork;
     m_lastStartupGuiFrame.reset();
+    // A completed publication is a GUI frame: count it, so GUI FPS reports how often the
+    // interface is redrawn on the producer route as well as the compatibility route.
+    CServiceBroker::GetGUI()->GetInfoManager().GetInfoProviders().GetSystemInfoProvider().UpdateFPS();
     // The publication is not a presented frame. Do not advance the display
     // clock, service capture taps, run RenderEx or call Flip here.
   }
