@@ -920,6 +920,20 @@ public:
   {
     return m_outputOwnerBindingsPublished;
   }
+  //! Records that the output transition service committed abandonment of this runtime's exact
+  //! post-execution activation. The commit already resolved the first-presentation feedback
+  //! as not presented, restored the predecessor presentation target and terminalized the
+  //! published SURFACE/RUNTIME_OUTPUT_TARGET bindings, so this runtime no longer publishes
+  //! output owners and its entered presentation commit never became physical truth.
+  void MarkPostExecutionActivationAbandoned() noexcept
+  {
+    m_postExecutionActivationAbandoned = true;
+    m_outputOwnerBindingsPublished = false;
+  }
+  [[nodiscard]] bool PostExecutionActivationAbandoned() const noexcept
+  {
+    return m_postExecutionActivationAbandoned;
+  }
   [[nodiscard]] bool IsCandidateVideoExecutionReady() const noexcept
   {
     return m_candidateVideoExecutionReady;
@@ -1512,6 +1526,7 @@ private:
   bool m_obsoleteCompositionSuppressedLogged{};
   bool m_obsoleteGuiContentReleased{};
   bool m_unpresentedCandidateRetirementAuthorized{};
+  bool m_postExecutionActivationAbandoned{};
   std::optional<KODI::VIDEO::PresentationTargetGeneration> m_supersededTargetGeneration;
   std::optional<KODI::VIDEO::PresentationTargetIdentity> m_supersededTargetIdentity;
   uint64_t m_supersededGuiPoolGeneration{};

@@ -11914,6 +11914,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
   bool callbackIndependentNativeAttemptResolved{};
   NativePresentationAttemptResult::SelectedPqOutputLineage selectedPqOutput;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> submittedVideoWorkTicket;
+  std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
   const auto selectedPq = [&]() -> const VulkanCompletedPqOutput* {
     const auto* graph = runtime ? runtime->PqPresentationGraph() : nullptr;
     if (!graph)
@@ -12749,6 +12750,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                               beforeNativePresent, {}, feedbackOwner, !firstCandidatePresentation,
                               nativeGuiScope);
                             submittedVideoWorkTicket = outcome.submittedVideoWorkTicket;
+                            nativePresentOperation = outcome.nativePresentOperation;
                             callbackIndependentNativeAttemptResolved =
                                 callbackIndependentFirstPresentation &&
                                 (outcome.presentation ==
@@ -13042,6 +13044,17 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
         }
         else if (disposition == VulkanRuntimeBundle::VulkanNativePresentationDisposition::FAILED)
         {
+          CLog::Log(LOGERROR,
+                    "VULKAN-LINEAR-SDR-ACTIVATION phase=FIRST_PRESENT_FAILED nativePresent={} "
+                    "status={} vkResult={} enqueue={} swapchainGeneration={} feedbackId={}",
+                    nativePresentOperation.has_value(),
+                    nativePresentOperation ? static_cast<int>(nativePresentOperation->status) : -1,
+                    nativePresentOperation ? static_cast<int>(nativePresentOperation->result) : 0,
+                    nativePresentOperation ? static_cast<int>(nativePresentOperation->enqueue)
+                                           : -1,
+                    nativePresentOperation ? nativePresentOperation->identity.swapchainGeneration
+                                           : 0,
+                    presentationFeedbackId);
           if (exactTransition)
             static_cast<void>(m_pqSurfaceActivation.PoisonAfterMarshal(*transition));
           FailPqSurfaceActivation(
@@ -24503,6 +24516,7 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
       static_cast<void>(candidate.CancelFirstCandidateGuiOnlySdr(binding));
     }
     m_claimedFirstPresentationAuthority.reset();
+    candidate.MarkPostExecutionActivationAbandoned();
   }
   return result;
 }
@@ -25406,6 +25420,11 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
     // candidate-local token after the runtime and composition pool are drained,
     // the GUI participant has released the resource, and no physical presentation
     // authority still references this candidate. This is not a RETIRING completion.
+    // A candidate that entered its presentation commit is still unpresented when the
+    // transition service committed abandonment of that exact activation: the first
+    // presentation resolved as not presented and the predecessor target was preserved.
+    const bool presentationNeverBecamePhysical =
+        !runtime.PresentationCommitEntered() || runtime.PostExecutionActivationAbandoned();
     bool cancelledAbandonedGui = false;
     for (const auto& binding : bindings)
     {
@@ -25434,7 +25453,7 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
       if (!exactOwner || !guiCorrelation ||
           runtime.State() != VulkanRuntimeState::QUIESCENT ||
           !runtime.IsLocallyQuiescent() ||
-          runtime.PresentationCommitEntered() ||
+          !presentationNeverBecamePhysical ||
           runtime.HasOutputOwnerBindingsPublished() ||
           RuntimeRequiredByPresentationAuthority(runtime) || !graph ||
           graph->HasOutstandingOwnership())
@@ -25512,7 +25531,8 @@ CWinSystemWaylandVulkan::ProgressRetiredRuntimeResourcesWithStatus(
       // Its absence is not evidence of Vulkan quiescence: that is checked below.
       const bool guiTerminal = exactOwner && !participantStillOwns;
       if (!exactOwner || !guiCorrelation || runtime.State() != VulkanRuntimeState::QUIESCENT ||
-          !runtime.IsLocallyQuiescent() || runtime.PresentationCommitEntered() || runtime.HasOutputOwnerBindingsPublished() ||
+          !runtime.IsLocallyQuiescent() || !presentationNeverBecamePhysical ||
+          runtime.HasOutputOwnerBindingsPublished() ||
           RuntimeRequiredByPresentationAuthority(runtime) || !graph ||
           graph->HasOutstandingOwnership() || !guiTerminal)
       {
