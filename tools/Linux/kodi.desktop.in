@@ -13,7 +13,7 @@ Terminal=false
 Type=Application
 Categories=AudioVideo;Video;Player;TV;
 
-Actions=Fullscreen;Standalone;
+Actions=Fullscreen;Standalone;Gamescope;
 
 [Desktop Action Fullscreen]
 Name=Open in fullscreen
@@ -26,3 +26,7 @@ Name=Open in standalone mode
 Name[ru]=Открыть в режиме standalone
 Name[zh_CN]=在独立模式下打开
 Exec=@APP_NAME_LC@ --standalone
+
+[Desktop Action Gamescope]
+Name=Open in Gamescope (HDR)
+Exec=@APP_NAME_LC@-gamescope

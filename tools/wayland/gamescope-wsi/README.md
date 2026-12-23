@@ -32,6 +32,24 @@ Use KODI_BUILD_DIR, GAMESCOPE_SOURCE, and BUILD_JOBS to override the defaults.
 Build products and the exact source/build record remain under the selected
 Kodi build directory.
 
+## Starting Kodi in Gamescope
+
+Installed builds include kodi-gamescope, also offered as "Open in Gamescope (HDR)"
+in the Kodi desktop entry. It starts Gamescope fullscreen with --expose-wayland
+and --hdr-enabled at the current desktop mode, then runs the normal kodi launcher
+inside it with --windowing=wayland-vulkan --renderer=vulkan, so the private WSI
+layer below is selected automatically.
+
+    kodi-gamescope
+    kodi-gamescope --size 1920x1080      # Kodi renders 1080p, Gamescope upscales
+    kodi-gamescope --output 3840x2160    # override the detected desktop mode
+    kodi-gamescope --no-hdr -- --debug   # arguments after -- go to Kodi
+
+The desktop mode is read with kscreen-doctor on KDE, otherwise from XWayland
+(which reports the scaled size on a scaled desktop; use --output there). Inside an
+existing Gamescope session it starts Kodi directly. Quit Kodi from its Power menu:
+closing the Gamescope window ends Gamescope and kills Kodi.
+
 ## Kodi launcher
 
 Run the installed Kodi launcher normally. Its Linux launcher delegates through

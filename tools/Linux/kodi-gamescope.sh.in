@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+#
+#  Copyright (C) 2026 Team Kodi
+#  This file is part of Kodi - https://kodi.tv
+#
+#  SPDX-License-Identifier: GPL-2.0-or-later
+#  See LICENSES/README.md for more information.
+#
+# Start @APP_NAME@ inside Gamescope with HDR, on the Vulkan renderer.
+#
+# Usage: @APP_NAME_LC@-gamescope [options] [-- extra @APP_NAME@ arguments]
+#   --output WxH   Gamescope output size (default: the current desktop mode)
+#   --size WxH     @APP_NAME@'s render size, scaled to the output by Gamescope
+#                  (default: same as the output)
+#   --no-hdr       start Gamescope without HDR
+#   --help         show this help
+#
+# Environment:
+#   GAMESCOPE_BIN            Gamescope binary (default: gamescope on PATH)
+#   KODI_GAMESCOPE_OUTPUT    default for --output
+#   KODI_GAMESCOPE_SIZE      default for --size
+#   KODI_GAMESCOPE_KODI      launcher to run inside Gamescope (default: the installed
+#                            @APP_NAME_LC@ launcher, which loads @APP_NAME@'s Gamescope WSI layer)
+#
+# Quit @APP_NAME@ from its own Power menu. Closing the Gamescope window (Alt+F4) ends
+# Gamescope, which kills @APP_NAME@ without a clean shutdown.
+
+set -euo pipefail
+
+# Native Wayland cursor support, needed for @APP_NAME@ to hide the pointer, arrived in 3.17.2.
+GAMESCOPE_MIN_VERSION=3.17.2
+
+usage()
+{
+  sed -n '/^# Usage:/,/^# Quit/p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^Quit/d'
+}
+
+fail()
+{
+  printf '%s-gamescope: %s\n' "@APP_NAME_LC@" "$*" >&2
+  exit 1
+}
+
+valid_size()
+{
+  [[ "$1" =~ ^[1-9][0-9]*x[1-9][0-9]*$ ]]
+}
+
+# The current mode of the primary output. KDE reports it through kscreen-doctor; elsewhere the
+# mode the desktop gives XWayland is used, which can be the scaled size on a scaled desktop.
+detect_output()
+{
+  local mode=
+  if command -v kscreen-doctor >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    mode=$(kscreen-doctor -j 2>/dev/null | python3 -c '
+import json, sys
+try:
+    outputs = [o for o in json.load(sys.stdin).get("outputs", []) if o.get("enabled")]
+except Exception:
+    sys.exit(0)
+outputs.sort(key=lambda o: o.get("priority") or 99)
+for o in outputs:
+    for m in o.get("modes", []):
+        if str(m.get("id")) == str(o.get("currentModeId")):
+            print("%dx%d" % (m["size"]["width"], m["size"]["height"]))
+            sys.exit(0)
+' 2>/dev/null || true)
+  fi
+  if [[ -z "$mode" ]] && command -v xrandr >/dev/null 2>&1; then
+    mode=$(xrandr --current 2>/dev/null |
+      awk '/ connected/ { for (i = 1; i <= NF; i++) if ($i ~ /^[0-9]+x[0-9]+\+/) { split($i, m, "+"); print m[1]; exit } }')
+  fi
+  [[ -n "$mode" ]] && printf '%s\n' "$mode"
+}
+
+OUTPUT=${KODI_GAMESCOPE_OUTPUT:-}
+SIZE=${KODI_GAMESCOPE_SIZE:-}
+HDR=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output) [[ $# -ge 2 ]] || fail "--output needs WxH"; OUTPUT=$2; shift 2 ;;
+    --output=*) OUTPUT=${1#--output=}; shift ;;
+    --size) [[ $# -ge 2 ]] || fail "--size needs WxH"; SIZE=$2; shift 2 ;;
+    --size=*) SIZE=${1#--size=}; shift ;;
+    --no-hdr) HDR=0; shift ;;
+    --help|-h) usage; exit 0 ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+KODI_LAUNCHER=${KODI_GAMESCOPE_KODI:-"$(cd -- "$(dirname -- "$0")" && pwd -P)/@APP_NAME_LC@"}
+[[ -x "$KODI_LAUNCHER" ]] || fail "@APP_NAME@ launcher not found: $KODI_LAUNCHER (set KODI_GAMESCOPE_KODI)"
+KODI_ARGS=(--windowing=wayland-vulkan --renderer=vulkan "$@")
+
+# Already inside Gamescope (for example a Gamescope session): just start @APP_NAME@.
+if [[ -n "${GAMESCOPE_WAYLAND_DISPLAY:-}" && "${WAYLAND_DISPLAY:-}" == "$GAMESCOPE_WAYLAND_DISPLAY" ]]; then
+  exec env -u DISPLAY "$KODI_LAUNCHER" "${KODI_ARGS[@]}"
+fi
+
+GAMESCOPE=${GAMESCOPE_BIN:-$(command -v gamescope || true)}
+[[ -n "$GAMESCOPE" && -x "$GAMESCOPE" ]] ||
+  fail "Gamescope not found; install it or set GAMESCOPE_BIN"
+
+GAMESCOPE_VERSION="$("$GAMESCOPE" --version 2>&1 | grep -oE 'version [0-9]+(\.[0-9]+)+' | head -n1 | cut -d' ' -f2 || true)"
+if [[ -n "$GAMESCOPE_VERSION" &&
+      "$(printf '%s\n%s\n' "$GAMESCOPE_MIN_VERSION" "$GAMESCOPE_VERSION" | sort -V | head -n1)" != \
+      "$GAMESCOPE_MIN_VERSION" ]]; then
+  printf 'Warning: Gamescope %s is older than %s; @APP_NAME@ cannot hide the cursor.\n' \
+    "$GAMESCOPE_VERSION" "$GAMESCOPE_MIN_VERSION" >&2
+fi
+
+if [[ -z "$OUTPUT" ]]; then
+  OUTPUT=$(detect_output || true)
+  if [[ -z "$OUTPUT" ]]; then
+    OUTPUT=1920x1080
+    printf 'Could not read the desktop mode; using %s (set --output to change it).\n' "$OUTPUT" >&2
+  fi
+fi
+valid_size "$OUTPUT" || fail "--output must be WxH, for example 3840x2160 (got '$OUTPUT')"
+SIZE=${SIZE:-$OUTPUT}
+valid_size "$SIZE" || fail "--size must be WxH, for example 1920x1080 (got '$SIZE')"
+
+GAMESCOPE_ARGS=(--expose-wayland -f -W "${OUTPUT%x*}" -H "${OUTPUT#*x}" -w "${SIZE%x*}" -h "${SIZE#*x}")
+(( HDR )) && GAMESCOPE_ARGS+=(--hdr-enabled)
+
+printf 'Starting %s in Gamescope %s: output %s, %s renders at %s%s.\n' "@APP_NAME@" \
+  "${GAMESCOPE_VERSION:-(unknown version)}" "$OUTPUT" "@APP_NAME@" "$SIZE" "$( (( HDR )) && echo ', HDR on' || echo ', HDR off')" >&2
+
+# Gamescope's own WSI layer stays out of the Gamescope process; @APP_NAME@'s launcher
+# selects @APP_NAME@'s private layer for the @APP_NAME@ process only.
+# On a Wayland desktop Gamescope runs as a native Wayland window; DISPLAY would make it use X11.
+GAMESCOPE_ENV=(DISABLE_GAMESCOPE_WSI=1)
+[[ -n "${WAYLAND_DISPLAY:-}" ]] && GAMESCOPE_ENV=(-u DISPLAY "${GAMESCOPE_ENV[@]}")
+exec env "${GAMESCOPE_ENV[@]}" "$GAMESCOPE" "${GAMESCOPE_ARGS[@]}" -- \
+  env -u DISPLAY "$KODI_LAUNCHER" "${KODI_ARGS[@]}"

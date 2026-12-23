@@ -47,6 +47,12 @@ configure_file(${CMAKE_SOURCE_DIR}/tools/Linux/kodi-build.sh.in
                @ONLY)
 configure_file(${CMAKE_SOURCE_DIR}/tools/Linux/kodi-standalone.sh.in
                ${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-standalone @ONLY)
+configure_file(${CMAKE_SOURCE_DIR}/tools/Linux/kodi-gamescope.sh.in
+               ${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-gamescope
+               FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+                                GROUP_READ GROUP_EXECUTE
+                                WORLD_READ WORLD_EXECUTE
+               @ONLY)
 
 # Configure cmake files
 configure_file(${CMAKE_SOURCE_DIR}/cmake/KodiConfig.cmake.in
@@ -81,6 +87,7 @@ endif()
 # Install scripts
 install(PROGRAMS ${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}
                  ${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-standalone
+                 ${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/scripts/${APP_NAME_LC}-gamescope
         DESTINATION ${bindir}
         COMPONENT kodi-bin)
 
