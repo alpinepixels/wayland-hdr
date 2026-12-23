@@ -1452,6 +1452,32 @@ public:
       return m_currentRuntime.get();
     return ownsTarget(m_retainedPredecessor.get()) ? m_retainedPredecessor.get() : nullptr;
   }
+  //! Final shutdown only. A destructive activation releases the physical predecessor's Vulkan
+  //! backing before the successor's first present; if that successor is then abandoned, the
+  //! predecessor is still the exact committed owner of the PTA target, but no longer has a
+  //! ready native target, so FindCommittedRuntimeForPresentationTarget() cannot resolve it.
+  //! Resolve that exact owner by its committed target identity and released backing. The caller
+  //! must also hold the coordinator's PREVIOUS_SURFACE_DESTROYED record for the active output.
+  [[nodiscard]] VulkanRuntimeBundle* FindCommittedRuntimeForReleasedPresentationTarget(
+      const KODI::VIDEO::PresentationTargetGeneration& generation,
+      const KODI::VIDEO::PresentationTargetIdentity& identity) const noexcept
+  {
+    if (!generation.IsValid() || !identity.IsValid())
+      return nullptr;
+    const auto ownsReleasedTarget = [&](VulkanRuntimeBundle* runtime)
+    {
+      if (!runtime || runtime->OutputPresentationTargetGeneration() != generation.value ||
+          runtime->OutputPresentationTargetIdentity() != identity)
+        return false;
+      const auto* wayland = runtime->WaylandTarget();
+      return !wayland || !wayland->Target().IsReady();
+    };
+    const bool current = ownsReleasedTarget(m_currentRuntime.get());
+    const bool retained = ownsReleasedTarget(m_retainedPredecessor.get());
+    if (current == retained)
+      return nullptr;
+    return current ? m_currentRuntime.get() : m_retainedPredecessor.get();
+  }
   void ObserveOrdinaryGuiPresentationFeedback(
       uint64_t feedbackId, const KODI::WINDOWING::PresentationSurfaceIdentity& surface,
       bool presented) noexcept
