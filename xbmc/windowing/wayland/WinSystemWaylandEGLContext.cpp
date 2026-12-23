@@ -15,6 +15,7 @@
 #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
 #include "cores/VideoPlayer/VideoOutputAuthority.h"
 #include "utils/FlightRecorder.h"
+#include "utils/GpuTelemetryService.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 #include "windowing/GraphicContext.h"
@@ -89,7 +90,48 @@ private:
 
 CWinSystemWaylandEGLContext::CWinSystemWaylandEGLContext()
   : CWinSystemEGL{EGL_PLATFORM_WAYLAND_EXT, "EGL_EXT_platform_wayland"}
-{}
+{
+  m_presentedVideoRateRegistration = RegisterOnNativePresentationFeedback(
+      [this](const NativePresentationFeedback& feedback) { ObservePresentedVideoRate(feedback); });
+}
+
+void CWinSystemWaylandEGLContext::TrackPresentedVideoRate(uint64_t feedbackId,
+                                                          const VideoPictureIdentity& picture)
+{
+  // The observation interval is captured before the commit, as the Vulkan permit does, so
+  // feedback from before a pause, seek or session change never counts in the current one.
+  constexpr std::size_t CAPACITY = 16;
+  const uint64_t interval =
+      KODI::UTILS::GpuTelemetrySamplingService::GetInstance().CaptureVideoPresentationObservation();
+  if (interval == 0 || !AssociateNativePresentationFeedback(feedbackId))
+    return;
+  std::scoped_lock lock(m_presentedVideoRateMutex);
+  m_presentedVideoRateSubmissions.push_back({feedbackId, picture, interval});
+  while (m_presentedVideoRateSubmissions.size() > CAPACITY)
+    m_presentedVideoRateSubmissions.pop_front();
+}
+
+void CWinSystemWaylandEGLContext::ObservePresentedVideoRate(
+    const NativePresentationFeedback& feedback)
+{
+  std::optional<PresentedVideoRateSubmission> submission;
+  {
+    std::scoped_lock lock(m_presentedVideoRateMutex);
+    const auto match = std::find_if(m_presentedVideoRateSubmissions.begin(),
+                                    m_presentedVideoRateSubmissions.end(),
+                                    [&](const PresentedVideoRateSubmission& candidate)
+                                    { return candidate.feedbackId == feedback.feedbackId; });
+    if (match == m_presentedVideoRateSubmissions.end())
+      return;
+    submission = *match;
+    m_presentedVideoRateSubmissions.erase(match);
+  }
+  const uint64_t presentedNs = static_cast<uint64_t>(feedback.timestamp.tv_sec) * 1'000'000'000ULL +
+                               static_cast<uint64_t>(feedback.timestamp.tv_nsec);
+  if (feedback.result == NativePresentationFeedback::Result::PRESENTED && presentedNs != 0)
+    KODI::UTILS::GpuTelemetrySamplingService::GetInstance().ObservePresentedVideo(
+        submission->observationInterval, submission->picture, presentedNs);
+}
 
 std::optional<uint8_t>
 CWinSystemWaylandEGLContext::ResolveOutputPreparationSurfaceChannelDepth(
@@ -1020,6 +1062,10 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
                 ? currentGeometry->drawableGeneration->value
                 : 0;
         m_eglContext.SubmitPendingDamageRegions(currentDrawableGeneration);
+        // Bind this swap's feedback to the picture it carries before the commit, so the
+        // compositor's PRESENTED event can be counted for Video FPS.
+        if (feedbackId != 0 && qualifiedDraw && qualifiedDraw->IsValid())
+          TrackPresentedVideoRate(feedbackId, qualifiedDraw->identity);
         // The frame callback is this swap's pacing permission, as it is for the Vulkan
         // presenter: request it now so it rides on the commit eglSwapBuffers performs.
         // PrepareFramePresentation(true, false) does not arm one, and with no callback

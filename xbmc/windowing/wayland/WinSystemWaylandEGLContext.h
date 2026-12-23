@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -125,6 +126,20 @@ protected:
   wayland::egl_window_t m_nativeWindow;
 
 private:
+  //! Video FPS on the EGL route: the picture a swap carried, matched to that swap's
+  //! compositor feedback. (The Vulkan route reports through the RenderManager permit.)
+  struct PresentedVideoRateSubmission
+  {
+    uint64_t feedbackId{};
+    VideoPictureIdentity picture;
+    uint64_t observationInterval{};
+  };
+  void TrackPresentedVideoRate(uint64_t feedbackId, const VideoPictureIdentity& picture);
+  void ObservePresentedVideoRate(const NativePresentationFeedback& feedback);
+  std::mutex m_presentedVideoRateMutex;
+  std::deque<PresentedVideoRateSubmission> m_presentedVideoRateSubmissions;
+  KODI::CSignalRegistration m_presentedVideoRateRegistration;
+
   // Terminal teardown has two ordered, independently retryable phases.
   // Wayland authority/GUI retirement must complete before context-loss
   // semantics are allowed to destroy current-context physical resources.
