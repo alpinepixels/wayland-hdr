@@ -95,11 +95,6 @@
 
 using namespace KODI::RENDERING::VULKAN;
 
-// TEST ONLY (do not commit): failure injection state for
-// KODI_TEST_FAIL_LINEAR_FIRST_PRESENT_AFTER_PQ.
-static bool g_testPqFirstPresentSubmitted{};
-static bool g_testInjectedLinearFailure{};
-
 namespace
 {
 //! Output colour format preference for one logical domain. The environment variable is a
@@ -12586,17 +12581,6 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                   // issue. A linear first present must carry its own marshalled
                                   // description; any other linear present needs its (or an
                                   // equivalent) committed description and no pending one.
-                                  // TEST ONLY (do not commit): refuse the first linear SDR
-                                  // first-present after a PQ activation to exercise the
-                                  // abandoned destructive-activation shutdown path.
-                                  if (linearRuntime && linearFirstPresent &&
-                                      g_testPqFirstPresentSubmitted && !g_testInjectedLinearFailure &&
-                                      std::getenv("KODI_TEST_FAIL_LINEAR_FIRST_PRESENT_AFTER_PQ"))
-                                  {
-                                    g_testInjectedLinearFailure = true;
-                                    nativePresentRefusal = "TEST_INJECTED";
-                                    return false;
-                                  }
                                   if (linearRuntime)
                                   {
                                     const bool descriptionOwnsCommit =
@@ -13164,7 +13148,6 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
             if (!firstAttemptRecorded)
               CLog::Log(LOGFATAL,
                         "VULKAN-NATIVE-PRESENT first PQ submission lacks exact attempt authority");
-            g_testPqFirstPresentSubmitted = true;
             KODI_VIDEO_DIAGNOSTIC_LOG(
                 LOGINFO,
                 "VULKAN-PQ-ACTIVATION phase=FIRST_PRESENT_SUBMITTED candidate={} "

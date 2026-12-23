@@ -630,7 +630,15 @@ OutputCoordinatorResult VideoOutputCoordinator::BeginFinalShutdownRetirement(
     return {OutputCoordinatorResultCode::TRANSITION_IN_PROGRESS};
 
   const auto& resources = m_active->resources;
-  if (!resources.surface || !resources.surface->IsValid())
+  // A destructive activation that was abandoned leaves this active owner with its surface
+  // already destroyed and its SURFACE binding terminal: PREVIOUS_SURFACE_DESTROYED is that exact
+  // record. Final shutdown retires its remaining tokens; only a drawable owner must still hold a
+  // live surface token.
+  const bool surfaceAlreadyDestroyed =
+      m_active->physicalAvailability ==
+          ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED &&
+      !resources.surface;
+  if (!surfaceAlreadyDestroyed && (!resources.surface || !resources.surface->IsValid()))
     return {OutputCoordinatorResultCode::INVALID_PREREQUISITES};
   try
   {
