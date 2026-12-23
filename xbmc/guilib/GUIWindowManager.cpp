@@ -1845,6 +1845,33 @@ bool CGUIWindowManager::HasStableVideoOsd(bool allowEmpty) const
   return (allowEmpty && m_activeDialogs.empty()) || HasQualifiedVideoDialogs(false, allowEmpty);
 }
 
+bool CGUIWindowManager::CanPublishVideoOsdOffscreen() const
+{
+  // On the native video route the video producer owns presentation, including the frame
+  // callback. A GUI change there is published into the producer's GUI pool rather than drawn
+  // through a separate compatibility present that has to win that callback. Publication renders
+  // the live control tree, so it does not need the retention qualification of
+  // HasStableVideoOsd(): an animating dialog or the pointer is drawn as it currently is.
+  std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+  if (IsNested() || GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || m_waitingForWindowClose ||
+      !m_pendingWindowTransitions.empty())
+    return false;
+
+  auto* fullscreen = GetWindow(WINDOW_FULLSCREEN_VIDEO);
+  if (!fullscreen || !fullscreen->HasProcessed() ||
+      fullscreen->IsAnimating(ANIM_TYPE_WINDOW_OPEN) ||
+      fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
+    return false;
+
+  // A dialog added since the last traversal is published after its first Process.
+  for (const auto& dialog : m_activeDialogs)
+  {
+    if (!dialog->HasProcessed())
+      return false;
+  }
+  return true;
+}
+
 bool CGUIWindowManager::CanObserveRetainedVideoComposition(bool requireQuietGui) const
 {
   // Processed ordinary OSD / Process Info and their already qualified companions

@@ -3599,8 +3599,12 @@ bool CApplication::DispatchOwnerGuiPublication()
   bool subtitleWork = false;
   if (videoExpected)
   {
+    // Publication is not retention: dialogs that are opening or closing and the pointer are
+    // rendered as current content. Requiring the stable-OSD retention gate here sent them to
+    // compatibility rendering, whose callback gate the video presenter consumes first on the
+    // native video route, so their animations could never complete.
     if (!appPlayer->IsPlayingVideo() || !appPlayer->IsRenderingVideoLayer() ||
-        appPlayer->IsInMenu() || !windowManager.HasStableVideoOsd(true))
+        appPlayer->IsInMenu() || !windowManager.CanPublishVideoOsdOffscreen())
       return false;
     // The independent producer must consume the same player-side subtitle
     // obligation as the compatibility path. Other player GUI work retains
@@ -3928,6 +3932,9 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
     // collector. Preserve its identity and do not query the gate again.
     if (ownerLifecycle == std::optional<bool>{false})
     {
+      // A refused pass is still a pass of the loop: the GUI frame clock advances as it does
+      // for owner passes, so animations progress while the callback belongs to video.
+      CTimeUtils::UpdateFrameTime(false);
       auto pass = KODI::APPLICATION::DescribeOwnerRenderPass(
           {}, false, KODI::APPLICATION::OwnerRenderBoundary::CALLBACK_GATE);
       pass.pendingFrameCallbackIdentity =
@@ -4162,6 +4169,10 @@ CApplication::RenderPassOpportunity CApplication::DispatchCompatibilityRender(
   if (!KODI::APPLICATION::ResolveOwnerRenderPermission(
           ownerPermission, [&] { return winSystem->PrepareRenderFrame(); }))
   {
+    // RenderFrame advances the GUI frame clock after every pass. A pass refused at the
+    // callback gate renders nothing but must still advance it, or Process sees the same
+    // frame time and dialog animations stall for as long as the gate is refused.
+    CTimeUtils::UpdateFrameTime(false);
     auto pass = KODI::APPLICATION::DescribeOwnerRenderPass(
         {}, false, KODI::APPLICATION::OwnerRenderBoundary::CALLBACK_GATE);
     pass.pendingFrameCallbackIdentity = winSystem->PendingFrameCallbackDiagnosticIdentity();

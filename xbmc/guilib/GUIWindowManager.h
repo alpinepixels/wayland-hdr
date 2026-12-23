@@ -128,6 +128,11 @@ public:
   // survives multiple Process calls while the backend declines admission.
   static bool IsRetainedVideoOsdEnabled();
   bool HasStableVideoOsd(bool allowEmpty = false) const;
+  //! Admission for rendering the fullscreen-video GUI offscreen into the video producer's GUI
+  //! pool. Unlike retention, publication redraws the current content, so dialogs that are
+  //! opening or closing, unqualified companions and a moving pointer are ordinary content here.
+  //! Window transitions and nested loops keep the compatibility path.
+  bool CanPublishVideoOsdOffscreen() const;
   //! GUI-side admission only. A completed composition still requires backend
   //! publication and native submission evidence; reuse also requires quiet GUI work.
   bool CanObserveRetainedVideoComposition(bool requireQuietGui) const;
