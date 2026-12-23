@@ -63,6 +63,17 @@ path is retained. Missing protocol state fails closed; stale HDR swapchains are
 retired. The separately qualified Gamescope HDR luminance limitation is outside
 this integration.
 
+## Compositor requirement
+
+The WSI layer is pinned to 3.17.0, but the Gamescope compositor Kodi runs
+inside should be 3.17.2 or newer. 3.17.2 added native Wayland cursor support:
+earlier compositors ignore a native Wayland client's cursor requests, so Kodi
+cannot hide the pointer (Gamescope keeps drawing its default arrow). Everything
+else, including HDR10 presentation through this layer, works on 3.17.0.
+
+Upstream still logs "NO CURSOR IMPL XDG" on 3.17.2 and later; the message is
+left over and does not mean cursor support is missing.
+
 ## Physical qualification
 
 physical-qualification.sh prepares the requested stock Gamescope launch,

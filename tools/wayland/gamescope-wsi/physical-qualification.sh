@@ -42,12 +42,23 @@ if pgrep -x kodi.bin >/dev/null 2>&1 || pgrep -x kodi >/dev/null 2>&1; then
   fail "a Kodi process is already running; close it before starting this qualification"
 fi
 
+# Native Wayland cursor support (needed for Kodi to hide the pointer) arrived in 3.17.2.
+GAMESCOPE_MIN_VERSION=3.17.2
+GAMESCOPE_VERSION="$("$GAMESCOPE" --version 2>&1 | grep -oE 'version [0-9]+(\.[0-9]+)+' | head -n1 | cut -d' ' -f2 || true)"
+if [[ -z "$GAMESCOPE_VERSION" ]]; then
+  printf 'WARNING: could not read the Gamescope version from %s\n' "$GAMESCOPE" >&2
+elif [[ "$(printf '%s\n%s\n' "$GAMESCOPE_MIN_VERSION" "$GAMESCOPE_VERSION" | sort -V | head -n1)" != \
+        "$GAMESCOPE_MIN_VERSION" ]]; then
+  printf 'WARNING: Gamescope %s is older than %s; Kodi will not be able to hide the cursor\n' \
+    "$GAMESCOPE_VERSION" "$GAMESCOPE_MIN_VERSION" >&2
+fi
+
 cd "$KODI_BUILD_DIR"
 export KODI_BUILD_DIR KODI_BIN
 export KODI_GAMESCOPE_WSI=auto
 
 cat <<EOF
-Starting Kodi inside stock Gamescope 3.17.0.
+Starting Kodi inside Gamescope ${GAMESCOPE_VERSION:-(unknown version)}.
 Play the Sony HDR10 sample manually, then stop playback and exit Kodi normally.
 Gamescope log: $GAMESCOPE_LOG
 Kodi log:      $KODI_LOG
@@ -94,6 +105,7 @@ fi
   printf 'Gamescope exit status: %s\n' "$GAMESCOPE_RC"
   printf 'Kodi child exit status: %s\n' "$KODI_RC"
   printf 'Gamescope binary: %s\n' "$GAMESCOPE"
+  printf 'Gamescope version: %s\n' "${GAMESCOPE_VERSION:-unknown}"
   printf 'Kodi binary: %s\n' "$KODI_BIN"
   sha256sum "$GAMESCOPE" "$KODI_BIN"
   printf 'Gamescope log: %s\nKodi log: %s\n' "$GAMESCOPE_LOG" "$KODI_LOG"
