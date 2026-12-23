@@ -924,6 +924,12 @@ VulkanRuntimePqPresentationGraph::PresentCompletedOutput(uint32_t semaphoreIndex
     m_executor.reset();
     static_cast<void>(RetireUnsubmittedFirstCandidateVideoOutput());
   }
+  // Preserve the underlying WSI result even when performance recording is off.
+  // The owner may poison the surface after a marshalled description, so this
+  // error is necessary to separate acquire, submission and presentation failures.
+  CLog::Log(LOGERROR, "VULKAN-PQ-NATIVE-FAIL status={} feedback={} nativeOperation={}",
+            static_cast<int>(result), presentationFeedbackId,
+            nativePresentOperation && nativePresentOperation->has_value());
   recordDecision(VulkanRuntimePqPresentationGraphStatus::FAILED,
                  static_cast<uint64_t>(result));
   return VulkanRuntimePqPresentationGraphStatus::FAILED;

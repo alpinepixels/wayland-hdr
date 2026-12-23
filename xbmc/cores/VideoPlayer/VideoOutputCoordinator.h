@@ -555,12 +555,19 @@ struct OutputCoordinatorActivationAbandonmentTicket
   OutputCoordinatorActivationTicket activation;
   DestructiveActivationAttempt destructive;
   OutputResourceTokens preparedResources;
+  // Same-surface execution successors have no destructive attempt. Seal the
+  // still-physical predecessor instead of inventing a destroyed-surface fact.
+  OutputActiveOwnerIdentity preservedOwner;
+  std::optional<OutputResourceToken> preservedSurface;
 
   [[nodiscard]] bool IsValid() const noexcept
   {
     return correlation.IsValid() && activation.IsValid() &&
            activation.transitionGeneration == correlation.transitionGeneration &&
-           destructive.generation != 0;
+           ((destructive.generation != 0 && !preservedOwner.IsValid() && !preservedSurface) ||
+            (destructive.generation == 0 && !activation.activationAttemptGeneration &&
+             !activation.surfaceToken && preservedOwner.IsValid() && preservedSurface &&
+             preservedSurface->IsValid() && activation.physicalActivationPlanGeneration != 0));
   }
 };
 

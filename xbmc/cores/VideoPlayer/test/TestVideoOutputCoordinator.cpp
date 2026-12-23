@@ -1048,6 +1048,53 @@ TEST(TestVideoOutputCoordinator, PreparedActivationIsInvisibleUntilNoFailCommit)
             OutputResourceRetirementState::NOT_REQUIRED);
 }
 
+TEST(TestVideoOutputCoordinator, PostExecutionAbandonmentPreservesSameSurfacePredecessor)
+{
+  VideoOutputCoordinator coordinator;
+  const auto predecessor = Activate(coordinator, Presentation(), Pq(), 10);
+  auto successor = Pq();
+  successor.target.width += 1;
+  successor.outputWidth = successor.target.width;
+  const auto request = coordinator.Request(Presentation(2, 2), successor, 200);
+  ASSERT_EQ(request.code, OutputCoordinatorResultCode::REQUESTED);
+  OutputResourceTokens prerequisites;
+  prerequisites.target = OutputResourceRequirement::Ready(OutputResourceToken{42});
+  ASSERT_EQ(coordinator.MarkReady(request.transitionGeneration, prerequisites).code,
+            OutputCoordinatorResultCode::READY);
+
+  PhysicalActivationPlan plan;
+  ASSERT_EQ(coordinator.PreparePhysicalActivationPlan(*request.correlation, plan).code,
+            OutputCoordinatorResultCode::ACTIVATION_PLAN_PREPARED);
+  ASSERT_FALSE(plan.destructiveActivationRequired);
+  OutputCoordinatorActivationTicket activation;
+  ASSERT_EQ(coordinator.PrepareActivation(plan, std::nullopt, std::nullopt, activation).code,
+            OutputCoordinatorResultCode::ACTIVATION_PREPARED);
+
+  auto abandonment = coordinator.PrepareActivationAbandonment(activation, *request.correlation);
+  ASSERT_TRUE(abandonment);
+  ASSERT_TRUE(coordinator.IsActivationAbandonmentCurrent(*abandonment));
+  EXPECT_EQ(abandonment->preservedOwner, predecessor.ownerIdentity);
+  EXPECT_EQ(abandonment->preservedSurface, predecessor.resources.surface);
+  auto stale = *abandonment;
+  stale.preservedSurface = OutputResourceToken{999};
+  EXPECT_FALSE(coordinator.IsActivationAbandonmentCurrent(stale));
+
+  coordinator.CommitActivationAbandonmentAfterValidation(*abandonment);
+  EXPECT_FALSE(coordinator.IsActivationAbandonmentCurrent(*abandonment));
+  EXPECT_FALSE(coordinator.IsActivationTicketCurrent(activation));
+  EXPECT_FALSE(coordinator.HasPreparedActivation());
+  ASSERT_TRUE(coordinator.GetActive());
+  EXPECT_EQ(coordinator.GetActive()->ownerIdentity, predecessor.ownerIdentity);
+  EXPECT_EQ(coordinator.GetActive()->resources.surface, predecessor.resources.surface);
+  EXPECT_TRUE(coordinator.GetActive()->IsDrawable());
+  ASSERT_TRUE(coordinator.GetPending());
+  EXPECT_EQ(coordinator.GetPending()->state, PendingOutputState::REQUESTED);
+  EXPECT_FALSE(coordinator.GetPending()->destructiveActivation);
+  EXPECT_FALSE(coordinator.GetPending()->preparedResources.target.HasToken());
+  EXPECT_TRUE(coordinator.GetRetiring().empty());
+  EXPECT_FALSE(coordinator.PrepareActivationAbandonment(activation, *request.correlation));
+}
+
 TEST(TestVideoOutputCoordinator, PreparedActivationRejectsCompetingRequestUntilCancelled)
 {
   VideoOutputCoordinator coordinator;

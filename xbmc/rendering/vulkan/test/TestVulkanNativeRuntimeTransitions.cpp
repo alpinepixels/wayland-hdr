@@ -747,6 +747,7 @@ struct CompositionProgressScenario
 };
 struct FirstPresentationScenario
 {
+  bool qualifyPreservedVideoGuiActivationAbandonment{false};
   unsigned int firstPresentationSourceAdvances{0};
   bool qualifyGuiOnlyGeometryReplacementPresentation{false};
   bool qualifyGuiOnlyGeometryBurstBeforeFirstPresentation{false};
@@ -820,6 +821,7 @@ struct JoinedScenarioObservations
   bool steadyStateFeedbackQualificationReached{false};
   bool postExecutionActivationPublishedBeforeShutdown{false};
   bool postExecutionActivationAbandonmentQualified{false};
+  bool preservedVideoGuiActivationAbandonmentQualified{false};
   bool ownPendingVideoTransitionAdmissionConsumed{false};
   bool overlappingHdrPreparationRetirementCompleted{false};
   bool pqNoDescriptionSdrConsumeReached{false};
@@ -24061,6 +24063,33 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     const auto videoPredecessorOwner = videoPredecessorCoordinator->ownerIdentity;
     EXPECT_EQ(videoPredecessorOwner, expectedPhysicalOutputOwner)
         << "the exact old owner remains physical-current at presentation eligibility";
+    if (scenario.firstPresentation.qualifyPreservedVideoGuiActivationAbandonment)
+    {
+      ASSERT_FALSE(videoFpa->plan.destructiveActivationRequired);
+      ASSERT_FALSE(WaylandVulkanOutputRealizationTestAccess::HasFirstPresentationBeenSubmitted(system));
+      WaylandVulkanOutputRealizationTestAccess::RequestRuntimeShutdown(system);
+      const auto progress =
+          WaylandVulkanOutputRealizationTestAccess::ProgressRuntimeController(system);
+      EXPECT_NE(progress, VulkanRuntimeGenerationProgress::UNAVAILABLE);
+      EXPECT_FALSE(WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system));
+      EXPECT_FALSE(transitionService.IsOutputActivationCurrent(videoFpa->reservation));
+      EXPECT_FALSE(transitionService.Mailbox().ActivationDeferred());
+      const auto abandoned = system.GetPresentationTargetAuthority().Snapshot();
+      ASSERT_TRUE(abandoned.active);
+      EXPECT_EQ(abandoned.active->generation, videoFpa->predecessorTarget->generation);
+      EXPECT_FALSE(abandoned.preparing);
+      ASSERT_TRUE(abandoned.terminal);
+      EXPECT_EQ(abandoned.terminal->generation, videoFpa->candidateTarget.generation);
+      ASSERT_TRUE(transitionService.Authority().Coordinator().GetActive());
+      EXPECT_EQ(transitionService.Authority().Coordinator().GetActive()->ownerIdentity,
+                videoPredecessorOwner);
+      if (observations)
+        observations->preservedVideoGuiActivationAbandonmentQualified =
+            !WaylandVulkanOutputRealizationTestAccess::PendingFirstPresentationAuthority(system) &&
+            !transitionService.IsOutputActivationCurrent(videoFpa->reservation) &&
+            !transitionService.Mailbox().ActivationDeferred();
+      return;
+    }
     const auto videoPredecessorRuntimeOwner = exactActiveOwner->OwnerInstanceIdentity();
     const auto videoPredecessorRuntimeGeneration = exactActiveOwner->Generation();
     const auto predecessorSurfaceBindings =
@@ -33437,6 +33466,21 @@ TEST_F(VulkanNativeRuntimeBuilderTest, ActiveSdrGuiAdmitsQualifiedHdr10SourceInt
           .qualifyRendererReconfigureBaseline = true,
       },
   });
+}
+
+TEST_F(VulkanNativeRuntimeBuilderTest, ShutdownAbandonsPreservedSurfaceVideoGuiActivation)
+{
+  JoinedScenarioObservations observations;
+  RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(JoinedScenarioConfiguration{
+      .mode = JoinedScenarioMode::NORMAL,
+      .videoAdmission = {
+          .qualifyNativeVideoAdmission = true,
+      },
+      .firstPresentation = {
+          .qualifyPreservedVideoGuiActivationAbandonment = true,
+      },
+  }, &observations);
+  EXPECT_TRUE(observations.preservedVideoGuiActivationAbandonmentQualified);
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,

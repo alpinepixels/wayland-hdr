@@ -24397,24 +24397,54 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
   }
 
   if (!CheckRuntimeOwnerThread() || !m_runtimeController || !reservation.IsValid() ||
-      !hostTicket.IsValid() || !hostTicket.presentation || !runtimeOutputScope ||
-      !runtimeOutputScope->IsValid() || hostTicket.candidate != &candidate ||
-      !candidate.IsActive() || m_runtimeController->CurrentExecutionRuntime() != &candidate ||
-      candidate.OwnerInstanceIdentity() != runtimeOutputScope->runtimeCandidateOwner ||
-      candidate.Generation() != runtimeOutputScope->runtimeGeneration ||
-      candidate.OutputPresentationTargetGeneration() !=
-          runtimeOutputScope->presentationGeneration.value ||
-      candidate.OutputPresentationTargetIdentity() != runtimeOutputScope->presentationIdentity ||
+      !hostTicket.IsValid() || !hostTicket.presentation)
+    return OutputActivationCommitGateResult::STALE;
+
+  // The execution-published VIDEO_GUI transition carries a sealed video authority,
+  // not a GUI-only RuntimeOutputCandidateScope. Abandon the exact pending transaction
+  // without requiring a renderable output (the first presentation may have failed).
+  const auto pending = m_runtimeController->PendingFirstPresentationAuthority();
+  if (!pending || pending->provenance != VulkanRuntimeGenerationController::
+                                          FirstPresentationProvenance::TRANSITION ||
+      pending->hostTicket != hostTicket ||
+      pending->reservation.correlation != reservation.correlation ||
+      pending->reservation.coordinator != reservation.coordinator ||
+      pending->plan != reservation.physicalPlan ||
+      pending->runtimeOutputCandidateScope != runtimeOutputScope ||
+      !m_runtimeController->IsPendingFirstPresentationAuthorityCurrent(*pending))
+    return OutputActivationCommitGateResult::STALE;
+
+  const bool guiOnly = runtimeOutputScope.has_value();
+  const auto& video = pending->videoOutputActivationAuthority;
+  if (guiOnly == video.has_value() ||
+      (guiOnly && !runtimeOutputScope->IsValid()) || (video && !video->IsValid()))
+    return OutputActivationCommitGateResult::STALE;
+
+  const auto targetGeneration = guiOnly ? runtimeOutputScope->presentationGeneration
+                                        : video->candidatePreparation.scope.presentationGeneration;
+  const auto& targetIdentity = guiOnly ? runtimeOutputScope->presentationIdentity
+                                       : video->candidatePreparation.scope.presentationIdentity;
+  const auto candidateOwner = guiOnly ? runtimeOutputScope->runtimeCandidateOwner
+                                      : video->candidatePreparation.scope.runtimeCandidateOwner;
+  const auto candidateGeneration = guiOnly ? runtimeOutputScope->runtimeGeneration
+                                           : video->candidatePreparation.scope.runtimeGeneration;
+
+  if (hostTicket.candidate != &candidate || !candidate.IsActive() ||
+      m_runtimeController->CurrentExecutionRuntime() != &candidate ||
+      candidate.OwnerInstanceIdentity() != candidateOwner ||
+      candidate.Generation() != candidateGeneration ||
+      candidate.OutputPresentationTargetGeneration() != targetGeneration.value ||
+      candidate.OutputPresentationTargetIdentity() != targetIdentity ||
+      candidate.OutputTransitionProvenance() != reservation.correlation ||
       reservation.physicalPlan.correlation != reservation.correlation ||
-      reservation.physicalPlan.requestGeneration != runtimeOutputScope->request.generation ||
+      (guiOnly && reservation.physicalPlan.requestGeneration != runtimeOutputScope->request.generation) ||
       reservation.physicalPlan.candidateRuntimeIdentity !=
           std::optional{PhysicalActivationRuntimeIdentity{candidate.OwnerInstanceIdentity(),
                                                           candidate.Generation()}})
     return OutputActivationCommitGateResult::STALE;
 
   const auto& ptaTicket = *hostTicket.presentation;
-  if (ptaTicket.generation != runtimeOutputScope->presentationGeneration ||
-      ptaTicket.identity != runtimeOutputScope->presentationIdentity ||
+  if (ptaTicket.generation != targetGeneration || ptaTicket.identity != targetIdentity ||
       !GetPresentationTargetAuthority().IsActivationTicketCurrent(ptaTicket))
     return OutputActivationCommitGateResult::STALE;
   const auto targets = GetPresentationTargetAuthority().Snapshot();
@@ -24431,7 +24461,7 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
 
   auto& service = GetVideoOutputTransitionService();
   auto ticket = service.PrepareOutputActivationAbandonment(
-      reservation, runtimeOutputScope->runtimeCandidateOwner);
+      reservation, candidateOwner);
   if (!ticket)
     return OutputActivationCommitGateResult::STALE;
 
@@ -24452,7 +24482,7 @@ CWinSystemWaylandVulkan::AbandonPostExecutionPhysicalActivation(
       LOGINFO,
       "PHYSICAL_ACTIVATION_ABANDON phase=VALIDATE result=EXACT request={} transition={} "
       "candidateRuntime={} candidatePta={} predecessorPta={}",
-      runtimeOutputScope->request.generation, reservation.correlation.transitionGeneration,
+      reservation.physicalPlan.requestGeneration, reservation.correlation.transitionGeneration,
       candidate.Generation(), ptaTicket.generation.value,
       ptaTicket.expectedActive ? ptaTicket.expectedActive->value : 0);
   const auto result =

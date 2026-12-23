@@ -2110,8 +2110,20 @@ VideoOutputCoordinator::PrepareActivationAbandonment(
     OutputTransitionCorrelation correlation) const noexcept
 {
   if (!correlation.IsValid() || !IsActivationTicketCurrent(activation) || !m_pending ||
-      Correlate(m_pending->transitionGeneration) != correlation ||
-      m_pending->state != PendingOutputState::PREVIOUS_SURFACE_DESTROYED ||
+      Correlate(m_pending->transitionGeneration) != correlation)
+    return std::nullopt;
+
+  if (m_pending->state == PendingOutputState::READY && !m_pending->destructiveActivation &&
+      !activation.activationAttemptGeneration && !activation.surfaceToken &&
+      activation.physicalActivationPlanGeneration != 0 && m_active && m_active->IsDrawable() &&
+      m_active->resources.surface && m_active->resources.surface->IsValid() &&
+      HasSamePhysicalOutputSurfaceContract(m_active->contracts.surface,
+                                          m_pending->contracts.surface))
+    return OutputCoordinatorActivationAbandonmentTicket{
+        correlation, activation, {}, m_pending->preparedResources,
+        m_active->ownerIdentity, m_active->resources.surface};
+
+  if (m_pending->state != PendingOutputState::PREVIOUS_SURFACE_DESTROYED ||
       !m_pending->destructiveActivation ||
       m_pending->destructiveActivation->generation == 0 ||
       m_pending->destructiveActivation->previousSurface != PreviousSurfaceDisposition::DESTROYED ||
@@ -2126,7 +2138,8 @@ VideoOutputCoordinator::PrepareActivationAbandonment(
     return std::nullopt;
 
   return OutputCoordinatorActivationAbandonmentTicket{
-      correlation, activation, *m_pending->destructiveActivation, m_pending->preparedResources};
+      correlation, activation, *m_pending->destructiveActivation, m_pending->preparedResources,
+      {}, std::nullopt};
 }
 
 bool VideoOutputCoordinator::IsActivationAbandonmentCurrent(
@@ -2134,14 +2147,6 @@ bool VideoOutputCoordinator::IsActivationAbandonmentCurrent(
 {
   if (!ticket.IsValid() || !IsActivationTicketCurrent(ticket.activation) || !m_pending ||
       Correlate(m_pending->transitionGeneration) != ticket.correlation ||
-      m_pending->state != PendingOutputState::PREVIOUS_SURFACE_DESTROYED ||
-      !m_pending->destructiveActivation ||
-      m_pending->destructiveActivation->generation != ticket.destructive.generation ||
-      m_pending->destructiveActivation->previousSurface != ticket.destructive.previousSurface ||
-      m_pending->destructiveActivation->terminalPreviousSurfaceToken !=
-          ticket.destructive.terminalPreviousSurfaceToken ||
-      m_pending->destructiveActivation->physicalActivationPlanGeneration !=
-          ticket.destructive.physicalActivationPlanGeneration ||
       m_pending->preparedResources.surface != ticket.preparedResources.surface ||
       m_pending->preparedResources.metadata.state != ticket.preparedResources.metadata.state ||
       m_pending->preparedResources.metadata.token != ticket.preparedResources.metadata.token ||
@@ -2160,10 +2165,25 @@ bool VideoOutputCoordinator::IsActivationAbandonmentCurrent(
            ticket.preparedResources.runtimeOutputTarget->token))
     return false;
 
-  return !m_active ||
-         (m_active->physicalAvailability ==
-              ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED &&
-          !m_active->resources.surface);
+  if (ticket.preservedOwner.IsValid())
+    return m_pending->state == PendingOutputState::READY && !m_pending->destructiveActivation &&
+           m_active && m_active->IsDrawable() && m_active->ownerIdentity == ticket.preservedOwner &&
+           m_active->resources.surface == ticket.preservedSurface &&
+           HasSamePhysicalOutputSurfaceContract(m_active->contracts.surface,
+                                               m_pending->contracts.surface);
+
+  return m_pending->state == PendingOutputState::PREVIOUS_SURFACE_DESTROYED &&
+         m_pending->destructiveActivation &&
+         m_pending->destructiveActivation->generation == ticket.destructive.generation &&
+         m_pending->destructiveActivation->previousSurface == ticket.destructive.previousSurface &&
+         m_pending->destructiveActivation->terminalPreviousSurfaceToken ==
+             ticket.destructive.terminalPreviousSurfaceToken &&
+         m_pending->destructiveActivation->physicalActivationPlanGeneration ==
+             ticket.destructive.physicalActivationPlanGeneration &&
+         (!m_active ||
+          (m_active->physicalAvailability ==
+               ActiveOutputRecord::PhysicalAvailability::PREVIOUS_SURFACE_DESTROYED &&
+           !m_active->resources.surface));
 }
 
 void VideoOutputCoordinator::CommitActivationAbandonmentAfterValidation(
@@ -2175,6 +2195,10 @@ void VideoOutputCoordinator::CommitActivationAbandonmentAfterValidation(
   // destroyed-predecessor recovery lane rather than pretending the predecessor is reusable.
   m_preparedActivation.reset();
   m_pending->preparedResources = {};
+  // Same-surface abandonment consumes candidate preparation but does not retire
+  // or reopen the physical predecessor. A new request must prepare fresh resources.
+  if (ticket.preservedOwner.IsValid())
+    m_pending->state = PendingOutputState::REQUESTED;
 }
 
 OutputCoordinatorResult VideoOutputCoordinator::FailPending(uint64_t transitionGeneration,
