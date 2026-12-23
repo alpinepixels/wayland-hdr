@@ -819,13 +819,15 @@ bool CWinSystemWayland::InitWindowSystem()
 
 
 #if defined(TARGET_LINUX) && defined(HAS_DBUS)
-  // Native mutation remains explicitly opt-in until joined production qualification.
-  // Never connect to the bus for either path on a qualified KWin session.
+  // Native Mutter display adaptation is on by default, as KWin output management is: a GNOME
+  // user has no reasonable way to discover an opt-in. KODI_MUTTER_NATIVE_ADAPTATION=0 disables
+  // mutation for troubleshooting. Never connect to the bus for either path on a qualified KWin
+  // session.
   const char* mutterProbe = std::getenv("KODI_MUTTER_READ_ONLY_PROBE");
   const char* mutterNative = std::getenv("KODI_MUTTER_NATIVE_ADAPTATION");
-  const bool mutterEnabled = mutterNative && std::string_view(mutterNative) == "1";
+  const bool mutterEnabled = !mutterNative || std::string_view(mutterNative) != "0";
   // Read-only observation is the output colour witness for HDR policy on Mutter, so it runs
-  // by default. Only native mutation stays opt-in. KODI_MUTTER_READ_ONLY_PROBE=0 disables it.
+  // by default. KODI_MUTTER_READ_ONLY_PROBE=0 disables it (native mutation still observes).
   const bool mutterObserve = !mutterProbe || std::string_view(mutterProbe) != "0";
   if ((mutterEnabled || mutterObserve) &&
       !m_kwinNativeConfigurationOwner)
