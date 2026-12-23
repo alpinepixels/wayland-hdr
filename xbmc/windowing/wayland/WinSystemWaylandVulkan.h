@@ -1223,6 +1223,9 @@ private:
   std::optional<KODI::RENDERING::VULKAN::VulkanRuntimeGenerationController::
                     FirstPresentationAuthority>
       m_claimedFirstPresentationAuthority;
+  // Diagnostic only: the exact reason the last linear SDR reservation was failed by the
+  // native-present issue hook. It has no authority over any decision.
+  const char* m_lastLinearSdrReservationFailure{};
   struct FinalShutdownFoundationAuthority
   {
     std::shared_ptr<KODI::RENDERING::VULKAN::VulkanRuntimeFoundation> foundation;

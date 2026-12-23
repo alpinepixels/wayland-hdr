@@ -14,6 +14,7 @@
 #include "ImageDescriptionPreparationWayland.h"
 #include "QualifiedOutputSurfaceTransition.h"
 
+#include <atomic>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -402,6 +403,11 @@ public:
   //! mutation; this never marshals unset_image_description(), which would discard it.
   [[nodiscard]] bool BindVulkanOwnedSdrDescriptionPresentation(
       const WaylandSdrPresentationBinding& binding);
+  //! Diagnostic only: reason the last Vulkan-owned SDR settlement was refused, or nullptr.
+  [[nodiscard]] const char* LastVulkanSdrSettlementRejection() const noexcept
+  {
+    return m_lastVulkanSdrSettlementRejection.load();
+  }
   [[nodiscard]] bool ReconcileVulkanOwnedSdrPresentation(
       const WaylandSdrPresentationBinding& binding, bool presented);
   [[nodiscard]] bool FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface);
@@ -560,6 +566,14 @@ private:
   //! Terminate only a reservation owned by the exact surface lifetime being removed.
   //! This releases its mutation ticket/lease without publishing an SDR transition.
   void TerminateVulkanOwnedSdrReservationForSurface(PresentationSurfaceIdentity surface);
+  //! The current output's lifetime ended (the compositor removed it from the surface or
+  //! withdrew its global). A reservation qualified against that exact output lifetime can never
+  //! settle; retire it exactly as a surface lifetime boundary does.
+  void TerminateVulkanOwnedSdrReservationForOutput(uint64_t outputLifetimeGeneration);
+  //! Shared lifetime-boundary retirement of the exact Vulkan-owned SDR reservation.
+  void TerminateVulkanOwnedSdrReservation(
+      const std::function<bool(const WaylandSdrUnsetOutputQualification&)>& boundaryOwns,
+      const char* boundary, uint64_t boundaryGeneration);
 #endif
 
   // Phase-12 uses Phase-9 liveness only to describe an exact unresolved
@@ -601,6 +615,8 @@ private:
   };
   [[nodiscard]] bool IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBinding& binding,
                                                    bool marshalUnset);
+  // Diagnostic only: why the last Vulkan-owned SDR settlement was refused. No authority.
+  std::atomic<const char*> m_lastVulkanSdrSettlementRejection{nullptr};
   std::optional<VulkanOwnedSdrTransition> m_vulkanOwnedSdrTransition;
   // Exact system-neutral successor and replacement qualification retained for
   // later platform-owner service; this is scheduling state, not output authority.

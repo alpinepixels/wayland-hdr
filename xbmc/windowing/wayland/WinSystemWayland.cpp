@@ -2063,6 +2063,11 @@ bool CWinSystemWayland::BindVulkanOwnedSdrDescriptionPresentation(
   return m_colorManager && m_colorManager->BindVulkanOwnedSdrDescriptionPresentation(binding);
 }
 
+const char* CWinSystemWayland::LastVulkanSdrSettlementRejection() const noexcept
+{
+  return m_colorManager ? m_colorManager->LastVulkanSdrSettlementRejection() : nullptr;
+}
+
 bool CWinSystemWayland::ReconcileVulkanOwnedSdrPresentation(
     const WaylandSdrPresentationBinding& binding, bool presented)
 {

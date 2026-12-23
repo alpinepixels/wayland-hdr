@@ -409,7 +409,14 @@ void VulkanWaylandSwapchain::Destroy() noexcept
         m_api.destroyFence(m_device, image.presentFence, nullptr);
     }
     if (m_swapchain != VK_NULL_HANDLE && m_api.destroySwapchain)
+    {
+      CLog::Log(LOGINFO,
+                "VULKAN_SWAPCHAIN state=DESTROYED surface_generation={} swapchain_generation={} "
+                "swapchain={}",
+                m_surfaceGeneration, m_swapchainGeneration,
+                static_cast<const void*>(m_swapchain));
       m_api.destroySwapchain(m_device, m_swapchain, nullptr);
+    }
   }
   m_images.clear();
   m_device = VK_NULL_HANDLE;

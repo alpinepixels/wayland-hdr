@@ -11915,6 +11915,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
   NativePresentationAttemptResult::SelectedPqOutputLineage selectedPqOutput;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> submittedVideoWorkTicket;
   std::optional<VulkanWaylandPresentOperation> nativePresentOperation;
+  const char* nativePresentRefusal{};
   const auto selectedPq = [&]() -> const VulkanCompletedPqOutput* {
     const auto* graph = runtime ? runtime->PqPresentationGraph() : nullptr;
     if (!graph)
@@ -12323,6 +12324,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                     const auto failLinearReservation = [this, surface](
                                                                            const char* reason)
                                     {
+                                      m_lastLinearSdrReservationFailure = reason;
                                       CLog::Log(LOGDEBUG,
                                                 "VULKAN-SDR-UNSET-PROBE result=RESERVATION_FAILED "
                                                 "reason={} representation=LINEAR_SDR surface={}",
@@ -12564,14 +12566,17 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                  &attachedDescriptionForPresent,
                                  &descriptionMarshalledForPresent,
                                  &descriptionPresentOperation, linearRuntime, linearFirstPresent,
-                                 linearDescriptionIdentity, runtime](
+                                 linearDescriptionIdentity, runtime, &nativePresentRefusal](
                                     const KODI::RENDERING::VULKAN::VulkanWaylandPresentOperationIdentity&
                                         presentOperation)
                                 {
                                   const auto descriptionTransition =
                                       m_pqSurfaceActivation.Transition();
                                   if (directHdrGui && !IsNativeGuiDescriptionCommitted(*runtime))
+                                  {
+                                    nativePresentRefusal = "DIRECT_HDR_GUI_DESCRIPTION_NOT_COMMITTED";
                                     return false;
+                                  }
                                   // Revalidate this exact commit's surface-description owner at
                                   // issue. A linear first present must carry its own marshalled
                                   // description; any other linear present needs its (or an
@@ -12589,7 +12594,21 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                              : !descriptionTransition &&
                                                    IsLinearSdrDescriptionCommitted(*runtime));
                                     if (!descriptionOwnsCommit)
+                                    {
+                                      nativePresentRefusal =
+                                          !linearDescriptionIdentity
+                                              ? "LINEAR_DESCRIPTION_IDENTITY_ABSENT"
+                                          : !linearFirstPresent
+                                              ? (descriptionTransition
+                                                     ? "LINEAR_DESCRIPTION_TRANSITION_PENDING"
+                                                     : "LINEAR_DESCRIPTION_NOT_COMMITTED")
+                                          : !descriptionTransition
+                                              ? "LINEAR_FIRST_TRANSITION_ABSENT"
+                                          : *descriptionTransition != *linearDescriptionIdentity
+                                              ? "LINEAR_FIRST_TRANSITION_MISMATCH"
+                                              : "LINEAR_FIRST_PRESENT_NOT_ADMITTED";
                                       return false;
+                                    }
                                   }
                                   if (descriptionTransition &&
                                       m_pqSurfaceActivation.Phase() ==
@@ -12605,10 +12624,19 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                         WaylandCandidateImageDescriptionAttachmentState::MARSHALLED;
                                     descriptionPresentOperation = presentOperation;
                                   }
-                                  return !firstCandidatePresentation ||
-                                         (isExactFirstCandidateSdrOutputReady() &&
-                                          prepareSdrForIssue(presentOperation,
-                                                             sdrPresentationBinding));
+                                  if (!firstCandidatePresentation)
+                                    return true;
+                                  if (!isExactFirstCandidateSdrOutputReady())
+                                  {
+                                    nativePresentRefusal = "FIRST_CANDIDATE_SDR_OUTPUT_NOT_READY";
+                                    return false;
+                                  }
+                                  if (!prepareSdrForIssue(presentOperation, sdrPresentationBinding))
+                                  {
+                                    nativePresentRefusal = "SDR_ISSUE_PREPARATION_REJECTED";
+                                    return false;
+                                  }
+                                  return true;
                                 };
                             VulkanWaylandNativeFeedbackOwner feedbackOwner;
                             if (!firstCandidatePresentation)
@@ -12722,6 +12750,7 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
                                       static_cast<void>(CancelUncommittedPresentationFeedback(presentationFeedbackId));
                                   };
                             }
+                            m_lastLinearSdrReservationFailure = nullptr;
                             auto outcome = runtime->PresentCompletedOutputForPresentationTarget(
                               presentationTarget->generation, presentationTarget->identity,
                               presentationFeedbackId, videoPermit,
@@ -13046,8 +13075,15 @@ CWinSystemWaylandVulkan::AttemptNativePresentation(const NativePresentationAttem
         {
           CLog::Log(LOGERROR,
                     "VULKAN-LINEAR-SDR-ACTIVATION phase=FIRST_PRESENT_FAILED nativePresent={} "
+                    "refusal={} reservationFailure={} settlementRejection={} activationPhase={} "
                     "status={} vkResult={} enqueue={} swapchainGeneration={} feedbackId={}",
                     nativePresentOperation.has_value(),
+                    nativePresentRefusal ? nativePresentRefusal : "NONE",
+                    m_lastLinearSdrReservationFailure ? m_lastLinearSdrReservationFailure
+                                                      : "NONE",
+                    LastVulkanSdrSettlementRejection() ? LastVulkanSdrSettlementRejection()
+                                                       : "NONE",
+                    static_cast<int>(m_pqSurfaceActivation.Phase()),
                     nativePresentOperation ? static_cast<int>(nativePresentOperation->status) : -1,
                     nativePresentOperation ? static_cast<int>(nativePresentOperation->result) : 0,
                     nativePresentOperation ? static_cast<int>(nativePresentOperation->enqueue)

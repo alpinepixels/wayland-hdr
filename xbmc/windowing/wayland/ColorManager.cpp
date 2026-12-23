@@ -58,6 +58,13 @@
 
 using namespace KODI::WINDOWING::WAYLAND;
 
+namespace
+{
+// Diagnostic only: the clause that last made a Vulkan-owned SDR transition's current
+// qualification invalid. It has no authority over any decision.
+std::atomic<const char*> g_lastSdrCurrentQualificationMismatch{nullptr};
+} // namespace
+
 bool CWaylandIdleSdrRecoveryState::Retain(
     const KODI::VIDEO::CurrentOutputAuthorizationCommand& command,
     uint64_t qualification)
@@ -1767,8 +1774,14 @@ bool CColorManager::SetOutput(uint32_t outputGlobalName, const wayland::output_t
 
 bool CColorManager::UnsetOutput(uint32_t outputGlobalName)
 {
-  m_currentActivationAuthorizationState->Clear();
   const auto previous = m_currentOutputCapabilityQueryState->GetSnapshot();
+  // An output lifetime boundary ends every SDR reservation qualified against that exact output,
+  // as a surface lifetime boundary does. Mutter replaces the output during a refresh change; the
+  // output-change invalidation below requalifies the transition against its successor.
+  if (previous.outputLifetimeGeneration != 0 &&
+      (outputGlobalName == 0 || previous.outputGlobalName == outputGlobalName))
+    TerminateVulkanOwnedSdrReservationForOutput(previous.outputLifetimeGeneration);
+  m_currentActivationAuthorizationState->Clear();
   if (!m_currentOutputCapabilityQueryState->ClearOutput(outputGlobalName))
     return false;
 
@@ -1894,28 +1907,49 @@ void CColorManager::TerminateVulkanOwnedSdrReservationForSurface(
 {
   if (!surface.IsValid())
     return;
+  TerminateVulkanOwnedSdrReservation(
+      [surface](const WaylandSdrUnsetOutputQualification& desired)
+      { return desired.surfaceIdentity == surface; },
+      "surface", surface.generation);
+}
 
+void CColorManager::TerminateVulkanOwnedSdrReservationForOutput(uint64_t outputLifetimeGeneration)
+{
+  if (outputLifetimeGeneration == 0)
+    return;
+  TerminateVulkanOwnedSdrReservation(
+      [outputLifetimeGeneration](const WaylandSdrUnsetOutputQualification& desired)
+      { return desired.outputLifetimeGeneration == outputLifetimeGeneration; },
+      "output", outputLifetimeGeneration);
+}
+
+void CColorManager::TerminateVulkanOwnedSdrReservation(
+    const std::function<bool(const WaylandSdrUnsetOutputQualification&)>& boundaryOwns,
+    const char* boundary, uint64_t boundaryGeneration)
+{
   std::unique_lock lock(m_vulkanSdrTransitionMutex);
   if (!m_vulkanOwnedSdrTransition ||
-      m_vulkanOwnedSdrTransition->lease.qualification.desired.surfaceIdentity != surface)
+      !boundaryOwns(m_vulkanOwnedSdrTransition->lease.qualification.desired))
     return;
 
   const auto lease = m_vulkanOwnedSdrTransition->lease;
   const auto command = lease.qualification.command;
   const uint64_t ticketId = m_vulkanOwnedSdrTransition->ticketId;
 
-  // If the native unset was issued, or was in its synchronous native call when teardown began,
-  // close the already-begun mutation as failed. Surface destruction is not evidence that the
-  // output transition committed. For an unissued reservation there is no ticket to complete.
+  // If the native unset was issued, or was in its synchronous native call when the boundary was
+  // reached, close the already-begun mutation as failed. Neither surface destruction nor output
+  // replacement is evidence that the output transition committed. For an unissued reservation
+  // there is no ticket to complete.
   if (ticketId != 0)
   {
     const auto completion = m_activationMutationTicketTracker->Complete(ticketId, false);
     if (completion.outcome != WaylandActivationMutationOutcome::MUTATION_FAILED)
     {
       CLog::LogF(LOGERROR,
-                 "WAYLAND-SDR-TRANSITION surface termination could not complete exact mutation "
-                 "ticket={} surface={} outcome={}",
-                 ticketId, surface.generation, static_cast<int>(completion.outcome));
+                 "WAYLAND-SDR-TRANSITION {} termination could not complete exact mutation "
+                 "ticket={} {}={} outcome={}",
+                 boundary, ticketId, boundary, boundaryGeneration,
+                 static_cast<int>(completion.outcome));
       return;
     }
   }
@@ -1923,14 +1957,19 @@ void CColorManager::TerminateVulkanOwnedSdrReservationForSurface(
   if (!m_activeOutputTransactionCoordinator->ReleaseSdrTransitionLease(lease))
   {
     CLog::LogF(LOGERROR,
-               "WAYLAND-SDR-TRANSITION surface termination could not release exact lease "
-               "surface={} mailbox={} qualification={}",
-               surface.generation, command.mailboxGeneration,
+               "WAYLAND-SDR-TRANSITION {} termination could not release exact lease "
+               "{}={} mailbox={} qualification={}",
+               boundary, boundary, boundaryGeneration, command.mailboxGeneration,
                command.qualificationGeneration);
     return;
   }
 
   m_vulkanOwnedSdrTransition.reset();
+  CLog::Log(LOGINFO,
+            "WAYLAND-SDR-TRANSITION result=RETIRED_AT_LIFETIME_BOUNDARY boundary={} "
+            "generation={} mailbox={} qualification={} mutationBegun={}",
+            boundary, boundaryGeneration, command.mailboxGeneration,
+            command.qualificationGeneration, ticketId != 0);
   std::function<void(const KODI::VIDEO::CurrentOutputAuthorizationCommand&, bool)> idleCompletion;
   {
     std::scoped_lock callbackLock(m_idleSdrCompletionMutex);
@@ -2523,18 +2562,32 @@ void CColorManager::ScheduleQualifiedSdrTransition(
         const auto currentAuthorization = authorizationState->GetSnapshot();
         const auto currentPresentationTarget = restorationTarget->GetPresentationTarget();
         const auto& desiredIdentity = qualification.desired;
-        if (!surfaceSnapshot.currentRequest || !currentAuthorization || !currentPresentationTarget ||
-            surfaceSnapshot.lastMailboxRequestGeneration !=
-                desiredIdentity.surfaceMailboxRequestGeneration ||
-            ownerSnapshot.surfaceLifetimeToken != desiredIdentity.surfaceLifetimeToken ||
-            ownerSnapshot.bindingGeneration != desiredIdentity.bindingGeneration ||
-            outputSnapshot.outputLifetimeGeneration != desiredIdentity.outputLifetimeGeneration ||
-            currentPresentationTarget->first != desiredIdentity.surfaceIdentity ||
-            currentPresentationTarget->second != desiredIdentity.drawable ||
-            !SameActivationAuthorization(*currentAuthorization, desiredIdentity.authorization) ||
-            !SameActivationAuthorization(surfaceSnapshot.currentRequest->authorization,
-                                         desiredIdentity.authorization))
+        const char* mismatch =
+            !surfaceSnapshot.currentRequest ? "SURFACE_REQUEST_ABSENT"
+            : !currentAuthorization ? "AUTHORIZATION_ABSENT"
+            : !currentPresentationTarget ? "PRESENTATION_TARGET_ABSENT"
+            : surfaceSnapshot.lastMailboxRequestGeneration !=
+                      desiredIdentity.surfaceMailboxRequestGeneration
+                ? "SURFACE_MAILBOX_GENERATION"
+            : ownerSnapshot.surfaceLifetimeToken != desiredIdentity.surfaceLifetimeToken
+                ? "SURFACE_LIFETIME"
+            : ownerSnapshot.bindingGeneration != desiredIdentity.bindingGeneration
+                ? "BINDING_GENERATION"
+            : outputSnapshot.outputLifetimeGeneration != desiredIdentity.outputLifetimeGeneration
+                ? "OUTPUT_LIFETIME"
+            : currentPresentationTarget->first != desiredIdentity.surfaceIdentity
+                ? "PRESENTATION_SURFACE"
+            : currentPresentationTarget->second != desiredIdentity.drawable
+                ? "PRESENTATION_DRAWABLE"
+            : !SameActivationAuthorization(*currentAuthorization, desiredIdentity.authorization)
+                ? "CURRENT_AUTHORIZATION"
+            : !SameActivationAuthorization(surfaceSnapshot.currentRequest->authorization,
+                                           desiredIdentity.authorization)
+                ? "REQUEST_AUTHORIZATION"
+                : nullptr;
+        if (mismatch)
         {
+          g_lastSdrCurrentQualificationMismatch.store(mismatch);
           return WaylandSdrTransitionQualification{};
         }
         return qualification;
@@ -3717,37 +3770,83 @@ bool CColorManager::BindVulkanOwnedSdrDescriptionPresentation(
   return IssueVulkanOwnedSdrSettlement(binding, false);
 }
 
+namespace
+{
+// Diagnostic only: names the first qualification field that no longer matches the lease.
+const char* DescribeSdrLeaseRejection(const WaylandSdrTransitionQualification& lease,
+                                      const WaylandSdrTransitionQualification& current) noexcept
+{
+  if (!current.IsValid())
+  {
+    const char* const mismatch = g_lastSdrCurrentQualificationMismatch.load();
+    return mismatch ? mismatch : "LEASE_CURRENT_QUALIFICATION_INVALID";
+  }
+  if (lease.command.mailboxGeneration != current.command.mailboxGeneration)
+    return "LEASE_STALE_MAILBOX_GENERATION";
+  if (lease.command.qualificationGeneration != current.command.qualificationGeneration)
+    return "LEASE_STALE_QUALIFICATION_GENERATION";
+  if (lease.command.policy.displayGeneration != current.command.policy.displayGeneration)
+    return "LEASE_STALE_DISPLAY_GENERATION";
+  if (lease.command.policy.settingsGeneration != current.command.policy.settingsGeneration)
+    return "LEASE_STALE_SETTINGS_GENERATION";
+  if (lease.command.policy.rendererGeneration != current.command.policy.rendererGeneration)
+    return "LEASE_STALE_RENDERER_GENERATION";
+  if (lease.desired.outputLifetimeGeneration != current.desired.outputLifetimeGeneration)
+    return "LEASE_STALE_OUTPUT_LIFETIME";
+  if (lease.desired.bindingGeneration != current.desired.bindingGeneration)
+    return "LEASE_STALE_BINDING_GENERATION";
+  if (lease.desired.surfaceMailboxRequestGeneration !=
+          current.desired.surfaceMailboxRequestGeneration ||
+      lease.desired.surfaceLifetimeToken != current.desired.surfaceLifetimeToken ||
+      lease.desired.surfaceIdentity != current.desired.surfaceIdentity ||
+      lease.desired.drawable != current.desired.drawable)
+    return "LEASE_STALE_SURFACE";
+  if (!SameWaylandSdrTransitionQualification(lease, current))
+    return "LEASE_STALE_AUTHORIZATION_OR_PREDECESSOR";
+  return "LEASE_COORDINATOR_STATE";
+}
+
+bool RejectVulkanSdrSettlement(std::atomic<const char*>& slot, const char* reason) noexcept
+{
+  slot.store(reason);
+  return false;
+}
+} // namespace
+
 bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBinding& binding,
                                                   bool marshalUnset)
 {
+  m_lastVulkanSdrSettlementRejection.store(nullptr);
   std::unique_lock lock(m_vulkanSdrTransitionMutex);
   if (!m_vulkanRuntimeOwnsSurfaceTransaction || !binding.IsValid() ||
       !m_vulkanOwnedSdrTransition)
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "TRANSACTION_OR_TRANSITION_ABSENT");
   auto& pending = *m_vulkanOwnedSdrTransition;
   const auto& desired = pending.lease.qualification.desired;
   if (binding.surface != desired.surfaceIdentity ||
       binding.targetIdentity.drawable != desired.drawable ||
       binding.targetIdentity.surface != desired.surfaceIdentity)
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "BINDING_TARGET_MISMATCH");
   const auto current = pending.currentQualification ? pending.currentQualification()
                                                    : WaylandSdrTransitionQualification{};
   if (!pending.unsetIssued &&
       !m_activeOutputTransactionCoordinator->ValidateSdrTransitionLease(pending.lease, current))
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection,
+                                     DescribeSdrLeaseRejection(pending.lease.qualification,
+                                                               current));
 
   // Once the unset has been issued, its first associated presentation remains the sole
   // settlement witness until PRESENTED or DISCARDED feedback arrives. Do not move that authority
   // to every newer SDR frame while the compositor is still resolving the original submission.
   if (pending.unsetIssued && pending.binding && *pending.binding != binding)
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "ISSUED_WITNESS_HELD");
 
   if (pending.binding && *pending.binding != binding)
   {
     if (!pending.unsetIssued ||
         !m_activeOutputTransactionCoordinator->ClearSdrTransitionPresentationBinding(
             pending.lease, *pending.binding))
-      return false;
+      return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "BINDING_REPLACEMENT_REFUSED");
     pending.binding.reset();
   }
   if (!m_activeOutputTransactionCoordinator->BindSdrTransitionPresentation(
@@ -3757,7 +3856,7 @@ bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBi
     // path after command supersession. Never issue another unset or
     // restore logical authority to its obsolete command.
     if (!pending.unsetIssued || pending.unsetInProgress)
-      return false;
+      return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "COORDINATOR_BIND_REFUSED");
 
     const auto ticket =
         m_activationMutationTicketTracker->GetSnapshot(pending.ticketId);
@@ -3766,7 +3865,7 @@ bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBi
         ticket->operation != WaylandActivationMutationOperation::SDR_UNSET_TRANSITION ||
         !m_activeOutputTransactionCoordinator->BindSupersededSdrSettlementPresentation(
             pending.lease, pending.ticketId, binding))
-      return false;
+      return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "SUPERSEDED_SETTLEMENT_REFUSED");
 
   }
 
@@ -3786,13 +3885,13 @@ bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBi
                                                              binding.targetIdentity.drawable);
       lock.lock();
       if (!m_vulkanOwnedSdrTransition || m_vulkanOwnedSdrTransition->ticketId != ticketId)
-        return false;
+        return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "TRANSITION_REPLACED_DURING_UNSET");
       if (!unset)
       {
         static_cast<void>(
             m_activeOutputTransactionCoordinator->ClearSdrTransitionPresentationBinding(lease,
                                                                                          binding));
-        return false;
+        return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "UNSET_REMARSHAL_FAILED");
       }
       m_vulkanOwnedSdrTransition->issuedRepresentation = WaylandSdrSurfaceRepresentation::UNSET;
       m_vulkanOwnedSdrTransition->binding = binding;
@@ -3811,14 +3910,14 @@ bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBi
   {
     static_cast<void>(m_activeOutputTransactionCoordinator->ClearSdrTransitionPresentationBinding(
         pending.lease, binding));
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "MUTATION_CLAIM_REFUSED");
   }
   const auto begin = m_activationMutationTicketTracker->BeginMutation(claim.ticketId);
   if (begin.outcome != WaylandActivationMutationOutcome::MUTATION_BEGUN)
   {
     static_cast<void>(m_activeOutputTransactionCoordinator->ClearSdrTransitionPresentationBinding(
         pending.lease, binding));
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "MUTATION_BEGIN_REFUSED");
   }
   pending.ticketId = claim.ticketId;
   pending.binding = binding;
@@ -3843,7 +3942,7 @@ bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBi
   lock.lock();
   if (!m_vulkanOwnedSdrTransition ||
       m_vulkanOwnedSdrTransition->ticketId != claim.ticketId)
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "TRANSITION_REPLACED_AFTER_UNSET");
   auto& currentPending = *m_vulkanOwnedSdrTransition;
   if (!unsetIssued)
   {
@@ -3852,7 +3951,7 @@ bool CColorManager::IssueVulkanOwnedSdrSettlement(const WaylandSdrPresentationBi
     static_cast<void>(m_activeOutputTransactionCoordinator->ReleaseSdrTransitionLease(
         lease));
     m_vulkanOwnedSdrTransition.reset();
-    return false;
+    return RejectVulkanSdrSettlement(m_lastVulkanSdrSettlementRejection, "UNSET_FAILED");
   }
   currentPending.unsetInProgress = false;
   currentPending.unsetIssued = true;

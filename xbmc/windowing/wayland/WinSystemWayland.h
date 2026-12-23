@@ -531,6 +531,7 @@ protected:
       const WaylandSdrPresentationBinding& binding);
   [[nodiscard]] bool BindVulkanOwnedSdrDescriptionPresentation(
       const WaylandSdrPresentationBinding& binding);
+  [[nodiscard]] const char* LastVulkanSdrSettlementRejection() const noexcept;
   [[nodiscard]] bool ReconcileVulkanOwnedSdrPresentation(
       const WaylandSdrPresentationBinding& binding, bool presented);
   [[nodiscard]] bool FailVulkanOwnedSdrReservation(PresentationSurfaceIdentity surface);
