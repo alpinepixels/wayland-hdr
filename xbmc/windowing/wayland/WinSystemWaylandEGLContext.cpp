@@ -1020,6 +1020,11 @@ void CWinSystemWaylandEGLContext::PresentFrame(bool rendered)
                 ? currentGeometry->drawableGeneration->value
                 : 0;
         m_eglContext.SubmitPendingDamageRegions(currentDrawableGeneration);
+        // The frame callback is this swap's pacing permission, as it is for the Vulkan
+        // presenter: request it now so it rides on the commit eglSwapBuffers performs.
+        // PrepareFramePresentation(true, false) does not arm one, and with no callback
+        // outstanding the next pass is admitted at once and swaps again (swap interval 0).
+        ArmFrameCallbackForNativePresentation();
         const bool swapResult = m_eglContext.TrySwapBuffers();
         if (!swapResult)
         {
