@@ -3874,7 +3874,14 @@ void VulkanRuntimeGenerationController::RevokeStagedSuccessor(const char* reason
     staged.executionHandedOff = false;
     staged.executionPredecessorRecord.reset();
   }
-  if (staged.candidatePublicationAttempted && staged.candidate)
+  // A candidate named by a runtime output request already had its exact SURFACE and
+  // RUNTIME_OUTPUT_TARGET owners registered by the output authority under that request's
+  // correlation, even if this controller never attempted publication. Revocation releases
+  // those owners exactly as a revoked publication does; otherwise they stay PREPARED and the
+  // stale candidate's host retirement can never become terminal.
+  if (staged.candidate &&
+      (staged.candidatePublicationAttempted ||
+       staged.candidate->OutputTransitionProvenance().has_value()))
   {
     m_host.CancelCandidatePublication(*staged.candidate);
     staged.candidatePublicationAttempted = false;
