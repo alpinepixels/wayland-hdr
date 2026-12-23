@@ -4349,6 +4349,20 @@
             <formatlabel>14047</formatlabel>
           </control>
         </setting>
+        <setting id="lookandfeel.classicskincolours" type="boolean" label="40946" help="40947">
+          <requirement>
+            <and>
+              <condition>HAVE_WAYLAND</condition>
+              <condition>HAVE_LIBPLACEBO</condition>
+            </and>
+          </requirement>
+          <level>2</level>
+          <default>true</default>
+          <control type="toggle" />
+          <dependencies>
+            <dependency type="visible" on="property" name="integratedwaylandvulkan">true</dependency>
+          </dependencies>
+        </setting>
         <setting id="lookandfeel.stereostrength" type="integer" label="36550" help="36551">
           <level>2</level>
           <default>5</default>

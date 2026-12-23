@@ -176,7 +176,7 @@ VulkanCompositionRequest VulkanCompositionFrameExecutor::MakeRequest() const noe
                 m_input.guiSignalEnvelope};
   }
   return {video, guiInput, output, m_input.descriptors, m_input.videoPlacement, m_input.mode,
-          m_input.compositionMode, m_input.guiReferenceWhiteNits};
+          m_input.compositionMode, m_input.guiReferenceWhiteNits, m_input.linearFp16Output};
 }
 
 bool VulkanCompositionFrameExecutor::HasVideoReadLease() const noexcept

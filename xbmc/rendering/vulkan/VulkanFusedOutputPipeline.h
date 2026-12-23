@@ -42,6 +42,7 @@ struct VulkanFusedOutputPushConstants
   float videoRect[4]{};
   float sourceRect[4]{};
   float guiToWorking[9]{};
+  // Bit 0: HDR linear BT.2020; bit 1: classic skin colours.
   uint32_t hdrMode{};
   float guiWhiteScale{1.0F};
   uint32_t rotationDegrees{};

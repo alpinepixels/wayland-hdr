@@ -25900,6 +25900,17 @@ msgctxt "#40945"
 msgid "Kodi could not save the rendering GPU preference, so it will not restart. Check that the settings file is writable."
 msgstr ""
 
+#: system/settings/settings.xml
+msgctxt "#40946"
+msgid "Classic skin colours"
+msgstr ""
+
+#. Help text for setting "Classic skin colours" of label #40946
+#: system/settings/settings.xml
+msgctxt "#40947"
+msgid "Keeps skins looking the way their authors designed them when the interface is rendered in high precision (linear FP16 output), with deep blacks and the original contrast. Turn off to show the interface without this adjustment. Video is not affected. Applies immediately."
+msgstr ""
+
 # 39912 to 39949 are reserved for language formatting
 
 #empty strings from id 39950 to 39999

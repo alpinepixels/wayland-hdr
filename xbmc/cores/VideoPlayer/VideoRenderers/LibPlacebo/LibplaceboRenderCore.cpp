@@ -8,12 +8,14 @@
 #include "LibplaceboRenderParamsBuilder.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
+#include "rendering/vulkan/VulkanGuiLegacyAppearance.h"
 #include "utils/VideoDiagnosticControl.h"
 #include "utils/log.h"
 
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <string>
 #include <utility>
 
 #include <libplacebo/shaders/colorspace.h>
@@ -22,6 +24,7 @@ namespace KODI::VIDEO::LIBPLACEBO
 {
 namespace
 {
+namespace Vulkan = KODI::RENDERING::VULKAN;
 // Each strip is disjoint from the video rectangle and the other strips. The
 // existing output and GUI texture ownership remains with the render transaction.
 // A transparent GUI pixel over black produces opaque black; premultiplied GUI
@@ -82,20 +85,47 @@ bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompo
     white.data = &whiteScale;
     white.dynamic = true;
     shader.description = "Kodi G3 linear GUI over black border";
+    const std::string sample = "vec4 gui = textureLod(kodiBorderGui, kodiBorderUv, 0.0);\n";
 #define KODI_BORDER_PQ_BODY \
-        "vec3 gui = textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb;\n" \
-        "vec3 mapped = vec3(dot(vec3(0.6274040,0.3292820,0.0433136),gui),\n" \
-        "                   dot(vec3(0.0690970,0.9195400,0.0113620),gui),\n" \
-        "                   dot(vec3(0.0163916,0.0880132,0.8955950),gui)) * kodiBorderWhiteScale;\n" \
+        "vec4 gui = textureLod(kodiBorderGui, kodiBorderUv, 0.0);\n" \
+        "vec3 mapped = vec3(dot(vec3(0.6274040,0.3292820,0.0433136),gui.rgb),\n" \
+        "                   dot(vec3(0.0690970,0.9195400,0.0113620),gui.rgb),\n" \
+        "                   dot(vec3(0.0163916,0.0880132,0.8955950),gui.rgb)) * kodiBorderWhiteScale;\n" \
         "const float kodiJoinedPqMax = 10000.0 / 203.0;\n" \
         "if (any(isnan(mapped)) || any(isinf(mapped)))\n" \
         "  mapped = vec3(kodiJoinedPqMax, 0.0, kodiJoinedPqMax);\n" \
         "else mapped = clamp(mapped, vec3(0.0), vec3(kodiJoinedPqMax));\n"
     // Native linear HDR stores the same bounded signal as absolute linear (1.0 = 10000 cd/m2).
-    shader.body = linearHdr ? KODI_BORDER_PQ_BODY "color = vec4(mapped * (203.0 / 10000.0), 1.0);"
-                  : pq      ? KODI_BORDER_PQ_BODY "color = vec4(mapped, 1.0);"
-                            : "color = vec4(textureLod(kodiBorderGui, kodiBorderUv, 0.0).rgb, 1.0);";
+    std::string shaderBody =
+        linearHdr ? KODI_BORDER_PQ_BODY "color = vec4(mapped * (203.0 / 10000.0), 1.0);"
+        : pq      ? KODI_BORDER_PQ_BODY "color = vec4(mapped, 1.0);"
+                  : "vec4 gui = textureLod(kodiBorderGui, kodiBorderUv, 0.0);\n"
+                    "color = vec4(gui.rgb, 1.0);";
 #undef KODI_BORDER_PQ_BODY
+    const bool legacyAppearance = input.destinationTransfer == PL_COLOR_TRC_LINEAR &&
+                                  Vulkan::GetVulkanGuiLegacyAppearance();
+    if (legacyAppearance)
+    {
+      if (shaderBody.compare(0, sample.size(), sample) != 0)
+        return false;
+      const std::string transform =
+          "if (!(gui.a > 0.0) || gui.a > 1.0)\n"
+          "  gui = vec4(0.0);\n"
+          "else\n"
+          "{\n"
+          "  float kodiAlpha = gui.a;\n"
+          "  vec3 kodiStraight = gui.rgb / kodiAlpha;\n"
+          "  vec3 kodiLinear = clamp(kodiStraight, vec3(0.0), vec3(1.0));\n"
+          "  vec3 kodiEncoded = clamp(pow(kodiLinear / vec3(0.870310545), vec3(1.0 / 2.4)) - "
+          "vec3(0.0595848374), vec3(0.0), vec3(1.0));\n"
+          "  vec3 kodiTransformed = pow(kodiEncoded, vec3(2.2));\n"
+          "  kodiTransformed = mix(kodiTransformed, vec3(1.0), step(vec3(1.0), kodiStraight));\n"
+          "  gui.rgb = kodiTransformed * kodiAlpha;\n"
+          "}\n";
+      shaderBody.insert(sample.size(), transform);
+      shader.description = "Kodi G3 legacy appearance GUI over black border";
+    }
+    shader.body = shaderBody.c_str();
     if (pq)
     {
       shader.variables = &white;
@@ -125,6 +155,9 @@ bool RenderLinearCanvasBorders(pl_dispatch dispatch, const LibplaceboLinearCompo
     params.rect = strip;
     if (!pl_dispatch_finish(dispatch, &params))
       return false;
+    if (legacyAppearance)
+      Vulkan::LogVulkanGuiLegacyAppearanceActivation(
+          Vulkan::VulkanGuiLegacyAppearanceRoute::JOINED_BORDER);
   }
   return true;
 }

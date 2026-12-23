@@ -35,6 +35,7 @@
 #include "resources/LocalizeStrings.h"
 #include "windowing/WinSystem.h"
 #include "rendering/GraphicsSessionAuthority.h"
+#include "rendering/vulkan/VulkanGuiLegacyAppearance.h"
 #include "messaging/ApplicationMessenger.h"
 #include "messaging/helpers/DialogHelper.h"
 #include "utils/StringUtils.h"
@@ -181,6 +182,7 @@ void CApplicationSettingsHandling::RegisterSettings()
                                        CSettings::SETTING_LOOKANDFEEL_SKINTHEME,
                                        CSettings::SETTING_LOOKANDFEEL_SKINCOLORS,
                                        CSettings::SETTING_LOOKANDFEEL_SKINZOOM,
+                                       CSettings::SETTING_LOOKANDFEEL_CLASSICSKINCOLOURS,
                                        CSettings::SETTING_MUSICPLAYER_REPLAYGAINPREAMP,
                                        CSettings::SETTING_MUSICPLAYER_REPLAYGAINNOGAINPREAMP,
                                        CSettings::SETTING_MUSICPLAYER_REPLAYGAINTYPE,
@@ -263,6 +265,17 @@ void CApplicationSettingsHandling::OnSettingChanged(const std::shared_ptr<const 
         std::static_pointer_cast<const CSettingString>(setting)->GetValue());
   else if (settingId == CSettings::SETTING_VIDEOSCREEN_VULKANRENDERDEVICE)
     HandleRenderDevicePreferenceUpdate(setting);
+  else if (settingId == CSettings::SETTING_LOOKANDFEEL_CLASSICSKINCOLOURS)
+  {
+    // The transform is applied when the completed GUI is composited, so the next
+    // composition uses the new value. Republish the whole GUI so a quiet screen is
+    // composited again; no swapchain, metadata or decoder change is involved.
+    KODI::RENDERING::VULKAN::SetVulkanGuiLegacyAppearanceSetting(
+        std::static_pointer_cast<const CSettingBool>(setting)->GetValue());
+    auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+    windowManager.MarkDirty();
+    windowManager.RequestGuiPublication();
+  }
   else if (settingId == CSettings::SETTING_VIDEOSCREEN_GUIOUTPUTMODE)
     ApplyGuiOutputModePreference();
   else if (settingId == CSettings::SETTING_VIDEOSCREEN_FAKEFULLSCREEN)
@@ -434,6 +447,17 @@ bool CApplicationSettingsHandling::OnSettingUpdate(const std::shared_ptr<CSettin
 #endif
 
   return false;
+}
+
+void CApplicationSettingsHandling::OnSettingsLoaded()
+{
+  // Settings are loaded (startup or profile switch): hand the current value to the
+  // GUI compositor, which otherwise keeps the setting default.
+  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
+  const auto settings = settingsComponent ? settingsComponent->GetSettings() : nullptr;
+  if (settings)
+    KODI::RENDERING::VULKAN::SetVulkanGuiLegacyAppearanceSetting(
+        settings->GetBool(CSettings::SETTING_LOOKANDFEEL_CLASSICSKINCOLOURS));
 }
 
 bool CApplicationSettingsHandling::Load(const TiXmlNode* settings)

@@ -1,5 +1,6 @@
 #include "rendering/vulkan/VulkanCompositionColor.h"
 #include "rendering/vulkan/VulkanCompositionPrimitive.h"
+#include "rendering/vulkan/VulkanGuiLegacyAppearance.h"
 #include "rendering/vulkan/VulkanQualificationShaders.h"
 #include "rendering/vulkan/test/VulkanTestFixtureHelpers.h"
 
@@ -283,6 +284,41 @@ TEST_F(VulkanCompositionPrimitiveTest, HdrUsesOnlyTheDeclaredBt709ToBt2020Matrix
     EXPECT_FLOAT_EQ(recordState.constants.guiToWorking[i], BT709_TO_BT2020_LINEAR[i]);
 }
 
+TEST_F(VulkanCompositionPrimitiveTest, LegacyAppearancePushContractFollowsOutputGate)
+{
+  auto pipeline = MakePipeline();
+  ASSERT_TRUE(pipeline);
+  const bool enabled = GetVulkanGuiLegacyAppearance();
+  auto request = Request();
+  request.linearFp16Output = true;
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.constants.hdrMode,
+            enabled ? VULKAN_GUI_COMPOSITION_FLAG_LEGACY_APPEARANCE : 0U);
+  EXPECT_FLOAT_EQ(recordState.constants.bt1886A,
+                  enabled ? VULKAN_GUI_LEGACY_BT1886_A : 0.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.bt1886B,
+                  enabled ? VULKAN_GUI_LEGACY_BT1886_B : 0.0F);
+
+  recordState = {};
+  request.linearFp16Output = false;
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.constants.hdrMode, 0U);
+  EXPECT_FLOAT_EQ(recordState.constants.bt1886A, 0.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.bt1886B, 0.0F);
+
+  recordState = {};
+  auto hdr = Request(VulkanCompositionWorkingMode::HDR_LINEAR_BT2020);
+  hdr.linearFp16Output = true;
+  ASSERT_EQ(RecordVulkanComposition(Buffer, *pipeline, hdr, RecordApi()),
+            VulkanCompositionRecordStatus::SUCCESS);
+  EXPECT_EQ(recordState.constants.hdrMode,
+            VULKAN_GUI_COMPOSITION_FLAG_HDR_LINEAR_BT2020 |
+                (enabled ? VULKAN_GUI_COMPOSITION_FLAG_LEGACY_APPEARANCE : 0U));
+  EXPECT_FLOAT_EQ(recordState.constants.guiWhiteScale, 1.0F);
+}
+
 TEST_F(VulkanCompositionPrimitiveTest, HdrWhiteScaleAndMatrixAreSharedByBothCompositionRoutes)
 {
   auto pipeline = MakePipeline();
@@ -487,10 +523,14 @@ TEST_F(VulkanCompositionPrimitiveTest, VideoOnlyUsesExactVideoInputWithoutGuiCon
   request.descriptors.guiImageView = VK_NULL_HANDLE;
   request.descriptors.guiLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   request.descriptors.mode = VulkanCompositionMode::VIDEO_ONLY;
+  request.linearFp16Output = true;
 
   EXPECT_EQ(RecordVulkanComposition(Buffer, *pipeline, request, RecordApi()),
             VulkanCompositionRecordStatus::SUCCESS);
   EXPECT_EQ(recordState.drawCount, 1U);
+  EXPECT_EQ(recordState.constants.hdrMode, 0U);
+  EXPECT_FLOAT_EQ(recordState.constants.bt1886A, 0.0F);
+  EXPECT_FLOAT_EQ(recordState.constants.bt1886B, 0.0F);
 }
 
 TEST_F(VulkanCompositionPrimitiveTest, VideoOnlyFailsClosedForStaleTargetOrInvalidEncoding)

@@ -112,6 +112,7 @@ set(HEADERS VulkanDevice.h
             wayland/VulkanWaylandSurfaceOwner.h
             VulkanWaylandSwapchain.h
             VulkanGuiWorkingTargetContract.h
+            VulkanGuiLegacyAppearance.h
             VulkanCompositionColor.h
             VulkanCompositionPrimitive.h
             VulkanProductionRoutePolicy.h

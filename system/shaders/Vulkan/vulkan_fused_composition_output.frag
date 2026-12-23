@@ -20,6 +20,7 @@ layout(push_constant) uniform FusedCompositionOutputPushConstants
   vec4 videoRect;
   vec4 sourceRect;
   float guiToWorking[9];
+  // Bit 0: HDR linear BT.2020; bit 1: classic skin colours.
   uint hdrMode;
   float guiWhiteScale;
   uint rotationDegrees;
@@ -41,14 +42,42 @@ layout(location = 0) in vec2 texCoord;
 layout(location = 0) out vec4 outputColor;
 
 #if FUSED_MODE != 1
-vec3 TransformGui(vec3 gui)
+float LegacyAppearanceChannel(float value)
 {
-  if (pc.hdrMode == 0u)
+  if (!(value > 0.0))
+    return 0.0;
+  if (value >= 1.0)
+    return 1.0;
+  const float encoded = clamp(pow(value / pc.bt1886A, 1.0 / 2.4) - pc.bt1886B,
+                              0.0, 1.0);
+  return pow(encoded, 2.2);
+}
+
+vec4 ApplyLegacyAppearance(vec4 gui)
+{
+  if ((pc.hdrMode & 2u) == 0u)
     return gui;
-  const vec3 scaledGui = gui * pc.guiWhiteScale;
-  return vec3(dot(vec3(pc.guiToWorking[0], pc.guiToWorking[1], pc.guiToWorking[2]), scaledGui),
-              dot(vec3(pc.guiToWorking[3], pc.guiToWorking[4], pc.guiToWorking[5]), scaledGui),
-              dot(vec3(pc.guiToWorking[6], pc.guiToWorking[7], pc.guiToWorking[8]), scaledGui));
+  if (!(gui.a > 0.0) || gui.a > 1.0)
+    return vec4(0.0);
+  const float alpha = gui.a;
+  const vec3 straight = gui.rgb / alpha;
+  const vec3 transformed = vec3(LegacyAppearanceChannel(straight.r),
+                                LegacyAppearanceChannel(straight.g),
+                                LegacyAppearanceChannel(straight.b));
+  return vec4(transformed * alpha, alpha);
+}
+
+vec4 TransformGui(vec4 gui)
+{
+  vec4 transformed = ApplyLegacyAppearance(gui);
+  if ((pc.hdrMode & 1u) == 0u)
+    return transformed;
+  const vec3 scaledGui = transformed.rgb * pc.guiWhiteScale;
+  transformed.rgb = vec3(
+      dot(vec3(pc.guiToWorking[0], pc.guiToWorking[1], pc.guiToWorking[2]), scaledGui),
+      dot(vec3(pc.guiToWorking[3], pc.guiToWorking[4], pc.guiToWorking[5]), scaledGui),
+      dot(vec3(pc.guiToWorking[6], pc.guiToWorking[7], pc.guiToWorking[8]), scaledGui));
+  return transformed;
 }
 #endif
 
@@ -113,18 +142,19 @@ void main()
 
 #if FUSED_MODE == 0
   vec4 gui = texelFetch(guiTexture, compositionPixel, 0);
-  linear = vec4(TransformGui(gui.rgb), gui.a);
+  linear = TransformGui(gui);
 #elif FUSED_MODE == 1
   bool insideVideo;
   const vec3 video = SampleVideo(compositionPixel, insideVideo);
   linear = vec4(insideVideo ? video : vec3(0.0), 1.0);
 #else
   vec4 gui = texelFetch(guiTexture, compositionPixel, 0);
-  const vec3 guiRgb = TransformGui(gui.rgb);
+  const vec4 transformedGui = TransformGui(gui);
   bool inside;
   const vec3 video = SampleVideo(compositionPixel, inside);
   const float videoAlpha = inside ? 1.0 : 0.0;
-  linear = vec4(guiRgb + video * (1.0 - gui.a), gui.a + videoAlpha * (1.0 - gui.a));
+  linear = vec4(transformedGui.rgb + video * (1.0 - transformedGui.a),
+                transformedGui.a + videoAlpha * (1.0 - transformedGui.a));
 #endif
 
 #if FUSED_OUTPUT == 2

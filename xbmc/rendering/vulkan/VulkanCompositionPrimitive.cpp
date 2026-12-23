@@ -1,6 +1,7 @@
 #include "VulkanCompositionPrimitive.h"
 
 #include "VulkanCompositionColor.h"
+#include "VulkanGuiLegacyAppearance.h"
 #include "VulkanGuiWorkingTargetContract.h"
 
 #include <algorithm>
@@ -198,6 +199,9 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
       !api.pushConstants || !api.draw)
     return VulkanCompositionRecordStatus::INVALID_REQUEST;
 
+  const bool legacyAppearance = ResolveVulkanGuiLegacyAppearanceActivation(
+      GetVulkanGuiLegacyAppearance(), HasGuiCompositionInput(request.compositionMode),
+      request.linearFp16Output);
   VulkanCompositionPushConstants constants{};
   constants.videoRect[0] = request.videoPlacement.destination.x;
   constants.videoRect[1] = request.videoPlacement.destination.y;
@@ -217,12 +221,22 @@ VulkanCompositionRecordStatus RecordVulkanComposition(
                                                  0.0F, 0.0F, 1.0F};
   for (size_t i = 0; i < matrix.size(); ++i)
     constants.guiToWorking[i] = matrix[i];
-  constants.hdrMode = request.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
-  constants.guiWhiteScale = constants.hdrMode && HasGuiCompositionInput(request.compositionMode)
-                                ? *ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)
-                                : 1.0F;
+  constants.hdrMode = MakeVulkanGuiCompositionFlags(
+      request.mode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, legacyAppearance);
+  constants.guiWhiteScale =
+      (constants.hdrMode & VULKAN_GUI_COMPOSITION_FLAG_HDR_LINEAR_BT2020) != 0 &&
+              HasGuiCompositionInput(request.compositionMode)
+          ? *ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)
+          : 1.0F;
   constants.padding[0] = request.videoPlacement.orientationDegrees;
   constants.padding[1] = static_cast<uint32_t>(request.videoPlacement.sampling);
+  if (legacyAppearance)
+  {
+    constants.bt1886A = VULKAN_GUI_LEGACY_BT1886_A;
+    constants.bt1886B = VULKAN_GUI_LEGACY_BT1886_B;
+    LogVulkanGuiLegacyAppearanceActivation(
+        VulkanGuiLegacyAppearanceRoute::SPLIT_COMPOSITION);
+  }
 
   api.bindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.Pipeline());
   const VkViewport viewport{0.0F, static_cast<float>(request.output.extent.height),

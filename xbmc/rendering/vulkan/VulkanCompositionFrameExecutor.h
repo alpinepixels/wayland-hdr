@@ -51,6 +51,7 @@ struct VulkanCompositionFrameInput
   std::optional<KODI::VIDEO::VideoFieldOutputOperationIdentity> fieldOutputOperation{};
   std::optional<VulkanCompletedVideoTargetSnapshot> videoTargetSnapshot{};
   std::optional<VulkanCompletedVideoTargetReadLease> videoLease{};
+  bool linearFp16Output{false};
 };
 
 //! Outcome of an Execute() refused at its admission gates. Nothing was recorded, submitted or

@@ -139,6 +139,9 @@ struct VulkanCompositionRequest
   VulkanCompositionWorkingMode mode{VulkanCompositionWorkingMode::SDR_LINEAR_BT709};
   VulkanCompositionMode compositionMode{VulkanCompositionMode::VIDEO_GUI};
   std::optional<float> guiReferenceWhiteNits;
+  // The final output contract, not the FP16 intermediate format, authorizes the
+  // classic skin colours transform. Default false preserves every caller.
+  bool linearFp16Output{false};
 };
 
 struct VulkanCompositionPushConstants
@@ -148,9 +151,12 @@ struct VulkanCompositionPushConstants
   float videoExtent[2]{};
   float outputExtent[2]{};
   float guiToWorking[9]{};
+  // Bit 0: HDR linear BT.2020; bit 1: classic skin colours.
   uint32_t hdrMode{};
   float guiWhiteScale{1.0F};
   uint32_t padding[2]{};
+  float bt1886A{};
+  float bt1886B{};
 };
 
 static_assert(offsetof(VulkanCompositionPushConstants, videoRect) == 0);
@@ -161,7 +167,10 @@ static_assert(offsetof(VulkanCompositionPushConstants, guiToWorking) == 48);
 static_assert(offsetof(VulkanCompositionPushConstants, hdrMode) == 84);
 static_assert(offsetof(VulkanCompositionPushConstants, guiWhiteScale) == 88);
 static_assert(offsetof(VulkanCompositionPushConstants, padding) == 92);
-static_assert(sizeof(VulkanCompositionPushConstants) == 100);
+static_assert(offsetof(VulkanCompositionPushConstants, bt1886A) == 100);
+static_assert(offsetof(VulkanCompositionPushConstants, bt1886B) == 104);
+static_assert(sizeof(VulkanCompositionPushConstants) == 108);
+static_assert(sizeof(VulkanCompositionPushConstants) <= 128);
 
 enum class VulkanCompositionRecordStatus
 {

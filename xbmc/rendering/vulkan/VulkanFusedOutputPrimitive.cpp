@@ -1,6 +1,7 @@
 #include "VulkanFusedOutputPrimitive.h"
 
 #include "VulkanCompositionColor.h"
+#include "VulkanGuiLegacyAppearance.h"
 #include "VulkanOutputNumericalPolicy.h"
 
 #include <array>
@@ -75,6 +76,8 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
 
   const bool hasVideo = IsVideoCompositionMode(request.compositionMode);
   const bool hasGui = HasGuiCompositionInput(request.compositionMode);
+  const bool legacyAppearance = ResolveVulkanGuiLegacyAppearanceActivation(
+      GetVulkanGuiLegacyAppearance(), hasGui, linear || linearHdr);
   if (hasVideo && (!request.video.IsStructurallyValid() ||
                    request.video.executionContext != request.output.executionContext ||
                    request.video.layout != VK_IMAGE_LAYOUT_GENERAL ||
@@ -129,10 +132,12 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
                            : identity;
   for (std::size_t index = 0; index < matrix.size(); ++index)
     constants.guiToWorking[index] = matrix[index];
-  constants.hdrMode = request.workingMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020;
-  constants.guiWhiteScale = constants.hdrMode && hasGui
-                                ? *ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)
-                                : 1.0F;
+  constants.hdrMode = MakeVulkanGuiCompositionFlags(
+      request.workingMode == VulkanCompositionWorkingMode::HDR_LINEAR_BT2020, legacyAppearance);
+  constants.guiWhiteScale =
+      (constants.hdrMode & VULKAN_GUI_COMPOSITION_FLAG_HDR_LINEAR_BT2020) != 0 && hasGui
+          ? *ResolveGuiHdrWhiteScale(*request.guiReferenceWhiteNits)
+          : 1.0F;
   constants.rotationDegrees = request.videoPlacement.orientationDegrees;
   constants.limitedRange = transform.range == KODI::VIDEO::OutputColorRange::LIMITED;
   constants.outputWidth = request.output.extent.width;
@@ -152,6 +157,12 @@ VulkanFusedOutputRecordStatus RecordVulkanFusedOutput(
   {
     constants.bt1886A = bt1886->a;
     constants.bt1886B = bt1886->b;
+  }
+  if (legacyAppearance)
+  {
+    constants.bt1886A = VULKAN_GUI_LEGACY_BT1886_A;
+    constants.bt1886B = VULKAN_GUI_LEGACY_BT1886_B;
+    LogVulkanGuiLegacyAppearanceActivation(VulkanGuiLegacyAppearanceRoute::FUSED_OUTPUT);
   }
 
   const auto& output = request.output;

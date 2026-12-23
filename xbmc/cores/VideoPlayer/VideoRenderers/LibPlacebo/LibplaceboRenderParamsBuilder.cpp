@@ -2,6 +2,7 @@
 #include "LibplaceboRenderParamsBuilder.h"
 
 #include "cores/VideoPlayer/VideoOutputSemanticTypes.h"
+#include "rendering/vulkan/VulkanGuiLegacyAppearance.h"
 
 #include "cores/VideoPlayer/VideoColorRenderExecution.h"
 
@@ -43,6 +44,7 @@ static_assert(KODI::VIDEO::SDR_LINEAR_OUTPUT_DOMAIN_MAXIMUM == 1.0,
 
 using ContainmentState = LibplaceboPreparedRenderParams::ContainmentState;
 using ReferenceWhiteState = LibplaceboPreparedRenderParams::ReferenceWhiteState;
+namespace Vulkan = KODI::RENDERING::VULKAN;
 
 // OUTPUT is non-resizable: libplacebo requires the returned shader's output size to equal the
 // stage's. With same-frame peak detection the stage shader arrives without a fixed size (it was
@@ -431,9 +433,36 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
       "color.rgb = gui.rgb + color.rgb * (1.0 - gui.a);\n"
       "color.a = 1.0;";
   const bool pq = state->encodedOutputColor.transfer == PL_COLOR_TRC_PQ;
+  const bool legacyAppearance =
+      state->request.destinationTransfer == PL_COLOR_TRC_LINEAR &&
+      Vulkan::GetVulkanGuiLegacyAppearance();
+  std::string shaderBody = pq ? pqBody : sdrBody;
+  if (legacyAppearance)
+  {
+    const std::string sample = "vec4 gui = textureLod(kodiG3Gui, kodiG3GuiUv, 0.0);\n";
+    if (shaderBody.compare(0, sample.size(), sample) != 0)
+      return FailedHdr10ContainmentHook();
+    const std::string transform =
+        "if (!(gui.a > 0.0) || gui.a > 1.0)\n"
+        "  gui = vec4(0.0);\n"
+        "else\n"
+        "{\n"
+        "  float kodiAlpha = gui.a;\n"
+        "  vec3 kodiStraight = gui.rgb / kodiAlpha;\n"
+        "  vec3 kodiLinear = clamp(kodiStraight, vec3(0.0), vec3(1.0));\n"
+        "  vec3 kodiEncoded = clamp(pow(kodiLinear / vec3(0.870310545), vec3(1.0 / 2.4)) - "
+        "vec3(0.0595848374), vec3(0.0), vec3(1.0));\n"
+        "  vec3 kodiTransformed = pow(kodiEncoded, vec3(2.2));\n"
+        "  kodiTransformed = mix(kodiTransformed, vec3(1.0), step(vec3(1.0), kodiStraight));\n"
+        "  gui.rgb = kodiTransformed * kodiAlpha;\n"
+        "}\n";
+    shaderBody.insert(sample.size(), transform);
+  }
   pl_custom_shader shader{};
-  shader.description = "Kodi G3 linear retained GUI source over";
-  shader.body = pq ? pqBody : sdrBody;
+  shader.description = legacyAppearance
+                           ? "Kodi G3 legacy appearance retained GUI source over"
+                           : "Kodi G3 linear retained GUI source over";
+  shader.body = shaderBody.c_str();
   shader.input = PL_SHADER_SIG_COLOR;
   shader.output = PL_SHADER_SIG_COLOR;
   shader.descriptors = &descriptor;
@@ -483,6 +512,9 @@ pl_hook_res ApplyLinearComposition(void* priv, const pl_hook_params* params)
     pl_shader_delinearize(params->sh, &state->encodedOutputColor);
 
   state->status = LibplaceboCompositionHookStatus::APPLIED;
+  if (legacyAppearance)
+    Vulkan::LogVulkanGuiLegacyAppearanceActivation(
+        Vulkan::VulkanGuiLegacyAppearanceRoute::JOINED_COMPOSITION);
   pl_hook_res result{};
   result.output = PL_HOOK_SIG_COLOR;
   result.sh = params->sh;

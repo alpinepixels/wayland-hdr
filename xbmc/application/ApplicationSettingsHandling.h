@@ -39,6 +39,7 @@ protected:
   void UnregisterSettings();
 
   bool Load(const TiXmlNode* settings) override;
+  void OnSettingsLoaded() override;
   bool Save(TiXmlNode* settings) const override;
   void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;

@@ -37,6 +37,7 @@ public:
   static constexpr auto SETTING_LOOKANDFEEL_SKINCOLORS = "lookandfeel.skincolors";
   static constexpr auto SETTING_LOOKANDFEEL_FONT = "lookandfeel.font";
   static constexpr auto SETTING_LOOKANDFEEL_SKINZOOM = "lookandfeel.skinzoom";
+  static constexpr auto SETTING_LOOKANDFEEL_CLASSICSKINCOLOURS = "lookandfeel.classicskincolours";
   static constexpr auto SETTING_LOOKANDFEEL_STARTUPACTION = "lookandfeel.startupaction";
   static constexpr auto SETTING_LOOKANDFEEL_STARTUPWINDOW = "lookandfeel.startupwindow";
   static constexpr auto SETTING_LOOKANDFEEL_SOUNDSKIN = "lookandfeel.soundskin";
