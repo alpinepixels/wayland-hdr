@@ -1101,7 +1101,8 @@ StandaloneTargetSelection SelectStandaloneTarget(
       [&graph, &backend, &descriptor]
       {
         auto created = graph.targetRealizer->Create(
-            backend, {backend.executionContext, descriptor.width, descriptor.height});
+            backend, {backend.executionContext, descriptor.width, descriptor.height,
+                      descriptor.format});
         return created.status == LibplaceboRenderTargetStatus::SUCCESS ? std::move(created.target)
                                                                        : nullptr;
       }, targetUse);
@@ -1345,7 +1346,8 @@ StandaloneTargetExtentSyncStatus SynchronizeStandaloneTargetExtent(
   // Allocate the successor first. No old physical object is destroyed unless
   // a complete replacement already exists.
   auto replacement = graph.targetRealizer->Create(
-      backend, {backend.executionContext, requestedWidth, requestedHeight});
+      backend, {backend.executionContext, requestedWidth, requestedHeight,
+                graph.target->Descriptor().format});
 
   if (replacement.status != LibplaceboRenderTargetStatus::SUCCESS || !replacement.target)
   {
@@ -2470,8 +2472,12 @@ bool CRendererLibplacebo::PrepareStandaloneGraph(
   }
 
   graph->slots = std::make_unique<CLibplaceboRendererSlots>(NUM_BUFFERS);
+  // The OpenGL provider realizes exactly one private processing format. The seed names it;
+  // per-frame and resized targets inherit it from the seed's descriptor. An omitted format
+  // defaults to NONE, which the provider rejects.
   auto target = graph->targetRealizer->Create(
-      snapshot, {snapshot.executionContext, videoRenderExtent.width, videoRenderExtent.height});
+      snapshot, {snapshot.executionContext, videoRenderExtent.width, videoRenderExtent.height,
+                 KODI::VIDEO::LIBPLACEBO::LibplaceboRenderTargetFormat::FLOAT_RGBA_16});
   if (target.status != LibplaceboRenderTargetStatus::SUCCESS || !target.target)
   {
     discard();
