@@ -259,7 +259,7 @@ if [[ -n "$requested_windowing" ]]; then
   esac
 fi
 if [[ ${KODI_FLIGHT_DRY_RUN:-0} == 1 ]]; then
-  if [[ ! -r "$SRC/AGENTS.md" || ! -r "$ANALYZER" ]]; then
+  if [[ ! -r "$SRC/CMakeLists.txt" || ! -r "$ANALYZER" ]]; then
     printf 'Preflight failed: source or analyzer path is unavailable.\n' >&2
     exit 2
   fi
