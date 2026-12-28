@@ -259,9 +259,11 @@ step "Kodi: checking it uses the right libraries"
 KODI_BIN="$BUILD_DIR/kodi-wayland"
 [[ -x "$KODI_BIN" ]] || KODI_BIN="$BUILD_DIR/kodi.bin"
 [[ -x "$KODI_BIN" ]] || fail "the build finished, but there's no kodi-wayland or kodi.bin in $BUILD_DIR."
+LDD_OUTPUT="$(ldd "$KODI_BIN")" || fail "ldd couldn't read $KODI_BIN."
 check_lib() {
   local name="$1" want="$2" found
-  found="$(ldd "$KODI_BIN" | awk -v n="$name" '$1 ~ "^"n { print $3; exit }')"
+  # Search the saved output, so nothing in a pipeline is cut short.
+  found="$(awk -v n="$name" 'index($1, n) == 1 && !done { print $3; done = 1 }' <<<"$LDD_OUTPUT")"
   [[ -n "$found" ]] || fail "Kodi isn't linked against $name."
   [[ "$found" == "$want"/* ]] || fail "Kodi uses $found, not the copy in $want."
   note "$name -> $found"
