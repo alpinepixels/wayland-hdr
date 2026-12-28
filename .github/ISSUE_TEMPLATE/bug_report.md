@@ -1,85 +1,29 @@
 ---
 name: Problem report
-about: Create an extensive report to help us document a problem
-
+about: Report a problem with Wayland HDR
 ---
-<!--- Please fill out this template to the best of your ability. You can always edit this issue once you have created it. -->
-<!--- Read the following link before you create a new problem report: https://kodi.wiki/view/HOW-TO:Submit_a_bug_report  -->
-## Bug report
-### Describe the bug
-Here is a clear and concise description of what the problem is:
-<!--- Provide a more detailed introduction to the issue itself, and why you consider it to be a bug -->
-<!--- A bug report that is not clear will be closed -->
-<!--- Put your text below this line -->
 
+<!-- This is for problems with Wayland HDR, not official Kodi. Please fill in what you can. -->
 
+### What happened
 
-## Expected Behavior
-Here is a clear and concise description of what was expected to happen:
-<!--- Tell us what should happen -->
-<!--- Put your text below this line -->
+<!-- What you did, what you expected, and what happened instead. -->
 
+### Version
 
+<!-- From Kodi's About screen or the top of the log, for example 22.0-RC1-WaylandHDR. -->
 
-## Actual Behavior
-<!--- Tell us what happens instead -->
-<!--- Put your text below this line -->
+### System
 
+- GPU and driver:
+- Mesa version:
+- Desktop and version (KDE Plasma, GNOME or Gamescope):
+- Renderer (Vulkan or OpenGL) and decoder (Vulkan Video, VAAPI or software):
 
+### The file
 
-## Possible Fix
-<!--- Not obligatory, but suggest a fix or reason for the bug -->
-<!--- Put your text below this line -->
+<!-- What kind of video, for example Dolby Vision profile 7 FEL, HDR10 or SDR. -->
 
+### Anything else
 
-
-### To Reproduce
-Steps to reproduce the behavior:
-<!--- Provide a link to a live example, or an unambiguous set of steps to -->
-<!--- reproduce this bug. Include code to reproduce, if relevant -->
-<!--- Put your text below this line -->
-1. 
-2.
-3.
-
-
-### Debuglog
-<!--- Put your text below this line -->
-<!--- A debuglog is always mandatory when creating an issue. Provide one! -->
-The debuglog can be found here:
-
-
-
-### Screenshots 
-Here are some links or screenshots to help explain the problem:
-<!--- Put your text below this line -->
-
-
-
-## Additional context or screenshots (if appropriate)
-Here is some additional context or explanation that might help:
-<!--- How has this bug affected you? What were you trying to accomplish? -->
-<!--- Put your text below this line -->
-
-
-
-### Your Environment
-Used Operating system:
-<!--- Include as many relevant details about the environment you experienced the bug in -->
-<!--- Put your text below this line. Checkboxes can easily be ticked once issue is created -->
- - [ ] Android
- - [ ] iOS
- - [ ] tvOS
- - [ ] Linux
- - [ ] macOS
- - [ ] Windows
- - [ ] Windows UWP
-
- - Operating system version/name:
- - Kodi version:
-
-
-
-<!--- End of this issue -->
-*note: Once the issue is made we require you to update it with new information or Kodi versions should that be required.
-Team Kodi will consider your problem report however, we will not make any promises the problem will be solved.*
+<!-- A screenshot of Player Process Information, a log, or a flight recording. Check a recording before attaching it; it includes some details of your system. -->
