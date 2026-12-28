@@ -930,6 +930,8 @@ private:
     bool preparationSampled{};
     // A deadline-owned observation is not a preparation-time sample.
     bool preparationObservationDeferred{};
+    // The selection is written by the direct route; its sample also feeds the direct estimate.
+    bool direct{};
     // Set only by the exact successful prepared-output adoption handoff.
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> adoptedPreparationTicket{};
     // Original selection lineage for a one-shot, pre-permit readiness refinement.
@@ -948,6 +950,11 @@ private:
   // Keep the legacy mixed observation as the conservative fallback. The fast
   // prediction learns only from a successful, still-exact prepared adoption.
   std::atomic<int64_t> m_adoptedSelectionPreparationNs{0};
+  //! The direct write route's own preparation estimate (owner thread updates the window), and
+  //! whether the latest selection was a direct write, so the next one plans with it.
+  KODI::WINDOWING::WAYLAND::DirectPreparationWindow m_directPreparationWindow;
+  std::atomic<int64_t> m_directSelectionPreparationNs{0};
+  std::atomic<bool> m_directPreparationPlanning{false};
   [[nodiscard]] int64_t SelectionSubmitMarginNs(int64_t refreshNs,
                                                bool preparedHead = false) const noexcept;
   [[nodiscard]] bool HasExactPreparedSelectionHead(

@@ -1214,3 +1214,65 @@ TEST(TestPresentationFeedbackTiming, InvalidFeedbackDoesNotAgeTimingEvidence)
   EXPECT_EQ(estimator.Observations(), 0U);
   EXPECT_FALSE(estimator.PlanningLeadNs(refresh, 250'000'000));
 }
+
+// The direct route plans with the second-highest of its last four samples. A one-off slow write
+// is paid by that frame only; a sustained rise and alternating slow writes are both adopted.
+TEST(TestPresentationFeedbackTiming, DirectPreparationWindowIgnoresOneSpikeButFollowsRepeatedCost)
+{
+  constexpr int64_t ms = 1'000'000;
+  DirectPreparationWindow window;
+  EXPECT_EQ(window.EstimateNs(), 0) << "unlearned until the first direct sample";
+  window.Observe(0);
+  window.Observe(-ms);
+  EXPECT_EQ(window.EstimateNs(), 0) << "non-positive samples are not preparation evidence";
+
+  window.Observe(1 * ms);
+  EXPECT_EQ(window.EstimateNs(), 1 * ms) << "one sample is the estimate";
+
+  // Negative: a single spike (the observed 11 ms scene-cut write) does not move the plan.
+  window.Observe(1 * ms);
+  window.Observe(1 * ms);
+  window.Observe(11 * ms);
+  EXPECT_EQ(window.EstimateNs(), 1 * ms);
+  window.Observe(1 * ms);
+  EXPECT_EQ(window.EstimateNs(), 1 * ms);
+
+  // Positive: a sustained rise is adopted on its second sample.
+  window.Observe(8 * ms);
+  EXPECT_EQ(window.EstimateNs(), 8 * ms) << "the spike is still in the window";
+  DirectPreparationWindow rising;
+  for (int i = 0; i < 4; ++i)
+    rising.Observe(1 * ms);
+  rising.Observe(8 * ms);
+  EXPECT_EQ(rising.EstimateNs(), 1 * ms);
+  rising.Observe(8 * ms);
+  EXPECT_EQ(rising.EstimateNs(), 8 * ms);
+
+  // Positive: alternating slow and fast writes keep the slow cost planned.
+  DirectPreparationWindow alternating;
+  for (int i = 0; i < 6; ++i)
+    alternating.Observe(i % 2 ? 1 * ms : 9 * ms);
+  EXPECT_EQ(alternating.EstimateNs(), 9 * ms);
+
+  // A fall is followed once the slow samples leave the window.
+  for (int i = 0; i < 3; ++i)
+    rising.Observe(1 * ms);
+  EXPECT_EQ(rising.EstimateNs(), 1 * ms);
+}
+
+TEST(TestPresentationFeedbackTiming, PlanningEstimateKeepsEachRouteOnItsOwnEvidence)
+{
+  constexpr int64_t conservative = 11'000'000;
+  constexpr int64_t adopted = 135'000;
+  constexpr int64_t direct = 1'000'000;
+  EXPECT_EQ(SelectPlanningPreparationEstimateNs(conservative, adopted, direct, true, false), adopted);
+  EXPECT_EQ(SelectPlanningPreparationEstimateNs(conservative, adopted, direct, true, true), adopted)
+      << "an exact prepared head keeps its adoption estimate";
+  EXPECT_EQ(SelectPlanningPreparationEstimateNs(conservative, adopted, direct, false, true), direct);
+  EXPECT_EQ(SelectPlanningPreparationEstimateNs(conservative, adopted, direct, false, false),
+            conservative)
+      << "a composed head is unaffected by the direct estimate";
+  EXPECT_EQ(SelectPlanningPreparationEstimateNs(conservative, adopted, 0, false, true), conservative)
+      << "an unlearned direct estimate never shortens the conservative plan";
+  EXPECT_EQ(SelectPlanningPreparationEstimateNs(conservative, 0, direct, true, false), conservative);
+}

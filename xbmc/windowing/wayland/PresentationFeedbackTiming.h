@@ -173,6 +173,67 @@ constexpr int64_t UpdatePreparationEstimateNs(int64_t learnedNs, int64_t sampleN
   return sampleNs >= learnedNs ? sampleNs : learnedNs - (learnedNs - sampleNs) / 32;
 }
 
+// Preparation time of the direct write route, learned from its own samples only. A direct write
+// starts at selection, so a one-off GPU cost (a scene cut after black, a decode burst) is paid by
+// the frame that incurs it. Planning every later frame with that cost would hold each of them a
+// refresh longer than the source allows. Plan with the second-highest of the last four samples:
+// a single spike is ignored, a sustained rise is adopted within two samples, and alternating
+// slow and fast writes still raise the estimate. With one sample, that sample.
+class DirectPreparationWindow
+{
+public:
+  static constexpr std::size_t SIZE = 4;
+
+  constexpr void Observe(int64_t sampleNs)
+  {
+    if (sampleNs <= 0)
+      return;
+    m_samples[m_next] = sampleNs;
+    m_next = (m_next + 1) % SIZE;
+    if (m_count < SIZE)
+      ++m_count;
+  }
+
+  [[nodiscard]] constexpr int64_t EstimateNs() const
+  {
+    int64_t highest = 0;
+    int64_t second = 0;
+    for (std::size_t i = 0; i < m_count; ++i)
+    {
+      const int64_t value = m_samples[i];
+      if (value > highest)
+      {
+        second = highest;
+        highest = value;
+      }
+      else if (value > second)
+        second = value;
+    }
+    return m_count < 2 ? highest : second;
+  }
+
+private:
+  std::array<int64_t, SIZE> m_samples{};
+  std::size_t m_next{0};
+  std::size_t m_count{0};
+};
+
+// The estimate a selection plans with. An exact prepared head keeps its adoption estimate; a head
+// the direct route will write plans with the direct route's own estimate once learned; everything
+// else keeps the conservative estimate unchanged.
+constexpr int64_t SelectPlanningPreparationEstimateNs(int64_t conservativeNs,
+                                                      int64_t adoptedNs,
+                                                      int64_t directNs,
+                                                      bool exactPreparedHead,
+                                                      bool directHead)
+{
+  if (exactPreparedHead && adoptedNs > 0)
+    return adoptedNs;
+  if (directHead && directNs > 0)
+    return directNs;
+  return conservativeNs;
+}
+
 constexpr int64_t ComputeVideoLatchReleaseNs(int64_t targetVblankNs,
                                              int64_t refreshNs,
                                              int64_t learnedLeadNs,

@@ -4028,9 +4028,11 @@ int64_t CWinSystemWaylandVulkan::SelectionSubmitMarginNs(int64_t refreshNs,
   // the PQ path; the SDR path composes and runs its output pass first, which can take longer than
   // a refresh at high rates. Plan with the measured time, never less than the fixed floor.
   constexpr int64_t PREPARATION_GUARD_NS = 1'000'000;
-  const int64_t learnedNs = KODI::WINDOWING::WAYLAND::SelectPreparationEstimateNs(
+  const int64_t learnedNs = KODI::WINDOWING::WAYLAND::SelectPlanningPreparationEstimateNs(
       m_selectionPreparationNs.load(std::memory_order_acquire),
-      m_adoptedSelectionPreparationNs.load(std::memory_order_acquire), preparedHead);
+      m_adoptedSelectionPreparationNs.load(std::memory_order_acquire),
+      m_directSelectionPreparationNs.load(std::memory_order_acquire), preparedHead,
+      m_directPreparationPlanning.load(std::memory_order_acquire));
   if (learnedNs <= 0)
     return SELECTION_SUBMIT_MARGIN_NS;
   return std::clamp(learnedNs + PREPARATION_GUARD_NS, SELECTION_SUBMIT_MARGIN_NS, 3 * refreshNs);
@@ -5974,6 +5976,9 @@ void CWinSystemWaylandVulkan::UpdateSelectedVideoLatch(
       m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) && selectedTargetVblankNs > 0)
   {
     m_latchWindowTarget = LatchWindowTarget{*selectedSource, selectedTargetVblankNs};
+    // Only the direct write route establishes its latch here.
+    m_latchWindowTarget->direct = true;
+    m_directPreparationPlanning.store(true, std::memory_order_release);
     timespec selectedAt{};
     if (clock_gettime(static_cast<clockid_t>(ReadPresentationTiming().clockId),
                       &selectedAt) == 0)
@@ -6095,6 +6100,22 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
     }
     if (sampleNs > 0 && sampleNs <= 4 * refreshNs)
     {
+      // The direct route learns from its own samples; the conservative estimate is unchanged.
+      if (m_latchWindowTarget->direct)
+      {
+        const int64_t before = m_directSelectionPreparationNs.load(std::memory_order_relaxed);
+        m_directPreparationWindow.Observe(sampleNs);
+        const int64_t after = m_directPreparationWindow.EstimateNs();
+        m_directSelectionPreparationNs.store(after, std::memory_order_release);
+        // Transition-keyed: only a change of at least a quarter refresh.
+        if (std::abs(after - before) >= refreshNs / 4)
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "VULKAN-FRAME-DISPATCH DIRECT_PREPARATION_ESTIMATE source={}:{}:{} sampleMs={:.3f} "
+              "beforeMs={:.3f} afterMs={:.3f}",
+              source.epoch, source.sequence, source.timelineGeneration,
+              static_cast<double>(sampleNs) / 1'000'000.0,
+              static_cast<double>(before) / 1'000'000.0, static_cast<double>(after) / 1'000'000.0);
+      }
       m_selectionPreparationNs.store(
           KODI::WINDOWING::WAYLAND::UpdatePreparationEstimateNs(learnedNs, sampleNs),
           std::memory_order_release);
@@ -16389,6 +16410,8 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
         m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) && selectedTargetVblankNs > 0)
     {
       m_latchWindowTarget = LatchWindowTarget{*selectedSource, selectedTargetVblankNs};
+      m_latchWindowTarget->direct = directSelected;
+      m_directPreparationPlanning.store(directSelected, std::memory_order_release);
       const auto selectedTiming = ReadPresentationTiming();
       timespec selectedAt{};
       if (clock_gettime(static_cast<clockid_t>(selectedTiming.clockId), &selectedAt) == 0)
