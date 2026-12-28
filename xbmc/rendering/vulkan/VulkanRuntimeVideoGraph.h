@@ -239,6 +239,26 @@ public:
              !outstandingReadOwnership && !outstandingPreparationResource;
     }
 
+    //! A completed queued composition retained for the scheduler head may coexist with the
+    //! joined producer's admitted, never-attempted CPU source for a later frame of the same
+    //! timeline. That source has no GPU marker, read, resource or transaction, and is prepared
+    //! only after selection makes the retained head CURRENT, so it adds no obligation before
+    //! the head's selection deadline. It never certifies the head itself.
+    [[nodiscard]] bool HasOnlyDeferredSuccessorOf(
+        const KODI::VIDEO::VideoPresentationWorkTicket& retained) const noexcept
+    {
+      return retained.IsValid() && deferredJoinedTicket && deferredJoinedTicket->IsValid() &&
+             deferredJoinedTicket->handle != retained.handle &&
+             deferredJoinedTicket->source.epoch == retained.source.epoch &&
+             deferredJoinedTicket->source.timelineGeneration ==
+                 retained.source.timelineGeneration &&
+             deferredJoinedTicket->source.sequence > retained.source.sequence &&
+             !deferredJoinedAttempted && !deferredJoinedRetiring && !joinedSubmission &&
+             !joinedReadyTicket && !pendingWorkTicket && !preparedCandidateTicket &&
+             !producerTransactionActive && !pendingSubmission && !pendingBobOperation &&
+             !preparedRead && !outstandingReadOwnership && !outstandingPreparationResource;
+    }
+
     //! With a retained candidate, the queued head must be that candidate.
     [[nodiscard]] bool HasAcceptedQueuedSelectionInput(RenderFrameHandle next) const noexcept
     {

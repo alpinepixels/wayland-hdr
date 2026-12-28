@@ -1676,3 +1676,29 @@ TEST(TestFullscreenGuiMaintenance, NestedPausedHoldTakesTheOwnerProducerIdleWait
       true, true, true))
       << "a refused frame-callback gate waits for its callback";
 }
+
+// Only native feedback that is still outstanding can end a feedback wait. A feedback ID reserved
+// for a refused attempt requests nothing, and an unreserved pass still waits for outstanding
+// feedback rather than polling for output.
+TEST(TestFullscreenGuiMaintenance, FeedbackWaitIsReportedExactlyForOutstandingNativeFeedback)
+{
+  using namespace KODI::APPLICATION;
+  static_assert(!ReportsPresentationFeedbackWait(0));
+  static_assert(ReportsPresentationFeedbackWait(1));
+
+  OwnerPresentationReadiness refused;
+  refused.steadyStateIdle = true;
+  refused.feedbackRequested = ReportsPresentationFeedbackWait(0);
+  const auto noFeedback = DescribeOwnerRenderPass(refused);
+  EXPECT_FALSE(noFeedback.idleAwaitingFeedback);
+  EXPECT_TRUE(noFeedback.idleAwaitingOutput);
+
+  refused.feedbackRequested = ReportsPresentationFeedbackWait(1);
+  const auto outstanding = DescribeOwnerRenderPass(refused);
+  EXPECT_TRUE(outstanding.idleAwaitingFeedback);
+  EXPECT_FALSE(outstanding.idleAwaitingOutput);
+  const auto now = std::chrono::steady_clock::time_point{};
+  NativeOwnerWaitCause cause{};
+  EXPECT_TRUE(NativeOwnerWaitDeadline(outstanding, {}, now, false, &cause));
+  EXPECT_EQ(cause, NativeOwnerWaitCause::FEEDBACK) << "woken by the feedback itself";
+}

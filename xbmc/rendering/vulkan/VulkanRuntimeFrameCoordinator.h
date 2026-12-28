@@ -734,6 +734,16 @@ public:
                                 uint64_t realizationGeneration) const noexcept;
   [[nodiscard]] bool HasOnlyRetainedQueuedVideoGuiOwnership(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
+  //! The same exact observations for the SDR output lane. They are separate entry points so
+  //! that the PQ continuation consumers above keep their PQ-only scope; only the owner's
+  //! selection-wait qualification uses these.
+  [[nodiscard]] bool CanObserveSdrContinuationWithQueuedPreparation() const noexcept;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  ObserveCompletedQueuedSdrVideoGui(const CRenderManager& renderManager,
+                                   uint64_t outputTransformGeneration,
+                                   uint64_t realizationGeneration) const noexcept;
+  [[nodiscard]] bool HasOnlyRetainedQueuedSdrVideoGuiOwnership(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   //! Exact already-published output; adoption requires no second GPU command.
   [[nodiscard]] bool HasAdoptedVideoPqOutput(const VulkanRuntimeFrameInput& currentInput)
       const noexcept;
@@ -835,6 +845,27 @@ public:
   }
 
 private:
+  //! One output lane's view for the queued-preparation observations: its targets, fused
+  //! preparation executor, publication state and output encoding.
+  struct QueuedPreparationLane
+  {
+    const VulkanOutputTargetPool* targets{};
+    const VulkanFusedOutputExecutor* executor{};
+    bool publicationCurrent{};
+    KODI::VIDEO::OutputSurfaceEncoding encoding{};
+    bool exclusive{}; // the other output lane is absent
+  };
+  [[nodiscard]] std::optional<QueuedPreparationLane> PqQueuedPreparationLane() const noexcept;
+  [[nodiscard]] std::optional<QueuedPreparationLane> SdrQueuedPreparationLane() const noexcept;
+  [[nodiscard]] bool CanObserveContinuationWithQueuedPreparation(
+      const std::optional<QueuedPreparationLane>& lane) const noexcept;
+  [[nodiscard]] std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+  ObserveCompletedQueuedVideoGuiIn(bool continuation, const CRenderManager& renderManager,
+                                   uint64_t outputTransformGeneration,
+                                   uint64_t realizationGeneration) const noexcept;
+  [[nodiscard]] bool HasOnlyRetainedQueuedVideoGuiOwnershipIn(
+      const std::optional<QueuedPreparationLane>& lane, bool continuation,
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressAcceptedImpl(
       const VulkanRuntimeFrameInput& input,
       uint64_t diagnosticOpportunityIdentity,

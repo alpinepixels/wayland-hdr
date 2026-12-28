@@ -5165,6 +5165,38 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
     auto active = *state.facts;
     active.producerTransactionActive = true;
     EXPECT_FALSE(active.HasOnlyDeferredSelectionHead(ticket.handle));
+    // Behind a retained completed composition for the head, the same unissued source is only
+    // that head's successor: a later frame of the same timeline, never the head itself.
+    auto retainedHead = ticket;
+    retainedHead.handle = RenderFrameHandle{ticket.handle.index + 1, ticket.handle.generation};
+    retainedHead.source.sequence = ticket.source.sequence - 1;
+    ASSERT_TRUE(retainedHead.IsValid());
+    EXPECT_TRUE(state.facts->HasOnlyDeferredSuccessorOf(retainedHead));
+    EXPECT_FALSE(state.facts->HasOnlyDeferredSuccessorOf(ticket)) << "the head itself";
+    auto earlier = retainedHead;
+    earlier.source.sequence = ticket.source.sequence + 1;
+    EXPECT_FALSE(state.facts->HasOnlyDeferredSuccessorOf(earlier)) << "not a successor";
+    auto otherTimeline = retainedHead;
+    ++otherTimeline.source.timelineGeneration;
+    EXPECT_FALSE(state.facts->HasOnlyDeferredSuccessorOf(otherTimeline));
+    auto otherEpoch = retainedHead;
+    ++otherEpoch.source.epoch;
+    EXPECT_FALSE(state.facts->HasOnlyDeferredSuccessorOf(otherEpoch));
+    EXPECT_FALSE(attempted.HasOnlyDeferredSuccessorOf(retainedHead));
+    EXPECT_FALSE(retiring.HasOnlyDeferredSuccessorOf(retainedHead));
+    EXPECT_FALSE(active.HasOnlyDeferredSuccessorOf(retainedHead));
+    auto withCandidate = *state.facts;
+    withCandidate.preparedCandidateTicket = retainedHead;
+    EXPECT_FALSE(withCandidate.HasOnlyDeferredSuccessorOf(retainedHead));
+    auto withRead = *state.facts;
+    withRead.outstandingReadOwnership = true;
+    EXPECT_FALSE(withRead.HasOnlyDeferredSuccessorOf(retainedHead));
+    auto withResource = *state.facts;
+    withResource.outstandingPreparationResource = true;
+    EXPECT_FALSE(withResource.HasOnlyDeferredSuccessorOf(retainedHead));
+    auto withSubmission = *state.facts;
+    withSubmission.pendingSubmission = true;
+    EXPECT_FALSE(withSubmission.HasOnlyDeferredSuccessorOf(retainedHead));
     EXPECT_EQ(graph->ReconcileJoinedPreparation(ticket).status,
               RendererCompletionReconcileStatus::CPU_BUSY);
     KODI::VIDEO::VideoPresentationPreparationSnapshot snapshot;

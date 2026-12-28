@@ -4857,10 +4857,41 @@ bool CWinSystemWaylandVulkan::AdmitOwnerSelectionWithPendingProducer(
       (!timing && !freshSelectionEvaluated))
     return refuse("current_ticket");
   if (retainedQueued &&
-      (!pqContinuation || !timing || retainedQueued->handle != timing->next ||
+      ((!pqContinuation && !sdrContinuation) || !timing || retainedQueued->handle != timing->next ||
        !runtime.HasCurrentOwnerVideoComposition(retainedQueued)))
     return refuse("retained_composition");
   const auto producer = runtime.VideoGraph()->ObserveProducerState();
+  // A completed retained composition for the scheduler head, whose producer holds only the next
+  // frame as an unattempted CPU source, owes nothing before the head's own selection deadline:
+  // the composition is ready and the successor is prepared only once the head is CURRENT.
+  // Without this the joined owner had no deadline and polled the compatibility output wait.
+  if (retainedQueued && !existingSelectionOnly &&
+      producer.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
+      producer.facts && producer.facts->HasOnlyDeferredSuccessorOf(*retainedQueued))
+  {
+    if (m_renderManager->ObserveOwnerSubmittedVideoStep(*ticket, retainedQueued, sdrContinuation,
+                                                        timing->next) != Step::SELECTION_READY)
+      return refuse("retained_successor_order");
+    if (IsOwnerVideoSelectionRuntimeCurrent() &&
+        m_ownerVideoSelectionDeadline->observation.witness.observationGeneration ==
+            timing->observationGeneration)
+    {
+      const auto existing = GetOwnerPresentationDeadlines();
+      if (!existing.videoSelection || *existing.videoSelection <= std::chrono::steady_clock::now())
+        return refuse("existing_deadline");
+      selectionQualification = SelectionQualification::QUALIFIED;
+      return true;
+    }
+    if (!CommitOwnerEarlyVideoSelection(runtime, *timing, selectionQualification,
+                                        selectionDeadlineFailure, std::nullopt))
+      return refuse("retained_successor_commit");
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH OWNER_SELECTION_RETAINED_SUCCESSOR_DEADLINE iteration={} "
+        "retained={} successor={} observation={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), retainedQueued->identity.value,
+        producer.facts->deferredJoinedTicket->identity.value, timing->observationGeneration);
+    return true;
+  }
   // F15 direct PQ admits the queued head as an unissued CPU source and prepares it
   // only once selection makes it CURRENT. Its sole remaining obligation is therefore
   // the scheduler's own witness deadline; without this the owner had no deadline and
@@ -5118,15 +5149,27 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
   auto* const gui = runtime->GuiGraph();
   const auto* const lifecycle = runtime->WaylandTarget()->Target().Lifecycle();
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> retainedComposition;
+  // The retained head's producer holds only the next frame as an unattempted CPU source.
+  bool retainedDeferredSuccessor = false;
   const char* queuedCompositionBlocker = "queued_composition";
-  if (coordinator && runtime->PqOutputContract() && GetGfxContext().IsFullScreenVideo() &&
-      coordinator->HasQueuedVideoGuiTransaction())
+  // SDR joined output retains its completed queued composition exactly as PQ does; only the
+  // output lane differs. Its observations are the SDR lane's own.
+  const bool sdrQueuedComposition = !runtime->PqOutputContract() && runtime->OutputGraph() &&
+      runtime->OutputTransform().surfaceEncoding == KODI::VIDEO::OutputSurfaceEncoding::SDR;
+  if (coordinator && (runtime->PqOutputContract() || sdrQueuedComposition) &&
+      GetGfxContext().IsFullScreenVideo() && coordinator->HasQueuedVideoGuiTransaction())
   {
-    const auto retained = coordinator->ObserveCompletedQueuedVideoGui(
-        *m_renderManager, runtime->OutputTransformGeneration(), runtime->RealizationGeneration());
+    const auto retained = sdrQueuedComposition
+        ? coordinator->ObserveCompletedQueuedSdrVideoGui(*m_renderManager,
+                                                         runtime->OutputTransformGeneration(),
+                                                         runtime->RealizationGeneration())
+        : coordinator->ObserveCompletedQueuedVideoGui(*m_renderManager,
+                                                      runtime->OutputTransformGeneration(),
+                                                      runtime->RealizationGeneration());
     if (retained)
     {
-      if (!coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(*retained))
+      if (sdrQueuedComposition ? !coordinator->HasOnlyRetainedQueuedSdrVideoGuiOwnership(*retained)
+                               : !coordinator->HasOnlyRetainedQueuedVideoGuiOwnership(*retained))
         queuedCompositionBlocker = "queued_composition_other_ownership";
       else if (retained->runtimeOwnerIdentity != runtime->OwnerInstanceIdentity().value ||
                retained->runtimeGeneration != runtime->Generation() ||
@@ -5146,7 +5189,10 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
             producer.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
             producer.facts && producer.facts->preparedCandidateTicket == retained &&
             producer.facts->HasAcceptedQueuedSelectionInput(retained->handle);
-        if (retainedProducerReady ||
+        retainedDeferredSuccessor =
+            producer.status == VulkanRuntimeVideoGraph::OperationClaimStatus::ACQUIRED &&
+            producer.facts && producer.facts->HasOnlyDeferredSuccessorOf(*retained);
+        if (retainedProducerReady || retainedDeferredSuccessor ||
             (runtime->PqOutputContract() && CanContinueQueuedVideoPreparationOnPq(*runtime) &&
              acceptedLaterProducer))
           retainedComposition = retained;
@@ -5406,7 +5452,8 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
                                   runtime->HasCurrentOwnerVideoComposition(retainedComposition);
   using SubmittedStep = CRenderManager::OwnerSubmittedVideoStep;
   const auto& prepared = producer.facts->preparedCandidateTicket;
-  if (blocked(retainedComposition && prepared != retainedComposition,
+  if (blocked(retainedComposition && prepared != retainedComposition &&
+                  !(retainedDeferredSuccessor && !prepared),
               "queued_composition_producer_mismatch"))
     return compatibility(OwnerCompatibilityWork::VIDEO_PRODUCER);
   // A completed retained composition may belong to a later queued frame.
@@ -11735,8 +11782,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
       m_runtimeController->CurrentState() == VulkanRuntimeGenerationState::State::ACTIVE &&
       m_runtimeController->LatestRequestedGeneration() <=
           m_runtimeController->AdmittedGeneration();
-  // A pass that reached native submission creates a presentation-feedback request; when that
-  // submission is refused the output is ready and only the previous feedback is outstanding.
+  // A pass that reached native submission creates a presentation-feedback request. Whether or
+  // not this pass submitted, the wait it can report is for native feedback still outstanding.
   // Without one, the pass never had an output to submit and is waiting for it to be published.
   // A held output is ready and released at a known time, which nothing else signals.
   // The single ordinary fused transaction supplies the exact GPU-progress dependency.
@@ -11837,7 +11884,8 @@ void CWinSystemWaylandVulkan::PresentRender(bool rendered, bool videoLayer)
   m_ownerPresentationReadiness.videoAdmissionIdle = videoAdmissionIdle;
   m_ownerPresentationReadiness.settledGui = settledOrdinaryGui;
   m_ownerPresentationReadiness.earlyVideoSelection = earlyVideoSelectionIdle;
-  m_ownerPresentationReadiness.feedbackRequested = presentationFeedbackId != 0;
+  m_ownerPresentationReadiness.feedbackRequested =
+      ReportsPresentationFeedbackWait(OutstandingNativePresentationFeedbackCount());
   // Only an exact, completed ordinary SDR output may defer queue replenishment.
   // Release timing alone does not qualify a PQ or transitioning runtime.
   m_idlePresentReleaseMayDeferQueueReplenishment =

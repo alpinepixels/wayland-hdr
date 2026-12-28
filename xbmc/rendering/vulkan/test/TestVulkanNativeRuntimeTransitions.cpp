@@ -28590,6 +28590,12 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
               const auto timelineSubmissions = state.timelineSignals.size();
               EXPECT_TRUE(coordinator->CanObservePqContinuationWithQueuedPreparation())
                   << "COMPLETED_RETAINED_PREPARATION_MUST_ALLOW_PQ_CONTINUATION";
+              // The SDR lane's observations never adopt a PQ lane's retained composition.
+              EXPECT_FALSE(coordinator->CanObserveSdrContinuationWithQueuedPreparation());
+              EXPECT_FALSE(coordinator->ObserveCompletedQueuedSdrVideoGui(renderManager, transform,
+                                                                          realization));
+              EXPECT_FALSE(coordinator->HasOnlyRetainedQueuedSdrVideoGuiOwnership(
+                  futureBPreparationSnapshot->workTicket));
               EXPECT_EQ(coordinator->PreparedVideoGuiOutput(), preparedBComposition);
               EXPECT_EQ(preparedBComposition->view.handle, retainedIdentity);
               EXPECT_EQ(preparedBComposition->completion, retainedCompletion);

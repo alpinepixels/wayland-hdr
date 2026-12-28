@@ -234,6 +234,16 @@ struct OwnerPresentationReadiness
   }
 };
 
+//! Whether a pass reports a presentation-feedback wait: exactly when native presentation
+//! feedback is outstanding, since only its arrival can end such a wait. A feedback ID reserved
+//! for the pass's own attempt (so that it can be bound before the commit) requests nothing from
+//! the compositor, so it neither creates a feedback wait nor is needed for one.
+[[nodiscard]] constexpr bool ReportsPresentationFeedbackWait(
+    uint64_t outstandingNativeFeedback) noexcept
+{
+  return outstandingNativeFeedback != 0;
+}
+
 //! Independent GUI presentation either leaves the gate untouched, returns its
 //! observed permission to compatibility rendering, or consumes it in Flip.
 enum class OwnerGuiPresentationResult

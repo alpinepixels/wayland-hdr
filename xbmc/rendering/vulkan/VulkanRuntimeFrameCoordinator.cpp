@@ -685,23 +685,44 @@ VulkanRuntimeFrameCoordinator::ObservePendingQueuedVideoGuiCompletion(
   return executor->CompletionToken();
 }
 
-bool VulkanRuntimeFrameCoordinator::CanObservePqContinuationWithQueuedPreparation() const noexcept
+std::optional<VulkanRuntimeFrameCoordinator::QueuedPreparationLane>
+VulkanRuntimeFrameCoordinator::PqQueuedPreparationLane() const noexcept
+{
+  if (!m_pqOutput)
+    return std::nullopt;
+  return QueuedPreparationLane{&m_pqOutput->Targets(), m_pqOutput->FusedPreparationExecutor(),
+                               m_pqOutput->Publication().HasCurrent(),
+                               KODI::VIDEO::OutputSurfaceEncoding::PQ, m_output == nullptr};
+}
+
+std::optional<VulkanRuntimeFrameCoordinator::QueuedPreparationLane>
+VulkanRuntimeFrameCoordinator::SdrQueuedPreparationLane() const noexcept
+{
+  if (!m_output)
+    return std::nullopt;
+  return QueuedPreparationLane{&m_output->Targets(), &m_output->FusedPreparationExecutor(),
+                               m_output->Publication().Current().has_value(),
+                               KODI::VIDEO::OutputSurfaceEncoding::SDR, m_pqOutput == nullptr};
+}
+
+bool VulkanRuntimeFrameCoordinator::CanObserveContinuationWithQueuedPreparation(
+    const std::optional<QueuedPreparationLane>& lane) const noexcept
 {
   if (!m_preparedVideoGui)
     return !m_preparationDescriptor && !m_deferredPreparedVideoGuiTicket &&
-           (!m_pqOutput || !FusedExecutionOwnsWork(m_pqOutput->FusedPreparationExecutor()));
-  if (!m_pqOutput || m_output || !m_gui || !m_video || !m_composition || m_preparationDescriptor ||
+           (!lane || !FusedExecutionOwnsWork(lane->executor));
+  if (!lane || !lane->exclusive || !m_gui || !m_video || !m_composition || m_preparationDescriptor ||
       m_deferredPreparedVideoGuiTicket || !HasPreparedVideoGuiOutput())
     return false;
   const auto& prepared = *m_preparedVideoGui;
   const auto& completed = *prepared.completed;
   const auto& ticket = prepared.snapshot.workTicket;
-  const auto* executor = m_pqOutput->FusedPreparationExecutor();
+  const auto* executor = lane->executor;
   if (!executor || executor->State() != VulkanFusedOutputExecutorStatus::IDLE ||
       executor->HasPendingCompletionToken() || FusedExecutionOwnsWork(executor) ||
       !prepared.snapshot.IsValid() ||
       completed.compositionMode != VulkanCompositionMode::VIDEO_GUI ||
-      completed.transform.surfaceEncoding != KODI::VIDEO::OutputSurfaceEncoding::PQ ||
+      completed.transform.surfaceEncoding != lane->encoding ||
       completed.workTicket != std::optional{ticket} ||
       completed.videoSourceIdentity != std::optional{ticket.source} ||
       completed.fieldOutputOperation != prepared.snapshot.fieldOutputOperation ||
@@ -714,18 +735,30 @@ bool VulkanRuntimeFrameCoordinator::CanObservePqContinuationWithQueuedPreparatio
       completed.guiContentIdentity != std::optional{prepared.guiContent})
     return false;
 
-  const auto slot = m_pqOutput->Targets().ObserveSlot(completed.view.handle.slot);
+  const auto slot = lane->targets->ObserveSlot(completed.view.handle.slot);
   return slot && slot->handle == completed.view.handle && slot->targetValid &&
          slot->state == VulkanOutputTargetState::COMPLETE && !slot->completion.IsValid();
 }
 
+bool VulkanRuntimeFrameCoordinator::CanObservePqContinuationWithQueuedPreparation() const noexcept
+{
+  return CanObserveContinuationWithQueuedPreparation(PqQueuedPreparationLane());
+}
+
+bool VulkanRuntimeFrameCoordinator::CanObserveSdrContinuationWithQueuedPreparation() const noexcept
+{
+  // An SDR observation requires a prepared transaction; without one there is nothing retained.
+  return m_preparedVideoGui &&
+         CanObserveContinuationWithQueuedPreparation(SdrQueuedPreparationLane());
+}
+
 std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
-VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedVideoGui(
-    const CRenderManager& renderManager, uint64_t outputTransformGeneration,
+VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedVideoGuiIn(
+    bool continuation, const CRenderManager& renderManager, uint64_t outputTransformGeneration,
     uint64_t realizationGeneration) const noexcept
 {
   if (!m_preparedVideoGui || m_pendingVideo || !outputTransformGeneration ||
-      !realizationGeneration || !CanObservePqContinuationWithQueuedPreparation())
+      !realizationGeneration || !continuation)
     return std::nullopt;
   const auto& prepared = *m_preparedVideoGui;
   const auto& ticket = prepared.snapshot.workTicket;
@@ -738,19 +771,39 @@ VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedVideoGui(
   return ticket;
 }
 
-bool VulkanRuntimeFrameCoordinator::HasOnlyRetainedQueuedVideoGuiOwnership(
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedVideoGui(
+    const CRenderManager& renderManager, uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) const noexcept
+{
+  return ObserveCompletedQueuedVideoGuiIn(CanObservePqContinuationWithQueuedPreparation(),
+                                          renderManager, outputTransformGeneration,
+                                          realizationGeneration);
+}
+
+std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
+VulkanRuntimeFrameCoordinator::ObserveCompletedQueuedSdrVideoGui(
+    const CRenderManager& renderManager, uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) const noexcept
+{
+  return ObserveCompletedQueuedVideoGuiIn(CanObserveSdrContinuationWithQueuedPreparation(),
+                                          renderManager, outputTransformGeneration,
+                                          realizationGeneration);
+}
+
+bool VulkanRuntimeFrameCoordinator::HasOnlyRetainedQueuedVideoGuiOwnershipIn(
+    const std::optional<QueuedPreparationLane>& lane, bool continuation,
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
 {
   const auto* prepared = PreparedVideoGuiOutput();
-  if (!m_composition || !m_pqOutput || !prepared || prepared->workTicket != std::optional{ticket} ||
+  if (!m_composition || !lane || !prepared || prepared->workTicket != std::optional{ticket} ||
       m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || m_fusedOutputPending ||
       m_compositionDescriptor || m_preparationDescriptor || m_pendingVideo ||
-      m_pqOutput->Publication().HasCurrent() || m_composition->HasOutstandingOwnership() ||
-      FusedLanesOwnWork(m_output, m_pqOutput) ||
-      !CanObservePqContinuationWithQueuedPreparation())
+      lane->publicationCurrent || m_composition->HasOutstandingOwnership() ||
+      FusedLanesOwnWork(m_output, m_pqOutput) || !continuation)
     return false;
 
-  const auto& targets = m_pqOutput->Targets();
+  const auto& targets = *lane->targets;
   const auto retained = prepared->view.handle;
   if (retained.slot >= targets.TargetCount())
     return false;
@@ -769,6 +822,20 @@ bool VulkanRuntimeFrameCoordinator::HasOnlyRetainedQueuedVideoGuiOwnership(
       return false;
   }
   return true;
+}
+
+bool VulkanRuntimeFrameCoordinator::HasOnlyRetainedQueuedVideoGuiOwnership(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  return HasOnlyRetainedQueuedVideoGuiOwnershipIn(
+      PqQueuedPreparationLane(), CanObservePqContinuationWithQueuedPreparation(), ticket);
+}
+
+bool VulkanRuntimeFrameCoordinator::HasOnlyRetainedQueuedSdrVideoGuiOwnership(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  return HasOnlyRetainedQueuedVideoGuiOwnershipIn(
+      SdrQueuedPreparationLane(), CanObserveSdrContinuationWithQueuedPreparation(), ticket);
 }
 
 bool VulkanRuntimeFrameCoordinator::IsExactDeferredPreparedVideoGuiSelection(
@@ -2192,7 +2259,8 @@ bool VulkanRuntimeFrameCoordinator::HasCurrentVideoGuiComposition(
   if (IsRejectedPqVideoInput(input) ||
       m_state != VulkanRuntimeFrameCoordinatorStatus::COMPLETE || !m_gui ||
       m_pendingVideo || QueuedVideoGuiWorkTicket() != retainedQueued ||
-      (retainedQueued && !HasOnlyRetainedQueuedVideoGuiOwnership(*retainedQueued)) ||
+      (retainedQueued && !HasOnlyRetainedQueuedVideoGuiOwnership(*retainedQueued) &&
+       !HasOnlyRetainedQueuedSdrVideoGuiOwnership(*retainedQueued)) ||
       !m_lastVideoGuiTransaction ||
       m_lastAcceptedCompositionMode != VulkanCompositionMode::VIDEO_GUI ||
       input.compositionMode != VulkanCompositionMode::VIDEO_GUI || !input.videoExpected ||
