@@ -1479,21 +1479,62 @@ VulkanRuntimeFrameCoordinator::ProgressQueuedVideoGuiPreparation(
   return status;
 }
 
+namespace
+{
+// Called only for an accepted native submission (presentation status SUBMITTED). The
+// submission itself moves the output target out of COMPLETE/SHADER_READ_ONLY, so the
+// completed output's IsValid() (which requires an unconsumed libplacebo write) is the
+// admission evidence, not a submission observation: it is necessarily false here. The
+// record is keyed by the exact output handle (pool, slot and slot generation, target,
+// image, execution context) and work ticket that the accepted frame selected.
+template<typename Output>
+const char* JoinedNativeSubmissionMismatch(const Output& output,
+                                           const VulkanRuntimeFrameInput& input) noexcept
+{
+  if (!output.joinedProducer)
+    return "NOT_JOINED";
+  if (!output.view.handle.IsValid() || !output.workTicket || !output.workTicket->IsValid())
+    return "OUTPUT_IDENTITY";
+  if (output.joinedProducer->ticket != *output.workTicket ||
+      output.joinedProducer->outputHandle != output.view.handle)
+    return "PRODUCER_IDENTITY";
+  if (!input.videoFrame)
+    return "NO_ACCEPTED_FRAME";
+  if (output.workTicket != input.videoFrame->workTicket)
+    return "WORK_TICKET";
+  if (input.videoFrame->joinedOutput != std::optional{output.view.handle})
+    return "OUTPUT_HANDLE";
+  return nullptr;
+}
+
+void LogJoinedNativeSubmission(const char* mismatch, uint64_t ticket) noexcept
+{
+  // Transition-keyed diagnostic only; never consulted for admission.
+  static thread_local const char* last = "UNSET";
+  if (mismatch == last)
+    return;
+  last = mismatch;
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(KODI::UTILS::VideoDiagnosticCategory::RUNTIME, LOGDEBUG,
+      "VULKAN-G3-PAUSED-REFRESH phase=SUBMISSION_NOTE ticket={} recorded={} mismatch={}", ticket,
+      mismatch == nullptr, mismatch ? mismatch : "NONE");
+}
+} // namespace
+
 void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(
     const VulkanCompletedSdrOutput& output) noexcept
 {
-  if (output.joinedProducer && output.IsValid() && m_input.videoFrame &&
-      output.workTicket == m_input.videoFrame->workTicket &&
-      m_input.videoFrame->joinedOutput == std::optional{output.view.handle})
+  const char* mismatch = JoinedNativeSubmissionMismatch(output, m_input);
+  LogJoinedNativeSubmission(mismatch, output.workTicket ? output.workTicket->identity.value : 0);
+  if (!mismatch)
     m_lastSubmittedJoinedOutput = output.view.handle;
 }
 
 void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(
     const VulkanCompletedPqOutput& output) noexcept
 {
-  if (output.joinedProducer && output.IsValid() && m_input.videoFrame &&
-      output.workTicket == m_input.videoFrame->workTicket &&
-      m_input.videoFrame->joinedOutput == std::optional{output.view.handle})
+  const char* mismatch = JoinedNativeSubmissionMismatch(output, m_input);
+  LogJoinedNativeSubmission(mismatch, output.workTicket ? output.workTicket->identity.value : 0);
+  if (!mismatch)
     m_lastSubmittedJoinedOutput = output.view.handle;
 }
 
@@ -1501,19 +1542,117 @@ bool VulkanRuntimeFrameCoordinator::JoinedSelectionAlreadySubmitted(
     const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
     const VulkanRuntimeFrameInput& input) const noexcept
 {
-  if (!m_gui || !m_input.videoFrame || !m_input.videoFrame->geometry ||
-      !m_lastVideoGuiTransaction || !m_lastSubmittedJoinedOutput ||
+  return JoinedSelectionSubmissionMismatch(snapshot, input) == nullptr;
+}
+
+const char* VulkanRuntimeFrameCoordinator::JoinedSelectionSubmissionMismatch(
+    const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+    const VulkanRuntimeFrameInput& input) const noexcept
+{
+  if (!m_gui)
+    return "GUI_GRAPH";
+  if (!m_input.videoFrame)
+    return "NO_ACCEPTED_FRAME";
+  if (!m_input.videoFrame->geometry)
+    return "NO_ACCEPTED_GEOMETRY";
+  if (!m_lastVideoGuiTransaction)
+    return "NO_VIDEO_GUI_TRANSACTION";
+  if (!m_lastSubmittedJoinedOutput)
+    return "NO_SUBMITTED_OUTPUT";
+  if (m_input.videoFrame->joinedOutput != m_lastSubmittedJoinedOutput)
+    return "SUBMITTED_OUTPUT";
+  if (m_input.videoFrame->workTicket != std::optional{snapshot.workTicket})
+    return "WORK_TICKET";
+  if (m_input.videoFrame->geometry->semanticIdentity != snapshot.geometry.semantic.identity)
+    return "GEOMETRY";
+  if (m_input.outputTransformGeneration != input.outputTransformGeneration)
+    return "OUTPUT_TRANSFORM_GENERATION";
+  if (m_input.realizationGeneration != input.realizationGeneration)
+    return "REALIZATION_GENERATION";
+  const auto gui = m_gui->Targets().CurrentContentIdentity();
+  const auto& prior = *m_lastVideoGuiTransaction;
+  if (!gui)
+    return "NO_GUI_CONTENT";
+  if (gui->target.poolGeneration != prior.guiTarget.poolGeneration ||
+      gui->target.executionContext != prior.guiTarget.executionContext)
+    return "GUI_POOL";
+  if (gui->contentGeneration != prior.guiContentGeneration)
+    return "GUI_CONTENT_GENERATION";
+  return nullptr;
+}
+
+bool VulkanRuntimeFrameCoordinator::HeldJoinedOutputCurrent(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) const noexcept
+{
+  if (!m_gui || !m_input.videoFrame || !m_input.videoFrame->joinedOutput ||
+      m_input.videoFrame->workTicket != std::optional{ticket} || !m_lastSubmittedJoinedOutput ||
       m_input.videoFrame->joinedOutput != m_lastSubmittedJoinedOutput ||
-      m_input.videoFrame->workTicket != std::optional{snapshot.workTicket} ||
-      m_input.videoFrame->geometry->semanticIdentity != snapshot.geometry.semantic.identity ||
-      m_input.outputTransformGeneration != input.outputTransformGeneration ||
-      m_input.realizationGeneration != input.realizationGeneration)
+      !m_lastVideoGuiTransaction || m_lastVideoGuiTransaction->workTicket != std::optional{ticket} ||
+      m_input.outputTransformGeneration != outputTransformGeneration ||
+      m_input.realizationGeneration != realizationGeneration || m_preparedVideoGui)
     return false;
   const auto gui = m_gui->Targets().CurrentContentIdentity();
   const auto& prior = *m_lastVideoGuiTransaction;
   return gui && gui->target.poolGeneration == prior.guiTarget.poolGeneration &&
          gui->target.executionContext == prior.guiTarget.executionContext &&
          gui->contentGeneration == prior.guiContentGeneration;
+}
+
+VulkanRuntimeFrameCoordinatorStatus
+VulkanRuntimeFrameCoordinator::RetireHeldJoinedLookaheadForGuiRefresh(
+    const KODI::VIDEO::VideoPresentationWorkTicket& current) noexcept
+{
+  using Status = VulkanRuntimeFrameCoordinatorStatus;
+  if (!m_gui || !m_preparedVideoGui || !m_lastVideoGuiTransaction || !current.IsValid())
+    return Status::INVALID_INPUT;
+  auto& prepared = *m_preparedVideoGui;
+  const auto& ticket = prepared.snapshot.workTicket;
+  const auto& last = *m_lastVideoGuiTransaction;
+  // Only a completed joined product that no native submission has consumed. Issued,
+  // direct and fused-lane preparations keep their own settlement owners.
+  if (prepared.joinedOutput || prepared.direct || !prepared.completed ||
+      !prepared.completed->joinedProducer || !prepared.completed->IsValid() ||
+      m_lastSubmittedJoinedOutput == std::optional{prepared.completed->view.handle})
+    return Status::INVALID_INPUT;
+  // The held picture is the last VIDEO_GUI transaction; the look-ahead is a later picture
+  // of the same timeline. A new or replaced CURRENT picture never qualifies.
+  if (last.workTicket != std::optional{current} || last.source != current.source ||
+      ticket == current || ticket.source.epoch != current.source.epoch ||
+      ticket.source.timelineGeneration != current.source.timelineGeneration ||
+      ticket.source.sequence <= current.source.sequence)
+    return Status::INVALID_INPUT;
+  // GUI content changed since the held picture's transaction. Unchanged content needs no
+  // refresh, and the look-ahead stays for resume.
+  const auto gui = m_gui->Targets().CurrentContentIdentity();
+  if (!gui || (gui->target.poolGeneration == last.guiTarget.poolGeneration &&
+               gui->target.executionContext == last.guiTarget.executionContext &&
+               gui->contentGeneration == last.guiContentGeneration))
+    return Status::INVALID_INPUT;
+  if (prepared.completed->lease.RetireComplete() != VulkanOutputTargetPoolStatus::RETIRED)
+    return Status::PENDING;
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(
+      KODI::UTILS::VideoDiagnosticCategory::RUNTIME, LOGDEBUG,
+      "VULKAN-G3-PAUSED-REFRESH phase=LOOKAHEAD_RETIRED held={} lookahead={} "
+      "guiGeneration={} heldGuiGeneration={}",
+      current.identity.value, ticket.identity.value, gui->contentGeneration,
+      last.guiContentGeneration);
+  m_preparedVideoGui.reset();
+  m_deferredPreparedVideoGuiTicket.reset();
+  m_retiredJoinedLookahead = ticket;
+  return Status::COMPLETE;
+}
+
+void VulkanRuntimeFrameCoordinator::ReleaseRetiredJoinedLookahead(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket, const char* reason) noexcept
+{
+  if (m_retiredJoinedLookahead != std::optional{ticket})
+    return;
+  m_retiredJoinedLookahead.reset();
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(KODI::UTILS::VideoDiagnosticCategory::RUNTIME, LOGDEBUG,
+      "VULKAN-G3-PAUSED-REFRESH phase=LOOKAHEAD_RELEASED ticket={} reason={}",
+      ticket.identity.value, reason ? reason : "UNSPECIFIED");
 }
 
 VulkanRuntimeFrameCoordinatorStatus
@@ -4469,6 +4608,7 @@ bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGra
   m_input.videoExpected = false;
   m_input.videoFrame.reset();
   m_lastSubmittedJoinedOutput.reset();
+  m_retiredJoinedLookahead.reset();
   m_input.compositionMode = VulkanCompositionMode::GUI_ONLY;
   return true;
 }

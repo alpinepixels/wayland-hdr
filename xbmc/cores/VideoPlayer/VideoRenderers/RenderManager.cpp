@@ -1337,6 +1337,45 @@ CRenderManager::CurrentPresentationTransport CRenderManager::ObserveCurrentPrese
           frame->selectedFieldSample, frame->presentationPermit};
 }
 
+bool CRenderManager::IsPausedHoldOfCurrent(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket, const char** failed) const
+{
+  using KODI::VIDEO::PresentationPlaybackMode;
+  const auto fail = [failed](const char* reason)
+  {
+    if (failed)
+      *failed = reason;
+    return false;
+  };
+  std::unique_lock lock(m_presentlock);
+  const auto* frame = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  if (!frame)
+    return fail("NO_CURRENT");
+  if (!ticket.IsValid() || frame->workTicket != ticket)
+    return fail("TICKET");
+  if (frame->workTicketRevoked || frame->successorWorkTicket)
+    return fail("TICKET_REVOKED_OR_SUCCESSOR");
+  if (frame->identity != ticket.source)
+    return fail("SOURCE");
+  if (ticket.timelineGeneration != m_dvdClock.GetTimelineGeneration())
+    return fail("TIMELINE");
+  switch (GetPlaybackModeLocked(m_dvdClock.GetTimingSnapshot()))
+  {
+    case PresentationPlaybackMode::PAUSED_HOLD:
+      if (failed)
+        *failed = nullptr;
+      return true;
+    case PresentationPlaybackMode::RECOVERY:
+      return fail("MODE_RECOVERY");
+    case PresentationPlaybackMode::FRAME_ADVANCE:
+      return fail("MODE_FRAME_ADVANCE");
+    case PresentationPlaybackMode::FORCED_PRESENTATION:
+      return fail("MODE_FORCED");
+    default:
+      return fail("MODE_NOT_PAUSED");
+  }
+}
+
 std::optional<CRenderManager::UnissuedVideoTimingObservation>
 CRenderManager::ObserveUnissuedVideoTiming(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket, int64_t refreshNs)

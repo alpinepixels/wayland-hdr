@@ -637,6 +637,47 @@ public:
   [[nodiscard]] bool JoinedSelectionAlreadySubmitted(
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       const VulkanRuntimeFrameInput& input) const noexcept;
+  //! Diagnostic name of the first failed JoinedSelectionAlreadySubmitted predicate, or
+  //! nullptr when the selection was already submitted. Never consulted for admission.
+  [[nodiscard]] const char* JoinedSelectionSubmissionMismatch(
+      const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
+      const VulkanRuntimeFrameInput& input) const noexcept;
+  //! True when the last VIDEO_GUI transaction (adopted or refreshed) is for this exact ticket:
+  //! the picture has been shown with a GUI composition.
+  [[nodiscard]] bool HasVideoGuiTransactionFor(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+  {
+    return m_lastVideoGuiTransaction &&
+           m_lastVideoGuiTransaction->workTicket == std::optional{ticket};
+  }
+  //! Paused GUI refresh. RenderManager holds the exact CURRENT picture (paused hold) and the
+  //! GUI content has changed since that picture's last VIDEO_GUI transaction. A completed,
+  //! never-submitted joined product for a later queued picture is the only owner of the
+  //! preparation lane; retire it through its ordinary completed-lease retirement so the
+  //! held picture's existing joined recovery can run. The later picture keeps its retained
+  //! joined source and becomes recoverable through the same path once it is CURRENT.
+  //! Returns COMPLETE when retired, PENDING while the lease cannot yet retire, and
+  //! INVALID_INPUT when the preconditions do not hold (nothing is changed).
+  [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus RetireHeldJoinedLookaheadForGuiRefresh(
+      const KODI::VIDEO::VideoPresentationWorkTicket& current) noexcept;
+  //! True only when the accepted joined output of this exact ticket was natively submitted
+  //! and already composes the current GUI content under the given output generations: a
+  //! held picture then owes no refresh. Observation only; grants no execution.
+  [[nodiscard]] bool HeldJoinedOutputCurrent(const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+                                             uint64_t outputTransformGeneration,
+                                             uint64_t realizationGeneration) const noexcept;
+  //! The exact look-ahead ticket whose completed output RetireHeldJoinedLookaheadForGuiRefresh
+  //! retired. Its picture is still queued and must be recovered before any later deferred
+  //! source is prepared. Observation only; recovery still requires the graph's retained
+  //! source and retired output for this exact ticket.
+  [[nodiscard]] const std::optional<KODI::VIDEO::VideoPresentationWorkTicket>&
+  RetiredJoinedLookahead() const noexcept
+  {
+    return m_retiredJoinedLookahead;
+  }
+  //! Release the record for this exact ticket (adopted, superseded, revoked or unrecoverable).
+  void ReleaseRetiredJoinedLookahead(const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+                                     const char* reason) noexcept;
   //! Reconcile/cancel the bounded preparation transaction using exact existing authorities.
   [[nodiscard]] VulkanRuntimeFrameCoordinatorStatus ProgressQueuedVideoGuiPreparation(
       CRenderManager& renderManager,
@@ -906,6 +947,7 @@ private:
   std::optional<PreparedVideoGuiTransaction> m_preparedVideoGui;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
       m_deferredPreparedVideoGuiTicket;
+  std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_retiredJoinedLookahead;
   std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrObservationBinding;
   VulkanCompletedSdrOutputPublication m_firstCandidateSdrPublication;
   std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrPublishedBinding;

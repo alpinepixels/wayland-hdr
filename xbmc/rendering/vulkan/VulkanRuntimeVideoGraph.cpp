@@ -920,13 +920,37 @@ VulkanRuntimeVideoGraph::AdmitDeferredJoinedSourceOwned(
   return LibplaceboOperationStatus::SUCCESS;
 }
 
+bool VulkanRuntimeVideoGraph::DeferredSourceYieldsToRecovery(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+{
+  if (!m_deferredJoinedSource)
+    return true;
+  const auto& deferred = *m_deferredJoinedSource;
+  return !deferred.attempted && !deferred.retiring && deferred.ticket != ticket &&
+         deferred.ticket.handle.index != ticket.handle.index &&
+         deferred.ticket.source.epoch == ticket.source.epoch &&
+         deferred.ticket.source.timelineGeneration == ticket.source.timelineGeneration &&
+         deferred.ticket.source.sequence > ticket.source.sequence;
+}
+
+bool VulkanRuntimeVideoGraph::MayRetainJoinedRecoverySource(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
+    return true;
+  const auto it = m_retainedJoinedSources.find(ticket.handle.index);
+  return it != m_retainedJoinedSources.end() && it->second.ticket == ticket &&
+         !it->second.retiring;
+}
+
 std::optional<VulkanOutputTargetHandle> VulkanRuntimeVideoGraph::ObserveJoinedRecoveryOutput(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     const VulkanOutputTargetPool& pool) noexcept
 {
   OperationClaim claim;
   if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer ||
-      m_deferredJoinedSource || m_pendingSubmission || m_pendingBobOperation ||
+      !DeferredSourceYieldsToRecovery(ticket) || m_pendingSubmission || m_pendingBobOperation ||
       m_producer->HasActiveTransaction() || m_producer->JoinedReadyTicket() ||
       !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
       !IsAcceptingNewWork() || AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
@@ -955,16 +979,18 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
     return reject(LibplaceboOperationStatus::CPU_BUSY, "GRAPH_OPERATION_BUSY");
   const bool recovery = destination && destination->retiredOutput.has_value();
-  if ((!recovery && !m_deferredJoinedSource) || (recovery && m_deferredJoinedSource) ||
+  if ((!recovery && !m_deferredJoinedSource) ||
+      (recovery && !DeferredSourceYieldsToRecovery(snapshot.workTicket)) ||
       !m_producer || !m_runtimeValid ||
       !m_runtimeValid->load(std::memory_order_acquire) || !IsAcceptingNewWork() ||
       AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
     return reject(LibplaceboOperationStatus::STALE_CONTEXT, "DEFERRED_SOURCE_UNAVAILABLE");
   const auto retained = m_retainedJoinedSources.find(snapshot.workTicket.handle.index);
-  if (recovery && (retained == m_retainedJoinedSources.end() ||
-                   !destination->output || !destination->output->Owner() ||
-                   m_producer->ObserveRetiredJoinedOutput(snapshot.workTicket,
-                       *destination->output->Owner()) != destination->retiredOutput))
+  if (recovery &&
+      (retained == m_retainedJoinedSources.end() ||
+       !destination->output || !destination->output->Owner() ||
+       m_producer->ObserveRetiredJoinedOutput(snapshot.workTicket,
+           *destination->output->Owner()) != destination->retiredOutput))
     return reject(LibplaceboOperationStatus::STALE_RESOURCE, "JOINED_RECOVERY_NOT_RETIRED");
   auto& source = recovery ? retained->second : *m_deferredJoinedSource;
   if (source.attempted || source.retiring || source.ticket != snapshot.workTicket ||

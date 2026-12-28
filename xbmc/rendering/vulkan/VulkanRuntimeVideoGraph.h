@@ -479,6 +479,14 @@ public:
   [[nodiscard]] std::optional<VulkanOutputTargetHandle> ObserveJoinedRecoveryOutput(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const VulkanOutputTargetPool& pool) noexcept;
+  //! A later picture's unattempted deferred CPU source of the same timeline may wait while
+  //! the exact CURRENT picture recovers. Any other deferred source keeps recovery shut.
+  [[nodiscard]] bool DeferredSourceYieldsToRecovery(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept;
+  //! False only when the graph provably no longer retains a recoverable CPU source for this
+  //! exact ticket. A busy graph claim answers true: the caller waits for the next pass.
+  [[nodiscard]] bool MayRetainJoinedRecoverySource(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
   //! The existing preparation/selection owner supplies the authentic QUEUED or CURRENT
   //! snapshot. A null destination explicitly chooses the ordinary route before issue.
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult ExecuteDeferredJoinedSource(

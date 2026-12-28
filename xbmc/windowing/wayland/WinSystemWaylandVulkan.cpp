@@ -14355,24 +14355,54 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
   if (!requiredPendingProducer && runtime->FrameCoordinator())
     static_cast<void>(runtime->FrameCoordinator()->ProgressQueuedVideoGuiPreparation(
         *m_renderManager, runtime->OutputTransformGeneration(), runtime->RealizationGeneration()));
+  // Paused GUI refresh. While RenderManager holds the exact CURRENT picture, a completed
+  // joined look-ahead for a later picture cannot be adopted, yet it alone would keep the
+  // GUI refresh below shut for the whole hold. The coordinator retires it only when the GUI
+  // content changed since the held picture's transaction; the later picture keeps its
+  // retained source and recovers through the same path once it is CURRENT.
+  if (!requiredPendingProducer && videoGraph && runtime->FrameCoordinator() &&
+      runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction() && presentation.IsCurrent() &&
+      presentation.workTicket && m_renderManager->IsPausedHoldOfCurrent(*presentation.workTicket))
+    static_cast<void>(runtime->FrameCoordinator()->RetireHeldJoinedLookaheadForGuiRefresh(
+        *presentation.workTicket));
   const auto producer = videoGraph ? videoGraph->ObserveProducerState()
                                    : VulkanRuntimeVideoGraph::ProducerStateObservation{};
   // Deferred CPU sources and retired joined products progress under this existing owner.
-  // Always prioritize a new exact source over GUI refresh of an already selected frame.
+  // A new exact source normally comes before GUI refresh of an already selected frame. Two
+  // exceptions keep the CURRENT picture first, and only over a later picture of the same
+  // timeline: (a) the CURRENT picture has no VIDEO_GUI transaction of its own yet (never shown),
+  // and (b) RenderManager holds it in PAUSED_HOLD, where the later picture is not due. Seek
+  // previews and frame advance are not a hold. If the CURRENT picture cannot recover, the
+  // later source proceeds as before.
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> joinedTicket;
   std::optional<VulkanOutputTargetHandle> retiredJoinedOutput;
+  bool currentFirst = false;
+  bool gateCurrentHasTransaction = false;
+  bool gateHold = false;
+  const char* gateHoldFailed = "NOT_EVALUATED";
   if (!requiredPendingProducer && videoGraph && producer.facts && runtime->FrameCoordinator() &&
       !runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction())
   {
-    if (producer.facts->deferredJoinedTicket && !producer.facts->deferredJoinedAttempted &&
-        !producer.facts->deferredJoinedRetiring)
-      joinedTicket = producer.facts->deferredJoinedTicket;
-    else if (!producer.facts->deferredJoinedTicket && runtime->IsActive() &&
-             ((runtime->OutputGraph() && !runtime->PqOutputGraph() &&
-               !runtime->OutputGraph()->Publication().Current()) ||
-              (runtime->PqOutputGraph() && !runtime->OutputGraph() &&
-               !runtime->PqOutputGraph()->Publication().HasCurrent())) &&
-             presentation.IsCurrent() && presentation.workTicket)
+    const auto& deferred = producer.facts->deferredJoinedTicket;
+    const bool deferredReady = deferred && !producer.facts->deferredJoinedAttempted &&
+                               !producer.facts->deferredJoinedRetiring;
+    const bool current = presentation.IsCurrent() && presentation.workTicket.has_value();
+    const bool laterDeferred = deferredReady && current && *deferred != *presentation.workTicket &&
+        deferred->source.epoch == presentation.workTicket->source.epoch &&
+        deferred->source.timelineGeneration == presentation.workTicket->source.timelineGeneration &&
+        deferred->source.sequence > presentation.workTicket->source.sequence;
+    if (laterDeferred)
+    {
+      gateCurrentHasTransaction =
+          runtime->FrameCoordinator()->HasVideoGuiTransactionFor(*presentation.workTicket);
+      gateHold = m_renderManager->IsPausedHoldOfCurrent(*presentation.workTicket, &gateHoldFailed);
+    }
+    currentFirst = laterDeferred && (!gateCurrentHasTransaction || gateHold);
+    if ((!deferred || currentFirst) && current && runtime->IsActive() &&
+        ((runtime->OutputGraph() && !runtime->PqOutputGraph() &&
+          !runtime->OutputGraph()->Publication().Current()) ||
+         (runtime->PqOutputGraph() && !runtime->OutputGraph() &&
+          !runtime->PqOutputGraph()->Publication().HasCurrent())))
     {
       auto& pool = runtime->PqOutputGraph() ? runtime->PqOutputGraph()->Targets()
                                             : runtime->OutputGraph()->Targets();
@@ -14380,18 +14410,66 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
       if (retiredJoinedOutput)
         joinedTicket = presentation.workTicket;
     }
+    // A paused hold whose current picture already owns its transaction is the only
+    // picture that may be prepared: a later look-ahead would occupy the single
+    // preparation lane until the next GUI change retires it, after which it can
+    // only be recovered once it is itself current. Its source stays deferred and
+    // unattempted; leaving PAUSED_HOLD (resume, step, seek) admits it in order.
+    // A look-ahead whose output was retired for a paused GUI refresh is still queued, and
+    // it can be recovered only from its own retained source and retired output. It goes
+    // before any later deferred source, which would otherwise take the single preparation
+    // lane and leave this picture without output when it becomes current.
+    bool retiredLookaheadWaits = false;
+    const auto retiredLookahead = runtime->FrameCoordinator()->RetiredJoinedLookahead();
+    if (!joinedTicket && retiredLookahead)
+    {
+      const char* release = nullptr;
+      if (m_renderManager->GetVideoPresentationWorkTicketState(*retiredLookahead) !=
+          KODI::VIDEO::VideoPresentationWorkTicketState::VALID)
+        release = "TICKET_NOT_VALID";
+      else if (current &&
+               (retiredLookahead->source.epoch != presentation.workTicket->source.epoch ||
+                retiredLookahead->source.timelineGeneration !=
+                    presentation.workTicket->source.timelineGeneration ||
+                retiredLookahead->source.sequence <= presentation.workTicket->source.sequence))
+        release = "SUPERSEDED";
+      else if (!videoGraph->MayRetainJoinedRecoverySource(*retiredLookahead))
+        release = "SOURCE_RELEASED";
+      if (release)
+        runtime->FrameCoordinator()->ReleaseRetiredJoinedLookahead(*retiredLookahead, release);
+      else
+      {
+        retiredLookaheadWaits = true;
+        const bool held = current &&
+            runtime->FrameCoordinator()->HasVideoGuiTransactionFor(*presentation.workTicket) &&
+            m_renderManager->IsPausedHoldOfCurrent(*presentation.workTicket);
+        if (!held && runtime->IsActive() && (runtime->PqOutputGraph() || runtime->OutputGraph()))
+        {
+          auto& pool = runtime->PqOutputGraph() ? runtime->PqOutputGraph()->Targets()
+                                                : runtime->OutputGraph()->Targets();
+          retiredJoinedOutput = videoGraph->ObserveJoinedRecoveryOutput(*retiredLookahead, pool);
+          if (retiredJoinedOutput)
+            joinedTicket = retiredLookahead;
+        }
+      }
+    }
+    if (!joinedTicket && deferredReady && !retiredLookaheadWaits &&
+        !(laterDeferred && gateCurrentHasTransaction && gateHold))
+      joinedTicket = deferred;
   }
   if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(
           KODI::UTILS::VideoDiagnosticCategory::RUNTIME) &&
       producer.facts && producer.facts->deferredJoinedTicket)
     KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
         "VULKAN-FRAME-DISPATCH OWNER_DEFERRED_GATE ticket={} attempted={} retiring={} "
-        "required={} queued={} selected={} current={} direct={}",
+        "required={} queued={} selected={} current={} direct={} currentFirst={} tx={} hold={} holdFailed={}",
         producer.facts->deferredJoinedTicket->identity.value,
         producer.facts->deferredJoinedAttempted, producer.facts->deferredJoinedRetiring,
         requiredPendingProducer.has_value(),
         runtime->FrameCoordinator() && runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction(),
-        joinedTicket.has_value(), presentation.IsCurrent(), serviceDirectSelection);
+        joinedTicket.has_value(), presentation.IsCurrent(), serviceDirectSelection,
+        currentFirst && retiredJoinedOutput.has_value(), gateCurrentHasTransaction, gateHold,
+        gateHoldFailed ? gateHoldFailed : "NONE");
   if (joinedTicket)
   {
     const auto snapshot = m_renderManager->GetVideoPresentationPreparationSnapshot(*joinedTicket, false);
@@ -14420,9 +14498,27 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
     joinedInput.outputTransformGeneration = runtime->OutputTransformGeneration();
     joinedInput.realizationGeneration = runtime->RealizationGeneration();
     joinedInput.compositionMode = VulkanCompositionMode::VIDEO_GUI;
-    if (retiredJoinedOutput &&
-        runtime->FrameCoordinator()->JoinedSelectionAlreadySubmitted(*snapshot, joinedInput))
-      return;
+    if (retiredJoinedOutput)
+    {
+      const char* mismatch =
+          runtime->FrameCoordinator()->JoinedSelectionSubmissionMismatch(*snapshot, joinedInput);
+      if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+              KODI::UTILS::VideoDiagnosticCategory::RUNTIME))
+      {
+        // Transition-keyed diagnostic only; never consulted for admission.
+        static thread_local std::pair<uint64_t, const char*> last{};
+        const std::pair<uint64_t, const char*> now{joinedTicket->identity.value, mismatch};
+        if (now != last)
+        {
+          last = now;
+          KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(KODI::UTILS::VideoDiagnosticCategory::RUNTIME, LOGDEBUG,
+              "VULKAN-G3-PAUSED-REFRESH phase=SUBMITTED_CHECK ticket={} submitted={} mismatch={}",
+              joinedTicket->identity.value, mismatch == nullptr, mismatch ? mismatch : "NONE");
+        }
+      }
+      if (!mismatch)
+        return;
+    }
     // A candidate's original preparation picture remains exact until physical
     // activation. For an already-active target, use the live PTA owner and the
     // exact RenderManager work ticket (validated again in the video graph).

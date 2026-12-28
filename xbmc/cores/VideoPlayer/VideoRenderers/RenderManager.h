@@ -412,6 +412,13 @@ public:
     [[nodiscard]] bool IsCurrent() const noexcept { return valid; }
   };
   [[nodiscard]] CurrentPresentationTransport ObserveCurrentPresentationTransport() const;
+  // True only while the scheduler is in PAUSED_HOLD and this exact, unrevoked ticket is the
+  // PRESENT_CURRENT picture. Frame advance, recovery (seek preview) and forced presentation are
+  // not a hold: their new picture keeps priority. An observation, never selection authority.
+  // failed (diagnostic only) receives the first failed predicate's name.
+  [[nodiscard]] bool IsPausedHoldOfCurrent(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const char** failed = nullptr) const;
   // Read-only media-time bound for retiming an exact, unissued CURRENT picture.
   struct UnissuedVideoTimingObservation
   {
