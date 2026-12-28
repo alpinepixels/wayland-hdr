@@ -75,6 +75,25 @@ public:
     return *graph.m_producer;
   }
 
+  //! Seeds the retained-source record a completed joined write leaves for its renderer slot.
+  static void SeedRetainedJoinedSource(VulkanRuntimeVideoGraph& graph,
+                                       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+                                       bool direct,
+                                       bool retiring = false)
+  {
+    VulkanRuntimeVideoGraph::DeferredJoinedSource source;
+    source.ticket = ticket;
+    source.attempted = true;
+    source.retiring = retiring;
+    source.direct = direct;
+    graph.m_retainedJoinedSources[ticket.handle.index] = std::move(source);
+  }
+
+  static void ClearRetainedJoinedSources(VulkanRuntimeVideoGraph& graph)
+  {
+    graph.m_retainedJoinedSources.clear();
+  }
+
   static std::unique_lock<std::mutex> LockPreparedReadForTesting(VulkanRuntimeVideoGraph& graph)
   {
     return std::unique_lock<std::mutex>{graph.m_preparationReadMutex};

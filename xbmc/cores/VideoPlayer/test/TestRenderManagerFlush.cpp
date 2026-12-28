@@ -27575,3 +27575,67 @@ TEST(TestRenderManagerProcessingReexecution, RequestOutsidePausedHoldIsConsumedW
   EXPECT_EQ(CTestRenderManagerFlushAccess::Current(f.manager).workTicket,
             std::optional{f.predecessor});
 }
+
+// A paused GUI refresh re-renders only the exact CURRENT picture RenderManager holds. The hold
+// is the clock's pause of that ticket; each other mode, ticket or timeline is refused by name,
+// and the authoritative clock events alone enter and leave it.
+TEST(TestRenderManagerPausedHold, ExactCurrentPictureIsHeldOnlyWhileTheClockIsPaused)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const char* failed = "UNSET";
+
+  clock.Pause(true);
+  EXPECT_FALSE(manager.IsPausedHoldOfCurrent(VideoPresentationWorkTicket{}, &failed));
+  EXPECT_STREQ(failed, "NO_CURRENT");
+
+  auto current = CTestRenderManagerFlushAccess::MakeFrame(1, 40);
+  const auto ticket = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, current, 7);
+  ASSERT_TRUE(ticket.IsValid());
+  CTestRenderManagerFlushAccess::SetCurrent(manager, current);
+
+  bool paused = false;
+  EXPECT_EQ(manager.ObservePresentationPlaybackMode(&paused), PresentationPlaybackMode::PAUSED_HOLD);
+  EXPECT_TRUE(paused);
+  EXPECT_TRUE(manager.IsPausedHoldOfCurrent(ticket, &failed));
+  EXPECT_EQ(failed, nullptr);
+
+  // Only that exact ticket of that exact picture.
+  auto foreign = ticket;
+  ++foreign.identity.value;
+  EXPECT_FALSE(manager.IsPausedHoldOfCurrent(foreign, &failed));
+  EXPECT_STREQ(failed, "TICKET");
+  auto otherPicture = ticket;
+  ++otherPicture.source.sequence;
+  EXPECT_FALSE(manager.IsPausedHoldOfCurrent(otherPicture, &failed));
+  EXPECT_STREQ(failed, "TICKET");
+
+  // Resume ends the hold; pausing again re-enters it for the same picture.
+  clock.Pause(false);
+  EXPECT_EQ(manager.ObservePresentationPlaybackMode(&paused),
+            PresentationPlaybackMode::NORMAL_FORWARD);
+  EXPECT_FALSE(paused);
+  EXPECT_FALSE(manager.IsPausedHoldOfCurrent(ticket, &failed));
+  EXPECT_STREQ(failed, "MODE_NOT_PAUSED");
+  clock.Pause(true);
+  EXPECT_TRUE(manager.IsPausedHoldOfCurrent(ticket, &failed));
+
+  // A queued frame step is a presentation of a new picture, never a hold.
+  const auto step = CTestRenderManagerFlushAccess::MakeFrame(
+      2, 41, 0.0, FS_NONE, CTestRenderManagerFlushAccess::SingleMethod(),
+      CRenderManager::PresentationRequestType::FRAME_ADVANCE);
+  CTestRenderManagerFlushAccess::SetQueued(manager, step);
+  EXPECT_EQ(manager.ObservePresentationPlaybackMode(&paused),
+            PresentationPlaybackMode::FRAME_ADVANCE);
+  EXPECT_TRUE(paused);
+  EXPECT_FALSE(manager.IsPausedHoldOfCurrent(ticket, &failed));
+  EXPECT_STREQ(failed, "MODE_FRAME_ADVANCE");
+
+  // A seek starts a new timeline: the held ticket no longer qualifies.
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.IsPausedHoldOfCurrent(ticket, &failed));
+  EXPECT_STREQ(failed, "TIMELINE");
+}

@@ -5265,6 +5265,24 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(graph->RetireFrame(nextTicket.handle, RendererRetirementReason::SHUTDOWN),
             RendererRetirementNotificationStatus::ACCEPTED);
   EXPECT_EQ(graph->TryReleaseBuffer(nextTicket.handle), RendererReleaseStatus::RELEASED);
+  // M3: a paused refresh of a picture last written directly is proven only by its exact retained
+  // source marked as that direct write. A pool product's retained source, a foreign ticket or a
+  // retiring record never qualifies.
+  using Access = TEST::VulkanRuntimeVideoGraphTestAccess;
+  EXPECT_FALSE(graph->ObserveHeldDirectRecoverySource(nextTicket));
+  Access::SeedRetainedJoinedSource(*graph, nextTicket, false);
+  EXPECT_FALSE(graph->ObserveHeldDirectRecoverySource(nextTicket));
+  Access::SeedRetainedJoinedSource(*graph, nextTicket, true);
+  EXPECT_TRUE(graph->ObserveHeldDirectRecoverySource(nextTicket));
+  auto foreignHeld = nextTicket;
+  ++foreignHeld.identity.value;
+  EXPECT_FALSE(graph->ObserveHeldDirectRecoverySource(foreignHeld));
+  auto reusedSlot = nextTicket;
+  ++reusedSlot.handle.generation;
+  EXPECT_FALSE(graph->ObserveHeldDirectRecoverySource(reusedSlot));
+  Access::SeedRetainedJoinedSource(*graph, nextTicket, true, true);
+  EXPECT_FALSE(graph->ObserveHeldDirectRecoverySource(nextTicket));
+  Access::ClearRetainedJoinedSources(*graph);
   EXPECT_EQ(attachState.renderCalls, 0U);
   EXPECT_EQ(state.timelineSignals.size(), signals);
 }

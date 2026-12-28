@@ -1549,3 +1549,38 @@ TEST(TestFullscreenGuiMaintenance, OpportunisticRefreshNeverArmsAnEarlyWait)
   observation.earliestDeadline = now + 30ms;
   EXPECT_EQ(FullscreenGuiMaintenanceDeadline(observation, now), now + 30ms);
 }
+
+// Paused hold of an exact current picture: the owner classifies it producer-idle. The loop
+// waits only while the GUI reports no visible change; any GUI change (an animation step, a
+// dialog, a scrolling label) draws at once. A published presentation release is serviced by its
+// own deadline, never folded into the idle wait, and an overdue one admits no wait at all.
+TEST(TestFullscreenGuiMaintenance, PausedHoldIdlesOnlyWhileTheGuiIsUnchanged)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerVideoWaitObservation paused;
+  paused.producerIdle = true;
+
+  const auto idle = DescribeOwnerVideoWait(paused, now, true);
+  ASSERT_TRUE(idle);
+  EXPECT_TRUE(idle->ownerProducerIdle);
+  EXPECT_FALSE(idle->idleAwaitingRelease);
+  EXPECT_TRUE(idle->idleAwaitingVideoAdmission);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*idle, {}, now, false), now + 15ms);
+
+  // GUI work pending: no wait, the pass draws now.
+  EXPECT_FALSE(DescribeOwnerVideoWait(paused, now, false));
+  auto compatibility = paused;
+  compatibility.compatibilityWork = OwnerCompatibilityWork::GUI_PUBLICATION;
+  EXPECT_FALSE(DescribeOwnerVideoWait(compatibility, now, true));
+
+  // A held release waits on its exact deadline, not as producer idle.
+  auto release = paused;
+  release.deadlines.presentationRelease = now + 7ms;
+  const auto held = DescribeOwnerVideoWait(release, now, true);
+  ASSERT_TRUE(held);
+  EXPECT_FALSE(held->ownerProducerIdle);
+  EXPECT_EQ(held->ownerDeadline, release.deadlines.presentationRelease);
+  release.deadlines.presentationRelease = now;
+  EXPECT_FALSE(DescribeOwnerVideoWait(release, now, true));
+}

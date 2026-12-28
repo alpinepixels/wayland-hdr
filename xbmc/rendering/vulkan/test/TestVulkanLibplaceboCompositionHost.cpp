@@ -665,6 +665,8 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
   ProducerHostBuffer buffer(Width, Height, hdr);
   CSoftwareFrameImporter importer;
   std::unique_ptr<VulkanLibplaceboProducerBundle> importedProducer;
+  // A held direct recovery renders into an ordinary output target, never a second WSI write.
+  std::unique_ptr<VulkanOutputTargetPool> heldDirectPool;
   if (importPicture)
   {
     VulkanLibplaceboProducerBundleRequest request;
@@ -1092,6 +1094,117 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     ASSERT_TRUE(writerCompletion.WaitsFor(returnWait));
     EXPECT_FALSE(producer.TakeDirectJoinedCompletion(ticket, identity));
     EXPECT_FALSE(producer.Publication().Current());
+    if (!revokeBeforePresent && !hdr && !videoRectangle)
+    {
+      // Paused GUI refresh of a picture last written directly (M3): the exact ticket may be
+      // re-rendered once into a pool output target from the retained source, only after the
+      // direct receipt has its owner, and never by a second direct write.
+      auto native = CreateVulkanOwnedImage({}, foundation.Device().PhysicalDevice(),
+          foundation.Device().Get(), {context, nativeFormat, {Width, Height},
+          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+              VK_IMAGE_USAGE_TRANSFER_SRC_BIT});
+      ASSERT_TRUE(native.image);
+      std::vector<std::unique_ptr<VulkanOffscreenTarget>> targets;
+      targets.emplace_back(std::make_unique<VulkanOffscreenTarget>(
+          std::move(native.image), foundation.Commands(), foundation.Completion(), context));
+      heldDirectPool = std::make_unique<VulkanOutputTargetPool>(std::move(targets),
+          foundation.Completion(), context, VkExtent2D{Width, Height}, nativeFormat, 1);
+      static_cast<void>(gui->Targets().Poll());
+      auto heldGui = gui->Frame().AcquireCurrentLease();
+      ASSERT_TRUE(heldGui);
+      const auto heldContent = gui->Targets().CurrentContentIdentity();
+      ASSERT_TRUE(heldContent);
+      VulkanOutputTargetLease heldOutput;
+      ASSERT_EQ(heldDirectPool->Acquire(heldOutput), VulkanOutputTargetPoolStatus::ACQUIRED);
+      VulkanJoinedProducerDestination held{gui->Targets(), *heldGui, &heldOutput, ticket,
+          *heldContent, heldOutput.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
+          {transform, 19, target.Identity().swapchainGeneration}};
+      const auto marker = foundation.Completion().LastAllocatedValue();
+      const auto planeReads = buffer.PlaneReads();
+      const auto expectRefused = [&](const char* predicate,
+                                     LibplaceboOperationStatus status =
+                                         LibplaceboOperationStatus::STALE_RESOURCE) {
+        SCOPED_TRACE(predicate);
+        picture.videoBuffer = &buffer;
+        const auto refused = producer.ExecuteProduction(picture, qualified, field, color,
+            importer, Width, Height, 1, nullptr, nullptr, &held);
+        picture.videoBuffer = nullptr;
+        EXPECT_EQ(refused.status, status) << refused.rejectionPredicate;
+        EXPECT_EQ(refused.rejectionPredicate, predicate);
+        EXPECT_EQ(foundation.Completion().LastAllocatedValue(), marker);
+        EXPECT_EQ(buffer.PlaneReads(), planeReads);
+        EXPECT_TRUE(heldGui->IsValid());
+        EXPECT_TRUE(heldOutput.IsValid());
+      };
+      // An unqualified second issue of the same ticket stays refused.
+      expectRefused("JOINED_RECOVERY_REQUIRES_EXACT_RETIRED_OUTPUT");
+      // A direct product has no retired pool output: naming one as well is ambiguous.
+      held.heldDirectRecovery = true;
+      held.retiredOutput = heldOutput.Handle();
+      expectRefused("JOINED_RECOVERY_KIND_AMBIGUOUS");
+      held.retiredOutput.reset();
+      // A held direct recovery never issues another WSI write: the already written acquisition
+      // is refused as a destination before recovery admission is reached.
+      held.direct = &direct;
+      expectRefused("JOINED_PRODUCER_DESTINATION_NOT_QUALIFIED",
+                    LibplaceboOperationStatus::UNSUPPORTED);
+      held.direct = nullptr;
+      picture.videoBuffer = &buffer;
+      const auto rerendered = producer.ExecuteProduction(picture, qualified, field, color,
+          importer, Width, Height, 1, nullptr, nullptr, &held);
+      picture.videoBuffer = nullptr;
+      ASSERT_EQ(rerendered.status, LibplaceboOperationStatus::SUCCESS)
+          << rerendered.rejectionPredicate;
+      ASSERT_EQ(rerendered.renderedProduct, LibplaceboRenderedProduct::VIDEO_GUI_COMPOSITED);
+      EXPECT_EQ(rerendered.work.slot, rendered.work.slot);
+      EXPECT_NE(rerendered.work.workGeneration, rendered.work.workGeneration);
+      // The retained source is reused; nothing is imported again.
+      EXPECT_EQ(buffer.PlaneReads(), planeReads);
+      EXPECT_EQ(foundation.Completion().LastAllocatedValue(), marker + 1);
+      EXPECT_EQ(lifecycle.Record(acquired.index)->directProducerCompletion, token);
+      auto heldDone = producer.Reconcile(picture.identity,
+          VideoSourceLifetimeIdentity::FromPicture(picture.identity), guiDomain);
+      const auto heldDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (heldDone.status == RendererCompletionReconcileStatus::PENDING &&
+             std::chrono::steady_clock::now() < heldDeadline)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        heldDone = producer.Reconcile(picture.identity,
+            VideoSourceLifetimeIdentity::FromPicture(picture.identity), guiDomain);
+      }
+      ASSERT_EQ(heldDone.status, RendererCompletionReconcileStatus::SUCCESS);
+      EXPECT_FALSE(producer.TakeDirectJoinedCompletion(ticket, identity));
+      const auto heldReceipt = producer.TakeJoinedCompletion(ticket, heldOutput.Handle());
+      ASSERT_TRUE(heldReceipt);
+      EXPECT_EQ(heldReceipt->work, rerendered.work);
+      EXPECT_FALSE(heldReceipt->directOutput);
+      ASSERT_EQ(heldOutput.Poll(), VulkanOutputTargetPoolStatus::COMPLETE);
+      EXPECT_TRUE(heldOutput.HasCompletedLibplaceboWrite(heldReceipt->completion));
+      // The pool product now supersedes the direct one: a further held direct recovery of the
+      // ticket is refused; later refreshes follow the ordinary retired-output recovery.
+      static_cast<void>(gui->Targets().Poll());
+      auto againGui = gui->Frame().AcquireCurrentLease();
+      ASSERT_TRUE(againGui);
+      VulkanOutputTargetLease againOutput;
+      ASSERT_EQ(heldOutput.RetireComplete(), VulkanOutputTargetPoolStatus::RETIRED);
+      ASSERT_EQ(heldDirectPool->Acquire(againOutput), VulkanOutputTargetPoolStatus::ACQUIRED);
+      VulkanJoinedProducerDestination again{gui->Targets(), *againGui, &againOutput, ticket,
+          *gui->Targets().CurrentContentIdentity(), againOutput.Handle(),
+          LibplaceboGuiRowOrder::MATCH_DESTINATION,
+          {transform, 19, target.Identity().swapchainGeneration}};
+      again.heldDirectRecovery = true;
+      const auto againMarker = foundation.Completion().LastAllocatedValue();
+      picture.videoBuffer = &buffer;
+      const auto second = producer.ExecuteProduction(picture, qualified, field, color,
+          importer, Width, Height, 1, nullptr, nullptr, &again);
+      picture.videoBuffer = nullptr;
+      EXPECT_EQ(second.status, LibplaceboOperationStatus::STALE_RESOURCE);
+      EXPECT_EQ(second.rejectionPredicate, "HELD_DIRECT_RECOVERY_NOT_EXACT");
+      EXPECT_EQ(foundation.Completion().LastAllocatedValue(), againMarker);
+      ASSERT_EQ(againOutput.ReleaseAcquired(), VulkanOutputTargetPoolStatus::RETIRED);
+      ASSERT_EQ(gui->Targets().ReleaseUnconsumed(*againGui), VulkanGuiTargetPoolStatus::ACQUIRED);
+      ::testing::Test::RecordProperty("m3_held_direct_pool_recovery", 1);
+    }
     if (!revokeBeforePresent)
     {
       ::testing::Test::RecordProperty("f15_imported_picture_direct_write", 1);
@@ -1533,6 +1646,18 @@ void PresentDirectWriteFixture(VulkanRuntimeFoundation& foundation,
     ASSERT_EQ(importedProducer->ReleaseRendererFrame(importedTicket->handle, importer, importer),
               RendererReleaseStatus::RELEASED);
     ::testing::Test::RecordProperty("f15_imported_picture_native_issue", 1);
+    if (heldDirectPool)
+    {
+      bool retired = heldDirectPool->PrepareForLibplaceboRetirement();
+      const auto poolDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (!retired && std::chrono::steady_clock::now() < poolDeadline)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        retired = heldDirectPool->PrepareForLibplaceboRetirement();
+      }
+      ASSERT_TRUE(retired);
+      heldDirectPool.reset();
+    }
   }
   static_cast<void>(gui->Targets().Poll());
   // Software source planes remain libplacebo-owned and may be polled.
