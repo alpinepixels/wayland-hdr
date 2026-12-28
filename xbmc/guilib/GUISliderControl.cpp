@@ -189,28 +189,31 @@ bool CGUISliderControl::ProcessSelector(CGUITexture* background,
   ratio.align = ASPECT_ALIGN_LEFT | ASPECT_ALIGNY_CENTER;
   dirty |= nib->SetAspectRatio(ratio);
   dirty |= nib->Process(currentTime);
-  CRect rect = nib->GetRenderRect();
+  // Use the nib's position-independent rendered size: its render rect's Width()/Height() can
+  // differ by a float ULP with the nib's position, which would move the nib on every pass.
+  const float nibWidth = nib->GetRenderWidth();
+  const float nibHeight = nib->GetRenderHeight();
 
   float offset;
   if (m_orientation == HORIZONTAL)
   {
-    offset = GetProportion(selector) * m_width - rect.Width() / 2;
-    if (offset > m_width - rect.Width())
-      offset = m_width - rect.Width();
+    offset = GetProportion(selector) * m_width - nibWidth / 2;
+    if (offset > m_width - nibWidth)
+      offset = m_width - nibWidth;
     if (offset < 0)
       offset = 0;
     dirty |= nib->SetPosition(background->GetXPosition() + offset, background->GetYPosition());
   }
   else
   {
-    offset = GetProportion(selector) * m_height - rect.Height() / 2;
-    if (offset > m_height - rect.Height())
-      offset = m_height - rect.Height();
+    offset = GetProportion(selector) * m_height - nibHeight / 2;
+    if (offset > m_height - nibHeight)
+      offset = m_height - nibHeight;
     if (offset < 0)
       offset = 0;
     dirty |= nib->SetPosition(background->GetXPosition(),
                               background->GetYPosition() + background->GetHeight() - offset -
-                                  ((nib->GetHeight() - rect.Height()) / 2 + rect.Height()));
+                                  ((nib->GetHeight() - nibHeight) / 2 + nibHeight));
   }
   dirty |= nib->Process(currentTime); // need to process again as the position may have changed
 

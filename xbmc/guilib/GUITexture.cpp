@@ -132,6 +132,8 @@ CGUITexture::CGUITexture(
   m_alpha = 0xff;
 
   m_vertex.SetRect(m_posX, m_posY, m_posX + m_width, m_posY + m_height);
+  m_renderWidth = m_width;
+  m_renderHeight = m_height;
 
   m_frameWidth = 0;
   m_frameHeight = 0;
@@ -167,6 +169,8 @@ CGUITexture::CGUITexture(const CGUITexture& right)
 {
   // defaults
   m_vertex.SetRect(m_posX, m_posY, m_posX + m_width, m_posY + m_height);
+  m_renderWidth = m_width;
+  m_renderHeight = m_height;
 
   m_frameWidth = 0;
   m_frameHeight = 0;
@@ -651,6 +655,8 @@ bool CGUITexture::CalculateSize()
   }
 
   m_vertex.SetRect(newPosX, newPosY, newPosX + newWidth, newPosY + newHeight);
+  m_renderWidth = newWidth;
+  m_renderHeight = newHeight;
 
   // scale the diffuse coords as well
   if (m_diffuse.size())

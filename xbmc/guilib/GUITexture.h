@@ -211,6 +211,15 @@ public:
   float GetYPosition() const { return m_posY; }
   int GetOrientation() const;
   const CRect& GetRenderRect() const { return m_vertex; }
+  /*!
+   * @brief Size of the rendered quad as computed from the texture size and aspect ratio.
+   *
+   * Equal to GetRenderRect()'s extent in exact arithmetic, but independent of the position:
+   * the render rect stores its far edges as position + size, so its Width()/Height() can vary
+   * by a float ULP with the position. Use this when the size feeds back into the position.
+   */
+  float GetRenderWidth() const { return m_renderWidth; }
+  float GetRenderHeight() const { return m_renderHeight; }
   bool IsLazyLoaded() const { return m_info.useLarge; }
 
   /*!
@@ -279,6 +288,8 @@ protected:
   static constexpr int REQUEST_SIZE_UNSET = -1;
 
   CRect m_vertex;       // vertex coords to render
+  float m_renderWidth;  // size of m_vertex before positioning (see GetRenderWidth)
+  float m_renderHeight;
   bool m_invalid;       // if true, we need to recalculate
   bool m_use_cache;
   std::optional<bool> m_lastReadyState; // cached ready state for change detection
