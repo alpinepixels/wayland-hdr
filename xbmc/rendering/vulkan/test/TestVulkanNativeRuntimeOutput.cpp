@@ -2089,6 +2089,19 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   executionAuthority->ClearActive(activePqRecord, "TEST_CLEANUP");
   activePqRecord.reset();
   executionAuthority->ClearCandidate({});
+  // The test retains four alternative descriptions across policy transitions.
+  // Their owner-thread destruction must finish after the renderer stops using them.
+  for (const auto& description : {candidateDescription, p81CandidateDescription,
+                                  p7MelCandidateDescription, sdrCandidateDescription})
+    static_cast<void>(description->MarkStale());
+  descriptionExecutor->Drain();
+  for (const auto& description : {candidateDescription, p81CandidateDescription,
+                                  p7MelCandidateDescription, sdrCandidateDescription})
+  {
+    const auto completion = description->GetPhysicalCompletionRecord();
+    ASSERT_TRUE(completion);
+    EXPECT_TRUE(completion->GetSnapshot().complete);
+  }
   bundleOwner.reset();
 }
 
@@ -4202,14 +4215,20 @@ static void RunActiveSdrExecution(bool joined)
     volatile std::atomic_bool stop{false};
     std::optional<KODI::VIDEO::VideoPresentationWorkTicket> issuedTicket;
     attachState.onRender = [&] {
-      const auto submitting = CTestVulkanNativeTransportAccess::InspectSubmittingPresentation(
-          renderManager, reservation->handle);
-      ASSERT_TRUE(submitting);
-      ASSERT_TRUE(submitting->workTicket);
-      issuedTicket = submitting->workTicket;
-      EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(*issuedTicket),
-                KODI::VIDEO::VideoPresentationWorkTicketState::ISSUED);
-      EXPECT_FALSE(submitting->presentationPermit);
+      // The mock render callback runs under the backend render lock. Observe
+      // the scheduling state on an independent test thread while submission
+      // is paused, not by acquiring the scheduler lock on the render thread.
+      std::thread observer([&] {
+        const auto submitting = CTestVulkanNativeTransportAccess::InspectSubmittingPresentation(
+            renderManager, reservation->handle);
+        ASSERT_TRUE(submitting);
+        ASSERT_TRUE(submitting->workTicket);
+        issuedTicket = submitting->workTicket;
+        EXPECT_EQ(renderManager.GetVideoPresentationWorkTicketState(*issuedTicket),
+                  KODI::VIDEO::VideoPresentationWorkTicketState::ISSUED);
+        EXPECT_FALSE(submitting->presentationPermit);
+      });
+      observer.join();
     };
     const auto submission = renderManager.AddVideoPicture(
         picture, stop, EINTERLACEMETHOD::VS_INTERLACEMETHOD_NONE,
@@ -4485,14 +4504,19 @@ static void RunActiveSdrExecution(bool joined)
   std::optional<KODI::VIDEO::VideoPresentationWorkTicketState> bobTicketStateAtGraphAdmission;
   bool bobPresentationPermitAtGraphAdmission{};
   attachState.onRender = [&] {
-    const auto submittingBob = CTestVulkanNativeTransportAccess::InspectSubmittingPresentation(
-        renderManager, bobReservation->handle);
-    if (!submittingBob || !submittingBob->workTicket)
-      return;
-    bobTicketAtGraphAdmission = *submittingBob->workTicket;
-    bobTicketStateAtGraphAdmission =
-        renderManager.GetVideoPresentationWorkTicketState(*bobTicketAtGraphAdmission);
-    bobPresentationPermitAtGraphAdmission = submittingBob->presentationPermit.has_value();
+    // As above, keep the exact in-flight observation separate from the
+    // backend lock domain; join before submission can advance to QUEUED.
+    std::thread observer([&] {
+      const auto submittingBob = CTestVulkanNativeTransportAccess::InspectSubmittingPresentation(
+          renderManager, bobReservation->handle);
+      if (!submittingBob || !submittingBob->workTicket)
+        return;
+      bobTicketAtGraphAdmission = *submittingBob->workTicket;
+      bobTicketStateAtGraphAdmission =
+          renderManager.GetVideoPresentationWorkTicketState(*bobTicketAtGraphAdmission);
+      bobPresentationPermitAtGraphAdmission = submittingBob->presentationPermit.has_value();
+    });
+    observer.join();
   };
   const auto bobSubmission = renderManager.AddVideoPicture(
       bobPicture, bobStop, selectedBobMethod,

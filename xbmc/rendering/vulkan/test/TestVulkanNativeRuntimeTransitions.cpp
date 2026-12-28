@@ -1320,6 +1320,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   // The installed retirement callback can run during system teardown. Its monotonic terminal
   // certificates therefore outlive the system and are declared before it.
   std::vector<GuiCompositeResourceIdentity> terminalGuiResourceCertificates;
+  // The fake protocol executor must survive the system's destructor, which can
+  // enqueue the final image-description retirement task.
+  auto descriptionHarness = std::make_shared<CJoinedCandidateDescriptionHarness>();
   CWinSystemWaylandVulkan system;
   struct FullscreenVideoTestScope
   {
@@ -1594,7 +1597,6 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
   descriptionCapability.activeBindingGeneration = 82;
   WaylandCandidateImageDescriptionAuthoritySnapshot descriptionAuthority{
       descriptionCapability, 83};
-  auto descriptionHarness = std::make_shared<CJoinedCandidateDescriptionHarness>();
   WaylandVulkanOutputRealizationTestAccess::ConfigureJoinedOutputRequestTest(
       system, nativeSnapshot, nativeApis,
       [descriptionHarness, descriptionAuthority](OutputOwnerInstanceIdentity candidate,
@@ -3579,6 +3581,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     EXPECT_EQ(callbackArms, 0U);
     EXPECT_EQ(callbackOnlyCommits, 0U);
     EXPECT_TRUE(activeRuntime->FrameCoordinator()->HasPendingGuiOnlySdr());
+    // Complete the mock's final accepted GPU operation only after verifying
+    // that the pending first-output path had issued no presentation.
+    activeRuntime->AuthorizeFinalShutdownGuiRetirement();
+    ASSERT_TRUE(activeRuntime->BeginQuiesce());
+    ASSERT_TRUE(DrainBundle(*activeRuntime, state));
     return;
   }
   if (qualifyPqPredecessorWithoutImageDescription || qualifySteadyPqFeedback)
@@ -6668,7 +6675,7 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
       CDVDOverlayContainer playerOverlays;
       CDVDMessageQueue playerMessageQueue("retained-bob-player-startup");
       playerMessageQueue.Init();
-      auto playerProcessInfo = CProcessInfo::CreateInstance();
+      std::unique_ptr<CProcessInfo> playerProcessInfo{CProcessInfo::CreateInstance()};
       ASSERT_TRUE(playerProcessInfo);
       CPlaybackOutputAdmission playerOutputAdmission;
       playerOutputAdmission.Open();
@@ -6885,6 +6892,15 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           system, state, startupPresentCount,
           scenario.callback.qualifyNativeFeedbackIssueOrdering,
           scenario.callback.qualifyDeferredNativeFeedbackIssue);
+      // This early return used to leave physical image-description destruction
+      // queued on the fake owner after the fixture stopped servicing it.
+      activeRuntime->AuthorizeFinalShutdownGuiRetirement();
+      ASSERT_TRUE(activeRuntime->BeginQuiesce());
+      ASSERT_TRUE(DrainBundle(*activeRuntime, state));
+      static_cast<void>(activeRuntime->ProgressCandidateImageDescriptionRetirement());
+      descriptionHarness->executor->Drain();
+      EXPECT_TRUE(activeRuntime->IsCandidateImageDescriptionRetirementTerminal());
+      EXPECT_EQ(descriptionHarness->executor->PendingCount(), 0U);
       return;
     }
 
@@ -9303,7 +9319,11 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
         }
         const auto retainedPqOwnership =
             WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorOwnership(system);
-        auto* const retainedPqWayland = initialPqRetiringRuntime->WaylandTarget();
+        // Reaping can destroy the previous runtime. Inspect only a still-retained owner.
+        auto* const remainingPqRuntime =
+            WaylandVulkanOutputRealizationTestAccess::RetainedPredecessorRuntime(system);
+        auto* const retainedPqWayland =
+            remainingPqRuntime ? remainingPqRuntime->WaylandTarget() : nullptr;
         auto* const retainedPqTarget = retainedPqWayland ? &retainedPqWayland->Target() : nullptr;
         auto* const retainedPqSwapchain =
             retainedPqTarget && retainedPqTarget->IsReady() ? retainedPqTarget->Swapchain() : nullptr;
@@ -9324,14 +9344,14 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             << (retainedPqSwapchain && retainedPqSwapchain->IsValid()) << " destroyable="
             << (retainedPqTarget && retainedPqTarget->CanDestroyForDestructiveActivation())
             << " outputOutstanding="
-            << (initialPqRetiringRuntime->OutputGraph() &&
-                initialPqRetiringRuntime->OutputGraph()->HasOutstandingOwnership())
+            << (remainingPqRuntime && remainingPqRuntime->OutputGraph() &&
+                remainingPqRuntime->OutputGraph()->HasOutstandingOwnership())
             << " pqOutputOutstanding="
-            << (initialPqRetiringRuntime->PqOutputGraph() &&
-                initialPqRetiringRuntime->PqOutputGraph()->HasOutstandingOwnership())
+            << (remainingPqRuntime && remainingPqRuntime->PqOutputGraph() &&
+                remainingPqRuntime->PqOutputGraph()->HasOutstandingOwnership())
             << " pqPresentOutstanding="
-            << (initialPqRetiringRuntime->PqPresentationGraph() &&
-                initialPqRetiringRuntime->PqPresentationGraph()->HasOutstandingOwnership());
+            << (remainingPqRuntime && remainingPqRuntime->PqPresentationGraph() &&
+                remainingPqRuntime->PqPresentationGraph()->HasOutstandingOwnership());
         EXPECT_EQ(system.GetPresentationTargetAuthority().Snapshot().active->generation.value,
                   firstPresentation->candidateTarget.generation.value);
 
@@ -21294,8 +21314,15 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
     // Keep that fake GPU state alive for the runtime graph's lifetime; no real
     // pl_vulkan_import() is reached by this admission-only regression.
     CTestMonotonicPlaybackTime deterministicPlaybackTime;
+    // Near-due scenarios must not turn into ordinary due scenarios merely because
+    // an instrumented owner pass took longer than the remaining frame interval.
+    const bool freezeNearDueSelection =
+        (qualifyAsyncRetainedNearDueOutput || qualifySupersededAOutputThenProgressB) &&
+        !qualifyAsyncRetainedDueOutput && continuousFrameCount == 0 &&
+        !qualifyPqProducerSelectionDeadline;
     std::function<int64_t()> testTimeSource;
-    if (continuousFrameCount != 0 || qualifyPqProducerSelectionDeadline)
+    if (continuousFrameCount != 0 || qualifyPqProducerSelectionDeadline ||
+        freezeNearDueSelection)
       testTimeSource = deterministicPlaybackTime.Source();
     CDVDClock clock(std::move(testTimeSource));
     clock.Discontinuity(0.0);
@@ -22771,7 +22798,20 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
           // the exact currently selected RenderManager frame on the still-ACTIVE coordinator/PTA
           // VIDEO_GUI target. This is the platform test seam consuming production authority; it
           // creates neither an output command nor physical-presentation evidence.
-          const auto currentFrame = renderManager.GetVideoPresentationInfo();
+          // The synchronous transport seam can run under FrameMove's presentation lock.
+          // Inspect only the exact CURRENT slot; the full presentation-info query takes
+          // the renderer state lock first and would invert the established lock order.
+          const auto slot =
+              CTestVulkanNativeTransportAccess::CurrentPresentationForTesting(renderManager);
+          VideoPresentationInfo currentFrame;
+          currentFrame.identity = slot.identity;
+          currentFrame.handle = slot.handle;
+          currentFrame.workTicket = slot.workTicket;
+          currentFrame.presentationPermit = slot.presentationPermit;
+          currentFrame.candidateFrameExecutionAuthorization =
+              slot.candidateFrameExecutionAuthorization;
+          currentFrame.valid = slot.identity.IsPresentationAdmissible() && slot.handle.HasGeneration();
+          currentFrame.current = currentFrame.valid;
           const auto pta = system.GetPresentationTargetAuthority().Snapshot();
           const auto* const active = transitionService.Authority().Coordinator().GetDrawableActive();
           const bool exactActiveCommand =
@@ -26251,6 +26291,15 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
             }
           }
 
+          if (freezeNearDueSelection)
+          {
+            // Freeze the running media clock at the sample used to place B in
+            // the near-due window. GPU/owner progress below is independent of
+            // wall-clock execution time and must not consume that window.
+            static_cast<void>(clock.GetTimingSnapshot(false));
+            deterministicPlaybackTime.EnableDeterministicProgression();
+          }
+
           VideoPicture frameB{};
           frameB.SetParams(frame);
           frameB.identity.sequence = issue.source.sequence + 1;
@@ -26268,6 +26317,9 @@ void RunApplicationGuiOnlyPqRequestPromotesOnlyAfterExactPresentedFeedback(
                                  ? CTestVulkanNativeTransportAccess::CurrentUnadjustedRenderPts(
                                        renderManager) +
                                        frameDuration * (qualifyPqPreparationWithFeedback ? 3.5 : 1.75)
+                           : freezeNearDueSelection
+                                 ? CTestVulkanNativeTransportAccess::CurrentUnadjustedRenderPts(
+                                       renderManager) + frameDuration * 0.75
                                  : CTestVulkanNativeTransportAccess::NextNearDuePresentationPts(
                                        renderManager, frameDuration);
           std::optional<RenderFrameHandle> precedingQueuedHandle;

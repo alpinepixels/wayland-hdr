@@ -473,7 +473,10 @@ public:
   ~CScopedJobManagerRegistration()
   {
     if (m_registered)
+    {
+      CServiceBroker::GetJobManager()->CancelJobs();
       CServiceBroker::UnregisterJobManager();
+    }
   }
 
 private:
@@ -4205,6 +4208,9 @@ struct IntegratedWaylandRuntimeHost final : KODI::RENDERING::VULKAN::VulkanRunti
     ++buildCount;
     states.emplace_back(std::make_unique<TEST::NativeGraphState>());
     auto& state = *states.back();
+    // The test withholds compositor feedback, but the mock driver must be
+    // able to return its images independently during final cleanup.
+    state.enableSwapchainMaintenance1 = true;
     state.surfaceExtent = snapshot.guiExtent;
     state.draw.maxImageExtent = {snapshot.guiExtent.width, snapshot.guiExtent.height, 1};
     TEST::g_nativeGraphState = &state;
@@ -5870,6 +5876,37 @@ TEST(TestRenderManagerIntegratedWaylandRuntimeRetirement,
   EXPECT_EQ(targetState.preparing->generation.value, 2U);
   EXPECT_EQ(host.controller.CurrentExecutionRuntime(), firstRuntime);
   EXPECT_EQ(firstState.presents, 1U);
+
+  // Complete accepted GPU work and the exact WSI release independently of the
+  // compositor feedback deliberately withheld above.
+  ASSERT_FALSE(firstState.presentFences.empty());
+  host.UseLatestNativeState();
+  firstRuntime->AuthorizeFinalShutdownGuiRetirement();
+  ASSERT_TRUE(firstRuntime->BeginQuiesce());
+  firstState.autoComplete = true;
+  firstState.presentFenceStatus = VK_SUCCESS;
+  for (const auto& present : firstState.presentFences)
+    firstState.presentFenceStatusByFence.emplace_back(present.fence, VK_SUCCESS);
+  for (unsigned int pass = 0; pass < 64 && !firstRuntime->IsQuiescent(); ++pass)
+  {
+    firstState.completedValue = firstState.lastTimelineSignalValue;
+    static_cast<void>(firstRuntime->ProgressQuiesce());
+  }
+  if (firstRuntime->IsQuiescent())
+  {
+    ASSERT_TRUE(firstRuntime->BeginRetire());
+    ASSERT_TRUE(firstRuntime->FinishRetire());
+  }
+  else
+  {
+    auto* foundation = firstRuntime->Foundation();
+    ASSERT_NE(foundation, nullptr);
+    auto terminal = foundation->Device().EstablishTerminalTeardownAuthority();
+    ASSERT_TRUE(terminal.authority);
+    ASSERT_TRUE(firstRuntime->FinalizeForTerminalShutdown(*terminal.authority));
+    ASSERT_TRUE(foundation->ConsumeTerminalTeardownAuthority(*terminal.authority));
+  }
+  host.Detach(*firstRuntime);
 }
 
 TEST(TestRenderManagerPresentationTargetRetirementApplication,
@@ -5959,7 +5996,8 @@ TEST(TestRenderManagerPresentationTargetRetirementApplication,
   EXPECT_EQ(finalState.active->identity, fourth);
   EXPECT_EQ(finalState.retiring->identity, third);
 
-  EXPECT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  ASSERT_TRUE(CTestRenderManagerFlushAccess::SetRenderer(manager, nullptr));
+  delete renderer;
 }
 
 TEST(TestRenderManagerPresentationTargetRetirementEvidence,

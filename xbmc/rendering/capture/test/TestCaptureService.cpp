@@ -105,13 +105,13 @@ TEST_F(TestCaptureService, FailWakesWaiter)
 
 TEST_F(TestCaptureService, FailDispatchesEmptyResult)
 {
-  std::atomic<int> calls{0};
-  std::atomic<bool> empty{false};
+  const auto calls = std::make_shared<std::atomic<int>>(0);
+  const auto empty = std::make_shared<std::atomic<bool>>(false);
   auto handle = m_service.Submit({},
-                                 [&](const CaptureResult& result)
+                                 [calls, empty](const CaptureResult& result)
                                  {
-                                   empty = !result.pixels;
-                                   calls++;
+                                   *empty = !result.pixels;
+                                   ++*calls;
                                  });
 
   m_service.LatchFrame();
@@ -120,22 +120,22 @@ TEST_F(TestCaptureService, FailDispatchesEmptyResult)
 
   // a failed capture reports through the callback with an empty result
   m_service.Fail(active[0]);
-  EXPECT_TRUE(ConditionPoll::poll(10000, [&calls] { return calls.load() == 1; }));
-  EXPECT_TRUE(empty.load());
+  EXPECT_TRUE(ConditionPoll::poll(10000, [calls] { return calls->load() == 1; }));
+  EXPECT_TRUE(empty->load());
 }
 
 TEST_F(TestCaptureService, CallbackRunsOnWorker)
 {
-  std::atomic<bool> ran{false};
+  const auto ran = std::make_shared<std::atomic<bool>>(false);
   auto handle =
-      m_service.Submit({}, [&ran](const CaptureResult& result) { ran = result.width == 4; });
+      m_service.Submit({}, [ran](const CaptureResult& result) { *ran = result.width == 4; });
 
   m_service.LatchFrame();
   auto active = m_service.TakeActive(CaptureContent::COMPOSITE);
   ASSERT_EQ(active.size(), 1u);
 
   m_service.Complete(active[0], MakeResult());
-  EXPECT_TRUE(ConditionPoll::poll(10000, [&ran] { return ran.load(); }));
+  EXPECT_TRUE(ConditionPoll::poll(10000, [ran] { return ran->load(); }));
 }
 
 TEST_F(TestCaptureService, ContinuousStaysActive)
@@ -156,8 +156,8 @@ TEST_F(TestCaptureService, ContinuousStaysActive)
 
 TEST_F(TestCaptureService, DetachedRequestCompletes)
 {
-  std::atomic<bool> ran{false};
-  auto handle = m_service.Submit({}, [&ran](const CaptureResult&) { ran = true; });
+  const auto ran = std::make_shared<std::atomic<bool>>(false);
+  auto handle = m_service.Submit({}, [ran](const CaptureResult&) { *ran = true; });
   handle->Detach();
 
   m_service.LatchFrame();
@@ -165,7 +165,7 @@ TEST_F(TestCaptureService, DetachedRequestCompletes)
   ASSERT_EQ(active.size(), 1u);
 
   m_service.Complete(active[0], MakeResult());
-  EXPECT_TRUE(ConditionPoll::poll(10000, [&ran] { return ran.load(); }));
+  EXPECT_TRUE(ConditionPoll::poll(10000, [ran] { return ran->load(); }));
 }
 
 TEST_F(TestCaptureService, CancelledRequestPrunedAtLatch)
@@ -235,15 +235,16 @@ TEST_F(TestCaptureService, BothServedByBothTapsSameFrame)
 {
   CaptureSpec spec;
   spec.content = CaptureContent::BOTH;
-  int videoFiles = 0;
-  int compositeFiles = 0;
+  // The callback runs on a worker, and may outlive a timed-out test wait.
+  const auto videoFiles = std::make_shared<std::atomic<int>>(0);
+  const auto compositeFiles = std::make_shared<std::atomic<int>>(0);
   auto handle = m_service.Submit(spec,
-                                 [&](const CaptureResult& r)
+                                 [videoFiles, compositeFiles](const CaptureResult& r)
                                  {
                                    if (r.content == CaptureContent::VIDEO)
-                                     videoFiles++;
+                                     ++*videoFiles;
                                    else if (r.content == CaptureContent::COMPOSITE)
-                                     compositeFiles++;
+                                     ++*compositeFiles;
                                  });
 
   m_service.LatchFrame();
@@ -260,7 +261,9 @@ TEST_F(TestCaptureService, BothServedByBothTapsSameFrame)
   m_service.Complete(both[0], MakeResult(CaptureContent::COMPOSITE));
   EXPECT_TRUE(m_service.TakeActive(CaptureContent::COMPOSITE).empty());
 
-  EXPECT_TRUE(ConditionPoll::poll(10000, [&] { return videoFiles == 1 && compositeFiles == 1; }));
+  EXPECT_TRUE(ConditionPoll::poll(10000, [videoFiles, compositeFiles] {
+    return videoFiles->load() == 1 && compositeFiles->load() == 1;
+  }));
 }
 
 TEST_F(TestCaptureService, BothWithoutCallbackRefused)

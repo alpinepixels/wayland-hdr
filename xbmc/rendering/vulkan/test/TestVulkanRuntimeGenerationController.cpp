@@ -1553,6 +1553,34 @@ struct VulkanNativeGraphGenerationControllerTest : testing::Test
     ASSERT_TRUE(controller.CurrentExecutionRuntime()->HasNativeGraph());
   }
 
+  // Finish the fake owner's shutdown after assertions that intentionally leave work
+  // outstanding, while all fake native callback states are still alive.
+  void FinishMockShutdown()
+  {
+    host.descriptionOwnerExecutor->nextEnqueueResult.reset();
+    controller.RequestShutdown();
+    auto progress = VulkanRuntimeGenerationProgress::WAITING;
+    for (unsigned int pass = 0; pass < 128; ++pass)
+    {
+      for (auto& state : host.states)
+      {
+        state->autoComplete = true;
+        state->completedValue = state->lastTimelineSignalValue;
+        state->presentFenceStatus = VK_SUCCESS;
+        for (const auto& present : state->presentFences)
+          state->presentFenceStatusByFence.emplace_back(present.fence, VK_SUCCESS);
+      }
+      while (!host.descriptionOwnerExecutor->pending.empty())
+        host.descriptionOwnerExecutor->DrainOne();
+      progress = controller.Progress();
+      if (progress == VulkanRuntimeGenerationProgress::SHUTDOWN ||
+          progress == VulkanRuntimeGenerationProgress::OWNER_ADMISSION_CLOSED)
+        break;
+    }
+    ASSERT_EQ(progress, VulkanRuntimeGenerationProgress::SHUTDOWN);
+    EXPECT_TRUE(host.ConsumeTerminalAuthorities());
+  }
+
   bool AcceptGuiFrame(VulkanRuntimeBundle& bundle)
   {
     auto& frame = bundle.GuiGraph()->Frame();
@@ -1713,6 +1741,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
 
   EXPECT_TRUE(replacementObserved)
       << "revoked exact candidate must permit a fresh preparation owner";
+  FinishMockShutdown();
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
@@ -1902,6 +1931,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   predecessorState.completedValue = predecessorState.lastTimelineSignalValue;
   static_cast<void>(predecessor->GuiGraph()->Frame().Poll());
   EXPECT_TRUE(predecessor->IsActive());
+  FinishMockShutdown();
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
@@ -2627,6 +2657,8 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_FALSE(predecessor->Foundation()->IsQuiescent());
   EXPECT_GT(predecessor->ObserveRuntimeCommands().runtimeOutstanding, 0U);
   EXPECT_EQ(controller.CurrentState(), VulkanRuntimeGenerationState::State::ACTIVE);
+
+  FinishMockShutdown();
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
@@ -3110,6 +3142,17 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_EQ(host.descriptionOwnerExecutor->enqueueCalls, enqueueCallsBeforeRetirement + 1U);
   EXPECT_FALSE(completion->GetSnapshot().complete);
   EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
+  // Only after proving the controller never retries closed admission, permit
+  // fixture cleanup through the same exact physical owner.
+  host.descriptionOwnerExecutor->nextEnqueueResult.reset();
+  auto cleanupOwner = weakOwner.lock();
+  ASSERT_TRUE(cleanupOwner);
+  ASSERT_EQ(cleanupOwner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  while (!host.descriptionOwnerExecutor->pending.empty())
+    host.descriptionOwnerExecutor->DrainOne();
+  EXPECT_TRUE(cleanupOwner->GetPhysicalCompletionRecord()->GetSnapshot().complete);
+  cleanupOwner.reset();
+  FinishMockShutdown();
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
@@ -5533,6 +5576,17 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
     EXPECT_FALSE(host.lastCandidateImageDescriptionCompletion->GetSnapshot().complete);
     EXPECT_EQ(host.descriptionBackend.facts.back()->destroyCalls, 0U);
   }
+  // Only after proving the controller never retries closed admission, permit
+  // fixture cleanup through the same exact physical owner.
+  host.descriptionOwnerExecutor->nextEnqueueResult.reset();
+  auto cleanupOwner = host.lastCandidateImageDescriptionOwner.lock();
+  ASSERT_TRUE(cleanupOwner);
+  ASSERT_EQ(cleanupOwner->MarkStale(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  while (!host.descriptionOwnerExecutor->pending.empty())
+    host.descriptionOwnerExecutor->DrainOne();
+  EXPECT_TRUE(cleanupOwner->GetPhysicalCompletionRecord()->GetSnapshot().complete);
+  cleanupOwner.reset();
+  FinishMockShutdown();
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
@@ -6985,6 +7039,7 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   EXPECT_TRUE(predecessor->IsActive());
   predecessorState.completedValue = predecessorState.lastTimelineSignalValue;
   static_cast<void>(predecessor->GuiGraph()->Frame().Poll());
+  FinishMockShutdown();
 }
 
 TEST_F(VulkanNativeGraphGenerationControllerTest,
@@ -7148,4 +7203,5 @@ TEST_F(VulkanNativeGraphGenerationControllerTest,
   ASSERT_TRUE(staged);
   EXPECT_NE(staged->candidateOwner, owner);
   EXPECT_EQ(staged->intent.sourceIdentity, replacement.videoOutputPreparationIntent->sourceIdentity);
+  FinishMockShutdown();
 }

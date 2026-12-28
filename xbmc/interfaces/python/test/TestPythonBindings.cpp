@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <stdexcept>
@@ -140,7 +141,18 @@ protected:
       s_mainImportOk = RunPy("import xbmc, xbmcgui, xbmcplugin, xbmcaddon, xbmcvfs, xbmcdrm\n");
   }
 
-  // no TearDownTestSuite: Py_Finalize would destroy the process-wide binding types
+  // The ordinary test runner retains process-wide binding types. In a dedicated
+  // single-suite leak diagnostic, finalize the interpreter once after all its tests.
+  static void TearDownTestSuite()
+  {
+    if (s_pythonUp && std::getenv("KODI_TEST_FINALIZE_PYTHON"))
+    {
+      ASSERT_TRUE(Py_IsInitialized());
+      EXPECT_EQ(Py_FinalizeEx(), 0);
+      s_pythonUp = false;
+      s_mainImportOk = false;
+    }
+  }
   static bool s_pythonUp;
   static bool s_mainImportOk;
 };

@@ -13,6 +13,8 @@
 #include "application/Application.h"
 #include "network/EventPacket.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -192,4 +194,55 @@ TEST(TestEventServer, MouseWakesButKeepaliveAndMalformedActionDoNot)
   server.ProcessEvents();
   EXPECT_EQ(port.current->WorkAvailable().Snapshot(), before + 1);
   EXPECT_TRUE(server.HasPendingInput());
+}
+
+TEST(TestEventServer, UnalignedNetworkIntegerFields)
+{
+  class Parser : public EVENTCLIENT::CEventClient
+  {
+  public:
+    using CEventClient::ParseUInt16;
+    using CEventClient::ParseUInt32;
+  } parser;
+
+  alignas(uint32_t) std::array<unsigned char, 8> bytes{0, 0x12, 0x34, 0x89,
+                                                       0xab, 0xcd, 0xef, 0};
+  auto* cursor = bytes.data() + 1;
+  int remaining = 6;
+  unsigned short shortValue = 0;
+  unsigned int longValue = 0;
+  ASSERT_TRUE(parser.ParseUInt16(cursor, remaining, shortValue));
+  EXPECT_EQ(shortValue, 0x1234u);
+  ASSERT_TRUE(parser.ParseUInt32(cursor, remaining, longValue));
+  EXPECT_EQ(longValue, 0x89abcdefu);
+  EXPECT_EQ(cursor, bytes.data() + 7);
+  EXPECT_EQ(remaining, 0);
+  EXPECT_FALSE(parser.ParseUInt16(cursor, remaining, shortValue));
+  EXPECT_FALSE(parser.ParseUInt32(cursor, remaining, longValue));
+  EXPECT_EQ(cursor, bytes.data() + 7);
+  EXPECT_EQ(remaining, 0);
+}
+
+TEST(TestEventServer, PacketHeaderAcceptsAllByteAlignments)
+{
+  using namespace EVENTPACKET;
+  constexpr std::array<uint8_t, HEADER_SIZE + 3> wire{
+      'X', 'B', 'M', 'C', 2, 0, 0, PT_BUTTON,
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+      0, 3, 0x89, 0xab, 0xcd, 0xef,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0x11, 0x22, 0x33};
+  alignas(uint32_t) std::array<uint8_t, wire.size() + 3> storage{};
+  for (std::size_t offset = 0; offset < 4; ++offset)
+  {
+    std::copy(wire.begin(), wire.end(), storage.begin() + offset);
+    const CEventPacket packet(static_cast<int>(wire.size()), storage.data() + offset);
+    ASSERT_TRUE(packet.IsValid()) << offset;
+    EXPECT_EQ(packet.Type(), PT_BUTTON);
+    EXPECT_EQ(packet.Sequence(), 0x01020304u);
+    EXPECT_EQ(packet.Size(), 0x05060708u);
+    EXPECT_EQ(packet.ClientToken(), 0x89abcdefu);
+    ASSERT_EQ(packet.PayloadSize(), 3u);
+    EXPECT_TRUE(std::equal(packet.Payload(), packet.Payload() + 3, wire.end() - 3));
+  }
 }

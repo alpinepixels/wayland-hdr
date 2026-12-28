@@ -236,6 +236,12 @@ struct PlatformFixture
   {
     platform->UnbindFactory(factory.get());
     factory.reset();
+    // Releasing the platform and its logical owner can enqueue physical cleanup.
+    // The fake owner thread must execute those obligations before it disappears.
+    platform.reset();
+    owner.reset();
+    executor->ExecuteAll();
+    EXPECT_TRUE(executor->tasks.empty());
   }
 
   std::shared_ptr<CWaylandImageDescriptionPreparationOwner> owner{

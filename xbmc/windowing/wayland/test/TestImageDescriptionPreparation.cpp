@@ -3848,6 +3848,7 @@ TEST(TestWaylandImageDescriptionPreparation,
      OwnerAdmissionFailuresDoNotConsumePreparedResourceGeneration)
 {
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedExecutorDrain executorDrain(executor);
   CFakePreparationBackend backend(*executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
 

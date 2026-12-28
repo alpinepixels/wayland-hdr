@@ -633,6 +633,13 @@ TEST(TestWaylandImageDescriptionPreparationOwner, AdmissionClosedCleanupFailureR
   ASSERT_TRUE(result.cleanup);
   EXPECT_EQ(result.cleanup->state, VideoAuthorityCleanupState::PENDING);
   EXPECT_FALSE(preparation->GetPhysicalCompletionRecord()->GetSnapshot().complete);
+
+  // The failure above intentionally preserves the cleanup obligation. Reopen
+  // this fake executor only after checking it, and retire that exact resource.
+  executor->result = WaylandImageDescriptionOwnerTaskEnqueueResult::ACCEPTED;
+  EXPECT_EQ(preparation->Retire(), WaylandImageDescriptionRetirementResult::ACCEPTED);
+  executor->ExecuteAll();
+  EXPECT_TRUE(preparation->GetPhysicalCompletionRecord()->GetSnapshot().complete);
 }
 
 TEST(TestWaylandImageDescriptionPreparationOwner, PreCloseWaitRequiresPhysicalCompletion)

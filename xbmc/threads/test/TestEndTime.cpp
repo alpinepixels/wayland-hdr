@@ -32,6 +32,10 @@ void CommonTests(XbmcThreads::EndTime<T>& endTime)
   endTime.SetInfinite();
   EXPECT_GE(T::max(), endTime.GetInitialTimeoutValue());
   EXPECT_EQ(XbmcThreads::EndTime<T>::Max(), endTime.GetInitialTimeoutValue());
+  EXPECT_FALSE(endTime.IsTimePast());
+  const auto infiniteRemaining = endTime.GetTimeLeft();
+  EXPECT_GT(infiniteRemaining, XbmcThreads::EndTime<T>::Max() / 2);
+  EXPECT_LE(infiniteRemaining, XbmcThreads::EndTime<T>::Max());
   endTime.SetExpired();
   EXPECT_EQ(T::zero(), endTime.GetInitialTimeoutValue());
 }
@@ -74,4 +78,6 @@ TEST(TestEndTime, SteadyClockDuration)
 
   endTime.Set(endTime.Max());
   EXPECT_EQ(std::chrono::steady_clock::duration::max(), endTime.GetInitialTimeoutValue());
+  EXPECT_FALSE(endTime.IsTimePast());
+  EXPECT_GT(endTime.GetTimeLeft(), endTime.Max() / 2);
 }

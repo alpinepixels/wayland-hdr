@@ -70,14 +70,20 @@ public:
             AESinkPreparedRange{m_epoch, 0, frames}};
   }
 
-  void GetDelay(AEDelayStatus& status) override { status.SetDelay(m_delaySeconds); }
+  void GetDelay(AEDelayStatus& status) override
+  {
+    status.SetDelay(m_delaySeconds);
+    // The fake sink advances only when the test supplies a cursor/delay.
+    // Real host time must not consume this synthetic FIFO depth.
+    status.maxcorrection = 0.0;
+  }
 
   AESinkPhysicalTiming GetPhysicalTiming() override
   {
     AESinkPhysicalTiming timing;
     timing.cursor.epoch = m_epoch;
     timing.cursor.submittedThroughFrame = m_submittedThroughFrame;
-    timing.delay.SetDelay(m_delaySeconds);
+    GetDelay(timing.delay);
     return timing;
   }
 
@@ -9186,6 +9192,7 @@ TEST(TestActiveAESinkPassthrough,
 
   EXPECT_NEAR(frontier.sourceDurationMs, 20.0, 1.0e-9);
   EXPECT_NEAR(frontier.acceptedEndPtsMs, 5542378.0, 1.0e-9);
+  EXPECT_NEAR(frontier.presentationHeadPtsMs, 5542368.0, 1.0e-9);
   EXPECT_EQ(frontier.outputRealization.get(), expectedRealization);
   EXPECT_TRUE(frontier.iecPacked);
 }

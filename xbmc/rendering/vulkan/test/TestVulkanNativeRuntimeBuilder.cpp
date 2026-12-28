@@ -758,6 +758,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, FusedUncertainSubmissionContainsGuiAndDes
               VulkanRuntimeFrameCoordinatorStatus::COMPOSITION_FAILED);
     EXPECT_EQ(fused.SubmissionCount(), submissionsBefore);
     EXPECT_EQ(state.presents, 0U);
+    ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
   }
 }
 
@@ -1069,6 +1070,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(fused.State(), VulkanFusedOutputExecutorStatus::PENDING);
   EXPECT_EQ(bundle.CompositionGraph()->LegacyExecutor(), nullptr);
 
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
   result.bundle.reset();
   g_videoGraphAttachState = nullptr;
 }
@@ -3140,6 +3142,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
      PublishedFirstCandidateSdrRemainsReadyDuringIndependentPendingGuiOutput)
 {
   TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
   // The candidate publication owns the first output target. This scenario specifically requires
   // the independent later GUI transaction to use the second target while the candidate remains
   // retained; a one-target fixture can only prove backpressure, not concurrent pending work.
@@ -3204,6 +3207,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.presents, presentsBeforeObservation + 1);
   EXPECT_EQ(publication->ReaderCount(), 1U);
   EXPECT_EQ(publication->Current()->view.handle, candidateHandle);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -3452,6 +3456,7 @@ void PublishChangedGuiContent(VulkanRuntimeBundle& bundle, TEST::NativeGraphStat
 TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndSuppressesUnchangedContent)
 {
   TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
   auto result = TEST::BuildGuiOnlyRuntime(state);
   ASSERT_TRUE(result.Succeeded());
   auto& bundle = *result.bundle;
@@ -3510,6 +3515,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactFeedbackAndS
   EXPECT_EQ(fused.SubmissionCount(), submissions + 1);
   EXPECT_EQ(fused.State(), VulkanFusedOutputExecutorStatus::PENDING);
   EXPECT_TRUE(fused.HasOutputLease());
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, OrdinaryGuiDemandSettlesExactNativeAcquisition)
@@ -4330,6 +4336,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.fusedOutputDrawCalls, 1U);
 }
 
+
 TEST_F(VulkanNativeRuntimeBuilderTest, G5W1aNativePresentReceiptPreservesEnqueueDisposition)
 {
   using Disposition = VulkanWaylandPresentEnqueueDisposition;
@@ -4351,6 +4358,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1aNativePresentReceiptPreservesEnqueue
     {
       SCOPED_TRACE(::testing::Message() << "pq=" << pq << " result=" << test.result);
       TEST::NativeGraphState state;
+      state.enableSwapchainMaintenance1 = true;
       KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
       auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
                       : TEST::BuildGuiOnlyRuntime(state);
@@ -4386,6 +4394,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1aNativePresentReceiptPreservesEnqueue
       EXPECT_EQ(receipt.presentation,
                 test.result == VK_SUCCESS ? NativeDisposition::SUBMITTED
                                           : NativeDisposition::FAILED);
+      ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
     }
   }
 }
@@ -4412,6 +4421,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1cNativeFeedbackOwnerReceivesExactAtte
     {
       SCOPED_TRACE(::testing::Message() << "pq=" << pq << " result=" << test.result);
       TEST::NativeGraphState state;
+      state.enableSwapchainMaintenance1 = true;
       KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
       auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
                       : TEST::BuildGuiOnlyRuntime(state);
@@ -4471,6 +4481,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1cNativeFeedbackOwnerReceivesExactAtte
       EXPECT_EQ(receipt.presentation,
                 (test.result == VK_SUCCESS || test.result == VK_SUBOPTIMAL_KHR)
                     ? NativeDisposition::SUBMITTED : NativeDisposition::FAILED);
+      ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
     }
   }
 }
@@ -4486,6 +4497,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1bNativeIssueHookIsExactAndSynchronous
     {
       SCOPED_TRACE(::testing::Message() << "pq=" << pq << " allow=" << allow);
       TEST::NativeGraphState state;
+      state.enableSwapchainMaintenance1 = true;
       KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
       auto built = pq ? BuildGuiOnlyPqRuntime(state, system, nullptr, 2)
                       : TEST::BuildGuiOnlyRuntime(state);
@@ -4532,6 +4544,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, G5W1bNativeIssueHookIsExactAndSynchronous
                 allow ? Disposition::ENQUEUED : Disposition::NOT_ENQUEUED);
       EXPECT_EQ(receipt.presentation,
                 allow ? NativeDisposition::SUBMITTED : NativeDisposition::FAILED);
+      ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
     }
   }
 }
@@ -4540,6 +4553,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
      GuiOnlyPqPublicationFromRendererOwnerUsesExactTargetPresenterWithoutPresentOpportunity)
 {
   TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
   KODI::WINDOWING::WAYLAND::CWinSystemWaylandVulkan system;
   auto result = BuildGuiOnlyPqRuntime(state, system, nullptr, 2);
   ASSERT_TRUE(result.Succeeded());
@@ -4665,6 +4679,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(bundle.PqOutputGraph()->Publication().HasCurrent());
   ASSERT_NE(bundle.PqPresentationGraph()->SubmittedOutput(), nullptr);
   EXPECT_EQ(bundle.PqPresentationGraph()->SubmittedOutput()->view.handle, outputHandle);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, PqFusedAndPresentationCopySettleExactIndependentTargets)

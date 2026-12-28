@@ -124,10 +124,11 @@ public:
 
     if (exposed)
     {
-      auto* kodiStream = new CDemuxStream();
+      auto*& kodiStream = m_streams[id];
+      if (!kodiStream)
+        kodiStream = new CDemuxStream();
       kodiStream->uniqueId = id;
       kodiStream->codec = AV_CODEC_ID_H264;
-      m_streams[id] = kodiStream;
     }
   }
 
@@ -217,12 +218,16 @@ TEST(TestDVDDemuxFFmpegStreamControl, MissingStreamSlotIsRejected)
 {
   TestDemux demux;
   demux.AddExposedStream(0);
-  avformat_new_stream(demux.m_pFormatContext, nullptr);
+  auto* const stream = avformat_new_stream(demux.m_pFormatContext, nullptr);
+  ASSERT_NE(stream, nullptr);
   demux.m_pFormatContext->streams[1] = nullptr;
 
   demux.EnableStream(1, false);
 
   EXPECT_FALSE(demux.IsRuntimeDisabled(1));
+
+  // Restore the original FFmpeg-owned stream before freeing the context.
+  demux.m_pFormatContext->streams[1] = stream;
 }
 
 TEST(TestDVDDemuxFFmpegStreamControl, StreamAbsentFromMapIsRejected)

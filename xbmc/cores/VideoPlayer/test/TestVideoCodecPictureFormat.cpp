@@ -79,7 +79,7 @@ DecodedPicture DecodeFirstPicture(const std::string& path)
   if (videoStream == -1)
     return result;
 
-  auto processInfo = CProcessInfo::CreateInstance();
+  std::unique_ptr<CProcessInfo> processInfo{CProcessInfo::CreateInstance()};
   std::vector<AVPixelFormat> pixFmts{AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10,
                                      AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV422P10,
                                      AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10};

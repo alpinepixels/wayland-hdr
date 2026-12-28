@@ -33,6 +33,7 @@
 #include "cores/VideoPlayer/DVDOverlayContainer.h"
 #include "cores/VideoPlayer/test/VideoPlayerVideoTestAccess.h"
 #include "windowing/wayland/ImageDescriptionPreparation.h"
+#include "windowing/wayland/WinEventsWayland.h"
 #include "windowing/GraphicContext.h"
 #include "windowing/wayland/WinSystemWaylandVulkan.h"
 #include "windowing/wayland/test/WaylandVulkanOutputRealizationTestAccess.h"
@@ -888,6 +889,7 @@ public:
   static CRenderManager::PresentationFrame CurrentPresentationForTesting(
       const CRenderManager& manager)
   {
+    std::unique_lock lock(manager.m_presentlock);
     return manager.GetCurrentPresentation();
   }
 
@@ -1956,6 +1958,35 @@ void CompleteTimeline(TEST::NativeGraphState& state)
   state.completedValue = std::max(state.completedValue, state.lastTimelineSignalValue);
 }
 
+// End an isolated fake device's lifetime only after all case-specific assertions.
+// Prefer normal exact completion and retirement; terminal device authority is
+// a final-shutdown fallback, never permission to reuse an unresolved resource.
+[[maybe_unused]] void FinalizeIsolatedMockRuntime(VulkanRuntimeBundle& bundle,
+                                     TEST::NativeGraphState& state)
+{
+  bundle.AuthorizeFinalShutdownGuiRetirement();
+  ASSERT_TRUE(bundle.BeginQuiesce());
+
+  // The fixture supplies exact fake release fences rather than assuming device
+  // idle proves the compositor has finished with a swapchain image.
+  if (state.queuePresentResult != VK_ERROR_DEVICE_LOST && DrainBundle(bundle, state))
+  {
+    ASSERT_TRUE(bundle.BeginRetire());
+    ASSERT_TRUE(bundle.FinishRetire());
+    return;
+  }
+  if (state.queuePresentResult == VK_ERROR_DEVICE_LOST)
+    state.waitDeviceIdleResult = VK_ERROR_DEVICE_LOST;
+
+  auto* foundation = bundle.Foundation();
+  ASSERT_NE(foundation, nullptr);
+  auto attempt = foundation->Device().EstablishTerminalTeardownAuthority();
+  ASSERT_EQ(attempt.status, VulkanDeviceTerminalTeardownStatus::AUTHORIZED);
+  ASSERT_TRUE(attempt.authority);
+  ASSERT_TRUE(bundle.FinalizeForTerminalShutdown(*attempt.authority));
+  ASSERT_TRUE(foundation->ConsumeTerminalTeardownAuthority(*attempt.authority));
+}
+
 [[maybe_unused]] void RenderFrame(CRenderManager& renderManager, bool clear)
 {
   renderManager.Render(true, 0, 255, clear);
@@ -2795,6 +2826,36 @@ public:
     return executed;
   }
 
+  // Only the fake protocol owner survives the window-system fixture. Complete
+  // its accepted retirement work, but reconcile other abandoned operations
+  // without marshalling new attachments or waking the destroyed app owner.
+  void DrainAfterRuntimeDestruction()
+  {
+    using KODI::WINDOWING::WAYLAND::WaylandOwnerTaskPurpose;
+    while (!m_tasks.empty())
+    {
+      auto task = std::move(m_tasks.front());
+      m_tasks.erase(m_tasks.begin());
+      m_executing = true;
+      if (task.diagnosticPurpose ==
+              static_cast<uint8_t>(WaylandOwnerTaskPurpose::IMAGE_DESCRIPTION_RETIREMENT) &&
+          !task.ownerCompletionWake)
+      {
+        try
+        {
+          task.execute();
+        }
+        catch (...)
+        {
+          task.reconcile();
+        }
+      }
+      else
+        task.reconcile();
+      m_executing = false;
+    }
+  }
+
   [[nodiscard]] size_t PendingCount() const noexcept { return m_tasks.size(); }
   [[nodiscard]] bool IsExecuting() const noexcept { return m_executing; }
   void SetExecuting(bool executing) noexcept { m_executing = executing; }
@@ -2905,6 +2966,13 @@ struct CJoinedCandidateDescriptionHarness
       backend, executor, readyDispatcher};
   bool deferNextReady{};
   size_t preparationCount{};
+
+  ~CJoinedCandidateDescriptionHarness()
+  {
+    readyDispatcher->scheduleOwnerProgression = {};
+    executor->DrainAfterRuntimeDestruction();
+    EXPECT_EQ(executor->PendingCount(), 0U);
+  }
 
   std::shared_ptr<KODI::WINDOWING::WAYLAND::CWaylandCandidateImageDescriptionOwner> Prepare(
       KODI::VIDEO::OutputOwnerInstanceIdentity candidate,

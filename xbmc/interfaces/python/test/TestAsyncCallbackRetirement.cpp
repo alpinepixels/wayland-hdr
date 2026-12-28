@@ -15,6 +15,7 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <limits>
 #include <thread>
 
 #include <cstdio>
@@ -127,6 +128,41 @@ TEST(TestPythonWait, MonitorServicesCallbacksBeforeDeadline)
   // An already signaled abort must also satisfy an infinite wait.
   EXPECT_TRUE(monitor->waitForAbort(-1));
   EXPECT_EQ(hook->callbacks, 1u);
+}
+
+TEST(TestPythonWait, MonitorExtremeTimeoutsRemainAbortable)
+{
+  using namespace std::chrono_literals;
+  AddonClass::Ref<WaitProbeHook> hook(new WaitProbeHook);
+  for (const double timeout : {-1.0, 0.0, std::numeric_limits<double>::max(),
+                               std::numeric_limits<double>::infinity()})
+  {
+    // AddonClass consumes the prepared thread-local hook at construction.
+    XBMCAddon::SetLanguageHookGuard guard(hook.get());
+    AddonClass::Ref<XBMCAddon::xbmc::Monitor> monitor(new XBMCAddon::xbmc::Monitor);
+    hook->abortOnCallback = monitor.get();
+    hook->ResetCounts();
+    CEvent completed{true};
+    std::atomic_bool watchdogAborted{false};
+    std::thread watchdog([&] {
+      if (!completed.Wait(2s))
+      {
+        watchdogAborted = true;
+        monitor->AbortNotify();
+      }
+    });
+    EXPECT_TRUE(monitor->waitForAbort(timeout));
+    completed.Set();
+    watchdog.join();
+    EXPECT_FALSE(watchdogAborted) << timeout;
+    EXPECT_TRUE(monitor->abortRequested());
+    EXPECT_EQ(hook->callbacks, 1u);
+    EXPECT_EQ(hook->opens, hook->closes);
+    hook->abortOnCallback = nullptr;
+  }
+  XBMCAddon::SetLanguageHookGuard guard(hook.get());
+  AddonClass::Ref<XBMCAddon::xbmc::Monitor> monitor(new XBMCAddon::xbmc::Monitor);
+  EXPECT_FALSE(monitor->waitForAbort(std::numeric_limits<double>::quiet_NaN()));
 }
 
 TEST(TestPythonWait, MonitorAbortWakesBlockedWait)

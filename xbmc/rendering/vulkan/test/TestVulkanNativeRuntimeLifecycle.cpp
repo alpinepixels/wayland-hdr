@@ -172,6 +172,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, RuntimeCommandOriginSeparatesActivePredec
   ASSERT_EQ(gui.BeginFrame(), VulkanGuiFrameStatus::SUCCESS);
   ASSERT_EQ(gui.EndFrame(), VulkanGuiFrameStatus::SUCCESS);
   EXPECT_TRUE(predecessor.bundle->IsActive());
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(*predecessor.bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, CandidateCommandAndLeaseBlockLocalRetirementUntilCompletion)
@@ -200,6 +201,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest, CandidateCommandAndLeaseBlockLocalRetirem
   EXPECT_FALSE(candidate.bundle->BeginRetire());
   EXPECT_FALSE(candidate.bundle->FinishRetire());
   EXPECT_TRUE(predecessor.bundle->IsActive());
+  candidate.bundle->AuthorizeFinalShutdownGuiRetirement();
+  ASSERT_TRUE(DrainBundle(*candidate.bundle, state));
+  ASSERT_TRUE(candidate.bundle->BeginRetire());
+  ASSERT_TRUE(candidate.bundle->FinishRetire());
+  candidate.bundle.reset();
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(*predecessor.bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, DrainWithoutAcceptedWorkDoesNotCreateWork)
@@ -1030,6 +1037,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 TEST_F(VulkanNativeRuntimeBuilderTest, RendererPublicationWaitsForPresenterAndSubmitsExactlyOnce)
 {
   TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
   auto result = TEST::BuildGuiOnlyRuntime(state);
   ASSERT_TRUE(result.Succeeded());
   ASSERT_TRUE(result.bundle->CommitPresentation(nullptr).Succeeded());
@@ -1079,6 +1087,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, RendererPublicationWaitsForPresenterAndSu
   EXPECT_TRUE(bundle.LastPresentedOutputForDiagnostics());
   EXPECT_EQ(*bundle.LastPresentedOutputForDiagnostics(),
             bundle.OutputGraph()->Publication().Current()->view.handle);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -1125,12 +1134,12 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   const auto nativePresents = state.presents;
   const auto fusedFailureBefore =
       bundle.OutputGraph()->FusedExecutor().LastFailureForDiagnostics();
-  EXPECT_NE(fusedFailureBefore, "VIDEO_WORK_TICKET_ABSENT");
+  EXPECT_STRNE(fusedFailureBefore, "VIDEO_WORK_TICKET_ABSENT");
 
   EXPECT_FALSE(bundle.ProgressNativeFrameWork(
       VulkanNativeProgressOrigin::WAYLAND_PRESENT_LATE_NORMAL_VIDEO_GUI, 12001));
   EXPECT_EQ(bundle.FrameCoordinator()->State(), VulkanRuntimeFrameCoordinatorStatus::COMPLETE);
-  EXPECT_EQ(bundle.OutputGraph()->FusedExecutor().LastFailureForDiagnostics(),
+  EXPECT_STREQ(bundle.OutputGraph()->FusedExecutor().LastFailureForDiagnostics(),
             "VIDEO_WORK_TICKET_ABSENT");
   EXPECT_EQ(bundle.FrameCoordinator()->InputVideoSourceForDiagnostics(), std::nullopt);
   EXPECT_FALSE(bundle.FrameCoordinator()->InputVideoWorkTicketForDiagnostics());
@@ -1227,6 +1236,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_FALSE(admission.workTicket);
   EXPECT_EQ(bundle.FrameCoordinator()->LastAcceptedCompositionMode(),
             VulkanCompositionMode::GUI_ONLY);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -1567,6 +1577,8 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
 
   ASSERT_TRUE(renderSystem.EndRender());
   EXPECT_FALSE(renderSystem.CanReuseCurrentGuiOnlyPublication());
+  renderSystem.DetachRuntimeBundle();
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, G5A1ObservationDoesNotCrossRuntimeInstances)
@@ -1673,6 +1685,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(state.outputDrawCalls, 0U)
       << "the retired split output executor is not used";
   EXPECT_EQ(bundle.CompositionGraph()->LegacySubmissionCount(), 0U);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, PendingGuiTextureBecomesFreshSdrConsumerContent)
@@ -1699,6 +1712,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, PendingGuiTextureBecomesFreshSdrConsumerC
             VulkanRuntimeFrameCoordinatorStatus::PENDING);
   EXPECT_EQ(bundle.FrameCoordinator()->LastAcceptedCompositionMode(),
             VulkanCompositionMode::GUI_ONLY);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest,
@@ -1737,6 +1751,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest,
   EXPECT_EQ(fused->State(), VulkanFusedOutputExecutorStatus::PENDING);
   EXPECT_EQ(fused->CompletionToken(), fusedCompletion);
   EXPECT_TRUE(fused->HasOutputLease());
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, WorkProgressionNeverAttemptsFreshPresentation)
@@ -1751,6 +1766,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, WorkProgressionNeverAttemptsFreshPresenta
   result.bundle->ProgressNativeFrameWork();
   EXPECT_FALSE(result.bundle->OutputGraph()->Publication().Current());
   EXPECT_EQ(state.presents, 0u);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(*result.bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, PresentationOnlyProgressionDoesNotAdvanceAcceptedWork)
@@ -1766,6 +1782,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, PresentationOnlyProgressionDoesNotAdvance
   EXPECT_EQ(presentation.presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::NONE);
   EXPECT_EQ(state.presents, 0u);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(*result.bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NormalProgressClassifiesNoImageForCallbackRetry)
@@ -1810,6 +1827,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, NormalProgressClassifiesNoImageForCallbac
 TEST_F(VulkanNativeRuntimeBuilderTest, NormalProgressTreatsSuboptimalPresentationAsSubmitted)
 {
   TEST::NativeGraphState state;
+  state.enableSwapchainMaintenance1 = true;
   state.acquireResult = VK_SUBOPTIMAL_KHR;
   auto result = TEST::BuildGuiOnlyRuntime(state);
   ASSERT_TRUE(result.Succeeded());
@@ -1826,6 +1844,7 @@ TEST_F(VulkanNativeRuntimeBuilderTest, NormalProgressTreatsSuboptimalPresentatio
   EXPECT_EQ(progress.presentation,
             VulkanRuntimeBundle::VulkanNativePresentationDisposition::SUBMITTED);
   EXPECT_EQ(state.presents, 1u);
+  ASSERT_NO_FATAL_FAILURE(FinalizeIsolatedMockRuntime(*result.bundle, state));
 }
 
 TEST_F(VulkanNativeRuntimeBuilderTest, NormalProgressReportsFailureForHardPresentationError)

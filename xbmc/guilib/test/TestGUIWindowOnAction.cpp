@@ -6048,16 +6048,20 @@ TEST(TestGUIMediaWindow, SameIdReplacementRejectsPreparedDirectoryResult)
   auto* original = new CPublicationTestMediaWindow(id);
   auto* replacement = new CPublicationTestMediaWindow(id);
   ASSERT_TRUE(manager.Add(original));
+  const std::weak_ptr<CGUIWindow> originalLifetime = manager.GetWindowShared(id);
+  ASSERT_FALSE(originalLifetime.expired());
   original->fetch = [&](const std::string& path, CFileItemList& items)
   {
     manager.Remove(id);
     EXPECT_TRUE(manager.Add(replacement));
+    EXPECT_FALSE(originalLifetime.expired());
     items.SetPath(path);
     items.Add(CFileItemPtr(new CFileItem("retired result")));
     return true;
   };
 
   EXPECT_FALSE(original->UpdatePath("memory://retired/"));
+  EXPECT_TRUE(originalLifetime.expired());
   EXPECT_EQ("?", replacement->PublishedPath());
   EXPECT_TRUE(replacement->PublishedLabels().empty());
   manager.Remove(id);
@@ -6336,6 +6340,22 @@ TEST(TestGUIWindowTransition, ActivationDefersCloseContinuationToNormalOwnerProg
   manager.Remove(5101);
 }
 
+TEST(TestGUIWindowDispatch, DestructionReleasesUndispatchedThreadMessages)
+{
+  std::weak_ptr<CFileItem> lifetime;
+  {
+    CGUIWindowManager manager;
+    {
+      auto item = std::make_shared<CFileItem>();
+      lifetime = item;
+      CGUIMessage message(GUI_MSG_NOTIFY_ALL, 0, 0, 0, 0, item);
+      manager.SendThreadMessage(message);
+    }
+    EXPECT_FALSE(lifetime.expired());
+  }
+  EXPECT_TRUE(lifetime.expired());
+}
+
 TEST(TestGUIWindowDispatch, ResourceRetirementWaitsForTargetedCallbackExit)
 {
   CTestWinSystem winSystem;
@@ -6363,6 +6383,10 @@ TEST(TestGUIWindowDispatch, BroadcastUsesStrongRegistrationSnapshotDuringNestedM
   auto& manager = gui.GetWindowManager();
   auto* recipient = new CNotifyTestWindow(5154);
   ASSERT_TRUE(manager.Add(recipient));
+  int retiredCalls = 0;
+  recipient->onNotify = [&] { ++retiredCalls; };
+  const std::weak_ptr<CGUIWindow> retiredLifetime = manager.GetWindowShared(5154);
+  ASSERT_FALSE(retiredLifetime.expired());
   CNotifyTestWindow* replacement = nullptr;
   bool replaced = false;
   CTestMessageTarget mutator([&]
@@ -6371,6 +6395,7 @@ TEST(TestGUIWindowDispatch, BroadcastUsesStrongRegistrationSnapshotDuringNestedM
       return;
     replaced = true;
     manager.Remove(5154);
+    EXPECT_FALSE(retiredLifetime.expired());
     replacement = new CNotifyTestWindow(5154);
     ASSERT_TRUE(manager.Add(replacement));
     CGUIMessage nested(GUI_MSG_NOTIFY_ALL, 0, 0);
@@ -6380,7 +6405,8 @@ TEST(TestGUIWindowDispatch, BroadcastUsesStrongRegistrationSnapshotDuringNestedM
 
   CGUIMessage broadcast(GUI_MSG_NOTIFY_ALL, 0, 0);
   manager.SendMessage(broadcast);
-  EXPECT_EQ(recipient->notifyCount, 0);
+  EXPECT_EQ(retiredCalls, 0);
+  EXPECT_TRUE(retiredLifetime.expired());
   ASSERT_NE(replacement, nullptr);
   // The replacement is eligible for nested dispatch only. It is not spliced
   // into the outer traversal whose original registration was retired.
@@ -6438,6 +6464,10 @@ TEST(TestGUIWindowDispatch, DialogReplacementIsVisibleOnlyToNestedDispatch)
   auto* retired = new CDispatchMutationWindow(targetId);
   auto* mutator = new CDispatchMutationWindow(mutatorId);
   ASSERT_TRUE(manager.Add(retired));
+  int retiredCalls = 0;
+  retired->onRefresh = [&] { ++retiredCalls; };
+  const std::weak_ptr<CGUIWindow> retiredLifetime = manager.GetWindowShared(targetId);
+  ASSERT_FALSE(retiredLifetime.expired());
   ASSERT_TRUE(manager.Add(mutator));
   manager.RegisterDialog(retired);
   manager.RegisterDialog(mutator);
@@ -6449,6 +6479,7 @@ TEST(TestGUIWindowDispatch, DialogReplacementIsVisibleOnlyToNestedDispatch)
       return;
     changed = true;
     manager.Remove(targetId);
+    EXPECT_FALSE(retiredLifetime.expired());
     replacement = new CDispatchMutationWindow(targetId);
     ASSERT_TRUE(manager.Add(replacement));
     manager.RegisterDialog(replacement);
@@ -6458,7 +6489,8 @@ TEST(TestGUIWindowDispatch, DialogReplacementIsVisibleOnlyToNestedDispatch)
 
   CGUIMessage outer(GUI_MSG_REFRESH_TIMER, 0, 0);
   manager.SendMessage(outer);
-  EXPECT_EQ(retired->calls, 0);
+  EXPECT_EQ(retiredCalls, 0);
+  EXPECT_TRUE(retiredLifetime.expired());
   ASSERT_NE(replacement, nullptr);
   EXPECT_EQ(replacement->calls, 1);
   manager.RemoveDialog(mutatorId);

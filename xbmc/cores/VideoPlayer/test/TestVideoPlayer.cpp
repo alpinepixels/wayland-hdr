@@ -206,7 +206,13 @@ protected:
   {
     CServiceBroker::RegisterJobManager(std::make_shared<CJobManager>());
   }
-  static void TearDownTestSuite() { CServiceBroker::UnregisterJobManager(); }
+  static void TearDownTestSuite()
+  {
+    // Workers retain a reference to their manager until they retire. Drain
+    // them while the fixture still owns the registered manager.
+    CServiceBroker::GetJobManager()->CancelJobs();
+    CServiceBroker::UnregisterJobManager();
+  }
 };
 
 TEST_F(TestVideoPlayer, ReplacementAdmissionRejectsUninitializedAbortedAndEndedQueue)

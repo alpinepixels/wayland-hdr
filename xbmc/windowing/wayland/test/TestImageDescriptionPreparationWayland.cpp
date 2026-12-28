@@ -114,6 +114,24 @@ private:
   std::vector<WaylandImageDescriptionOwnerTask> m_tasks;
 };
 
+class CScopedProtocolExecutorDrain
+{
+public:
+  explicit CScopedProtocolExecutorDrain(std::shared_ptr<CFakeOwnerExecutor> executor)
+    : m_executor(std::move(executor))
+  {
+  }
+
+  ~CScopedProtocolExecutorDrain()
+  {
+    m_executor->Drain();
+    EXPECT_EQ(m_executor->Pending(), 0U);
+  }
+
+private:
+  std::shared_ptr<CFakeOwnerExecutor> m_executor;
+};
+
 struct ProtocolFacts
 {
   uint32_t createAndArmCount{0};
@@ -565,6 +583,7 @@ TEST(TestWaylandImageDescriptionPreparationProtocol,
   auto protocolFactory = std::make_shared<CFakeProtocolFactory>();
   CWaylandImageDescriptionPreparationBackend backend(protocolFactory);
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedProtocolExecutorDrain executorDrain(executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
 
   const auto result = factory.Create(Request());
@@ -610,6 +629,7 @@ TEST(TestWaylandImageDescriptionPreparationProtocol,
   auto protocolFactory = std::make_shared<CFakeProtocolFactory>();
   CWaylandImageDescriptionPreparationBackend backend(protocolFactory);
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedProtocolExecutorDrain executorDrain(executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
   auto owner = CWaylandCandidateImageDescriptionOwner::Prepare(
       CandidateIdentity(), Contract(OutputSurfaceEncoding::PQ, OutputColorPrimaries::BT2020,
@@ -690,6 +710,7 @@ TEST(TestWaylandImageDescriptionPreparationProtocol,
   auto protocolFactory = std::make_shared<CFakeProtocolFactory>();
   CWaylandImageDescriptionPreparationBackend backend(protocolFactory);
   auto executor = std::make_shared<CFakeOwnerExecutor>();
+  CScopedProtocolExecutorDrain executorDrain(executor);
   CWaylandImageDescriptionPreparationFactory factory(backend, executor);
 
   executor->SetResult(

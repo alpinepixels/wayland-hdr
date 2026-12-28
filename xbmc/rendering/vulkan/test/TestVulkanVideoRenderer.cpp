@@ -449,7 +449,10 @@ TEST_F(VulkanVideoRendererRecordTest, StaleRemovalCannotEraseAReplacementAtTheSa
 
 TEST_F(VulkanVideoRendererRecordTest, RetainedLeaseStaysOnItsRuntimeAfterAuthorityReplacement)
 {
+  // Both fake callback states must outlive the shared execution authority,
+  // including its retained replacement runtime.
   KODI::RENDERING::VULKAN::TEST::NativeGraphState firstState;
+  KODI::RENDERING::VULKAN::TEST::NativeGraphState replacementState;
   auto firstBuild = KODI::RENDERING::VULKAN::TEST::BuildGuiOnlyRuntime(firstState);
   ASSERT_TRUE(firstBuild.Succeeded());
   auto firstRuntime = std::shared_ptr<VulkanRuntimeBundle>{std::move(firstBuild.bundle)};
@@ -480,7 +483,6 @@ TEST_F(VulkanVideoRendererRecordTest, RetainedLeaseStaysOnItsRuntimeAfterAuthori
       firstRuntime->Generation());
   ASSERT_TRUE(CVulkanVideoRendererRecordTestAccess::Insert(renderer, frameRecord));
 
-  KODI::RENDERING::VULKAN::TEST::NativeGraphState replacementState;
   auto replacementBuild = KODI::RENDERING::VULKAN::TEST::BuildGuiOnlyRuntime(replacementState, 2);
   ASSERT_TRUE(replacementBuild.Succeeded());
   auto replacementRuntime =
@@ -496,6 +498,7 @@ TEST_F(VulkanVideoRendererRecordTest, RetainedLeaseStaysOnItsRuntimeAfterAuthori
   EXPECT_EQ(CVulkanVideoRendererRecordTestAccess::Runtime(frameRecord), firstRuntime.get());
   EXPECT_EQ(CVulkanVideoRendererRecordTestAccess::Find(renderer, handle)->executionLease.Runtime(),
             firstRuntime.get());
+  authority->ClearAll("TEST_COMPLETE");
 }
 
 TEST(VulkanVideoRendererAdmissionTokenTest, MoveAndEarlyDestructionReleaseOnlyScopedGraphPin)
