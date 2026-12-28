@@ -423,6 +423,14 @@ public:
   [[nodiscard]] bool IsPausedHoldOfCurrent(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
       const char** failed = nullptr) const;
+  // True when the exact PRESENT_CURRENT ticket, in normal forward playback, is already behind
+  // the media clock: its pts has passed, so it is at least one display latency late. A latch
+  // hold aims a picture at its planned vblank; holding a late one only delays it further.
+  // An observation, never selection authority. Fail-closed (false) on any other state.
+  // failed (diagnostic only) receives the first failed predicate's name.
+  [[nodiscard]] bool IsCurrentLateAtMediaClock(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+      const char** failed = nullptr) const;
   // Read-only media-time bound for retiming an exact, unissued CURRENT picture.
   struct UnissuedVideoTimingObservation
   {

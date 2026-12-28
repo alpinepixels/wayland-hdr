@@ -768,6 +768,9 @@ private:
   [[nodiscard]] int64_t SelectionLatchLeadNs(int64_t refreshNs, int64_t learnedLeadNs) const noexcept;
   void UpdateSelectedVideoLatch(std::optional<VideoPictureIdentity> selectedSource,
                                 bool retainedNearDueSelected) noexcept;
+  [[nodiscard]] bool IsSelectedVideoLateForLatch(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
+  bool m_latchLateUnheld{false}; // diagnostic transition key only
   [[nodiscard]] bool ShouldHoldVideoOutputForLatchWindow(
       const VideoPictureIdentity& source, bool samplePreparation = true,
       bool allowDuePendingPq = false, bool requireDuePendingPq = false,

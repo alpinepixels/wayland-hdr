@@ -1386,6 +1386,46 @@ bool CRenderManager::IsPausedHoldOfCurrent(
   }
 }
 
+bool CRenderManager::IsCurrentLateAtMediaClock(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket, const char** failed) const
+{
+  using KODI::VIDEO::PresentationPlaybackMode;
+  const auto fail = [failed](const char* reason)
+  {
+    if (failed)
+      *failed = reason;
+    return false;
+  };
+  std::unique_lock lock(m_presentlock);
+  const auto* frame = FindSlotPresentationLocked(m_current, RenderSlotState::PRESENT_CURRENT);
+  if (!frame)
+    return fail("NO_CURRENT");
+  if (!ticket.IsValid() || frame->workTicket != ticket)
+    return fail("TICKET");
+  if (frame->workTicketRevoked || frame->successorWorkTicket)
+    return fail("TICKET_REVOKED_OR_SUCCESSOR");
+  if (frame->identity != ticket.source)
+    return fail("SOURCE");
+  if (frame->request != PresentationRequestType::NORMAL)
+    return fail("REQUEST");
+  if (!std::isfinite(frame->pts) || frame->pts == DVD_NOPTS_VALUE)
+    return fail("PTS");
+  const auto clock = m_dvdClock.GetTimingSnapshot();
+  if (ticket.timelineGeneration != clock.timelineGeneration)
+    return fail("TIMELINE");
+  if (clock.paused || clock.playbackSpeed != 1.0 ||
+      GetPlaybackModeLocked(clock) != PresentationPlaybackMode::NORMAL_FORWARD)
+    return fail("MODE");
+  // The same media due equation the retiming observation uses, without its sync credit.
+  const double dueUs = frame->pts - clock.mediaTime -
+      DVD_MSEC_TO_TIME(m_latencyTweak - static_cast<double>(m_videoDelay.load()));
+  if (!std::isfinite(dueUs) || dueUs >= 0.0)
+    return fail("NOT_LATE");
+  if (failed)
+    *failed = nullptr;
+  return true;
+}
+
 std::optional<CRenderManager::UnissuedVideoTimingObservation>
 CRenderManager::ObserveUnissuedVideoTiming(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket, int64_t refreshNs)

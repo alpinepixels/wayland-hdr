@@ -27639,3 +27639,58 @@ TEST(TestRenderManagerPausedHold, ExactCurrentPictureIsHeldOnlyWhileTheClockIsPa
   EXPECT_FALSE(manager.IsPausedHoldOfCurrent(ticket, &failed));
   EXPECT_STREQ(failed, "TIMELINE");
 }
+
+// The latch hold aims a newly selected picture at its planned vblank. A picture the media clock
+// has already passed has no vblank left to aim at. Only the exact CURRENT ticket in normal
+// forward playback can be reported late; every other state keeps the hold (fail-closed).
+TEST(TestRenderManagerLatchLateness, ExactCurrentPictureIsLateOnlyOnceTheMediaClockPassedIt)
+{
+  using namespace KODI::VIDEO;
+  CDVDClock clock;
+  clock.SetTimelineGeneration(1);
+  clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
+  clock.Discontinuity(DVD_MSEC_TO_TIME(10'000));
+  CRenderManager manager(clock, nullptr);
+  CTestRenderManagerFlushAccess::ConfigurePool(manager, 3);
+  const char* failed = "UNSET";
+  EXPECT_FALSE(manager.IsCurrentLateAtMediaClock(VideoPresentationWorkTicket{}, &failed));
+  EXPECT_STREQ(failed, "NO_CURRENT");
+
+  // Positive: CURRENT pts one second behind the media clock.
+  auto late = CTestRenderManagerFlushAccess::MakeFrame(1, 40, DVD_MSEC_TO_TIME(9'000));
+  const auto lateTicket = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, late, 7);
+  ASSERT_TRUE(lateTicket.IsValid());
+  CTestRenderManagerFlushAccess::SetCurrent(manager, late);
+  EXPECT_TRUE(manager.IsCurrentLateAtMediaClock(lateTicket, &failed));
+  EXPECT_EQ(failed, nullptr);
+
+  // Only that exact ticket of that exact picture.
+  auto foreign = lateTicket;
+  ++foreign.identity.value;
+  EXPECT_FALSE(manager.IsCurrentLateAtMediaClock(foreign, &failed));
+  EXPECT_STREQ(failed, "TICKET");
+
+  // A paused clock is a hold, not lateness; resuming restores the observation.
+  clock.Pause(true);
+  EXPECT_FALSE(manager.IsCurrentLateAtMediaClock(lateTicket, &failed));
+  EXPECT_STREQ(failed, "MODE");
+  clock.Pause(false);
+  EXPECT_TRUE(manager.IsCurrentLateAtMediaClock(lateTicket, &failed));
+
+  // A ticket from a superseded timeline is never late on the new one.
+  clock.SetTimelineGeneration(2);
+  EXPECT_FALSE(manager.IsCurrentLateAtMediaClock(lateTicket, &failed));
+  EXPECT_STREQ(failed, "TIMELINE");
+  clock.SetTimelineGeneration(1);
+
+  // Negative: an on-time picture, its pts still ahead of the media clock, keeps its hold.
+  auto early = CTestRenderManagerFlushAccess::MakeFrame(2, 41, DVD_MSEC_TO_TIME(11'000));
+  const auto earlyTicket = CTestRenderManagerFlushAccess::AttachIssueTicket(manager, early, 8);
+  ASSERT_TRUE(earlyTicket.IsValid());
+  CTestRenderManagerFlushAccess::SetCurrent(manager, early);
+  EXPECT_FALSE(manager.IsCurrentLateAtMediaClock(earlyTicket, &failed));
+  EXPECT_STREQ(failed, "NOT_LATE");
+  EXPECT_FALSE(manager.IsCurrentLateAtMediaClock(lateTicket, &failed))
+      << "a replaced CURRENT ticket is no longer observable";
+  EXPECT_STREQ(failed, "TICKET");
+}

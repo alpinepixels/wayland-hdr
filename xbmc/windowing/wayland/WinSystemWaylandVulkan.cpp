@@ -5942,6 +5942,26 @@ CWinSystemBase::FrameSelectionTiming CWinSystemWaylandVulkan::GetQualifiedFrameS
   return {};
 }
 
+bool CWinSystemWaylandVulkan::IsSelectedVideoLateForLatch(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  // A picture selected after the media clock passed its pts has no vblank left to aim at:
+  // a latch hold would only delay it, and would keep the next picture from being selected
+  // until its release. RenderManager's exact CURRENT ticket decides; any doubt keeps the hold.
+  const char* failed = nullptr;
+  const bool late = m_renderManager && m_renderManager->IsCurrentLateAtMediaClock(ticket, &failed);
+  if (late != m_latchLateUnheld)
+  {
+    m_latchLateUnheld = late;
+    KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH LATCH_LATE_SELECTION state={} ticket={} source={}:{}:{} "
+        "predicate={}",
+        late ? "UNHELD" : "HELD", ticket.identity.value, ticket.source.epoch,
+        ticket.source.sequence, ticket.source.timelineGeneration, late ? "LATE" : failed);
+  }
+  return late;
+}
+
 void CWinSystemWaylandVulkan::UpdateSelectedVideoLatch(
     std::optional<VideoPictureIdentity> selectedSource, bool retainedNearDueSelected) noexcept
 {
@@ -14840,7 +14860,7 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
         runtime->FrameCoordinator()->QueuedVideoGuiWorkTicket() == std::optional{ticket} &&
         m_renderManager->ObserveCurrentPresentationTransport().workTicket == std::optional{ticket} &&
         (!m_latchWindowTarget || m_latchWindowTarget->source != ticket.source))
-      UpdateSelectedVideoLatch(ticket.source, false);
+      UpdateSelectedVideoLatch(ticket.source, IsSelectedVideoLateForLatch(ticket));
     if (!retiredJoinedOutput && !heldDirectRecovery &&
         (status == VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT ||
          status == VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE))
@@ -16363,6 +16383,9 @@ void CWinSystemWaylandVulkan::PublishCurrentVideoFrame(
     // frame is already late, and an unanchored selection has no target: neither is held.
     const int64_t selectedTargetVblankNs = m_selectedTargetVblankNs.load(std::memory_order_relaxed);
     if (selectedSource && !retainedPredecessorSelected &&
+        !(presentation.IsCurrent() && presentation.workTicket &&
+          presentation.identity == *selectedSource &&
+          IsSelectedVideoLateForLatch(*presentation.workTicket)) &&
         m_frameLatencyRefreshAnchored.load(std::memory_order_relaxed) && selectedTargetVblankNs > 0)
     {
       m_latchWindowTarget = LatchWindowTarget{*selectedSource, selectedTargetVblankNs};
