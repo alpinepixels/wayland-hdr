@@ -175,6 +175,11 @@ TEST(TestFullscreenGuiMaintenance, QueueTailSharesOnlyQualifiedBoundedPresentati
   deadlines.videoSelection = now + 4ms;
   EXPECT_FALSE(eligible(now + 15ms));
   EXPECT_TRUE(eligible(now + 4ms));
+  // A callback or feedback wait now runs to its own event; a current selection deadline
+  // bounds the deferral beyond the short window, never past that deadline.
+  deadlines.videoSelection = now + 30ms;
+  EXPECT_TRUE(eligible(now + 30ms));
+  EXPECT_FALSE(eligible(now + 31ms));
   deadlines.videoSelection = now;
   EXPECT_FALSE(eligible(now + 4ms));
   deadlines.videoSelection.reset();
@@ -425,7 +430,7 @@ TEST(TestFullscreenGuiMaintenance, FeedbackBlockedSelectionUsesBoundedFeedbackWa
   EXPECT_FALSE(pass->idleAwaitingRelease);
   EXPECT_FALSE(pass->ownerDeadline);
   NativeOwnerWaitCause cause{};
-  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, {}, now, false, &cause), now + 15ms);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*pass, {}, now, false, &cause), OWNER_EVENT_WAIT);
   EXPECT_EQ(cause, NativeOwnerWaitCause::FEEDBACK);
   OwnerPresentationDeadlines deadlines;
   deadlines.videoSelection = now + 3ms;
@@ -456,7 +461,7 @@ TEST(TestFullscreenGuiMaintenance, ReconciledOutputFallbackUsesFreshFeedbackAuth
   ASSERT_TRUE(refreshed) << "RECONCILED_OUTPUT_MUST_USE_FRESH_FEEDBACK_AUTHORITY";
   EXPECT_FALSE(refreshed->idleAwaitingOutput);
   EXPECT_TRUE(refreshed->idleAwaitingFeedback);
-  EXPECT_EQ(NativeOwnerWaitDeadline(*refreshed, {}, now, false, &cause), now + 15ms);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*refreshed, {}, now, false, &cause), OWNER_EVENT_WAIT);
   EXPECT_EQ(cause, NativeOwnerWaitCause::FEEDBACK);
 }
 
@@ -693,12 +698,12 @@ TEST(TestFullscreenGuiMaintenance, NativeWaitDistinguishesAcceptedExecutionFromU
   readiness.steadyStateIdle = true;
   readiness.sdrExecutionOutstanding = true;
   const auto pass = DescribeOwnerRenderPass(readiness);
-  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true), now + 15ms);
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true), OWNER_EVENT_WAIT);
   EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false), now + 2ms);
   readiness.sdrExecutionOutstanding = false;
   readiness.feedbackRequested = true;
   EXPECT_EQ(NativeOwnerWaitDeadline(DescribeOwnerRenderPass(readiness), {}, now, false),
-            now + 15ms);
+            OWNER_EVENT_WAIT);
   EXPECT_FALSE(NativeOwnerWaitDeadline({}, {}, now, false));
 }
 
@@ -1004,8 +1009,53 @@ TEST(TestFullscreenGuiMaintenance, NativeWaitAttributionPreservesPolicy)
   pass.idleAwaitingOutput = true;
   EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 2ms);
   EXPECT_EQ(cause, NativeOwnerWaitCause::OUTPUT_FALLBACK);
-  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true, &cause), now + 15ms);
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, true, &cause), OWNER_EVENT_WAIT);
   EXPECT_EQ(cause, NativeOwnerWaitCause::EXACT_EXECUTION);
+}
+
+// Callback, feedback, exact execution and an observed output completion each end on their
+// own notification; none is a timer. A settled GUI and an unobserved output keep their bounds.
+TEST(TestFullscreenGuiMaintenance, NotifiedWaitsHaveNoStandInTimeout)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{} + 1s;
+  NativeOwnerWaitCause cause{};
+  OwnerRenderPassOpportunity pass;
+  pass.frameCallbackPending = true;
+  pass.pendingFrameCallbackIdentity = 7;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), OWNER_EVENT_WAIT);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::CALLBACK);
+  // The real independent deadlines still end the wait.
+  OwnerPresentationDeadlines deadlines;
+  deadlines.videoSelection = now + 9ms;
+  EXPECT_EQ(BoundNativeOwnerPresentationWait(OWNER_EVENT_WAIT, deadlines, now), now + 9ms);
+  EXPECT_EQ(BoundOwnerWaitDeadline(OWNER_EVENT_WAIT, std::nullopt, std::nullopt, now + 500ms),
+            now + 500ms);
+
+  pass = {};
+  pass.settledGui = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 15ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::SETTLED_GUI);
+
+  // Output: an armed GPU completion is the event; without one, the compatibility poll remains.
+  pass = {};
+  pass.idleAwaitingOutput = true;
+  pass.outputCompletionObserved = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), OWNER_EVENT_WAIT);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::OUTPUT_COMPLETION);
+  pass.idleAwaitingAdmission = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 2ms)
+      << "a refused begin is not waiting on the observed GPU work";
+  EXPECT_EQ(cause, NativeOwnerWaitCause::OUTPUT_FALLBACK);
+  pass.idleAwaitingAdmission = false;
+  pass.outputCompletionObserved = false;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, {}, now, false, &cause), now + 2ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::OUTPUT_FALLBACK);
+  // An exact selection or release deadline still takes precedence over the output event.
+  pass.outputCompletionObserved = true;
+  pass.idleAwaitingVideoSelection = true;
+  EXPECT_EQ(NativeOwnerWaitDeadline(pass, deadlines, now, false, &cause), now + 9ms);
+  EXPECT_EQ(cause, NativeOwnerWaitCause::EXACT_DEADLINE);
 }
 
 TEST(TestFullscreenGuiMaintenance, AttributionDoesNotChangeInformationRefreshAuthority)

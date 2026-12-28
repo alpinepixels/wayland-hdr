@@ -2524,7 +2524,8 @@ bool CApplication::ContinueOwnerQueuedPreparation(
   using Cause = KODI::APPLICATION::NativeOwnerWaitCause;
   if (!preparationHints || callbackDeferred || !preparationResult.notified ||
       preparationResult.closedAtReturn || m_bStop || displayAdaptationPollDeadline ||
-      (!callbackMarker && (waitCause != Cause::OUTPUT_FALLBACK ||
+      (!callbackMarker && ((waitCause != Cause::OUTPUT_FALLBACK &&
+                            waitCause != Cause::OUTPUT_COMPLETION) ||
        !KODI::APPLICATION::CanReobserveFeedbackAfterOutputFallback(
            pass, currentWinSystem->GetOwnerPresentationDeadlines(), true, exactExecution))) ||
       (callbackMarker && (!preparationHints->servicedCallbackIdentity || !pass.ownerExecutionBlocked)))
@@ -3031,6 +3032,11 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
     const bool exactExecution = pass.ownerExecutionBlocked ||
         (pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
          currentWinSystem->ObserveOwnerFrameExecutionBlocked(true));
+    // The dispatch above armed the completion observer for the earliest pending GPU
+    // dependency. While it is armed, the output wait ends on that completion's wake.
+    pass.outputCompletionObserved = pass.idleAwaitingOutput && !pass.idleAwaitingAdmission &&
+                                    !exactExecution &&
+                                    currentWinSystem->ObserveOwnerOutputCompletionObserved();
     const auto hasQuietNativeMediaGui = [&] { return HasQuietNativeMediaGui(ownerWait); };
     const auto isQuietNativeMediaWait = [&] { return IsQuietNativeMediaWait(ownerWait); };
     // Compatibility may have reconciled the final command or preparation lease

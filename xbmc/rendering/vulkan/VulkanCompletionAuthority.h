@@ -183,6 +183,8 @@ public:
   [[nodiscard]] bool Cancel() noexcept;
   [[nodiscard]] std::optional<VulkanCompletionPollStatus> Result(
       const VulkanCompletionToken& token) const noexcept;
+  //! The registered token while running and not yet reported: its notify will follow.
+  [[nodiscard]] std::optional<VulkanCompletionToken> AwaitedToken() const noexcept;
   //! False means native wait references may remain. Retain this object and device.
   [[nodiscard]] bool Stop(bool executionDrained = false) noexcept;
 

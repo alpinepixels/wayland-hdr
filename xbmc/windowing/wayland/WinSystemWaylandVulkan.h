@@ -201,6 +201,7 @@ public:
   [[nodiscard]] bool ObserveOwnerSettledGui() override;
   [[nodiscard]] OwnerGuiPresentationResult ProgressOwnerGuiPresentation() override;
   [[nodiscard]] bool ObserveOwnerFrameExecutionBlocked(bool afterDispatch = false) override;
+  [[nodiscard]] bool ObserveOwnerOutputCompletionObserved() override;
   [[nodiscard]] bool ProgressOwnerQueuedPreparationForFeedbackWait() override;
   [[nodiscard]] uint64_t ProgressOwnerPqCallbackQueuedPreparation(uint64_t callbackIdentity) override;
   [[nodiscard]] OwnerDirectCallbackSelection ProgressOwnerDirectCallbackSelection(

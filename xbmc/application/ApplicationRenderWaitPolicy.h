@@ -75,6 +75,9 @@ struct OwnerRenderPassOpportunity
   bool ownerProducerIdle{false};
   bool ownerReobserve{false};
   bool compatibilityRetainedComposition{false};
+  //! The pending output's earliest GPU dependency has an armed completion notification, so
+  //! an output wait ends on that GPU_COMPLETION wake rather than on a poll.
+  bool outputCompletionObserved{false};
   std::optional<std::chrono::steady_clock::time_point> ownerDeadline;
 };
 
@@ -698,7 +701,15 @@ enum class NativeOwnerWaitCause : uint16_t
   SETTLED_GUI = 14,
   EXACT_EXECUTION = 15,
   NO_OBLIGATION = 16,
+  OUTPUT_COMPLETION = 17,
 };
+
+//! Base deadline of a wait that ends on its own exact notification (frame callback,
+//! presentation feedback, armed GPU completion), not on a timer. It is never a wait bound by
+//! itself: every native owner wait is still bounded by its independent real deadlines
+//! (selection, release, application maintenance, GUI and display adaptation).
+inline constexpr std::chrono::steady_clock::time_point OWNER_EVENT_WAIT =
+    std::chrono::steady_clock::time_point::max();
 
 //! Initial release observation follows one bounded steady-state publication reconciliation.
 //! Neither reconciliation nor observation may mint a release or consume a wake generation.
@@ -848,6 +859,11 @@ inline std::optional<std::chrono::steady_clock::time_point> NativeOwnerWaitDeadl
   if (exact && pass.idleAwaitingVideoAdmission && pass.readiness.videoAdmissionIdle)
     return describe(Cause::ADMISSION_DEADLINE_CAP,
                     std::min(*exact->ownerDeadline, now + std::chrono::milliseconds(15)));
+  // The output's GPU dependency notifies its completion; only without one is the output
+  // wait a short compatibility poll.
+  if (pass.idleAwaitingOutput && !exactExecution && pass.outputCompletionObserved &&
+      !pass.idleAwaitingAdmission)
+    return describe(Cause::OUTPUT_COMPLETION, OWNER_EVENT_WAIT);
   if (pass.idleAwaitingOutput && !exactExecution)
     return describe(Cause::OUTPUT_FALLBACK, now + std::chrono::milliseconds(2));
   if (pass.ownerProducerIdle)
@@ -870,12 +886,16 @@ inline std::optional<std::chrono::steady_clock::time_point> NativeOwnerWaitDeadl
     return describe(pass.idleAwaitingVideoAdmission ? Cause::RETRY_ADMISSION :
                     pass.idleAwaitingRelease ? Cause::RETRY_RELEASE : Cause::RETRY_SELECTION,
                     now + std::chrono::milliseconds(1));
-  if (pass.frameCallbackPending || pass.idleAwaitingFeedback || pass.settledGui ||
-      (pass.idleAwaitingOutput && exactExecution))
-    return describe(pass.frameCallbackPending ? Cause::CALLBACK :
-                    pass.idleAwaitingFeedback ? Cause::FEEDBACK :
-                    pass.settledGui ? Cause::SETTLED_GUI : Cause::EXACT_EXECUTION,
-                    now + std::chrono::milliseconds(15));
+  // A frame callback, presentation feedback and an armed exact execution each notify the
+  // owner when they arrive: wait for that event. A settled GUI has no such event.
+  if (pass.frameCallbackPending)
+    return describe(Cause::CALLBACK, OWNER_EVENT_WAIT);
+  if (pass.idleAwaitingFeedback)
+    return describe(Cause::FEEDBACK, OWNER_EVENT_WAIT);
+  if (pass.settledGui)
+    return describe(Cause::SETTLED_GUI, now + std::chrono::milliseconds(15));
+  if (pass.idleAwaitingOutput && exactExecution)
+    return describe(Cause::EXACT_EXECUTION, OWNER_EVENT_WAIT);
   return describe(Cause::NO_OBLIGATION, std::nullopt);
 }
 
@@ -1037,7 +1057,9 @@ inline bool CanDeferQueueTailAtPresentationWait(
          (!pass.frameCallbackPending || pass.pendingFrameCallbackIdentity != 0) &&
          !OwnerMaintenanceDue(current.videoSelection, now) &&
          !OwnerMaintenanceDue(current.presentationRelease, now) &&
-         until > now && until <= now + std::chrono::milliseconds(15) &&
+         until > now &&
+         (until <= now + std::chrono::milliseconds(15) || current.videoSelection ||
+          current.presentationRelease) &&
          (!current.videoSelection || until <= *current.videoSelection) &&
          (!current.presentationRelease || until <= *current.presentationRelease);
 }

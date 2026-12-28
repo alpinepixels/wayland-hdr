@@ -521,6 +521,11 @@ public:
     return false;
   }
 
+  //! True only while the current runtime's earliest pending GPU dependency has an armed,
+  //! not yet completed completion notification: an output wait then ends on GPU_COMPLETION.
+  //! Grants no execution, continuation or presentation authority.
+  [[nodiscard]] virtual bool ObserveOwnerOutputCompletionObserved() { return false; }
+
   //! Progress one exact queued preparation while ordinary physical feedback is live.
   //! True certifies the existing output wait, not selection or presentation permission.
   [[nodiscard]] virtual bool ProgressOwnerQueuedPreparationForFeedbackWait() { return false; }

@@ -120,6 +120,14 @@ std::optional<VulkanCompletionPollStatus> VulkanCompletionObserver::Result(
   return m_result;
 }
 
+std::optional<VulkanCompletionToken> VulkanCompletionObserver::AwaitedToken() const noexcept
+{
+  std::lock_guard lock(m_mutex);
+  if (!m_thread.joinable() || m_stopping || m_failed || m_result || !m_notify)
+    return std::nullopt;
+  return m_requested;
+}
+
 bool VulkanCompletionObserver::Stop(bool executionDrained) noexcept
 {
   {

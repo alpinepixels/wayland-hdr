@@ -83,6 +83,11 @@ public:
   [[nodiscard]] VulkanCompletionObserver* ObserveAcceptedCompletion(
       const VulkanGpuCompletionDependency& dependency, VulkanCompletionObserver::Notify notify) noexcept;
   void CancelCompletionObservation() noexcept;
+  //! The accepted token the observer is armed for and has not yet reported, if any.
+  [[nodiscard]] std::optional<VulkanCompletionToken> AwaitedCompletion() const noexcept
+  {
+    return m_completionObserver ? m_completionObserver->AwaitedToken() : std::nullopt;
+  }
   [[nodiscard]] VulkanCommandPool& Commands() noexcept { return *m_commands; }
   [[nodiscard]] const VulkanCommandPool& Commands() const noexcept { return *m_commands; }
   [[nodiscard]] bool IsQuiescent() const noexcept

@@ -7231,6 +7231,22 @@ bool CWinSystemWaylandVulkan::ObserveOwnerFrameExecutionBlocked(bool afterDispat
   return armed;
 }
 
+bool CWinSystemWaylandVulkan::ObserveOwnerOutputCompletionObserved()
+{
+  if (!CheckRuntimeOwnerThread() || !m_runtimeController)
+    return false;
+  auto* const runtime = m_runtimeController->CurrentExecutionRuntime();
+  if (!runtime || runtime != RuntimeBundle())
+    return false;
+  const auto* const foundation = runtime->Foundation();
+  const auto* const authority = foundation ? foundation->CompletionIfPresent() : nullptr;
+  // ArmOwnerExecutionCompletion registers only accepted tokens of this runtime's timeline: the
+  // earliest pending dependency, or the next accepted command after an unreconciled head. A
+  // still pending one notifies the owner on completion; the output wait is re-armed then.
+  const auto awaited = foundation ? foundation->AwaitedCompletion() : std::nullopt;
+  return authority && awaited && authority->Poll(*awaited) == VulkanCompletionPollStatus::PENDING;
+}
+
 void CWinSystemWaylandVulkan::ArmOwnerExecutionCompletion(
     bool /*allowCallbackCopySettlement*/,
     std::optional<std::chrono::steady_clock::time_point> releaseDeadline) noexcept
