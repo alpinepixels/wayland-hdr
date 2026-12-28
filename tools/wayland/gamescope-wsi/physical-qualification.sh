@@ -5,7 +5,12 @@ TOOL_DIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
 KODI_SOURCE="$(cd -- "$TOOL_DIR/../../.." && pwd -P)"
 KODI_BUILD_DIR=${KODI_BUILD_DIR:-$KODI_SOURCE/build}
 GAMESCOPE=${GAMESCOPE_BIN:-$(command -v gamescope || true)}
-KODI_BIN=${KODI_BIN:-$KODI_BUILD_DIR/kodi.bin}
+# A build for several platforms makes kodi.bin; a Wayland-only build makes kodi-wayland.
+DEFAULT_KODI_BIN=$KODI_BUILD_DIR/kodi.bin
+if [[ ! -e "$DEFAULT_KODI_BIN" && -e "$KODI_BUILD_DIR/kodi-wayland" ]]; then
+  DEFAULT_KODI_BIN=$KODI_BUILD_DIR/kodi-wayland
+fi
+KODI_BIN=${KODI_BIN:-$DEFAULT_KODI_BIN}
 KODI_LAUNCHER="$TOOL_DIR/run-kodi.sh"
 PATCH_SHA="$(sha256sum "$TOOL_DIR/gamescope-3.17.0-native-wayland-hdr-wsi.patch" | awk '{print $1}')"
 PATCH_ID="${PATCH_SHA:0:12}"
@@ -38,7 +43,7 @@ fail() {
 [[ -d "$WSI_PREFIX" ]] ||
   fail "private WSI layer has not been built and staged"
 [[ -d "$DESKTOP_DIR" ]] || fail "qualification log directory is missing: $DESKTOP_DIR"
-if pgrep -x kodi.bin >/dev/null 2>&1 || pgrep -x kodi >/dev/null 2>&1; then
+if pgrep -x kodi.bin >/dev/null 2>&1 || pgrep -x kodi-wayland >/dev/null 2>&1 || pgrep -x kodi >/dev/null 2>&1; then
   fail "a Kodi process is already running; close it before starting this qualification"
 fi
 

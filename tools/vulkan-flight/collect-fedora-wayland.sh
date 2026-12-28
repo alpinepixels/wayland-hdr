@@ -65,7 +65,12 @@ KODI_SOURCE_DEFAULT=$(cd -- "$SCRIPT_DIR/../.." && pwd -P)
 SRC=${KODI_SOURCE:-$KODI_SOURCE_DEFAULT}
 BUILD=${KODI_BUILD:-$SRC/build}
 KODI_BIN_EXPLICIT=${KODI_BIN+x}
-BIN=${KODI_BIN:-$BUILD/kodi.bin}
+# A build for several platforms makes kodi.bin; a Wayland-only build makes kodi-wayland.
+DEFAULT_BIN=$BUILD/kodi.bin
+if [[ ! -e "$DEFAULT_BIN" && -e "$BUILD/kodi-wayland" ]]; then
+  DEFAULT_BIN=$BUILD/kodi-wayland
+fi
+BIN=${KODI_BIN:-$DEFAULT_BIN}
 DESKTOP=${XDG_DESKTOP_DIR:-$HOME/Desktop}
 VIDEO_MODE=${KODI_VULKAN_VIDEO_MODE:-NORMAL}
 FLIGHT_PROFILE=${KODI_VULKAN_FLIGHT_PROFILE:-FULL}
@@ -722,7 +727,7 @@ else
     esac
   done
   if [[ " ${BUILD_TARGETS[*]} " == *" kodi "* ]]; then
-    if [[ "${KODI_BIN_EXPLICIT:-}" == x && "$(readlink -m "$BIN")" != "$(readlink -m "$BUILD/kodi.bin")" ]]; then
+    if [[ "${KODI_BIN_EXPLICIT:-}" == x && "$(readlink -m "$BIN")" != "$(readlink -m "$DEFAULT_BIN")" ]]; then
       printf 'Refusing to build kodi in %s while KODI_BIN selects a different executable: %s\n' \
         "$BUILD" "$BIN" >&2
       exit 2
