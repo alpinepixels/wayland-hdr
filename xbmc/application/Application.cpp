@@ -3746,12 +3746,14 @@ CApplication::RenderPassOpportunity CApplication::DispatchOwnerRenderWork(
           !winSystem->RequiresDisplayAdaptationPoll() &&
           !windowManager.IsNested() && winSystem->GetGfxContext().IsFullScreenVideo() &&
           windowManager.GetActiveWindow() == m_lastProcessedActiveWindow &&
-          windowManager.HasStableVideoOsd(true) &&
+          windowManager.HasStableVideoOsd(true, appPlayer->IsPausedPlayback()) &&
           winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
           !CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiVisualizeDirtyRegions &&
           !CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiSmartRedraw &&
           appPlayer->IsPlayingVideo() && appPlayer->IsRenderingVideoLayer() &&
-          !appPlayer->IsPausedPlayback() && appPlayer->GetPlaySpeed() == 1.0f &&
+          // A paused player is admitted as well: the backend wait classifier keeps
+          // compatibility service for every paused pass except an exact, settled hold.
+          (appPlayer->IsPausedPlayback() || appPlayer->GetPlaySpeed() == 1.0f) &&
           !appPlayer->IsCaching() && !appPlayer->IsInMenu() &&
           !appPlayer->GetSeekHandler().InProgress() &&
           !windowManager.HasUnrenderedGuiChanges() && !windowManager.HasPendingInvalidation() &&

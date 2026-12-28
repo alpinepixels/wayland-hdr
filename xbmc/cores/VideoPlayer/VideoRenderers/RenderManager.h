@@ -412,6 +412,10 @@ public:
     [[nodiscard]] bool IsCurrent() const noexcept { return valid; }
   };
   [[nodiscard]] CurrentPresentationTransport ObserveCurrentPresentationTransport() const;
+  //! Scheduler playback mode for the current clock snapshot, and whether that same snapshot
+  //! has the playback clock paused. Observation only.
+  [[nodiscard]] KODI::VIDEO::PresentationPlaybackMode ObservePresentationPlaybackMode(
+      bool* clockPaused = nullptr) const;
   // True only while the scheduler is in PAUSED_HOLD and this exact, unrevoked ticket is the
   // PRESENT_CURRENT picture. Frame advance, recovery (seek preview) and forced presentation are
   // not a hold: their new picture keeps priority. An observation, never selection authority.

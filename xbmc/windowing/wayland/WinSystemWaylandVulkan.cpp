@@ -220,6 +220,30 @@ void TraceReleaseDeadline(const Release& release, KODI::UTILS::FlightEvent event
          release->output.target.imageGeneration});
 }
 
+// Transition-keyed: one line per distinct held release a wait retries on, with how overdue it
+// was when first observed. Repeated retries on the same release are not logged.
+void LogOwnerReleaseRetry(const char* kind,
+                          const ::VideoPictureIdentity& source,
+                          uint64_t identity,
+                          std::chrono::steady_clock::time_point deadline,
+                          std::chrono::steady_clock::time_point now)
+{
+  if (!KODI::UTILS::VideoDiagnosticControl::IsEnabled(KODI::UTILS::VideoDiagnosticCategory::RUNTIME))
+    return;
+  static thread_local std::tuple<const char*, uint64_t, uint64_t, uint64_t, int64_t> last{};
+  const auto key = std::make_tuple(kind, source.epoch, source.sequence, identity,
+                                   static_cast<int64_t>(deadline.time_since_epoch().count()));
+  if (key == last)
+    return;
+  last = key;
+  KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(KODI::UTILS::VideoDiagnosticCategory::RUNTIME, LOGDEBUG,
+      "VULKAN-FRAME-DISPATCH OWNER_RELEASE_RETRY iteration={} kind={} source={}:{}:{} identity={} "
+      "dueInUs={}",
+      KODI::UTILS::CurrentFlightApplicationIteration(), kind, source.epoch, source.sequence,
+      source.timelineGeneration, identity,
+      std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count());
+}
+
 template<typename Release>
 void ClearReleaseDeadline(Release& release, KODI::UTILS::FlightEvent event)
 {
@@ -5081,8 +5105,14 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
   {
     const auto deadlines = GetOwnerPresentationDeadlines();
     if (deadlines.presentationRelease)
-      return {deadlines, false, *deadlines.presentationRelease <= std::chrono::steady_clock::now()
+    {
+      const auto now = std::chrono::steady_clock::now();
+      LogOwnerReleaseRetry("PENDING_OUTPUT", m_ownerPendingOutputRelease->ticket.source,
+                           m_ownerPendingOutputRelease->waitIdentity, *deadlines.presentationRelease,
+                           now);
+      return {deadlines, false, *deadlines.presentationRelease <= now
                                     ? OwnerVideoRetry::RELEASE : OwnerVideoRetry::NONE};
+    }
   }
   const auto* const coordinator = runtime->FrameCoordinator();
   auto* const gui = runtime->GuiGraph();
@@ -5194,6 +5224,8 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
           blocked(runtime->ObserveOwnerSdrVideoOutput(*current.workTicket) != std::optional{held.output}, "release_sdr_output_mismatch"))
         return compatibility(OwnerCompatibilityWork::OUTPUT_TRANSACTION);
     }
+    LogOwnerReleaseRetry(held.pq ? "PRESENTATION_PQ" : "PRESENTATION_SDR", held.output.source,
+                         held.directAcquireSerial, *deadlines.presentationRelease, now);
     return {deadlines, false, *deadlines.presentationRelease <= now
                                   ? OwnerVideoRetry::RELEASE : OwnerVideoRetry::NONE};
   }
@@ -5236,6 +5268,44 @@ OwnerVideoWaitObservation CWinSystemWaylandVulkan::ObserveOwnerVideoWaitInternal
       blocked(ownership.output && !retainedComposition, "output_owned") ||
       blocked((ownership.presentation && !lifecycle->HasOnlyKnownQueuedPresentReleases()), "presentation_owned"))
     return compatibility(OwnerCompatibilityWork::FRAME_GRAPH);
+  // A paused clock has no selection deadline. Only an exact PAUSED_HOLD whose natively
+  // submitted joined output, or submitted direct write, already composes the current GUI
+  // content owes nothing until
+  // the next wake (input, GUI, message, player state change or a new admitted frame).
+  // Every other paused pass, including a GUI refresh still owed, keeps compatibility
+  // service exactly as before; a playing clock is classified unchanged below.
+  bool clockPaused = false;
+  const auto playbackMode = m_renderManager->ObservePresentationPlaybackMode(&clockPaused);
+  if (clockPaused)
+  {
+    const auto held = runtime->PresentedVideoWorkTicket();
+    if (blocked(playbackMode != KODI::VIDEO::PresentationPlaybackMode::PAUSED_HOLD,
+                "paused_not_hold") ||
+        blocked(!held, "paused_no_ticket") ||
+        blocked(!m_renderManager->IsPausedHoldOfCurrent(*held), "paused_hold_not_current"))
+      return compatibility(OwnerCompatibilityWork::VIDEO_SCHEDULER);
+    if (blocked(!coordinator->HeldJoinedOutputCurrent(*held, runtime->OutputTransformGeneration(),
+                                                      runtime->RealizationGeneration()) &&
+                    !coordinator->HeldDirectOutputCurrent(*held, runtime->OutputTransformGeneration(),
+                                                          runtime->RealizationGeneration()),
+                "paused_gui_refresh") ||
+        blocked(OutstandingNativePresentationFeedbackCount() != 0, "paused_feedback"))
+      return compatibility(OwnerCompatibilityWork::FRAME_GRAPH);
+    if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+            KODI::UTILS::VideoDiagnosticCategory::RUNTIME))
+    {
+      // Transition-keyed: log entry into an idle hold of a new picture only.
+      static thread_local uint64_t lastIdleTicket{};
+      if (held->identity.value != lastIdleTicket)
+      {
+        lastIdleTicket = held->identity.value;
+        KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+            "VULKAN-FRAME-DISPATCH OWNER_PAUSED_HOLD_IDLE iteration={} ticket={}",
+            KODI::UTILS::CurrentFlightApplicationIteration(), held->identity.value);
+      }
+    }
+    return {{}, true};
+  }
   if (ownership.video)
   {
     // The accepted later producer does not own the current presentation's
@@ -5863,6 +5933,17 @@ bool CWinSystemWaylandVulkan::ShouldHoldVideoOutputForLatchWindow(
   if (!m_latchWindowTarget || m_latchWindowTarget->submitted ||
       m_latchWindowTarget->source != source)
     return false;
+  // The latch window places a newly selected picture on its target vblank. An exact paused
+  // hold of the current picture has no media target: its re-render carries a GUI change and is
+  // presented straight away. Holding it would publish a release that no paused owner pass
+  // services, delaying the GUI change until an unrelated compatibility pass.
+  if (m_renderManager)
+  {
+    const auto current = m_renderManager->ObserveCurrentPresentationTransport();
+    if (current.IsCurrent() && current.identity == source && current.workTicket &&
+        m_renderManager->IsPausedHoldOfCurrent(*current.workTicket))
+      return false;
+  }
   const auto presentationTiming = ReadPresentationTiming();
   const int64_t refreshNs = presentationTiming.sample.refreshNs;
   const int64_t presentedNs = presentationTiming.sample.presentedNs;

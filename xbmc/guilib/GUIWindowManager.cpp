@@ -1829,7 +1829,7 @@ bool CGUIWindowManager::CanUseGuiOnlyWindow(bool requirePublicationWork) const
   return window->CanRetainGuiOnlyControl();
 }
 
-bool CGUIWindowManager::HasStableVideoOsd(bool allowEmpty) const
+bool CGUIWindowManager::HasStableVideoOsd(bool allowEmpty, bool allowCompanionsOnly) const
 {
   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
   if (GetActiveWindow() != WINDOW_FULLSCREEN_VIDEO || m_waitingForWindowClose ||
@@ -1842,7 +1842,8 @@ bool CGUIWindowManager::HasStableVideoOsd(bool allowEmpty) const
       fullscreen->IsAnimating(ANIM_TYPE_WINDOW_CLOSE))
     return false;
 
-  return (allowEmpty && m_activeDialogs.empty()) || HasQualifiedVideoDialogs(false, allowEmpty);
+  return (allowEmpty && m_activeDialogs.empty()) ||
+         HasQualifiedVideoDialogs(false, allowEmpty, allowCompanionsOnly);
 }
 
 bool CGUIWindowManager::CanPublishVideoOsdOffscreen() const
@@ -1900,7 +1901,9 @@ bool CGUIWindowManager::CanObserveRetainedVideoComposition(bool requireQuietGui)
   return true;
 }
 
-bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing, bool allowPointerOnly) const
+bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing,
+                                                 bool allowPointerOnly,
+                                                 bool allowCompanionsOnly) const
 {
   // The caller holds the graphics lock and has qualified the fullscreen window.
   // Publication retention accepts the ordinary OSD; processing deferral accepts
@@ -1978,7 +1981,8 @@ bool CGUIWindowManager::HasQualifiedVideoDialogs(bool forProcessing, bool allowP
   }
 
   return foundMediaInfo || (!forProcessing && foundOsd) ||
-         (allowPointerOnly && foundPointer && !foundCompanion);
+         (allowPointerOnly && foundPointer && !foundCompanion) ||
+         (allowCompanionsOnly && !forProcessing && foundCompanion && !foundPointer);
 }
 
 bool CGUIWindowManager::CanDeferFullscreenVideoProcessing(bool requireProcessInfo) const

@@ -1337,6 +1337,16 @@ CRenderManager::CurrentPresentationTransport CRenderManager::ObserveCurrentPrese
           frame->selectedFieldSample, frame->presentationPermit};
 }
 
+KODI::VIDEO::PresentationPlaybackMode CRenderManager::ObservePresentationPlaybackMode(
+    bool* clockPaused) const
+{
+  std::unique_lock lock(m_presentlock);
+  const auto timing = m_dvdClock.GetTimingSnapshot();
+  if (clockPaused)
+    *clockPaused = timing.paused;
+  return GetPlaybackModeLocked(timing);
+}
+
 bool CRenderManager::IsPausedHoldOfCurrent(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket, const char** failed) const
 {

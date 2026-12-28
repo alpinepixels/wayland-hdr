@@ -4409,6 +4409,11 @@ void CVideoPlayer::HandleMessages()
 
       m_VideoPlayerVideo->LogPresentationState(speed == DVD_PLAYSPEED_PAUSE ? "play-speed paused"
                                                                             : "play-speed resumed");
+      // Entering or leaving a pause changes the owner's presentation obligation (a settled
+      // paused hold waits without a selection deadline). Publish the state change so a
+      // waiting owner re-observes it; this is the player-state event, not a timer.
+      if (auto port = CServiceBroker::GetAppPort())
+        port->NotifyWorkAvailable(ApplicationWakeReason::GUI_STATE);
     }
     else if (pMsg->IsType(CDVDMsg::PLAYER_FRAME_ADVANCE))
     {

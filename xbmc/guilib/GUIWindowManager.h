@@ -127,7 +127,9 @@ public:
   // Owner-thread-only retained OSD scheduling. The dirty latch
   // survives multiple Process calls while the backend declines admission.
   static bool IsRetainedVideoOsdEnabled();
-  bool HasStableVideoOsd(bool allowEmpty = false) const;
+  //! allowCompanionsOnly additionally accepts the processed, settled seek bar / Estuary top
+  //! bar companions without an OSD (the paused presentation). Existing callers pass false.
+  bool HasStableVideoOsd(bool allowEmpty = false, bool allowCompanionsOnly = false) const;
   //! Admission for rendering the fullscreen-video GUI offscreen into the video producer's GUI
   //! pool. Unlike retention, publication redraws the current content, so dialogs that are
   //! opening or closing, unqualified companions and a moving pointer are ordinary content here.
@@ -349,7 +351,9 @@ private:
                                            const std::weak_ptr<CGUIWindow>& identity,
                                            Mutation mutation);
   bool CanUseGuiOnlyWindow(bool requirePublicationWork) const;
-  bool HasQualifiedVideoDialogs(bool forProcessing, bool allowPointerOnly) const;
+  bool HasQualifiedVideoDialogs(bool forProcessing,
+                                bool allowPointerOnly,
+                                bool allowCompanionsOnly = false) const;
   bool CanDeferRenderDepth(const CGUIWindow* window) const;
   void AssignRenderDepth(CGUIWindow* window);
   void RenderPass() const;
