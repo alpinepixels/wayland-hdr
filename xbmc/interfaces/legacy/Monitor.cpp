@@ -11,7 +11,8 @@
 #include "threads/SystemClock.h"
 
 #include <algorithm>
-#include <math.h>
+#include <cmath>
+#include <limits>
 
 using namespace std::chrono_literals;
 
@@ -39,7 +40,12 @@ namespace XBMCAddon
     bool Monitor::waitForAbort(double timeout)
     {
       XBMC_TRACE;
-      int timeoutMS = ceil(timeout * 1000);
+      if (std::isnan(timeout))
+        return abortEvent.Signaled();
+
+      const bool infinite = timeout <= 0 || std::isinf(timeout);
+      const int timeoutMS = infinite ? 0 : static_cast<int>(std::min(
+          std::ceil(timeout * 1000), static_cast<double>(std::numeric_limits<int>::max())));
       if (languageHook)
       {
         const auto duration = timeoutMS <= 0 ? std::chrono::milliseconds::max()

@@ -295,6 +295,10 @@ CGUIWindowManager::CGUIWindowManager()
 CGUIWindowManager::~CGUIWindowManager()
 {
   RetireAllMsgTargets();
+  // Messages still queued at shutdown will never be dispatched.
+  for (const auto& entry : m_vecThreadMessages)
+    delete entry.first;
+  m_vecThreadMessages.clear();
 }
 
 void CGUIWindowManager::Initialize()
@@ -3130,8 +3134,9 @@ void CGUIWindowManager::SendThreadMessage(const CGUIMessage& message, int window
 {
   std::unique_lock lock(m_critSection);
 
-  CGUIMessage* msg = new CGUIMessage(message);
-  m_vecThreadMessages.emplace_back(msg, window);
+  auto msg = std::make_unique<CGUIMessage>(message);
+  m_vecThreadMessages.emplace_back(msg.get(), window);
+  msg.release();
   lock.unlock();
   if (auto port = CServiceBroker::GetAppPort())
     port->NotifyWorkAvailable(ApplicationWakeReason::MESSAGE);
@@ -3163,7 +3168,7 @@ void CGUIWindowManager::DispatchThreadMessages()
   {
     // pop up one message per time to make messages be processed by order.
     // this will ensure rule No.2 & No.3
-    CGUIMessage *pMsg = m_vecThreadMessages.front().first;
+    std::unique_ptr<CGUIMessage> pMsg(m_vecThreadMessages.front().first);
     int window = m_vecThreadMessages.front().second;
     m_vecThreadMessages.pop_front();
 
@@ -3175,7 +3180,7 @@ void CGUIWindowManager::DispatchThreadMessages()
       SendMessage( *pMsg, window );
     else
       SendMessage( *pMsg );
-    delete pMsg;
+    pMsg.reset();
 
     lock.lock();
   }

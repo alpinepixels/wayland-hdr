@@ -215,9 +215,10 @@ int64_t CCircularCache::Seek(int64_t pos)
      * sufficient due to variable filesystem chunksize
      */
     m_cur = m_end;
+    const auto minimum = static_cast<size_t>(pos - m_cur);
 
     lock.unlock();
-    WaitForData((size_t)(pos - m_cur), 5s);
+    WaitForData(minimum, 5s);
     lock.lock();
 
     if (pos < m_beg || pos > m_end)
@@ -238,7 +239,7 @@ int64_t CCircularCache::Seek(int64_t pos)
 bool CCircularCache::Reset(int64_t pos)
 {
   std::unique_lock lock(m_sync);
-  if (IsCachedPosition(pos))
+  if (pos >= m_beg && pos <= m_end)
   {
     m_cur = pos;
     return false;
@@ -258,23 +259,27 @@ void CCircularCache::EndOfInput()
 
 int64_t CCircularCache::CachedDataEndPosIfSeekTo(int64_t iFilePosition)
 {
-  if (IsCachedPosition(iFilePosition))
+  std::unique_lock lock(m_sync);
+  if (iFilePosition >= m_beg && iFilePosition <= m_end)
     return m_end;
   return iFilePosition;
 }
 
 int64_t CCircularCache::CachedDataStartPos()
 {
+  std::unique_lock lock(m_sync);
   return m_beg;
 }
 
 int64_t CCircularCache::CachedDataEndPos()
 {
+  std::unique_lock lock(m_sync);
   return m_end;
 }
 
 bool CCircularCache::IsCachedPosition(int64_t iFilePosition)
 {
+  std::unique_lock lock(m_sync);
   return iFilePosition >= m_beg && iFilePosition <= m_end;
 }
 

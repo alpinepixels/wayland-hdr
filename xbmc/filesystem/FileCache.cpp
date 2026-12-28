@@ -682,7 +682,7 @@ void CFileCache::Process()
                     "NETN8 SEEK plan execution misaligned generation={} operation={} mode={} "
                     "sourcePosition={} cacheWritePosition={} fileSize={} source=<{}>",
                     generation.Value(), seekOperation, SourceSeekModeName(plan.mode),
-                    plan.physicalSourcePosition, m_writePos, m_fileSize, m_sourcePath);
+                    plan.physicalSourcePosition, m_writePos.load(), m_fileSize, m_sourcePath);
           m_seekError = EIO;
           m_sourcePositionValid = false;
           m_pCache->EndOfInput();
@@ -732,7 +732,7 @@ void CFileCache::Process()
             CLog::Log(LOGDEBUG,
                       "NETN8 SEEK completion generation={} operation={} requestedPosition={} "
                       "establishedPosition={} current=true classification=SUCCESS source=<{}>",
-                      generation.Value(), seekOperation, requestedPosition, m_readPos,
+                      generation.Value(), seekOperation, requestedPosition, m_readPos.load(),
                       m_sourcePath);
           }
         }
@@ -857,7 +857,7 @@ void CFileCache::Process()
       // Cached data remains readable to clients, but the worker must never
       // continue from an uncertain physical source cursor. Only an explicit
       // seek may re-establish source authority.
-      m_seekEvent.Wait(m_processWait);
+      m_seekEvent.Wait(m_processWait.load());
       continue;
     }
 
@@ -880,7 +880,7 @@ void CFileCache::Process()
       if (limiter.Rate(m_writePos) < m_writeRate * readFactor)
         break;
 
-      if (m_seekEvent.Wait(m_processWait))
+      if (m_seekEvent.Wait(m_processWait.load()))
       {
         if (!m_bStop)
           m_seekEvent.Set();
@@ -929,7 +929,7 @@ void CFileCache::Process()
       CLog::Log(LOGDEBUG,
                 "NETN8 READ begin generation={} operation={} requestedBytes={} sourcePosition={} "
                 "source=<{}>",
-                generation.Value(), readOperation.sequence, maxSourceRead, m_writePos, m_sourcePath);
+                generation.Value(), readOperation.sequence, maxSourceRead, m_writePos.load(), m_sourcePath);
       if (m_n3ReadDiagnosticBudget == 0)
         CLog::Log(LOGDEBUG, "NETN8 READ diagnostics exhausted source=<{}>", m_sourcePath);
     }
@@ -1018,7 +1018,7 @@ void CFileCache::Process()
                       "sourcePosition={} source=<{}>",
                       generation.Value(), recoverySeekOperation.sequence,
                       recoverySeekOperation.parent,
-                      SourceOperationKindName(recoverySeekOperation.kind), m_writePos,
+                      SourceOperationKindName(recoverySeekOperation.kind), m_writePos.load(),
                       m_sourcePath);
             const int64_t retrySeek = m_source->Seek(m_writePos, SEEK_SET,
                                                     recoverySeekOperation, retryResult);
@@ -1222,7 +1222,7 @@ void CFileCache::Process()
       if (forward + m_chunkSize >= m_forwardCacheSize)
       {
         if (m_writeRateActual < m_writeRate)
-          m_writeRateLowSpeed = m_writeRateActual;
+          m_writeRateLowSpeed = m_writeRateActual.load();
 
         m_bFilling = false;
       }
@@ -1449,7 +1449,7 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
           CLog::Log(LOGERROR,
                     "CFileCache::{} - <{}> retained cache frontier changed during activation: "
                     "planned={} actual={}",
-                    __FUNCTION__, m_sourcePath, retainedCacheEnd, m_writePos);
+                    __FUNCTION__, m_sourcePath, retainedCacheEnd, m_writePos.load());
           m_sourceOperationState = SourceOperationState::READY;
           return -1;
         }
@@ -1476,7 +1476,7 @@ int64_t CFileCache::Seek(int64_t iFilePosition, int iWhence)
                   "requestedPosition={} retainedFrontier={} alignmentRequired={} "
                   "source=<{}>",
                   generation.Value(), seekOperation.sequence, alignmentOperation.sequence,
-                  iTarget, m_writePos, alignmentRequired, m_sourcePath);
+                  iTarget, m_writePos.load(), alignmentRequired, m_sourcePath);
       }
       else
       {
@@ -1629,8 +1629,7 @@ int CFileCache::IoControl(IOControl request, void* param)
     }
     status->maxrate = m_writeRate;
     status->currate = m_writeRateActual;
-    status->lowrate = m_writeRateLowSpeed;
-    m_writeRateLowSpeed = 0; // Reset low speed condition
+    status->lowrate = m_writeRateLowSpeed.exchange(0); // Consume low speed condition
     return 0;
   }
 

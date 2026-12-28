@@ -27,6 +27,8 @@
 #include "windowing/GraphicContext.h"
 #include "windowing/WinSystem.h"
 
+#include <cstdint>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -669,7 +671,9 @@ bool CEventClient::ParseUInt32(unsigned char* &payload, int &psize, unsigned int
   if (psize < 4)
     return false;
 
-  parsedVal = ntohl(*((unsigned int *)payload));
+  uint32_t wireValue;
+  std::memcpy(&wireValue, payload, sizeof(wireValue));
+  parsedVal = ntohl(wireValue);
   payload+=4;
   psize-=4;
   return true;
@@ -680,7 +684,9 @@ bool CEventClient::ParseUInt16(unsigned char* &payload, int &psize, unsigned sho
   if (psize < 2)
     return false;
 
-  parsedVal = ntohs(*((unsigned short *)payload));
+  uint16_t wireValue;
+  std::memcpy(&wireValue, payload, sizeof(wireValue));
+  parsedVal = ntohs(wireValue);
   payload+=2;
   psize-=2;
   return true;

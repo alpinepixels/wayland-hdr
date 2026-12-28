@@ -11,6 +11,8 @@
 #include "Socket.h"
 #include "utils/log.h"
 
+#include <cstring>
+
 using namespace EVENTPACKET;
 
 /************************************************************************/
@@ -18,7 +20,7 @@ using namespace EVENTPACKET;
 /************************************************************************/
 bool CEventPacket::Parse(int datasize, const void *data)
 {
-  unsigned char* buf = const_cast<unsigned char*>((const unsigned char *)data);
+  const auto* buf = static_cast<const unsigned char*>(data);
   if (datasize < HEADER_SIZE || datasize > PACKET_SIZE)
     return false;
 
@@ -36,29 +38,36 @@ bool CEventPacket::Parse(int datasize, const void *data)
     return false;
 
   // get packet type
-  m_eType = (PacketType)ntohs(*((uint16_t*)buf));
-
-  if (m_eType < (unsigned short)PT_HELO || m_eType >= (unsigned short)PT_LAST)
+  uint16_t wire16;
+  std::memcpy(&wire16, buf, sizeof(wire16));
+  const uint16_t packetType = ntohs(wire16);
+  if (packetType < PT_HELO || packetType >= PT_LAST)
     return false;
+  m_eType = static_cast<PacketType>(packetType);
 
   // get packet sequence id
   buf += 2;
-  m_iSeq  = ntohl(*((uint32_t*)buf));
+  uint32_t wire32;
+  std::memcpy(&wire32, buf, sizeof(wire32));
+  m_iSeq = ntohl(wire32);
 
   // get total message length
   buf += 4;
-  m_iTotalPackets = ntohl(*((uint32_t*)buf));
+  std::memcpy(&wire32, buf, sizeof(wire32));
+  m_iTotalPackets = ntohl(wire32);
 
   // get payload size
   buf += 4;
-  uint16_t payloadSize = ntohs(*(reinterpret_cast<uint16_t*>(buf)));
+  std::memcpy(&wire16, buf, sizeof(wire16));
+  const uint16_t payloadSize = ntohs(wire16);
 
   if ((payloadSize + HEADER_SIZE) != static_cast<uint16_t>(datasize))
     return false;
 
   // get the client's token
   buf += 2;
-  m_iClientToken = ntohl(*((uint32_t*)buf));
+  std::memcpy(&wire32, buf, sizeof(wire32));
+  m_iClientToken = ntohl(wire32);
 
   buf += 4;
 

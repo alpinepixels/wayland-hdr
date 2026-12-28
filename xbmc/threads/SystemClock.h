@@ -67,14 +67,14 @@ public:
 
   T GetTimeLeft() const
   {
-    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = std::chrono::steady_clock::now() - m_startTime;
 
-    const auto left = ((m_startTime + m_totalWaitTime) - now);
-
-    if (left < T::zero())
+    // Adding a maximum-duration timeout to a nonzero start time can overflow
+    // the clock's time_point. Compare elapsed time before subtracting instead.
+    if (elapsed >= m_totalWaitTime)
       return T::zero();
 
-    return std::chrono::duration_cast<T>(left);
+    return std::chrono::duration_cast<T>(m_totalWaitTime - elapsed);
   }
 
   void SetExpired() { m_totalWaitTime = T::zero(); }

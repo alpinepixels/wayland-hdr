@@ -55,19 +55,29 @@ public:
  \ingroup winmsg
  \brief
  */
-class CGUIWindow : public CGUIControlGroup, protected CCriticalSection
+class CGUIWindow : public CGUIControlGroup,
+                   protected CCriticalSection,
+                   public std::enable_shared_from_this<CGUIWindow>
 {
 public:
   class ScopedDispatch
   {
   public:
-    explicit ScopedDispatch(CGUIWindow& window) : m_window(window) { ++m_window.m_dispatchDepth; }
+    explicit ScopedDispatch(CGUIWindow& window)
+      : m_window(window), m_keepAlive(window.weak_from_this().lock())
+    {
+      ++m_window.m_dispatchDepth;
+    }
     ~ScopedDispatch();
     ScopedDispatch(const ScopedDispatch&) = delete;
     ScopedDispatch& operator=(const ScopedDispatch&) = delete;
 
   private:
     CGUIWindow& m_window;
+    // Retain the exact dispatch target through deferred resource cleanup, even
+    // if nested work removes or replaces its registry entry. Stack-owned
+    // windows have no shared owner and retain their existing lifetime contract.
+    const std::shared_ptr<CGUIWindow> m_keepAlive;
   };
 
   enum LOAD_TYPE { LOAD_EVERY_TIME, LOAD_ON_GUI_INIT, KEEP_IN_MEMORY };
