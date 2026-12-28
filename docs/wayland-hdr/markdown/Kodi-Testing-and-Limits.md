@@ -82,7 +82,7 @@ In this test, at 23.98 Hz, this build drew 29% less GPU power than mpv on the sa
 ### How it was measured
 
 - **System:** AMD Ryzen 5 9600X with a Radeon RX 7800 XT, Fedora KDE on Wayland, 3840 × 2160 with HDR on.
-- **Players:** this build at revision `95b9e9f2df` with default settings, and mpv, built against the same FFmpeg 9.1 and libplacebo versions. Both used Vulkan hardware decoding, played fullscreen, and passed Dolby TrueHD audio through to the receiver.
+- **Players:** this build at revision `de55775969` with default settings, and mpv, built against the same FFmpeg 9.1 and libplacebo versions. Both used Vulkan hardware decoding, played fullscreen, and passed Dolby TrueHD audio through to the receiver.
 - **Material:** the same Dolby Vision profile 7 FEL film, the most demanding kind this build plays.
 - **Output:** each player used its own output format: linear FP16 for this build, and 16-bit UNORM, which mpv selects on Wayland.
 - **Timing:** 20 seconds for playback to settle, then a 90-second average.

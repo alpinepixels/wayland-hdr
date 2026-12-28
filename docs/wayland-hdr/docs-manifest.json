@@ -1,7 +1,7 @@
 {
   "title": "Wayland HDR",
   "subtitle": "An independent Kodi fork featuring Vulkan, libplacebo and Wayland HDR",
-  "sourceRevision": "6d4cca19a969cc3a44fc36e90815eff08ef00886",
+  "sourceRevision": "a79bfbeb58023a0396a60b05e5ea2ee2c0477e87",
   "branch": "integration/vulkan-qualified-20261106",
   "groups": [
     {

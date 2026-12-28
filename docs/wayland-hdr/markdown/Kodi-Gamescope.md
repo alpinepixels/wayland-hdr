@@ -134,5 +134,5 @@ The launcher turns the layer on only when Kodi uses the Vulkan renderer and is c
 - HDR layer build and patch: `tools/wayland/gamescope-wsi/`, with the patch in `gamescope-3.17.0-native-wayland-hdr-wsi.patch`.
 - Gamescope HDR state: `xbmc/windowing/wayland/GamescopeHdrControl.cpp`, `GamescopeHdrControlState.h`, `GamescopeHdrPolicyBridge.h`, `WinSystemWaylandVulkan.cpp`.
 - Gamescope output on the Vulkan side: `xbmc/rendering/vulkan/wayland/VulkanWaylandOutputRealization.cpp`, `VulkanGamescopePqActivation.h`.
-- Main commits: [`52b818c3b1`](https://github.com/alpinepixels/wayland-hdr/commit/52b818c3b1) (22 Nov), [`87160be059`](https://github.com/alpinepixels/wayland-hdr/commit/87160be059) (23 Nov).
+- Main commits: [`c102c810a8`](https://github.com/alpinepixels/wayland-hdr/commit/c102c810a8) (22 Nov), [`876640cea0`](https://github.com/alpinepixels/wayland-hdr/commit/876640cea0) (23 Nov).
 - A manual check script: `tools/wayland/gamescope-wsi/physical-qualification.sh`.
