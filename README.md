@@ -12,6 +12,16 @@ The documentation is in [`docs/wayland-hdr`](docs/wayland-hdr/README.md). Good p
 - [Installing and running](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md): building it and starting it;
 - [Fixes for Kodi](docs/wayland-hdr/markdown/Kodi-Standalone-Fixes.md): bugs found here that also affect Kodi itself.
 
+On Fedora, one script builds and installs it; see [the quick way](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way).
+
+![The Player Process Information window during a Dolby Vision profile 7 FEL film](docs/wayland-hdr/images/ppi-video-fel.jpg)
+
+*Dolby Vision profile 7 FEL, decoded on the GPU with Vulkan Video, processed by libplacebo, and sent to the desktop as HDR.*
+
+![The More… list for the same film, confirming the enhancement layer and RPU on a captured frame](docs/wayland-hdr/images/ppi-more-fel.jpg)
+
+*The same film's detail list: the RPU verified on a captured frame, and the enhancement layer in use.*
+
 Kodi's own README follows.
 
 ---
