@@ -14759,11 +14759,25 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
             m_latchWindowTarget && !m_latchWindowTarget->submitted);
         // Only the independent preparation service may evaluate selection here.
         // Preserve the existing clock/latch policy and any committed early witness.
-        // Reobserve CURRENT on the next owner pass; never render a queued picture.
+        // Never render a queued picture. A selection that makes this exact head CURRENT is
+        // the event its direct preparation waits for: prepare it now, once, from a fresh
+        // observation. No later owner pass is owed a wake for it (the decoder is parked on
+        // this deferred source), so deferring it left the source, and the decoder's capacity,
+        // held until the next frame callback.
         if (serviceDirectSelection && !IsFrameOpen() &&
             m_renderManager->ObserveOwnerSubmittedVideoStep(current, ticket, !directPq, ticket.handle) ==
-                CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY)
-          static_cast<void>(m_renderManager->ProgressOwnerReadyVideoSelection(&current, ticket.handle));
+                CRenderManager::OwnerSubmittedVideoStep::SELECTION_READY &&
+            m_renderManager->ProgressOwnerReadyVideoSelection(&current, ticket.handle))
+        {
+          const auto selected = m_renderManager->GetVideoPresentationInfo();
+          const bool nowCurrent = selected.IsCurrent() && selected.workTicket == std::optional{ticket};
+          KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
+              "VULKAN-FRAME-DISPATCH OWNER_DIRECT_SELECTED_PREPARATION ticket={} previous={} "
+              "current={}",
+              ticket.identity.value, current.identity.value, nowCurrent);
+          if (nowCurrent)
+            ProgressQueuedVideoPreparation(runtime, selected, std::nullopt, false);
+        }
         return;
       }
     }
