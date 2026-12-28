@@ -166,6 +166,30 @@ def load_manifest(root: Path) -> tuple[dict, list[dict], dict[str, str]]:
     return manifest, docs, file_keys
 
 
+IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+
+def embed_images(body: str, root: Path) -> str:
+    """Build each screenshot into the page, so the single HTML file still works offline."""
+    import base64
+
+    def replace(match: re.Match) -> str:
+        name = match.group(2)
+        path = (root / "images" / name).resolve()
+        if path.parent != (root / "images").resolve() or not path.is_file():
+            raise FileNotFoundError(f"Image not found in images/: {name}")
+        mime = IMAGE_TYPES.get(path.suffix.lower())
+        if mime is None:
+            raise ValueError(f"Unsupported image type: {name}")
+        data = base64.b64encode(path.read_bytes()).decode("ascii")
+        return f'{match.group(1)}data:{mime};base64,{data}" loading="lazy'
+
+    body = re.sub(r'(<img\b[^>]*?\bsrc=")\.\./images/([^"/]+)', replace, body)
+    if re.search(r'<img\b[^>]*\bsrc="(?!data:)', body):
+        raise ValueError("Images must live in images/ and be referenced as ../images/NAME")
+    return body
+
+
 def build(root: Path, source_prefix: str = "markdown/", output: Path | None = None) -> Path:
     root = root.resolve()
     if not source_prefix.endswith("/") or source_prefix.startswith(("/", "\\")) or ".." in Path(source_prefix).parts:
@@ -186,7 +210,7 @@ def build(root: Path, source_prefix: str = "markdown/", output: Path | None = No
             "group": chapter["group"],
             "file": chapter["file"],
             "source": source_prefix + chapter["file"],
-            "html": body.replace("<th>", "<th scope=\"col\">"),
+            "html": embed_images(body, root).replace("<th>", "<th scope=\"col\">"),
             "sections": make_sections(body, chapter["key"], chapter["title"]),
         })
     groups = [{"title": group["title"], "keys": [doc["key"] for doc in group["docs"]]} for group in manifest["groups"]]

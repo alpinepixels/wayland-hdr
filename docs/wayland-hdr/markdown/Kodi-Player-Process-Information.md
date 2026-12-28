@@ -12,6 +12,10 @@ Rows only appear when Kodi actually knows the value. A row that's missing means 
 
 ## Video
 
+![Player Process Information, Video tab, playing a Dolby Vision profile 7 FEL film](../images/ppi-video-fel.jpg)
+
+*The Video tab during a Dolby Vision profile 7 FEL film: decoded with Vulkan Video, processed by libplacebo, sent to the desktop as PQ in linear FP16.*
+
 ### Source
 
 | Row | What it shows |
@@ -42,6 +46,10 @@ These describe the file, not what reaches the screen. A Dolby Vision file still 
 
 **Source** shows the selected audio stream: format, channels, sample rate, bit depth and bitrate.
 
+![Player Process Information, Audio tab, passing Dolby TrueHD with Atmos through](../images/ppi-audio.jpg)
+
+*The Audio tab with Dolby TrueHD and Atmos passed through to the receiver, packed for HDMI.*
+
 **Output** depends on how the audio leaves Kodi:
 
 - **PCM**: format, channel layout and sample rate are what the audio device was actually opened with, which can differ from the source after downmixing or resampling.
@@ -52,6 +60,10 @@ The Route row shows which of these is in use.
 ## More…
 
 More… lists everything in the Video section in more detail, grouped under these headings:
+
+![Player Process Information, More list, with a captured FEL frame](../images/ppi-more-fel.jpg)
+
+*The More… list for the same FEL film. The RPU was verified on a captured frame, and the enhancement layer's residual and NLQ processing are active.*
 
 - **Source**: container, codec, profile, level, coded and display size, frame rate, scan type, pixel format, primaries, transfer, matrix, range and chroma location.
 - **HDR**: shown for HDR sources. HDR format and structure, profile and level, and for Dolby Vision the DV version, base layer, enhancement layer, RPU and BL compatibility ID.
@@ -85,6 +97,10 @@ These rows confirm the enhancement layer was decoded, used and presented. They d
 ## System
 
 Each row has **Now**, **Min**, **Avg** and **Max** columns, except screen resolution and monitored playback time. Min, Avg and Max cover the current playback, and reset when a new file starts. **Now** shows N/A when there's no recent reading. For CPU and RAM that's after 3 seconds, and for CPU temperature after 2 minutes. Min, Avg and Max keep their values.
+
+![Player Process Information, System tab, during FEL playback at 24 Hz](../images/ppi-system.jpg)
+
+*The System tab during FEL playback at 24 Hz. The menus redraw only when something changes, so GUI FPS sits near zero while video runs at 24 fps.*
 
 | Row | What it measures |
 |---|---|

@@ -14,6 +14,10 @@ This chapter covers:
 
 People often mix these up, so it's worth being exact. Each is controlled separately.
 
+![Settings, System, Display: GUI output mode](../images/settings-gui-output.jpg)
+
+*Settings → System → Display: GUI output mode, which decides whether the menus are drawn in SDR or HDR.*
+
 **What the menus are drawn in.** The **GUI output mode** setting chooses whether Kodi draws its menus in SDR or HDR. In SDR mode, Kodi's output switches to HDR while HDR video plays and back to SDR afterwards. In HDR mode, Kodi's output stays HDR all the time, and SDR video and menus are placed at standard SDR brightness within it. This only changes what Kodi sends. It doesn't touch the display.
 
 **Describing the image.** Every image Kodi hands over comes with a description: SDR or HDR, which colours, and for HDR how bright. This uses Wayland's colour-management protocol. The compositor uses it to show the image correctly, whatever mode the display is in. This always happens; there's nothing to turn on.

@@ -40,6 +40,10 @@ These are processed by libplacebo; [libplacebo](Kodi-Libplacebo.md) explains it.
 
 The renderer, GPU and output-format settings are under **Settings → Player → Videos**. GUI output mode is under **Settings → System → Display**.
 
+![Settings, Player, Videos: graphics renderer, rendering GPU, decoder and output formats](../images/settings-player-engine.jpg)
+
+*Settings → Player → Videos: the renderer, rendering GPU, decoder and output formats.*
+
 | Setting | Choices | What it does |
 |---|---|---|
 | **Graphics renderer** | Auto, Vulkan, OpenGL | Which renderer Kodi uses. Auto prefers Vulkan and falls back to OpenGL. Needs a restart. |
@@ -60,6 +64,10 @@ If your system can't use the format you chose, Kodi falls back to the convention
 ## Matching the screen to the video
 
 These are under **Settings → Player → Videos**. They work on KDE Plasma and GNOME; see [Desktops, HDR switching and refresh rate](Kodi-Desktops-and-Display.md).
+
+![Settings, Player, Videos: refresh rate and HDR switching](../images/settings-player-playback.jpg)
+
+*The refresh-rate and HDR switching settings.*
 
 | Setting | Default | What it does |
 |---|---|---|

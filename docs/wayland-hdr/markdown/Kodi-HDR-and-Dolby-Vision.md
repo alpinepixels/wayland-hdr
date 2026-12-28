@@ -27,6 +27,10 @@ This chapter covers:
 
 Kodi reads the format from the file and decides how to process it. The decision is made once for each video and screen, and every renderer follows it. Kodi never quietly plays something else: if a file can't be processed properly, Kodi uses only a fallback it can prove is correct, or refuses.
 
+![Player Process Information, Video tab, playing a Dolby Vision profile 5 episode](../images/ppi-video-dv5.jpg)
+
+*Dolby Vision profile 5, which has no plain HDR10 picture underneath, played with its RPU applied and sent out as PQ.*
+
 | Format | What this build does |
 |---|---|
 | SDR | Shows it as SDR. On an HDR output, it's mapped to the standard SDR brightness so it looks as it should. |
