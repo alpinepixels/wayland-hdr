@@ -1,6 +1,17 @@
 # Wayland HDR
 
-**This is not official Kodi.** It's a fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland desktops. It draws video with Vulkan and libplacebo, and talks to the desktop's colour management directly.
+A fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland desktops.
+
+- **HDR and Dolby Vision.** HDR10, HDR10+, HLG and Dolby Vision profiles 5, 7 (FEL and MEL), 8.1, 8.4 and 10. Profile 7 FEL is rebuilt from both its layers. HDR goes to the desktop as real HDR, and is tone mapped on an SDR screen.
+- **libplacebo picture processing.** Scaling, Dolby Vision, tone mapping, peak detection and debanding, on both the Vulkan and OpenGL renderers.
+- **A Vulkan renderer.** Decoding with Vulkan Video, and the video and menus drawn in one pass straight into the image that goes to the screen.
+- **Lower power.** It only draws when something changes. In testing on Dolby Vision FEL at 23.98 Hz, it used 29% less GPU power than mpv.
+- **Clean seeking.** Every frame carries its own identity, so a frame from before a seek or a display change is refused instead of flashing up. Seeks near the end of files streamed over HTTP start faster too.
+- **The screen follows the video.** Automatic HDR and refresh-rate switching on KDE Plasma and GNOME, and HDR inside Gamescope.
+- **It shows its work.** Player Process Information shows the file's real format, the decoder, the processing, and what went to the screen.
+- **Fixes for Kodi itself.** Dozens of bug fixes found along the way, from playback stalls to memory leaks, listed with their commits.
+
+**This is not official Kodi.**
 
 - It isn't affiliated with or endorsed by Team Kodi or the XBMC Foundation. Kodi is a trademark of the XBMC Foundation.
 - It reports its version as `22.0-RC1-WaylandHDR`, in its About screen and at the top of every log, so it's easy to tell apart from an official release.
