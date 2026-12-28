@@ -523,6 +523,47 @@ inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerVideoWait(
   return pass;
 }
 
+//! A ProcessRenderLoop() pass (a modal dialog's own loop, such as the video OSD) has no owner
+//! dispatch of its own, so its compatibility pass reports an exact settled paused hold as the
+//! generic "steady state, awaiting output" (or, on SDR, as awaiting the presentation feedback it
+//! reserved but never issued) and would poll for something that never comes. It may take the
+//! owner's producer-idle wait instead only when, at this pass:
+//! - the pass ran Process() and its GUI observation is current, with no unscheduled cadence
+//!   (a scheduled animation still bounds the wait through its own deadline),
+//! - the paused video and GUI scope is quiet (no unrendered, invalidated or unpublished GUI),
+//! - the compatibility pass reported only that classification, and
+//! - the backend classifier positively reports producer idle with no outstanding deadline,
+//!   which for a paused clock means PAUSED_HOLD of the exact current picture whose submitted
+//!   output already composes the current GUI content, with no native presentation feedback
+//!   outstanding (so a reserved feedback ID is not a request to wait for).
+//! Anything else keeps the compatibility pass's own wait.
+inline std::optional<OwnerRenderPassOpportunity> DescribeNestedPausedHoldWait(
+    const OwnerRenderPassOpportunity& compatibilityPass,
+    const OwnerVideoWaitObservation& backend,
+    const std::optional<KODI::GUILIB::GUIProcessingObservation>& gui,
+    bool processedPass,
+    bool quietPausedVideoScope,
+    bool unchangedWork) noexcept
+{
+  if (!processedPass || !quietPausedVideoScope || !unchangedWork || !gui ||
+      gui->skippedOrNestedTraversal || gui->requiresUnscheduledCadence ||
+      (gui->requiresCadence && !gui->animationDeadline))
+    return std::nullopt;
+  const auto& readiness = compatibilityPass.readiness;
+  if (compatibilityPass.frameCallbackPending ||
+      !(compatibilityPass.idleAwaitingOutput || compatibilityPass.idleAwaitingFeedback) ||
+      !readiness.steadyStateIdle || readiness.outputRetry || readiness.releaseHeld ||
+      readiness.sdrExecutionOutstanding || readiness.videoAdmissionIdle || readiness.settledGui ||
+      readiness.earlyVideoSelection || readiness.postPresentationCallback)
+    return std::nullopt;
+  if (backend.deadlines.videoSelection || backend.deadlines.presentationRelease)
+    return std::nullopt;
+  auto pass = DescribeOwnerVideoWait(backend, {}, unchangedWork);
+  if (!pass || !pass->ownerProducerIdle)
+    return std::nullopt;
+  return pass;
+}
+
 //! A retry is independent only when the backend has identified its actual owner.
 //! In particular, a default/unknown observation cannot suppress compatibility.
 inline std::optional<OwnerRenderPassOpportunity> DescribeOwnerVideoRetry(
@@ -773,6 +814,10 @@ ServiceOwnerReleaseVideoAdmission(
   return hints;
 }
 
+//! Bound of a producer-idle owner wait: the existing unnotified-input bound. Every real
+//! obligation (input, messages, GUI work, player state, a new admitted frame) wakes it sooner.
+inline constexpr std::chrono::milliseconds OWNER_PRODUCER_IDLE_BOUND{15};
+
 //! Native owner waits use the current absolute obligation. An expired or replaced
 //! independently admitted deadline returns to dispatch, never to legacy pacing.
 inline std::optional<std::chrono::steady_clock::time_point> NativeOwnerWaitDeadline(
@@ -812,7 +857,7 @@ inline std::optional<std::chrono::steady_clock::time_point> NativeOwnerWaitDeadl
       return describe(Cause::DUE_PRESENTATION, now);
     // Reuse the existing unnotified-input bound, never the unresolved 1 ms
     // admission retry. The outer owner wait still bounds all real deadlines.
-    return describe(Cause::PRODUCER_IDLE, now + std::chrono::milliseconds(15));
+    return describe(Cause::PRODUCER_IDLE, now + OWNER_PRODUCER_IDLE_BOUND);
   }
   // A compatibility pass can also positively certify an empty running producer.
   // The native owner consumes the same certificate instead of polling admission.

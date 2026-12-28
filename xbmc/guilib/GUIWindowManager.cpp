@@ -2944,7 +2944,7 @@ bool CGUIWindowManager::ProcessRenderLoop(bool renderOnly)
       CSingleExit leaveIt(CServiceBroker::GetWinSystem()->GetGfxContext());
       m_pCallback->FrameMove(!renderOnly);
     }
-    m_pCallback->RenderLoopPassRender(pass);
+    m_pCallback->RenderLoopPassRender(pass, !renderOnly);
     m_iNested--;
   }
   if (g_application.m_bStop || !renderGui)

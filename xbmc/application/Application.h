@@ -190,7 +190,7 @@ public:
   void FrameMove(bool processEvents, bool processGUI = true) override;
   void Render() override;
   uint64_t BeginRenderLoopPass() override;
-  void RenderLoopPassRender(uint64_t pass) override;
+  void RenderLoopPassRender(uint64_t pass, bool processed) override;
 
   bool IsInitialized() const { return !m_bInitializing; }
   void DoneInitializing() { m_bInitializing = false; }
@@ -344,6 +344,7 @@ protected:
   // The observation and its absolute maintenance boundary belong to the same
   // completed traversal. Unrelated owner wakes do not renew that boundary.
   bool m_guiProcessingDeferred{false};
+  bool m_nestedPausedHoldIdle{false}; // diagnostic transition key only
   std::optional<std::chrono::steady_clock::time_point> m_fullscreenGuiProcessDeadline;
   std::optional<uint64_t> m_fullscreenGuiWorkGeneration;
   uint64_t m_guiWorkAtPassStart{0};
@@ -422,6 +423,11 @@ private:
       bool ownerGuiConsidered = false, std::optional<bool> ownerPermission = std::nullopt,
       bool allowGlRetention = false);
   [[nodiscard]] RenderPassOpportunity RenderFrame(bool ownerGuiConsidered, bool allowGlRetention);
+  //! The owner's producer-idle wait for a ProcessRenderLoop() pass over a settled paused hold,
+  //! with the GUI observation that bounds it. See DescribeNestedPausedHoldWait.
+  struct NestedPausedHoldWait;
+  [[nodiscard]] std::optional<NestedPausedHoldWait> ObserveNestedPausedHoldWait(
+      const RenderPassOpportunity& compatibilityPass, uint64_t pass, bool processed);
   bool DispatchOwnerPresentationWork(bool allowReadyRelease,
                                      bool* nativeProgressed = nullptr,
                                      bool* selectedPublication = nullptr);

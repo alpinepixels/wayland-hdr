@@ -1584,3 +1584,95 @@ TEST(TestFullscreenGuiMaintenance, PausedHoldIdlesOnlyWhileTheGuiIsUnchanged)
   release.deadlines.presentationRelease = now;
   EXPECT_FALSE(DescribeOwnerVideoWait(release, now, true));
 }
+
+// The video OSD is a modal dialog: while it is open over paused video the application runs
+// the dialog's ProcessRenderLoop(), whose compatibility pass reports the settled paused hold as
+// the generic "awaiting output" and polled for an output that never comes (~800 passes/s).
+TEST(TestFullscreenGuiMaintenance, NestedPausedHoldTakesTheOwnerProducerIdleWait)
+{
+  using namespace KODI::APPLICATION;
+  const auto now = GUIProcessingObservation::Clock::time_point{};
+  OwnerPresentationReadiness readiness;
+  readiness.steadyStateIdle = true;
+  const auto awaitingOutput = DescribeOwnerRenderPass(readiness);
+  ASSERT_TRUE(awaitingOutput.idleAwaitingOutput);
+  OwnerVideoWaitObservation paused;
+  paused.producerIdle = true;
+  const std::optional<GUIProcessingObservation> quietGui = GUIProcessingObservation{};
+
+  const auto held = DescribeNestedPausedHoldWait(awaitingOutput, paused, quietGui, true, true, true);
+  ASSERT_TRUE(held);
+  EXPECT_TRUE(held->ownerProducerIdle);
+  EXPECT_FALSE(held->idleAwaitingOutput);
+  EXPECT_TRUE(held->idlePresentPass);
+  EXPECT_EQ(NativeOwnerWaitDeadline(*held, {}, now, false), now + OWNER_PRODUCER_IDLE_BOUND);
+
+  // SDR reserves a presentation-feedback ID it never issues; the backend's producer idle
+  // already requires that no native feedback is outstanding.
+  auto reserved = readiness;
+  reserved.feedbackRequested = true;
+  const auto awaitingFeedback = DescribeOwnerRenderPass(reserved);
+  ASSERT_TRUE(awaitingFeedback.idleAwaitingFeedback);
+  EXPECT_TRUE(DescribeNestedPausedHoldWait(awaitingFeedback, paused, quietGui, true, true, true));
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingFeedback, {}, quietGui, true, true, true));
+
+  // A scheduled GUI animation still idles: its own deadline bounds the wait.
+  auto animating = *quietGui;
+  animating.requiresCadence = true;
+  animating.animationDeadline = now + 7ms;
+  EXPECT_TRUE(DescribeNestedPausedHoldWait(awaitingOutput, paused, animating, true, true, true));
+
+  // Each missing term keeps the compatibility pass's own wait.
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, paused, quietGui, false, true, true))
+      << "a render-only pass has no current GUI observation";
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, paused, quietGui, true, false, true))
+      << "GUI or player scope not quiet";
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, paused, quietGui, true, true, false))
+      << "work arrived during the pass";
+  EXPECT_FALSE(
+      DescribeNestedPausedHoldWait(awaitingOutput, paused, std::nullopt, true, true, true));
+  auto unscheduled = *quietGui;
+  unscheduled.requiresCadence = true;
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, paused, unscheduled, true, true, true));
+  unscheduled.animationDeadline = now + 7ms;
+  unscheduled.requiresUnscheduledCadence = true;
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, paused, unscheduled, true, true, true));
+  auto skipped = *quietGui;
+  skipped.skippedOrNestedTraversal = true;
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, paused, skipped, true, true, true));
+
+  // Only the backend's positive producer-idle classification qualifies.
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, {}, quietGui, true, true, true));
+  auto guiRefresh = paused;
+  guiRefresh.compatibilityWork = OwnerCompatibilityWork::FRAME_GRAPH;
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, guiRefresh, quietGui, true, true, true));
+  auto release = paused;
+  release.deadlines.presentationRelease = now + 7ms;
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, release, quietGui, true, true, true));
+  auto selection = paused;
+  selection.deadlines.videoSelection = now + 7ms;
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(awaitingOutput, selection, quietGui, true, true, true));
+
+  // Only the generic awaiting-output classification is replaced; every specific obligation the
+  // compatibility pass reported keeps its own wait.
+  const auto refuse = [&](auto mutate, const char* what)
+  {
+    auto r = readiness;
+    mutate(r);
+    EXPECT_FALSE(DescribeNestedPausedHoldWait(DescribeOwnerRenderPass(r), paused, quietGui, true,
+                                              true, true))
+        << what;
+  };
+  refuse([](auto& r) { r.outputRetry = true; }, "outputRetry");
+  refuse([](auto& r) { r.releaseHeld = true; }, "releaseHeld");
+  refuse([](auto& r) { r.sdrExecutionOutstanding = true; }, "sdrExecutionOutstanding");
+  refuse([](auto& r) { r.videoAdmissionIdle = true; }, "videoAdmissionIdle");
+  refuse([](auto& r) { r.settledGui = true; }, "settledGui");
+  refuse([](auto& r) { r.earlyVideoSelection = true; }, "earlyVideoSelection");
+  refuse([](auto& r) { r.postPresentationCallback = true; }, "postPresentationCallback");
+  refuse([](auto& r) { r.steadyStateIdle = false; }, "not steady state");
+  EXPECT_FALSE(DescribeNestedPausedHoldWait(
+      DescribeOwnerRenderPass({}, false, OwnerRenderBoundary::CALLBACK_GATE), paused, quietGui,
+      true, true, true))
+      << "a refused frame-callback gate waits for its callback";
+}

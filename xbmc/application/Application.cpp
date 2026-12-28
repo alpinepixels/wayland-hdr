@@ -3527,6 +3527,10 @@ void CApplication::WaitForOwnerOpportunity(const RenderPassOpportunity* renderPa
                                          : deadlineMs)
         : std::min(deadlineMs, idleAwaitingOutput ? IDLE_OUTPUT_POLL_MS
                              : idleAwaitingRelease ? releaseMs
+                             // Producer idle (a settled paused hold) owes nothing until a wake.
+                             : pass.ownerProducerIdle
+                                 ? std::chrono::duration<float, std::milli>(
+                                       KODI::APPLICATION::OWNER_PRODUCER_IDLE_BOUND).count()
                              : idleAwaitingVideoAdmission ? std::min(idleFeedbackBoundMs,
                                      IDLE_OUTPUT_PROGRESS_BOUND_NS / 1'000'000.0f)
                              : pass.settledGui ? settledGuiBoundMs
@@ -3552,7 +3556,13 @@ uint64_t CApplication::BeginRenderLoopPass()
   return appWakePort ? appWakePort->WorkAvailable().Snapshot() : 0;
 }
 
-void CApplication::RenderLoopPassRender(uint64_t pass)
+struct CApplication::NestedPausedHoldWait
+{
+  RenderPassOpportunity pass;
+  std::optional<KODI::GUILIB::GUIProcessingObservation> gui;
+};
+
+void CApplication::RenderLoopPassRender(uint64_t pass, bool processed)
 {
   // A ProcessRenderLoop() pass renders exactly like an owner pass and then waits for the same
   // event. Without the wait, a pass that presents nothing (a nonblocking frame-callback gate, or
@@ -3571,9 +3581,71 @@ void CApplication::RenderLoopPassRender(uint64_t pass)
   if (m_pMsgHandling && !result.idleAwaitingOutput &&
       (result.frameCallbackPending || result.idlePresentPass))
     CServiceBroker::GetWinSystem()->ArmOwnerExecutionCompletion();
+  // A modal dialog over paused video (the video OSD) runs this loop for as long as it is open.
+  // Its settled paused hold has no output to wait for; take the owner's producer-idle wait,
+  // bounded by the GUI's own animation and maintenance deadlines, instead of polling for one.
+  if (const auto held = ObserveNestedPausedHoldWait(result, pass, processed))
+  {
+    WaitForOwnerOpportunity(&held->pass, std::chrono::steady_clock::now(),
+                            KODI::UTILS::CurrentFlightApplicationIteration(), pass, nullptr,
+                            nullptr, held->gui, std::nullopt, true);
+    return;
+  }
   WaitForOwnerOpportunity(&result, std::chrono::steady_clock::now(),
                           KODI::UTILS::CurrentFlightApplicationIteration(), pass, nullptr,
                           nullptr, std::nullopt, std::nullopt, true);
+}
+
+std::optional<CApplication::NestedPausedHoldWait> CApplication::ObserveNestedPausedHoldWait(
+    const RenderPassOpportunity& compatibilityPass, uint64_t pass, bool processed)
+{
+  if (m_bStop || !m_pMsgHandling || !processed ||
+      !(compatibilityPass.idleAwaitingOutput || compatibilityPass.idleAwaitingFeedback))
+    return std::nullopt;
+  auto& work = m_pMsgHandling->WorkAvailable();
+  auto* const winSystem = CServiceBroker::GetWinSystem();
+  const auto& windowManager = CServiceBroker::GetGUI()->GetWindowManager();
+  const auto appPlayer = GetComponent<CApplicationPlayer>();
+  const auto capture = CServiceBroker::GetCaptureService();
+  using KODI::RENDERING::CAPTURE::CaptureContent;
+  const auto advanced = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
+  // The owner's own admission for retained paused video, minus the nesting and stable-OSD
+  // terms that a modal dialog's loop exists to violate. The GUI terms below and the backend
+  // classifier's GUI-content check stand in for them.
+  const bool quietPausedVideoScope = !work.IsClosed() &&
+      winSystem->UsesNativeOwnerMediaExecution() &&
+      GetComponent<CApplicationPowerHandling>()->GetRenderGUI() && !m_bInitializing &&
+      m_WaitingExternalCalls == 0 && CGUIWindowManager::IsRetainedVideoOsdEnabled() &&
+      !winSystem->RequiresDisplayAdaptationPoll() &&
+      winSystem->GetGfxContext().IsFullScreenVideo() &&
+      windowManager.GetActiveWindow() == m_lastProcessedActiveWindow &&
+      winSystem->GetGfxContext().GetStereoMode() == RenderStereoMode::OFF &&
+      !advanced->m_guiVisualizeDirtyRegions && !advanced->m_guiSmartRedraw &&
+      appPlayer->IsPlayingVideo() && appPlayer->IsRenderingVideoLayer() &&
+      appPlayer->IsPausedPlayback() && !appPlayer->IsCaching() && !appPlayer->IsInMenu() &&
+      !appPlayer->GetSeekHandler().InProgress() && !windowManager.HasUnrenderedGuiChanges() &&
+      !windowManager.HasPendingInvalidation() && !windowManager.HasPendingGuiPublication() &&
+      (!capture || (capture->TakeActive(CaptureContent::COMPOSITE).empty() &&
+                    capture->TakeActive(CaptureContent::VIDEO).empty()));
+  if (!quietPausedVideoScope)
+    return std::nullopt;
+  auto gui = CurrentOwnerGuiObservation();
+  const auto backend = winSystem->ObserveOwnerVideoWait();
+  auto held = KODI::APPLICATION::DescribeNestedPausedHoldWait(
+      compatibilityPass, backend, gui, processed, quietPausedVideoScope,
+      !m_bStop && !work.IsClosed() && work.Snapshot() == pass);
+  // Transition-keyed: log entering and leaving the nested idle only.
+  if (KODI::UTILS::VideoDiagnosticControl::IsEnabled(
+          KODI::UTILS::VideoDiagnosticCategory::RUNTIME) &&
+      held.has_value() != m_nestedPausedHoldIdle)
+    KODI_VIDEO_DIAGNOSTIC_LOG_CATEGORY(KODI::UTILS::VideoDiagnosticCategory::RUNTIME, LOGDEBUG,
+        "VULKAN-FRAME-DISPATCH NESTED_PAUSED_HOLD_IDLE iteration={} idle={} backendWork={}",
+        KODI::UTILS::CurrentFlightApplicationIteration(), held.has_value(),
+        static_cast<int>(backend.compatibilityWork));
+  m_nestedPausedHoldIdle = held.has_value();
+  if (!held)
+    return std::nullopt;
+  return NestedPausedHoldWait{*held, std::move(gui)};
 }
 
 bool CApplication::DispatchOwnerGuiPublication()

@@ -33,7 +33,9 @@ public:
   //! A CGUIWindowManager::ProcessRenderLoop() pass (modal dialogs, blocking animations) has no
   //! owner loop of its own. BeginRenderLoopPass() is called before the pass's Process() and its
   //! token is handed to RenderLoopPassRender(), which renders and then waits for the same work
-  //! the application owner loop waits for. The defaults keep the plain Render() behaviour.
+  //! the application owner loop waits for. processed is false for a render-only pass, which
+  //! ran no Process() and so has no current GUI observation. The defaults keep the plain
+  //! Render() behaviour.
   virtual uint64_t BeginRenderLoopPass() { return 0; }
-  virtual void RenderLoopPassRender(uint64_t /*pass*/) { Render(); }
+  virtual void RenderLoopPassRender(uint64_t /*pass*/, bool /*processed*/) { Render(); }
 };
