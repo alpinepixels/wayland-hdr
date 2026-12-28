@@ -944,6 +944,21 @@ bool VulkanRuntimeVideoGraph::MayRetainJoinedRecoverySource(
          !it->second.retiring;
 }
 
+bool VulkanRuntimeVideoGraph::ObserveHeldDirectRecoverySource(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept
+{
+  OperationClaim claim;
+  if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED || !m_producer ||
+      !DeferredSourceYieldsToRecovery(ticket) || m_pendingSubmission || m_pendingBobOperation ||
+      m_producer->HasActiveTransaction() || m_producer->JoinedReadyTicket() ||
+      !m_runtimeValid || !m_runtimeValid->load(std::memory_order_acquire) ||
+      !IsAcceptingNewWork() || AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
+    return false;
+  const auto it = m_retainedJoinedSources.find(ticket.handle.index);
+  return it != m_retainedJoinedSources.end() && it->second.ticket == ticket &&
+         it->second.direct && !it->second.retiring;
+}
+
 std::optional<VulkanOutputTargetHandle> VulkanRuntimeVideoGraph::ObserveJoinedRecoveryOutput(
     const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
     const VulkanOutputTargetPool& pool) noexcept
@@ -978,7 +993,8 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   OperationClaim claim;
   if (TryAcquireOperationClaim(claim) != OperationClaimStatus::ACQUIRED)
     return reject(LibplaceboOperationStatus::CPU_BUSY, "GRAPH_OPERATION_BUSY");
-  const bool recovery = destination && destination->retiredOutput.has_value();
+  const bool heldDirect = destination && destination->heldDirectRecovery;
+  const bool recovery = destination && (destination->retiredOutput.has_value() || heldDirect);
   if ((!recovery && !m_deferredJoinedSource) ||
       (recovery && !DeferredSourceYieldsToRecovery(snapshot.workTicket)) ||
       !m_producer || !m_runtimeValid ||
@@ -986,12 +1002,20 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
       AttachmentState() != VulkanVideoGraphAttachmentState::ACTIVE)
     return reject(LibplaceboOperationStatus::STALE_CONTEXT, "DEFERRED_SOURCE_UNAVAILABLE");
   const auto retained = m_retainedJoinedSources.find(snapshot.workTicket.handle.index);
-  if (recovery &&
+  if (recovery && !heldDirect &&
       (retained == m_retainedJoinedSources.end() ||
        !destination->output || !destination->output->Owner() ||
        m_producer->ObserveRetiredJoinedOutput(snapshot.workTicket,
            *destination->output->Owner()) != destination->retiredOutput))
     return reject(LibplaceboOperationStatus::STALE_RESOURCE, "JOINED_RECOVERY_NOT_RETIRED");
+  // A held direct picture has no retired pool output: its proof is the exact paused hold of the
+  // CURRENT ticket plus the source retained after that ticket's own direct write. It re-renders
+  // into a pool output, never into another WSI image.
+  if (heldDirect && (destination->retiredOutput || destination->direct ||
+                     retained == m_retainedJoinedSources.end() || !retained->second.direct ||
+                     !destination->output || !destination->output->Owner() ||
+                     !renderManager.IsPausedHoldOfCurrent(snapshot.workTicket)))
+    return reject(LibplaceboOperationStatus::STALE_RESOURCE, "HELD_DIRECT_RECOVERY_NOT_EXACT");
   auto& source = recovery ? retained->second : *m_deferredJoinedSource;
   if (source.attempted || source.retiring || source.ticket != snapshot.workTicket ||
       !snapshot.IsValid() || snapshot.fieldOutputOperation ||
@@ -1056,7 +1080,21 @@ KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult VulkanRuntimeVideoGraph::Execute
   {
     // Exact renderer-slot/transaction ownership has replaced the CPU source reservation.
     // A failed issued operation remains under the ordinary producer containment owner.
-    if (!destination || destination->direct || result.status != LibplaceboOperationStatus::SUCCESS)
+    // A successful direct write keeps the source of this CURRENT picture only, for a paused
+    // GUI refresh; it supersedes the previous direct picture's source.
+    const bool keepDirect = destination && destination->direct &&
+                            result.status == LibplaceboOperationStatus::SUCCESS;
+    if (keepDirect)
+    {
+      for (auto it = m_retainedJoinedSources.begin(); it != m_retainedJoinedSources.end();)
+        it = it->second.direct && it->first != handle.index ? m_retainedJoinedSources.erase(it)
+                                                             : std::next(it);
+      if (const auto kept = m_retainedJoinedSources.find(handle.index);
+          kept != m_retainedJoinedSources.end() && kept->second.ticket == source.ticket)
+        kept->second.direct = true;
+    }
+    else if (!destination || destination->direct ||
+             result.status != LibplaceboOperationStatus::SUCCESS)
       m_retainedJoinedSources.erase(handle.index);
     m_deferredJoinedSource.reset();
   }

@@ -615,7 +615,8 @@ public:
       std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget =
           std::nullopt,
       VulkanWaylandPresentationTarget* directTarget = nullptr,
-      VulkanCompletionAuthority* directCompletion = nullptr) noexcept;
+      VulkanCompletionAuthority* directCompletion = nullptr,
+      bool heldDirectRecovery = false) noexcept;
   struct ReadyDirectJoinedOutput
   {
     KODI::VIDEO::VideoPresentationWorkTicket ticket;
@@ -630,7 +631,9 @@ public:
   [[nodiscard]] std::optional<ReadyDirectJoinedOutput> ObserveReadyDirectJoinedOutput() const noexcept;
   //! Only the shared native executor can take over settlement. Otherwise the
   //! preparation owner retains the claim for release-only reconciliation.
-  void FinishDirectJoinedPresentation(bool executorOwnsAcquisition) noexcept;
+  //! submitted records the exact direct transaction (ticket, GUI content, generations) as the
+  //! held picture's last presentation; a pending or failed presentation records nothing.
+  void FinishDirectJoinedPresentation(bool executorOwnsAcquisition, bool submitted = false) noexcept;
   //! A native submission is an observation, not a new output or presentation permit.
   void NoteJoinedNativeSubmission(const VulkanCompletedSdrOutput& output) noexcept;
   void NoteJoinedNativeSubmission(const VulkanCompletedPqOutput& output) noexcept;
@@ -642,13 +645,14 @@ public:
   [[nodiscard]] const char* JoinedSelectionSubmissionMismatch(
       const KODI::VIDEO::VideoPresentationPreparationSnapshot& snapshot,
       const VulkanRuntimeFrameInput& input) const noexcept;
-  //! True when the last VIDEO_GUI transaction (adopted or refreshed) is for this exact ticket:
-  //! the picture has been shown with a GUI composition.
+  //! True when the last VIDEO_GUI transaction (adopted or refreshed) or the last submitted direct
+  //! write is for this exact ticket: the picture has been shown with a GUI composition.
   [[nodiscard]] bool HasVideoGuiTransactionFor(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
   {
-    return m_lastVideoGuiTransaction &&
-           m_lastVideoGuiTransaction->workTicket == std::optional{ticket};
+    return (m_lastVideoGuiTransaction &&
+            m_lastVideoGuiTransaction->workTicket == std::optional{ticket}) ||
+           (m_lastDirectPresentation && m_lastDirectPresentation->ticket == ticket);
   }
   //! Paused GUI refresh. RenderManager holds the exact CURRENT picture (paused hold) and the
   //! GUI content has changed since that picture's last VIDEO_GUI transaction. A completed,
@@ -666,6 +670,19 @@ public:
   [[nodiscard]] bool HeldJoinedOutputCurrent(const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
                                              uint64_t outputTransformGeneration,
                                              uint64_t realizationGeneration) const noexcept;
+  //! Direct-route counterpart: the last presentation of this exact ticket was a submitted direct
+  //! write that already composes the current GUI content under the given output generations.
+  [[nodiscard]] bool HeldDirectOutputCurrent(const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+                                             uint64_t outputTransformGeneration,
+                                             uint64_t realizationGeneration) const noexcept;
+  //! True when the latest presentation of this exact ticket was a submitted direct write, so a
+  //! paused GUI refresh must re-render it into a pool output (it has no retired pool output).
+  //! Observation only; RenderManager's paused hold and the graph's retained source still decide.
+  [[nodiscard]] bool LastPresentedDirect(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) const noexcept
+  {
+    return m_lastDirectPresentation && m_lastDirectPresentation->ticket == ticket;
+  }
   //! The exact look-ahead ticket whose completed output RetireHeldJoinedLookaheadForGuiRefresh
   //! retired. Its picture is still queued and must be recovered before any later deferred
   //! source is prepared. Observation only; recovery still requires the graph's retained
@@ -948,6 +965,16 @@ private:
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket>
       m_deferredPreparedVideoGuiTicket;
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> m_retiredJoinedLookahead;
+  //! The latest presentation was a submitted direct write of this exact transaction. Cleared by
+  //! any joined native submission (which then becomes the latest presentation) and on detach.
+  struct DirectPresentation
+  {
+    KODI::VIDEO::VideoPresentationWorkTicket ticket;
+    VulkanGuiCurrentContentIdentity guiContent;
+    uint64_t outputTransformGeneration{};
+    uint64_t realizationGeneration{};
+  };
+  std::optional<DirectPresentation> m_lastDirectPresentation;
   std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrObservationBinding;
   VulkanCompletedSdrOutputPublication m_firstCandidateSdrPublication;
   std::optional<VulkanFirstCandidateSdrBinding> m_firstCandidateSdrPublishedBinding;

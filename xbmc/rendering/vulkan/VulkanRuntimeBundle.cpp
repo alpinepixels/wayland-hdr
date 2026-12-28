@@ -5690,7 +5690,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
           presentationFeedbackId, feedbackOwner, beforeDirect, &result.nativePresentOperation,
           ready->qualifiedRpuRenderInputAttached);
       const bool submitted = status == VulkanRuntimePqPresentationGraphStatus::SUBMITTED;
-      m_frameCoordinator->FinishDirectJoinedPresentation(submitted || graph.IsPending());
+      m_frameCoordinator->FinishDirectJoinedPresentation(submitted || graph.IsPending(), submitted);
       result.presentation = submitted ? VulkanNativePresentationDisposition::SUBMITTED
                                       : VulkanNativePresentationDisposition::FAILED;
       if (submitted)
@@ -5937,7 +5937,7 @@ VulkanRuntimeBundle::PresentCompletedNativeFrame(
         ready->ticket, ready->outputTransformGeneration);
     const bool submitted = receipt.result == VulkanSdrWaylandPresentationResult::PRESENTED ||
                            receipt.result == VulkanSdrWaylandPresentationResult::SUBOPTIMAL;
-    m_frameCoordinator->FinishDirectJoinedPresentation(submitted || presentation->IsPending());
+    m_frameCoordinator->FinishDirectJoinedPresentation(submitted || presentation->IsPending(), submitted);
     result.nativePresentOperation = receipt.nativePresentOperation;
     result.presentation = submitted ? VulkanNativePresentationDisposition::SUBMITTED
                                     : VulkanNativePresentationDisposition::FAILED;

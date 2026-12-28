@@ -1152,19 +1152,33 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
       retainedSlotSnapshot->resources.primary == resources.primary &&
       retainedSlotSnapshot->resources.auxiliaryResources == resources.auxiliaryResources;
   bool sameTicketRecovery = false;
-  if (joined && joined->retiredOutput)
+  if (joined && joined->retiredOutput && joined->heldDirectRecovery)
+  {
+    auto result = invalid(LibplaceboOperationStatus::STALE_RESOURCE);
+    result.rejectionPredicate = "JOINED_RECOVERY_KIND_AMBIGUOUS";
+    return result;
+  }
+  if (joined && (joined->retiredOutput || joined->heldDirectRecovery))
   {
     // Observe only the original pool under the caller's existing owner boundary. A
     // different pool, still-live generation or stale receipt cannot permit another issue.
     const auto* owner = joined->output ? joined->output->Owner() : nullptr;
-    const auto retired = owner ? owner->ObserveSlot(joined->retiredOutput->slot) : std::nullopt;
-    sameTicketRecovery = sameJoinedTicket && prior->receiptTransferred &&
-        prior->output == *joined->retiredOutput && prior->owner == owner && retired &&
-        retired->targetValid && retired->handle.poolGeneration == prior->output.poolGeneration &&
-        retired->handle.executionContext == prior->output.executionContext &&
-        retired->handle.imageGeneration == prior->output.imageGeneration &&
-        retired->handle.slotGeneration > prior->output.slotGeneration &&
-        retired->handle.targetGeneration > prior->output.targetGeneration &&
+    const auto retired = owner && joined->retiredOutput
+                             ? owner->ObserveSlot(joined->retiredOutput->slot) : std::nullopt;
+    // The previous product of this exact ticket: a pool output now provably retired, or a
+    // direct WSI write (no pool owner) whose receipt was transferred. A held direct recovery
+    // writes a pool output only; it never issues a second WSI write.
+    const bool priorRetired = joined->retiredOutput
+        ? sameJoinedTicket && prior->receiptTransferred &&
+              prior->output == *joined->retiredOutput && prior->owner == owner && retired &&
+              retired->targetValid && retired->handle.poolGeneration == prior->output.poolGeneration &&
+              retired->handle.executionContext == prior->output.executionContext &&
+              retired->handle.imageGeneration == prior->output.imageGeneration &&
+              retired->handle.slotGeneration > prior->output.slotGeneration &&
+              retired->handle.targetGeneration > prior->output.targetGeneration
+        : sameJoinedTicket && prior->receiptTransferred && !prior->owner &&
+              !prior->output.IsValid() && owner && !joined->direct;
+    sameTicketRecovery = priorRetired &&
         field.pass == RendererFieldPass::FRAME && retainedResourceSetExact &&
         retainedExecutionForField->contributors.presentationWorkTicket == std::optional{*ticket} &&
         retainedExecutionForField->contributors.enhancement.has_value() ==
@@ -1183,7 +1197,8 @@ LibplaceboRenderResult VulkanLibplaceboProducerBundle::ExecuteProduction(
     if (!sameTicketRecovery)
     {
       auto result = invalid(LibplaceboOperationStatus::STALE_RESOURCE);
-      result.rejectionPredicate = "JOINED_RECOVERY_RETIREMENT_NOT_EXACT";
+      result.rejectionPredicate = joined->heldDirectRecovery ? "HELD_DIRECT_RECOVERY_NOT_EXACT"
+                                                             : "JOINED_RECOVERY_RETIREMENT_NOT_EXACT";
       return result;
     }
   }
@@ -2756,6 +2771,16 @@ std::optional<VulkanJoinedProducerCompletion> VulkanLibplaceboProducerBundle::Ta
       m_joinedReady->directDependency->Token() != m_joinedReady->completion)
     return std::nullopt;
   auto result = m_joinedReady;
+  // The direct receipt now has its single owner. Only this transfer qualifies the slot's
+  // record as the prior product of a later held direct recovery of the same ticket.
+  const auto index = result->work.slot.index;
+  if (index < m_retainedJoinedOutputs.size())
+  {
+    auto& prior = m_retainedJoinedOutputs[index];
+    if (prior && prior->work == result->work && prior->ticket == ticket && !prior->owner &&
+        !prior->output.IsValid())
+      prior->receiptTransferred = true;
+  }
   m_joinedReady.reset();
   return result;
 }

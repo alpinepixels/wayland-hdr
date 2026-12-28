@@ -125,6 +125,10 @@ struct VulkanJoinedProducerDestination
   // Set only by the exact geometry preparation owner. Absent means full canvas.
   std::optional<KODI::VIDEO::TargetPixelBounds> videoRectangle{};
   const VulkanJoinedProducerDirectDestination* direct{};
+  //! Explicit same-ticket recovery of a picture whose previous output was a direct WSI write.
+  //! The caller attests the exact paused hold of the CURRENT ticket; the producer requires its
+  //! own transferred direct record for the same retained slot. Pool destination only.
+  bool heldDirectRecovery{};
 };
 
 //! Producer completion only; does not grant selection/adoption or native presentation.

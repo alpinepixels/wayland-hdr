@@ -487,6 +487,11 @@ public:
   //! exact ticket. A busy graph claim answers true: the caller waits for the next pass.
   [[nodiscard]] bool MayRetainJoinedRecoverySource(
       const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
+  //! True when the producer could now re-render this exact ticket from the CPU source retained
+  //! after its direct write. Only the latest directly written picture keeps such a source; the
+  //! next direct write or its renderer-slot retirement releases it. No execution permit.
+  [[nodiscard]] bool ObserveHeldDirectRecoverySource(
+      const KODI::VIDEO::VideoPresentationWorkTicket& ticket) noexcept;
   //! The existing preparation/selection owner supplies the authentic QUEUED or CURRENT
   //! snapshot. A null destination explicitly chooses the ordinary route before issue.
   [[nodiscard]] KODI::VIDEO::LIBPLACEBO::LibplaceboRenderResult ExecuteDeferredJoinedSource(
@@ -812,6 +817,8 @@ private:
     KODI::VIDEO::VideoPresentationWorkTicket ticket;
     bool attempted{};
     bool retiring{};
+    //! Retained after a successful direct write of the CURRENT picture, for a paused refresh.
+    bool direct{};
   };
   std::optional<DeferredJoinedSource> m_deferredJoinedSource;
   // At most one reference per renderer handle, bounded by its existing slot capacity.

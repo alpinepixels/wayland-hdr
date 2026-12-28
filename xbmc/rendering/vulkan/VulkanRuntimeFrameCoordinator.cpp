@@ -1082,12 +1082,17 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
     std::optional<VulkanOutputTargetHandle> retiredOutput,
     std::optional<KODI::VIDEO::PresentationTargetUseCorrelation> activeTarget,
     VulkanWaylandPresentationTarget* directTarget,
-    VulkanCompletionAuthority* directCompletion) noexcept
+    VulkanCompletionAuthority* directCompletion,
+    bool heldDirectRecovery) noexcept
 {
   using namespace KODI::VIDEO;
   using namespace KODI::VIDEO::LIBPLACEBO;
   using Status = VulkanRuntimeFrameCoordinatorStatus;
   const bool pq = input.outputTransform.surfaceEncoding == OutputSurfaceEncoding::PQ;
+  // The two same-ticket recoveries are exclusive: a retired pool output, or a held picture whose
+  // latest presentation was a direct write. Neither may take the direct destination again.
+  if (heldDirectRecovery && (retiredOutput || directTarget || directCompletion))
+    return Status::INVALID_INPUT;
   auto* pool = pq ? (m_pqOutput && !m_output ? &m_pqOutput->Targets() : nullptr)
                   : (m_output && !m_pqOutput ? &m_output->Targets() : nullptr);
   if (!m_video || !m_gui || !m_composition || !pool ||
@@ -1123,6 +1128,10 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
     return Status::CPU_BUSY;
   if (retiredOutput ?
           m_video->ObserveJoinedRecoveryOutput(snapshot.workTicket, *pool) != retiredOutput :
+      heldDirectRecovery ?
+          (!LastPresentedDirect(snapshot.workTicket) ||
+           !renderManager.IsPausedHoldOfCurrent(snapshot.workTicket) ||
+           !m_video->ObserveHeldDirectRecoverySource(snapshot.workTicket)) :
           (producer.facts->deferredJoinedTicket != std::optional{snapshot.workTicket} ||
            producer.facts->deferredJoinedAttempted || producer.facts->deferredJoinedRetiring))
     return Status::VIDEO_UNAVAILABLE;
@@ -1234,6 +1243,7 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
       snapshot.workTicket, *content, output.Handle(), LibplaceboGuiRowOrder::MATCH_DESTINATION,
       {*bound, input.outputTransformGeneration, input.realizationGeneration}, retiredOutput,
       activeTarget};
+  destination.heldDirectRecovery = heldDirectRecovery;
   const auto render = m_video->ExecuteDeferredJoinedSource(renderManager, snapshot, &destination);
   if (render.status != LibplaceboOperationStatus::SUCCESS)
   {
@@ -1282,8 +1292,8 @@ VulkanRuntimeFrameCoordinatorStatus VulkanRuntimeFrameCoordinator::PrepareDeferr
   m_preparedVideoGui.emplace(PreparedVideoGuiTransaction{
       snapshot, std::move(preparedInput), *content, std::nullopt, std::move(output)});
   KODI_VIDEO_DIAGNOSTIC_LOGF(LOGINFO,
-      "VULKAN-G3-PREPARATION issued=true recovery={} ticket={} source={}:{}:{}",
-      retiredOutput.has_value(),
+      "VULKAN-G3-PREPARATION issued=true recovery={} heldDirect={} ticket={} source={}:{}:{}",
+      retiredOutput.has_value() || heldDirectRecovery, heldDirectRecovery,
       snapshot.workTicket.identity.value, snapshot.workTicket.source.epoch,
       snapshot.workTicket.source.sequence, snapshot.workTicket.source.timelineGeneration);
   return Status::PENDING;
@@ -1308,10 +1318,17 @@ VulkanRuntimeFrameCoordinator::ObserveReadyDirectJoinedOutput() const noexcept
       direct.qualifiedRpuRenderInputAttached};
 }
 
-void VulkanRuntimeFrameCoordinator::FinishDirectJoinedPresentation(bool executorOwnsAcquisition) noexcept
+void VulkanRuntimeFrameCoordinator::FinishDirectJoinedPresentation(bool executorOwnsAcquisition,
+                                                                   bool submitted) noexcept
 {
   if (!HasDirectJoinedPreparation())
     return;
+  const auto& prepared = *m_preparedVideoGui;
+  // Record only an actual submission of a ready, undiscarded write. A failed or pending
+  // presentation changes nothing on screen and therefore leaves the record as it was.
+  if (executorOwnsAcquisition && submitted && prepared.direct->ready && !prepared.direct->discard)
+    m_lastDirectPresentation = DirectPresentation{prepared.snapshot.workTicket, prepared.guiContent,
+        prepared.input.outputTransformGeneration, prepared.input.realizationGeneration};
   if (executorOwnsAcquisition)
     m_preparedVideoGui.reset();
   else
@@ -1525,6 +1542,8 @@ void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(
 {
   const char* mismatch = JoinedNativeSubmissionMismatch(output, m_input);
   LogJoinedNativeSubmission(mismatch, output.workTicket ? output.workTicket->identity.value : 0);
+  // A pool output submission is now the latest presentation, not an earlier direct write.
+  m_lastDirectPresentation.reset();
   if (!mismatch)
     m_lastSubmittedJoinedOutput = output.view.handle;
 }
@@ -1534,6 +1553,8 @@ void VulkanRuntimeFrameCoordinator::NoteJoinedNativeSubmission(
 {
   const char* mismatch = JoinedNativeSubmissionMismatch(output, m_input);
   LogJoinedNativeSubmission(mismatch, output.workTicket ? output.workTicket->identity.value : 0);
+  // A pool output submission is now the latest presentation, not an earlier direct write.
+  m_lastDirectPresentation.reset();
   if (!mismatch)
     m_lastSubmittedJoinedOutput = output.view.handle;
 }
@@ -1598,6 +1619,19 @@ bool VulkanRuntimeFrameCoordinator::HeldJoinedOutputCurrent(
   return gui && gui->target.poolGeneration == prior.guiTarget.poolGeneration &&
          gui->target.executionContext == prior.guiTarget.executionContext &&
          gui->contentGeneration == prior.guiContentGeneration;
+}
+
+bool VulkanRuntimeFrameCoordinator::HeldDirectOutputCurrent(
+    const KODI::VIDEO::VideoPresentationWorkTicket& ticket,
+    uint64_t outputTransformGeneration,
+    uint64_t realizationGeneration) const noexcept
+{
+  if (!m_gui || !m_lastDirectPresentation || m_lastDirectPresentation->ticket != ticket ||
+      m_lastDirectPresentation->outputTransformGeneration != outputTransformGeneration ||
+      m_lastDirectPresentation->realizationGeneration != realizationGeneration || m_preparedVideoGui)
+    return false;
+  const auto gui = m_gui->Targets().CurrentContentIdentity();
+  return gui && *gui == m_lastDirectPresentation->guiContent;
 }
 
 VulkanRuntimeFrameCoordinatorStatus
@@ -4609,6 +4643,7 @@ bool VulkanRuntimeFrameCoordinator::DetachActiveVideoGraph(VulkanRuntimeVideoGra
   m_input.videoFrame.reset();
   m_lastSubmittedJoinedOutput.reset();
   m_retiredJoinedLookahead.reset();
+  m_lastDirectPresentation.reset();
   m_input.compositionMode = VulkanCompositionMode::GUI_ONLY;
   return true;
 }

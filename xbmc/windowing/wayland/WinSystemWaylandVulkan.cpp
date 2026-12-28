@@ -14376,6 +14376,9 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
   // later source proceeds as before.
   std::optional<KODI::VIDEO::VideoPresentationWorkTicket> joinedTicket;
   std::optional<VulkanOutputTargetHandle> retiredJoinedOutput;
+  // The CURRENT picture was last shown by a direct write and RenderManager holds it paused: its
+  // GUI refresh re-renders it into a pool output from the source kept after that write.
+  bool heldDirectRecovery = false;
   bool currentFirst = false;
   bool gateCurrentHasTransaction = false;
   bool gateHold = false;
@@ -14409,6 +14412,16 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
       retiredJoinedOutput = videoGraph->ObserveJoinedRecoveryOutput(*presentation.workTicket, pool);
       if (retiredJoinedOutput)
         joinedTicket = presentation.workTicket;
+      else if (runtime->FrameCoordinator()->LastPresentedDirect(*presentation.workTicket) &&
+               !runtime->FrameCoordinator()->HeldDirectOutputCurrent(
+                   *presentation.workTicket, runtime->OutputTransformGeneration(),
+                   runtime->RealizationGeneration()) &&
+               m_renderManager->IsPausedHoldOfCurrent(*presentation.workTicket) &&
+               videoGraph->ObserveHeldDirectRecoverySource(*presentation.workTicket))
+      {
+        heldDirectRecovery = true;
+        joinedTicket = presentation.workTicket;
+      }
     }
     // A paused hold whose current picture already owns its transaction is the only
     // picture that may be prepared: a later look-ahead would occupy the single
@@ -14561,7 +14574,7 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
         IsLinearSdrDescriptionCommitted(*runtime) && runtime->OutputGraph() &&
         !runtime->PqOutputGraph() && runtime->PresentationGraph();
     const bool directCandidate = directOptIn &&
-        !retiredJoinedOutput && activeTarget && !targets.preparing && !targets.retiring &&
+        !retiredJoinedOutput && !heldDirectRecovery && activeTarget && !targets.preparing && !targets.retiring &&
         CheckRuntimeOwnerThread() && CanServiceSteadyStateOwnerRuntime() &&
         GetGfxContext().IsFullScreenVideo() && !m_pendingVideoGraphDetach &&
         !m_runtimeRecipeUpdatePending && !m_pqSurfaceActivation.HasTransition() &&
@@ -14657,20 +14670,21 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
     const auto status = runtime->FrameCoordinator()->PrepareDeferredJoinedVideoGui(
         *m_renderManager, *snapshot, joinedInput, retiredJoinedOutput, activeTarget,
         direct ? &wayland->Target() : nullptr,
-        direct ? &runtime->Foundation()->Completion() : nullptr);
+        direct ? &runtime->Foundation()->Completion() : nullptr, heldDirectRecovery);
     KODI_VIDEO_DIAGNOSTIC_LOG(LOGDEBUG,
         "VULKAN-FRAME-DISPATCH OWNER_DEFERRED_PREP_RESULT ticket={} status={} "
-        "directCandidate={} exactCurrent={} direct={} retired={} queued={}",
+        "directCandidate={} exactCurrent={} direct={} retired={} heldDirect={} queued={}",
         ticket.identity.value, static_cast<int>(status), directCandidate, exactCurrent,
-        direct, retiredJoinedOutput.has_value(),
+        direct, retiredJoinedOutput.has_value(), heldDirectRecovery,
         runtime->FrameCoordinator()->HasQueuedVideoGuiTransaction());
     if (direct && runtime->FrameCoordinator()->HasDirectJoinedPreparation() &&
         runtime->FrameCoordinator()->QueuedVideoGuiWorkTicket() == std::optional{ticket} &&
         m_renderManager->ObserveCurrentPresentationTransport().workTicket == std::optional{ticket} &&
         (!m_latchWindowTarget || m_latchWindowTarget->source != ticket.source))
       UpdateSelectedVideoLatch(ticket.source, false);
-    if (!retiredJoinedOutput && (status == VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT ||
-                                 status == VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE))
+    if (!retiredJoinedOutput && !heldDirectRecovery &&
+        (status == VulkanRuntimeFrameCoordinatorStatus::INVALID_INPUT ||
+         status == VulkanRuntimeFrameCoordinatorStatus::GUI_UNAVAILABLE))
     {
       // Explicitly pre-issue only. ExecuteDeferredJoinedSource independently rejects a
       // stale/attempted ticket, even if renderer retirement raced this owner opportunity.
@@ -14678,7 +14692,8 @@ void CWinSystemWaylandVulkan::ProgressQueuedVideoPreparation(
     }
     // Pre-issue fallback or terminal failure can release the deferred joined source
     // without creating a coordinator transaction. The decoder must see that edge too.
-    if (!retiredJoinedOutput && !videoGraph->JoinedSubmissionBlocksCapacity())
+    if (!retiredJoinedOutput && !heldDirectRecovery &&
+        !videoGraph->JoinedSubmissionBlocksCapacity())
       m_renderManager->NotifyBackendCapacityChanged();
     return;
   }
