@@ -693,5 +693,4 @@ decoder epoch, runtime owner, renderer generation, ticket and target identities.
 requires the exact output and a matching PRESENTED feedback identity; visual evidence requires
 an explicit observation reference and method. Missing evidence stays NOT_ESTABLISHED. Current
 source-path notes and operator-reported playback observations are not promoted into pixel or
-presentation qualification. See docs/fq/FQ_E_F_COMPLETION.md for the catalog meaning and known
-Profile 20 / Vulkan field gaps.
+presentation qualification.
