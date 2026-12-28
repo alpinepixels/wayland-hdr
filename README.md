@@ -1,6 +1,6 @@
 # Wayland HDR
 
-**This is not official Kodi.** It's an independent build of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland desktops. It draws video with Vulkan and libplacebo, and talks to the desktop's colour management directly.
+**This is not official Kodi.** It's a fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland desktops. It draws video with Vulkan and libplacebo, and talks to the desktop's colour management directly.
 
 - It isn't affiliated with or endorsed by Team Kodi or the XBMC Foundation. Kodi is a trademark of the XBMC Foundation.
 - It reports its version as `22.0-RC1-WaylandHDR`, in its About screen and at the top of every log, so it's easy to tell apart from an official release.

@@ -83,7 +83,7 @@ Wayland is where this has been built and tested. The design underneath it, exact
 
 ## About this build
 
-I'm not a member of the official Kodi development team. This is an independent personal project, and it's neither supported nor endorsed by the Kodi project or the XBMC Foundation. Please don't report problems with this build through Kodi's official forums, support channels or bug tracker.
+I'm not a member of the official Kodi development team. This is a personal project, and it's neither supported nor endorsed by the Kodi project or the XBMC Foundation. Please don't report problems with this build through Kodi's official forums, support channels or bug tracker.
 
 In these pages, "this build" means this fork. Where a page says "Kodi" while explaining how something works, it means this build. Official Kodi releases may work differently, and features described here may not exist in them.
 
