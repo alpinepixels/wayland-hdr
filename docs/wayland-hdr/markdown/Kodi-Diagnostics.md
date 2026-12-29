@@ -70,7 +70,7 @@ These produce a lot of text. Use them for a short run, and only the areas you ne
 
 ## How the flight recorder works
 
-The flight recorder is built for the problems a log can't catch: a stutter every few seconds, a freeze after a refresh-rate change, a frame shown late. Those depend on timing, and writing text to a log changes the timing enough to hide them.
+The flight recorder is detailed playback telemetry, built for the problems a log can't catch: a stutter every few seconds, a freeze after a refresh-rate change, a frame shown late. Those depend on timing, and writing text to a log changes the timing enough to hide them.
 
 So the recorder works differently from a log:
 
@@ -80,6 +80,7 @@ So the recorder works differently from a log:
 - **It survives a Kodi crash.** The memory block is shared with a file. If Kodi crashes, the records it had finished writing are still there. A record being written at the moment of the crash can be incomplete, and a power cut or reboot can lose the lot. If the file can't be created, the recorder falls back to ordinary memory, which doesn't survive a crash. The collector script requires the file, so there it turns recording off and marks the capture as failed instead.
 - **It keeps both ends.** If the recording fills up, Kodi keeps the first half and a rolling window of the most recent events, so you get the start-up and the moment of the problem. The recording also counts what it kept and what it skipped, so you can tell whether anything was lost.
 - **It's negligible when off.** With no recorder set, each recording point does a quick check and returns.
+- **It stays on your computer.** Nothing is sent anywhere. A recording only leaves your machine if you send it to someone yourself.
 
 Because every event names the exact frame and image it's about, the analysis can follow one frame from the decoder all the way to the desktop's confirmation that it was shown, and line it up with the GPU's own timings.
 

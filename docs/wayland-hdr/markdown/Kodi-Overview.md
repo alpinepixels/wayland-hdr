@@ -55,7 +55,7 @@ The rest of this page covers what it does, what you need to run it, and where to
 
 - The Player Process Information window shows the file's real format, the decoder in use, the processing applied, what was sent to the screen, and how hard the CPU and GPU are working.
 - It only shows values this build knows to be true. If a row is missing, the value isn't known yet.
-- A flight recorder captures a detailed timeline of playback for tracking down hard problems.
+- A flight recorder captures detailed playback telemetry, a timeline of every step each frame takes, for tracking down hard problems. It stays on your computer.
 
 ## What you need
 

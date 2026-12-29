@@ -102,6 +102,6 @@ These are the terms that come up in these pages, explained plainly. They're grou
 
 ## Diagnostics
 
-**Flight recorder.** A detailed, timestamped record of what Kodi did during playback. See [Logs and the flight recorder](Kodi-Diagnostics.md).
+**Flight recorder.** Detailed playback telemetry: a timestamped record of what Kodi did during playback. It's saved on your computer and never sent anywhere. See [Logs and the flight recorder](Kodi-Diagnostics.md).
 
 **Presentation feedback.** The compositor telling Kodi that an image was shown, and when, or that it was skipped.
