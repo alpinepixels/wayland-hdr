@@ -22,10 +22,10 @@ A fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland 
 The documentation is in [`docs/wayland-hdr`](docs/wayland-hdr/README.md). Good places to start:
 
 - [Overview](docs/wayland-hdr/markdown/Kodi-Overview.md): what this build does and what it needs;
-- [Installing and running](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md): building it and starting it;
+- [Installing and running](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md): installing the Flatpak, or building it, and starting it;
 - [Fixes for Kodi](docs/wayland-hdr/markdown/Kodi-Standalone-Fixes.md): bugs found here that also affect Kodi itself.
 
-On Fedora, one script builds and installs it; see [the quick way](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way).
+The easiest way to install it is the Flatpak on the [releases page](https://github.com/alpinepixels/wayland-hdr/releases); see [Installing the Flatpak](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#installing-the-flatpak). To build it from source on Fedora, one script does everything; see [the quick way](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way).
 
 ![The Player Process Information window during a Dolby Vision profile 7 FEL film](docs/wayland-hdr/images/ppi-video-fel.jpg)
 
