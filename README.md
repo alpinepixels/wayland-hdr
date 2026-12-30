@@ -2,6 +2,18 @@
 
 A fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland desktops.
 
+## Download and try it
+
+**[Download the Flatpak for Linux (x86-64)](https://github.com/alpinepixels/wayland-hdr/releases)** — no need to build from source.
+
+Download the `.flatpak` file from the release assets and open it in a Flatpak-capable software centre to install. Alternatively, run `flatpak install ./<downloaded-filename>.flatpak` from the download folder (replace the filename with the actual name). Launch it from your application menu.
+
+The current public Flatpak is a pre-release. Gamescope HDR currently requires a native build with the patched HDR layer; see [Gamescope](docs/wayland-hdr/markdown/Kodi-Gamescope.md).
+
+[Build from source](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way) · [Technical documentation](docs/wayland-hdr/README.md)
+
+## Features
+
 - **HDR and Dolby Vision.** HDR10, HDR10+, HLG and Dolby Vision profiles 5, 7 (FEL and MEL), 8.1, 8.4 and 10. Profile 7 FEL is rebuilt from both its layers. HDR goes to the desktop as real HDR, and is tone mapped on an SDR screen.
 - **libplacebo picture processing.** Scaling, Dolby Vision, tone mapping, peak detection and debanding, on both the Vulkan and OpenGL renderers.
 - **A Vulkan renderer.** Decoding with Vulkan Video, and the video and menus drawn in one pass straight into the image that goes to the screen.
@@ -22,10 +34,10 @@ A fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland 
 The documentation is in [`docs/wayland-hdr`](docs/wayland-hdr/README.md). Good places to start:
 
 - [Overview](docs/wayland-hdr/markdown/Kodi-Overview.md): what this build does and what it needs;
-- [Installing and running](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md): installing the Flatpak, or building it, and starting it;
+- [Installing and running](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md): building it from source and starting it;
 - [Fixes for Kodi](docs/wayland-hdr/markdown/Kodi-Standalone-Fixes.md): bugs found here that also affect Kodi itself.
 
-The easiest way to install it is the Flatpak on the [releases page](https://github.com/alpinepixels/wayland-hdr/releases); see [Installing the Flatpak](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#installing-the-flatpak). To build it from source on Fedora, one script does everything; see [the quick way](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way).
+To build it from source on Fedora, one script does everything; see [the quick way](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way).
 
 ![The Player Process Information window during a Dolby Vision profile 7 FEL film](docs/wayland-hdr/images/ppi-video-fel.jpg)
 
