@@ -8,6 +8,8 @@ A fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland 
 
 Download the `.flatpak` file from the release assets and open it in a Flatpak-capable software centre to install. Alternatively, run `flatpak install ./<downloaded-filename>.flatpak` from the download folder (replace the filename with the actual name). Launch it from your application menu.
 
+**Before installing:** read the [Linux distribution and HDR requirements](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#will-it-work-on-my-linux-distribution) to check whether your desktop and graphics hardware support HDR. You do not need Fedora to try the Flatpak.
+
 The current public Flatpak is a pre-release. **Gamescope HDR is disabled by default** but can be enabled manually; see [experimental Flatpak support](docs/wayland-hdr/markdown/Kodi-Gamescope.md#experimental-flatpak-support) for the launch command and known SDR playback issue.
 
 [Build from source](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way) · [Technical documentation](docs/wayland-hdr/README.md)
@@ -34,7 +36,7 @@ The current public Flatpak is a pre-release. **Gamescope HDR is disabled by defa
 The documentation is in [`docs/wayland-hdr`](docs/wayland-hdr/README.md). Good places to start:
 
 - [Overview](docs/wayland-hdr/markdown/Kodi-Overview.md): what this build does and what it needs;
-- [Installing and running](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md): building it from source and starting it;
+- [Installing and running](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md): installing the Flatpak or building it from source, and starting it;
 - [Fixes for Kodi](docs/wayland-hdr/markdown/Kodi-Standalone-Fixes.md): bugs found here that also affect Kodi itself.
 
 To build it from source on Fedora, one script does everything; see [the quick way](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way).
