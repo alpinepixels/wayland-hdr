@@ -29,7 +29,7 @@ The current public Flatpak is a pre-release. **Gamescope HDR is disabled by defa
 - It reports its version as `22.0-RC1-WaylandHDR`, in its About screen and at the top of every log, so it's easy to tell apart from an official release.
 - Please report problems with it here, not on Kodi's forum or bug tracker. The Kodi team didn't write this code and can't support it.
 
-**How it was made.** This build was written with heavy use of AI coding assistants, under close supervision. I set the design and the rules every change had to follow, reviewed the changes, and tested the build on real hardware, alongside its automated tests and flight recordings. Nothing was accepted because an assistant said it worked. The documentation was written the same way. [About this build](docs/wayland-hdr/markdown/Kodi-Beyond-Wayland.md#about-this-build) has more.
+**How it was made.** This build was written with the use of AI coding assistants, under close supervision. I set the design and the rules every change had to follow, reviewed the changes, and tested the build on real hardware, alongside its automated tests and flight recordings. Nothing was accepted because an assistant said it worked. The documentation was written the same way. [About this build](docs/wayland-hdr/markdown/Kodi-Beyond-Wayland.md#about-this-build) has more.
 
 The documentation is in [`docs/wayland-hdr`](docs/wayland-hdr/README.md). Good places to start:
 
