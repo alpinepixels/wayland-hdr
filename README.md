@@ -8,7 +8,7 @@ A fork of Kodi for Linux, made to play HDR and Dolby Vision properly on Wayland 
 
 Download the `.flatpak` file from the release assets and open it in a Flatpak-capable software centre to install. Alternatively, run `flatpak install ./<downloaded-filename>.flatpak` from the download folder (replace the filename with the actual name). Launch it from your application menu.
 
-The current public Flatpak is a pre-release. Gamescope HDR currently requires a native build with the patched HDR layer; see [Gamescope](docs/wayland-hdr/markdown/Kodi-Gamescope.md).
+The current public Flatpak is a pre-release. **Gamescope HDR is disabled by default** but can be enabled manually; see [experimental Flatpak support](docs/wayland-hdr/markdown/Kodi-Gamescope.md#experimental-flatpak-support) for the launch command and known SDR playback issue.
 
 [Build from source](docs/wayland-hdr/markdown/Kodi-Installing-and-Running.md#the-quick-way) · [Technical documentation](docs/wayland-hdr/README.md)
 
