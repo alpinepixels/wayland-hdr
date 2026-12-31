@@ -1,10 +1,12 @@
 # Installing and running
 
-Getting this build running takes four steps: install the build tools, build FFmpeg and libplacebo, build it against them, then start it on a Wayland desktop.
+You can install the ready-made Flatpak or build this project from source. The Flatpak is the easiest way to try Wayland HDR.
 
 This chapter covers:
 
-- the quick way, with one script;
+- Linux distribution and HDR requirements;
+- installing the Flatpak;
+- the quick way to build from source, with one script;
 - what to install first;
 - building FFmpeg and libplacebo, and which versions;
 - building Kodi;
@@ -14,7 +16,37 @@ This chapter covers:
 - Intel-specific setup;
 - checking what Kodi actually picked.
 
-The commands below use Fedora, and put everything you build under `~/opt`. Change the paths to suit.
+## Will it work on my Linux distribution?
+
+You don't need Fedora to try the Flatpak. It is intended for 64-bit x86 Linux systems (Intel or AMD CPUs) with Flatpak installed. Fedora is the development and test distribution; Ubuntu, Debian, Linux Mint, Arch and other distributions have not been individually tested. The important thing for HDR is the version of your desktop and graphics stack, not the name of your distribution.
+
+- **Use a Wayland session.** This build is designed for Wayland, not X11. On KDE Plasma or GNOME, choose a Wayland session at login if your distribution offers a choice.
+- **For HDR output:** you need an HDR-capable display, KDE Plasma 6.4 or newer or GNOME 48 or newer, and a compatible graphics driver. On AMD and Intel, the Vulkan HDR path needs Mesa 25.1 or newer. With Flatpak, the graphics driver used inside the sandbox may be different from the Mesa version installed on the host.
+- **Older desktops:** for example, Ubuntu 24.04's standard GNOME 46 desktop does not have the final Wayland colour-management protocol that this build needs for HDR output. HDR and Dolby Vision can instead be tone mapped to SDR. This is the expected behaviour; Ubuntu 24.04 has not been tested directly.
+- **Graphics hardware:** Vulkan 1.3-capable GPUs are recommended for the Vulkan renderer. AMD and Intel have been tested. NVIDIA has been tested with PRIME offload, but not with a display connected directly to an NVIDIA GPU.
+- **Gamescope:** HDR requires Gamescope 3.17.2 or newer and the patched HDR layer, and is experimental and disabled by default in the public Flatpak. See [Gamescope](Kodi-Gamescope.md#experimental-flatpak-support).
+
+See [what's been tested](Kodi-Testing-and-Limits.md) for more detail, including exact hardware and known limitations.
+
+## Installing the Flatpak
+
+This is the simplest way to try the build. FFmpeg, libplacebo and the application dependencies are packaged with the Flatpak, so you don't need to compile or install those libraries yourself.
+
+1. Make sure Flatpak is installed on your distribution and Flathub is configured for the required runtime.
+2. Download the `.flatpak` file for x86-64 Linux from the [releases page](https://github.com/alpinepixels/wayland-hdr/releases).
+3. Open the downloaded file with a Flatpak-capable software centre, or open a terminal in your download folder and run:
+
+```bash
+flatpak install ./Wayland-HDR-eb0d080549-branded-x86_64.flatpak
+```
+
+Use the filename of the release you downloaded if it is different. Launch Wayland HDR from your application menu when installation finishes.
+
+The Flatpak includes the application libraries, but it does not upgrade your desktop compositor or host graphics stack. If your system cannot output HDR, installing the Flatpak alone won't add that capability.
+
+The source build instructions below are for developers or anyone who prefers a native installation.
+
+The source build commands below use Fedora, and put everything you build under `~/opt`. Change the paths to suit.
 
 ## The quick way
 
