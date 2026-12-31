@@ -6,6 +6,7 @@ This chapter covers:
 
 - what you need;
 - starting Kodi in Gamescope;
+- experimental Flatpak support and its known SDR playback issue;
 - how HDR works there, and what this build changed in Gamescope's layer;
 - what Gamescope can't do.
 
@@ -17,7 +18,7 @@ This chapter covers:
   - **Menus and pop-ups.** 3.17.1 added proper drawing of pop-ups and sub-surfaces, and correct pointer focus for them.
   - **Timing.** 3.17.1 fixed a scheduling problem that could miss refreshes at high refresh rates.
   - **The mouse pointer.** Before 3.17.2, Gamescope ignored a Wayland application's requests to hide the pointer, so the arrow stayed on screen over the video. Gamescope still logs "NO CURSOR IMPL XDG" on later versions; it's a leftover message and nothing is missing.
-- **This build's Gamescope HDR layer**, built once, for HDR. Without it, Kodi runs in Gamescope in SDR.
+- **This build's Gamescope HDR layer**, built once for a native installation, or already bundled in the Flatpak. Without it, Kodi runs in Gamescope in SDR.
 - The Vulkan renderer. The layer is only used when Kodi runs with `--renderer=vulkan`, which the launcher does for you.
 
 ### Building the HDR layer
@@ -64,6 +65,43 @@ The desktop resolution is read from `kscreen-doctor` on KDE. Elsewhere it comes 
 If you're already inside a Gamescope session, `kodi-gamescope` just starts Kodi.
 
 **Quit Kodi from its Power menu.** Closing the Gamescope window ends Gamescope, which kills Kodi without letting it shut down cleanly.
+
+## Experimental Flatpak support
+
+Gamescope HDR is disabled by default in the current public Flatpak (22.0 RC1). The patched FROG Vulkan layer is already bundled, so you don't need to build the layer or Kodi yourself to try it. Install Gamescope 3.17.2 or newer on the host and install the Flatpak from the [releases page](https://github.com/alpinepixels/wayland-hdr/releases).
+
+To launch the published Flatpak in Gamescope with HDR enabled, run the following in a terminal on a Wayland desktop. This example uses a 3840 × 2160 output; change the width and height to suit your display.
+
+```bash
+env -u DISPLAY DISABLE_GAMESCOPE_WSI=1 gamescope \
+    --hdr-enabled --expose-wayland -f -W 3840 -H 2160 \
+    -- sh -c '
+        set -eu
+        export WAYLAND_DISPLAY="${GAMESCOPE_WAYLAND_DISPLAY:?}"
+        flatpak run --command=sh \
+            --env=KODI_GAMESCOPE_WSI=on \
+            --env=SOCKET_ID="$(stat -Lc %d:%i "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY")" \
+            io.gitlab.alpinepixels.KodiHDR.Devel \
+            -c "$1"
+    ' _ '
+        set -eu
+        unset DISPLAY
+        if [ "$(stat -Lc %d:%i "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY")" != "$SOCKET_ID" ]; then
+            echo "Gamescope Wayland socket mismatch" >&2
+            exit 1
+        fi
+        export GAMESCOPE_WAYLAND_DISPLAY="$WAYLAND_DISPLAY"
+        exec /app/bin/kodi --windowing=wayland-vulkan --renderer=vulkan
+    '
+```
+
+This selects the Vulkan renderer, enables the private HDR layer for this launch only, and checks that the Wayland socket exposed inside the Flatpak is the same Gamescope socket selected on the host. The socket name can change across the sandbox boundary. The launcher should report `Gamescope Vulkan WSI enabled for the Vulkan-renderer launch.` Normal Flatpak launches are unaffected.
+
+### Known SDR playback issue
+
+An issue is under investigation when playing certain SDR material inside an HDR-enabled Gamescope session, particularly HEVC Main 10 video with unspecified colour primaries, transfer characteristics and matrix coefficients. Playback can leave the screen black, and stopping the video may not restore the menus. The same issue has been observed with the native build, not just the Flatpak. The affected sample plays outside Gamescope and when Gamescope HDR is disabled. Remuxing it also changed the behaviour, even without adding colour tags, so the missing colour metadata is a possible trigger rather than a confirmed root cause.
+
+If this happens, use the Flatpak directly on KDE Plasma or GNOME, or start Gamescope without HDR. For the command above, omit `--hdr-enabled` and change `KODI_GAMESCOPE_WSI=on` to `KODI_GAMESCOPE_WSI=off` for SDR-only output. Gamescope HDR remains experimental until the issue is resolved.
 
 ## How HDR works in Gamescope
 
